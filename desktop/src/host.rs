@@ -16,8 +16,11 @@ pub fn run(ctx: egui::Context, ui: Gallery, smoke: bool) -> Result<()> {
     let mut app = tauri::Builder::default().build(tauri::generate_context!())?;
     let window = tauri::window::WindowBuilder::new(&app, "miuix")
         .title("Miuix  ·  Rust")
-        .inner_size(960.0, 646.0)
-        .min_inner_size(390.0, 480.0)
+        .inner_size(
+            if ui.demo.is_some() { 420. } else { 960. },
+            if ui.demo.is_some() { 840. } else { 646. },
+        )
+        .min_inner_size(320.0, 480.0)
         .center()
         .visible(!smoke)
         .build()?;

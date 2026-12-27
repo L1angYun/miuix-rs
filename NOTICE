@@ -11,3 +11,9 @@ The Rust port is distributed under GNU GPL version 3 only (see LICENSE).
 The original Miuix source is licensed under Apache License 2.0.
 The original license is included at licenses/Apache-2.0.txt. Changes include
 Rust implementations of rendering, state, interactions, and Tauri integration.
+
+The 920 variable symbol contours under src/symbols are a binary conversion
+of the upstream miuix-icons-symbol module. The Rust renderer reconstructs
+the paths and interpolates the weights. The example layouts, motion curves,
+material shaders and preference controls adapt the corresponding upstream
+Kotlin sources at the revision above. No system font files are distributed.

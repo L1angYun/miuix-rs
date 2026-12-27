@@ -32,6 +32,7 @@ fn line(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32, anchor: Alig
         return true;
     }
     let mut job = LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.sections[0].format.extra_letter_spacing = -0.16;
     job.wrap = TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
@@ -122,17 +123,21 @@ impl Widget for Button<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let p = Palette::of(ui);
         let (bg, fg) = match (ui.is_enabled(), self.primary) {
-            (false, _) => (p.disabled, p.disabled_text),
+            (false, true) => (p.disabled_primary, p.disabled_on_primary_button),
+            (false, false) => (
+                p.disabled_secondary_variant,
+                p.disabled_on_secondary_variant,
+            ),
             (true, true) => (p.primary, p.on_primary),
-            (true, false) => (p.secondary_variant, p.on_surface),
+            (true, false) => (p.secondary_variant, p.on_secondary_variant),
         };
         let galley =
             ui.painter()
                 .layout_no_wrap(self.label.to_owned(), FontId::proportional(17.0), fg);
         let natural_width = (galley.size().x + 32.0).max(58.0);
         let width = width_or(self.width, natural_width).min(ui.available_width().max(1.0));
-        let height = (galley.size().y + 26.0).max(40.0);
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+        // Use the 20.5-point text line and two 13-point insets across host fonts.
+        let (rect, mut response) = ui.allocate_exact_size(vec2(width, 46.5), Sense::click());
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
@@ -208,29 +213,42 @@ impl Widget for Divider {
 
 /// Section caption for a settings group, with Miuix's standard 28 × 8 inset.
 #[must_use = "add the title with ui.add(...)"]
-pub struct SmallTitle<'a>(&'a str);
+pub struct SmallTitle<'a>(&'a str, f32);
 
 impl<'a> SmallTitle<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self(text)
+        Self(text, 28.)
+    }
+    pub fn inset(mut self, points: f32) -> Self {
+        self.1 = points.max(0.);
+        self
     }
 }
 
 impl Widget for SmallTitle<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let p = Palette::of(ui);
-        let inset = 28.0_f32.min(ui.available_width() * 0.25) as i8;
-        Frame::NONE
-            .inner_margin(egui::Margin::symmetric(inset, 8))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(self.0)
-                        .size(14.0)
-                        .strong()
-                        .color(p.foreground_variant),
-                );
-            })
-            .response
+        let inset = self.1.min(ui.available_width() * 0.25);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 33.2), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let family = egui::FontFamily::Name("Miuix Subtitle".into());
+        let bold = ui.fonts(|f| f.families().contains(&family));
+        let font = if bold {
+            FontId::new(14., family)
+        } else {
+            FontId::proportional(14.)
+        };
+        let mut job =
+            LayoutJob::simple_singleline(self.0.to_owned(), font, p.on_background_variant);
+        job.wrap = TextWrapping::truncate_at_width((rect.width() - inset * 2.).max(1.));
+        job.sections[0].format.extra_letter_spacing = if bold { -0.27 } else { 0. };
+        let g = ui.painter().layout_job(job);
+        let pos = rect.left_center() + vec2(inset, -g.size().y * 0.5);
+        ui.painter().galley(pos, g, p.on_background_variant);
+        response
     }
 }
 
@@ -812,7 +830,7 @@ mod tests {
         let show = |ui: &mut Ui| ui.add(Button::new("Save").primary().width(160.0));
         let initial = frame(&ctx, vec![], show);
         assert_eq!(initial.rect.width(), 160.0);
-        assert!(initial.rect.height() >= 40.0);
+        assert_eq!(initial.rect.height(), 46.5);
         let pos = initial.rect.center();
         let clicked = frame(&ctx, click(pos), show);
         assert!(clicked.clicked());

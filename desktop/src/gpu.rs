@@ -7,6 +7,9 @@ use std::{fs::File, io::BufWriter, path::Path, sync::mpsc};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use wgpu::{SurfaceError, TextureFormat};
 
+#[path = "blur.rs"]
+mod blur;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Gpu {
@@ -14,6 +17,7 @@ pub struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
+    blur: Option<blur::Blur>,
 }
 
 impl Gpu {
@@ -60,6 +64,7 @@ impl Gpu {
             device,
             queue,
             renderer,
+            blur: None,
         })
     }
 
@@ -108,7 +113,7 @@ impl Gpu {
             size_in_pixels: size,
             pixels_per_point: output.pixels_per_point,
         };
-        let jobs = ctx.tessellate(output.shapes, screen.pixels_per_point);
+        let mut jobs = ctx.tessellate(output.shapes, screen.pixels_per_point);
         for (id, image) in &output.textures_delta.set {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, image);
@@ -117,13 +122,17 @@ impl Gpu {
         let mut commands =
             self.renderer
                 .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
-        {
-            let view = texture.create_view(&Default::default());
+        // Upload egui's vertex/index buffers just once. The pre-glass prefix
+        // addresses the same slices in the same order as the final pass.
+        let draw = |encoder: &mut wgpu::CommandEncoder,
+                    renderer: &Renderer,
+                    view: &wgpu::TextureView,
+                    jobs: &[egui::ClippedPrimitive]| {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Miuix"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
@@ -133,8 +142,26 @@ impl Gpu {
                     ..Default::default()
                 })
                 .forget_lifetime();
-            self.renderer.render(&mut pass, &jobs, &screen);
+            renderer.render(&mut pass, jobs, &screen);
+        };
+        if let Some(first) = jobs.iter().position(blur::is_backdrop) {
+            let blur = self
+                .blur
+                .get_or_insert_with(|| blur::Blur::new(&self.device));
+            let targets = blur.targets(
+                &self.device,
+                &mut self.renderer,
+                &screen,
+                texture.format(),
+                ctx.style().visuals.dark_mode,
+            );
+            draw(&mut encoder, &self.renderer, &targets.scene, &jobs[..first]);
+            blur.apply(&mut encoder, &mut jobs[first..]);
+        } else if let Some(blur) = &mut self.blur {
+            blur.release(&mut self.renderer);
         }
+        let view = texture.create_view(&Default::default());
+        draw(&mut encoder, &self.renderer, &view, &jobs);
         commands.push(encoder.finish());
         self.queue.submit(commands);
         for id in output.textures_delta.free {
@@ -150,6 +177,22 @@ impl Gpu {
         ctx: &egui::Context,
         output: egui::FullOutput,
     ) -> Result<()> {
+        let rgba = self.readback(size, ctx, output)?;
+        let mut png = png::Encoder::new(BufWriter::new(File::create(path)?), size[0], size[1]);
+        png.set_color(png::ColorType::Rgba);
+        png.set_depth(png::BitDepth::Eight);
+        let mut writer = png.write_header()?;
+        writer.write_image_data(&rgba)?;
+        writer.finish()?;
+        Ok(())
+    }
+
+    fn readback(
+        &mut self,
+        size: [u32; 2],
+        ctx: &egui::Context,
+        output: egui::FullOutput,
+    ) -> Result<Vec<u8>> {
         if self.window.is_some() {
             return Err("PNG export requires a headless GPU".into());
         }
@@ -211,12 +254,76 @@ impl Gpu {
             rgba.extend_from_slice(&line[..row as usize]);
         }
         buffer.unmap();
-        let mut png = png::Encoder::new(BufWriter::new(File::create(path)?), width, height);
-        png.set_color(png::ColorType::Rgba);
-        png.set_depth(png::BitDepth::Eight);
-        let mut writer = png.write_header()?;
-        writer.write_image_data(&rgba)?;
-        writer.finish()?;
+        Ok(rgba)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn glass_filters_only_its_backdrop() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        for (dark, width, glass) in [(false, 200, true), (true, 201, true), (true, 201, false)] {
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 80.));
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(
+                    Rect::from_min_max(Pos2::ZERO, pos2(100., 80.)),
+                    0.,
+                    Color32::BLACK,
+                );
+                if glass {
+                    let mut mesh = Mesh::with_texture(TextureId::User(u64::MAX - 1));
+                    let rect = screen.shrink(10.);
+                    mesh.add_rect_with_uv(
+                        rect,
+                        egui::emath::RectTransform::from_to(
+                            screen,
+                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        )
+                        .transform_rect(rect),
+                        Color32::WHITE,
+                    );
+                    p.add(mesh);
+                }
+                p.rect_filled(
+                    Rect::from_min_max(pos2(95., 45.), pos2(105., 55.)),
+                    0.,
+                    Color32::GREEN,
+                );
+            });
+            let bytes = gpu.readback([width, 80], &ctx, output)?;
+            let pixel = |x: usize, y: usize| {
+                let i = (y * width as usize + x) * 4;
+                &bytes[i..i + 4]
+            };
+            assert_eq!(pixel(99, 5), Color32::BLACK.to_array());
+            assert_eq!(pixel(100, 5), Color32::WHITE.to_array());
+            assert_eq!(pixel(100, 50), Color32::GREEN.to_array());
+            if glass {
+                assert_eq!(pixel(40, 30)[0], if dark { 24 } else { 102 });
+                assert!(pixel(40, 30)[0] < pixel(95, 30)[0]);
+                assert!(pixel(95, 30)[0] < pixel(105, 30)[0]);
+                assert!(pixel(105, 30)[0] < pixel(160, 30)[0]);
+            } else {
+                assert_eq!(pixel(99, 30), Color32::BLACK.to_array());
+                assert_eq!(pixel(100, 30), Color32::WHITE.to_array());
+            }
+        }
         Ok(())
     }
 }

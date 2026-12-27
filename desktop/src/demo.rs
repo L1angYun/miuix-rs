@@ -1,0 +1,449 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the example AppContent.kt.
+use crate::{home::Home, options::Options, pages::Pages, settings::Settings};
+use egui::{
+    Align2, Color32, Context, FontId, Frame, Key, Painter, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2,
+};
+use miuix::{
+    FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationRail, Palette, Snackbar,
+    Symbol,
+};
+const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];
+const ICONS: [Symbol; 5] = [
+    Symbol::HomeScreen,
+    Symbol::Photos,
+    Symbol::DecorationMaintenance,
+    Symbol::Book,
+    Symbol::AppSettings,
+];
+const BACKDROP: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
+pub struct Demo {
+    page: usize,
+    readme: bool,
+    home: Home,
+    catalog: Pages,
+    settings: Settings,
+    options: Options,
+    message: Option<Snackbar>,
+    touch: Option<Pos2>,
+    fps: f32,
+    last_time: f64,
+}
+impl Demo {
+    pub fn new(page: usize, dark: bool, readme: bool) -> Self {
+        let mut settings = Settings::new(dark);
+        settings.sub = page.saturating_sub(4);
+        Self {
+            page: page.min(4),
+            readme,
+            home: Home::default(),
+            catalog: Pages::default(),
+            settings,
+            options: Options::default(),
+            message: None,
+            touch: None,
+            fps: 0.,
+            last_time: 0.,
+        }
+    }
+    pub fn show(&mut self, ctx: &Context) {
+        self.settings.sync_system(ctx);
+        let s = &mut self.settings;
+        let mut p = if s.dark {
+            Palette::DARK
+        } else {
+            Palette::LIGHT
+        };
+        if let Some(accent) = s.accent {
+            p = p.accent(accent);
+        }
+        p.apply(ctx);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) && s.sub != 0 {
+            s.sub = 0;
+        }
+        let screen = ctx.screen_rect();
+        let wide = screen.width() >= 840.
+            || (screen.width() >= 600. && screen.height() < 1.2 * screen.width());
+        let before = (self.page, s.sub, s.dark, s.accent);
+        if wide && s.nav {
+            egui::SidePanel::left("sidebar")
+                .frame(Frame::NONE.fill(p.page_surface))
+                .resizable(false)
+                .exact_width(80.)
+                .show(ctx, |ui| {
+                    if ui
+                        .add(
+                            NavigationRail::new(&mut self.page, &LABELS)
+                                .width(80.)
+                                .icon_painter(icon(s.badges)),
+                        )
+                        .changed()
+                    {
+                        s.sub = 0;
+                    }
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(p.page_surface))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let bounds = ui.max_rect();
+                let bar = s.nav && !wide && s.sub == 0;
+                let inset = if self.readme { 44. } else { 0. };
+                let top = s.top || s.sub != 0;
+                let title = match s.sub {
+                    1 => "Theme Settings",
+                    2 => "About",
+                    _ => LABELS[self.page],
+                };
+                let header = if !top || s.sub == 2 {
+                    0.
+                } else if self.page == 4 {
+                    128.6 + inset
+                } else {
+                    92. + inset
+                };
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt(("content", self.page, s.sub))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(bounds.width());
+                        let y = ui.cursor().top();
+                        if header > 0. {
+                            ui.add_space(header);
+                            ui.painter().text(
+                                pos2(bounds.left() + 25.5, y + inset + 72.6),
+                                Align2::LEFT_CENTER,
+                                title,
+                                FontId::proportional(31.6),
+                                p.on_background,
+                            );
+                            if self.page == 4 && s.sub == 0 {
+                                ui.painter().text(
+                                    pos2(bounds.left() + 26., y + inset + 99.),
+                                    Align2::LEFT_CENTER,
+                                    concat!("v", env!("CARGO_PKG_VERSION")),
+                                    FontId::proportional(14.),
+                                    p.foreground_variant,
+                                );
+                            }
+                        } else if s.sub != 2 {
+                            ui.add_space(inset + 12.);
+                        }
+                        let message = match self.page {
+                            0 => self.home.show(ui),
+                            1..=3 => self.catalog.show(ui, self.page),
+                            _ => s.show(ui),
+                        };
+                        if let Some(text) = message {
+                            self.message = Some(Snackbar::new(text));
+                        }
+                        if s.sub != 2 {
+                            ui.add_space(if bar { 104. } else { 16. });
+                        }
+                    });
+                if top {
+                    let y = bounds.top() + inset + 28.;
+                    let collapsed = scroll.state.offset.y > 41. && s.sub != 2;
+                    if collapsed {
+                        let r = Rect::from_min_max(bounds.min, pos2(bounds.right(), y + 28.));
+                        if s.glass_top && s.blur {
+                            let uv = Rect::from_min_max(
+                                pos2((r.min.x - screen.min.x) / screen.width(), 0.),
+                                pos2(1., (r.max.y - screen.min.y) / screen.height()),
+                            );
+                            ui.painter().image(BACKDROP, r, uv, Color32::WHITE);
+                        } else {
+                            ui.painter().rect_filled(r, 0., p.page_surface);
+                        }
+                        ui.painter().text(
+                            pos2(bounds.center().x, y),
+                            Align2::CENTER_CENTER,
+                            title,
+                            FontId::proportional(20.),
+                            p.on_background,
+                        );
+                    }
+                    if s.sub != 0 {
+                        if action(
+                            ui,
+                            Symbol::Back,
+                            pos2(bounds.left() + 34., y),
+                            p.on_background,
+                        )
+                        .clicked()
+                        {
+                            s.sub = 0;
+                        }
+                    } else if self.page == 0 {
+                        for (sym, offset, more) in
+                            [(Symbol::Tune, 87., false), (Symbol::More, 34., true)]
+                        {
+                            let r =
+                                action(ui, sym, pos2(bounds.right() - offset, y), p.on_background);
+                            if r.clicked() {
+                                self.options.toggle(more, r.rect);
+                            }
+                        }
+                    } else if self.page == 1
+                        && action(
+                            ui,
+                            Symbol::Search,
+                            pos2(bounds.right() - 34., y),
+                            p.on_background,
+                        )
+                        .clicked()
+                    {
+                        self.catalog.toggle_search();
+                    }
+                }
+                let gap = if self.readme { 50. / 1.75 } else { 21. };
+                let height = if !bar {
+                    0.
+                } else if s.floating {
+                    gap + if s.glass { 54. } else { 52. }
+                } else {
+                    57.
+                };
+                let bottom = bounds.bottom() - height;
+                if s.page_scroll && s.sub == 0 && s.nav {
+                    let allow_swipe = !ctx.is_using_pointer();
+                    ui.input(|i| {
+                        for e in &i.events {
+                            if let egui::Event::Touch { phase, pos, .. } = e {
+                                match phase {
+                                    egui::TouchPhase::Start
+                                        if pos.y < bottom && bounds.contains(*pos) =>
+                                    {
+                                        self.touch = Some(*pos)
+                                    }
+                                    egui::TouchPhase::End => {
+                                        if let Some(start) = self.touch.take() {
+                                            let d = *pos - start;
+                                            let slope = if s.cross_axis { 1. } else { 2. };
+                                            if d.x.abs() > 60.
+                                                && d.x.abs() > slope * d.y.abs()
+                                                && allow_swipe
+                                            {
+                                                self.page = self
+                                                    .page
+                                                    .saturating_add_signed(if d.x > 0. {
+                                                        -1
+                                                    } else {
+                                                        1
+                                                    })
+                                                    .min(4);
+                                            }
+                                        }
+                                    }
+                                    egui::TouchPhase::Cancel => self.touch = None,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    });
+                }
+                if s.sub == 0 && (s.fab || s.toolbar) {
+                    let center = pos2(bounds.right() - 48., bottom - 48.);
+                    if s.fab {
+                        ui.painter().circle_filled(center, 28., p.primary);
+                        if action(ui, Symbol::Link, center, p.on_primary).clicked() {
+                            ctx.copy_text("https://github.com/L1angYun/miuix-rs".into());
+                            self.message = Some(Snackbar::new("Repository URL copied"));
+                        }
+                    }
+                    if s.toolbar {
+                        let c = pos2(bounds.center().x - if s.fab { 30. } else { 0. }, center.y);
+                        miuix::geometry::fill_squircle(
+                            ui.painter(),
+                            Rect::from_center_size(c, vec2(164., 56.)),
+                            20.,
+                            p.primary,
+                        );
+                        for (sym, x) in [
+                            (Symbol::Edit, -52.),
+                            (Symbol::Delete, 0.),
+                            (Symbol::More, 52.),
+                        ] {
+                            if action(ui, sym, c + vec2(x, 0.), p.on_primary).clicked() {
+                                self.message = Some(Snackbar::new(sym.name()));
+                            }
+                        }
+                    }
+                }
+                if bar {
+                    let r = Rect::from_min_max(pos2(bounds.left(), bottom), bounds.max);
+                    let mut nav =
+                        ui.new_child(egui::UiBuilder::new().id_salt("navigation").max_rect(r));
+                    let icons = icon(s.badges);
+                    if !s.floating {
+                        nav.add(NavigationBar::new(&mut self.page, &LABELS).icon_painter(icons));
+                    } else if s.glass {
+                        let mut glass = GlassNavigationBar::new(&mut self.page, &LABELS)
+                            .icon_painter(icons)
+                            .default_window_insets_padding(false);
+                        if s.blur {
+                            glass = glass.backdrop_texture(BACKDROP);
+                        }
+                        nav.add(glass);
+                    } else {
+                        nav.add(
+                            FloatingNavigationBar::new(&mut self.page, &LABELS)
+                                .icon_painter(icons)
+                                .default_window_insets_padding(false),
+                        );
+                    }
+                }
+                if s.fps {
+                    let t = ui.input(|i| i.time);
+                    if self.last_time > 0. && t > self.last_time {
+                        let rate = (t - self.last_time).recip() as f32;
+                        self.fps = if self.fps == 0. {
+                            rate
+                        } else {
+                            0.9 * self.fps + 0.1 * rate
+                        };
+                    }
+                    self.last_time = t;
+                    let rect = Rect::from_min_size(
+                        bounds.left_top() + vec2(12., inset + 10.),
+                        vec2(76., 26.),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 10., Color32::from_black_alpha(190));
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{:.0} FPS", self.fps),
+                        FontId::proportional(13.),
+                        Color32::WHITE,
+                    );
+                    ctx.request_repaint();
+                }
+            });
+        if before != (self.page, s.sub, s.dark, s.accent) {
+            ctx.request_repaint();
+        }
+        self.options.opaque = !s.blur || !s.glass_top;
+        self.options.show(ctx);
+        if let Some(message) = &mut self.message
+            && message.show(ctx).finished
+        {
+            self.message = None;
+        }
+    }
+}
+fn action(ui: &mut Ui, symbol: Symbol, at: Pos2, color: Color32) -> egui::Response {
+    let r = ui.interact(
+        Rect::from_center_size(at, Vec2::splat(44.)),
+        ui.make_persistent_id(("action", symbol, at.x.to_bits())),
+        Sense::click(),
+    );
+    if r.is_pointer_button_down_on() || r.has_focus() && !r.hovered() {
+        ui.painter()
+            .circle_filled(at, 22., color.gamma_multiply(0.08));
+    }
+    symbol.paint(
+        ui.painter(),
+        Rect::from_center_size(at, Vec2::splat(28.)),
+        color,
+    );
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+fn icon(badges: bool) -> impl Fn(&Painter, usize, Rect, Color32, bool) {
+    move |p, i, r, c, _| {
+        ICONS[i].paint(p, r, c);
+        if badges && matches!(i, 1 | 3) {
+            let at = r.right_top() + vec2(-1., 3.);
+            p.circle_filled(
+                at,
+                if i == 1 { 8. } else { 4. },
+                Color32::from_rgb(255, 46, 46),
+            );
+            if i == 1 {
+                p.text(
+                    at,
+                    Align2::CENTER_CENTER,
+                    "8",
+                    FontId::proportional(10.),
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    fn frame(ctx: &Context, app: &mut Demo, events: Vec<Event>) -> egui::FullOutput {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| app.show(ctx))
+    }
+    fn click(ctx: &Context, app: &mut Demo, pos: Pos2) {
+        frame(ctx, app, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        frame(ctx, app, vec![]);
+    }
+    #[test]
+    fn default_demo_selects_all_five_pages_above_scroll_content() {
+        let ctx = Context::default();
+        let mut app = Demo::new(0, false, false);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        for i in [1, 2, 3, 4, 0] {
+            click(&ctx, &mut app, pos2(67.6 + 71.2 * i as f32, 792.));
+            assert_eq!(app.page, i);
+            let result = frame(&ctx, &mut app, vec![]);
+            let jobs = ctx.tessellate(result.shapes, result.pixels_per_point);
+            let bounds = jobs
+                .iter()
+                .find_map(|j| match &j.primitive {
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == BACKDROP => {
+                        Some(m.calc_bounds())
+                    }
+                    _ => None,
+                })
+                .expect("visible glass material");
+            assert!((bounds.left() - 24.).abs() < 1.);
+            assert!((bounds.bottom() - 819.).abs() < 1.);
+        }
+    }
+    #[test]
+    fn classic_and_docked_modes_remain_interactive() {
+        for floating in [true, false] {
+            let ctx = Context::default();
+            let mut app = Demo::new(0, true, false);
+            app.settings.floating = floating;
+            app.settings.glass = false;
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            click(
+                &ctx,
+                &mut app,
+                pos2(210., if floating { 793. } else { 812. }),
+            );
+            assert_eq!(app.page, 2);
+        }
+    }
+}

@@ -1,17 +1,21 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the input metrics in basic/SearchBar.kt.
 
 //! Single-line text inputs with Miuix surfaces and native egui editing.
 
 use egui::{
-    Align, CursorIcon, Layout, Margin, Rect, Response, RichText, Sense, Stroke, TextEdit, Ui,
-    UiBuilder, Widget, vec2,
+    Align, CursorIcon, FontId, Layout, Margin, Rect, Response, RichText, Sense, Stroke, TextEdit,
+    Ui, UiBuilder, Widget, vec2,
 };
 
+use crate::Symbol;
 use crate::geometry::fill_squircle;
 use crate::motion::spring;
 use crate::theme::Palette;
 
 const HEIGHT: f32 = 44.0;
+const SEARCH_HEIGHT: f32 = 45.0;
 const CLEAR_WIDTH: f32 = 40.0;
 
 /// A single-line Miuix text field backed by a borrowed string.
@@ -59,7 +63,8 @@ impl<'a> TextField<'a> {
         let enabled = ui.is_enabled();
         let available = ui.available_width();
         let width = self.width.unwrap_or(available).min(available).max(0.0);
-        let (id, rect) = ui.allocate_space(vec2(width, HEIGHT));
+        let height = if search { SEARCH_HEIGHT } else { HEIGHT };
+        let (id, rect) = ui.allocate_space(vec2(width, height));
         let edit_id = id.with("edit");
 
         if !enabled {
@@ -69,11 +74,11 @@ impl<'a> TextField<'a> {
         let focused = enabled && ui.memory(|memory| memory.has_focus(edit_id));
         let focus = spring(ui, id.with("focus"), if focused { 1.0 } else { 0.0 }).clamp(0.0, 1.0);
 
-        let radius = if search { HEIGHT * 0.5 } else { 13.0 };
+        let radius = if search { height * 0.5 } else { 13.0 };
         let background = if !enabled {
             palette.disabled
-        } else if search {
-            palette.secondary_variant
+        } else if search && !palette.dark {
+            palette.surface_container_highest
         } else {
             palette.surface
         };
@@ -82,10 +87,12 @@ impl<'a> TextField<'a> {
         } else {
             palette.disabled_text
         };
-        let muted = if enabled {
-            palette.foreground_variant
-        } else {
+        let muted = if !enabled {
             palette.disabled_text
+        } else if search {
+            palette.on_surface_container_high
+        } else {
+            palette.foreground_variant
         };
 
         let painter = ui.painter().with_clip_rect(rect);
@@ -116,10 +123,9 @@ impl<'a> TextField<'a> {
         let mut edit_rect = rect;
 
         if show_lens {
-            let center = rect.left_center() + vec2(20.0, -1.0);
-            let stroke = Stroke::new(1.8_f32, muted);
-            painter.circle_stroke(center, 6.0, stroke);
-            painter.line_segment([center + vec2(4.3, 4.3), center + vec2(8.5, 8.5)], stroke);
+            let center = rect.left_center() + vec2(26.0, 0.0);
+            let lens = Rect::from_center_size(center, vec2(20.0, 20.0));
+            Symbol::Search.paint(&painter, lens, muted);
         }
 
         let clear = if show_clear {
@@ -167,25 +173,27 @@ impl<'a> TextField<'a> {
         }
 
         let margin = Margin {
-            left: if show_lens { 38 } else { 14 },
+            left: if show_lens { 44 } else { 14 },
             right: if show_clear { 0 } else { 14 },
             top: 0,
             bottom: 0,
         };
 
-        let mut response = child.add(
-            TextEdit::singleline(self.text)
-                .id(edit_id)
-                .frame(false)
-                .interactive(enabled)
-                .password(self.password)
-                .hint_text(RichText::new(self.hint).color(muted))
-                .text_color(foreground)
-                .margin(margin)
-                .desired_width(f32::INFINITY)
-                .min_size(vec2(0.0, HEIGHT))
-                .vertical_align(Align::Center),
-        );
+        let mut edit = TextEdit::singleline(self.text)
+            .id(edit_id)
+            .frame(false)
+            .interactive(enabled)
+            .password(self.password)
+            .hint_text(RichText::new(self.hint).color(muted))
+            .text_color(foreground)
+            .margin(margin)
+            .desired_width(f32::INFINITY)
+            .min_size(vec2(0.0, height))
+            .vertical_align(Align::Center);
+        if search {
+            edit = edit.font(FontId::proportional(17.0));
+        }
+        let mut response = child.add(edit);
 
         if let Some(clear) = clear {
             response |= clear;
@@ -276,7 +284,9 @@ mod tests {
                 let search = ui.add_enabled(false, SearchBar::new(&mut query).width(210.0));
 
                 assert_eq!(field.rect.width(), 180.0);
+                assert_eq!(field.rect.height(), 44.0);
                 assert_eq!(search.rect.width(), 210.0);
+                assert_eq!(search.rect.height(), 45.0);
                 assert!(!search.enabled());
                 assert_ne!(field.id, search.id);
             });

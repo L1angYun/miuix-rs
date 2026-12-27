@@ -1,0 +1,80 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of NavController.kt, NavBackStack.kt and NavSettleEasing.kt.
+
+//! Typed destinations. The host owns the stack and the page state.
+pub type NavBackStack<K> = Vec<K>;
+
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct NavController<K> {
+    pub back_stack: NavBackStack<K>,
+}
+impl<K> NavController<K> {
+    pub fn new(root: K) -> Self {
+        Self {
+            back_stack: vec![root],
+        }
+    }
+    pub fn current(&self) -> Option<&K> {
+        self.back_stack.last()
+    }
+    pub fn push(&mut self, key: K) {
+        self.back_stack.push(key);
+    }
+    /// Retains the root even when the predicate never matches.
+    pub fn pop_until(&mut self, mut predicate: impl FnMut(&K) -> bool) {
+        while self.back_stack.len() > 1 && !predicate(self.back_stack.last().unwrap()) {
+            self.back_stack.pop();
+        }
+    }
+    pub fn pop(&mut self) -> bool {
+        self.back_stack.len() > 1 && self.back_stack.pop().is_some()
+    }
+    pub fn replace(&mut self, key: K) {
+        if let Some(current) = self.back_stack.last_mut() {
+            *current = key;
+        } else {
+            self.push(key);
+        }
+    }
+}
+
+pub const NAV_DURATION: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Programmatic 500 ms navigation uses the fixed response 0.8, damping 0.95
+/// underdamped step. The driver snaps to its final target at the deadline.
+pub fn nav_settle(fraction: f32) -> f32 {
+    let t = fraction.clamp(0., 1.) as f64;
+    let omega = std::f64::consts::TAU / 0.8;
+    let rate = -0.95 * omega;
+    let freq = (omega * omega - rate * rate).sqrt();
+    let (sin, cos) = (freq * t).sin_cos();
+    (1. + (rate * t).exp() * (rate / freq * sin - cos)) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pop_retains_root_replace_can_seed_empty_stack() {
+        let mut nav = NavController::default();
+        nav.replace("Home");
+        assert!(!nav.pop());
+        nav.push("Settings");
+        nav.push("Theme");
+        nav.replace("About");
+        nav.pop_until(|k| *k == "Settings");
+        assert_eq!(nav.current(), Some(&"Settings"));
+        nav.pop_until(|_| false);
+        assert_eq!(nav.back_stack, ["Home"]);
+    }
+    #[test]
+    fn upstream_settle_is_monotone_before_snap() {
+        assert_eq!(nav_settle(0.), 0.);
+        assert!((nav_settle(0.2) - 0.48).abs() < 0.01);
+        assert!((nav_settle(1.) - 0.99933).abs() < 0.00001);
+        for i in 1..=100 {
+            assert!(nav_settle(i as f32 / 100.) >= nav_settle((i - 1) as f32 / 100.));
+        }
+    }
+}

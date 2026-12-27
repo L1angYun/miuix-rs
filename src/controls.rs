@@ -46,6 +46,14 @@ fn thumb_scale(ui: &Ui, response: &Response, hovered: bool) -> f32 {
     )
 }
 
+fn selection_fill(colors: &Palette, enabled: bool, tint: f32) -> Color32 {
+    if enabled {
+        colors.unchecked.lerp_to_gamma(colors.checked, tint)
+    } else {
+        colors.disabled.lerp_to_gamma(colors.disabled_primary, tint)
+    }
+}
+
 /// A 49 × 28 switch. Dragging previews the position and commits on release.
 #[must_use = "add the switch to a Ui"]
 pub struct Switch<'a> {
@@ -115,8 +123,14 @@ impl Widget for Switch<'_> {
         let position = preview.unwrap_or_else(|| spring(ui, id, target));
         let tint = unit(spring(ui, response.id.with("switch_tint"), target));
         let scale = thumb_scale(ui, &response, response.hovered());
-        let track = colors.unchecked.lerp_to_gamma(colors.checked, tint);
-        let thumb = colors.on_secondary.lerp_to_gamma(colors.on_primary, tint);
+        let track = selection_fill(&colors, response.enabled(), tint);
+        let thumb = if response.enabled() {
+            colors.on_secondary.lerp_to_gamma(colors.on_primary, tint)
+        } else {
+            colors
+                .disabled_on_secondary
+                .lerp_to_gamma(colors.disabled_on_primary, tint)
+        };
         let center = rect.center() + vec2(direction * (position - 0.5) * TRAVEL, 0.0);
         fill_squircle(ui.painter(), rect, 14.0, track);
         ui.painter().circle_filled(center, 10.0 * scale, thumb);
@@ -208,15 +222,25 @@ fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, radio: bool)
     let opacity = tween("alpha", on, if on { 0.01 } else { 0.15 });
     focus(ui, response, colors.primary);
     let (points, stroke, start, end) = if radio {
+        let color = if response.enabled() {
+            colors.primary
+        } else {
+            colors.disabled_primary
+        };
         let point = |x: f32, y: f32| center + vec2(x - 28.0, y - 28.0) * (size / 56.0);
         (
             [point(10.9, 29.0), point(23.1, 40.8), point(44.0, 16.0)],
-            Stroke::new(size / 8.0, colors.primary.gamma_multiply(opacity)),
+            Stroke::new(size / 8.0, color.gamma_multiply(opacity)),
             0.0,
             trim,
         )
     } else {
-        let bg = colors.unchecked.lerp_to_gamma(colors.checked, trim);
+        let bg = selection_fill(&colors, response.enabled(), trim);
+        let tick = if response.enabled() {
+            colors.on_primary
+        } else {
+            colors.disabled_on_primary
+        };
         ui.painter().circle_filled(center, size / 2.0, bg);
         let t = tween("mixed", mixed, 0.2);
         let point =
@@ -230,7 +254,7 @@ fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, radio: bool)
                 point(10.3 + 1.2 * t, 14.9),
                 point(17.9, 5.1),
             ],
-            Stroke::new(size * 0.09, colors.on_primary.gamma_multiply(opacity)),
+            Stroke::new(size * 0.09, tick.gamma_multiply(opacity)),
             0.1 + 0.086 * extend,
             0.1 + 0.75 * extend - 0.047 * settle,
         )
@@ -500,13 +524,17 @@ impl Widget for Slider<'_> {
             .hover_pos()
             .is_some_and(|pos| track.near(pos, fraction));
         let scale = thumb_scale(ui, &response, over_thumb);
-        let fill = if valid {
-            colors.primary
+        let (background, fill, thumb) = if enabled {
+            (colors.track, colors.primary, colors.on_primary)
         } else {
-            colors.disabled
+            (
+                colors.disabled,
+                colors.disabled_primary_slider,
+                colors.disabled_on_primary,
+            )
         };
         let painter = ui.painter();
-        fill_squircle(painter, rect, 14.0, colors.track);
+        fill_squircle(painter, rect, 14.0, background);
         if dragging {
             fill_squircle(painter, rect, 14.0, Color32::from_black_alpha(11));
         }
@@ -520,15 +548,17 @@ impl Widget for Slider<'_> {
         if self.show_points && self.steps > 0 && (length - 28.0) / intervals as f32 > 8.0 {
             for index in 0..=intervals {
                 let t = index as f32 / intervals as f32;
-                let color = if t <= fraction {
-                    colors.on_primary
+                let color = if !enabled {
+                    thumb.gamma_multiply(if t <= fraction { 0.6 } else { 0.3 })
+                } else if t <= fraction {
+                    colors.on_primary.gamma_multiply(0.48)
                 } else {
-                    colors.foreground_variant
+                    colors.foreground_variant.gamma_multiply(0.48)
                 };
-                painter.circle_filled(track.point(t), 28.0 / 7.5, color.gamma_multiply(0.48));
+                painter.circle_filled(track.point(t), 28.0 / 7.5, color);
             }
         }
-        painter.circle_filled(center, 14.0 * 0.72 * scale, colors.on_primary);
+        painter.circle_filled(center, 14.0 * 0.72 * scale, thumb);
         focus(ui, &response, colors.primary);
         if enabled {
             response.on_hover_cursor(CursorIcon::PointingHand)
@@ -726,6 +756,16 @@ mod tests {
             assert!(!draw(vec![Event::PointerMoved(end)]).changed());
             assert!(draw(vec![button(end, false)]).changed());
             assert!(checked);
+        }
+    }
+
+    #[test]
+    fn selection_track_preserves_disabled_colors_in_both_themes() {
+        for colors in [Palette::LIGHT, Palette::DARK] {
+            assert_eq!(selection_fill(&colors, false, 0.0), colors.disabled);
+            assert_eq!(selection_fill(&colors, false, 1.0), colors.disabled_primary);
+            assert_eq!(selection_fill(&colors, true, 0.0), colors.unchecked);
+            assert_eq!(selection_fill(&colors, true, 1.0), colors.checked);
         }
     }
 

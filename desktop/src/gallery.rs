@@ -50,6 +50,7 @@ enum Popup {
 }
 
 pub struct Gallery {
+    pub demo: Option<crate::demo::Demo>,
     pub page: usize,
     settings: Settings,
     popup: Option<Popup>,
@@ -59,6 +60,7 @@ pub struct Gallery {
     checked: [bool; 3],
     choice: usize,
     progress: f32,
+    bars: crate::bars::Bars,
     dest: usize,
     depth: usize,
     count: u32,
@@ -66,6 +68,7 @@ pub struct Gallery {
 
 fn fonts(ctx: &Context) {
     let paths = [
+        "C:/Windows/Fonts/MiSans-Medium.ttf",
         "C:/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/simhei.ttf",
         "/System/Library/Fonts/PingFang.ttc",
@@ -75,15 +78,21 @@ fn fonts(ctx: &Context) {
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ];
     if let Some(bytes) = std::env::var_os("MIUIX_FONT")
-        .and_then(|p| std::fs::read(p).ok())
-        .or_else(|| paths.iter().find_map(|p| std::fs::read(p).ok()))
+        .map(std::path::PathBuf::from)
+        .into_iter()
+        .chain(paths.into_iter().map(std::path::PathBuf::from))
+        .find_map(|p| std::fs::read(p).ok())
     {
         let mut fonts = FontDefinitions::default();
-        fonts
-            .font_data
-            .insert("CJK".into(), FontData::from_owned(bytes).into());
+        let data = FontData::from_owned(bytes);
+        fonts.font_data.insert("CJK".into(), data.into());
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push("CJK".into());
+            let stack = fonts.families.entry(family.clone()).or_default();
+            if family == FontFamily::Proportional {
+                stack.insert(0, "CJK".into());
+            } else {
+                stack.push("CJK".into());
+            }
         }
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/seguisym.ttf") {
             fonts
@@ -94,6 +103,15 @@ fn fonts(ctx: &Context) {
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .push("Symbols".into());
+        }
+        if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Demibold.ttf") {
+            fonts
+                .font_data
+                .insert("MiSans-Demibold".into(), FontData::from_owned(bytes).into());
+            fonts.families.insert(
+                FontFamily::Name("Miuix Subtitle".into()),
+                vec!["MiSans-Demibold".into(), "CJK".into()],
+            );
         }
         ctx.set_fonts(fonts);
     }
@@ -118,6 +136,7 @@ impl Gallery {
     pub fn new(ctx: &Context, dark: bool) -> Self {
         fonts(ctx);
         let s = Self {
+            demo: None,
             page: 0,
             settings: Settings {
                 dark,
@@ -130,6 +149,7 @@ impl Gallery {
             checked: [true, false, true],
             choice: 0,
             progress: 0.60,
+            bars: Default::default(),
             dest: 0,
             depth: 3,
             count: 3,
@@ -161,8 +181,26 @@ impl Gallery {
     }
 
     pub fn show(&mut self, ctx: &Context) {
+        if let Some(demo) = self.demo.as_mut() {
+            return demo.show(ctx);
+        }
         let old = self.settings;
         let narrow = ctx.screen_rect().width() < 790.;
+        if narrow {
+            egui::TopBottomPanel::bottom("app-nav")
+                .frame(Frame::NONE.fill(ctx.style().visuals.panel_fill))
+                .exact_height(75.)
+                .show(ctx, |ui| {
+                    ui.add(
+                        GlassNavigationBar::new(&mut self.page, &TABS)
+                            .backdrop(Palette::of(ui).page_surface)
+                            .icon_painter(|p, i, r, c, _| {
+                                [Symbol::Wallpaper, Symbol::Custom, Symbol::VerticalSplit][i]
+                                    .paint(p, r, c)
+                            }),
+                    );
+                });
+        }
         let margin = if narrow { 18 } else { 38 };
         egui::CentralPanel::default()
             .frame(
@@ -187,16 +225,20 @@ impl Gallery {
                         });
                     }
                 });
-                if narrow {
-                    ui.add_space(16.);
-                    ui.add(TabRow::new(&mut self.page, &TABS));
-                }
+
                 ui.add_space(if narrow { 20. } else { 30. });
                 egui::ScrollArea::vertical()
                     .id_salt(("page", self.page))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.x = 24.;
+                        if self.page == 2 {
+                            let pad = ((ui.available_width() - 632.) / 2.).max(0.) as i8;
+                            Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(pad, 0))
+                                .show(ui, |ui| self.bars.show(ui));
+                            ui.add_space(26.);
+                        }
                         if narrow {
                             self.column(ui, 0);
                             ui.add_space(24.);
@@ -377,29 +419,41 @@ impl Gallery {
     }
 
     fn nav(&mut self, ui: &mut Ui) {
-        title(ui, "导航栏");
-        let labels = ["相册", "收藏", "最近"];
-        let icons = ["▤", "♡", "◷"];
-        Card::new().padding(14).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(NavigationRail::new(&mut self.dest, &labels).icons(&icons));
-                ui.vertical_centered(|ui| {
-                    ui.add_space(72.);
-                    ui.label(
-                        RichText::new(icons[self.dest])
-                            .size(40.)
-                            .color(Palette::of(ui).primary),
-                    );
-                    ui.label(RichText::new(labels[self.dest]).size(17.));
-                });
+        title(ui, "玻璃导航栏");
+        let labels = ["Home", "Icon", "Color", "TextStyle", "Settings"];
+        let icons = [
+            Symbol::HomeScreen,
+            Symbol::Photos,
+            Symbol::DecorationMaintenance,
+            Symbol::Book,
+            Symbol::AppSettings,
+        ];
+        Card::new().show(ui, |ui| {
+            ui.add_space(20.);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(labels[self.dest]).size(21.));
             });
-            ui.add_space(12.);
-            ui.add(Divider);
-            ui.add_space(8.);
-            ui.add(NavigationBar::new(&mut self.dest, &labels).icons(&icons));
+            ui.add_space(20.);
+            ui.add(
+                GlassNavigationBar::new(&mut self.dest, &labels)
+                    .backdrop(Palette::of(ui).surface)
+                    .icon_painter(|p, i, r, c, _| icons[i].paint(p, r, c)),
+            );
         });
+        ui.add_space(18.);
+        title(ui, "侧边导航");
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 444.),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    NavigationRail::new(&mut self.dest, &labels)
+                        .icon_painter(|p, i, r, c, _| icons[i].paint(p, r, c)),
+                );
+                ui.label(RichText::new(labels[self.dest]).size(22.));
+            },
+        );
     }
-
     fn actions(&mut self, ui: &mut Ui) {
         title(ui, "路径与操作");
         Card::new().padding(18).show(ui, |ui| {

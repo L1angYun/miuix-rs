@@ -16,15 +16,26 @@ pub struct Palette {
     pub surface_container: Color32,
     pub on_surface_container: Color32,
     pub surface_container_high: Color32,
+    pub on_surface_container_high: Color32,
+    pub surface_container_highest: Color32,
     pub on_background: Color32,
+    pub on_background_variant: Color32,
     pub on_surface: Color32,
     pub secondary: Color32,
     pub secondary_variant: Color32,
     pub on_secondary: Color32,
+    pub on_secondary_variant: Color32,
     pub outline: Color32,
     pub divider: Color32,
     pub disabled: Color32,
     pub disabled_text: Color32,
+    pub disabled_primary: Color32,
+    pub disabled_on_primary: Color32,
+    pub disabled_on_primary_button: Color32,
+    pub disabled_primary_slider: Color32,
+    pub disabled_on_secondary: Color32,
+    pub disabled_secondary_variant: Color32,
+    pub disabled_on_secondary_variant: Color32,
     pub track: Color32,
     pub checked: Color32,
     pub unchecked: Color32,
@@ -41,8 +52,11 @@ impl Palette {
         page_surface: rgb(0xf7f7f7),
         surface_container: Color32::WHITE,
         on_background: Color32::BLACK,
+        on_background_variant: rgb(0x8c93b0),
         on_surface_container: Color32::BLACK,
         surface_container_high: rgb(0xf0f0f0),
+        on_surface_container_high: rgb(0xa2a2a2),
+        surface_container_highest: rgb(0xe8e8e8),
         primary: rgb(0x3482ff),
         on_primary: Color32::WHITE,
         background: rgb(0xf7f7f7),
@@ -51,10 +65,18 @@ impl Palette {
         secondary: rgb(0xe6e6e6),
         secondary_variant: rgb(0xf0f0f0),
         on_secondary: Color32::WHITE,
+        on_secondary_variant: rgb(0x303030),
         outline: rgb(0xd9d9d9),
         divider: rgb(0xe0e0e0),
         disabled: rgb(0xf0f0f0),
         disabled_text: rgb(0xb2b2b2),
+        disabled_primary: rgb(0xc2d9ff),
+        disabled_on_primary: rgb(0xf3f8ff),
+        disabled_on_primary_button: Color32::WHITE,
+        disabled_primary_slider: rgb(0xb8cff5),
+        disabled_on_secondary: rgb(0xfcfcfc),
+        disabled_secondary_variant: rgb(0xf2f2f2),
+        disabled_on_secondary_variant: rgb(0xb2b2b2),
         track: rgb(0xf0f0f0),
         checked: rgb(0x3482ff),
         unchecked: rgb(0xe6e6e6),
@@ -66,8 +88,11 @@ impl Palette {
         page_surface: Color32::BLACK,
         surface_container: rgb(0x242424),
         on_background: Color32::from_rgba_premultiplied(230, 230, 230, 230),
+        on_background_variant: rgb(0x787e96),
         on_surface_container: Color32::from_rgba_premultiplied(230, 230, 230, 230),
         surface_container_high: rgb(0x292929),
+        on_surface_container_high: rgb(0x666666),
+        surface_container_highest: rgb(0x2d2d2d),
         primary: rgb(0x277af7),
         on_primary: Color32::WHITE,
         background: Color32::BLACK,
@@ -76,10 +101,18 @@ impl Palette {
         secondary: rgb(0x505050),
         secondary_variant: rgb(0x434343),
         on_secondary: Color32::WHITE,
+        on_secondary_variant: rgb(0xd9d9d9),
         outline: rgb(0x404040),
         divider: rgb(0x393939),
         disabled: rgb(0x3f3f3f),
         disabled_text: rgb(0x797979),
+        disabled_primary: rgb(0x253e64),
+        disabled_on_primary: rgb(0x677993),
+        disabled_on_primary_button: rgb(0x677893),
+        disabled_primary_slider: rgb(0x44587c),
+        disabled_on_secondary: rgb(0x797979),
+        disabled_secondary_variant: rgb(0x404040),
+        disabled_on_secondary_variant: rgb(0x707170),
         track: rgb(0x434343),
         checked: rgb(0x277af7),
         unchecked: rgb(0x505050),
@@ -101,6 +134,8 @@ impl Palette {
             Visuals::light()
         };
         v.override_text_color = Some(self.on_surface);
+        // The palette already provides the final colors for disabled controls.
+        v.disabled_alpha = 1.0;
         v.panel_fill = self.background;
         v.window_fill = self.surface;
         v.extreme_bg_color = self.secondary_variant;
@@ -132,6 +167,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 assert_eq!(Palette::of(ui), custom);
                 assert_eq!(Palette::of(ui).checked, Color32::RED);
+                assert_eq!(ui.visuals().disabled_alpha(), 1.0);
                 ui.visuals_mut().dark_mode = true;
                 assert_eq!(Palette::of(ui), Palette::DARK);
             });
