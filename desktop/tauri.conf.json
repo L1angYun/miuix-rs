@@ -1,0 +1,11 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Miuix",
+  "version": "0.1.0",
+  "identifier": "io.github.l1angyun.miuix",
+  "app": { "windows": [] },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png", "icons/icon.ico"]
+  }
+}

@@ -1,0 +1,969 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the UI metrics and interactions from compose-miuix-ui/miuix.
+
+//! Miuix buttons, grouped settings, segmented tabs, and modal dialogs.
+
+use std::time::Duration;
+
+use egui::{
+    Align, Align2, Color32, Context, CursorIcon, EventFilter, FontId, Frame, Id, InnerResponse,
+    Key, Layout, Modal, ModalResponse, Modifiers, Rect, Response, RichText, Sense, Shape, Stroke,
+    Ui, UiBuilder, Widget, WidgetInfo, WidgetType,
+    text::{LayoutJob, TextWrapping},
+    vec2,
+};
+
+use crate::{
+    geometry::{fill_squircle, squircle_points, squircle_shape},
+    motion::spring,
+    theme::Palette,
+};
+
+fn width_or(requested: Option<f32>, fallback: f32) -> f32 {
+    requested
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or(fallback)
+}
+
+// A truncating single line for narrow windows. Keep the full title available on hover.
+fn line(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32, anchor: Align2) -> bool {
+    if rect.width() <= 0.0 {
+        return true;
+    }
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap = TextWrapping::truncate_at_width(rect.width());
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    let pos = anchor.align_size_within_rect(galley.size(), rect).min;
+    ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+    elided
+}
+
+// Press, hover and focus are cumulative, as in MiuixIndication.
+fn feedback(ui: &Ui, response: &Response) -> Color32 {
+    let dark = ui.visuals().dark_mode;
+    let mut target = 0.0;
+    if response.enabled() {
+        if response.hovered() {
+            target += if dark { 0.06 } else { 0.08 };
+        }
+        if response.has_focus() {
+            target += if dark { 0.12 } else { 0.08 };
+        }
+        if response.is_pointer_button_down_on() || response.clicked() {
+            target += if dark { 36.0 / 255.0 } else { 20.0 / 255.0 };
+        }
+    }
+    let alpha = spring(ui, response.id.with("indication"), target).clamp(0.0, 1.0);
+    let alpha = (alpha * 255.0).round() as u8;
+    if dark {
+        Color32::from_white_alpha(alpha)
+    } else {
+        Color32::from_black_alpha(alpha)
+    }
+}
+
+fn paint_feedback(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
+    let tint = feedback(ui, response);
+    if tint.a() > 0 {
+        fill_squircle(ui.painter(), rect, radius, tint);
+    }
+}
+
+fn outline(ui: &Ui, rect: Rect, radius: f32, stroke: Stroke) {
+    let points = squircle_points(rect, radius);
+    if points.len() >= 3 {
+        ui.painter().add(Shape::closed_line(points, stroke));
+    }
+}
+
+fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
+    if response.enabled() && response.has_focus() {
+        outline(
+            ui,
+            rect.expand(2.75),
+            radius + 2.75,
+            Stroke::new(1.5_f32, Palette::of(ui).primary),
+        );
+    }
+}
+
+/// A regular or primary text action. Use `ui.add_enabled(false, ...)` to disable it.
+#[must_use = "add this button with ui.add(...)"]
+pub struct Button<'a> {
+    label: &'a str,
+    primary: bool,
+    width: Option<f32>,
+}
+
+impl<'a> Button<'a> {
+    pub fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            primary: false,
+            width: None,
+        }
+    }
+
+    pub fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+
+    /// Requests a fixed width in logical points, including the side padding.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+}
+
+impl Widget for Button<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let p = Palette::of(ui);
+        let (bg, fg) = match (ui.is_enabled(), self.primary) {
+            (false, _) => (p.disabled, p.disabled_text),
+            (true, true) => (p.primary, p.on_primary),
+            (true, false) => (p.secondary_variant, p.on_surface),
+        };
+        let galley =
+            ui.painter()
+                .layout_no_wrap(self.label.to_owned(), FontId::proportional(17.0), fg);
+        let natural_width = (galley.size().x + 32.0).max(58.0);
+        let width = width_or(self.width, natural_width).min(ui.available_width().max(1.0));
+        let height = (galley.size().y + 26.0).max(40.0);
+        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
+        });
+        if ui.is_rect_visible(rect) {
+            fill_squircle(ui.painter(), rect, 16.0, bg);
+            paint_feedback(ui, &response, rect, 16.0);
+            focus_ring(ui, &response, rect, 16.0);
+            if galley.size().x <= width - 8.0 {
+                let pos = rect.center() - galley.size() * 0.5;
+                ui.painter().galley(pos, galley, fg);
+            } else if line(
+                ui,
+                rect.shrink2(vec2(4.0, 0.0)),
+                self.label,
+                17.0,
+                fg,
+                Align2::CENTER_CENTER,
+            ) {
+                response = response.on_hover_text(self.label);
+            }
+        }
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    }
+}
+
+/// Full-width surface for grouping rows. Its default inner padding and row spacing are zero.
+#[derive(Clone, Copy, Default)]
+pub struct Card {
+    padding: i8,
+}
+
+impl Card {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn padding(mut self, padding: i8) -> Self {
+        self.padding = padding.max(0);
+        self
+    }
+
+    pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+        let bg = ui.painter().add(Shape::Noop);
+        let result = Frame::NONE.inner_margin(self.padding).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            content(ui)
+        });
+        ui.painter().set(
+            bg,
+            squircle_shape(result.response.rect, 16.0, Palette::of(ui).surface),
+        );
+        result
+    }
+}
+
+/// A horizontal 0.75-point divider. Use `ui.add(Divider)` between rows.
+#[derive(Clone, Copy, Default)]
+pub struct Divider;
+
+impl Widget for Divider {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 0.75), Sense::hover());
+        ui.painter().hline(
+            rect.x_range(),
+            rect.center().y,
+            Stroke::new(0.75_f32, Palette::of(ui).divider),
+        );
+        response
+    }
+}
+
+/// Section caption for a settings group, with Miuix's standard 28 × 8 inset.
+#[must_use = "add the title with ui.add(...)"]
+pub struct SmallTitle<'a>(&'a str);
+
+impl<'a> SmallTitle<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Self(text)
+    }
+}
+
+impl Widget for SmallTitle<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let p = Palette::of(ui);
+        let inset = 28.0_f32.min(ui.available_width() * 0.25) as i8;
+        Frame::NONE
+            .inner_margin(egui::Margin::symmetric(inset, 8))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(self.0)
+                        .size(14.0)
+                        .strong()
+                        .color(p.foreground_variant),
+                );
+            })
+            .response
+    }
+}
+
+/// Notification dot or short text badge. Place it inline with `ui.add()`
+/// or overlay a widget without changing its layout using [`Self::paint_on`].
+#[derive(Clone, Copy)]
+pub struct Badge<'a>(Option<&'a str>);
+
+impl<'a> Badge<'a> {
+    pub fn dot() -> Self {
+        Self(None)
+    }
+
+    pub fn new(text: &'a str) -> Self {
+        Self(Some(text))
+    }
+
+    fn size(self, ui: &Ui) -> egui::Vec2 {
+        match self.0 {
+            None => egui::Vec2::splat(6.0),
+            Some(text) => {
+                let galley = ui.painter().layout_no_wrap(
+                    text.to_owned(),
+                    FontId::proportional(11.0),
+                    Color32::WHITE,
+                );
+                vec2((galley.size().x + 8.0).max(16.0), 16.0)
+            }
+        }
+    }
+
+    fn paint(self, ui: &Ui, rect: Rect) {
+        let color = if ui.visuals().dark_mode {
+            Color32::from_rgb(0xf1, 0x25, 0x22)
+        } else {
+            Color32::from_rgb(0xe9, 0x46, 0x34)
+        };
+        fill_squircle(ui.painter(), rect, rect.height() * 0.5, color);
+        if let Some(text) = self.0 {
+            line(ui, rect, text, 11.0, Color32::WHITE, Align2::CENTER_CENTER);
+        }
+    }
+
+    /// Paint a badge on the upper-right corner of `anchor` without capturing any clicks.
+    pub fn paint_on(self, ui: &Ui, anchor: Rect) -> Rect {
+        let size = self.size(ui);
+        let offset = if self.0.is_some() {
+            vec2(12.0, 14.0)
+        } else {
+            vec2(6.0, 6.0)
+        };
+        let mut origin = anchor.right_top() - vec2(offset.x, size.y - offset.y);
+        origin.x = origin.x.min(ui.clip_rect().right() - size.x);
+        origin.y = origin.y.max(ui.clip_rect().top());
+        let rect = Rect::from_min_size(origin, size);
+        self.paint(ui, rect);
+        rect
+    }
+}
+
+impl Widget for Badge<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let (rect, response) = ui.allocate_exact_size(self.size(ui), Sense::hover());
+        self.paint(ui, rect);
+        response
+    }
+}
+
+/// A settings row with an optional summary and a right-aligned trailing widget.
+pub struct Preference<'a> {
+    title: &'a str,
+    summary: Option<&'a str>,
+    clickable: bool,
+}
+
+impl<'a> Preference<'a> {
+    pub fn new(title: &'a str) -> Self {
+        Self {
+            title,
+            summary: None,
+            clickable: false,
+        }
+    }
+
+    pub fn summary(mut self, summary: &'a str) -> Self {
+        self.summary = Some(summary);
+        self
+    }
+
+    /// Enables clicks on the rest of the row without intercepting the trailing control.
+    /// Check `result.response.clicked()` for row clicks and `result.inner` for control events.
+    pub fn clickable(mut self) -> Self {
+        self.clickable = true;
+        self
+    }
+
+    /// The content closure lays out trailing widgets from right to left.
+    pub fn show<R>(self, ui: &mut Ui, trailing: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+        let sense = if self.clickable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let p = Palette::of(ui);
+        let bg = ui.painter().add(Shape::Noop);
+        let mut truncated = false;
+        let builder = UiBuilder::new()
+            .sense(sense)
+            .layout(Layout::top_down(Align::Min));
+        let mut result = ui.scope_builder(builder, |ui| {
+            let height = if self.summary.is_some() { 76.0 } else { 56.0 };
+            let width = ui.available_width();
+            ui.set_min_size(vec2(width, height));
+            let row = ui.min_rect().shrink2(vec2(16.0_f32.min(width * 0.2), 0.0));
+            // Leave at least 40% of the inner width to the title, plus an 8-point gap.
+            let mut end = row;
+            end.min.x = row.right() - (row.width() - 8.0).max(0.0) * 0.6;
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(end)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            child.shrink_clip_rect(end);
+            let inner = trailing(&mut child);
+            let mut text = row;
+            if child.min_rect().width() > 0.0 {
+                text.max.x = child.min_rect().left().max(end.left()) - 8.0;
+            }
+            let title_color = if ui.is_enabled() {
+                p.on_surface
+            } else {
+                p.disabled_text
+            };
+            if let Some(summary) = self.summary {
+                let mut subtitle = text;
+                subtitle.min.y = row.center().y + 2.0;
+                subtitle.max.y = subtitle.min.y + 20.0;
+                text.max.y = subtitle.top();
+                text.min.y = text.max.y - 24.0;
+                let muted = if ui.is_enabled() {
+                    p.foreground_variant
+                } else {
+                    p.disabled_text
+                };
+                truncated |= line(ui, subtitle, summary, 14.0, muted, Align2::LEFT_CENTER);
+            }
+            truncated |= line(ui, text, self.title, 17.0, title_color, Align2::LEFT_CENTER);
+            inner
+        });
+        if self.clickable {
+            let response = &result.response;
+            response.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.title)
+            });
+            let tint = feedback(ui, response);
+            if tint.a() > 0 {
+                ui.painter()
+                    .set(bg, squircle_shape(response.rect, 16.0, tint));
+            }
+            focus_ring(ui, response, response.rect.shrink(4.0), 12.0);
+            result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        if truncated {
+            result.response = result.response.on_hover_ui(|ui| {
+                ui.label(self.title);
+                if let Some(summary) = self.summary {
+                    ui.label(summary);
+                }
+            });
+        }
+        result
+    }
+}
+
+/// Equal-width segmented tabs with a moving selection indicator.
+#[must_use = "add these tabs with ui.add(...)"]
+pub struct TabRow<'a> {
+    selected: &'a mut usize,
+    labels: &'a [&'a str],
+    width: Option<f32>,
+    contour: bool,
+}
+
+impl<'a> TabRow<'a> {
+    pub fn new(selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
+        Self {
+            selected,
+            labels,
+            width: None,
+            contour: true,
+        }
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// Uses the larger, unframed tab style.
+    pub fn plain(mut self) -> Self {
+        self.contour = false;
+        self
+    }
+}
+
+fn tab_key(ui: &Ui, tab: &Response, index: usize, count: usize) -> Option<usize> {
+    if !tab.enabled() || !tab.has_focus() {
+        return None;
+    }
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            tab.id,
+            EventFilter {
+                horizontal_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    ui.input_mut(|i| {
+        if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+            Some((index + count - 1) % count)
+        } else if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
+            Some((index + 1) % count)
+        } else if i.consume_key(Modifiers::NONE, Key::Home) {
+            Some(0)
+        } else if i.consume_key(Modifiers::NONE, Key::End) {
+            Some(count - 1)
+        } else {
+            None
+        }
+    })
+}
+
+impl Widget for TabRow<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let count = self.labels.len();
+        if count == 0 {
+            return ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
+        }
+        let p = Palette::of(ui);
+        let width = width_or(self.width, ui.available_width())
+            .min(ui.available_width())
+            .max(1.0);
+        let (height, inset, gap, radius, font) = if self.contour {
+            (45.0, 5.0_f32.min(width * 0.1), 5.0_f32, 8.0, 14.0)
+        } else {
+            (42.0, 0.0, 9.0_f32, 12.0, 16.0)
+        };
+        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let id = response.id;
+        let inner = rect.shrink(inset);
+        let gap = gap.min(inner.width() / (2.0 * count as f32));
+        let stride = (inner.width() + gap) / count as f32;
+        let segment = |idx: f32| {
+            Rect::from_min_size(
+                inner.min + vec2(stride * idx, 0.0),
+                vec2(stride - gap, inner.height()),
+            )
+        };
+        let mut tabs = Vec::with_capacity(count);
+        let previous = *self.selected;
+        for index in 0..count {
+            let tab = ui.interact(segment(index as f32), id.with(index), Sense::click());
+            if tab.clicked() {
+                *self.selected = index;
+            } else if let Some(next) = tab_key(ui, &tab, index, count) {
+                *self.selected = next;
+                ui.memory_mut(|m| m.request_focus(id.with(next)));
+            }
+            tabs.push(tab);
+        }
+        if previous != *self.selected {
+            response.mark_changed();
+        }
+        if self.contour {
+            fill_squircle(ui.painter(), rect, radius + inset, p.secondary_variant);
+        }
+        if *self.selected < count {
+            let position = spring(ui, id.with("selection"), *self.selected as f32)
+                .clamp(0.0, (count - 1) as f32);
+            fill_squircle(ui.painter(), segment(position), radius, p.surface);
+        }
+        for (index, (mut tab, &label)) in tabs.into_iter().zip(self.labels).enumerate() {
+            let selected = index == *self.selected;
+            tab.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, tab.enabled(), selected, label)
+            });
+            let color = if !tab.enabled() {
+                p.disabled_text
+            } else if selected {
+                p.on_surface
+            } else {
+                p.foreground_variant
+            };
+            if !self.contour && !selected {
+                outline(
+                    ui,
+                    tab.rect.shrink(0.5),
+                    radius,
+                    Stroke::new(1.0_f32, p.outline),
+                );
+            }
+            paint_feedback(ui, &tab, tab.rect, radius);
+            focus_ring(ui, &tab, tab.rect, radius);
+            if line(
+                ui,
+                tab.rect.shrink2(vec2(3.0, 0.0)),
+                label,
+                font,
+                color,
+                Align2::CENTER_CENTER,
+            ) {
+                tab = tab.on_hover_text(label);
+            }
+            response |= tab.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        response
+    }
+}
+
+/// Centered modal with a dimmed backdrop and caller-owned open state.
+///
+/// Call `ui.close()` in a button handler, then use `response.should_close()`
+/// to handle that action, Escape, and clicks outside the panel.
+pub struct Dialog<'a> {
+    title: &'a str,
+    id: Id,
+}
+
+impl<'a> Dialog<'a> {
+    pub fn new(title: &'a str) -> Self {
+        Self {
+            title,
+            id: Id::new(("miuix_dialog", title)),
+        }
+    }
+
+    /// Supply a stable ID for dynamic titles or multiple instances with identical titles.
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = id;
+        self
+    }
+
+    pub fn show<R>(self, ctx: &Context, content: impl FnOnce(&mut Ui) -> R) -> ModalResponse<R> {
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 24.0).clamp(1.0, 420.0);
+        let margin = 24.0_f32.min(width / 4.0) as i8;
+        let max_height = (screen.height() - 24.0 - 2.0 * f32::from(margin)).max(1.0);
+        Modal::new(self.id)
+            .frame(Frame::NONE)
+            .backdrop_color(Color32::from_black_alpha(100))
+            .show(ctx, |ui| {
+                let p = Palette::of(ui);
+                ui.set_width(width);
+                let bg = ui.painter().add(Shape::Noop);
+                let body = Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(self.title)
+                                        .size(18.0)
+                                        .strong()
+                                        .color(p.on_surface),
+                                );
+                            });
+                            ui.add_space(12.0);
+                            content(ui)
+                        })
+                        .inner
+                });
+                ui.painter()
+                    .set(bg, squircle_shape(body.response.rect, 32.0, p.surface));
+                body.inner
+            })
+    }
+}
+
+/// Per-frame result of [`Snackbar::show`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnackbarResponse {
+    /// True on the frame the action was triggered, before the exit fade.
+    pub action_clicked: bool,
+    /// Once true, the application can drop the snackbar.
+    pub finished: bool,
+}
+
+/// A transient message fixed above the bottom of the viewport.
+///
+/// Store the value in the app and call [`Self::show`] each frame until
+/// [`SnackbarResponse::finished`]. The default timeout is four seconds.
+pub struct Snackbar {
+    message: String,
+    action: Option<String>,
+    duration: Duration,
+    start: Option<f64>,
+    exit: Option<(f64, f32)>,
+    id: Id,
+}
+
+impl Snackbar {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            action: None,
+            duration: Duration::from_secs(4),
+            start: None,
+            exit: None,
+            id: Id::new("miuix_snackbar"),
+        }
+    }
+
+    pub fn action(mut self, label: impl Into<String>) -> Self {
+        self.action = Some(label.into());
+        self
+    }
+
+    pub fn duration(mut self, duration: Duration) -> Self {
+        self.duration = duration;
+        self
+    }
+
+    pub fn id(mut self, id: Id) -> Self {
+        self.id = id;
+        self
+    }
+
+    pub fn show(&mut self, ctx: &Context) -> SnackbarResponse {
+        let now = ctx.input(|i| i.time);
+        let start = *self.start.get_or_insert(now);
+        let duration = self.duration.as_secs_f64();
+        let fade = if ctx.style().animation_time > 0.0 {
+            duration.min(0.15)
+        } else {
+            0.0
+        };
+        let (end, exit_alpha) = self.exit.unwrap_or((start + duration, 1.0));
+        if now >= end + fade {
+            return SnackbarResponse {
+                action_clicked: false,
+                finished: true,
+            };
+        }
+        let opacity = if now >= end {
+            exit_alpha * (1.0 - (now - end) / fade) as f32
+        } else if now < start + fade {
+            ((now - start) / fade) as f32
+        } else {
+            1.0
+        };
+        let clicked = egui::Area::new(self.id)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fade_in(false)
+            .sense(Sense::hover())
+            .show(ctx, |ui| {
+                ui.multiply_opacity(opacity.clamp(0.0, 1.0));
+                self.paint(ui, now < end)
+            })
+            .inner;
+        if clicked {
+            self.exit = Some((now, opacity));
+        }
+        // Wake for the fade, but let an idle native app sleep during the hold.
+        if clicked || now < start + fade || now >= end {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after_secs((end - now) as f32);
+        }
+        SnackbarResponse {
+            action_clicked: clicked,
+            finished: clicked && fade == 0.0,
+        }
+    }
+
+    fn paint(&self, ui: &mut Ui, active: bool) -> bool {
+        let p = Palette::of(ui);
+        let width = (ui.ctx().screen_rect().width() - 24.0).clamp(1.0, 560.0);
+        let inset = 12.0_f32.min(width * 0.08);
+        let available = width - 2.0 * inset;
+        let action_width = self.action.as_ref().map_or(0.0, |label| {
+            let galley = ui.painter().layout_no_wrap(
+                label.clone(),
+                FontId::proportional(15.0),
+                p.on_primary,
+            );
+            (galley.size().x + 24.0).max(26.0).min(available * 0.45)
+        });
+        let gap = if self.action.is_some() { inset } else { 0.0 };
+        let message = ui.painter().layout(
+            self.message.clone(),
+            FontId::proportional(14.0),
+            p.secondary_variant,
+            (available - action_width - gap).max(1.0),
+        );
+        let height = message
+            .size()
+            .y
+            .max(if self.action.is_some() { 26.0 } else { 24.0 })
+            + 24.0;
+        let total = (message.size().x + action_width + gap + inset * 2.0)
+            .max(48.0)
+            .min(width);
+        let (rect, row) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
+        fill_squircle(ui.painter(), rect, 16.0, p.on_surface);
+        let start = rect.left_center() + vec2(inset, -message.size().y / 2.0);
+        ui.painter().galley(start, message, p.secondary_variant);
+        let Some(label) = &self.action else {
+            return false;
+        };
+        let button = Rect::from_center_size(
+            rect.right_center() - vec2(inset + action_width * 0.5, 0.0),
+            vec2(action_width, 26.0),
+        );
+        let sense = if active {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui
+            .interact(button, row.id.with("action"), sense)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, label));
+        fill_squircle(ui.painter(), button, 13.0, p.primary);
+        paint_feedback(ui, &response, button, 13.0);
+        focus_ring(ui, &response, button, 13.0);
+        line(ui, button, label, 15.0, p.on_primary, Align2::CENTER_CENTER);
+        active && response.clicked()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CentralPanel, Event, PointerButton, Pos2, RawInput, pos2};
+
+    fn frame<T>(ctx: &Context, events: Vec<Event>, mut show: impl FnMut(&mut Ui) -> T) -> T {
+        let mut result = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            result = Some(CentralPanel::default().show(ctx, &mut show).inner);
+        });
+        result.unwrap()
+    }
+
+    fn click(pos: Pos2) -> Vec<Event> {
+        let mut events = vec![Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        events
+    }
+
+    fn key(key: Key) -> Vec<Event> {
+        vec![Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn button_honors_click_enter_and_disabled_state() {
+        let ctx = Context::default();
+        let show = |ui: &mut Ui| ui.add(Button::new("Save").primary().width(160.0));
+        let initial = frame(&ctx, vec![], show);
+        assert_eq!(initial.rect.width(), 160.0);
+        assert!(initial.rect.height() >= 40.0);
+        let pos = initial.rect.center();
+        let clicked = frame(&ctx, click(pos), show);
+        assert!(clicked.clicked());
+        clicked.request_focus();
+        assert!(frame(&ctx, key(Key::Enter), show).clicked());
+        let disabled = |ui: &mut Ui| ui.add_enabled(false, Button::new("Save").width(160.0));
+        frame(&ctx, vec![], disabled);
+        assert!(!frame(&ctx, click(pos), disabled).clicked());
+    }
+
+    #[test]
+    fn body_and_trailing_control_have_independent_click_targets() {
+        let ctx = Context::default();
+        let show = |ui: &mut Ui| {
+            Card::new().show(ui, |ui| {
+                let row = Preference::new("Backup")
+                    .summary("Every night")
+                    .clickable()
+                    .show(ui, |ui| ui.add(Button::new("Run")));
+                ui.add(Divider);
+                let second = Preference::new("About").show(ui, |_| {});
+                (row, second.response)
+            })
+        };
+        let card = frame(&ctx, vec![], show);
+        let (row, second) = card.inner;
+        assert_eq!(row.response.rect.height(), 76.0);
+        assert_eq!(second.rect.height(), 56.0);
+        assert!((card.response.rect.height() - 132.75).abs() < 0.1);
+        assert_eq!(row.response.rect.right() - row.inner.rect.right(), 16.0);
+        let action = frame(&ctx, click(row.inner.rect.center()), show).inner.0;
+        assert!(action.inner.clicked());
+        assert!(!action.response.clicked());
+        let body = frame(&ctx, click(row.response.rect.center()), show).inner.0;
+        assert!(body.response.clicked());
+        assert!(!body.inner.clicked());
+    }
+
+    #[test]
+    fn selecting_tabs_reports_only_real_changes_and_arrows_wrap() {
+        let ctx = Context::default();
+        let mut index = 0;
+        let mut render = |events| {
+            let response = frame(&ctx, events, |ui| {
+                ui.add(TabRow::new(&mut index, &["One", "Two", "Three"]).width(300.0))
+            });
+            (response, index)
+        };
+        let first = render(vec![]).0;
+        let pos = first.rect.center();
+        let (selected, value) = render(click(pos));
+        assert!(selected.changed());
+        assert_eq!(value, 1);
+        assert!(!render(click(pos)).0.changed());
+        ctx.memory_mut(|m| m.request_focus(first.id.with(1_usize)));
+        render(vec![]);
+        assert_eq!(render(key(Key::ArrowRight)).1, 2);
+        render(vec![]);
+        assert_eq!(render(key(Key::ArrowRight)).1, 0);
+    }
+
+    #[test]
+    fn tab_row_copes_with_empty_disabled_and_narrow_layouts() {
+        let ctx = Context::default();
+        let mut index = 3;
+        let mut show = |ui: &mut Ui| {
+            let empty = ui.add(TabRow::new(&mut index, &[]));
+            assert!(!empty.changed());
+            let tiny = ui.add(
+                TabRow::new(&mut index, &["First", "Last"])
+                    .plain()
+                    .width(5.0),
+            );
+            assert!(tiny.rect.is_finite());
+            ui.add_enabled(false, TabRow::new(&mut index, &["A", "B"]))
+        };
+        let row = frame(&ctx, vec![], &mut show);
+        let pos = pos2(row.rect.left() + 24.0, row.rect.center().y);
+        assert!(!frame(&ctx, click(pos), show).changed());
+        assert_eq!(index, 3);
+    }
+
+    #[test]
+    fn badges_preserve_the_anchor_layout_and_click_target() {
+        let ctx = Context::default();
+        let show = |ui: &mut Ui| {
+            ui.add(SmallTitle::new("Messages"));
+            let dot = ui.add(Badge::dot());
+            assert_eq!(dot.rect.size(), vec2(6.0, 6.0));
+            let count = ui.add(Badge::new("99+"));
+            assert_eq!(count.rect.height(), 16.0);
+            assert!(count.rect.width() > 16.0);
+            let button = ui.add(Button::new("Inbox"));
+            let cursor = ui.cursor();
+            let badge = Badge::new("7").paint_on(ui, button.rect);
+            assert_eq!(cursor, ui.cursor());
+            (button.clicked(), badge.center())
+        };
+        let (_, pos) = frame(&ctx, vec![], show);
+        assert!(frame(&ctx, click(pos), show).0);
+    }
+
+    #[test]
+    fn snackbar_action_fires_once_before_fading_out() {
+        let ctx = Context::default();
+        let mut bar = Snackbar::new("Saved").action("Undo");
+        let id = bar.id;
+        let mut draw = |events| frame(&ctx, events, |ui| bar.show(ui.ctx()));
+        for _ in 0..12 {
+            assert_eq!(draw(vec![]), SnackbarResponse::default());
+        }
+        let rect = ctx.memory(|m| m.area_rect(id)).unwrap();
+        let pos = rect.right_center() - vec2(24.0, 0.0);
+        let clicked = draw(click(pos));
+        assert!(clicked.action_clicked && !clicked.finished);
+        assert!(!draw(click(pos)).action_clicked);
+        for _ in 0..12 {
+            draw(vec![]);
+        }
+        assert!(draw(vec![]).finished);
+    }
+
+    #[test]
+    fn snackbar_timeout_respects_reduced_motion() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut bar = Snackbar::new("Ready").duration(Duration::from_millis(40));
+        let mut draw = || frame(&ctx, vec![], |ui| bar.show(ui.ctx()));
+        assert!(!draw().finished);
+        assert!(!draw().finished);
+        draw();
+        assert!(draw().finished);
+    }
+
+    #[test]
+    fn modal_sizes_to_desktop_and_closes_on_escape_or_explicit_action() {
+        let ctx = Context::default();
+        let dialog = |ui: &mut Ui| {
+            Dialog::new("Reset").show(ui.ctx(), |ui| {
+                let button = ui.add(Button::new("Cancel"));
+                if button.clicked() {
+                    ui.close();
+                }
+                button.rect
+            })
+        };
+        frame(&ctx, vec![], dialog);
+        let visible = frame(&ctx, vec![], dialog);
+        assert!(!visible.should_close());
+        assert_eq!(visible.response.rect.width(), 420.0);
+        assert!(frame(&ctx, click(visible.inner.center()), dialog).should_close());
+        assert!(frame(&ctx, key(Key::Escape), dialog).should_close());
+    }
+}

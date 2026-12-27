@@ -1,0 +1,13 @@
+miuix-rs
+An independent Rust adaptation of Miuix for Compose Multiplatform.
+Original work copyright 2025-2026, compose-miuix-ui contributors.
+https://github.com/compose-miuix-ui/miuix
+Reference revision 11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06
+
+The theme, controls, motion and geometry have been adapted for Rust and egui.
+This project is not affiliated with Xiaomi or the upstream maintainers.
+
+The Rust port is distributed under GNU GPL version 3 only (see LICENSE).
+The original Miuix source is licensed under Apache License 2.0.
+The original license is included at licenses/Apache-2.0.txt. Changes include
+Rust implementations of rendering, state, interactions, and Tauri integration.

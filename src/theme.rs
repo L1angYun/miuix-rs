@@ -1,0 +1,140 @@
+// Copyright 2025, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//! Miuix light and dark color roles, adapted from theme/Colors.kt.
+//! The page uses the upstream surface color, cards use surfaceVariant.
+
+use egui::{Color32, Context, Id, Ui, Visuals};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub dark: bool,
+    pub primary: Color32,
+    pub on_primary: Color32,
+    pub background: Color32,
+    pub surface: Color32,
+    pub page_surface: Color32,
+    pub surface_container: Color32,
+    pub on_surface_container: Color32,
+    pub surface_container_high: Color32,
+    pub on_background: Color32,
+    pub on_surface: Color32,
+    pub secondary: Color32,
+    pub secondary_variant: Color32,
+    pub on_secondary: Color32,
+    pub outline: Color32,
+    pub divider: Color32,
+    pub disabled: Color32,
+    pub disabled_text: Color32,
+    pub track: Color32,
+    pub checked: Color32,
+    pub unchecked: Color32,
+    pub foreground_variant: Color32,
+}
+
+const fn rgb(value: u32) -> Color32 {
+    Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+impl Palette {
+    pub const LIGHT: Self = Self {
+        dark: false,
+        page_surface: rgb(0xf7f7f7),
+        surface_container: Color32::WHITE,
+        on_background: Color32::BLACK,
+        on_surface_container: Color32::BLACK,
+        surface_container_high: rgb(0xf0f0f0),
+        primary: rgb(0x3482ff),
+        on_primary: Color32::WHITE,
+        background: rgb(0xf7f7f7),
+        surface: Color32::WHITE,
+        on_surface: Color32::BLACK,
+        secondary: rgb(0xe6e6e6),
+        secondary_variant: rgb(0xf0f0f0),
+        on_secondary: Color32::WHITE,
+        outline: rgb(0xd9d9d9),
+        divider: rgb(0xe0e0e0),
+        disabled: rgb(0xf0f0f0),
+        disabled_text: rgb(0xb2b2b2),
+        track: rgb(0xf0f0f0),
+        checked: rgb(0x3482ff),
+        unchecked: rgb(0xe6e6e6),
+        foreground_variant: rgb(0x666666),
+    };
+
+    pub const DARK: Self = Self {
+        dark: true,
+        page_surface: Color32::BLACK,
+        surface_container: rgb(0x242424),
+        on_background: Color32::from_rgba_premultiplied(230, 230, 230, 230),
+        on_surface_container: Color32::from_rgba_premultiplied(230, 230, 230, 230),
+        surface_container_high: rgb(0x292929),
+        primary: rgb(0x277af7),
+        on_primary: Color32::WHITE,
+        background: Color32::BLACK,
+        surface: rgb(0x242424),
+        on_surface: rgb(0xf2f2f2),
+        secondary: rgb(0x505050),
+        secondary_variant: rgb(0x434343),
+        on_secondary: Color32::WHITE,
+        outline: rgb(0x404040),
+        divider: rgb(0x393939),
+        disabled: rgb(0x3f3f3f),
+        disabled_text: rgb(0x797979),
+        track: rgb(0x434343),
+        checked: rgb(0x277af7),
+        unchecked: rgb(0x505050),
+        foreground_variant: rgb(0xa0a0a0),
+    };
+
+    /// Sets the primary action and selected state together.
+    pub fn accent(mut self, color: Color32) -> Self {
+        self.primary = color;
+        self.checked = color;
+        self
+    }
+
+    /// Install once on startup and again when the theme changes.
+    pub fn apply(self, ctx: &Context) {
+        let mut v = if self.dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        };
+        v.override_text_color = Some(self.on_surface);
+        v.panel_fill = self.background;
+        v.window_fill = self.surface;
+        v.extreme_bg_color = self.secondary_variant;
+        v.selection.bg_fill = self.primary.gamma_multiply(0.28);
+        v.hyperlink_color = self.primary;
+        ctx.set_visuals(v);
+        ctx.data_mut(|d| d.insert_temp(Id::new("miuix.palette"), self));
+    }
+
+    /// When no custom palette has been installed, follow egui's local visuals.
+    pub fn of(ui: &Ui) -> Self {
+        let dark = ui.visuals().dark_mode;
+        ui.data(|d| d.get_temp::<Self>(Id::new("miuix.palette")))
+            .filter(|p| p.dark == dark)
+            .unwrap_or(if dark { Self::DARK } else { Self::LIGHT })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_accent_is_scoped_to_the_context() {
+        let ctx = Context::default();
+        let custom = Palette::LIGHT.accent(Color32::RED);
+        custom.apply(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert_eq!(Palette::of(ui), custom);
+                assert_eq!(Palette::of(ui).checked, Color32::RED);
+                ui.visuals_mut().dark_mode = true;
+                assert_eq!(Palette::of(ui), Palette::DARK);
+            });
+        });
+    }
+}
