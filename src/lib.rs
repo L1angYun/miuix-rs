@@ -116,8 +116,8 @@ pub use ranges::*;
 pub use scaffold::*;
 pub use sheets::*;
 pub use surfaces::{
-    Badge, Button, Card, Dialog, Divider, Preference, SmallTitle, Snackbar, SnackbarResponse,
-    TabRow,
+    Badge, Button, Card, Dialog, Divider, Preference, SmallTitle, Snackbar, SnackbarEvent,
+    SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow,
 };
 pub use theme::*;
 pub use toolbar::*;

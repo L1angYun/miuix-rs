@@ -34,7 +34,11 @@ fn texture(ctx: &Context) -> TextureHandle {
 }
 
 pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
-    let tile = Rect::from_center_size(center, Vec2::splat(88. * scale));
+    // Compose sizes the tile and the image in physical pixels before the
+    // scroll animation scales their common graphics layer.
+    let ppp = painter.pixels_per_point();
+    let side = |dp: f32| (dp * ppp).round() * scale / ppp;
+    let tile = Rect::from_center_size(center, Vec2::splat(side(88.)));
     if !painter.is_visible() || painter.opacity() <= 0. || !painter.clip_rect().intersects(tile) {
         return;
     }
@@ -53,7 +57,7 @@ pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
         painter.pixels_per_point().recip(),
         Color32::WHITE,
         handle.id(),
-        |p| pos2(0.5, 0.5) + (p - center) / (74. * scale),
+        |p| pos2(0.5, 0.5) + (p - center) / side(74.),
         &mut mesh,
     );
     painter.add(mesh);

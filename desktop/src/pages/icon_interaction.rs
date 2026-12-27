@@ -131,6 +131,16 @@ fn keyboard_back_clears_results_without_moving_the_grid() {
         settle(&ctx, &mut pages);
         frame(&ctx, &mut pages, vec![Event::Text("Search".into())]);
         frame(&ctx, &mut pages, vec![key(back)]);
+        if back == Key::Escape {
+            // GlassSearchOverlay.kt handles Escape in onPreviewKeyEvent on key up.
+            assert!(pages.searching);
+            assert_eq!(pages.query, "Search");
+            let mut release = key(back);
+            if let Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            frame(&ctx, &mut pages, vec![release]);
+        }
         settle(&ctx, &mut pages);
         assert!(!pages.searching && pages.query.is_empty());
         assert!(pages.pending_icon.is_none() && pages.preview.is_none());

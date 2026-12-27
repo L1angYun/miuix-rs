@@ -55,6 +55,7 @@ struct Scene {
     changed: bool,
     blurred: bool,
     rtl: bool,
+    width: Option<f32>,
     delay: f64,
     events: Vec<egui::output::OutputEvent>,
 }
@@ -81,7 +82,10 @@ impl Scene {
             events,
             time: Some(time),
             focused: !self.blurred,
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(256., 180.))),
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(self.width.unwrap_or(256.), 180.),
+            )),
             ..Default::default()
         };
         let mut passes = 0;
@@ -317,6 +321,7 @@ fn a_discarded_layout_pass_preserves_the_gesture_and_never_replays_release() {
         assert!(scene.render(input(Start, 120.), true).gesture.is_some());
         assert!(scene.activations.is_empty());
         scene.render(input(End, 210.), true);
+        assert!(scene.changed && scene.clicked);
         assert_eq!(scene.selected, 2);
         assert_eq!(scene.activations, [2]);
     }
@@ -538,4 +543,184 @@ fn rendering_a_spring_keeps_subpixel_motion_and_clamps_overshoot() {
         overshot |= edges[1] > state.target[1];
     }
     assert!(overshot);
+}
+
+#[test]
+fn multiple_releases_in_one_frame_keep_order_without_layout_replay() {
+    for input in [mouse, primary] {
+        let mut scene = Scene::default();
+        scene.frame(vec![]);
+        let events = [210., 120., 120., 32.]
+            .into_iter()
+            .flat_map(|x| [input(Start, x), input(End, x)].concat())
+            .collect();
+        scene.render(events, true);
+        assert_eq!(scene.activations, [2, 1, 1, 0]);
+        assert_eq!(scene.selected, 0);
+        scene.frame(vec![]);
+        assert!(!scene.clicked);
+        assert_eq!(scene.activations.len(), 4);
+    }
+}
+
+#[test]
+fn enter_and_space_remain_independent_on_a_focused_tab() {
+    let mut s = Scene::default();
+    s.frame(vec![]);
+    s.focus(1);
+    s.frame(vec![key(Key::Enter, true), key(Key::Space, true)]);
+    assert!(s.activations.is_empty());
+    s.frame(vec![key(Key::Space, false), key(Key::Enter, false)]);
+    assert_eq!(s.activations, [1, 1]);
+    assert_eq!(s.selected, 1);
+}
+
+#[test]
+fn resizing_below_the_capsule_insets_keeps_an_in_flight_release() {
+    for input in [mouse, primary] {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        s.frame(input(Start, 32.));
+        s.width = Some(16.);
+        let state = s.frame(input(End, 210.));
+        assert_eq!(s.activations, [2]);
+        assert!(state.gesture.is_none());
+        s.width = None;
+        s.frame(vec![]);
+        assert_eq!(s.selected, 2);
+    }
+}
+
+#[test]
+fn an_empty_or_zero_width_action_row_clears_the_previous_result() {
+    for count in [0, 3] {
+        let ctx = Context::default();
+        let mut fired = Some(1);
+        let mut selected = 0;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                GlassNavigationBar::new(&mut selected, &["A", "B", "C"][..count])
+                    .horizontal_margin(10000.)
+                    .render(ui, Some(&mut fired));
+            });
+        });
+        assert_eq!(fired, None);
+    }
+}
+
+#[test]
+fn primary_tint_follows_the_installed_scheme_and_an_explicit_override_wins() {
+    use std::cell::Cell;
+    for dark in [false, true] {
+        for dynamic in [false, true] {
+            for explicit in [None, Some(false), Some(true)] {
+                let ctx = Context::default();
+                let theme = if dynamic {
+                    crate::Colors::platform_dynamic(dark)
+                } else {
+                    crate::Colors::fixed(dark)
+                };
+                let palette = theme.apply(&ctx);
+                assert_eq!(crate::Colors::installed_in(&ctx), Some(theme));
+                let ink = Cell::new([Color32::TRANSPARENT; 2]);
+                let mut active = 1;
+                let _ = ctx.run(Default::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let mut bar = GlassNavigationBar::new(&mut active, &["A", "B"])
+                            .icon_painter(|_, i, _, tint, _| {
+                                let mut colors = ink.get();
+                                colors[i] = tint;
+                                ink.set(colors);
+                            });
+                        if let Some(enable) = explicit {
+                            bar = bar.dynamic_color(enable);
+                        }
+                        ui.add(bar);
+                    });
+                });
+                let selected = if explicit.unwrap_or(dynamic) {
+                    palette.primary
+                } else {
+                    palette.on_background
+                };
+                assert_eq!(ink.get(), [palette.on_background, selected]);
+            }
+        }
+    }
+}
+
+#[test]
+fn tonal_material_replaces_the_third_layer_on_a_uniform_backdrop() {
+    let tint = Color32::from_rgb(180, 80, 20);
+    // Black stays black through the first two light passes. The two dark
+    // passes leave 0.4 * 86 in each channel, before source-over tinting.
+    assert_eq!(
+        material(Color32::BLACK, false, Some(tint)),
+        Color32::from_rgb(108, 48, 12)
+    );
+    assert_eq!(
+        material(Color32::BLACK, true, Some(tint)),
+        Color32::from_rgb(122, 62, 26)
+    );
+}
+
+#[test]
+fn repeated_touch_origins_pair_each_echo_with_a_new_contact() {
+    for reverse in [false, true] {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        let mut events = vec![];
+        for (id, end) in [(7, 32.), (9, 210.)] {
+            let mut down = primary(Start, 32.);
+            let mut up = primary(End, end);
+            down[0] = touch((PRIMARY.0, TouchId(id)), Start, 32.);
+            up[0] = touch((PRIMARY.0, TouchId(id)), End, end);
+            if reverse {
+                down.swap(0, 2);
+                up.swap(0, 1);
+            }
+            events.extend(down);
+            events.extend(up);
+        }
+        s.frame(events);
+        assert_eq!(s.activations, [0, 2]);
+        assert_eq!(s.selected, 2);
+    }
+}
+
+#[test]
+fn escape_cancels_only_the_contact_still_held_at_that_instant() {
+    for input in [mouse, primary] {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        let events = [
+            input(Start, 120.),
+            input(End, 120.),
+            input(Start, 200.),
+            vec![key(Key::Escape, true)],
+            input(End, 200.),
+        ]
+        .concat();
+        s.frame(events);
+        assert_eq!(s.activations, [1]);
+        assert_eq!(s.selected, 1);
+    }
+}
+
+#[test]
+fn a_focused_tab_consumes_activation_but_leaves_other_shortcuts_alone() {
+    let mut s = Scene::default();
+    s.frame(vec![]);
+    s.focus(1);
+    s.frame(vec![
+        key(Key::Space, true),
+        key(Key::Space, false),
+        key(Key::F1, true),
+    ]);
+    assert_eq!(s.activations, [1]);
+    s.ctx.input(|i| {
+        assert!(!i.key_pressed(Key::Space));
+        assert!(!i.key_released(Key::Space));
+        assert!(i.key_pressed(Key::F1));
+    });
 }

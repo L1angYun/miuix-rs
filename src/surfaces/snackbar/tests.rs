@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Shape};
+
+#[derive(Default)]
+struct Scene {
+    ctx: Context,
+    host: SnackbarHostState,
+    rows: std::collections::HashMap<Id, Rect>,
+    now: f64,
+    output: FullOutput,
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+impl Scene {
+    fn step(&mut self, dt: f64, events: Vec<Event>) -> Vec<SnackbarEvent> {
+        self.step_in(dt, events, Rect::EVERYTHING)
+    }
+
+    fn step_in(&mut self, dt: f64, events: Vec<Event>, bounds: Rect) -> Vec<SnackbarEvent> {
+        self.now += dt;
+        let mut results = Vec::new();
+        self.output = self.ctx.run(
+            RawInput {
+                time: Some(self.now),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                results.extend(self.host.show_in(ctx, bounds));
+                self.rows.clear();
+                for bar in &self.host.entries {
+                    if let Some(response) = ctx.read_response(bar.id.with("message")) {
+                        self.rows.insert(bar.id, response.rect);
+                    }
+                }
+            },
+        );
+        results
+    }
+
+    fn ready(&mut self) {
+        assert!(self.step(0., vec![]).is_empty());
+        assert!(self.step(0.4, vec![]).is_empty());
+        assert!(self.step(0.02, vec![]).is_empty());
+    }
+
+    fn row(&self, id: Id) -> Rect {
+        self.rows[&id]
+    }
+
+    fn drag(&mut self, id: Id, distance: f32, fast: bool) -> Vec<SnackbarEvent> {
+        let start = self.row(id).center();
+        self.step(0.02, vec![Event::PointerMoved(start), button(start, true)]);
+        let end = start + vec2(distance, 0.);
+        self.step(0.025, vec![Event::PointerMoved(end)]);
+        if !fast {
+            self.step(0.25, vec![Event::PointerMoved(end)]);
+        }
+        self.step(0.015, vec![button(end, false)])
+    }
+}
+
+#[test]
+#[should_panic(expected = "duration must be positive")]
+fn zero_custom_snackbar_duration_is_invalid() {
+    let _ = Snackbar::new("Custom").duration(Duration::ZERO);
+}
+
+#[test]
+fn absent_viewport_defers_the_timer_but_not_explicit_completions() {
+    for animate in [false, true] {
+        let mut s = Scene::default();
+        if !animate {
+            s.ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let timed = s.host.enqueue(Snackbar::new("Timed"));
+        let undo = s.host.enqueue(Snackbar::new("Undo").action("Undo"));
+        assert!(s.step_in(0., vec![], Rect::NOTHING).is_empty());
+        assert!(s.host.perform_action(undo));
+        let outside = Rect::from_min_size(egui::pos2(500., 20.), vec2(100., 80.));
+        assert_eq!(
+            s.step_in(5., vec![], outside),
+            [SnackbarEvent {
+                id: undo,
+                result: SnackbarResult::ActionPerformed,
+            }]
+        );
+        assert!(s.step(5., vec![]).is_empty());
+        assert!(s.step(3.99, vec![]).is_empty());
+        assert_eq!(s.step(0.02, vec![])[0].id, timed);
+        assert!(s.step(1., vec![]).is_empty());
+    }
+}
+
+#[test]
+fn covered_rows_have_a_full_timeout_when_they_first_appear() {
+    for animate in [false, true] {
+        let mut s = Scene::default();
+        if !animate {
+            s.ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let old = s.host.enqueue(Snackbar::new("Covered"));
+        let front = s.host.enqueue(Snackbar::new("Front").indefinite());
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(400., 66.));
+        assert!(s.step_in(0., vec![], bounds).is_empty());
+        assert!(s.step_in(0.5, vec![], bounds).is_empty());
+        assert!(s.step_in(8., vec![], bounds).is_empty());
+        assert!(s.host.dismiss(front));
+        assert_eq!(s.step(0., vec![])[0].id, front);
+        assert!(s.step(3.99, vec![]).is_empty());
+        assert_eq!(s.step(0.02, vec![])[0].id, old);
+    }
+}
+
+#[test]
+fn a_new_entry_turns_the_previous_bottom_exit_into_a_fade() {
+    let mut s = Scene::default();
+    let leaving = s.host.enqueue(Snackbar::new("Leaving").indefinite());
+    s.ready();
+    assert!(s.host.dismiss(leaving));
+    assert_eq!(s.step(0., vec![])[0].id, leaving);
+    assert!(s.step(0.065, vec![]).is_empty());
+    let slide_y = s.row(leaving).top();
+    let alpha = |s: &Scene| {
+        s.output
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Path(path) => Some(path.fill.a()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(alpha(&s), 255);
+    s.host.enqueue(Snackbar::new("Next").indefinite());
+    assert!(s.step(0., vec![]).is_empty());
+    assert!(s.row(leaving).top() < slide_y);
+    assert!(alpha(&s) < 255 && alpha(&s) > 0);
+    assert!(s.step(1., vec![]).is_empty());
+}
+
+#[test]
+fn explicit_action_during_swipe_keeps_one_result_and_freezes_offset_on_resize() {
+    let mut s = Scene::default();
+    let id = s
+        .host
+        .enqueue(Snackbar::new("Resize").action("Undo").indefinite());
+    s.ready();
+    let start = s.row(id).left_center() + vec2(12., 0.);
+    let moved = start + vec2(95., 0.);
+    s.step(0.01, vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(0.02, vec![Event::PointerMoved(moved)]);
+    s.step(0.01, vec![]);
+    let x = s.row(id).left();
+    assert!((x - 107.).abs() < 0.01, "drag at {x}");
+    assert!(s.host.perform_action(id));
+    assert_eq!(
+        s.step(0.01, vec![]),
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::ActionPerformed
+        }]
+    );
+    let narrower = Rect::from_min_size(Pos2::ZERO, vec2(285., 600.));
+    assert!(
+        s.step_in(0.03, vec![button(moved, false)], narrower)
+            .is_empty()
+    );
+    assert!((s.row(id).left() - x).abs() < 0.01);
+    assert!(!s.host.dismiss(id));
+    assert!(s.step(0.4, vec![]).is_empty());
+}
+
+#[test]
+fn stack_has_independent_deadlines_and_closes_the_gap_during_exit() {
+    let mut s = Scene::default();
+    let old = s.host.enqueue(Snackbar::new("Persistent").indefinite());
+    s.ready();
+    let rest = s.row(old);
+    assert_eq!(rest.bottom(), 588.);
+    assert_eq!(rest.height(), 48.);
+    let timed = s
+        .host
+        .enqueue(Snackbar::new("Timed").duration(Duration::from_secs(2)));
+    s.step(0., vec![]);
+    s.step(0.06, vec![]);
+    let entering = s.row(timed);
+    assert!(entering.top() > rest.top() && entering.top() < 600.);
+    assert!(s.row(old).bottom() < rest.bottom());
+    s.step(0.4, vec![]);
+    assert_eq!(s.row(timed), rest);
+    assert_eq!(s.row(old).bottom(), rest.top() - 8.);
+    assert!(s.step(1.53, vec![]).is_empty());
+    let event = s.step(0.02, vec![]);
+    assert_eq!(
+        event,
+        [SnackbarEvent {
+            id: timed,
+            result: SnackbarResult::Dismissed
+        }]
+    );
+    assert_eq!(s.host.oldest(), Some(old));
+    assert_eq!(s.host.newest(), Some(old));
+    assert!(!s.host.dismiss(timed));
+    assert!(s.step(0.08, vec![]).is_empty());
+    assert!(s.row(timed).top() > rest.top());
+    assert!(s.row(old).bottom() > rest.top() - 8.);
+    assert!(s.step(0.4, vec![]).is_empty());
+    assert_eq!(s.row(old), rest);
+    assert_eq!(s.host.entries.len(), 1);
+}
+
+#[test]
+fn duplicate_messages_can_be_resolved_once_in_either_order() {
+    let mut s = Scene::default();
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(
+            s.host
+                .enqueue(Snackbar::new("Saved").action("Undo").indefinite()),
+        );
+    }
+    s.ready();
+    assert_eq!(s.host.oldest(), Some(ids[0]));
+    assert_eq!(s.host.newest(), Some(ids[2]));
+    assert!(s.host.dismiss(ids[0]));
+    assert!(!s.host.perform_action(ids[0]));
+    assert_eq!(s.host.oldest(), Some(ids[1]));
+    assert!(s.host.perform_action(ids[2]));
+    assert_eq!(s.host.newest(), Some(ids[1]));
+    assert_eq!(
+        s.step(0.01, vec![]),
+        [
+            SnackbarEvent {
+                id: ids[0],
+                result: SnackbarResult::Dismissed
+            },
+            SnackbarEvent {
+                id: ids[2],
+                result: SnackbarResult::ActionPerformed
+            }
+        ]
+    );
+    assert!(s.host.entries[0].exit.is_some());
+    assert!(s.host.entries[2].exit.is_some());
+    assert!(s.step(0.5, vec![]).is_empty());
+    assert_eq!(s.host.entries.len(), 1);
+}
+
+#[test]
+fn horizontal_drag_threshold_and_fling_work_in_both_directions() {
+    for sign in [1., -1.] {
+        for fast in [false, true] {
+            let mut s = Scene::default();
+            s.ctx.style_mut(|style| style.animation_time = 0.);
+            let id = s.host.enqueue(Snackbar::new("Swipe").indefinite());
+            s.ready();
+            assert!(s.drag(id, sign * 190., false).is_empty());
+            s.step(0.2, vec![]);
+            assert_eq!(s.row(id).center().x, 200.);
+            let events = s.drag(id, sign * if fast { 70. } else { 205. }, fast);
+            assert_eq!(
+                events,
+                [SnackbarEvent {
+                    id,
+                    result: SnackbarResult::Dismissed
+                }]
+            );
+            assert_eq!(s.host.newest(), None);
+        }
+    }
+}
+
+#[test]
+fn a_pending_action_wins_against_swipe_and_timeout_without_disturbing_the_newest_row() {
+    let mut s = Scene::default();
+    let id = s.host.enqueue(
+        Snackbar::new("First")
+            .action("Undo")
+            .duration(Duration::from_secs(1)),
+    );
+    s.ready();
+    assert!(s.drag(id, -220., false).is_empty());
+    let next = s.host.enqueue(Snackbar::new("Next").indefinite());
+    assert!(s.step(0.05, vec![]).is_empty());
+    assert!(s.host.perform_action(id));
+    assert!(!s.host.dismiss(id));
+    assert_eq!(
+        s.step(0.3, vec![]),
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::ActionPerformed
+        }]
+    );
+    assert_eq!(s.host.newest(), Some(next));
+    assert!(s.step(0.5, vec![]).is_empty());
+    assert_eq!(s.row(next).bottom(), 588.);
+    assert_eq!(s.host.entries.len(), 1);
+}
+
+#[test]
+fn exiting_actions_do_not_offer_a_click_or_repeat_on_release() {
+    let mut s = Scene::default();
+    let id = s.host.enqueue(
+        Snackbar::new("Busy")
+            .action("Undo")
+            .close_button(true)
+            .indefinite(),
+    );
+    s.ready();
+    let pos = s
+        .ctx
+        .read_response(id.with("action"))
+        .unwrap()
+        .rect
+        .center();
+    s.step(0.02, vec![Event::PointerMoved(pos), button(pos, true)]);
+    assert!(s.host.dismiss(id));
+    let events = s.step(0.01, vec![button(pos, false)]);
+    assert_eq!(
+        events,
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::Dismissed
+        }]
+    );
+    assert!(s.step(0.01, vec![Event::PointerMoved(pos)]).is_empty());
+    assert_ne!(
+        s.output.platform_output.cursor_icon,
+        egui::CursorIcon::PointingHand
+    );
+    assert!(s.step(0.5, vec![]).is_empty());
+}
+
+#[test]
+fn swiped_message_stops_painting_while_the_slot_collapses() {
+    let mut s = Scene::default();
+    let old = s.host.enqueue(Snackbar::new("Keep").indefinite());
+    let last = s.host.enqueue(Snackbar::new("Swipe").indefinite());
+    s.ready();
+    let y = s.row(old).bottom();
+    assert!(s.drag(last, 240., false).is_empty());
+    assert!(s.step(0.1, vec![]).is_empty());
+    assert_eq!(s.host.newest(), Some(last));
+    assert_eq!(s.step(0.1, vec![])[0].id, last);
+    assert_eq!(s.host.entries.len(), 2);
+    assert!(
+        !s.output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Swipe"))
+    );
+    assert_eq!(s.row(old).bottom(), y);
+    s.step(0.08, vec![]);
+    assert!(s.row(old).bottom() > y);
+    s.step(0.4, vec![]);
+    assert_eq!(s.row(old).bottom(), 588.);
+}
+
+#[test]
+fn a_cancelled_or_disabled_swipe_does_not_dismiss() {
+    for enabled in [true, false] {
+        let mut s = Scene {
+            host: SnackbarHostState::new().can_swipe_to_dismiss(enabled),
+            ..Default::default()
+        };
+        let id = s.host.enqueue(Snackbar::new("Stay").indefinite());
+        s.ready();
+        let start = s.row(id).left_center() + vec2(8., 0.);
+        s.step(0.01, vec![Event::PointerMoved(start), button(start, true)]);
+        let end = start + vec2(260., 0.);
+        s.step(0.05, vec![Event::PointerMoved(end)]);
+        let mut events = vec![button(end, false)];
+        if enabled {
+            events.insert(0, Event::WindowFocused(false));
+        }
+        assert!(s.step(0.02, events).is_empty());
+        assert!(s.step(0.4, vec![]).is_empty());
+        assert_eq!(s.host.newest(), Some(id));
+        assert_eq!(s.row(id).center().x, 200.);
+    }
+}
+
+#[test]
+fn timeout_freezes_the_drag_and_cannot_fire_twice() {
+    let mut s = Scene::default();
+    let id = s
+        .host
+        .enqueue(Snackbar::new("Timeout").duration(Duration::from_secs(1)));
+    s.ready();
+    let start = s.row(id).left_center() + vec2(18., 0.);
+    let end = start + vec2(104., 0.);
+    s.step(0.01, vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(0.02, vec![Event::PointerMoved(end)]);
+    assert_eq!(s.step(0.56, vec![])[0].result, SnackbarResult::Dismissed);
+    let at = s.row(id).left();
+    assert!((at - 116.).abs() < 0.01);
+    let release = end + vec2(150., 0.);
+    assert!(
+        s.step(
+            0.04,
+            vec![Event::PointerMoved(release), button(release, false)]
+        )
+        .is_empty()
+    );
+    assert_eq!(s.row(id).left(), at);
+    assert!(s.step(1., vec![]).is_empty());
+    assert!(s.host.entries.is_empty());
+}
+
+#[test]
+fn vertical_drag_reveals_older_messages_without_swiping_them() {
+    let mut s = Scene::default();
+    for index in 1..=15 {
+        s.host
+            .enqueue(Snackbar::new(format!("Message {index}")).indefinite());
+    }
+    s.ready();
+    let has = |s: &Scene, label: &str| {
+        s.output.shapes.iter().any(|shape| {
+            matches!(
+                &shape.shape, Shape::Text(t) if t.galley.text() == label
+            )
+        })
+    };
+    assert!(has(&s, "Message 15"));
+    assert!(!has(&s, "Message 1"));
+    let from = egui::pos2(140., 120.);
+    let to = egui::pos2(155., 500.);
+    s.step(0.02, vec![Event::PointerMoved(from), button(from, true)]);
+    s.step(0.02, vec![Event::PointerMoved(to)]);
+    assert!(s.step(0.02, vec![button(to, false)]).is_empty());
+    s.step(0.4, vec![]);
+    assert!(has(&s, "Message 1"));
+    assert!(!has(&s, "Message 15"));
+    assert_eq!(s.host.entries.len(), 15);
+}
+
+#[test]
+fn reader_gets_full_text_once_and_keyboard_can_trigger_an_action() {
+    let mut s = Scene::default();
+    s.ctx.memory_mut(|m| m.options.screen_reader = true);
+    let message = "A long message that must be announced in full. ".repeat(7);
+    let id = s
+        .host
+        .enqueue(Snackbar::new(&message).action("Undo").close_button(true));
+    s.step(0., vec![]);
+    s.step(0.4, vec![]);
+    assert!(
+        s.output
+            .platform_output
+            .events_description()
+            .contains(&message)
+    );
+    assert!(s.output.shapes.iter().any(|s| matches!(
+        &s.shape, Shape::Text(t) if t.galley.elided && t.galley.rows.len() == 2
+    )));
+    s.step(0.01, vec![]);
+    assert!(s.output.platform_output.events.is_empty());
+    s.ctx.memory_mut(|m| m.request_focus(id.with("action")));
+    let event = s.step(
+        0.01,
+        vec![Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        event,
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::ActionPerformed
+        }]
+    );
+}
+
+#[test]
+fn accessibility_timeout_can_extend_text_and_keep_actions_available() {
+    let mut s = Scene {
+        host: SnackbarHostState::new().timeout_policy(|d, action| (!action).then_some(d * 2)),
+        ..Default::default()
+    };
+    let text = s.host.enqueue(Snackbar::new("Text"));
+    let action = s.host.enqueue(Snackbar::new("Action").action("Undo"));
+    s.ready();
+    assert!(s.step(4., vec![]).is_empty());
+    assert_eq!(s.step(4., vec![])[0].id, text);
+    assert!(s.step(100., vec![]).is_empty());
+    assert_eq!(s.host.newest(), Some(action));
+}

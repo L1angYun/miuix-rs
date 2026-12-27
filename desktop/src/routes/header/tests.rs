@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{
+    CentralPanel, Context, Event, Frame, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput,
+    pos2,
+};
+
+const INSIDE: Pos2 = pos2(240., 360.);
+const OUTSIDE: Pos2 = pos2(480., 360.);
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+struct Page {
+    ctx: Context,
+    time: f64,
+    glass: bool,
+    title: &'static str,
+    width: f32,
+    origin: f32,
+    back: bool,
+    dragged: bool,
+    thumb: Option<Rect>,
+}
+
+impl Page {
+    fn new(glass: bool) -> Self {
+        let mut page = Self {
+            ctx: Context::default(),
+            time: 0.,
+            glass,
+            title: "Texture Blur",
+            width: 420.,
+            origin: 0.,
+            back: false,
+            dragged: false,
+            thumb: None,
+        };
+        page.wait(0.);
+        page.wait(0.02);
+        page
+    }
+
+    fn frame(&mut self, dt: f64, events: Vec<Event>) {
+        self.time += dt;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(self.width.max(540.), 760.),
+            )),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let _ = self.ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 760.))),
+                );
+                let route = "Texture Blur";
+                let scroll = child.make_persistent_id(Id::new(route));
+                self.back = Header {
+                    enabled: true,
+                    glass: self.glass,
+                    blur: true,
+                }
+                .show(&mut child, route, self.title, |list| {
+                    self.origin = list.next_widget_position().y;
+                    let (_, hit) =
+                        list.allocate_exact_size(vec2(self.width, 1900.), Sense::click_and_drag());
+                    self.dragged |= hit.dragged();
+                });
+                self.thumb = ctx
+                    .read_response(scroll.with("miuix-thumb"))
+                    .map(|r| r.rect);
+            });
+        });
+    }
+
+    fn wait(&mut self, dt: f64) {
+        self.frame(dt, vec![]);
+    }
+
+    fn wheel(&mut self, pos: Pos2, y: f32) {
+        self.frame(
+            0.01,
+            vec![
+                Event::PointerMoved(pos),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., y),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn header_shields_drag_targets_but_preserves_wheel_and_back() {
+    for glass in [false, true] {
+        let mut page = Page::new(glass);
+        let covered = pos2(210., 28.);
+        page.wheel(covered, -225.);
+        for _ in 0..12 {
+            page.wait(0.05);
+        }
+        assert!(page.origin < 0., "wheel over header must scroll the list");
+        for to in [pos2(90., 28.), pos2(210., 170.)] {
+            page.frame(
+                0.02,
+                vec![Event::PointerMoved(covered), button(covered, true)],
+            );
+            page.frame(0.02, vec![Event::PointerMoved(to)]);
+            page.frame(0.02, vec![button(to, false)]);
+            assert!(!page.dragged, "glass={glass}, to={to:?}");
+        }
+        let back = pos2(32., 30.);
+        page.frame(0.02, vec![Event::PointerMoved(back), button(back, true)]);
+        page.frame(0.02, vec![button(back, false)]);
+        assert!(page.back);
+        page.frame(
+            0.02,
+            vec![Event::PointerMoved(INSIDE), button(INSIDE, true)],
+        );
+        page.frame(0.02, vec![Event::PointerMoved(INSIDE + vec2(80., 0.))]);
+        assert!(
+            page.dragged,
+            "the same control remains draggable outside the header"
+        );
+    }
+}
+
+#[test]
+fn stationary_press_does_not_start_the_wheel_snap_early() {
+    let mut page = Page::new(true);
+    let expanded = page.origin;
+    page.wheel(INSIDE, -6.);
+    page.wait(0.025);
+    assert!((expanded - page.origin - 6.).abs() < 0.1);
+    let partial = page.origin;
+    page.frame(
+        0.025,
+        vec![Event::PointerMoved(OUTSIDE), button(OUTSIDE, true)],
+    );
+    page.frame(0.01, vec![button(OUTSIDE, false)]);
+    page.wait(0.07);
+    assert_eq!(page.origin, partial);
+    page.wait(0.07);
+    page.wait(0.4);
+    assert_eq!(page.origin, expanded);
+}
+
+#[test]
+fn scrolling_a_sibling_does_not_postpone_the_title_snap() {
+    let mut page = Page::new(false);
+    page.wheel(INSIDE, -6.);
+    page.wait(0.14);
+    let partial = page.origin;
+    page.wheel(OUTSIDE, -6.);
+    page.wait(0.05);
+    page.wait(0.06);
+    assert!(page.origin > partial + 1.);
+}
+
+#[test]
+fn a_wrapped_title_keeps_the_whole_scrollbar_below_the_content_inset() {
+    let mut page = Page::new(true);
+    page.title = "Progressive Blur with an intentionally long title for a narrow page";
+    page.width = 218.;
+    page.wait(0.02);
+    let start = page.origin + 12.;
+    assert!(start > 127.);
+    let thumb = page.thumb.unwrap();
+    assert!(
+        (thumb.top() - start).abs() < 1.,
+        "{thumb:?}, content={start}"
+    );
+}
+
+#[test]
+fn a_new_narrow_title_limit_preserves_partial_collapse() {
+    let mut page = Page::new(true);
+    page.title = "Progressive Blur";
+    page.wait(0.02);
+    page.wheel(INSIDE, -6.);
+    page.wait(0.03);
+    page.width = 180.;
+    page.wait(0.02);
+    let partial = page.origin;
+    page.wait(0.32);
+    page.wait(0.3);
+    assert!((page.origin - partial - 6.).abs() < 0.1);
+}
+
+#[test]
+fn returning_from_the_pinned_bar_reopens_a_title_when_only_the_title_had_scrolled() {
+    // TopAppBar.kt restores from contentOffset, which is zero until the
+    // list itself starts scrolling. Cover the exact boundary separately.
+    let mut page = Page::new(true);
+    let expanded = page.origin;
+    let mut remaining = expanded - 64.;
+    while remaining > 0. {
+        let step = remaining.min(6.);
+        page.wheel(INSIDE, -step);
+        remaining -= step;
+    }
+    page.wait(0.01);
+    assert_eq!(page.origin, 64.);
+    page.width = 900.;
+    page.wait(0.02);
+    assert_eq!(page.origin, 64.);
+    page.width = 420.;
+    page.wait(0.02);
+    assert_eq!(page.origin, expanded);
+}

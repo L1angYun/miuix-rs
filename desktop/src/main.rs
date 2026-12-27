@@ -52,8 +52,40 @@ impl SnapshotViewport {
     }
 }
 
+/// Drive the same egui clock and input path as a live scene at 60 Hz.
+/// The default four frames sample at 50 ms. Early captures use stationary
+/// layout passes so the fonts and initial widget bounds can settle.
+#[derive(Clone, Copy)]
+struct SnapshotTime(f64);
+
+impl SnapshotTime {
+    fn parse(value: &str) -> Result<Self> {
+        let seconds = value.parse::<f64>()?;
+        if !(0.0..=60.0).contains(&seconds) {
+            return Err("Expected --snapshot-time=SECONDS in 0..=60".into());
+        }
+        Ok(Self(seconds))
+    }
+
+    fn samples(self, before_switch: usize) -> impl Iterator<Item = f64> {
+        let steps = (self.0 * 60.).ceil() as usize;
+        let warmup = 3usize.saturating_sub(steps);
+        let base = before_switch as f64 / 60.;
+        (0..before_switch)
+            .map(|n| n as f64 / 60.)
+            .chain(std::iter::repeat_n(base, warmup))
+            .chain((0..steps).map(move |n| (n + before_switch) as f64 / 60.))
+            .chain(std::iter::once(base + self.0))
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--action-snapshots") {
+        return glass_page::action_frames::capture(Path::new(
+            args.get(1).ok_or("Missing action snapshot directory")?,
+        ));
+    }
     if args.first().is_some_and(|a| a == "--bar-snapshots") {
         return demo::bar_snapshots::capture(Path::new(
             args.get(1).ok_or("Missing bar snapshot directory")?,
@@ -74,6 +106,12 @@ fn main() -> Result<()> {
             args.get(1).ok_or("Missing snapshot directory")?,
         ));
     }
+    let time = args
+        .iter()
+        .find_map(|s| s.strip_prefix("--snapshot-time="))
+        .map(SnapshotTime::parse)
+        .transpose()?
+        .unwrap_or(SnapshotTime(0.05));
     let viewport = args
         .iter()
         .find_map(|s| s.strip_prefix("--viewport="))
@@ -85,6 +123,7 @@ fn main() -> Result<()> {
             folder,
             args.iter().any(|a| a == "--switch-theme"),
             viewport.unwrap_or(SnapshotViewport::README),
+            time,
         );
     }
     let ctx = egui::Context::default();
@@ -147,20 +186,18 @@ fn main() -> Result<()> {
             density: if readme { 1.75 } else { 1. },
         });
         let mut output = egui::FullOutput::default();
-        for frame in 0..4 {
-            output.append(
-                ctx.run(input.take(size, density, frame as f64 / 60.0), |ctx| {
-                    if bars_only {
-                        egui::CentralPanel::default()
-                            .frame(egui::Frame::NONE)
-                            .show(ctx, |ui| bars.show(ui));
-                    } else if custom_caption {
-                        caption::show(ctx, &mut ui, false);
-                    } else {
-                        ui.show(ctx)
-                    }
-                }),
-            );
+        for instant in time.samples(0) {
+            output.append(ctx.run(input.take(size, density, instant), |ctx| {
+                if bars_only {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| bars.show(ui));
+                } else if custom_caption {
+                    caption::show(ctx, &mut ui, false);
+                } else {
+                    ui.show(ctx)
+                }
+            }));
         }
         return gpu.snapshot(Path::new(path), size, &ctx, output);
     }
@@ -175,7 +212,12 @@ fn main() -> Result<()> {
 
 /// Render the README comparison set with a fresh widget state per screen,
 /// while reusing the wgpu device and its validation pipeline.
-fn snapshots(folder: &Path, switch_theme: bool, viewport: SnapshotViewport) -> Result<()> {
+fn snapshots(
+    folder: &Path,
+    switch_theme: bool,
+    viewport: SnapshotViewport,
+    time: SnapshotTime,
+) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let SnapshotViewport { size, density } = viewport;
@@ -190,8 +232,8 @@ fn snapshots(folder: &Path, switch_theme: bool, viewport: SnapshotViewport) -> R
             // default, including for comparisons against older port builds.
             let mut output = egui::FullOutput::default();
             let switch_at = if switch_theme { 4 } else { 0 };
-            for frame in 0..switch_at + 4 {
-                let mut raw = input.take(size, density, frame as f64 / 60.);
+            for (frame, instant) in time.samples(switch_at).enumerate() {
+                let mut raw = input.take(size, density, instant);
                 let is_dark = if frame < switch_at { !dark } else { dark };
                 raw.system_theme = Some(if is_dark {
                     egui::Theme::Dark
@@ -214,6 +256,34 @@ fn snapshots(folder: &Path, switch_theme: bool, viewport: SnapshotViewport) -> R
 #[cfg(test)]
 mod viewport_tests {
     use super::*;
+    #[test]
+    fn explicit_sampling_preserves_the_default_and_advances_to_a_partial_frame() {
+        let samples = |s: &str, intro| {
+            SnapshotTime::parse(s)
+                .unwrap()
+                .samples(intro)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(samples("0", 0), [0.; 4]);
+        assert_eq!(samples("0.05", 0), [0., 1. / 60., 2. / 60., 3. / 60.]);
+        let switched = samples("0.05", 4);
+        assert_eq!(switched.len(), 8);
+        for (n, &time) in switched.iter().enumerate() {
+            assert!((time - n as f64 / 60.).abs() < 1e-12);
+        }
+        let later = samples("2.555", 0);
+        assert_eq!(later.len(), 155);
+        assert_eq!(later.last(), Some(&2.555));
+        assert!(
+            later
+                .windows(2)
+                .all(|w| w[1] > w[0] && w[1] - w[0] < 0.016667)
+        );
+        for s in ["-1", "61", "NaN", "inf", ""] {
+            assert!(SnapshotTime::parse(s).is_err());
+        }
+    }
+
     #[test]
     fn viewport_preserves_fractional_density_and_rejects_invalid_allocations() {
         assert_eq!(

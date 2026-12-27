@@ -18,11 +18,29 @@
 //! }
 //! ```
 
-use crate::{Palette, geometry::squircle_points};
-use egui::{
-    Align2, Color32, CursorIcon, FontId, Frame, InnerResponse, Mesh, Painter, Pos2, Rect, Response,
-    Sense, Shape, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType, vec2,
+pub(crate) mod clip;
+#[cfg(test)]
+mod regression;
+
+use crate::{
+    Colors, EdgeStroke, GlassColorLayer, GlassShadow, GlassShape, Palette, PressFeedbackType,
+    geometry::squircle_points,
 };
+use egui::{
+    Align2, Color32, CursorIcon, FontId, Frame, InnerResponse, Margin, Mesh, Painter, Pos2, Rect,
+    Response, Sense, Shape, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType,
+    vec2,
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Interaction {
+    clickable: bool,
+    feedback: PressFeedbackType,
+    indication: bool,
+    held: bool,
+}
+
+type FallbackShape = fn(Rect, bool) -> Vec<Pos2>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -61,11 +79,16 @@ pub struct GlassSurface {
     texture: Option<TextureId>,
     fill: Option<Color32>,
     ink: Option<Color32>,
-    radius: f32,
+    shape: GlassShape,
+    rtl: Option<bool>,
+    fallback_shape: Option<FallbackShape>,
+    layers: [Option<GlassColorLayer>; 3],
     alpha: f32,
     rim: bool,
     shadow: bool,
-    padding: i8,
+    stroke_style: Option<EdgeStroke>,
+    shadow_style: Option<GlassShadow>,
+    padding: Margin,
 }
 
 impl Default for GlassSurface {
@@ -80,11 +103,16 @@ impl GlassSurface {
             texture: None,
             fill: None,
             ink: None,
-            radius: 24.,
+            shape: GlassShape::new(24.),
+            rtl: None,
+            fallback_shape: None,
+            layers: [None; 3],
             alpha: 1.,
             rim: true,
             shadow: true,
-            padding: 0,
+            stroke_style: None,
+            shadow_style: None,
+            padding: Margin::ZERO,
         }
     }
 
@@ -105,13 +133,51 @@ impl GlassSurface {
         self
     }
 
-    pub fn corner_radius(mut self, points: f32) -> Self {
-        self.radius = points.max(0.);
+    pub fn corner_radius(self, points: f32) -> Self {
+        self.shape(GlassShape::new(points.max(0.)))
+    }
+
+    /// Four logical or absolute corners shared by the body, shadow and clip.
+    pub fn shape(mut self, shape: GlassShape) -> Self {
+        self.shape = shape;
         self
     }
 
-    pub fn padding(mut self, points: i8) -> Self {
-        self.padding = points.max(0);
+    /// Override the inherited reading direction, for example on a detached
+    /// popup painter that no longer has access to its source UI.
+    pub fn right_to_left(mut self, rtl: bool) -> Self {
+        self.rtl = Some(rtl);
+        self
+    }
+
+    /// Convex outline for hosts supplying a non-rounded shape. The callback
+    /// receives the final bounds and reading direction. With a backdrop the
+    /// renderer uses [Self::shape] instead, as it does for an invalid outline.
+    pub fn fallback_shape(mut self, outline: fn(Rect, bool) -> Vec<Pos2>) -> Self {
+        self.fallback_shape = Some(outline);
+        self
+    }
+
+    /// Up to three explicit color layers in draw order over the host texture.
+    /// Leave this empty for a texture that includes the material already.
+    pub fn material(mut self, layers: impl IntoIterator<Item = GlassColorLayer>) -> Self {
+        let mut layers = layers.into_iter().fuse();
+        self.layers = std::array::from_fn(|_| layers.next());
+        self
+    }
+
+    pub fn padding(self, points: i8) -> Self {
+        self.inside_margin(Margin::same(points))
+    }
+
+    /// Independent, nonnegative physical insets for the content.
+    pub fn inside_margin(mut self, margin: Margin) -> Self {
+        self.padding = Margin {
+            left: margin.left.max(0),
+            right: margin.right.max(0),
+            top: margin.top.max(0),
+            bottom: margin.bottom.max(0),
+        };
         self
     }
 
@@ -127,31 +193,48 @@ impl GlassSurface {
         self
     }
 
+    /// Override the small edge lights. None or a nonpositive width disables the edge.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.stroke_style = stroke.into();
+        self.rim = self.stroke_style.is_some();
+        self
+    }
+
     pub fn shadow(mut self, enabled: bool) -> Self {
         self.shadow = enabled;
         self
     }
 
-    /// Paint at an existing rectangle without allocating layout space.
-    pub fn paint(self, ui: &Ui, rect: Rect) {
-        ui.painter().add(self.shape(ui, rect, Kind::Popup, 0.));
+    /// Override the regular shadow's color, reach and offset.
+    pub fn shadow_style(mut self, shadow: impl Into<Option<GlassShadow>>) -> Self {
+        self.shadow_style = shadow.into();
+        self.shadow = self.shadow_style.is_some();
+        self
     }
 
+    /// Paint at an existing rectangle without allocating layout space.
+    pub fn paint(self, ui: &Ui, rect: Rect) {
+        ui.painter()
+            .add(self.surface_shape(ui, rect, Kind::Popup, 0.));
+    }
+
+    /// Clip child meshes to the surface contour. Custom GPU callbacks retain
+    /// their rectangular scissor as their vertices belong to the host.
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        self.container(ui, Kind::Popup, false, content)
+        self.container(ui, Kind::Popup, Interaction::default(), content)
     }
 
     fn container<R>(
         self,
         ui: &mut Ui,
         kind: Kind,
-        clickable: bool,
+        interaction: Interaction,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
         // Reserve the background before measuring the children. Its texture
         // must precede all child paints in the host's backdrop capture.
         let bg = ui.painter().add(Shape::Noop);
-        let sense = if clickable {
+        let sense = if interaction.clickable || interaction.feedback != PressFeedbackType::None {
             Sense::click()
         } else {
             Sense::hover()
@@ -162,6 +245,14 @@ impl GlassSurface {
                 .show(ui, |ui| {
                     let ink = self.ink.unwrap_or_else(|| kind.ink(Palette::of(ui)));
                     ui.visuals_mut().override_text_color = Some(ink);
+                    // GlassPanel's fallback fades the whole layer. With a
+                    // backdrop only the material and its decorations fade.
+                    if self.texture.is_none() && self.alpha < 1.0 {
+                        ui.multiply_opacity(self.alpha);
+                    }
+                    if sense.senses_click() {
+                        ui.style_mut().interaction.selectable_labels = false;
+                    }
                     if kind == Kind::Card {
                         if ui.available_width().is_finite() {
                             ui.set_min_width(ui.available_width());
@@ -172,26 +263,73 @@ impl GlassSurface {
                 })
                 .inner
         });
-        let strength = if clickable && result.response.enabled() {
+        if interaction.clickable && result.response.enabled() {
             result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
-            crate::GlassPress::new().progress(ui, &result.response)
-        } else {
-            0.
-        };
-        let face = self.shape(ui, result.response.rect, kind, strength);
-        ui.painter().set(bg, face);
+        }
+        let rect = result.response.rect;
+        let (surface, path) = self.resolve(rect, reading_rtl(ui));
+        clip::children(
+            ui,
+            bg,
+            rect,
+            &path,
+            self.texture.is_none() && self.alpha == 0.0,
+        );
+        if path.len() >= 3 && ui.is_rect_visible(rect) && self.alpha > 0.0 {
+            let p = Palette::of(ui);
+            let base = Self {
+                rim: false,
+                ..surface
+            };
+            let mut face = base.painted(ui.painter(), p, rect, kind, 0.0, &path);
+            if interaction.clickable && interaction.indication {
+                let tint =
+                    crate::actions::Indication::overlay(ui, &result.response, interaction.held, p);
+                if tint != Color32::TRANSPARENT {
+                    face = Shape::Vec(vec![
+                        face,
+                        Shape::convex_polygon(path.clone(), tint, Stroke::NONE),
+                    ]);
+                }
+            }
+            ui.painter().set(bg, face);
+            if let Some(edge) = surface.edge_shape(&path, rect, ui.pixels_per_point(), p.dark) {
+                ui.painter().add(edge);
+            }
+        }
+        interaction
+            .feedback
+            .apply(ui, &result.response, bg, interaction.held);
         result
     }
 
-    fn shape(self, ui: &Ui, rect: Rect, kind: Kind, strength: f32) -> Shape {
+    // Resolve geometry once for the fill, child clip and the stroke. A
+    // rejected custom path must also lose its flat outline treatment.
+    fn resolve(mut self, rect: Rect, rtl: bool) -> (Self, Vec<Pos2>) {
+        let rtl = self.rtl.unwrap_or(rtl);
+        if self.texture.is_none()
+            && rect.is_finite()
+            && rect.is_positive()
+            && let Some(make_path) = self.fallback_shape
+            && let Some(path) = clip::convex_path(make_path(rect, rtl), rect)
+        {
+            return (self, path);
+        }
+        self.fallback_shape = None;
+        (self, self.shape.contour(rect, rtl))
+    }
+
+    fn surface_shape(self, ui: &Ui, rect: Rect, kind: Kind, strength: f32) -> Shape {
         if !rect.is_positive() || self.alpha <= 0. || !ui.is_rect_visible(rect) {
             return Shape::Noop;
         }
-        self.painted(ui.painter(), Palette::of(ui), rect, kind, strength)
+        let (surface, path) = self.resolve(rect, reading_rtl(ui));
+        surface.painted(ui.painter(), Palette::of(ui), rect, kind, strength, &path)
     }
 
     pub(crate) fn popup_face(self, painter: &Painter, colors: Palette, rect: Rect) -> Shape {
-        self.painted(painter, colors, rect, Kind::Popup, 0.)
+        let (surface, path) = self.resolve(rect, false);
+        surface.painted(painter, colors, rect, Kind::Popup, 0., &path)
     }
 
     fn painted(
@@ -201,22 +339,35 @@ impl GlassSurface {
         rect: Rect,
         kind: Kind,
         strength: f32,
+        path: &[Pos2],
     ) -> Shape {
-        if !rect.is_positive() || self.alpha <= 0. {
-            return Shape::Noop;
-        }
-        let path = squircle_points(rect, self.radius);
-        if path.len() < 3 {
+        if !rect.is_positive() || self.alpha <= 0. || path.len() < 3 {
             return Shape::Noop;
         }
         let mut shapes = Vec::with_capacity(4);
+        let density = painter.pixels_per_point();
+        if self.shadow
+            && let Some(shadow) = self.shadow_style
+        {
+            let mesh = shadow.mesh(path, density, self.alpha);
+            if !mesh.vertices.is_empty() {
+                shapes.push(Shape::mesh(mesh));
+            }
+        }
         let fill = self.fill.unwrap_or_else(|| kind.fill(p));
         let texture = self
             .texture
-            .and_then(|id| backdrop(painter, &path, id, self.alpha));
-        let flat = |color: Color32| Shape::convex_polygon(path.clone(), color, Stroke::NONE);
+            .and_then(|id| backdrop(painter, path, id, self.alpha));
+        let flat = |color: Color32| Shape::convex_polygon(path.to_vec(), color, Stroke::NONE);
         if let Some(texture) = texture {
             shapes.push(Shape::mesh(texture));
+            for layer in self.layers.into_iter().flatten() {
+                let color = match layer {
+                    GlassColorLayer::SrcOver(color) => color,
+                    GlassColorLayer::PlusLighter(color) => color.additive(),
+                };
+                shapes.push(flat(color.gamma_multiply(self.alpha)));
+            }
             match kind {
                 Kind::Floating => shapes.push(flat(p.primary.gamma_multiply(0.92 * self.alpha))),
                 Kind::Card => shapes.push(flat(fill.gamma_multiply(self.alpha))),
@@ -225,12 +376,20 @@ impl GlassSurface {
         } else {
             shapes.push(flat(fill.gamma_multiply(self.alpha)));
         }
-        if self.rim || self.shadow {
-            shapes.push(Shape::mesh(self.edges(
-                &path,
-                painter.pixels_per_point(),
-                p.dark,
-            )));
+        // Preserve the single hollow shadow/edge mesh for existing bars and
+        // buttons. Explicit decorations can be replaced independently.
+        let regular = Self {
+            shadow: self.shadow && self.shadow_style.is_none(),
+            rim: self.rim && self.stroke_style.is_none() && self.fallback_shape.is_none(),
+            ..self
+        };
+        if regular.rim || regular.shadow {
+            shapes.push(Shape::mesh(regular.edges(path, density, p.dark)));
+        }
+        if !regular.rim
+            && let Some(edge) = self.edge_shape(path, rect, density, p.dark)
+        {
+            shapes.push(edge);
         }
         if strength > 0. {
             let tint = if p.dark {
@@ -241,6 +400,32 @@ impl GlassSurface {
             shapes.push(flat(tint.gamma_multiply(strength)));
         }
         Shape::Vec(shapes)
+    }
+
+    fn edge_shape(self, path: &[Pos2], rect: Rect, density: f32, dark: bool) -> Option<Shape> {
+        if !self.rim {
+            return None;
+        }
+        if self.fallback_shape.is_some() {
+            // GlassSurface draws twice the requested width and clips away
+            // the outer half of the stroke on a non-rounded fallback.
+            let stroke = self.stroke_style.unwrap_or_else(|| EdgeStroke::small(dark));
+            let color = stroke.color.gamma_multiply(self.alpha);
+            return (stroke.width.is_finite() && stroke.width > 0.0).then(|| {
+                let line = egui::epaint::PathStroke::new(stroke.width, color).inside();
+                Shape::closed_line(path.to_vec(), line)
+            });
+        }
+        let mesh = if let Some(stroke) = self.stroke_style {
+            crate::glass_effect::lighting(path, rect, density, self.alpha, Some(stroke), None)
+        } else {
+            Self {
+                shadow: false,
+                ..self
+            }
+            .edges(path, density, dark)
+        };
+        (!mesh.vertices.is_empty()).then(|| Shape::mesh(mesh))
     }
 
     // GlassShadows.Regular and the two Small edge lights, sampled along
@@ -319,6 +504,13 @@ impl GlassSurface {
     }
 }
 
+fn reading_rtl(ui: &Ui) -> bool {
+    ui.stack()
+        .iter()
+        .find_map(|s| s.tags().get_downcast::<bool>("miuix.reading.rtl").copied())
+        .unwrap_or_else(|| ui.layout().prefer_right_to_left())
+}
+
 pub(crate) fn backdrop(
     painter: &Painter,
     contour: &[Pos2],
@@ -349,13 +541,20 @@ pub(crate) fn backdrop(
     Some(mesh)
 }
 
+const SHEET_BLUR: &str = "miuix.glass_sheet.blurred";
+
+fn light_background(color: Color32) -> bool {
+    let [r, g, b, _] = egui::Rgba::from(color).to_rgba_unmultiplied();
+    0.2126 * r + 0.7152 * g + 0.0722 * b >= 0.5
+}
+
 /// A translucent group on a glass panel. By default the panel underneath
 /// supplies the glass, so nested cards do not recapture or blur it.
 #[derive(Clone, Copy, Debug)]
 #[must_use = "Call show on the card"]
 pub struct GlassCard {
     surface: GlassSurface,
-    clickable: bool,
+    interaction: Interaction,
 }
 
 impl Default for GlassCard {
@@ -365,17 +564,56 @@ impl Default for GlassCard {
 }
 
 impl GlassCard {
+    /// Scope the sheet's blur availability to its own descendants. A nested
+    /// sheet resolves its own state independently of the sheet behind it.
+    pub fn sheet_content<R>(ui: &mut Ui, blurred: bool, content: impl FnOnce(&mut Ui) -> R) -> R {
+        let info = egui::UiStackInfo::default().with_tag_value(SHEET_BLUR, blurred);
+        ui.scope_builder(UiBuilder::new().ui_stack_info(info), content)
+            .inner
+    }
+
+    /// GlassCardDefaults.color, including the opaque sheet fallback.
+    pub fn default_color(ui: &Ui) -> Color32 {
+        let scheme = Colors::of(ui);
+        let light = light_background(scheme.background);
+        let blurred = ui
+            .stack()
+            .iter()
+            .find_map(|s| s.tags().get_downcast::<bool>(SHEET_BLUR).copied());
+        if blurred == Some(false) && (light || scheme.is_dynamic()) {
+            return scheme.surface_container;
+        }
+        let (base, alpha) = match (scheme.is_dynamic(), light) {
+            (true, false) => (
+                crate::nav::mix_oklab(
+                    scheme.on_surface_container,
+                    scheme.secondary_container,
+                    0.30,
+                ),
+                31,
+            ),
+            (true, true) => (
+                crate::nav::mix_oklab(scheme.background, scheme.secondary_container, 0.32),
+                158,
+            ),
+            (false, false) => (scheme.on_surface_container, 20),
+            (false, true) => (scheme.surface_container, 140),
+        };
+        base.to_opaque().gamma_multiply_u8(alpha)
+    }
+
     pub fn new() -> Self {
         Self {
             surface: GlassSurface::new()
                 .corner_radius(20.)
                 .stroke(false)
                 .shadow(false),
-            clickable: false,
+            interaction: Interaction::default(),
         }
     }
 
-    /// Optional base texture for a standalone card outside a glass surface.
+    /// Rust extension for a standalone card. Leave unset inside a glass
+    /// surface to avoid sampling the same backdrop twice.
     pub fn backdrop_texture(mut self, id: TextureId) -> Self {
         self.surface = self.surface.backdrop_texture(id);
         self
@@ -383,6 +621,11 @@ impl GlassCard {
 
     pub fn padding(mut self, points: i8) -> Self {
         self.surface = self.surface.padding(points);
+        self
+    }
+
+    pub fn inside_margin(mut self, margin: Margin) -> Self {
+        self.surface = self.surface.inside_margin(margin);
         self
     }
 
@@ -403,13 +646,35 @@ impl GlassCard {
 
     /// Check `result.response.clicked()` or `result.response.long_touched()`.
     pub fn clickable(mut self, enabled: bool) -> Self {
-        self.clickable = enabled;
+        self.interaction.clickable = enabled;
         self
     }
 
-    pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+    /// Sink or tilt on press. Like [crate::Card], a nontrivial effect enables
+    /// clicks on the response. The hit target retains its measured size.
+    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
+        self.interaction.feedback = feedback;
+        self
+    }
+
+    /// Enable the clickable card's hover, focus and press tint. Off by default.
+    pub fn show_indication(mut self, show: bool) -> Self {
+        self.interaction.indication = show;
+        self
+    }
+
+    /// Keep the active press feedback visible until the caller releases it.
+    pub fn hold_down(mut self, held: bool) -> Self {
+        self.interaction.held = held;
+        self
+    }
+
+    pub fn show<R>(mut self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         self.surface
-            .container(ui, Kind::Card, self.clickable, content)
+            .fill
+            .get_or_insert_with(|| Self::default_color(ui));
+        self.surface
+            .container(ui, Kind::Card, self.interaction, content)
     }
 }
 
@@ -431,6 +696,7 @@ pub struct GlassButton<'a, const FLOATING: bool> {
     label: &'a str,
     size: f32,
     icon_size: f32,
+    focus_radius: f32,
 }
 
 impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
@@ -442,6 +708,7 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
             label,
             size: if FLOATING { 56. } else { 44. },
             icon_size: 24.,
+            focus_radius: f32::INFINITY,
         }
     }
 
@@ -466,6 +733,7 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
 
     pub fn corner_radius(mut self, radius: f32) -> Self {
         self.surface = self.surface.corner_radius(radius);
+        self.focus_radius = radius.max(0.);
         self
     }
 
@@ -529,7 +797,7 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
         };
         let face = Rect::from_center_size(rect.center(), rect.size() * scale);
         ui.painter()
-            .add(self.surface.shape(ui, face, kind, progress));
+            .add(self.surface.surface_shape(ui, face, kind, progress));
         let icon_size = self.icon_size.min(side) * scale;
         let icon = Rect::from_center_size(face.center(), Vec2::splat(icon_size));
         let painter = ui.painter_at(face);
@@ -548,7 +816,7 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
             }
         }
         if response.has_focus() && response.enabled() {
-            let radius = self.surface.radius.min(face.width() * 0.5);
+            let radius = self.focus_radius.min(face.width() * 0.5);
             let points = squircle_points(face.expand(2.), radius + 2.);
             ui.painter()
                 .add(Shape::closed_line(points, Stroke::new(1.5_f32, p.primary)));

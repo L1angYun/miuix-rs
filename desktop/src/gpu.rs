@@ -427,9 +427,15 @@ impl Gpu {
         let preview = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new("glass-material")));
         let filters = if jobs.iter().any(blur::is_backdrop) {
             let dark = ctx.style().visuals.dark_mode;
-            let material = blur::GlassMaterial::selected(preview.unwrap_or(0), dark);
-            let overlay = if preview.unwrap_or(0) == 0 {
-                blur::GlassMaterial::Popup(dark)
+            let preset = preview.unwrap_or(0);
+            let scheme = if preset == 0 {
+                miuix::Colors::installed_in(ctx)
+            } else {
+                None
+            };
+            let material = blur::GlassMaterial::selected(preset, dark).themed(scheme);
+            let overlay = if preset == 0 {
+                blur::GlassMaterial::Popup(dark).themed(scheme)
             } else {
                 material
             };
@@ -960,6 +966,45 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn nested_bar_and_end_action_apply_their_own_coverage_once() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(256., 160.));
+        for radius in [0., 9.] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    p.rect_filled(screen, 0., Color32::WHITE);
+                    let bar = p.add(egui::Shape::Noop);
+                    let left = Rect::from_min_max(pos2(16., 32.), pos2(112., 128.));
+                    let right = left.translate(vec2(128., 0.));
+                    p.rect_filled(left, 0., Color32::RED);
+                    let button = p.add(egui::Shape::Noop);
+                    p.rect_filled(right, 0., Color32::BLUE);
+                    // The two adjacent final quads can be batched together by egui.
+                    popup_filter(&p, button, right, 0.5, radius);
+                    popup_filter(&p, bar, left.union(right), 0.5, radius);
+                },
+            );
+            let pixels = gpu.readback([256, 160], &ctx, output)?;
+            for (x, expected) in [(64, [255, 128, 128]), (192, [191, 191, 255])] {
+                let i = (80 * 256 + x) * 4;
+                let rgb = &pixels[i..i + 3];
+                assert!(
+                    rgb.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
+                    "x={x}, radius={radius}, {rgb:?}, expected {expected:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn popup_filter_keeps_physical_blur_and_applies_opacity_to_the_group() -> Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
         let mut render = |density: f32| -> Result<Vec<u8>> {
@@ -1113,7 +1158,7 @@ mod tests {
                         glass_preview(ctx, preset);
                     }
                     let p = ctx.layer_painter(egui::LayerId::background());
-                    p.rect_filled(rect, 0., Color32::BLACK);
+                    p.rect_filled(rect, 0., Color32::WHITE);
                     p.image(TextureId::User(u64::MAX - 1), rect, uv, Color32::WHITE);
                     // Black painted over the first capture must appear in the second.
                     p.rect_filled(rect, 0., Color32::BLACK);

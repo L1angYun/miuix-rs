@@ -16,8 +16,15 @@ struct BlurParams {
     ramp: vec4f,
     // Brightness, contrast, saturation, dither coefficient.
     controls: vec4f,
+    // BlurSection example: blend preset, dark theme, DstIn, enabled.
+    demo: vec4f,
+    // First and last sample centers of the recorded demo backdrop.
+    bounds: vec4f,
+    // Third glass layer in straight sRGB. Zero alpha keeps the static blend.
+    tint: vec4f,
 }
 @group(0) @binding(2) var<uniform> params: BlurParams;
+@group(0) @binding(3) var coverage: texture_2d<f32>;
 
 struct Vertex {
     @builtin(position) position: vec4f,
@@ -28,6 +35,15 @@ struct Vertex {
 fn fullscreen(@builtin(vertex_index) i: u32) -> Vertex {
     let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
     return Vertex(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}
+
+fn luminosity(d: vec3f, l: f32) -> vec3f {
+    var c = d + (l - dot(d, vec3f(0.3, 0.59, 0.11)));
+    let low = min(min(c.r, c.g), c.b);
+    let high = max(max(c.r, c.g), c.b);
+    if low < 0.0 { c = l + (c - l) * (l / (l - low)); }
+    if high > 1.0 { c = l + (c - l) * ((1.0 - l) / (high - l)); }
+    return c;
 }
 
 // GlassMaterials.kt applies ordered blends to straight, gamma-encoded channels.
@@ -50,18 +66,16 @@ fn material(rgb: vec3f) -> vec3f {
         // Plus darker, white soft light, white hard light.
         let d = max(rgb - 5.0 / 255.0, vec3f(0));
         let soft = select(sqrt(d), ((16.0 * d - 12.0) * d + 4.0) * d, d <= vec3f(0.25));
-        return mix(mix(d, soft, 0.6), vec3f(1), select(0.4, 0.6, popup));
+        let x = mix(d, soft, 0.6);
+        if params.tint.a > 0.0 { return mix(x, params.tint.rgb, params.tint.a); }
+        return mix(x, vec3f(1), select(0.4, 0.6, popup));
     }
 
     // Plus darker, luminosity with gamut clipping, overlay.
     let d = max(rgb - 26.0 / 255.0, vec3f(0));
     let l = select(86.0, 108.0, popup) / 255.0;
-    var c = d + (l - dot(d, vec3f(0.3, 0.59, 0.11)));
-    let low = min(min(c.r, c.g), c.b);
-    let high = max(max(c.r, c.g), c.b);
-    if low < 0.0 { c = l + (c - l) * (l / (l - low)); }
-    if high > 1.0 { c = l + (c - l) * ((1.0 - l) / (high - l)); }
-    let x = mix(d, c, select(0.4, 0.6, popup));
+    let x = mix(d, luminosity(d, l), select(0.4, 0.6, popup));
+    if params.tint.a > 0.0 { return mix(x, params.tint.rgb, params.tint.a); }
     if popup {
         // Soft light #99060606.
         let soft = x - (1.0 - 12.0 / 255.0) * x * (1.0 - x);
@@ -74,13 +88,27 @@ fn material(rgb: vec3f) -> vec3f {
 
 fn sample_scene(uv: vec2f) -> vec4f {
     var at = uv;
-    if params.kernel.w == 4.0 {
+    if params.kernel.w < 2.0 && params.kernel.y == 0.0 {
+        // Clamp to the outer 2x2 block centers. Individual edge texels
+        // would bias the horizontal blur compared to the vertical pass.
+        let dims = vec2f(textureDimensions(source, 0));
+        at = clamp(at, 1.0 / dims, (2.0 * ceil(dims * 0.5) - 1.0) / dims);
+    } else if params.demo.w != 0.0 {
+        at = clamp(at, params.bounds.xy, params.bounds.zw);
+    } else if params.kernel.w == 4.0 {
         // Foreground effects may not pull neighboring controls into the blur.
         let region = params.region;
         let inset = min(vec2f(0.5) / vec2f(textureDimensions(source, 0)), (region.zw - region.xy) * 0.5);
         at = clamp(at, region.xy + inset, region.zw - inset);
     }
-    return textureSampleLevel(source, bilinear, at, 0.0);
+    let color = textureSampleLevel(source, bilinear, at, 0.0);
+    // BackdropEffects.kt chains colorControls before blur. Apply exactly once
+    // in the horizontal pass so brightening a sharp edge cannot bleach it.
+    if params.kernel.y == 0.0 && params.demo.w != 0.0 &&
+       any(params.controls.xyz != vec3f(0, 1, 1)) {
+        return adjust(color);
+    }
+    return color;
 }
 
 // Measure from the strongest edge. The endpoints can be reversed.
@@ -96,9 +124,9 @@ fn progressive(uv: vec2f) -> f32 {
     return 1.0 - pow(raw, ramp.w);
 }
 
-fn adjust(color: vec4f, xy: vec2f) -> vec4f {
+fn adjust(color: vec4f) -> vec4f {
     let controls = params.controls;
-    if color.a <= 0.001 || all(controls == vec4f(0, 1, 1, 0)) { return color; }
+    if color.a <= 0.001 || all(controls.xyz == vec3f(0, 1, 1)) { return color; }
     var c = color.rgb / color.a;
     if controls.x != 0.0 {
         // Approximate linear brightness, then contrast and saturation in sRGB.
@@ -109,31 +137,151 @@ fn adjust(color: vec4f, xy: vec2f) -> vec4f {
         let lum = dot(c, vec3f(0.2126, 0.7152, 0.0722));
         c = mix(vec3f(lum), c, controls.z);
     }
-    c = clamp(c, vec3f(0), vec3f(1));
-    if controls.w > 0.0 {
+    return vec4f(saturate(c) * color.a, color.a);
+}
+
+// Logo Blend: remap only CIE Lab L*, preserving a* and b*. Moving all
+// three normalized XYZ cube roots by the same amount leaves both intact.
+fn logo_lab(c: vec3f, dark: bool) -> vec3f {
+    let rgb = select(c / 12.92, pow((c + 0.055) / 1.055, vec3f(2.4)), c > vec3f(0.04045));
+    let xyz = vec3f(dot(rgb, vec3f(0.4124, 0.3576, 0.1805)),
+                    dot(rgb, vec3f(0.2126, 0.7152, 0.0722)),
+                    dot(rgb, vec3f(0.0193, 0.1192, 0.9505)));
+    let white = vec3f(0.95047, 1.0, 1.08883);
+    let q = xyz / white;
+    let f = select(7.787 * q + 16.0 / 116.0, pow(q, vec3f(1.0 / 3.0)), q > vec3f(0.008856));
+    let lightness = 116.0 * f.y - 16.0;
+    let mapped = mix(26.0, select(242.0, 245.0, dark), lightness / 100.0) * (100.0 / 255.0);
+    let g = f + (mapped - lightness) / 116.0;
+    let cube = g * g * g;
+    let v = white * select((g - 16.0 / 116.0) / 7.787, cube, cube > vec3f(0.008856));
+    let linear = saturate(vec3f(dot(v, vec3f(3.2406, -1.5372, -0.4986)),
+                                dot(v, vec3f(-0.9689, 1.8758, 0.0415)),
+                                dot(v, vec3f(0.0557, -0.2040, 1.0570))));
+    return select(12.92 * linear, 1.055 * pow(linear, vec3f(1.0 / 2.4)) - 0.055, linear > vec3f(0.0031308));
+}
+
+// ColorBlendToken.kt on the opaque demo backdrop. Layer arguments keep
+// the original byte values, including PlusDarker's alpha-aware subtraction.
+fn overlay_color(c: vec3f, tint: vec3f, alpha: f32) -> vec3f {
+    let s = tint / 255.0;
+    let result = select(1.0 - 2.0 * (1.0 - s) * (1.0 - c), 2.0 * s * c, c <= vec3f(0.5));
+    return mix(c, result, alpha / 255.0);
+}
+
+fn plus_darker(c: vec3f, tint: f32, alpha: f32) -> vec3f {
+    let a = alpha / 255.0;
+    return max(vec3f(0), c - (1.0 - tint / 255.0 * a) * a);
+}
+
+fn burn(c: vec3f, tint: f32, alpha: f32) -> vec3f {
+    let result = max(vec3f(0), 1.0 - (1.0 - c) * (255.0 / tint));
+    return mix(c, result, alpha / 255.0);
+}
+
+fn dodge(c: vec3f, tint: vec3f, alpha: f32) -> vec3f {
+    return mix(c, min(vec3f(1), c / (1.0 - tint / 255.0)), alpha / 255.0);
+}
+
+fn demo_blend(c: vec3f) -> vec3f {
+    let dark = params.demo.y > 0.0;
+    switch i32(params.demo.x) {
+        case 1, 2: { // Info Thin, Regular
+            let thin = params.demo.x == 1.0;
+            let a = select(179.0, 128.0, thin);
+            let s = select(20.0, 30.0, thin);
+            if dark { return plus_darker(c, s, a); }
+            return saturate(c + s * a / (255.0 * 255.0));
+        }
+        case 3: { // Colored Thin
+            if dark { return plus_darker(burn(c, 156.0, 26.0), 122.0, 51.0); }
+            let d = overlay_color(c, vec3f(28), 153.0);
+            return d - d * (1.0 - d) * ((1.0 - 86.0 / 255.0) * 128.0 / 255.0);
+        }
+        case 4: { // Colored Regular
+            if dark { return overlay_color(c, vec3f(0), 112.0) * (235.0 / 255.0); }
+            return saturate(overlay_color(c, vec3f(63), 128.0) + 28.0 * 230.0 / (255.0 * 255.0));
+        }
+        case 5: { // Colored Thick
+            if dark {
+                let d = overlay_color(burn(c, 122.0, 102.0), vec3f(116), 51.0);
+                return mix(d, vec3f(43.0 / 255.0), 50.0 / 255.0);
+            }
+            let d = dodge(overlay_color(c, vec3f(189), 230.0), vec3f(43), 153.0);
+            return mix(d, vec3f(156.0 / 255.0), 51.0 / 255.0);
+        }
+        case 6: { // Pured Regular
+            if dark { return c * (138.0 / 255.0) * (173.0 / 255.0); }
+            return mix(overlay_color(c, vec3f(0, 52, 249), 52.0), vec3f(1), 179.0 / 255.0);
+        }
+        case 7: { // Pured Thick
+            if dark { return mix(c * (179.0 / 255.0), vec3f(3.0 / 255.0), 128.0 / 255.0); }
+            return overlay_color(c, vec3f(0), 77.0) * (127.0 / 255.0);
+        }
+        case 8: { // Overlay Thin uses the same token in both themes
+            let d = mix(c, luminosity(c, 169.0 / 255.0), 77.0 / 255.0);
+            return plus_darker(d, 156.0, 26.0);
+        }
+        case 9: { // Overlay Thick
+            let d = mix(c, luminosity(c, 168.0 / 255.0), select(168.0, 102.0, dark) / 255.0);
+            if dark { return plus_darker(d, 156.0, 153.0); }
+            return overlay_color(d, vec3f(154), 255.0);
+        }
+        case 10: { // Logo Blend: burn/dodge, linear light, Lab
+            if dark {
+                let d = dodge(c, vec3f(161), 230.0);
+                return logo_lab(mix(d, saturate(d + 205.0 / 255.0), 77.0 / 255.0), true);
+            }
+            return logo_lab(saturate(burn(c, 74.0, 204.0) - 97.0 / 255.0), false);
+        }
+        case 11: { // Info Colored
+            return saturate(dodge(c, vec3f(156, 39, 176), 255.0) + 15.0 / 255.0);
+        }
+        default: { return c; }
+    }
+}
+
+fn finish(color: vec4f, xy: vec2f, uv: vec2f, strength: f32) -> vec4f {
+    var result = color;
+    if params.demo.w == 0.0 { result = adjust(result); }
+    if params.demo.x != 0.0 {
+        let weight = smoothstep(0.0, 1.0, strength);
+        let rgb = mix(result.rgb, demo_blend(result.rgb), weight);
+        result = vec4f(rgb, result.a);
+    }
+    if params.controls.w > 0.0 {
         // Deterministic three-channel dither in output pixel coordinates.
         var p = fract(xy.xyx * vec3f(0.1031, 0.1030, 0.0973));
         p = p + dot(p, p.yxz + 33.33);
-        let n = (fract((p.xxy + p.yzz) * p.zyx) - 0.5) * controls.w;
-        c = clamp(c + n.xxy + n.yzz, vec3f(0), vec3f(1));
+        let n = (fract((p.xxy + p.yzz) * p.zyx) - 0.5) * params.controls.w * result.a;
+        result = vec4f(clamp(result.rgb + n.xxy + n.yzz, vec3f(0), vec3f(result.a)), result.a);
     }
-    return vec4f(c * color.a, color.a);
+    if params.demo.z != 0.0 {
+        result *= textureSampleLevel(coverage, bilinear, uv, 0.0).a;
+    }
+    return result;
 }
 
 @fragment
 fn gaussian(v: Vertex) -> @location(0) vec4f {
     let kernel = params.kernel;
     let region = params.region;
-    // The second pass for a non-glass effect writes a cropped output texture.
+    // Average each 2x2 source block with one bilinear fetch. Normalized
+    // screen UVs would drift by half a texel at the center of odd extents.
     var uv = v.uv;
+    if kernel.w < 2.0 && kernel.y == 0.0 {
+        uv = v.position.xy * (2.0 / vec2f(textureDimensions(source, 0)));
+    }
+    // The second pass for a non-glass effect writes a cropped output texture.
     if kernel.w >= 2.0 && kernel.y != 0.0 {
         uv = mix(region.xy, region.zw, uv);
     }
-    var sigma = kernel.z;
+    var strength = 1.0;
     if kernel.w == 3.0 {
         // Vary the kernel itself in both passes to avoid a ghost of the sharp image.
-        sigma *= progressive(uv);
+        strength = progressive(uv);
     }
+    let sigma = kernel.z * strength;
     var sum = sample_scene(uv);
     if sigma >= 0.1 {
         // For wide non-glass kernels keep the same support but bound tap count.
@@ -152,7 +300,7 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
         sum = sum / total;
     }
     if kernel.y == 0.0 || sum.a == 0.0 { return sum; }
-    if kernel.w >= 2.0 && kernel.w < 5.0 { return adjust(sum, v.position.xy); }
+    if kernel.w >= 2.0 && kernel.w < 5.0 { return finish(sum, v.position.xy, uv, strength); }
     if sigma < 0.1 { return sum; }
     return vec4f(material(sum.rgb / sum.a) * sum.a, sum.a);
 }

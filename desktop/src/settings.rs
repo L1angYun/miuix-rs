@@ -4,21 +4,23 @@
 // The original examples are distributed under Apache-2.0.
 
 use egui::{
-    Align2, Color32 as C, Context, CursorIcon, FontId, Frame, Margin, Mesh, Painter, Rect,
-    Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Color32 as C, Context, CursorIcon, FontId, Frame, Margin, Mesh, Painter, Rect, Response, Sense,
+    Shape, Stroke, Ui, WidgetInfo, WidgetType, vec2,
 };
 use miuix::{
-    Button, Card, ColorSchemeMode, Dialog, GlassCard, GlassDropdownPreference, PALETTE_STYLES,
-    Palette, Preference, Slider, SmallTitle, Switch, SwitchPreference, ThemeColorSpec,
-    ThemeController,
+    Card, ColorSchemeMode, GlassCard, GlassDropdownPreference, PALETTE_STYLES, Palette, Preference,
+    Slider, SmallTitle, Switch, SwitchPreference, ThemeColorSpec, ThemeController,
     geometry::{fill_squircle, squircle_points, squircle_shape},
     typography::TextStyle,
 };
 
+mod about;
 mod brand;
 mod floating;
 mod licenses;
 mod scale;
+#[cfg(test)]
+mod tests;
 const REPOSITORY: &str = "https://github.com/L1angYun/miuix-rs";
 
 pub struct Settings {
@@ -57,7 +59,8 @@ pub struct Settings {
     pub block_input: bool,
     pub swipe_back: bool,
     swipe_origin: Option<egui::Pos2>,
-    about_started: Option<f64>,
+    about_state: about::About,
+    about_inset: f32,
 }
 
 impl Settings {
@@ -98,7 +101,8 @@ impl Settings {
             block_input: false,
             swipe_back: false,
             swipe_origin: None,
-            about_started: None,
+            about_state: about::About::default(),
+            about_inset: 0.,
         }
     }
 
@@ -131,6 +135,11 @@ impl Settings {
     }
 
     pub fn back(&mut self) {
+        if self.sub == 2 && (self.about_state.sheet || self.license) {
+            self.about_state.sheet = false;
+            self.license = false;
+            return;
+        }
         self.sub = if self.sub == 3 { 2 } else { 0 };
         self.license = false;
         self.scale_input = None;
@@ -138,8 +147,10 @@ impl Settings {
     }
 
     pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
-        if self.sub != 2 {
-            self.about_started = None;
+        if self.sub < 2 {
+            self.about_state = about::About::default();
+        } else if self.sub == 3 {
+            self.about_state.pause();
         }
         let previous = self.sub;
         let message = ui
@@ -159,6 +170,7 @@ impl Settings {
         if self.sub != 0
             && self.swipe_back
             && !self.license
+            && !self.about_state.sheet
             && self.scale_input.is_none()
             && ui.memory(|m| m.top_modal_layer().is_none())
             && !egui::Popup::is_any_open(ui.ctx())
@@ -531,95 +543,8 @@ impl Settings {
         );
     }
 
-    fn about(&mut self, ui: &mut Ui) -> Option<String> {
-        let p = Palette::of(ui);
-        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 485.5), Sense::hover());
-        let now = ui.input(|i| i.time);
-        let elapsed = (now - *self.about_started.get_or_insert(now)) as f32;
-        let top = ui.ctx().screen_rect().top();
-        let progress = ((top - header.top()) / (header.height() - 100.)).clamp(0., 1.);
-        about_background(ui, p.dark, elapsed, progress);
-        let origin = pos2(header.center().x, top);
-        let stage = |start: f32| ((progress - start) / 0.15).clamp(0., 1.);
-        let layer = |fade: f32| {
-            let mut painter = ui.painter().clone();
-            painter.multiply_opacity(1. - fade);
-            painter
-        };
-        let logo_scale = 1. - 0.05 * stage(0.35);
-        let painter = layer(stage(0.35));
-        let logo = Rect::from_center_size(origin + vec2(0., 239.2), Vec2::splat(88. * logo_scale));
-        brand::paint(&painter, logo.center(), logo_scale);
-        let size = 35.0_f32.min(header.width() / 7.8) * (1. - 0.05 * stage(0.20));
-        let painter = layer(stage(0.20));
-        let style = TextStyle::new(size).bold();
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            "Miuix for Rust".to_owned(),
-            style.font_id(ui),
-            C::WHITE,
-        );
-        job.sections[0].format.extra_letter_spacing = -size * 0.035;
-        let mut title = painter.layout_job(job);
-        let width = title.size().x.max(1.);
-        let colors = if p.dark {
-            [rgb(0x5674bc), rgb(0x4875ea), rgb(0x6081e9)]
-        } else {
-            [rgb(0x7e49a3), rgb(0x89539f), rgb(0x935f93)]
-        };
-        // Tint the actual glyph vertices so the ink follows the backdrop gradient.
-        for row in &mut std::sync::Arc::make_mut(&mut title).rows {
-            let row = std::sync::Arc::make_mut(&mut row.row);
-            for vertex in &mut row.visuals.mesh.vertices {
-                let t = (2. * vertex.pos.x / width).clamp(0., 2.);
-                let i = usize::from(t >= 1.);
-                vertex.color = colors[i].lerp_to_gamma(colors[i + 1], t - i as f32);
-            }
-        }
-        let at = origin + vec2(0., 315.5) - title.size() * 0.5;
-        painter.galley(at, title, colors[1]);
-        let painter = layer(stage(0.05));
-        painter.text(
-            origin + vec2(0., 350.),
-            Align2::CENTER_CENTER,
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            FontId::proportional(14. * (1. - 0.05 * stage(0.05))),
-            p.on_surface.gamma_multiply(if p.dark { 0.5 } else { 0.6 }),
-        );
-        glass_group(ui, |ui| {
-            for (title, site, url) in [
-                ("View Source", "GitHub", REPOSITORY),
-                ("Join Group", "Telegram", "https://t.me/YuKongA13579"),
-            ] {
-                if arrow(ui, title, site, None).on_hover_text(url).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                }
-            }
-        });
-        glass_group(ui, |ui| {
-            if arrow(ui, "License", "GPL-3.0-only", None).clicked() {
-                self.license = true;
-            }
-            if arrow(ui, "Third Party Licenses", "", None).clicked() {
-                self.sub = 3;
-            }
-        });
-        if self.license {
-            let (title, license) = ("GNU GPL v3.0", include_str!("../../LICENSE"));
-            let dialog = Dialog::new(title).show(ui.ctx(), |ui| {
-                if ui
-                    .add(Button::new("Close").width(ui.available_width()))
-                    .clicked()
-                {
-                    self.license = false;
-                }
-                ui.add_space(12.);
-                ui.label(license);
-            });
-            if dialog.should_close() {
-                self.license = false;
-            }
-        }
-        None
+    pub(crate) fn set_about_inset(&mut self, inset: f32) {
+        self.about_inset = inset.max(0.);
     }
 }
 
@@ -856,105 +781,4 @@ fn gradient(painter: &Painter, rect: Rect, radius: f32, top: C, bottom: C) {
         mesh.add_triangle(0, i + 1, (i + 1) % count + 1);
     }
     painter.add(mesh);
-}
-
-// Vector approximation of the 74 dp launcher mark in the 88 dp logo tile.
-// The two upper facets are lit from above, the base from its outer edges.
-fn smooth(t: f32) -> f32 {
-    let t = t.clamp(0., 1.);
-    t * t * (3. - 2. * t)
-}
-
-fn field_noise(at: Vec2) -> f32 {
-    let hash = |x: f32, y: f32| {
-        let p = (x * 0.13).rem_euclid(1.);
-        let q = (y * 0.13).rem_euclid(1.);
-        let v = p * (q + 3.333) + q * (p + 3.333) + p * (p + 3.333);
-        ((p + q + 2. * v) * (p + v)).rem_euclid(1.)
-    };
-    let x = at.x.floor();
-    let y = at.y.floor();
-    let u = smooth(at.x - x);
-    let v = smooth(at.y - y);
-    let row = |y| hash(x, y) * (1. - u) + hash(x + 1., y) * u;
-    smooth(row(y) * (1. - v) + row(y + 1.) * v)
-}
-
-// Sample the four moving control points from BgEffectPainter and OS3BgFrag
-// on a coarse mesh. This keeps the same field on both native GPU backends.
-fn about_background(ui: &Ui, dark: bool, elapsed: f32, progress: f32) {
-    let screen = ui.ctx().screen_rect();
-    let mut bounds = screen;
-    bounds.min.x = ui.max_rect().left();
-    bounds.max.x = ui.max_rect().right();
-    if !bounds.is_positive() || progress >= 1. {
-        return;
-    }
-
-    let moving = ui.style().animation_time > 0.;
-    let time = if dark { 0.93 } else { 3.31 } + if moving { elapsed } else { 0. };
-    if moving {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(33));
-    }
-
-    let colors: [[f32; 4]; 4] = if dark {
-        [
-            [0.07, 0.15, 0.79, 0.5],
-            [0.62, 0.21, 0.67, 0.5],
-            [0.06, 0.25, 0.84, 0.5],
-            [0., 0.20, 0.78, 0.5],
-        ]
-    } else {
-        [
-            [0.58, 0.74, 1., 1.],
-            [1., 0.90, 0.93, 1.],
-            [0.74, 0.76, 1., 1.],
-            [0.97, 0.77, 0.84, 1.],
-        ]
-    };
-    let offset = if dark { 0.4 } else { 0.2 };
-    let points = [(0.8, 0.2), (0.8, 0.9), (0.2, 0.9), (0.2, 0.2)].map(|(x, y)| {
-        let x = x + (time + y).sin() * offset;
-        vec2(x, y + (time + x).cos() * offset)
-    });
-    let h = (bounds.width() / bounds.height()).max(0.8);
-    let mut mesh = Mesh::default();
-    const NX: u32 = 32;
-    const NY: u32 = 48;
-    for i in 0..=NY {
-        for j in 0..=NX {
-            let uv = vec2(j as f32 / NX as f32, i as f32 / NY as f32);
-            let at = vec2(uv.x, 0.5 + (0.4 - uv.y) / h);
-            let noise = field_noise(vec2(uv.x, 1. - uv.y) * 1.5 - Vec2::splat(time));
-            let mut rgb = [0_f32; 3];
-            let mut alpha = 0.;
-            for (point, c) in points.iter().zip(colors) {
-                let t = smooth(1. - (at - *point).length());
-                for (channel, value) in rgb.iter_mut().zip(c) {
-                    *channel += (value * c[3] - *channel) * t;
-                }
-                alpha += (c[3] - alpha) * t;
-            }
-            // Desaturating HSV at fixed value is a mix with the largest channel.
-            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
-            let saturation = if dark { 0.17 } else { 0.20 };
-            let light = if dark { 0. } else { 0.1 };
-            let [r, g, b] = rgb.map(|v| {
-                let color = v + noise * ((peak - v) * saturation + light * alpha);
-                (255. * color.min(alpha) * (1. - progress)).round() as u8
-            });
-            let a = (255. * alpha * (1. - progress)).round() as u8;
-            mesh.colored_vertex(
-                bounds.min + uv * bounds.size(),
-                C::from_rgba_premultiplied(r, g, b, a),
-            );
-            if i > 0 && j > 0 {
-                let n = (NX + 1) * i + j;
-                mesh.add_triangle(n - NX - 2, n - 1, n);
-                mesh.add_triangle(n - NX - 2, n, n - NX - 1);
-            }
-        }
-    }
-    ui.painter_at(bounds).add(mesh);
 }

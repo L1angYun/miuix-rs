@@ -3,6 +3,7 @@
 // Rust adaptation of ComponentDemo.kt and the component destinations.
 pub(crate) mod dialog_snapshots;
 mod expansion;
+mod header;
 mod load_more;
 pub(crate) mod menu_snapshots;
 mod multi;
@@ -14,15 +15,16 @@ pub(crate) mod snapshots;
 #[cfg(test)]
 mod transition_tests;
 use crate::examples::Examples;
+#[cfg(test)]
+use egui::Rect;
 use egui::{
-    Align2, Context, FontId, Frame, Id, LayerId, Order, Rect, Sense, Ui, UiBuilder, Vec2,
-    emath::TSTransform, vec2,
+    Context, Frame, Id, LayerId, Order, Sense, Ui, UiBuilder, Vec2, emath::TSTransform, vec2,
 };
 use miuix::nav::{
     NavDisplay, NavExpansion, NavLayer, NavLifecycle, NavPhase, NavSourceShape,
     NavTransitionSource, nav_is_returning, nav_transform_group,
 };
-use miuix::{ArrowPreference, Card, NavController, Palette, SmallTitle, Snackbar, Symbol};
+use miuix::{ArrowPreference, Card, NavController, Palette, SmallTitle, Snackbar};
 use std::collections::HashMap;
 
 const NESTED_ROUTE: &str = "Nested Navigation Test";
@@ -116,7 +118,6 @@ struct Destination {
     inner_display: NavDisplay<usize>,
     inner_owns_back: bool,
     show_top_app_bar: bool,
-    nested_scroll: f32,
 }
 
 impl Destination {
@@ -137,7 +138,6 @@ impl Destination {
             show_top_app_bar: true,
             glass_top: true,
             blur: true,
-            nested_scroll: 0.,
         }
     }
 }
@@ -462,7 +462,12 @@ impl Destination {
                         .show(ui, self.show_top_app_bar, self.glass_top, self.blur),
                 )
             }
-            "Overscroll + Load More Test" => Some(self.load_more.show(ui, self.show_top_app_bar)),
+            "Overscroll + Load More Test" => {
+                Some(
+                    self.load_more
+                        .show(ui, self.show_top_app_bar, self.glass_top, self.blur),
+                )
+            }
             "PullToRefresh" => Some(self.examples.show_refresh_styled(
                 ui,
                 self.show_top_app_bar,
@@ -477,10 +482,6 @@ impl Destination {
             }
             return;
         }
-        if route == NESTED_ROUTE {
-            self.show_nested(ui, p, nav);
-            return;
-        }
         if route == "Glass Component" {
             if self.glass.show(ui, &mut self.effects) && layer.interactive {
                 nav.pop();
@@ -488,53 +489,35 @@ impl Destination {
             }
             return;
         }
-        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.), Sense::hover());
-        let center = header.left_center() + vec2(32., 0.);
-        let hit = ui.interact(
-            Rect::from_center_size(center, Vec2::splat(44.)),
-            ui.id().with("back"),
-            Sense::click(),
-        );
-        hit.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, hit.enabled(), "Back")
-        });
-        if hit.enabled() && hit.has_focus() {
-            ui.painter()
-                .circle_stroke(center, 22., (1.5_f32, p.primary));
-        }
-        if hit.is_pointer_button_down_on() {
-            ui.painter().circle_filled(center, 22., p.secondary);
-        }
-        Symbol::Back.paint(
-            ui.painter(),
-            Rect::from_center_size(center, Vec2::splat(28.)),
-            p.on_background,
-        );
-        if hit
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-            && layer.interactive
-        {
-            nav.pop();
-            ui.ctx().request_repaint();
-        }
         let title = match route {
             "Navigation test" | "Expansion detail" => format!("Navigate Test {}", layer.index),
-            _ => route.into(),
+            NESTED_ROUTE => "Nested Navigation".to_owned(),
+            _ => route.to_owned(),
         };
-        ui.painter().text(
-            header.left_center() + vec2(63., 0.),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::proportional(19.),
-            p.on_background,
-        );
-        if route.ends_with("Blur") {
-            self.material(ui, route);
-        } else if route == "Expansion detail" || GROUPS.last().unwrap().1.contains(&route) {
-            self.navigation_page(ui, nav);
-        } else if let Some(text) = self.examples.show(ui, route) {
-            self.message = Some(Snackbar::new(text));
+        let back = header::Header::new(self).show(ui, route, &title, |ui| match route {
+            NESTED_ROUTE => self.show_nested(ui, p, nav),
+            "Navigation test" | "Expansion detail" => self.navigation_page(ui, nav),
+            route if route.ends_with("Blur") => {
+                Frame::NONE
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| self.effects.show(ui, route));
+                ui.add_space(12.);
+            }
+            _ => {
+                if let Some(text) = self.examples.show_content(ui, route) {
+                    self.message = Some(Snackbar::new(text));
+                }
+            }
+        });
+        // Header Back always addresses this outer entry. A departing copy of
+        // the same route must not pop a newly pushed entry during a handoff.
+        if back
+            && layer.interactive
+            && nav.back_stack.len() == layer.index + 1
+            && nav.current() == Some(layer.key)
+            && nav.pop()
+        {
+            ui.ctx().request_repaint();
         }
         if layer.interactive
             && let Some(msg) = &mut self.message
@@ -544,45 +527,26 @@ impl Destination {
         }
     }
 
-    fn material(&mut self, ui: &mut Ui, route: &str) {
-        miuix::VerticalScrollBar::new()
-            .id_salt(route)
-            .show(ui, |ui| {
-                Frame::NONE
-                    .inner_margin(egui::Margin::symmetric(12, 0))
-                    .show(ui, |ui| {
-                        self.effects.show(ui, route);
-                    });
-            });
-    }
-
     fn navigation_page(&mut self, ui: &mut Ui, nav: &mut NavController<&'static str>) {
-        miuix::VerticalScrollBar::new()
-            .id_salt("nav-test")
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                if let Some((steps, origin)) = navigation::continuous(ui) {
-                    if steps == 0 {
-                        nav.pop_until(|route| {
-                            !matches!(*route, "Navigation test" | "Expansion detail")
-                        });
-                    } else {
-                        if self.expand_rows && steps == 1 {
-                            self.selected = Some(origin);
-                        }
-                        for _ in 0..steps {
-                            nav.push("Navigation test");
-                        }
-                    }
-                    ui.ctx().request_repaint();
-                }
-                if let Some(origin) = expansion::section(ui, self.squircle) {
+        if let Some((steps, origin)) = navigation::continuous(ui) {
+            if steps == 0 {
+                nav.pop_until(|route| !matches!(*route, "Navigation test" | "Expansion detail"));
+            } else {
+                if self.expand_rows && steps == 1 {
                     self.selected = Some(origin);
-                    nav.push("Expansion detail");
-                    ui.ctx().request_repaint();
                 }
-                navigation::details(ui);
-            });
+                for _ in 0..steps {
+                    nav.push("Navigation test");
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(origin) = expansion::section(ui, self.squircle) {
+            self.selected = Some(origin);
+            nav.push("Expansion detail");
+            ui.ctx().request_repaint();
+        }
+        navigation::details(ui);
     }
 }
 

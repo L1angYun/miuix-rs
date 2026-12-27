@@ -7,19 +7,41 @@ use crate::{
     gallery::Gallery,
     gpu::{Gpu, Result},
 };
-use egui::{Event, PointerButton, pos2};
+use egui::{Event, FullOutput, PointerButton, Pos2, Shape};
 use std::path::Path;
+
+/// Select the visible text of the actual control. The title can wrap and
+/// pushes all following rows down by a font- and density-dependent amount.
+pub(super) fn target(output: &FullOutput, label: &str, occurrence: usize) -> Option<Pos2> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| {
+            let Shape::Text(text) = &s.shape else {
+                return None;
+            };
+            let pos = text.visual_bounding_rect().center();
+            (text.galley.text() == label && s.clip_rect.contains(pos)).then_some(pos)
+        })
+        .nth(occurrence)
+}
 
 pub(crate) fn capture(folder: &Path) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let mut gpu = pollster::block_on(Gpu::new(None))?;
+    replay(|file, size, ctx, output| gpu.snapshot(&folder.join(file), size, ctx, output))
+}
+
+fn replay(
+    mut save: impl FnMut(String, [u32; 2], &egui::Context, FullOutput) -> Result<()>,
+) -> Result<()> {
     for (theme, dark) in [("light", false), ("dark", true)] {
-        for (name, x, y) in [
-            ("row", 180., 390.),
-            ("card", 64., 492.),
-            ("circle", 180., 492.),
-            ("star", 296., 492.),
-            ("aosp", 180., 125.),
+        for (name, label, occurrence) in [
+            ("row", "Push another Navigation page", 1),
+            ("card", "Title", 0),
+            ("circle", "Title", 1),
+            ("star", "Title", 2),
+            ("aosp", "Push another Navigation page", 0),
         ] {
             let ctx = egui::Context::default();
             let mut gallery = Gallery::new(&ctx, dark);
@@ -32,13 +54,7 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
             let size = [735, 1470];
             let mut input = Input::default();
             let mut output = egui::FullOutput::default();
-            let pos = pos2(x, y);
-            let button = |pressed| Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            };
+            let mut pos = Pos2::ZERO;
             for (i, time) in [
                 0., 0.04, 0.08, 0.12, 0.16, 0.187, 0.22, 0.24, 0.30, 0.72, 0.74, 0.78, 1.3,
             ]
@@ -51,6 +67,12 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
                 } else {
                     egui::Theme::Light
                 });
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
                 raw.events = match i {
                     2 => vec![Event::PointerMoved(pos), button(true)],
                     3 => vec![button(false)],
@@ -65,6 +87,10 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
                     _ => vec![],
                 };
                 output.append(ctx.run(raw, |ctx| gallery.show(ctx)));
+                if i == 1 {
+                    pos = target(&output, label, occurrence)
+                        .ok_or_else(|| format!("No visible navigation target for {name}"))?;
+                }
                 let routes = &gallery.demo.as_ref().unwrap().routes;
                 if i == 5
                     && (routes.nav.back_stack.len() != 3
@@ -83,10 +109,15 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
                     12 if name == "star" => "restored",
                     _ => continue,
                 };
-                let file = folder.join(format!("{theme}-{name}-{phase}.png"));
-                gpu.snapshot(&file, size, &ctx, std::mem::take(&mut output))?;
+                let file = format!("{theme}-{name}-{phase}.png");
+                save(file, size, &ctx, std::mem::take(&mut output))?;
             }
         }
     }
     Ok(())
+}
+
+#[test]
+fn desktop_navigation_samples_hit_the_visible_controls_and_return() -> Result<()> {
+    replay(|_, _, _, _| Ok(()))
 }

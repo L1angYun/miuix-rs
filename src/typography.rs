@@ -55,6 +55,13 @@ pub fn control_family() -> FontFamily {
     FontFamily::Name("Miuix Control".into())
 }
 
+/// Register the host's MiSans Medium face here to enable fractional placement
+/// of short, single-line Latin labels on the glass navigation bar. The ordinary
+/// proportional stack still handles wrapping, fallback fonts and other scripts.
+pub fn navigation_family() -> FontFamily {
+    FontFamily::Name("Miuix Navigation".into())
+}
+
 /// A scalable style. Only the paragraph has an explicit line-height override.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyle {

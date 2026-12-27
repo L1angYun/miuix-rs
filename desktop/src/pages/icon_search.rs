@@ -65,7 +65,7 @@ impl Pages {
             .scroll_material_threshold(GlassSearchOverlay::VERTICAL_PADDING + 4.)
             .backdrop_texture(crate::gpu::OVERLAY_GLASS)
             .progressive_texture(TextureId::User(u64::MAX - 3))
-            .foreground_texture(TextureId::User(u64::MAX - 4))
+            .foreground_filter(crate::gpu::popup_filter)
             .blur_enabled(self.blur_icons);
         let top = overlay.content_top();
         let mut open = self.searching;
@@ -98,7 +98,6 @@ impl Pages {
             TextEdit::store_state(ctx, id, state);
             response.field.request_focus();
         }
-        // The overlay lays out results before editing its floating field.
         if self.searching && self.last_query != self.query {
             ctx.request_repaint();
         }

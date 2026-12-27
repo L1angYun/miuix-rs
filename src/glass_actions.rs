@@ -16,6 +16,9 @@
 //! }
 //! ```
 
+mod navigation_layout;
+pub use navigation_layout::GlassNavigationLayout;
+
 use crate::{GlassNavigationBar, GlassSurface, Symbol};
 use egui::{
     Frame, Id, InnerResponse, Margin, Rect, Sense, Shape, TextureId, Ui, UiBuilder, Vec2,
@@ -146,8 +149,14 @@ impl Motion {
         id: Id,
         rect: Rect,
         filter: Option<GlassBarFilter>,
+        layer: egui::LayerId,
     ) -> (Ui, Option<ShapeIdx>) {
-        let mut child = ui.new_child(UiBuilder::new().id_salt((id, self.session)).max_rect(rect));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt((id, self.session))
+                .max_rect(rect)
+                .layer_id(layer),
+        );
         if !self.visible {
             child.disable();
         }
@@ -187,33 +196,81 @@ pub fn glass_navigation_transition(
         return;
     }
     if !visible {
-        ui.interact(rect, key.with("exit"), Sense::click_and_drag());
+        ui.interact(rect, key.with("exit"), Sense::CLICK | Sense::DRAG);
     }
-    let (mut child, slot) = state.child(ui, key, rect, filter);
-    let layer = ui.layer_id();
-    let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
-    content(&mut child);
-    let scale = 0.6 + 0.4 * state.opacity;
-    if scale < 1. {
-        let transform = TSTransform::new(rect.center().to_vec2() * (1. - scale), scale);
-        let screen = ui.ctx().screen_rect();
-        ui.ctx().graphics_mut(|g| {
-            let list = g.entry(layer);
-            let end = list.next_idx();
-            list.transform_range(start, end, transform);
-            if let Some(texture) = texture
-                && screen.is_positive()
-            {
-                for n in start.0..end.0 {
-                    list.mutate_shape(ShapeIdx(n), |s| {
-                        crate::glass_dialog::align_backdrop(&mut s.shape, texture, screen)
-                    });
-                }
+    NavigationLayer {
+        rect,
+        texture,
+        filter,
+        scale: 0.6 + 0.4 * state.opacity,
+    }
+    .paint(ui, key, state, content);
+}
+
+struct NavigationLayer {
+    rect: Rect,
+    texture: Option<TextureId>,
+    filter: Option<GlassBarFilter>,
+    scale: f32,
+}
+
+impl NavigationLayer {
+    fn paint<R>(
+        self,
+        ui: &mut Ui,
+        key: Id,
+        state: Motion,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
+        let Self {
+            rect,
+            texture,
+            filter,
+            scale,
+        } = self;
+        let parent = ui.layer_id();
+        let ctx = ui.ctx().clone();
+        let layer = egui::LayerId::new(parent.order, key.with("navigation_zoom"));
+        if scale >= 1. {
+            ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+            let (mut child, _) = state.child(ui, key, rect, None, parent);
+            return content(&mut child);
+        }
+        // egui hit testing uses the layer transform, whereas the GPU filter
+        // must composite the group's shapes inline, in the parent's draw order.
+        // Nest absolute input transforms and keep only one sublayer depth.
+        let local = TSTransform::new(rect.center().to_vec2() * (1. - scale), scale);
+        let to_screen = ctx.layer_transform_to_global(parent).unwrap_or_default();
+        let root = ctx
+            .memory(|m| m.areas().parent_layer(parent))
+            .unwrap_or(parent);
+        ctx.set_sublayer(root, layer);
+        ctx.set_transform_layer(layer, to_screen * local);
+        let (mut child, slot) = state.child(ui, key, rect, filter, layer);
+        child.set_clip_rect(local.inverse().mul_rect(ui.clip_rect()));
+        let result = content(&mut child);
+        drop(child);
+        let screen = ctx.screen_rect();
+        ctx.graphics_mut(|g| {
+            let mut painted = std::mem::take(g.entry(layer));
+            painted.transform(local);
+            let target = g.entry(parent);
+            for n in 0..painted.next_idx().0 {
+                painted.mutate_shape(ShapeIdx(n), |clipped| {
+                    let mut shape = std::mem::replace(&mut clipped.shape, Shape::Noop);
+                    if let Some(texture) = texture
+                        && screen.is_positive()
+                    {
+                        crate::glass_dialog::align_backdrop(&mut shape, texture, screen);
+                    }
+                    target.add(clipped.clip_rect, shape);
+                });
             }
         });
-        if let (Some(filter), Some(slot)) = (filter, slot) {
-            filter(ui, slot, transform.mul_rect(rect), state.opacity);
+        if let Some((filter, slot)) = filter.zip(slot) {
+            filter(ui, slot, local.mul_rect(rect), state.opacity);
         }
+        result
     }
 }
 
@@ -316,7 +373,7 @@ impl<'a> GlassActionBar<'a> {
         }
         let offset = vec2(0., 15. * (1. - state.position));
         let rect = ui.available_rect_before_wrap().translate(offset);
-        let (mut child, slot) = state.child(ui, key, rect, self.filter);
+        let (mut child, slot) = state.child(ui, key, rect, self.filter, ui.layer_id());
         let mut placeholder = 0;
         let mut bar = GlassNavigationBar::new(&mut placeholder, self.labels)
             .default_window_insets_padding(self.padding)
@@ -337,7 +394,7 @@ impl<'a> GlassActionBar<'a> {
         let mut inner = None;
         let response = bar.render(&mut child, Some(&mut inner));
         if !self.visible {
-            ui.interact(response.rect, key.with("exit"), Sense::click_and_drag());
+            ui.interact(response.rect, key.with("exit"), Sense::CLICK | Sense::DRAG);
         }
         ui.advance_cursor_after_rect(response.rect.translate(-offset));
         if let (Some(filter), Some(slot)) = (self.filter, slot) {

@@ -1,12 +1,11 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Native equivalents of the example BlurSection.kt controls.
-use egui::{
-    Align2, Color32, Context, FontId, Id, Rect, Sense, TextureHandle, TextureId, Ui, pos2, vec2,
-};
+use egui::{Color32, Context, Id, Rect, Sense, TextureHandle, TextureId, Ui, pos2, vec2};
 use miuix::{
-    Card, GlassSurface, SliderPreference, SmallTitle, SpinnerPreference, SwitchPreference,
-    geometry::squircle_points,
+    Card, EdgeLightSource, EdgePeak, EdgeStroke, GlassEffect, GlassShape, SliderPreference,
+    SmallTitle, SpinnerPreference, SwitchPreference, geometry::squircle_points,
+    typography::TextStyles,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -43,9 +42,64 @@ impl Config {
                 .unwrap_or_default()
         })
     }
-    fn apply(self, ctx: &Context) {
-        ctx.data_mut(|d| d.insert_temp(Id::new("blur-configuration"), self));
+}
+
+// ColorBlendToken.kt order for the two backdrop examples. The foreground
+// example has its own subset, plus Logo Blend and Info Colored.
+const BLENDS: [&str; 12] = [
+    "None",
+    "Info Thin",
+    "Info Regular",
+    "Colored Thin",
+    "Colored Regular",
+    "Colored Thick",
+    "Pured Regular",
+    "Pured Thick",
+    "Overlay Thin",
+    "Overlay Thick",
+    "Logo Blend",
+    "Info Colored",
+];
+const FOREGROUND_BLENDS: [usize; 8] = [0, 10, 3, 4, 5, 6, 8, 11];
+
+/// A draw-list marker scopes settings to this preview, even while two pages
+/// are visible during a route transition. Foreground text follows the marker.
+#[derive(Clone, Copy)]
+pub(crate) struct Preview {
+    pub config: Config,
+    pub blend: usize,
+    pub dark: bool,
+    pub texture: TextureId,
+}
+
+impl Preview {
+    pub(crate) fn begin(self, painter: &egui::Painter, rect: Rect) {
+        painter.add(egui::Shape::Callback(egui::PaintCallback {
+            rect,
+            callback: std::sync::Arc::new(self),
+        }));
     }
+}
+
+// EdgeStrokes (bloom), distinct from the glass surface's GlassEdgeStrokes.
+fn edge(index: usize, dark: bool) -> Option<EdgeStroke> {
+    let (bevel, alpha, primary, y, z, secondary) = match (index, dark) {
+        (1, false) => (3.5, 13, 0.3, 0.6, -0.5, 0.2),
+        (1, true) => (1.7, 13, 0.4, 0.6, -0.5, 0.25),
+        (2, false) => (2.8, 13, 0.4, 0.8, -0.5, 0.25),
+        (2, true) => (2., 15, 0.5, 0.8, -0.5, 0.25),
+        (3, false) => (2.6, 13, 0.6, 0.95, -0.5, 0.35),
+        (3, true) => (2.3, 20, 0.6, 0.95, -0.36, 0.25),
+        _ => return None,
+    };
+    Some(EdgeStroke {
+        width: 0.8,
+        bevel,
+        color: Color32::from_white_alpha(alpha),
+        primary: EdgeLightSource::new(0.5, 0.5, -0.5, primary),
+        secondary: EdgeLightSource::new(0.5, y, z, secondary),
+        peak: EdgePeak::Axial,
+    })
 }
 pub struct Effects {
     settings: [Config; 3],
@@ -53,6 +107,7 @@ pub struct Effects {
     blend: [usize; 3],
     stroke: usize,
     dynamic: bool,
+    phase: f32,
 }
 impl Default for Effects {
     fn default() -> Self {
@@ -60,6 +115,7 @@ impl Default for Effects {
             settings: [
                 Config {
                     radius: 40.,
+                    noise: 0.0045,
                     ..Default::default()
                 },
                 Config {
@@ -67,14 +123,16 @@ impl Default for Effects {
                     ..Default::default()
                 },
                 Config {
-                    radius: 5.,
+                    radius: 100.,
+                    noise: 0.0045,
                     ..Default::default()
                 },
             ],
             wallpaper: None,
-            blend: [0, 0, 1],
-            stroke: 1,
+            blend: [5, 0, 1],
+            stroke: 3,
             dynamic: true,
+            phase: 0.,
         }
     }
 }
@@ -117,14 +175,12 @@ impl Effects {
 
     pub fn show(&mut self, ui: &mut Ui, route: &str) {
         const DIRECTIONS: [&str; 4] = ["Top", "Bottom", "Left", "Right"];
-        const BLENDS: [&str; 5] = [
-            "None",
-            "Info Thin",
-            "Info Regular",
-            "Colored Thin",
-            "Colored Regular",
+        const EDGES: [&str; 4] = [
+            "Disabled",
+            "Large Container",
+            "Medium Container",
+            "Small Container",
         ];
-        const EDGES: [&str; 4] = ["None", "Small", "Middle", "Large"];
         let i = match route {
             "Progressive Blur" => 1,
             "Foreground Blur" => 2,
@@ -132,84 +188,114 @@ impl Effects {
         };
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 280.), Sense::hover());
         let center = rect.center();
+        let styles = TextStyles::default();
         if i != 2 {
             self.background(ui, rect);
         } else {
             let painter = ui.painter_at(rect);
             miuix::geometry::fill_squircle(&painter, rect, 16., Color32::from_rgb(62, 88, 166));
-            let t = if self.dynamic {
+            if self.dynamic && ui.style().animation_time > 0. && ui.is_rect_visible(rect) {
+                self.phase += 0.4 * ui.input(|i| i.stable_dt.min(0.1));
                 ui.ctx().request_repaint();
-                ui.input(|i| i.time as f32) * 0.4
-            } else {
-                0.
-            };
+            }
             for (phase, color) in [(0., 0x579cf7), (2., 0xaf84e9), (4., 0x2fbeb1)] {
-                let a = t + phase;
+                let a = self.phase + phase;
                 painter.circle_filled(
                     center + vec2(88. * a.sin(), 50. * a.cos()),
                     84.,
                     Color32::from_rgb((color >> 16) as u8, (color >> 8) as u8, color as u8),
                 );
             }
-            painter.text(
-                center,
-                Align2::CENTER_CENTER,
-                "Foreground Blur\nMiuix Demo",
-                FontId::proportional(32.),
-                Color32::WHITE,
-            );
         }
         let config = &mut self.settings[i];
-        let area = if i == 0 {
+        let mut area = if i == 0 {
             Rect::from_center_size(center, vec2(rect.width() * 0.8, 140.))
         } else {
             rect
         };
-        let radius = if i == 0 { 24. } else { 16. };
-        let surface = GlassSurface::new()
-            .corner_radius(radius)
-            .shadow(false)
-            .stroke(i == 0 && self.stroke != 0)
-            .backdrop_texture(TextureId::User(u64::MAX - 2 - i as u64));
-        surface.paint(ui, area);
         let dark = ui.visuals().dark_mode;
-        let blend = self.blend[i];
-        if blend > 0 {
-            let alpha = if blend % 2 == 1 { 36 } else { 74 };
-            let color = if blend >= 3 {
-                miuix::Palette::of(ui)
-                    .primary
-                    .gamma_multiply(alpha as f32 / 255.)
-            } else if dark {
-                Color32::from_black_alpha(alpha)
-            } else {
-                Color32::from_white_alpha(alpha)
-            };
-            miuix::geometry::fill_squircle(ui.painter(), area, radius, color);
+        let blend = if i == 2 {
+            FOREGROUND_BLENDS[self.blend[i]]
+        } else {
+            self.blend[i]
+        };
+        let texture = TextureId::User(u64::MAX - 2 - i as u64);
+        let mask = (i == 2 && ui.is_rect_visible(area)).then(|| {
+            // Compose's DstIn uses the glyphs only as coverage. The
+            // background, without text, is the input to the Gaussian.
+            let mut job = styles.title1.bold().layout_job(
+                ui,
+                "Foreground Blur\nMiuix Demo",
+                Color32::WHITE,
+                rect.width(),
+            );
+            job.halign = egui::Align::Center;
+            let galley = ui.painter().layout_job(job);
+            let pos = center - galley.rect.center().to_vec2();
+            area = galley
+                .rect
+                .translate(pos.to_vec2())
+                .expand(2.)
+                .intersect(rect);
+            (pos, galley)
+        });
+        // A scrolled-out text mask must not leave a marker that can claim
+        // the next page's foreground during a transition.
+        if ui.is_rect_visible(area) {
+            Preview {
+                config: *config,
+                blend,
+                dark,
+                texture,
+            }
+            .begin(ui.painter(), rect);
+            if let Some((pos, galley)) = mask {
+                ui.painter_at(rect).galley(pos, galley, Color32::WHITE);
+            }
+            let mut effect = GlassEffect::new().shading(false).backdrop_texture(texture);
+            if i == 0 {
+                effect = effect.stroke(edge(self.stroke, dark));
+            }
+            effect
+                .shape(
+                    [
+                        GlassShape::new(24.),
+                        GlassShape::new(16.),
+                        GlassShape::RECTANGLE,
+                    ][i],
+                )
+                .paint(ui, area);
         }
-        if i < 2 {
-            let text = if i == 1 {
-                format!(
+        if i < 2 && ui.is_rect_visible(area) {
+            let width = (area.width() - 12.).max(1.);
+            let layout = |style: miuix::typography::TextStyle, text: &str, color| {
+                let mut job = style.layout_job(ui, text, color, width);
+                job.halign = egui::Align::Center;
+                ui.painter().layout_job(job)
+            };
+            let draw = |g: std::sync::Arc<egui::Galley>, offset| {
+                ui.painter_at(area).galley(
+                    center - g.rect.center().to_vec2() + vec2(0., offset),
+                    g,
+                    Color32::WHITE,
+                );
+            };
+            if i == 1 {
+                let label = format!(
                     "Progressive Blur\n{} | R={} | {}",
                     DIRECTIONS[config.direction], config.radius as i32, BLENDS[blend]
-                )
+                );
+                draw(layout(styles.headline2, &label, Color32::WHITE), 0.);
             } else {
-                format!(
-                    "Texture Blur | R={}\n{} | {}",
-                    config.radius as i32, BLENDS[blend], EDGES[self.stroke]
-                )
-            };
-            let galley = ui.painter().layout_job(egui::text::LayoutJob::simple(
-                text,
-                FontId::proportional(16.),
-                Color32::WHITE,
-                area.width() - 12.,
-            ));
-            ui.painter().galley(
-                center - galley.rect.center().to_vec2(),
-                galley,
-                Color32::WHITE,
-            );
+                let colors = miuix::Colors::of(ui);
+                let title = format!("Texture Blur | R={}", config.radius as i32);
+                let caption = format!("{} | {}", BLENDS[blend], EDGES[self.stroke]);
+                let title = layout(styles.headline2, &title, colors.on_background);
+                let caption = layout(styles.body2, &caption, colors.on_surface_variant_actions);
+                let y = title.size().y * 0.5 + 2.;
+                draw(title, -caption.size().y * 0.5 - 2.);
+                draw(caption, y);
+            }
         }
         ui.add_space(12.);
         ui.add(SmallTitle::new("Settings").inset(16.));
@@ -217,7 +303,13 @@ impl Effects {
             if i == 1 {
                 SpinnerPreference::new("Direction", &mut config.direction, &DIRECTIONS).show(ui);
             }
-            SpinnerPreference::new("Blend Mode", &mut self.blend[i], &BLENDS).show(ui);
+            let foreground = FOREGROUND_BLENDS.map(|i| BLENDS[i]);
+            let modes = if i == 2 {
+                &foreground[..]
+            } else {
+                &BLENDS[..10]
+            };
+            SpinnerPreference::new("Blend Mode", &mut self.blend[i], modes).show(ui);
             if i == 0 {
                 SpinnerPreference::new("Edge Stroke", &mut self.stroke, &EDGES).show(ui);
             }
@@ -229,7 +321,11 @@ impl Effects {
             }
             ui.add(miuix::Divider);
             let mut slider = |name: &str, value: &mut f32, lo, hi| {
-                let label = format!("{value:.2}");
+                let label = match name {
+                    "Blur Radius" => format!("{}", *value as i32),
+                    "Noise" => format!("{value:.4}"),
+                    _ => format!("{value:.2}"),
+                };
                 ui.add(SliderPreference::new(name, value, lo..=hi).value_text(&label));
             };
             slider(
@@ -249,6 +345,51 @@ impl Effects {
                 slider("Saturation", &mut config.saturation, 0., 3.);
             }
         });
-        config.apply(ui.ctx());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_preview_carries_its_own_defaults_and_a_clipped_mask_leaves_no_marker() {
+        let ctx = Context::default();
+        let mut effects = Effects::default();
+        let mut render = |route, height| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., height))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| effects.show(ui, route));
+                },
+            );
+            ctx.tessellate(output.shapes, output.pixels_per_point)
+                .into_iter()
+                .find_map(|job| match job.primitive {
+                    egui::epaint::Primitive::Callback(cb) => {
+                        cb.callback.downcast_ref::<Preview>().copied()
+                    }
+                    _ => None,
+                })
+        };
+        for (route, blend, radius, noise) in [
+            ("Texture Blur", "Colored Thick", 40., 0.0045),
+            ("Progressive Blur", "None", 20., 0.),
+            ("Foreground Blur", "Logo Blend", 100., 0.0045),
+        ] {
+            let preview = render(route, 320.).unwrap();
+            assert_eq!(BLENDS[preview.blend], blend);
+            assert_eq!(
+                (preview.config.radius, preview.config.noise),
+                (radius, noise)
+            );
+            assert_eq!(Config::get(&ctx).radius, Config::default().radius);
+        }
+        assert!(render("Foreground Blur", 40.).is_none());
     }
 }

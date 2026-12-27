@@ -15,9 +15,8 @@ use miuix::{
     DropdownEntry, DropdownItem, DropdownMenu, GlassCard, IconButton, NumberPicker, Palette,
     Preference, RadioButtonPreference, RangeSlider, RangeSliderPreference, SheetMotion, Slider,
     SliderPreference, SmallTitle, Snackbar, SpinnerPreference, SwitchPreference, Symbol, TextField,
-    VerticalScrollBar,
 };
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 const OPTIONS: &[&str] = &["Option 1", "Option 2", "Option 3", "Option 4"];
 const GLASS: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
@@ -37,36 +36,46 @@ pub struct Examples {
     pub preferences_end: bool,
 }
 
+const COMPONENT_END: f32 = 12.;
+
 impl Examples {
+    // Standalone examples in component tests use the same content as the
+    // route host, which supplies the scroll viewport and the adaptive bar.
+    #[cfg(test)]
     pub fn show(&mut self, ui: &mut Ui, route: &str) -> Option<String> {
+        if route == "PullToRefresh" {
+            return self.show_content(ui, route);
+        }
+        miuix::VerticalScrollBar::new()
+            .id_salt(route)
+            .show(ui, |ui| self.show_content(ui, route))
+            .inner
+    }
+
+    pub(crate) fn show_content(&mut self, ui: &mut Ui, route: &str) -> Option<String> {
         ui.spacing_mut().item_spacing = vec2(12., 0.);
         ui.style_mut().override_font_id = Some(FontId::proportional(17.));
         if route == "PullToRefresh" {
             self.show_refresh(ui, true);
             return None;
         }
-        VerticalScrollBar::new()
-            .id_salt(route)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let mut feedback = None;
-                match route {
-                    "Dialog" => self.dialog.show(ui),
-                    "BottomSheet" => self.sheet.show(ui),
-                    "Snackbar" => self.snacks.show(ui),
-                    "Slider" => self.sliders.show(ui),
-                    "ColorPicker" => feedback = self.picker.show(ui, false),
-                    "ColorPalette" => feedback = self.palette.show(ui, true),
-                    "NumberPicker" => self.numbers.show(ui),
-                    "Preferences" => self
-                        .preferences
-                        .show(ui, std::mem::take(&mut self.preferences_end)),
-                    _ => {}
-                }
-                ui.add_space(32.);
-                feedback
-            })
-            .inner
+        ui.set_width(ui.available_width());
+        let mut feedback = None;
+        match route {
+            "Dialog" => self.dialog.show(ui),
+            "BottomSheet" => self.sheet.show(ui),
+            "Snackbar" => self.snacks.show(ui),
+            "Slider" => self.sliders.show(ui),
+            "ColorPicker" => feedback = self.picker.show(ui, false),
+            "ColorPalette" => feedback = self.palette.show(ui, true),
+            "NumberPicker" => self.numbers.show(ui),
+            "Preferences" => self
+                .preferences
+                .show(ui, std::mem::take(&mut self.preferences_end)),
+            _ => {}
+        }
+        ui.add_space(COMPONENT_END);
+        feedback
     }
 }
 
@@ -210,61 +219,30 @@ impl SheetDemo {
     }
 }
 
-struct SnackRequest {
-    bar: Snackbar,
-    updates_title: bool,
-    performed: bool,
-}
+#[cfg(test)]
+mod snackbar_tests;
 
 #[derive(Default)]
 struct SnackDemo {
-    queue: VecDeque<SnackRequest>,
-    counter: u64,
+    host: miuix::SnackbarHostState,
+    actions: HashSet<Id>,
     action: Option<&'static str>,
 }
 
 impl SnackDemo {
-    fn enqueue(&mut self, bar: Snackbar, updates_title: bool) {
-        if updates_title {
-            self.action = Some("Action: Alive");
-        }
-        self.queue.push_back(SnackRequest {
-            bar,
-            updates_title,
-            performed: false,
-        });
-    }
-
     fn dismiss(&mut self, oldest: bool) {
-        let entry = if oldest {
-            self.queue.pop_front()
+        let id = if oldest {
+            self.host.oldest()
         } else {
-            self.queue.pop_back()
+            self.host.newest()
         };
-        if let Some(request) = entry
-            && request.updates_title
-            && !request.performed
-        {
-            self.action = Some("Action: Expired");
-        }
-    }
-
-    fn resolve_front(&mut self, result: miuix::SnackbarResponse) {
-        // Undo fires on press. The same request can finish several frames
-        // later, after a second action has already joined the queue.
-        if let Some(current) = self.queue.front_mut()
-            && current.updates_title
-            && result.action_clicked
-        {
-            current.performed = true;
-            self.action = Some("Action: Undo");
-        }
-        if result.finished {
-            self.dismiss(true);
+        if let Some(id) = id {
+            self.host.dismiss(id);
         }
     }
 
     fn show(&mut self, ui: &mut Ui) {
+        let mut new_action = false;
         group(ui, "Show Snackbar", 0, |ui| {
             let choices = [
                 (
@@ -319,10 +297,7 @@ impl SnackDemo {
             ];
             for (kind, (title, text, seconds, action, close)) in choices.into_iter().enumerate() {
                 if ui.add(ArrowPreference::new(title)).clicked() {
-                    self.counter += 1;
-                    let mut bar = Snackbar::new(text)
-                        .close_button(close)
-                        .id(Id::new(("example_snackbar", self.counter)));
+                    let mut bar = Snackbar::new(text).close_button(close);
                     bar = match seconds {
                         Some(seconds) => bar.duration(Duration::from_secs(seconds)),
                         None => bar.indefinite(),
@@ -330,7 +305,11 @@ impl SnackDemo {
                     if let Some(action) = action {
                         bar = bar.action(action);
                     }
-                    self.enqueue(bar, kind == 3);
+                    let id = self.host.enqueue(bar);
+                    if kind == 3 {
+                        self.actions.insert(id);
+                        new_action = true;
+                    }
                 }
             }
         });
@@ -341,12 +320,21 @@ impl SnackDemo {
                 }
             }
         });
-        if let Some(current) = self.queue.front_mut() {
-            let result = current.bar.show(ui.ctx());
-            self.resolve_front(result);
-            if result.finished {
+        // SnackbarSection.kt writes the shared title on every Action
+        // completion, including an earlier request while a newer one lives.
+        for event in self.host.show_in(ui.ctx(), ui.clip_rect()) {
+            if self.actions.remove(&event.id) {
+                self.action = Some(match event.result {
+                    miuix::SnackbarResult::ActionPerformed => "Action: Undo",
+                    miuix::SnackbarResult::Dismissed => "Action: Expired",
+                });
                 ui.ctx().request_repaint();
             }
+        }
+        // A new request wins over a timeout delivered in the same frame.
+        if new_action {
+            self.action = Some("Action: Alive");
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -738,18 +726,28 @@ impl Preferences {
                     .summary("This option is unavailable"),
             );
         });
+        let slider_margin = Margin {
+            bottom: 0,
+            ..Margin::same(16)
+        };
         group(ui, "SliderPreference", 0, |ui| {
             let value = percent(self.value);
-            ui.add(SliderPreference::new("Normal", &mut self.value, 0.0..=1.0).value_text(&value));
+            ui.add(
+                SliderPreference::new("Normal", &mut self.value, 0.0..=1.0)
+                    .inside_margin(slider_margin)
+                    .value_text(&value),
+            );
             let steps = format!("{:.0}/200", self.steps);
             ui.add(
                 SliderPreference::new("Steps", &mut self.steps, 0.0..=200.0)
+                    .inside_margin(slider_margin)
                     .steps(199)
                     .value_text(&steps),
             );
             let points = format!("{:.0}/8", self.points);
             ui.add(
                 SliderPreference::new("Steps with Key Points", &mut self.points, 0.0..=8.0)
+                    .inside_margin(slider_margin)
                     .steps(7)
                     .show_key_points(true)
                     .value_text(&points),
@@ -771,11 +769,14 @@ impl Preferences {
             let [a, b] = self.range;
             let label = format!("{} - {}", percent(a), percent(b));
             ui.add(
-                RangeSliderPreference::new("Range", &mut self.range, 0.0..=1.0).value_text(&label),
+                RangeSliderPreference::new("Range", &mut self.range, 0.0..=1.0)
+                    .inside_margin(slider_margin)
+                    .value_text(&label),
             );
             let [a, b] = self.stops;
             ui.add(
                 RangeSliderPreference::new("Range with Key Points", &mut self.stops, 0.0..=8.0)
+                    .inside_margin(slider_margin)
                     .steps(7)
                     .show_key_points(true)
                     .value_text(&format!("{a:.0} - {b:.0}")),
@@ -857,10 +858,10 @@ impl Preferences {
         }
         self.menus.show(ui);
         if let Some(edge) = jump {
-            // Include the page's final 32 points so End reaches the same
+            // Include the page's final spacer so End reaches the same
             // position as scrolling all the way down with the wheel.
             let mut contents = ui.min_rect();
-            contents.max.y += 32.;
+            contents.max.y += COMPONENT_END;
             ui.scroll_to_rect_animation(contents, Some(edge), egui::style::ScrollAnimation::none());
         }
     }
@@ -911,47 +912,6 @@ fn preference_value(ui: &Ui, row: &egui::Response, value: bool, control: f32, si
 mod tests {
     use super::*;
     use egui::Rect;
-
-    #[test]
-    fn queued_snackbar_timeout_cannot_inherit_an_earlier_undo() {
-        let mut demo = SnackDemo::default();
-        demo.enqueue(Snackbar::new("one"), true);
-        demo.enqueue(Snackbar::new("two"), true);
-        let mut event = miuix::SnackbarResponse {
-            action_clicked: true,
-            ..Default::default()
-        };
-        demo.resolve_front(event);
-        event.action_clicked = false;
-        event.finished = true;
-        demo.resolve_front(event);
-        assert_eq!(demo.action, Some("Action: Undo"));
-        demo.resolve_front(event);
-        assert_eq!(demo.action, Some("Action: Expired"));
-        assert!(demo.queue.is_empty());
-    }
-
-    #[test]
-    fn snackbar_manual_dismissal_and_action_plus_close_keep_independent_results() {
-        let mut demo = SnackDemo::default();
-        demo.dismiss(false);
-        demo.enqueue(Snackbar::new("one"), true);
-        demo.enqueue(Snackbar::new("two"), true);
-        demo.dismiss(false);
-        assert_eq!(demo.action, Some("Action: Expired"));
-        let performed = miuix::SnackbarResponse {
-            action_clicked: true,
-            finished: true,
-            ..Default::default()
-        };
-        demo.resolve_front(performed);
-        assert_eq!(demo.action, Some("Action: Undo"));
-        demo.enqueue(Snackbar::new("three"), false);
-        demo.resolve_front(performed);
-        demo.dismiss(true);
-        assert_eq!(demo.action, Some("Action: Undo"));
-        assert!(demo.queue.is_empty());
-    }
 
     #[test]
     fn picker_demos_keep_native_labels_and_clamp_the_day_after_a_month_change() {

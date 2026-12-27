@@ -4,12 +4,10 @@
 
 //! Miuix buttons, grouped settings, segmented tabs, and modal dialogs.
 
-use std::time::Duration;
-
 use egui::{
-    Align, Align2, Color32, Context, CursorIcon, EventFilter, FontId, Frame, Id, InnerResponse,
-    Key, Layout, Margin, Modifiers, Rect, Response, Sense, Shape, Stroke, Ui, UiBuilder, Widget,
-    WidgetInfo, WidgetType,
+    Align, Align2, Color32, CursorIcon, EventFilter, FontId, Frame, InnerResponse, Key, Layout,
+    Margin, Modifiers, Rect, Response, Sense, Shape, Stroke, Ui, UiBuilder, Widget, WidgetInfo,
+    WidgetType,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
@@ -786,214 +784,14 @@ impl Widget for TabRow<'_> {
 
 pub use crate::dialog::Dialog;
 
-/// Per-frame result of [`Snackbar::show`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SnackbarResponse {
-    /// True on the frame the action was triggered, before the exit fade.
-    pub action_clicked: bool,
-    /// True only on the frame the separate close icon was pressed.
-    pub close_clicked: bool,
-    /// Once true, the application can drop the snackbar.
-    pub finished: bool,
-}
-
-/// A transient message fixed above the bottom of the viewport.
-///
-/// Store the value in the app and call [`Self::show`] each frame until
-/// [`SnackbarResponse::finished`]. The default timeout is four seconds.
-pub struct Snackbar {
-    message: String,
-    action: Option<String>,
-    close_button: bool,
-    duration: Option<Duration>,
-    start: Option<f64>,
-    exit: Option<(f64, f32)>,
-    id: Id,
-}
-
-impl Snackbar {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            action: None,
-            close_button: false,
-            duration: Some(Duration::from_secs(4)),
-            start: None,
-            exit: None,
-            id: Id::new("miuix_snackbar"),
-        }
-    }
-
-    pub fn action(mut self, label: impl Into<String>) -> Self {
-        let label = label.into();
-        self.action = (!label.is_empty()).then_some(label);
-        self
-    }
-
-    /// Show a trailing dismiss icon, independently of the optional action.
-    pub fn close_button(mut self, show: bool) -> Self {
-        self.close_button = show;
-        self
-    }
-
-    /// Keep this message until dismissed. Use with an action or a close button.
-    pub fn indefinite(mut self) -> Self {
-        self.duration = None;
-        self
-    }
-
-    pub fn duration(mut self, duration: Duration) -> Self {
-        self.duration = Some(duration);
-        self
-    }
-
-    pub fn id(mut self, id: Id) -> Self {
-        self.id = id;
-        self
-    }
-
-    pub fn show(&mut self, ctx: &Context) -> SnackbarResponse {
-        let now = ctx.input(|i| i.time);
-        let start = *self.start.get_or_insert(now);
-        let duration = self.duration.map_or(f64::INFINITY, |d| d.as_secs_f64());
-        let fade = if ctx.style().animation_time > 0.0 {
-            duration.min(0.15)
-        } else {
-            0.0
-        };
-        let (end, exit_alpha) = self.exit.unwrap_or((start + duration, 1.0));
-        if now >= end + fade {
-            return SnackbarResponse {
-                finished: true,
-                ..Default::default()
-            };
-        }
-        let opacity = if now >= end {
-            exit_alpha * (1.0 - (now - end) / fade) as f32
-        } else if now < start + fade {
-            ((now - start) / fade) as f32
-        } else {
-            1.0
-        };
-        let mut result = egui::Area::new(self.id)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0))
-            .order(egui::Order::Foreground)
-            .movable(false)
-            .fade_in(false)
-            .sense(Sense::hover())
-            .show(ctx, |ui| {
-                ui.multiply_opacity(opacity.clamp(0.0, 1.0));
-                self.paint(ui, now < end)
-            })
-            .inner;
-        let clicked = result.action_clicked || result.close_clicked;
-        if clicked {
-            self.exit = Some((now, opacity));
-            result.finished = fade == 0.0;
-        }
-        // Wake for the fade, but let an idle native app sleep during the hold.
-        if clicked || now < start + fade || now >= end {
-            ctx.request_repaint();
-        } else if end.is_finite() {
-            ctx.request_repaint_after_secs((end - now) as f32);
-        }
-        result
-    }
-
-    fn paint(&self, ui: &mut Ui, active: bool) -> SnackbarResponse {
-        let p = Palette::of(ui);
-        let width = (ui.ctx().screen_rect().width() - 24.0).clamp(1.0, 560.0);
-        let inset = 12.0_f32.min(width * 0.08);
-        let available = width - 2.0 * inset;
-        // Snackbar.kt places an 8-point gap before the 20-point Close1 glyph.
-        let close_width = if self.close_button {
-            20.0_f32.min(available * 0.25)
-        } else {
-            0.0
-        };
-        let close_space = close_width * 1.4;
-        let action_width = self.action.as_ref().map_or(0.0, |label| {
-            let galley = ui.painter().layout_no_wrap(
-                label.clone(),
-                FontId::proportional(15.0),
-                p.on_primary,
-            );
-            (galley.size().x + 24.0)
-                .max(26.0)
-                .min((available - close_space) * 0.45)
-        });
-        let gap = if self.action.is_some() { inset } else { 0.0 };
-        let mut job = LayoutJob::simple(
-            self.message.clone(),
-            FontId::proportional(14.0),
-            p.secondary_variant,
-            (available - action_width - gap - close_space).max(1.0),
-        );
-        job.wrap.max_rows = 2;
-        let message = ui.painter().layout_job(job);
-        let height = message
-            .size()
-            .y
-            .max(if self.action.is_some() { 26.0 } else { 24.0 })
-            + 24.0;
-        let total = (message.size().x + action_width + gap + close_space + inset * 2.0)
-            .max(48.0)
-            .min(width);
-        let (rect, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
-        fill_squircle(ui.painter(), rect, 16.0, p.on_secondary_variant);
-        let start = rect.left_center() + vec2(inset, -message.size().y / 2.0);
-        ui.painter().galley(start, message, p.secondary_variant);
-        let sense = if active {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let mut result = SnackbarResponse::default();
-        if self.close_button {
-            let button = Rect::from_center_size(
-                rect.right_center() - vec2(inset + close_width * 0.5, 0.0),
-                egui::Vec2::splat(close_width),
-            );
-            let response = ui
-                .interact(button, self.id.with("close"), sense)
-                .on_hover_cursor(CursorIcon::PointingHand);
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, "Dismiss"));
-            let tint = Color32::from_gray(if p.dark { 0x73 } else { 0x95 });
-            crate::Symbol::Close1.paint(ui.painter(), button, tint);
-            focus_ring(ui, &response, button, close_width * 0.5);
-            result.close_clicked = active && response.clicked();
-        }
-        let Some(label) = &self.action else {
-            return result;
-        };
-        let button = Rect::from_center_size(
-            rect.right_center() - vec2(inset + close_space + action_width * 0.5, 0.0),
-            vec2(action_width, 26.0),
-        );
-        let response = ui
-            .interact(button, self.id.with("action"), sense)
-            .on_hover_cursor(CursorIcon::PointingHand);
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, label));
-        fill_squircle(ui.painter(), button, 13.0, p.primary);
-        paint_feedback(ui, &response, button, 13.0);
-        focus_ring(ui, &response, button, 13.0);
-        line(
-            ui,
-            button,
-            label,
-            FontId::proportional(15.),
-            p.on_primary,
-            Align2::CENTER_CENTER,
-        );
-        result.action_clicked = active && !result.close_clicked && response.clicked();
-        result
-    }
-}
+mod snackbar;
+pub use snackbar::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Event, PointerButton, Pos2, RawInput, pos2};
+    use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, pos2};
+    use std::time::Duration;
 
     fn frame<T>(ctx: &Context, events: Vec<Event>, mut show: impl FnMut(&mut Ui) -> T) -> T {
         let mut result = None;
@@ -1233,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn snackbar_action_fires_once_before_fading_out() {
+    fn snackbar_action_fires_once_before_sliding_out() {
         let ctx = Context::default();
         let mut bar = Snackbar::new("Saved").action("Undo");
         let id = bar.id;
@@ -1246,7 +1044,8 @@ mod tests {
         let clicked = draw(click(pos));
         assert!(clicked.action_clicked && !clicked.finished);
         assert!(!draw(click(pos)).action_clicked);
-        for _ in 0..12 {
+        // Allow the height spring to settle after the click.
+        for _ in 0..24 {
             draw(vec![]);
         }
         assert!(draw(vec![]).finished);
@@ -1275,7 +1074,7 @@ mod tests {
             assert_eq!(result.action_clicked, !close);
             assert!(!result.finished);
             assert_eq!(draw(click(other.center())), SnackbarResponse::default());
-            for _ in 0..12 {
+            for _ in 0..24 {
                 draw(vec![]);
             }
             assert!(draw(vec![]).finished);

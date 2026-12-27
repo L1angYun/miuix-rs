@@ -41,10 +41,12 @@ cargo run --release --locked -p miuix-desktop
 | `--route="Navigation test"` | 直接体验连续推入、组件展开、手势返回和长文本布局 |
 | `--route=Dialog` | 体验普通、宽版、居中和玻璃对话框，支持窗口内叠层及独立窗口 |
 | `--bar-snapshots bar-frames` | 实际点按三种底栏，保存从 Home 切至 Icon 再返回的 42 张明暗过程图。[离线查看](docs/PORTING.md#复现) |
+| `--action-snapshots action-frames` | [悬浮底栏尾部按钮](docs/PORTING.md#悬浮底栏尾部按钮)随标签选择收起、恢复并进入搜索的 32 张过程图 |
 | `--dialog-snapshots dialogs` | 采集手机、横屏和宽屏下 72 张[对话框过程图](docs/PORTING.md#对话框) |
 | `--menu-snapshots menus` | 按实际点击顺序保存 34 张明暗主题普通和级联菜单过程图，[离线浏览方法](docs/PORTING.md#复现) |
 | `--transition-snapshots transitions` | 用指针点击和 Escape 返回，保存浅、深色下 32 张导航过程截图 |
 | `--viewport=720x1563@1.75` | 指定 `--snapshot` 或 `--snapshots` 的物理像素尺寸与缩放倍数 |
+| `--snapshot-time=2.55` | 从启动起按 60 Hz 推进到指定秒数再截图。允许 0 到 60 秒，默认 0.05 秒 |
 | `--snapshots captures` | 输出七个页面的深浅色冷启动截图 |
 | `--snapshots switched --switch-theme` | 保留页面，切换系统主题后截图。可用[离线对比工具](docs/PORTING.md#复现)同时查看两套结果 |
 

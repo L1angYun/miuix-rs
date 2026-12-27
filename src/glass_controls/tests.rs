@@ -5,6 +5,8 @@ use egui::{
     epaint::Primitive, pos2, vec2,
 };
 
+mod tab_rows;
+
 fn frame(ctx: &Context, events: Vec<Event>, mut add: impl FnMut(&mut Ui)) -> egui::FullOutput {
     ctx.run(
         RawInput {
@@ -38,8 +40,11 @@ fn drag_previews_until_release_and_escape_cancels() {
         let mut run = |events| {
             let mut changed = false;
             frame(&ctx, events, |ui| {
-                let r =
-                    ui.add(GlassTabRow::new(&mut selected, &["A", "B", "C"]).segmented(segmented));
+                let r = ui.add(
+                    GlassTabRow::new(&mut selected, &["A", "B", "C"])
+                        .segmented(segmented)
+                        .drag_to_select(!segmented),
+                );
                 changed |= r.changed();
             });
             (selected, changed)

@@ -19,6 +19,8 @@ use egui::{
 };
 use std::f32::consts::TAU;
 
+mod caption;
+
 const INSET: f32 = 8.;
 const OVERHANG: f32 = 5.;
 const EDGE: f32 = INSET - OVERHANG;
@@ -111,7 +113,7 @@ pub struct GlassNavigationBar<'a> {
     extension: f32,
     surface_alpha: f32,
     stroke_width: f32,
-    dynamic: bool,
+    dynamic: Option<bool>,
     font_scale: f32,
     touch_slop: Option<f32>,
     on_select: Option<Box<dyn FnMut(usize) + 'a>>,
@@ -135,7 +137,7 @@ impl<'a> GlassNavigationBar<'a> {
             extension: DEFAULT_EXTENSION,
             surface_alpha: 1.0,
             stroke_width: 0.8,
-            dynamic: false,
+            dynamic: None,
             font_scale: 1.,
             touch_slop: None,
             on_select: None,
@@ -227,9 +229,9 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
-    /// Use the primary color for the indicator and selected destination.
+    /// Override theme-based primary tinting of the indicator and selected destination.
     pub fn dynamic_color(mut self, enabled: bool) -> Self {
-        self.dynamic = enabled;
+        self.dynamic = Some(enabled);
         self
     }
 
@@ -258,16 +260,21 @@ impl<'a> GlassNavigationBar<'a> {
 }
 
 // PuredThinGlass, specialized for its three constant layers, in straight sRGB.
-fn material(color: Color32, dark: bool) -> Color32 {
+fn material(color: Color32, dark: bool, tint: Option<Color32>) -> Color32 {
     let [r, g, b, a] = color.to_srgba_unmultiplied();
     let rgb = [r, g, b].map(|v| v.saturating_sub(if dark { 26 } else { 5 }) as f32 / 255.);
+    let tint = tint.map(|color| {
+        let [r, g, b, _] = color.to_srgba_unmultiplied();
+        [r, g, b].map(|x| x as f32 / 255.)
+    });
     let mixed = if dark {
         // Luminosity #66565656 with gamut clipping, then overlay #993f3f3f.
         let l = 86. / 255.;
         let delta = l - (0.3 * rgb[0] + 0.59 * rgb[1] + 0.11 * rgb[2]);
         let low = rgb.into_iter().fold(1., f32::min) + delta;
         let high = rgb.into_iter().fold(0., f32::max) + delta;
-        rgb.map(|d| {
+        std::array::from_fn::<_, 3, _>(|i| {
+            let d = rgb[i];
             let mut c = d + delta;
             if low < 0. {
                 c = l + (c - l) * l / (l - low);
@@ -276,6 +283,9 @@ fn material(color: Color32, dark: bool) -> Color32 {
                 c = l + (c - l) * (1. - l) / (high - l);
             }
             let x = 0.6 * d + 0.4 * c;
+            if let Some(layer) = tint {
+                return 0.4 * x + 0.6 * layer[i];
+            }
             let overlay = if x <= 0.5 {
                 2. * x * 63. / 255.
             } else {
@@ -285,13 +295,15 @@ fn material(color: Color32, dark: bool) -> Color32 {
         })
     } else {
         // Soft light #99ffffff, hard light #66ffffff.
-        rgb.map(|d| {
+        std::array::from_fn(|i| {
+            let d = rgb[i];
             let soft = if d <= 0.25 {
                 ((16. * d - 12.) * d + 4.) * d
             } else {
                 d.sqrt()
             };
-            0.6 * (0.4 * d + 0.6 * soft) + 0.4
+            let x = 0.4 * d + 0.6 * soft;
+            tint.map_or(0.6 * x + 0.4, |layer| 0.4 * x + 0.6 * layer[i])
         })
     };
     let [r, g, b] = mixed.map(|x| (x * 255.).round() as u8);
@@ -502,45 +514,66 @@ type Contact = (egui::TouchDeviceId, egui::TouchId);
 // egui hosts report the first touch both as a Touch and as a pointer button.
 // Keep egui's pointer hit-testing for down, then follow only that contact.
 // Touch and pointer events can be reported in either order in the same frame.
-fn navigation_events(input: &egui::InputState) -> Vec<(egui::Pos2, TouchPhase, Option<Contact>)> {
+type PointerEvent = (egui::Pos2, TouchPhase, Option<Contact>);
+
+fn navigation_events(input: &egui::InputState) -> Vec<(usize, PointerEvent)> {
     use egui::{Event, PointerButton};
-    input
+    // Some platforms queue the touch before its pointer echo and some
+    // queue it after. Each start belongs to at most one primary press.
+    let mut starts: Vec<_> = input
         .events
         .iter()
         .filter_map(|event| match *event {
-            Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed: true,
-                ..
-            } => {
-                let contact = input.events.iter().find_map(|start| match *start {
-                    Event::Touch {
-                        device_id,
-                        id,
-                        pos: down,
-                        phase: TouchPhase::Start,
-                        ..
-                    } if down == pos => Some((device_id, id)),
-                    _ => None,
-                });
-                Some((pos, TouchPhase::Start, contact))
-            }
-            Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed: false,
-                ..
-            } => Some((pos, TouchPhase::End, None)),
-            Event::PointerMoved(pos) => Some((pos, TouchPhase::Move, None)),
             Event::Touch {
                 device_id,
                 id,
                 pos,
-                phase,
+                phase: TouchPhase::Start,
                 ..
-            } if phase != TouchPhase::Start => Some((pos, phase, Some((device_id, id)))),
+            } => Some((pos, (device_id, id))),
             _ => None,
+        })
+        .collect();
+    input
+        .events
+        .iter()
+        .enumerate()
+        .filter_map(|(order, event)| {
+            let pointer = match *event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    let contact = starts
+                        .iter()
+                        .position(|(down, _)| *down == pos)
+                        .map(|i| starts.remove(i).1);
+                    Some((pos, TouchPhase::Start, contact))
+                }
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => Some((pos, TouchPhase::End, None)),
+                Event::PointerMoved(pos) => Some((pos, TouchPhase::Move, None)),
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } => Some((egui::Pos2::ZERO, TouchPhase::Cancel, None)),
+                Event::Touch {
+                    device_id,
+                    id,
+                    pos,
+                    phase,
+                    ..
+                } if phase != TouchPhase::Start => Some((pos, phase, Some((device_id, id)))),
+                _ => None,
+            }?;
+            Some((order, pointer))
         })
         .collect()
 }
@@ -649,8 +682,9 @@ struct Motion {
     scale: Spring,
     fill: Spring,
     gesture: Option<Gesture>,
-    armed: Option<(usize, Key)>,
+    armed: [Option<usize>; 2],
     focus_target: Option<usize>,
+    feedback: Option<(usize, bool)>,
     frame: u64,
 }
 
@@ -663,8 +697,9 @@ impl Motion {
             scale: Spring::at(1.),
             fill: Spring::default(),
             gesture: None,
-            armed: None,
+            armed: [None; 2],
             focus_target: None,
+            feedback: None,
             frame: u64::MAX,
         }
     }
@@ -737,21 +772,20 @@ impl Motion {
 
     // egui synthesizes a click on every key-down, including OS repeats.
     // A tab owns its original key until key-up, cancellation or focus loss.
-    fn keyboard(&mut self, ui: &Ui, items: &[Response]) -> Option<usize> {
+    fn keyboard(&mut self, ui: &Ui, items: &[Response], activations: &mut Vec<(usize, usize)>) {
         let Some(index) = items
             .iter()
             .position(|item| item.enabled() && item.has_focus())
         else {
-            self.armed = None;
-            return None;
+            self.armed = [None; 2];
+            return;
         };
-        self.armed = self.armed.filter(|(owner, _)| *owner == index);
+        self.armed = self.armed.map(|slot| slot.filter(|owner| *owner == index));
         let rtl = ui.layout().prefer_right_to_left();
         let mut focus = index;
         let mut arrow = false;
-        let mut activate = None;
         ui.input(|input| {
-            for event in &input.events {
+            for (order, event) in input.events.iter().enumerate() {
                 let egui::Event::Key {
                     key,
                     pressed,
@@ -762,14 +796,18 @@ impl Motion {
                     continue;
                 };
                 if matches!(key, Key::Enter | Key::Space) {
-                    if pressed && !repeat && self.armed.is_none() {
-                        self.armed = Some((focus, key));
-                    } else if !pressed && self.armed == Some((focus, key)) {
-                        self.armed = None;
-                        activate = Some(focus);
+                    let armed = &mut self.armed[usize::from(key == Key::Space)];
+                    if pressed && !repeat {
+                        *armed = Some(focus);
+                    } else if !pressed && armed.take() == Some(focus) {
+                        activations.push((order, focus));
                     }
                 } else if pressed {
                     let next = match key {
+                        Key::Escape => {
+                            self.armed = [None; 2];
+                            continue;
+                        }
                         Key::Home => 0,
                         Key::End => items.len() - 1,
                         Key::ArrowLeft | Key::ArrowRight => {
@@ -783,7 +821,7 @@ impl Motion {
                         _ => continue,
                     };
                     if next != focus {
-                        self.armed = None;
+                        self.armed = [None; 2];
                         focus = next;
                     }
                 }
@@ -803,7 +841,6 @@ impl Motion {
                 items[focus].request_focus();
             }
         }
-        activate
     }
 
     fn animate(&mut self, ui: &Ui) {
@@ -858,6 +895,10 @@ impl Widget for GlassNavigationBar<'_> {
 
 impl GlassNavigationBar<'_> {
     pub(crate) fn render(mut self, ui: &mut Ui, action: Option<&mut Option<usize>>) -> Response {
+        let mut action = action;
+        if let Some(fired) = action.as_deref_mut() {
+            *fired = None;
+        }
         let actions = action.is_some();
         let n = self.labels.len();
         if n == 0 {
@@ -916,9 +957,6 @@ impl GlassNavigationBar<'_> {
             .collect();
         let (rect, mut response) =
             ui.allocate_exact_size(vec2(width, height + self.gap), Sense::hover());
-        if slot <= 0. {
-            return response;
-        }
         let bar = Rect::from_center_size(
             pos2(rect.center().x, rect.top() + height / 2.),
             vec2(w, height),
@@ -932,11 +970,17 @@ impl GlassNavigationBar<'_> {
             // layout pass in the same frame still belongs to the same gesture.
             .filter(|motion| frame.wrapping_sub(motion.frame) <= 1)
             .unwrap_or_else(|| Motion::new(at_slot(active, slot)));
+        // A host can shrink to less than the two insets during a drag.
+        // Finish the existing contact with the original hit geometry, but
+        // offer no new targets until the row has a positive slot width.
+        if slot <= 0. && state.gesture.is_none() {
+            return response;
+        }
         let (release, cancel, key_down) = ui.input(|i| {
             (
                 i.pointer.primary_released(),
                 !i.focused
-                    || i.key_pressed(Key::Escape)
+                    || (actions && i.key_pressed(Key::Escape))
                     || (i.pointer.primary_down() && !i.pointer.has_pointer()),
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
             )
@@ -946,7 +990,7 @@ impl GlassNavigationBar<'_> {
         let first_pass = state.frame != frame;
         let mut items = Vec::with_capacity(n);
         let mut capture = false;
-        let mut select = None;
+        let mut activations = Vec::new();
         for i in 0..n {
             let column = visual_index(i);
             let mut cell = Rect::from_min_size(
@@ -985,20 +1029,25 @@ impl GlassNavigationBar<'_> {
             // Preserve accessibility activations. Pointer selection below
             // uses the release slot, which can differ from the hit at down.
             if !cancel && item.enabled() && item.clicked() && (actions || !release) {
-                select = Some(i);
+                activations.push((usize::MAX, i));
             }
             items.push(item);
         }
+        let consume_activation =
+            !cancel && slot > 0. && items.iter().any(|i| i.has_focus() && i.enabled());
         let pending = state.focus_target.take();
         if cancel {
-            state.armed = None;
-        } else if first_pass {
-            select = state.keyboard(ui, &items).or(select);
+            state.armed = [None; 2];
+        } else if first_pass && slot > 0. {
+            state.keyboard(ui, &items, &mut activations);
         } else if let Some(target) = pending {
             items[target].request_focus();
         }
         capture |= state.gesture.is_some_and(|g| g.long_touch)
             && ui.input(|i| i.pointer.primary_down() && i.any_touches());
+        if slot <= 0. {
+            capture |= ui.input(|i| i.pointer.primary_down());
+        }
         if actions || cancel || (!capture && !release) {
             state.gesture = None;
         } else if first_pass {
@@ -1020,47 +1069,88 @@ impl GlassNavigationBar<'_> {
             // egui drops capture if a complete drag arrives in one frame.
             // Preserve its event order, and recheck the actual down position
             // against the clip and the frontmost layer in that case.
-            for (global, phase, contact) in ui.input(navigation_events) {
+            for (order, (global, phase, contact)) in ui.input(navigation_events) {
                 let pos = to_local * global;
                 match phase {
                     TouchPhase::Start => {
                         let coalesced = release
-                            && ui.ctx().layer_id_at(global) == Some(ui.layer_id())
+                            && ui.ctx().layer_id_at(global).is_some_and(|layer| {
+                                layer == ui.layer_id()
+                                    || ui.memory(|m| {
+                                        m.areas().parent_layer(ui.layer_id()) == Some(layer)
+                                    })
+                            })
                             && ui.ctx().interaction_snapshot(|s| {
                                 s.clicked
                                     .is_none_or(|id| items.iter().any(|item| item.id == id))
                             });
-                        if state.gesture.is_none()
+                        if slot > 0.
+                            && state.gesture.is_none()
                             && (capture || coalesced)
                             && bar.intersect(ui.clip_rect()).contains(pos)
                         {
                             state.press(pos.x, layout, contact);
                         }
                     }
+                    TouchPhase::Cancel if contact.is_none() => state.gesture = None,
                     _ if state.gesture.is_none_or(|drag| drag.contact != contact) => continue,
                     TouchPhase::Move => state.move_to(pos.x, layout),
                     TouchPhase::Cancel => state.gesture = None,
                     TouchPhase::End => {
                         if let Some(index) = state.release(pos.x, layout) {
-                            select = Some(index);
+                            activations.push((order, index));
                         }
                     }
                 }
             }
         }
+        if consume_activation {
+            // Remove handled keys only after merging pointer and keyboard
+            // events, so their original positions still establish ordering.
+            ui.input_mut(|i| {
+                i.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Enter | Key::Space,
+                            ..
+                        }
+                    )
+                })
+            });
+        }
+        // egui may deliver multiple complete taps between redraws. Keep
+        // each callback, including reselections, in the host's event order.
+        activations.sort_unstable_by_key(|&(order, _)| order);
+        let select = activations.last().map(|&(_, index)| index);
         if let Some(fired) = action {
             *fired = select;
-        } else if let Some(index) = select
-            && first_pass
-        {
-            active = index;
-            if *self.selected != active {
-                *self.selected = active;
+        } else if first_pass {
+            for &(_, index) in &activations {
+                active = index;
+                if *self.selected != active {
+                    *self.selected = active;
+                    response.mark_changed();
+                }
+                if let Some(on_select) = self.on_select.as_mut() {
+                    on_select(active);
+                }
+            }
+        }
+        // A discarded pass may require the visible response again, but
+        // never invoke the application callback or fire the action twice.
+        if first_pass {
+            state.feedback = select.map(|index| (index, response.changed()));
+        } else if let Some((index, changed)) = state.feedback {
+            activations.push((usize::MAX, index));
+            if changed {
                 response.mark_changed();
             }
-            if let Some(on_select) = self.on_select.as_mut() {
-                on_select(active);
-            }
+        }
+        if slot <= 0. {
+            state.frame = frame;
+            ui.data_mut(|data| data.insert_temp(id, state));
+            return response;
         }
         if state.gesture.is_none() {
             state.aim(at_slot(active, slot), false, None);
@@ -1069,9 +1159,15 @@ impl GlassNavigationBar<'_> {
         ui.data_mut(|data| data.insert_temp(id, state));
 
         let p = Palette::of(ui);
-        let body = self
-            .backdrop
-            .map_or(p.surface_container, |c| material(c, p.dark));
+        let theme = crate::Colors::of(ui);
+        let dynamic = self.dynamic.unwrap_or_else(|| theme.is_dynamic());
+        let body = self.backdrop.map_or(p.surface_container, |c| {
+            material(
+                c,
+                p.dark,
+                theme.is_dynamic().then_some(theme.surface_container_high),
+            )
+        });
         surface(ui.painter(), bar, body, p.dark, &self);
         let chip = indicator_rect(
             bar,
@@ -1081,7 +1177,7 @@ impl GlassNavigationBar<'_> {
             ppp,
             state.scale.value,
         );
-        let tint = if self.dynamic {
+        let tint = if dynamic {
             p.primary
         } else if p.dark {
             Color32::WHITE
@@ -1106,7 +1202,7 @@ impl GlassNavigationBar<'_> {
             use egui::response::Flags;
             // Match the public response and accessibility events to the
             // actual activation, including a drag or a cancelled tap.
-            if select != Some(i) {
+            if !activations.iter().any(|&(_, index)| i == index) {
                 item.flags
                     .remove(Flags::CLICKED | Flags::FAKE_PRIMARY_CLICKED);
             } else if !item.clicked() {
@@ -1134,8 +1230,12 @@ impl GlassNavigationBar<'_> {
                     .animate_bool_with_time_and_easing(id, on, duration, nav_content)
             };
             let mut color = p.on_background;
-            if self.dynamic {
-                color = color.lerp_to_gamma(p.primary, animate(item.id.with("tint"), selected));
+            if dynamic {
+                color = crate::nav::mix_oklab(
+                    color,
+                    p.primary,
+                    animate(item.id.with("tint"), selected),
+                );
             }
             let strength = animate(item.id.with("press"), held);
             if actions && strength > 0. {
@@ -1213,7 +1313,10 @@ impl GlassNavigationBar<'_> {
                     column + centered(column_width, ppp),
                     bar.center().y + icon_height(i) / 2.,
                 );
-                painter.galley(center - g.rect.center().to_vec2(), g, color);
+                let optical_center = pos2(column + column_width * 0.5, center.y);
+                if !caption::paint(&painter, &g, optical_center, label_size, color) {
+                    painter.galley(center - g.rect.center().to_vec2(), g, color);
+                }
             }
             if item.has_focus() && !item.hovered() {
                 let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(slot, height - 10.));
@@ -1723,8 +1826,14 @@ mod tests {
 
     #[test]
     fn material_uses_three_ordered_layers() {
-        assert_eq!(material(Color32::BLACK, false), Color32::from_gray(102));
-        assert_eq!(material(Color32::BLACK, true), Color32::from_gray(24));
-        assert_eq!(material(Color32::WHITE, false), Color32::from_gray(253));
+        assert_eq!(
+            material(Color32::BLACK, false, None),
+            Color32::from_gray(102)
+        );
+        assert_eq!(material(Color32::BLACK, true, None), Color32::from_gray(24));
+        assert_eq!(
+            material(Color32::WHITE, false, None),
+            Color32::from_gray(253)
+        );
     }
 }

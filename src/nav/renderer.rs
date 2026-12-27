@@ -166,7 +166,7 @@ pub fn nav_transform_group(painter: &Painter, start: ShapeIdx, transform: TSTran
     });
 }
 
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+pub(crate) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     use crate::color_space::{OkLab, Rgb};
     use egui::Rgba;
 

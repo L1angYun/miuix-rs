@@ -153,14 +153,75 @@ impl<const HORIZONTAL: bool> Default for ScrollBar<HORIZONTAL> {
 
 #[derive(Clone, Copy)]
 struct Drag {
-    origin: f32,
-    offset: f32,
-    scale: f32,
+    span: f32,
+    previous: f32,
+    unscrolled: f64,
 }
 
 impl Drag {
-    fn target(self, x: f32, max: f32) -> f32 {
-        (self.offset + (x - self.origin) * self.scale).clamp(0., max)
+    fn target(&mut self, x: f32, track: Track, offset: f32) -> f32 {
+        let dx = x - std::mem::replace(&mut self.previous, x);
+        // ScrollBar.kt freezes only dragTrackLengthPx at pointer down.
+        // The animated thumb length, scroll range and offset remain live.
+        let travel = f64::from(self.span - track.length);
+        if dx == 0. || travel <= 0. || track.max <= 0. {
+            return offset;
+        }
+        let delta = f64::from(if track.rtl { -dx } else { dx });
+        let scale = travel / f64::from(track.max);
+        let current = scale * f64::from(offset);
+        let target = (current + delta + self.unscrolled).clamp(0., travel);
+        self.unscrolled += delta - (target - current);
+        (target / scale) as f32
+    }
+}
+
+// The default Compose tween uses FastOutSlowIn, cubic-bezier(.4, 0, .2, 1).
+fn ease(fraction: f32) -> f32 {
+    let x = fraction.clamp(0., 1.);
+    let mut t = x;
+    for _ in 0..5 {
+        t -= (t * (1.2 + t * (-1.8 + 1.6 * t)) - x) / (1.2 + t * (-3.6 + 4.8 * t));
+    }
+    t * t * (3. - 2. * t)
+}
+
+#[derive(Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: f64,
+}
+
+impl Tween {
+    fn at(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            start: f64::NEG_INFINITY,
+        }
+    }
+
+    fn sample(&mut self, ui: &Ui, now: f64, target: f32, threshold: f32) -> f32 {
+        if ui.style().animation_time <= 0. {
+            *self = Self::at(target);
+            return target;
+        }
+        let t = (now - self.start) as f32 / ANIMATION_TIME;
+        let value = egui::lerp(self.from..=self.to, ease(t));
+        if target != self.to && (target - self.to).abs() >= threshold {
+            *self = Self {
+                from: value,
+                to: target,
+                start: now,
+            };
+        } else if t >= 1. {
+            // Subpixel length changes settle directly once idle.
+            *self = Self::at(target);
+            return target;
+        }
+        ui.ctx().request_repaint();
+        value
     }
 }
 
@@ -168,7 +229,10 @@ impl Drag {
 struct BarState {
     offset: f32,
     activity: f64,
+    fade: bool,
     active: bool,
+    length: Tween,
+    highlight: Tween,
     drag: Option<Drag>,
 }
 
@@ -192,7 +256,7 @@ impl Track {
         self.start + fraction * self.travel()
     }
 
-    fn grab(self, x: f32, offset: f32, touch: bool) -> Option<Drag> {
+    fn grab(self, x: f32, offset: f32, touch: bool) -> Option<(Drag, f32)> {
         let left = self.thumb_start(offset);
         let start = if (left..=left + self.length).contains(&x) {
             offset
@@ -202,12 +266,14 @@ impl Track {
             let fraction = ((x - self.start - self.length / 2.) / self.travel()).clamp(0., 1.);
             self.max * if self.rtl { 1. - fraction } else { fraction }
         };
-        // Anchor at the press so overshooting either end preserves the grab.
-        Some(Drag {
-            origin: x,
-            offset: start,
-            scale: (if self.rtl { -self.max } else { self.max }) / self.travel(),
-        })
+        Some((
+            Drag {
+                span: self.span,
+                previous: x,
+                unscrolled: 0.,
+            },
+            start,
+        ))
     }
 }
 
@@ -226,6 +292,8 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         self
     }
 
+    /// Trim the track along the scrolling axis. Use `end_padding` for the
+    /// distance from the viewport's outer edge.
     pub fn track_padding(mut self, padding: Margin) -> Self {
         self.padding = padding;
         self
@@ -373,28 +441,19 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             .rtl
             .unwrap_or_else(|| ui.layout().prefer_right_to_left());
         let low_edge = !HORIZONTAL && rtl;
-        let (before, after, inset) = if HORIZONTAL {
-            (self.padding.left, self.padding.right, self.padding.bottom)
+        let (before, after) = if HORIZONTAL {
+            (self.padding.left, self.padding.right)
         } else {
-            (
-                self.padding.top,
-                self.padding.bottom,
-                if low_edge {
-                    self.padding.left
-                } else {
-                    self.padding.right
-                },
-            )
+            (self.padding.top, self.padding.bottom)
         };
         let start = view.min[Self::AXIS] + f32::from(before.max(0));
         let span = view.max[Self::AXIS] - f32::from(after.max(0)) - start;
-        let inset = f32::from(inset.max(0));
         let edge = if low_edge {
-            view.min[Self::CROSS] + inset
+            view.min[Self::CROSS]
         } else {
-            view.max[Self::CROSS] - inset
+            view.max[Self::CROSS]
         };
-        let available = view.size()[Self::CROSS] - inset;
+        let available = view.size()[Self::CROSS];
         if !view.is_finite()
             || !view.is_positive()
             || !max.is_finite()
@@ -412,16 +471,44 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
 
         let animate = ui.style().animation_time > 0.;
         let target = (span * (viewport / content)).clamp(self.min_length, span);
-        let length = if animate {
-            ui.ctx()
-                .animate_value_with_time(id.with("length"), target, ANIMATION_TIME)
-                .clamp(self.min_length, span)
-        } else {
-            target
-        };
-        if length >= span || length <= 0. {
+        if target >= span || target <= 0. {
+            ui.data_mut(|d| d.remove::<BarState>(id));
             return None;
         }
+        let (now, touch, cancelled) = ui.input(|i| {
+            (
+                i.time,
+                i.any_touches()
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Touch { .. })),
+                !i.focused
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::WindowFocused(false)
+                                | egui::Event::Touch {
+                                    phase: egui::TouchPhase::Cancel,
+                                    ..
+                                }
+                        )
+                    }),
+            )
+        });
+        let mut offset = adapter.scroll_offset().max(0.).min(max);
+        let mut state = ui.data(|d| d.get_temp::<BarState>(id)).unwrap_or(BarState {
+            offset,
+            activity: f64::NEG_INFINITY,
+            fade: self.fade,
+            active: false,
+            length: Tween::at(target),
+            highlight: Tween::at(0.),
+            drag: None,
+        });
+        let length = state
+            .length
+            .sample(ui, now, target, 1. / ui.pixels_per_point())
+            .clamp(self.min_length, span);
         let track = Track {
             start,
             span,
@@ -429,27 +516,15 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             max,
             rtl: HORIZONTAL && rtl,
         };
-        let (now, touch) = ui.input(|i| {
-            (
-                i.time,
-                i.any_touches()
-                    || i.events
-                        .iter()
-                        .any(|e| matches!(e, egui::Event::Touch { .. })),
-            )
-        });
-        let mut offset = adapter.scroll_offset().max(0.).min(max);
-        let mut state = ui.data(|d| d.get_temp::<BarState>(id)).unwrap_or(BarState {
-            offset,
-            activity: f64::NEG_INFINITY,
-            active: false,
-            drag: None,
-        });
+        if state.fade != self.fade {
+            state.fade = self.fade;
+            state.activity = now;
+        }
         let visible = !self.fade
             || state.offset != offset
             || state.active
             || now - state.activity < FADE_DELAY + if animate { FADE_DURATION } else { 0. };
-        let enabled = self.interactive && ui.is_enabled() && (!touch || visible);
+        let enabled = self.interactive && ui.is_enabled() && !cancelled && (!touch || visible);
         let strip_width = if touch {
             self.strip_width().max(TOUCH_WIDTH)
         } else {
@@ -475,22 +550,40 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             let dragging = response.dragged_by(primary);
             let released = response.drag_stopped_by(primary) || response.clicked_by(primary);
             let mut next = offset;
-            if (held || dragging || released)
-                && let Some(pos) = response.interact_pointer_pos()
-            {
-                if state.drag.is_none() {
-                    let origin = ui.input(|i| i.pointer.press_origin()).map_or(pos, |p| {
-                        ui.ctx()
-                            .layer_transform_from_global(response.layer_id)
-                            .map_or(p, |t| t * p)
-                    });
-                    if hit.contains(origin) {
-                        state.drag = track.grab(origin[Self::AXIS], offset, touch);
+            if held || dragging || released {
+                let transform = ui.ctx().layer_transform_from_global(response.layer_id);
+                let local = |p: egui::Pos2| transform.map_or(p, |t| t * p);
+                // A release can share a pass with the last drag move. Its
+                // coordinates finish the gesture, but introduce no new delta.
+                ui.input(|input| {
+                    for event in &input.events {
+                        match *event {
+                            egui::Event::PointerButton {
+                                button: PointerButton::Primary,
+                                pos,
+                                pressed,
+                                ..
+                            } => {
+                                state.drag = None;
+                                let at = local(pos);
+                                if pressed
+                                    && hit.contains(at)
+                                    && let Some((drag, initial)) =
+                                        track.grab(at[Self::AXIS], next, touch)
+                                {
+                                    state.drag = Some(drag);
+                                    next = initial;
+                                }
+                            }
+                            egui::Event::PointerMoved(pos) => {
+                                if let Some(drag) = &mut state.drag {
+                                    next = drag.target(local(pos)[Self::AXIS], track, next);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                }
-                if let Some(drag) = state.drag {
-                    next = drag.target(pos[Self::AXIS], max);
-                }
+                });
             }
             if !held && !dragging {
                 state.drag = None;
@@ -554,13 +647,16 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                 },
             )
         });
-        let active = enabled
-            && ((!touch && response.hovered()) || response.has_focus() || state.drag.is_some());
+        // On PointerGone egui may retain the previous hit for this pass.
+        // Begin the fade delay at the actual exit, even if focus stays here.
+        let hovered = !touch && response.hovered() && ui.input(|i| i.pointer.hover_pos().is_some());
+        let active = enabled && (hovered || state.drag.is_some());
         if active || state.active || state.offset != offset || !self.fade {
             state.activity = now;
         }
         state.active = active;
         state.offset = offset;
+        let highlight = state.highlight.sample(ui, now, f32::from(active), 0.);
         ui.data_mut(|d| d.insert_temp(id, state));
 
         let elapsed = (now - state.activity).max(0.);
@@ -572,15 +668,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             1.
         } else if animate && elapsed < FADE_DELAY + FADE_DURATION {
             ui.ctx().request_repaint();
-            (1. - (elapsed - FADE_DELAY) / FADE_DURATION) as f32
-        } else {
-            0.
-        };
-        let highlight = if animate {
-            ui.ctx()
-                .animate_bool_with_time(id.with("highlight"), active, ANIMATION_TIME)
-        } else if active {
-            1.
+            1. - ease(((elapsed - FADE_DELAY) / FADE_DURATION) as f32)
         } else {
             0.
         };
@@ -617,57 +705,4 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn adapter_clamps_and_reverses_offsets() {
-        let mut x = 20.;
-        let mut adapter = ScrollOffsetAdapter::new(&mut x, 500., 100.).reverse_layout(true);
-        assert_eq!(adapter.max_scroll_offset(), 400.);
-        assert_eq!(adapter.scroll_offset(), 380.);
-        adapter.scroll_to(150.);
-        assert_eq!(adapter.scroll_offset(), 150.);
-        adapter.scroll_to(-10.);
-        assert_eq!(x, 400.);
-    }
-
-    #[test]
-    fn invalid_or_fitting_content_has_no_scroll_range() {
-        for (content, viewport) in [
-            (50., 100.),
-            (100., 0.),
-            (f32::INFINITY, 10.),
-            (100., f32::NAN),
-        ] {
-            let mut x = 0.;
-            let mut adapter = ScrollOffsetAdapter::new(&mut x, content, viewport);
-            assert_eq!(adapter.max_scroll_offset(), 0.);
-            adapter.scroll_to(30.);
-            assert_eq!(x, 0.);
-        }
-    }
-
-    #[test]
-    fn track_click_centers_and_touch_requires_the_thumb() {
-        let track = Track {
-            start: 10.,
-            span: 200.,
-            length: 40.,
-            max: 800.,
-            rtl: false,
-        };
-        assert!(track.grab(110., 0., true).is_none());
-        let drag = track.grab(110., 0., false).unwrap();
-        assert_eq!(drag.target(110., track.max), 400.);
-        assert_eq!(drag.target(250., track.max), 800.);
-        assert_eq!(drag.target(200., track.max), 800.);
-        assert_eq!(drag.target(180., track.max), 750.);
-
-        let rtl = Track { rtl: true, ..track };
-        assert_eq!(rtl.thumb_start(0.), 170.);
-        assert_eq!(rtl.thumb_start(800.), 10.);
-        let drag = rtl.grab(180., 0., true).unwrap();
-        assert_eq!(drag.target(160., rtl.max), 100.);
-    }
-}
+mod tests;

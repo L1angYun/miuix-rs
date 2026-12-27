@@ -217,7 +217,10 @@ impl<'a> GlassBottomSheet<'a> {
         if !self.insets {
             self.sheet = self.sheet.window_insets(0., 0.);
         }
-        self.sheet.show_with(ctx, open, Some(&self.paint), content)
+        let blurred = self.paint.surface.texture.is_some();
+        self.sheet.show_with(ctx, open, Some(&self.paint), |ui| {
+            crate::material::GlassCard::sheet_content(ui, blurred, content)
+        })
     }
 }
 

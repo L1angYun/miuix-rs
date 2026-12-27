@@ -10,6 +10,8 @@ struct Scene {
     now: f64,
     size: Vec2,
     show_top: bool,
+    glass: bool,
+    blur: bool,
 }
 
 impl Scene {
@@ -21,6 +23,8 @@ impl Scene {
             now: 0.,
             size: vec2(420., 560.),
             show_top,
+            glass: true,
+            blur: true,
         };
         scene.step(vec![]);
         scene
@@ -41,7 +45,7 @@ impl Scene {
                     .frame(Frame::NONE)
                     .show(ctx, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        back = self.page.show(ui, self.show_top);
+                        back = self.page.show(ui, self.show_top, self.glass, self.blur);
                     });
             },
         );
@@ -79,6 +83,17 @@ impl Scene {
                 _ => None,
             })
             .unwrap()
+    }
+
+    fn paints(&self, texture: TextureId) -> bool {
+        fn uses(shape: &Shape, texture: TextureId) -> bool {
+            match shape {
+                Shape::Mesh(m) => m.texture_id == texture,
+                Shape::Vec(shapes) => shapes.iter().any(|s| uses(s, texture)),
+                _ => false,
+            }
+        }
+        self.out.shapes.iter().any(|s| uses(&s.shape, texture))
     }
 
     fn fling(&mut self) {
@@ -193,6 +208,8 @@ fn the_header_consumes_scroll_once_and_back_is_only_active_when_visible() {
     assert!(s.label(TITLE).is_some());
     let initial = s.label("Item 1").unwrap().y;
     s.wheel(24.);
+    let same_frame = s.label("Item 1").unwrap().y;
+    assert!((initial - same_frame - 24.).abs() < 0.1);
     s.step(vec![]);
     let moved = initial - s.label("Item 1").unwrap().y;
     assert!((moved - 24.).abs() < 0.1, "shift was {moved}");
@@ -203,6 +220,119 @@ fn the_header_consumes_scroll_once_and_back_is_only_active_when_visible() {
     s.step(vec![]);
     assert!(s.label(TITLE).is_none());
     assert!(!s.step(vec![button(back, true), button(back, false)]));
+}
+
+#[test]
+fn toolbar_material_and_back_follow_both_style_switches() {
+    let blur_band = TextureId::User(u64::MAX - 3);
+    let mut s = Scene::new(true);
+    s.wheel(260.);
+    let before = s.page.motion.scroll;
+    for glass in [true, false] {
+        for blur in [true, false] {
+            s.glass = glass;
+            s.blur = blur;
+            for _ in 0..25 {
+                s.step(vec![]);
+            }
+            assert_eq!(s.paints(blur_band), glass && blur);
+            assert_eq!(s.paints(crate::gpu::NAV_BLUR), !glass && blur);
+            let back = pos2(34., 34.);
+            assert!(!s.step(vec![Event::PointerMoved(back), button(back, true)]));
+            assert!(s.step(vec![button(back, false)]));
+            assert_eq!(s.page.motion.scroll, before);
+            assert_eq!(s.page.count(), 30);
+        }
+    }
+}
+
+#[test]
+fn partial_wheel_scroll_snaps_only_after_the_last_idle_delay() {
+    let mut s = Scene::new(true);
+    let expansion = s.page.motion.expansion;
+    assert!(expansion > 0.);
+    s.wheel(0.2 * expansion);
+    for _ in 0..9 {
+        s.step(vec![]);
+    }
+    s.wheel(0.1 * expansion);
+    for _ in 0..11 {
+        s.step(vec![]);
+    }
+    assert!((s.page.motion.scroll - 0.3 * expansion).abs() < 0.01);
+    for _ in 0..20 {
+        s.step(vec![]);
+    }
+    assert_eq!(s.page.motion.scroll, 0.);
+    s.wheel(0.75 * expansion);
+    for _ in 0..35 {
+        s.step(vec![]);
+    }
+    assert_eq!(s.page.motion.scroll, expansion);
+    assert!((s.rows().top() - 64. - s.page.motion.first_row).abs() < 0.1);
+}
+
+#[test]
+fn a_width_change_reflows_the_hint_without_moving_the_visible_rows() {
+    let mut s = Scene::new(true);
+    s.wheel(640.);
+    let before = s.rows().top();
+    let old_card = s.page.motion.first_row;
+    assert!(before < 0.);
+    s.size.x = 920.;
+    s.step(vec![]);
+    assert_eq!(s.page.motion.expansion, 0.);
+    assert!(s.page.motion.first_row < old_card);
+    assert!((before - s.rows().top()).abs() < 0.1);
+    s.size.x = 420.;
+    s.step(vec![]);
+    assert!(s.page.motion.expansion > 0.);
+    assert!((before - s.rows().top()).abs() < 0.1);
+    assert!((s.page.motion.scroll - 640.).abs() < 0.1);
+}
+
+#[test]
+fn last_drag_sample_on_release_is_applied_once() {
+    let mut s = Scene::new(false);
+    s.ctx.style_mut(|style| style.animation_time = 0.);
+    let at = pos2(160., 360.);
+    s.step(vec![Event::PointerMoved(at), button(at, true)]);
+    s.step(vec![Event::PointerMoved(at - vec2(0., 30.))]);
+    let end = at - vec2(0., 85.);
+    s.step(vec![Event::PointerMoved(end), button(end, false)]);
+    assert_eq!(s.page.motion.scroll, 85.);
+    s.step(vec![]);
+    assert_eq!(s.page.motion.scroll, 85.);
+}
+
+#[test]
+fn a_held_overscroll_can_resume_into_the_appended_rows_without_a_reset() {
+    let mut s = Scene::new(false);
+    s.wheel(1_120.);
+    let start = pos2(160., 400.);
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    let at = start - vec2(0., 100.);
+    s.step(vec![Event::PointerMoved(at)]);
+    let offset = s.page.motion.scroll;
+    let stretched = s.page.motion.over;
+    assert!(stretched < 0.);
+    assert!(s.label("Loading more…").is_some());
+    let pending = s.rows();
+    for _ in 0..55 {
+        s.step(vec![]);
+    }
+    let loaded = s.rows();
+    assert_eq!(s.page.count(), 50);
+    assert_eq!(s.page.motion.scroll, offset);
+    assert_eq!(s.page.motion.over, stretched);
+    assert!(s.label("Item 31").is_some());
+    assert!(s.label("Loading more…").is_none());
+    assert_eq!(loaded.top(), pending.top());
+    let pitch = (pending.height() - FOOTER) / 30.;
+    assert!((loaded.height() - 50. * pitch).abs() < 0.1);
+    s.step(vec![Event::PointerMoved(at - vec2(0., 190.))]);
+    assert_eq!(s.page.motion.scroll, offset + 190.);
+    assert!(s.page.motion.over.abs() < 0.01);
 }
 
 #[test]
@@ -235,6 +365,18 @@ fn a_touch_starts_at_its_own_origin_and_cancel_cannot_launch_a_fling() {
         s.step(vec![]);
     }
     assert_eq!(s.page.motion.scroll, 80.);
+}
+
+#[test]
+fn near_full_stretch_preserves_the_finger_position_until_reversal() {
+    let mut s = Scene::new(false);
+    let start = pos2(180., 1.);
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(vec![Event::PointerMoved(pos2(start.x, 559.75))]);
+    assert!((s.page.motion.over - s.size.y / 3.).abs() < 0.001);
+    s.step(vec![Event::PointerMoved(start - vec2(0., 12.))]);
+    assert_eq!(s.page.motion.over, 0.);
+    assert_eq!(s.page.motion.scroll, 12.);
 }
 
 #[test]

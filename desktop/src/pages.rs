@@ -109,13 +109,13 @@ impl Pages {
                         ui.ctx().request_repaint();
                     }
                 }
-                2 => colors(
-                    ui,
-                    self.retained_colors
-                        .unwrap_or_else(|| miuix::Colors::of(ui)),
-                    &mut copied,
-                ),
-                3 => typography(ui, &mut copied),
+                2 => {
+                    let scheme = self
+                        .retained_colors
+                        .get_or_insert_with(|| miuix::Colors::of(ui));
+                    colors(ui, *scheme);
+                }
+                3 => typography(ui),
                 _ => {}
             }
             copied
@@ -510,25 +510,25 @@ fn inset(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
         .show(ui, content);
 }
 
-fn copy_cell(ui: &mut Ui, rect: Rect, index: usize, value: &str, copied: &mut Option<String>) {
-    let response = ui
-        .interact(rect, ui.auto_id_with(index), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), value));
-    // Hover and press must not change either the swatch or its label.
-    if response.has_focus() && !response.hovered() {
-        ui.painter().rect_stroke(
-            rect.expand(2.),
-            14.,
-            Stroke::new(1_f32, Palette::of(ui).primary),
-            egui::StrokeKind::Outside,
-        );
+// The two reference pages use plain Text, including the sample strings.
+// Give custom-painted text the same semantics as miuix::Text without
+// intercepting a drag that should reach the page's scroll container.
+fn catalog_label(ui: &Ui, id: egui::Id, rect: Rect, label: &str) {
+    if !rect.is_positive() || !ui.is_rect_visible(rect) {
+        return;
     }
-    if response.clicked() {
-        ui.ctx().copy_text(value.to_owned());
-        *copied = Some(format!("Copied \"{value}\""));
-    }
-    response.on_hover_text(format!("Copy {value}"));
+    let sense = if ui.memory(|m| m.options.screen_reader) {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::hover()
+    };
+    let response = ui.interact(rect, id, sense);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), label));
+}
+
+fn catalog_title(ui: &mut Ui, title: &str) {
+    let header = ui.add(SmallTitle::new(title));
+    catalog_label(ui, ui.id().with(title), header.rect, title);
 }
 
 fn color(value: u32) -> C {
@@ -565,10 +565,11 @@ impl SwatchGrid {
     }
 
     fn cell(self, card: Rect, index: usize) -> Rect {
-        let pad = self.padding.min(card.width().max(0.) * 0.2);
+        // Apply the fixed Row padding before distributing the remaining width.
+        let pad = self.padding.min(card.width().max(0.) * 0.5);
         let total = (card.width() - 2. * pad).max(0.);
         // Row.weight distributes rounding remainder to the first item.
-        let right = (total * self.density * 0.5).round() / self.density;
+        let right = ((total * self.density * 0.5).round() / self.density).min(total);
         let first = total - right;
         let (x, w) = if index.is_multiple_of(2) {
             (0., first - pad)
@@ -582,7 +583,7 @@ impl SwatchGrid {
     }
 }
 
-fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
+fn colors(ui: &mut Ui, retained: miuix::Colors) {
     use miuix::Colors;
     let current = Colors::of(ui);
     for (section, (title, scheme)) in [
@@ -595,7 +596,7 @@ fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
     .into_iter()
     .enumerate()
     {
-        ui.add(SmallTitle::new(title));
+        catalog_title(ui, title);
         let roles = &scheme.swatches()[..52];
         let grid = SwatchGrid::new(ui.pixels_per_point());
         let height = grid.height(roles.len());
@@ -612,7 +613,8 @@ fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
             if !rect.is_positive() || !ui.is_rect_visible(rect) {
                 continue;
             }
-            let label_rect = rect.shrink2(vec2(12.0_f32.min(rect.width() * 0.45), 12.));
+            catalog_label(ui, ui.id().with((title, index)), rect, label);
+            let label_rect = rect.shrink(12.);
             let bg = color(value);
             let fg = match partner {
                 Some(idx) => color(roles[idx].1),
@@ -623,30 +625,30 @@ fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
                     if lum > 0.5 { C::BLACK } else { C::WHITE }
                 }
             };
+            if rect.width() <= 1. {
+                fill_squircle(ui.painter(), rect, 12., fg);
+                continue;
+            }
             ui.painter().add(Shape::convex_polygon(
                 squircle_points(rect.shrink(0.5), 11.5),
                 bg,
                 Stroke::new(1.0_f32, fg),
             ));
+            if !label_rect.is_positive() {
+                continue;
+            }
             let style = miuix::typography::TextStyles::default().main;
             let mut job = style.layout_job(ui, label, fg, label_rect.width().max(1.));
             job.halign = Align::Center;
             let text = ui.painter().layout_job(job);
             let pos = rect.center() - text.rect.center().to_vec2() + style.galley_offset(ui, &text);
             ui.painter_at(label_rect).galley(pos, text, fg);
-            copy_cell(
-                ui,
-                rect,
-                section * roles.len() + index,
-                &format!("#{value:08X}"),
-                copied,
-            );
         }
         ui.add_space(12.0);
     }
 }
 
-fn typography(ui: &mut Ui, copied: &mut Option<String>) {
+fn typography(ui: &mut Ui) {
     use miuix::typography::{FontWeight, TextStyle, TextStyles};
 
     let scale = TextStyles::default();
@@ -666,7 +668,7 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
         ("Footnote Styles", &entries[12..]),
         ("All Styles Overview", &entries[..]),
     ] {
-        ui.add(SmallTitle::new(title));
+        catalog_title(ui, title);
         inset(ui, |ui| {
             Card::new().show(ui, |ui| {
                 Frame::NONE
@@ -707,19 +709,29 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                                 ("The Quick Brown Fox Jumps", p.on_surface),
                                 ("0123456789 !@#$%&", summary),
                             ]
-                            .map(|(text, fg)| style.layout_galley(ui, text, fg, width));
+                            .map(|(text, fg)| (style.layout_galley(ui, text, fg, width), fg));
                             // Accumulate nominal line boxes, including wrapped
                             // lines, before snapping individual glyph baselines.
                             let height = before_samples
                                 + (samples.len() - 1) as f32 * gap
                                 + 10.0
-                                + samples.iter().map(|g| line_box(style, g)).sum::<f32>();
+                                + samples.iter().map(|(g, _)| line_box(style, g)).sum::<f32>();
                             let (rect, _) =
                                 ui.allocate_exact_size(vec2(width, height), Sense::hover());
                             if !ui.is_rect_visible(rect) {
                                 continue;
                             }
                             let painter = ui.painter().with_clip_rect(rect);
+                            let id = ui.id().with((title, name));
+                            let start = rect.min + vec2(0., 10.);
+                            let name_width = (width - info.size().x).max(0.);
+                            let name_box = Rect::from_min_size(start, vec2(name_width, heading));
+                            let detail_box = Rect::from_min_size(
+                                name_box.right_top(),
+                                vec2(width - name_width, heading),
+                            );
+                            catalog_label(ui, id.with("name"), name_box, name);
+                            catalog_label(ui, id.with("description"), detail_box, &detail);
                             let heading_offset = |s: TextStyle, g: &egui::Galley| {
                                 10. + (heading - line_box(s, g)) * 0.5 + s.galley_offset(ui, g).y
                             };
@@ -735,16 +747,21 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                                 summary,
                             );
                             let mut pos = rect.min + vec2(0., before_samples);
-                            for sample in samples {
-                                let advance = line_box(style, &sample) + gap;
+                            for (i, (sample, color)) in samples.into_iter().enumerate() {
+                                let height = line_box(style, &sample);
+                                catalog_label(
+                                    ui,
+                                    id.with(i),
+                                    Rect::from_min_size(pos, vec2(width, height)),
+                                    sample.text(),
+                                );
                                 painter.galley(
                                     pos + style.galley_offset(ui, &sample),
                                     sample,
-                                    p.on_surface,
+                                    color,
                                 );
-                                pos.y += advance;
+                                pos.y += height + gap;
                             }
-                            copy_cell(ui, rect, index, name, copied);
                         }
                     });
             });

@@ -8,7 +8,7 @@ use crate::{
     gallery::Gallery,
     gpu::{Gpu, Result},
 };
-use egui::{Context, Event, FullOutput, Id, PointerButton, Popup, Pos2, Shape, Theme, pos2};
+use egui::{Context, Event, FullOutput, Id, PointerButton, Popup, Pos2, Theme, pos2};
 use std::path::Path;
 
 const SIZE: [u32; 2] = [735, 1470];
@@ -80,16 +80,7 @@ impl Sample {
     }
 
     fn label(&self, name: &str) -> Result<Pos2> {
-        self.output
-            .shapes
-            .iter()
-            .find_map(|s| {
-                let Shape::Text(text) = &s.shape else {
-                    return None;
-                };
-                let pos = text.visual_bounding_rect().center();
-                (text.galley.text() == name && s.clip_rect.contains(pos)).then_some(pos)
-            })
+        super::snapshots::target(&self.output, name, 0)
             .ok_or_else(|| format!("Menu label {name:?} missing at {:.3}s", self.time).into())
     }
 
@@ -178,6 +169,19 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
                     save(&mut sample, "restored")?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn preferences_scroll_exposes_both_hosts_and_both_menu_triggers() -> Result<()> {
+    for (host, window) in [("Overlay", false), ("Window", true)] {
+        for kind in ["Icon", "Cascading"] {
+            let mut sample = Sample::new(false)?;
+            sample.open(&format!("{host} {kind} Menu"))?;
+            sample.frame(0.095, vec![Event::PointerGone]);
+            sample.expect_window(window)?;
         }
     }
     Ok(())

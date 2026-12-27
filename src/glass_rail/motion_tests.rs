@@ -70,16 +70,339 @@ fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
-fn indicator(out: &FullOutput) -> Option<Rect> {
-    out.shapes.iter().find_map(|entry| match &entry.shape {
-        Shape::Path(path)
-            if path.fill == Color32::BLACK.gamma_multiply(0.06)
-                || path.fill == Color32::WHITE.gamma_multiply(0.12) =>
-        {
-            Some(Rect::from_points(&path.points))
-        }
+fn key(key: Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        pressed,
+        physical_key: None,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+impl Scene {
+    fn rail(
+        &mut self,
+        count: usize,
+        primary: usize,
+        height: f32,
+        internal: bool,
+        events: Vec<Event>,
+    ) -> (Response, FullOutput) {
+        let labels = [
+            "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven",
+        ];
+        let mut response = None;
+        let out = self.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., height))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.style_mut().animation_time = if self.animate { 0.3 } else { 0. };
+                        let mut rail =
+                            GlassNavigationRail::new(&mut self.selected, &labels[..count], &[])
+                                .show_toggle(internal)
+                                .secondary_start(primary)
+                                .overlay(true);
+                        if !internal {
+                            rail = rail.expanded(&mut self.expanded);
+                        }
+                        response = Some(ui.add(rail));
+                    });
+            },
+        );
+        (response.unwrap(), out)
+    }
+}
+
+fn label_rect(out: &FullOutput, label: &str) -> Option<Rect> {
+    out.shapes.iter().find_map(|e| match &e.shape {
+        Shape::Text(t) if t.galley.text() == label => Some(e.clip_rect),
         _ => None,
     })
+}
+
+#[test]
+fn keyboard_reveals_before_paint_and_only_release_commits() {
+    let mut s = Scene::new(true, false);
+    s.rail(8, 8, 224., false, vec![]);
+    s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![key(Key::Tab, true), key(Key::Tab, false)],
+    );
+    let focus = s.ctx.memory(|m| m.focused()).unwrap();
+    let (r, out) = s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![key(Key::End, true), key(Key::End, false)],
+    );
+    assert!(!r.changed());
+    assert_eq!(s.selected, 0);
+    assert_ne!(s.ctx.memory(|m| m.focused()), Some(focus));
+    let last = label_rect(&out, "Seven").unwrap();
+    assert_eq!(last.height(), ROW);
+    assert!(label_rect(&out, "Zero").is_none());
+    let (down, _) = s.rail(8, 8, 224., false, vec![key(Key::Space, true)]);
+    assert!(!down.changed() && !down.clicked());
+    let (up, out) = s.rail(8, 8, 224., false, vec![key(Key::Space, false)]);
+    assert!(up.changed());
+    assert_eq!(s.selected, 7);
+    assert_eq!(indicator(&out), Some(last));
+    let (response, out) = s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![key(Key::Home, true), key(Key::Home, false)],
+    );
+    assert!(!response.changed());
+    assert_eq!(label_rect(&out, "Zero").unwrap().height(), ROW);
+    assert_eq!(s.selected, 7);
+}
+
+#[test]
+fn arrows_move_focus_and_a_key_cannot_activate_the_new_focus_owner() {
+    for rtl in [false, true] {
+        let mut scene = Scene::new(false, rtl);
+        scene.frame(vec![]);
+        // With the toggle enabled, find the first tab in traversal order.
+        let mut focused = false;
+        for _ in 0..4 {
+            scene.frame(vec![key(Key::Tab, true), key(Key::Tab, false)]);
+            let focus = scene.ctx.memory(|m| m.focused()).unwrap();
+            if scene.ctx.read_response(focus).unwrap().rect.width() > CAPSULE {
+                focused = true;
+                break;
+            }
+        }
+        assert!(focused);
+        scene.frame(vec![key(Key::Enter, true)]);
+        let arrow = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
+        let (r, _) = scene.frame(vec![key(arrow, true), key(arrow, false)]);
+        assert!(!r.changed());
+        scene.frame(vec![key(Key::Enter, false)]);
+        assert_eq!(scene.selected, 0);
+        let (r, _) = scene.frame(vec![key(Key::Enter, true), key(Key::Enter, false)]);
+        assert!(r.changed());
+        assert_eq!(scene.selected, 1);
+    }
+}
+
+#[test]
+fn collapsed_drag_returns_across_the_boundary_in_both_directions() {
+    for rtl in [false, true] {
+        let mut scene = Scene::new(false, rtl);
+        let (_, out) = scene.frame(vec![]);
+        let home = label_rect(&out, "Home").unwrap();
+        let direction = if rtl { -1. } else { 1. };
+        let start = if rtl {
+            home.left_center()
+        } else {
+            home.right_center()
+        } - vec2(direction * 3., 0.);
+        let across = start + vec2(direction * 15., 0.);
+        scene.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        scene.frame(vec![Event::PointerMoved(across)]);
+        scene.frame(vec![Event::PointerMoved(start)]);
+        assert!(!scene.frame(vec![button(start, false)]).0.changed());
+        assert_eq!(scene.selected, 0);
+        scene.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        scene.frame(vec![
+            Event::PointerMoved(across),
+            Event::PointerMoved(across + vec2(0., 25.)),
+        ]);
+        assert!(
+            scene
+                .frame(vec![button(across + vec2(0., 25.), false)])
+                .0
+                .changed()
+        );
+        assert_eq!(scene.selected, 1);
+    }
+}
+
+#[test]
+fn internal_expansion_and_last_primary_survive_destination_count_changes() {
+    let mut s = Scene::new(true, false);
+    s.selected = 1;
+    let (r, _) = s.rail(3, 2, 500., true, vec![]);
+    let toggle = r.rect.min + vec2(38., 34.);
+    s.rail(
+        3,
+        2,
+        500.,
+        true,
+        vec![Event::PointerMoved(toggle), button(toggle, true)],
+    );
+    s.rail(3, 2, 500., true, vec![button(toggle, false)]);
+    let (r, out) = s.rail(3, 2, 500., true, vec![]);
+    assert_eq!(r.rect.height(), CAPSULE);
+    let primary = indicator(&out).unwrap();
+    s.selected = 2;
+    let (r, out) = s.rail(4, 2, 500., true, vec![]);
+    assert_eq!(r.rect.height(), CAPSULE);
+    assert_eq!(indicator(&out), Some(primary));
+    let (r, out) = s.rail(4, 1, 500., true, vec![]);
+    assert_eq!(r.rect.height(), CAPSULE);
+    let chip = indicator(&out).unwrap();
+    let zero = label_rect(&out, "Zero").unwrap();
+    assert!((chip.center() - zero.center()).length() < 1.);
+    assert!((chip.width() - zero.width()).abs() < 1.1);
+}
+
+#[test]
+fn a_smaller_viewport_keeps_the_selected_row_visible() {
+    let mut s = Scene::new(true, false);
+    s.selected = 7;
+    s.rail(8, 4, 720., false, vec![]);
+    let (_, out) = s.rail(8, 4, 224., false, vec![]);
+    assert_eq!(label_rect(&out, "Seven").unwrap().height(), ROW);
+    let (_, out) = s.rail(8, 4, 720., false, vec![]);
+    assert_eq!(label_rect(&out, "Zero").unwrap().height(), ROW);
+}
+
+#[test]
+fn toggle_renders_above_destination_content() {
+    let mut s = Scene::new(false, false);
+    let (r, out) = s.frame(vec![]);
+    let center = r.rect.left_center() + vec2(28., 0.);
+    let toggle = out
+        .shapes
+        .iter()
+        .position(|e| matches!(&e.shape,Shape::Mesh(m) if m.calc_bounds().contains(center)))
+        .unwrap();
+    let last = out
+        .shapes
+        .iter()
+        .rposition(|e| matches!(&e.shape, Shape::Text(_)))
+        .unwrap();
+    assert!(toggle > last);
+}
+
+#[test]
+fn changing_reading_direction_cancels_the_original_slot_owner() {
+    let mut s = Scene::new(false, false);
+    let (_, out) = s.frame(vec![]);
+    let pos = library(&out);
+    s.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+    s.rtl = true;
+    let (r, _) = s.frame(vec![button(pos, false)]);
+    assert!(!r.changed());
+    assert_eq!(s.selected, 0);
+}
+
+#[test]
+fn removing_the_pressed_destination_cancels_it_and_keeps_valid_selection() {
+    let mut s = Scene::new(false, false);
+    let (_, out) = s.rail(4, 4, 380., false, vec![]);
+    let pos = label_rect(&out, "Three").unwrap().center();
+    s.rail(
+        4,
+        4,
+        380.,
+        false,
+        vec![Event::PointerMoved(pos), button(pos, true)],
+    );
+    s.rail(2, 2, 380., false, vec![Event::PointerMoved(pos)]);
+    let (r, _) = s.rail(2, 2, 380., false, vec![button(pos, false)]);
+    assert!(!r.changed());
+    assert_eq!(s.selected, 0);
+}
+
+#[test]
+fn end_never_sends_focus_to_transparent_secondary_rows() {
+    let mut s = Scene::new(false, false);
+    s.animate = true;
+    s.rail(4, 2, 480., false, vec![]);
+    s.rail(
+        4,
+        2,
+        480.,
+        false,
+        vec![key(Key::Tab, true), key(Key::Tab, false)],
+    );
+    s.expanded = true;
+    let (_, out) = s.rail(
+        4,
+        2,
+        480.,
+        false,
+        vec![key(Key::End, true), key(Key::End, false)],
+    );
+    assert!(label_rect(&out, "Three").is_none());
+    let owner = s.ctx.memory(|m| m.focused()).unwrap();
+    let focus = s
+        .ctx
+        .read_response(owner)
+        .expect("focus must have a visible target");
+    let expected = label_rect(&out, "One").unwrap();
+    assert!(expected.contains(focus.rect.center()));
+    assert_eq!(s.selected, 0);
+}
+
+#[test]
+fn expanded_to_capsule_press_stays_inside_the_panel_outline() {
+    let mut s = Scene::new(true, false);
+    s.frame(vec![]);
+    s.expanded = false;
+    let (_, out) = s.frame(vec![]);
+    let pos = library(&out);
+    let (r, out) = s.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+    let path = squircle_points(r.rect, 22.);
+    let colors = [
+        Color32::BLACK.gamma_multiply(0.16),
+        Color32::WHITE.gamma_multiply(0.26),
+    ];
+    let geometry = out
+        .shapes
+        .iter()
+        .find_map(|e| match &e.shape {
+            Shape::Vec(children) => children.iter().find_map(|shape| match shape {
+                Shape::Mesh(mesh) if filled(shape, colors).is_some() => Some(mesh),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("the edge of the pressed chip needs clipping");
+    assert!(!geometry.indices.is_empty());
+    for v in &geometry.vertices {
+        for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)) {
+            let d = (b - a).rot90().normalized().dot(v.pos - a);
+            assert!(d <= 0.001, "{:?} outside by {d}", v.pos);
+        }
+    }
+}
+
+fn filled(shape: &Shape, colors: [Color32; 2]) -> Option<Rect> {
+    // Corner-crossing draws are tessellated by the panel's convex clip.
+    match shape {
+        Shape::Path(path) if colors.contains(&path.fill) => Some(Rect::from_points(&path.points)),
+        Shape::Vec(shapes) => shapes.iter().find_map(|s| filled(s, colors)),
+        Shape::Mesh(m) if m.vertices.iter().any(|v| colors.contains(&v.color)) => {
+            Some(m.calc_bounds())
+        }
+        _ => None,
+    }
+}
+
+fn indicator(out: &FullOutput) -> Option<Rect> {
+    let colors = [
+        Color32::BLACK.gamma_multiply(0.06),
+        Color32::WHITE.gamma_multiply(0.12),
+    ];
+    out.shapes
+        .iter()
+        .find_map(|entry| filled(&entry.shape, colors))
 }
 
 fn library(out: &FullOutput) -> Pos2 {
@@ -341,13 +664,14 @@ fn holding_through_reversible_motion_can_cancel_without_committing() {
             }
         }
         let (_, out) = scene.frame(vec![]);
+        let colors = [
+            Color32::BLACK.gamma_multiply(0.16),
+            Color32::WHITE.gamma_multiply(0.26),
+        ];
         assert!(
             out.shapes
                 .iter()
-                .any(|entry| matches!(&entry.shape, Shape::Path(path)
-            if (path.fill == Color32::BLACK.gamma_multiply(0.16)
-                || path.fill == Color32::WHITE.gamma_multiply(0.26))
-                && Rect::from_points(&path.points).contains(pos)))
+                .any(|e| filled(&e.shape, colors).is_some_and(|r| r.contains(pos)))
         );
         scene.frame(vec![Event::Touch {
             device_id: egui::TouchDeviceId(1),

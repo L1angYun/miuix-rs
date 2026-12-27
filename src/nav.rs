@@ -17,6 +17,7 @@ pub use cross_activity::*;
 pub use expand::*;
 pub use lifecycle::*;
 pub use outline::NavSourceShape;
+pub(crate) use renderer::mix as mix_oklab;
 pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
 pub use source::NavTransitionSource;
 mod driver;

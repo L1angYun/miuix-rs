@@ -11,6 +11,7 @@ mod light;
 #[cfg(test)]
 mod tests;
 pub use geometry::{GlassShadow, GlassShape, glass_shadow};
+pub(crate) use light::lighting;
 pub use light::{EdgeLightSource, EdgePeak, EdgeStroke, GlassRim};
 
 use crate::{Palette, material::backdrop};

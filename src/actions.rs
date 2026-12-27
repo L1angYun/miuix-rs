@@ -162,7 +162,7 @@ fn fitted_edge(size: f32, available: Vec2) -> f32 {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Indication {
+pub(crate) struct Indication {
     motion: Motion,
     active: [bool; 4],
     release: Option<f64>,
@@ -170,7 +170,7 @@ struct Indication {
 }
 
 impl Indication {
-    fn overlay(ui: &Ui, response: &Response, held: bool, p: Palette) -> Color32 {
+    pub(crate) fn overlay(ui: &Ui, response: &Response, held: bool, p: Palette) -> Color32 {
         let id = response.id.with("icon.indication");
         if !response.enabled() {
             ui.data_mut(|d| d.remove::<Self>(id));

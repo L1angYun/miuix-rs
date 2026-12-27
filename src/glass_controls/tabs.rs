@@ -4,14 +4,19 @@
 // Adapted from GlassTabRow.kt, GlassMotion.kt and NavigationDragTarget.kt.
 
 use super::{available_width, outline};
-use crate::{GlassSurface, Palette, geometry::fill_squircle};
+use crate::{
+    GlassSurface, Palette,
+    geometry::fill_squircle,
+    glass::nav_content,
+    nav::mix_oklab,
+    typography::{TextStyle, TextStyles},
+};
 use egui::{
-    Align, Color32, CursorIcon, EventFilter, FontId, Id, Key, Layout, Modifiers, Pos2, Rect,
-    Response, ScrollArea, Sense, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
-    WidgetType, pos2, scroll_area::ScrollBarVisibility, vec2,
+    Align, Color32, CursorIcon, EventFilter, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
+    ScrollArea, Sense, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType,
+    pos2, scroll_area::ScrollBarVisibility, vec2,
 };
 
-const FONT: f32 = 14.;
 const SIDE: f32 = 16.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,7 +35,9 @@ pub struct GlassTabRow<'a> {
     labels: &'a [&'a str],
     mode: LayoutMode,
     neutral: bool,
-    dynamic: bool,
+    drag_to_select: bool,
+    touch_slop: Option<f32>,
+    dynamic: Option<bool>,
     texture: Option<TextureId>,
     ramp: f32,
     width: Option<f32>,
@@ -51,7 +58,9 @@ impl<'a> GlassTabRow<'a> {
             labels,
             mode: LayoutMode::Pills,
             neutral: false,
-            dynamic: false,
+            drag_to_select: false,
+            touch_slop: None,
+            dynamic: None,
             texture: None,
             ramp: 1.,
             width: None,
@@ -81,7 +90,22 @@ impl<'a> GlassTabRow<'a> {
     }
 
     pub fn dynamic_color(mut self, enabled: bool) -> Self {
-        self.dynamic = enabled;
+        self.dynamic = Some(enabled);
+        self
+    }
+
+    /// Opt into dragging across individual pills to select on release.
+    /// By default only the segmented track supports that gesture. The
+    /// scrollable layout always reserves horizontal movement for scrolling.
+    pub fn drag_to_select(mut self, enabled: bool) -> Self {
+        self.drag_to_select = enabled;
+        self
+    }
+
+    /// Horizontal travel in points before the indicator follows a pointer.
+    /// Defaults to the host's egui `input_options.max_click_dist`.
+    pub fn touch_slop(mut self, points: f32) -> Self {
+        self.touch_slop = points.is_finite().then_some(points.max(0.));
         self
     }
 
@@ -137,8 +161,9 @@ impl<'a> GlassTabRow<'a> {
         self
     }
 
-    fn colors(&self, p: Palette) -> Colors {
-        let tone = if self.dynamic {
+    fn colors(&self, p: &crate::Colors) -> Colors {
+        let dynamic = self.dynamic.unwrap_or_else(|| p.is_dynamic());
+        let tone = if dynamic {
             p.on_surface.to_opaque()
         } else if p.dark {
             Color32::WHITE
@@ -147,9 +172,9 @@ impl<'a> GlassTabRow<'a> {
         };
         let segmented = self.mode == LayoutMode::Segmented;
         let rest = if p.dark {
-            p.page_surface
+            p.surface
                 .blend(tone.gamma_multiply(if segmented { 0.133 } else { 0.067 }))
-        } else if self.dynamic {
+        } else if dynamic {
             p.surface_container
         } else {
             Color32::WHITE
@@ -157,25 +182,21 @@ impl<'a> GlassTabRow<'a> {
         if segmented {
             Colors {
                 rest,
-                selected: if self.dynamic { p.primary } else { tone },
+                selected: if dynamic { p.primary } else { tone },
                 ink: p.on_surface,
-                selected_ink: if self.dynamic {
-                    p.primary
-                } else {
-                    p.on_surface
-                },
+                selected_ink: if dynamic { p.primary } else { p.on_surface },
             }
         } else if self.neutral {
             Colors {
-                rest: p.page_surface.blend(tone.gamma_multiply(0.06)),
-                selected: if self.dynamic {
+                rest: p.surface.blend(tone.gamma_multiply(0.06)),
+                selected: if dynamic {
                     p.on_surface
                 } else {
                     Color32::from_gray(if p.dark { 0xe6 } else { 0x38 })
                 },
                 ink: p.on_surface,
-                selected_ink: if self.dynamic {
-                    p.page_surface
+                selected_ink: if dynamic {
+                    p.surface
                 } else if p.dark {
                     Color32::BLACK
                 } else {
@@ -186,8 +207,8 @@ impl<'a> GlassTabRow<'a> {
             Colors {
                 rest,
                 selected: p.primary,
-                ink: tone.gamma_multiply_u8(if p.dark { 128 } else { 153 }),
-                selected_ink: if !self.dynamic && p.dark && p.on_primary == Color32::WHITE {
+                ink: p.on_surface_variant_summary,
+                selected_ink: if !dynamic && p.dark && p.on_primary == Color32::WHITE {
                     p.on_primary.gamma_multiply(0.8)
                 } else {
                     p.on_primary
@@ -198,20 +219,22 @@ impl<'a> GlassTabRow<'a> {
 
     fn surface(&self, ui: &Ui, rect: Rect, fill: Color32, ramp: f32) {
         let radius = rect.height() * 0.5;
+        let rest_rim = self.mode != LayoutMode::Segmented && !self.neutral && fill.a() > 0;
         let mut surface = GlassSurface::new()
             .corner_radius(radius)
             .fill(fill)
-            .stroke(
-                self.stroke && (ramp > 0. || !self.neutral || self.mode == LayoutMode::Segmented),
-            )
-            .shadow(self.shadow);
+            .stroke(self.stroke && (ramp > 0. || rest_rim))
+            .shadow(self.shadow && (self.texture.is_none() || ramp > 0.));
         if let Some(texture) = self.texture
             && ramp > 0.
         {
             surface = surface.backdrop_texture(texture);
+            if fill == Color32::TRANSPARENT {
+                surface = surface.surface_alpha(ramp);
+            }
         }
         surface.paint(ui, rect);
-        if ramp > 0. && ramp < 1. {
+        if fill.a() > 0 && ramp > 0. && ramp < 1. {
             // Draw after the backdrop marker so the opaque resting fill is
             // never captured as the source for its own blur.
             fill_squircle(ui.painter(), rect, radius, fill.gamma_multiply(1. - ramp));
@@ -226,6 +249,44 @@ struct Colors {
     selected_ink: Color32,
 }
 
+#[derive(Clone, Copy)]
+struct Tint {
+    from: Color32,
+    to: Color32,
+    start: f64,
+}
+
+// Compose's animateColorAsState restarts its 150 ms tween at the displayed
+// colour, including a palette change or a reversal before selection settles.
+fn tint(ui: &Ui, id: Id, target: Color32) -> Color32 {
+    let now = ui.input(|i| i.time);
+    let immediate = ui.style().animation_time <= 0.;
+    let (color, moving) = ui.data_mut(|d| {
+        let settled = Tint {
+            from: target,
+            to: target,
+            start: now,
+        };
+        let t = d.get_temp_mut_or(id, settled);
+        if immediate {
+            *t = settled;
+        }
+        let progress = ((now - t.start) / 0.15).clamp(0., 1.) as f32;
+        let color = mix_oklab(t.from, t.to, nav_content(progress));
+        if t.to != target {
+            *t = Tint {
+                from: color,
+                ..settled
+            };
+        }
+        (color, t.from != t.to && now < t.start + 0.15)
+    });
+    if moving {
+        ui.ctx().request_repaint();
+    }
+    color
+}
+
 fn animate(ui: &Ui, id: Id, value: bool) -> f32 {
     let duration = if ui.style().animation_time > 0. {
         0.15
@@ -233,10 +294,10 @@ fn animate(ui: &Ui, id: Id, value: bool) -> f32 {
         0.
     };
     ui.ctx()
-        .animate_bool_with_time_and_easing(id, value, duration, |t| t * t * (3. - 2. * t))
+        .animate_bool_with_time_and_easing(id, value, duration, nav_content)
 }
 
-fn keyboard(ui: &Ui, hit: &Response, index: usize, count: usize) -> Option<usize> {
+fn keyboard(ui: &Ui, hit: &Response, index: usize, count: usize, rtl: bool) -> Option<usize> {
     if !hit.enabled() || !hit.has_focus() {
         return None;
     }
@@ -250,9 +311,14 @@ fn keyboard(ui: &Ui, hit: &Response, index: usize, count: usize) -> Option<usize
         )
     });
     ui.input_mut(|input| {
-        if input.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+        let (prev, next) = if rtl {
+            (Key::ArrowRight, Key::ArrowLeft)
+        } else {
+            (Key::ArrowLeft, Key::ArrowRight)
+        };
+        if input.consume_key(Modifiers::NONE, prev) {
             Some((index + count - 1) % count)
-        } else if input.consume_key(Modifiers::NONE, Key::ArrowRight) {
+        } else if input.consume_key(Modifiers::NONE, next) {
             Some((index + 1) % count)
         } else if input.consume_key(Modifiers::NONE, Key::Home) {
             Some(0)
@@ -264,6 +330,44 @@ fn keyboard(ui: &Ui, hit: &Response, index: usize, count: usize) -> Option<usize
             None
         }
     })
+}
+
+fn label(ui: &Ui, text: &str, style: TextStyle, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = style.layout_job(ui, text, Color32::PLACEHOLDER, width);
+    job.break_on_newline = false;
+    job.halign = Align::Center;
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    ui.painter().layout_job(job)
+}
+
+// Slots are kept in increasing logical X. Apply placeRelative only at the
+// boundary between these coordinates and egui's hit boxes and painter.
+#[derive(Clone, Copy)]
+struct Track {
+    rect: Rect,
+    rtl: bool,
+}
+
+impl Track {
+    fn place(self, rect: Rect) -> Rect {
+        if self.rtl {
+            rect.translate(vec2((self.rect.center().x - rect.center().x) * 2., 0.))
+        } else {
+            rect
+        }
+    }
+
+    fn x(self, x: f32) -> f32 {
+        if self.rtl {
+            self.rect.right() - x
+        } else {
+            x - self.rect.left()
+        }
+    }
+
+    fn delta(self, dx: f32) -> f32 {
+        if self.rtl { -dx } else { dx }
+    }
 }
 
 impl Widget for GlassTabRow<'_> {
@@ -280,7 +384,8 @@ impl Widget for GlassTabRow<'_> {
             Self::HEIGHT
         });
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let id = response.id.with(("glass_tabs", self.mode, n));
+        let rtl = ui.layout().prefer_right_to_left();
+        let id = response.id.with(("glass_tabs", self.mode, n, rtl));
         let gap = self.gap.unwrap_or(if segmented { 8. } else { 12. });
         if self.mode == LayoutMode::Scroll {
             let mut child = ui.new_child(
@@ -289,36 +394,66 @@ impl Widget for GlassTabRow<'_> {
                     .layout(Layout::top_down(Align::Min)),
             );
             child.set_clip_rect(ui.clip_rect().intersect(rect.expand2(vec2(0., 20.))));
-            ScrollArea::horizontal()
+            // GlassScrollableTabRow measures an invisible subtitle even on
+            // inactive tabs so selecting a tab never pushes its neighbours.
+            let styles = TextStyles::default();
+            let widths: Vec<_> = self
+                .labels
+                .iter()
+                .map(|text| {
+                    let measure = |style| label(ui, text, style, f32::INFINITY).size().x;
+                    let width = measure(styles.body2).max(measure(styles.subtitle));
+                    self.min_tab_width.max(width + 2. * SIDE)
+                })
+                .collect();
+            let total = widths.iter().sum::<f32>() + (n - 1) as f32 * gap;
+            let max_scroll = (total - width).max(0.);
+            let mut scroll = ScrollArea::horizontal()
                 .id_salt(id)
+                .min_scrolled_width(0.)
                 .auto_shrink([false, false])
-                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                .show(&mut child, |ui| {
-                    let mut rows = Vec::with_capacity(n);
-                    let start = ui.next_widget_position();
-                    let mut x = start.x;
-                    for label in self.labels {
-                        let text = ui.painter().layout_no_wrap(
-                            (*label).into(),
-                            FontId::proportional(FONT),
-                            Color32::WHITE,
-                        );
-                        let w = self.min_tab_width.max(text.size().x.ceil() + 2. * SIDE);
-                        rows.push(Rect::from_min_size(pos2(x, start.y), vec2(w, height)));
-                        x += w + gap;
+                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+            if rtl {
+                // egui stores its physical offset from the left. Anchor a
+                // new or resized viewport to the logical start on the right.
+                let distance = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.);
+                scroll = scroll.horizontal_scroll_offset((max_scroll - distance).max(0.));
+            }
+            let out = scroll.show(&mut child, |ui| {
+                let mut rows = Vec::with_capacity(n);
+                let start = ui.next_widget_position();
+                let mut x = start.x + if rtl { (width - total).max(0.) } else { 0. };
+                for w in widths {
+                    rows.push(Rect::from_min_size(pos2(x, start.y), vec2(w, height)));
+                    x += w + gap;
+                }
+                ui.allocate_space(vec2(total.max(width), height));
+                self.draw(ui, id, rect, &rows, rtl, &mut response);
+            });
+            // When the content overflows, egui inserts its own focusable
+            // drag area before the tabs. Forward Tab into the real controls.
+            if ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Tab) && !i.modifiers.shift) {
+                ui.memory_mut(|m| {
+                    if m.has_focus(out.id.with("area")) {
+                        m.request_focus(id.with((*self.selected).min(n - 1)));
                     }
-                    ui.allocate_space(vec2(x - start.x - gap, height));
-                    self.draw(ui, id, rect, &rows, &mut response);
                 });
+            }
+            if rtl {
+                ui.data_mut(|d| d.insert_temp(id, (max_scroll - out.state.offset.x).max(0.)));
+            }
         } else {
             let inset = if segmented {
-                3_f32.min(width * 0.1).min(height * 0.1)
+                3_f32.min(width * 0.5).min(height * 0.5)
             } else {
                 0.
             };
             let track = rect.shrink(inset);
-            let gap = gap.min(track.width() / (2. * n as f32));
+            let gap = gap.min(track.width() / (n - 1).max(1) as f32);
             let stride = (track.width() + gap) / n as f32;
+            if stride <= gap || track.height() <= 0. {
+                return response;
+            }
             let rows: Vec<_> = (0..n)
                 .map(|i| {
                     Rect::from_min_size(
@@ -327,7 +462,7 @@ impl Widget for GlassTabRow<'_> {
                     )
                 })
                 .collect();
-            self.draw(ui, id, rect, &rows, &mut response);
+            self.draw(ui, id, rect, &rows, rtl, &mut response);
         }
         response.rect = rect;
         response.interact_rect = rect.intersect(ui.clip_rect());
@@ -339,16 +474,23 @@ impl Widget for GlassTabRow<'_> {
 struct Gesture {
     drag: Option<Drag>,
     cancelled: bool,
+    frame: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Drag {
     start: Pos2,
     last_x: f32,
+    down_x: f32,
+    stride: f32,
     grab: f32,
+    current: usize,
     preview: usize,
     edges: [f32; 2],
+    slop: f32,
+    past_slop: bool,
     following: bool,
+    forward: bool,
 }
 
 fn edges(rect: Rect, track: Rect) -> [f32; 2] {
@@ -356,24 +498,27 @@ fn edges(rect: Rect, track: Rect) -> [f32; 2] {
 }
 
 impl Drag {
-    fn update(&mut self, pos: Pos2, rows: &[Rect], track: Rect, density: f32) {
-        let next = rows
-            .partition_point(|r| r.left() <= pos.x)
-            .saturating_sub(1);
-        let delta = pos.x - self.last_x;
-        if (pos.x - self.start.x).abs() >= 8. && delta != 0. {
+    fn update(&mut self, pos: Pos2, rows: &[Rect], track: Track, density: f32) {
+        // Selection uses the down-time geometry, including the last motion
+        // reported with Up. Only the moving chip follows a resized track.
+        let dx = track.delta(pos.x - self.start.x);
+        let next = (((self.down_x + dx) / self.stride) as usize).min(rows.len() - 1);
+        let delta = track.delta(pos.x - self.last_x);
+        self.past_slop |= dx.abs() >= self.slop;
+        if self.past_slop && delta != 0. {
             let width = rows[next].width();
-            let left =
-                (pos.x - track.left() - self.grab).clamp(0., (track.width() - width).max(0.));
+            let left = (track.x(pos.x) - self.grab).clamp(0., (track.rect.width() - width).max(0.));
             let right = left + width;
-            self.following = next == self.preview;
+            self.following = next == self.current;
+            self.current = next;
+            self.forward = delta > 0.;
             let stretch = if self.following {
                 (delta.abs() * 4.).min(60. / density)
             } else {
                 0.
             };
             self.edges = [
-                if delta > 0. && right < track.width() {
+                if delta > 0. && right < track.rect.width() {
                     left - stretch
                 } else {
                     left
@@ -391,13 +536,29 @@ impl Drag {
 }
 
 impl GlassTabRow<'_> {
-    fn draw(&mut self, ui: &Ui, id: Id, rect: Rect, rows: &[Rect], response: &mut Response) {
+    fn draw(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        rect: Rect,
+        rows: &[Rect],
+        rtl: bool,
+        response: &mut Response,
+    ) {
         let count = rows.len();
-        let track = rows[0].union(rows[count - 1]);
+        let track = Track {
+            rect: rows[0].union(rows[count - 1]),
+            rtl,
+        };
         let segmented = self.mode == LayoutMode::Segmented;
         let scroll = self.mode == LayoutMode::Scroll;
+        let draggable = segmented || (!scroll && self.drag_to_select);
         let mut selected = (*self.selected).min(count - 1);
-        let mut gesture = ui.data(|d| d.get_temp::<Gesture>(id)).unwrap_or_default();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut gesture = ui
+            .data(|d| d.get_temp::<Gesture>(id))
+            .filter(|g| frame.wrapping_sub(g.frame) <= 1)
+            .unwrap_or_default();
         let (press, down, release, origin, pointer, cancel, key_down) = ui.input(|input| {
             (
                 input.pointer.primary_pressed(),
@@ -407,6 +568,7 @@ impl GlassTabRow<'_> {
                 input.pointer.interact_pos(),
                 input.key_pressed(Key::Escape)
                     || !input.focused
+                    || input.pointer.primary_down() && !input.pointer.has_pointer()
                     || input.events.iter().any(|e| {
                         matches!(
                             e,
@@ -419,9 +581,11 @@ impl GlassTabRow<'_> {
                 input.key_pressed(Key::Enter) || input.key_pressed(Key::Space),
             )
         });
+        let cancel = cancel || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
         if press {
             gesture = Gesture::default();
         }
+        gesture.frame = frame;
         let mut hits = Vec::with_capacity(count);
         let mut focus = None;
         let mut captured = false;
@@ -430,31 +594,42 @@ impl GlassTabRow<'_> {
             if segmented && i + 1 < count {
                 area.max.x = rows[i + 1].left();
             }
-            let sense = if scroll {
-                Sense::click()
-            } else {
+            let sense = if draggable {
                 Sense::click_and_drag()
+            } else {
+                Sense::click()
             };
             let hit = ui
-                .interact(area, id.with(i), sense)
+                .interact(track.place(area), id.with(i), sense)
                 .on_hover_cursor(CursorIcon::PointingHand);
             if hit.enabled() && !cancel {
-                if let Some(next) = keyboard(ui, &hit, i, count) {
+                if let Some(next) = keyboard(ui, &hit, i, count, rtl) {
                     focus = Some(next);
                 } else if hit.clicked() && !key_down && !gesture.cancelled && gesture.drag.is_none()
                 {
                     selected = i;
                 }
-                if !scroll && hit.is_pointer_button_down_on() && down {
+                if draggable && hit.is_pointer_button_down_on() && down {
                     captured = true;
                     if press && let Some(start) = origin {
+                        let down_x = track.x(start.x);
                         gesture.drag = Some(Drag {
                             start,
                             last_x: start.x,
-                            grab: start.x - row.left(),
+                            down_x,
+                            stride: rows
+                                .get(1)
+                                .map_or(row.width(), |r| r.left() - rows[0].left()),
+                            grab: down_x - (row.left() - track.rect.left()),
+                            current: i,
                             preview: i,
-                            edges: edges(row, track),
+                            edges: edges(row, track.rect),
+                            slop: self.touch_slop.unwrap_or_else(|| {
+                                ui.ctx().options(|o| o.input_options.max_click_dist)
+                            }),
+                            past_slop: false,
                             following: false,
+                            forward: false,
                         });
                     }
                 }
@@ -465,14 +640,16 @@ impl GlassTabRow<'_> {
             ui.memory_mut(|m| m.request_focus(id.with(next)));
             selected = next;
             if scroll {
-                ui.scroll_to_rect(rows[next], Some(Align::Center));
+                ui.scroll_to_rect(track.place(rows[next]), Some(Align::Center));
             }
         }
         if !ui.is_enabled() || cancel || (!captured && !release) {
-            gesture.cancelled |= gesture.drag.take().is_some();
+            gesture.cancelled |= gesture.drag.take().is_some() || (cancel && down);
         } else if let (Some(mut drag), Some(pos)) = (gesture.drag, pointer) {
             let delta = pos - drag.start;
-            if delta.y.abs() > 8. && delta.y.abs() > delta.x.abs() {
+            // A segmented pointer is cancelled by consumed input, not by
+            // incidental vertical movement while the track owns the touch.
+            if !segmented && delta.y.abs() > 8. && delta.y.abs() > delta.x.abs() {
                 gesture.cancelled = true;
                 gesture.drag = None;
             } else {
@@ -494,8 +671,8 @@ impl GlassTabRow<'_> {
             ui.ctx().request_repaint();
         }
 
-        let p = Palette::of(ui);
-        let colors = self.colors(p);
+        let p = crate::Colors::of(ui);
+        let colors = self.colors(&p);
         let target = if self.texture.is_some() {
             self.ramp
         } else {
@@ -507,16 +684,21 @@ impl GlassTabRow<'_> {
         } else {
             target
         };
-        let ramp = if self.texture.is_some() { ramp } else { 0. };
+        let ramp = if self.texture.is_some() && ramp > 0.001 {
+            ramp
+        } else {
+            0.
+        };
         if segmented {
             self.surface(ui, rect, colors.rest, ramp);
             let aim = gesture
                 .drag
-                .map_or(edges(rows[selected], track), |d| d.edges);
+                .map_or(edges(rows[selected], track.rect), |d| d.edges);
             let mut indicator = ui
                 .data(|d| d.get_temp::<Indicator>(id))
+                .filter(|state| frame.wrapping_sub(state.frame) <= 1)
                 .unwrap_or_else(|| Indicator::new(aim));
-            let (chip, press) = indicator.update(ui, track, aim, gesture.drag);
+            let (chip, press) = indicator.update(ui, track.rect, aim, rows[selected], gesture.drag);
             ui.data_mut(|d| d.insert_temp(id, indicator));
             let alpha = if p.dark {
                 egui::lerp(0.133..=0.26, press)
@@ -525,12 +707,14 @@ impl GlassTabRow<'_> {
             };
             fill_squircle(
                 ui.painter(),
-                chip,
+                track.place(chip),
                 chip.height() / 2.,
                 colors.selected.gamma_multiply(alpha),
             );
         }
+        let styles = TextStyles::default();
         for (i, (hit, &row)) in hits.into_iter().zip(rows).enumerate() {
+            let row = track.place(row);
             let active = i == selected;
             hit.widget_info(|| {
                 WidgetInfo::selected(
@@ -541,20 +725,29 @@ impl GlassTabRow<'_> {
                 )
             });
             let held = hit.enabled()
+                && !gesture.cancelled
                 && (gesture.drag.is_some_and(|d| d.preview == i)
-                    || (scroll && hit.is_pointer_button_down_on()));
-            let mix = animate(ui, hit.id.with("select"), active);
+                    || (!draggable && hit.is_pointer_button_down_on()));
             let pressed = animate(ui, hit.id.with("press"), held);
             if !segmented {
-                self.surface(ui, row, colors.rest, ramp);
+                let rest = if active {
+                    Color32::TRANSPARENT
+                } else {
+                    colors.rest
+                };
+                self.surface(ui, row, rest, ramp);
                 let radius = row.height() / 2.;
-                if mix > 0. {
-                    fill_squircle(
-                        ui.painter(),
-                        row,
-                        radius,
-                        colors.selected.gamma_multiply(mix),
-                    );
+                let fill = tint(
+                    ui,
+                    hit.id.with("fill"),
+                    if active {
+                        colors.selected
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                );
+                if fill.a() > 0 {
+                    fill_squircle(ui.painter(), row, radius, fill);
                 }
                 let intensity = if hit.hovered() && hit.enabled() && gesture.drag.is_none() {
                     pressed.max(0.4)
@@ -570,12 +763,20 @@ impl GlassTabRow<'_> {
                     fill_squircle(ui.painter(), row, radius, overlay.gamma_multiply(intensity));
                 }
             }
-            let mut ink = colors.ink.lerp_to_gamma(colors.selected_ink, mix);
+            let mut ink = tint(
+                ui,
+                hit.id.with("ink"),
+                if active {
+                    colors.selected_ink
+                } else {
+                    colors.ink
+                },
+            );
             if segmented {
                 ink = ink.gamma_multiply(1. - pressed * 0.4);
             }
             if !hit.enabled() {
-                ink = p.disabled_text;
+                ink = Palette::from(p).disabled_text;
             }
             if hit.has_focus() && !hit.hovered() {
                 outline(
@@ -592,28 +793,17 @@ impl GlassTabRow<'_> {
                     ),
                 );
             }
-            if ui.is_rect_visible(row) {
-                let painter = ui.painter_at(row);
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    self.labels[i].into(),
-                    FontId::proportional(FONT),
-                    ink,
-                );
-                let pad = SIDE.min(row.width() / 4.);
-                job.wrap =
-                    egui::text::TextWrapping::truncate_at_width((row.width() - pad * 2.).max(1.));
-                let text = painter.layout_job(job);
-                let pos = row.center() - text.size() * 0.5;
-                // The bundled egui font has one weight. Reinforce the active
-                // glyphs with a subpixel pass for Miuix's bold subtitle.
-                if active {
-                    painter.galley_with_override_text_color(
-                        pos + vec2(0.45, 0.),
-                        text.clone(),
-                        ink.gamma_multiply(0.5),
-                    );
-                }
-                painter.galley(pos, text, ink);
+            let inner = row.shrink2(vec2(SIDE, 0.));
+            if inner.is_positive() && ui.is_rect_visible(inner) {
+                let style = if active {
+                    styles.subtitle
+                } else {
+                    styles.body2
+                };
+                let text = label(ui, self.labels[i], style, inner.width());
+                let pos = row.center() - vec2(0., style.line_height_points() * 0.5)
+                    + style.galley_offset(ui, &text);
+                ui.painter_at(inner).galley(pos, text, ink);
             }
             *response |= hit;
         }
@@ -661,6 +851,7 @@ struct Indicator {
     sides: [Spring; 2],
     target: [f32; 2],
     leading: usize,
+    following: bool,
     amount: Spring,
     inset: Spring,
     frame: u64,
@@ -672,6 +863,7 @@ impl Indicator {
             sides: target.map(Spring::at),
             target,
             leading: 1,
+            following: false,
             amount: Spring::default(),
             inset: Spring::default(),
             frame: u64::MAX,
@@ -683,13 +875,18 @@ impl Indicator {
         ui: &Ui,
         track: Rect,
         target: [f32; 2],
+        selected: Rect,
         drag: Option<Drag>,
     ) -> (Rect, f32) {
         let frame = ui.ctx().cumulative_frame_nr();
         let pressed = drag.is_some();
         let amount = f32::from(pressed);
         if self.target != target {
-            self.leading = usize::from(target[0] > self.sides[0].value);
+            let forward = drag
+                .filter(|d| d.past_slop)
+                .map_or(target[0] > self.sides[0].value, |d| d.forward);
+            self.leading = usize::from(forward);
+            self.following = drag.is_some_and(|d| d.following);
             self.target = target;
         }
         if ui.style().animation_time <= 0. {
@@ -700,7 +897,7 @@ impl Indicator {
             let dt = ui.input(|input| input.stable_dt);
             let mut moving = false;
             for (i, side) in self.sides.iter_mut().enumerate() {
-                let spec = if drag.is_some_and(|d| d.following) {
+                let spec = if self.following {
                     (1., 0.15)
                 } else if i == self.leading {
                     (0.7, 0.4)
@@ -720,8 +917,17 @@ impl Indicator {
             }
         }
         self.frame = frame;
-        let left = self.sides[0].value.clamp(0., track.width());
-        let right = self.sides[1].value.clamp(left, track.width());
+        let [left, right] = if self.sides[0].value < self.sides[1].value {
+            self.sides.map(|s| s.value)
+        } else {
+            edges(selected, track)
+        };
+        // Round both physical edges before applying the press transform,
+        // as navigationIndicatorBounds + placeRelative do in Compose.
+        let density = ui.pixels_per_point();
+        let pixel = |x: f32| (x * density).round() / density;
+        let left = pixel(left.clamp(0., track.width()));
+        let right = pixel(right.clamp(0., track.width())).max(left);
         let chip = Rect::from_min_size(
             track.min + vec2(left, 0.),
             vec2(right - left, track.height()),

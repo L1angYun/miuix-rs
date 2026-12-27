@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{
+    CentralPanel, Context, Frame, FullOutput, PointerButton, Pos2, RawInput, Sense,
+    text::{CCursor, CCursorRange},
+};
+
+fn frame(ctx: &Context, events: Vec<Event>, mut content: impl FnMut(&mut Ui)) -> FullOutput {
+    ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 540.))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| content(ui));
+        },
+    )
+}
+
+fn key(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn painted(output: &FullOutput, value: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|shape| match &shape.shape {
+        Shape::Text(text) if text.galley.text() == value => Some(text.pos),
+        _ => None,
+    })
+}
+
+#[test]
+fn colors_follow_linear_background_luminance_even_when_disabled() {
+    let ctx = Context::default();
+    let mut c = Colors::fixed(false);
+    c.background = Color32::from_gray(160);
+    c.on_background = Color32::WHITE;
+    let (base, label) = defaults(&c);
+    assert_eq!((base.a(), label.a()), (26, 128));
+    c.background = Color32::from_gray(210);
+    assert_eq!((defaults(&c).0.a(), defaults(&c).1.a()), (24, 115));
+    let output = frame(&ctx, vec![], |ui| {
+        ui.add(
+            GlassTextField::new(&mut String::new())
+                .enabled(false)
+                .label("Title")
+                .label_color(label),
+        );
+    });
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.job.sections[0].format.color == label))
+    );
+}
+
+#[test]
+fn read_only_preserves_focus_with_capacity_and_disabled_clears_focus() {
+    let ctx = Context::default();
+    let id = Id::new("edit");
+    let mut value = String::from("Mi");
+    let mut draw = |events, read_only, enabled| {
+        let mut changed = false;
+        frame(&ctx, events, |ui| {
+            changed |= ui
+                .add(
+                    GlassTextField::new(&mut value)
+                        .id(id)
+                        .char_limit(4)
+                        .read_only(read_only)
+                        .enabled(enabled),
+                )
+                .changed();
+        });
+        (value.clone(), changed, ctx.memory(|m| m.has_focus(id)))
+    };
+    draw(vec![], true, true);
+    ctx.memory_mut(|m| m.request_focus(id));
+    let type_x = || vec![Event::Text("X".into())];
+    assert_eq!(draw(type_x(), true, true), ("Mi".into(), false, true));
+    assert_eq!(draw(type_x(), false, true), ("MiX".into(), true, true));
+    assert_eq!(draw(type_x(), false, false), ("MiX".into(), false, false));
+}
+
+#[test]
+fn actions_claim_only_measured_width_and_get_their_own_clicks() {
+    let ctx = Context::default();
+    let id = Id::new("action");
+    let mut value = "X".to_owned();
+    let mut draw = |events| {
+        let mut clicked = false;
+        let mut target = Rect::NOTHING;
+        let output = frame(&ctx, events, |ui| {
+            let response = ui.add(
+                GlassTextField::new(&mut value)
+                    .id(id)
+                    .width(164.)
+                    .leading_content(|ui| {
+                        ui.allocate_exact_size(vec2(35., 20.), Sense::hover());
+                    })
+                    .trailing_content(|ui| {
+                        let (r, action) = ui.allocate_exact_size(vec2(42., 28.), Sense::click());
+                        target = r;
+                        clicked |= action.clicked();
+                    }),
+            );
+            assert_eq!(response.rect.right(), target.right());
+            assert!((response.rect.center().y - target.center().y).abs() <= 0.5);
+        });
+        assert_eq!(painted(&output, "X").unwrap().x, 35.);
+        (target.center(), clicked)
+    };
+    let (pos, _) = draw(vec![]);
+    for pressed in [true, false] {
+        let (_, clicked) = draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(clicked, !pressed);
+    }
+    assert!(!ctx.memory(|m| m.has_focus(id)));
+}
+
+#[test]
+fn narrow_fields_retain_both_icons_then_keep_the_trailing_action() {
+    let ctx = Context::default();
+    let draw = |width| {
+        let mut value = "X".to_owned();
+        let output = frame(&ctx, vec![], |ui| {
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .width(width)
+                    .leading_icon(Symbol::Search)
+                    .trailing_icon(Symbol::Close1),
+            );
+        });
+        let pos = painted(&output, "X").unwrap();
+        let mut found = [false; 2];
+        for job in ctx.tessellate(output.shapes, output.pixels_per_point) {
+            if let egui::epaint::Primitive::Mesh(m) = job.primitive {
+                for v in &m.vertices {
+                    if v.color.a() >= 100 && v.pos.y > 2. {
+                        found[0] |= v.pos.x < 14.;
+                        found[1] |= v.pos.x > width - 20.;
+                    }
+                }
+            }
+        }
+        (pos.x, found)
+    };
+    assert_eq!(draw(95.), (24., [true, true]));
+    assert_eq!(draw(72.), (24., [true, true]));
+    assert_eq!(draw(68.), (16., [false, true]));
+}
+
+#[test]
+fn typing_and_erasing_update_the_caret_and_label_in_the_same_frame() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let id = Id::new("name");
+    let mut value = String::new();
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .id(id)
+                    .label("Name")
+                    .single_line(true),
+            );
+        })
+    };
+    draw(vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    let before = draw(vec![]);
+    let entered = draw(vec![Event::Text("M".into())]);
+    let settled = draw(vec![]);
+    assert_eq!(painted(&entered, "M"), painted(&settled, "M"));
+    assert!(painted(&entered, "M").unwrap().y > painted(&before, "Name").unwrap().y);
+    let anchor = |out: &FullOutput| out.platform_output.ime.as_ref().unwrap().cursor_rect.min.y;
+    assert_eq!(anchor(&entered), anchor(&settled));
+    let removed = draw(vec![key(Key::Backspace)]);
+    assert_eq!(anchor(&removed), anchor(&before));
+    assert_eq!(painted(&removed, "Name"), painted(&before, "Name"));
+}
+
+#[test]
+fn state_and_transformations_respect_selection_limits_and_password() {
+    let ctx = Context::default();
+    let id = Id::new("transformed");
+    let mut value = "Mi".to_owned();
+    let mut state = TextEditState::default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(2))));
+    let mut draw = |events, password| {
+        let output = frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .id(id)
+                    .state(&mut state)
+                    .input_transformation(|s| s.trim().to_uppercase())
+                    .output_transformation(|_| {
+                        assert!(!password);
+                        '#'
+                    })
+                    .password(password)
+                    .max_length_reject(3),
+            );
+        });
+        (value.clone(), state.cursor.char_range().unwrap(), output)
+    };
+    draw(vec![], false);
+    ctx.memory_mut(|m| m.request_focus(id));
+    for rejected in ["    ", "long"] {
+        let (value, range, _) = draw(vec![Event::Paste(rejected.into())], false);
+        assert_eq!(value, "Mi");
+        assert!(!range.is_empty());
+    }
+    let (value, range, out) = draw(vec![Event::Paste(" eg ".into())], false);
+    assert_eq!(value, "EG");
+    assert_eq!(range.primary.index, 2);
+    assert!(painted(&out, "##").is_some());
+    let (_, _, out) = draw(vec![], true);
+    assert!(painted(&out, "EG").is_none() && painted(&out, "##").is_none());
+}
+
+#[test]
+fn enter_submits_once_and_never_while_confirming_ime() {
+    let ctx = Context::default();
+    let id = Id::new("key");
+    let mut value = String::new();
+    let mut count = 0;
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .id(id)
+                    .on_keyboard_action(|| count += 1),
+            );
+        });
+        (value.clone(), count)
+    };
+    draw(vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    draw(vec![
+        Event::Ime(ImeEvent::Enabled),
+        Event::Ime(ImeEvent::Preedit("mi".into())),
+    ]);
+    assert_eq!(
+        draw(vec![
+            Event::Ime(ImeEvent::Commit("米".into())),
+            key(Key::Enter)
+        ]),
+        ("米".into(), 0)
+    );
+    let mut release = key(Key::Enter);
+    if let Event::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    draw(vec![release]);
+    assert_eq!(draw(vec![key(Key::Enter)]), ("米".into(), 1));
+    assert!(ctx.memory(|m| m.has_focus(id)));
+}
+
+#[test]
+fn limited_multiline_clamps_visible_rows_and_scrolls_without_growing() {
+    let ctx = Context::default();
+    let draw = |text: &str, mut offset: f32, single| {
+        let mut size = Vec2::ZERO;
+        let output = frame(&ctx, vec![], |ui| {
+            let mut value = text.to_owned();
+            let response = ui.add(
+                GlassTextField::new(&mut value)
+                    .min_lines(2)
+                    .max_lines(2)
+                    .scroll_offset(&mut offset)
+                    .single_line(single),
+            );
+            size = response.rect.size();
+        });
+        (size, offset, painted(&output, text))
+    };
+    let (empty, _, _) = draw("", 0., false);
+    let value = "one\ntwo\nthree\nfour";
+    let (full, _, start) = draw(value, 0., false);
+    let (scrolled, y, end) = draw(value, 15., false);
+    assert_eq!(empty, full);
+    assert_eq!(full, scrolled);
+    assert_eq!(y, 15.);
+    assert_eq!(start.unwrap().y - end.unwrap().y, 15.);
+    assert!(draw(value, 0., true).0.y < empty.y);
+}

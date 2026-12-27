@@ -182,7 +182,7 @@ impl GlassRim {
     }
 }
 
-pub(super) fn lighting(
+pub(crate) fn lighting(
     points: &[Pos2],
     rect: Rect,
     density: f32,

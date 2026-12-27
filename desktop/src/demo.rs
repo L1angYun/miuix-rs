@@ -155,6 +155,7 @@ impl Demo {
                 } else {
                     0.
                 };
+                s.set_about_inset(inset);
                 let top = s.top || s.sub != 0;
                 let gap = if self.readme { 50. / 1.75 } else { 21. };
                 let mode = match s.nav_mode {

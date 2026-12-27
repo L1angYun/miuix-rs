@@ -251,6 +251,18 @@ impl Sample {
         Ok(())
     }
 
+    fn open(&mut self) -> Result<()> {
+        self.expect_window(false)?;
+        let screen = self.ctx.screen_rect();
+        // In landscape the trigger can be painted underneath the pinned
+        // header. Bring it into the list's interactive area before clicking.
+        if !self.long && !self.label(TRIGGER).is_ok_and(|p| p.y >= screen.top() + 64.) {
+            self.scroll(screen.center(), screen.height() * 0.5);
+        }
+        self.click(self.label(TRIGGER)?);
+        self.expect_window(true)
+    }
+
     fn capture(&mut self, gpu: &mut Gpu, folder: &Path, prefix: &str) -> Result<()> {
         let save = |sample: &mut Self, gpu: &mut Gpu, phase: &str| -> Result<()> {
             sample.expect_window(phase != "restored")?;
@@ -262,13 +274,7 @@ impl Sample {
                 std::mem::take(&mut sample.output),
             )
         };
-        self.expect_window(false)?;
-        if self.label(TRIGGER).is_err() {
-            // In landscape the two icon menu groups almost fill the viewport.
-            self.scroll(self.ctx.screen_rect().center(), 220.);
-        }
-        self.click(self.label(TRIGGER)?);
-        self.expect_window(true)?;
+        self.open()?;
         self.frame(1. / 30., vec![Event::PointerGone]);
         save(self, gpu, "enter")?;
         self.wait(3);
@@ -325,6 +331,21 @@ pub(crate) fn capture(folder: &Path) -> Result<()> {
                     .map_err(|err| format!("{prefix}: {err}"))?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn preferences_scroll_exposes_the_window_dialog_trigger_in_each_viewport() -> Result<()> {
+    for view in VIEWS {
+        let mut sample = Sample::new(view, Theme::Light, false)?;
+        sample.open()?;
+        sample.wait(22);
+        sample.choose()?;
+        sample.click(sample.label("Done")?);
+        sample.wait(22);
+        sample.expect_window(false)?;
+        sample.label("Date · Descending · select, then Done")?;
     }
     Ok(())
 }

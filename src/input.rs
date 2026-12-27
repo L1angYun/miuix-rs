@@ -55,7 +55,14 @@ impl<'a> SearchClearButton<'a> {
         self
     }
 
-    fn show_at(self, ui: &Ui, id: Id, target: Rect, center: Pos2, opacity: f32) -> Response {
+    pub(crate) fn show_at(
+        self,
+        ui: &Ui,
+        id: Id,
+        target: Rect,
+        center: Pos2,
+        opacity: f32,
+    ) -> Response {
         let response = ui
             .interact(target, id, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);

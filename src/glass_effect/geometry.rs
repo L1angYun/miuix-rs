@@ -137,7 +137,7 @@ impl GlassShadow {
         }
     }
 
-    pub(super) fn mesh(self, points: &[Pos2], density: f32, alpha: f32) -> Mesh {
+    pub(crate) fn mesh(self, points: &[Pos2], density: f32, alpha: f32) -> Mesh {
         let mut mesh = Mesh::default();
         if points.len() < 3
             || !self.offset.is_finite()

@@ -220,16 +220,20 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
 
     fn paint_icon(&self, ui: &mut Ui, tab: &Tab, bounds: Rect, tint: Color32) {
         let painter = ui.painter_at(tab.hit.rect);
-        if let Some(draw) = &self.paint_icon {
-            draw(&painter, tab.index, bounds, tint, tab.selected);
-        } else {
-            painter.text(
-                bounds.center(),
-                Align2::CENTER_CENTER,
-                self.glyph(tab.index),
-                FontId::proportional(bounds.height()),
-                tint,
-            );
+        let side = bounds.width().min(bounds.height());
+        if side > 0. {
+            let ink = Rect::from_center_size(bounds.center(), Vec2::splat(side));
+            if let Some(draw) = &self.paint_icon {
+                draw(&painter, tab.index, ink, tint, tab.selected);
+            } else {
+                painter.text(
+                    ink.center(),
+                    Align2::CENTER_CENTER,
+                    self.glyph(tab.index),
+                    FontId::proportional(side),
+                    tint,
+                );
+            }
         }
         if let Some(badge) = self.item(tab.index).badge {
             if V {

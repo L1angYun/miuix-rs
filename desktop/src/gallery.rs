@@ -120,6 +120,9 @@ fn fonts(ctx: &Context) {
         if path.ends_with("MiSans-Medium.ttf") {
             fonts
                 .families
+                .insert(miuix::typography::navigation_family(), text.clone());
+            fonts
+                .families
                 .insert(FontWeight::Medium.family(), text.clone());
             fonts
                 .families

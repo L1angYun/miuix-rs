@@ -3,6 +3,8 @@
 // Rust adaptation of the Apache-2.0 example GlassPage.kt, GlassDemoDefaults,
 // GlassDialogDemo and GlassBottomSheetDemo.
 
+pub(crate) mod action_frames;
+
 use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
 use egui::{
@@ -11,10 +13,9 @@ use egui::{
 };
 use miuix::{
     ArrowPreference, Card, Divider, DropdownEntry, DropdownItem, GlassActionBar, GlassBottomSheet,
-    GlassCard, GlassDialogButton, GlassFloatingActionButton, GlassIconButton,
-    GlassIconDropdownMenu, GlassNavigationBar, GlassSearchOverlay, GlassSurface, GlassTabRow,
-    GlassTextField, Palette, Preference, SliderPreference, SmallTitle, SwitchPreference, Symbol,
-    VerticalScrollBar,
+    GlassCard, GlassDialogButton, GlassIconButton, GlassIconDropdownMenu, GlassNavigationBar,
+    GlassNavigationLayout, GlassSearchOverlay, GlassSurface, GlassTabRow, GlassTextField, Palette,
+    Preference, SliderPreference, SmallTitle, SwitchPreference, Symbol, VerticalScrollBar,
 };
 
 const GLASS: TextureId = TextureId::User(u64::MAX - 1);
@@ -138,7 +139,7 @@ impl GlassPage {
             .scroll_material_threshold(0.)
             .backdrop_texture(OVERLAY_GLASS)
             .progressive_texture(PROGRESSIVE)
-            .foreground_texture(FOREGROUND);
+            .foreground_filter(crate::gpu::popup_filter);
         let (opacity, scale, blur) = search.page_transition(ui.ctx());
         let mut page = ui.new_child(
             UiBuilder::new()
@@ -310,9 +311,7 @@ impl GlassPage {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui, screen: Rect) {
-        let search = self.search_button;
-        let trailing = if search { 66. } else { 0. };
-        let width = (screen.width() - 48.).clamp(1., GlassNavigationBar::max_width(4) + trailing);
+        let width = (screen.width() - 48.).clamp(1., GlassNavigationBar::max_width(4) + 54. + 12.);
         let rect = Rect::from_center_size(screen.center_bottom() - vec2(0., 48.), vec2(width, 54.));
         let nav_id = ui.id().with("bottom-navigation");
         miuix::glass_navigation_transition(
@@ -322,7 +321,7 @@ impl GlassPage {
             !self.actions,
             Some(GLASS),
             Some(crate::gpu::bar_filter),
-            |ui| self.navigation_bar(ui, rect, search, trailing),
+            |ui| self.navigation_bar(ui, rect),
         );
         let actions = Rect::from_center_size(
             rect.center(),
@@ -344,11 +343,8 @@ impl GlassPage {
             .show(&mut bar);
     }
 
-    fn navigation_bar(&mut self, ui: &mut Ui, rect: Rect, search: bool, trailing: f32) {
+    fn navigation_bar(&mut self, ui: &mut Ui, rect: Rect) {
         let p = Palette::of(ui);
-        let mut bar = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
-            Rect::from_min_size(rect.min, vec2((rect.width() - trailing).max(1.), 54.)),
-        ));
         let nav =
             GlassNavigationBar::new(&mut self.navigation, &["Home", "Add", "Image", "Settings"])
                 .horizontal_margin(0.)
@@ -359,27 +355,32 @@ impl GlassPage {
                 .stroke_width([0., 0.5, 0.8, 1.2][self.finish.stroke])
                 .backdrop_texture(GLASS)
                 .icon_painter(|p, i, r, c, _| NAV[i].paint(p, r, c));
-        if bar.add(nav).changed() {
+        let (tabs, search) = GlassNavigationLayout::new("bottom", Vec2::splat(54.))
+            .capsule_max_width(GlassNavigationBar::max_width(4))
+            .backdrop_texture(GLASS)
+            .foreground_filter(crate::gpu::bar_filter)
+            .show_retained_at(
+                ui,
+                rect,
+                self.search_button.then_some(Symbol::Search),
+                |bar| bar.add(nav),
+                |action, &icon| {
+                    action
+                        .add(
+                            self.finish
+                                .icon(icon, "Search")
+                                .size(54.)
+                                .content_color(p.on_surface)
+                                .shadow(true),
+                        )
+                        .clicked()
+                },
+            );
+        if tabs.changed() {
             self.search_button = matches!(self.navigation, 0 | 2);
         }
-        if search {
-            let r = Rect::from_min_size(rect.right_top() - vec2(54., 0.), Vec2::splat(54.));
-            self.finish.surface().corner_radius(27.).paint(ui, r);
-            let mut child = ui.new_child(UiBuilder::new().id_salt("bottom-search").max_rect(r));
-            if child
-                .add(
-                    GlassFloatingActionButton::new(Symbol::Search, "Search")
-                        .size(54.)
-                        .icon_size(28.)
-                        .fill(C::TRANSPARENT)
-                        .content_color(p.on_surface)
-                        .stroke(false)
-                        .shadow(false),
-                )
-                .clicked()
-            {
-                self.open_search(ui.ctx());
-            }
+        if search == Some(true) {
+            self.open_search(ui.ctx());
         }
     }
 }

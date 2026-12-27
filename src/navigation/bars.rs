@@ -348,7 +348,17 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         };
         let radius = if F { self.bar.radius } else { 0. };
         let inner = if F { rect.shrink(divider) } else { rect };
-        consume_background(ui, id, rect);
+        // Compose installs the gesture consumer inside the floating row's
+        // horizontal padding, after the optional divider. Its outer gutters
+        // let the content below the capsule receive taps.
+        let hit = if F {
+            inner.shrink2(vec2(12.0_f32.round_to_pixels(ui.pixels_per_point()), 0.))
+        } else {
+            rect
+        };
+        if hit.is_positive() {
+            consume_background(ui, id, hit);
+        }
         if F {
             if self.divider {
                 fill_squircle(ui.painter(), rect, radius, p.divider);
@@ -546,19 +556,22 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             if icon {
                 // The selected-label mode reserves a fixed 8-point layout
                 // slot even while its icon moves over an invisible label.
-                let size = if F {
-                    (cell.width() - 2. * 10.0_f32.round_to_pixels(ppp))
-                        .clamp(0., 28.0_f32.round_to_pixels(ppp))
+                // Constrain each axis separately. The image aspect-fits
+                // this anchor, while BadgedBox uses its full measured height.
+                let height = if F { 28.0_f32 } else { 26.0_f32 }.round_to_pixels(ppp);
+                let available = if F {
+                    (cell.width() - 2. * 10.0_f32.round_to_pixels(ppp)).max(0.)
                 } else {
-                    26.0_f32.round_to_pixels(ppp)
+                    cell.width()
                 };
+                let width = height.min(available);
                 let offset = if captions[i].is_some() {
                     icon_top
                 } else {
-                    centered(cell.height() - size, ppp)
+                    centered(cell.height() - height, ppp)
                 };
-                let origin = cell.min + vec2(centered(cell.width() - size, ppp), offset);
-                let bounds = Rect::from_min_size(origin, Vec2::splat(size));
+                let origin = cell.min + vec2(centered(cell.width() - width, ppp), offset);
+                let bounds = Rect::from_min_size(origin, vec2(width, height));
                 self.paint_icon(ui, &tab, bounds, tint);
             }
             if tab.selected != (i == selected) {

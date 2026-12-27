@@ -2,7 +2,7 @@
 
 基准为 [compose-miuix-ui/miuix 的 853eaa3](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89)。行为参考该提交的 Kotlin 源码，视觉基准使用同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
 
-本轮从上一版开始的 40 组复现、修正和回归检查，见[逐项记录](ITERATIONS.md)。包括滚轮打断、侧栏反向展开、键盘焦点、原生输入法和四个子面板各自的下拉菜单。
+[逐项记录](ITERATIONS.md)包含 64 组复现、修正和回归检查。最近一批覆盖底栏字形、尾部按钮收放、嵌套图层、滚动条、搜索输入和分页手势。
 
 ## 默认导航
 
@@ -26,19 +26,31 @@
   <img src="glass-early.png" alt="玻璃悬浮栏切换中" width="31%">
 </p>
 
-宽度达到 840，或宽度达到 600 且高宽比小于 1.2 时启用侧栏。宽度达到 1200 时默认展开。底栏和收起的侧栏通过 [PagerState](../src/pager.rs) 移动页面，展开的玻璃侧栏直接切换。底栏指示器和页面有各自的弹簧，切页中可以重新选择目的页。分页器支持触屏短划、水平滚动和 Shift 加滚轮翻页。下图为原生宽屏渲染。
+宽度达到 840，或宽度达到 600 且高宽比小于 1.2 时启用侧栏。宽度达到 1200 时默认展开。底栏和收起的侧栏通过 [PagerState](../src/pager.rs) 移动页面，展开的玻璃侧栏直接切换。底栏指示器和页面有各自的弹簧，切页中可以重新选择目的页。分页器支持触屏短划、水平滚动和 Shift 加滚轮翻页。内嵌横向滚动区域可以用 `register_horizontal_child` 登记自己的边界。当前桌面后端没有稳定的触控板结束事件，使用静止超时触发吸附。下图为原生宽屏渲染。
 
 ![宽屏玻璃导航](wide.png)
+
+### 悬浮底栏尾部按钮
+
+打开 Home → Glass Component。在底栏选择 Add，右侧搜索按钮收起，胶囊向右延伸。选择 Image，搜索按钮重新出现。等按钮展开后点击即可编辑查询。这里使用 [GlassNavigationLayout](../src/glass_actions/navigation_layout.rs) 的 `show_retained_at`。传入稳定的操作标识后，旧按钮会保持原有尺寸完成退场。退场期间不接收点击和键盘焦点。
+
+<p>
+  <img src="action-home.png" alt="Home 右侧可见搜索按钮" width="31%">
+  <img src="action-add.png" alt="进入 Add 时按钮缩小" width="31%">
+  <img src="action-image.png" alt="回到 Image 后按钮重新展开" width="31%">
+</p>
+
+`--action-snapshots` 逐帧发送按下和松开事件，记录变换后的网格宽度。每种主题各 16 帧，最后一帧验证搜索编辑框。CSV 计入网格边缘的抗锯齿像素，宽度不能直接换算为组件逻辑尺寸。上游没有发布这段交互过程的逐帧截图。
 
 ## 模块范围
 
 | 上游 | Rust 代码和可操作内容 | 仍有差异 |
 | --- | --- | --- |
-| miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[文本](../src/text.rs)、[图标](../src/icon.rs)、[列表弹窗](../src/list_popup.rs)、[横纵滚动条](../src/scaffold/scrollbar.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
+| miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[并发消息](../src/surfaces/snackbar.rs)、[文本](../src/text.rs)、[图标](../src/icon.rs)、[列表弹窗](../src/list_popup.rs)、[横纵滚动条](../src/scaffold/scrollbar.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
 | miuix-icons-symbol | [920 个轮廓](../src/symbols)、[光栅化及字重插值](../src/symbols.rs)。支持 150–700 字重 | 字重主节点做了遍历测试，未对所有中间字重逐像素验证 |
 | miuix-core / miuix-squircle | [几何](../src/geometry.rs)、[主题](../src/theme.rs)、[53 个颜色角色及动态配色](../src/theme/scheme.rs)、[动画](../src/motion.rs)、[缓动和弹簧参数](../src/easing.rs) | 部分子控件仍用矩形裁剪。更改圆角的设置只影响部分示例 |
 | miuix-blur / miuix-material | [wgpu 渲染](../desktop/src/gpu.rs)、[背景捕获](../desktop/src/blur.rs)、[WGSL](../desktop/src/blur.wgsl)、[示例参数](../desktop/src/effects.rs) | 半分辨率玻璃模糊与系统渲染器不同。玻璃示例支持六种预设和弹层背景重新采样。前景隔离和设备倾斜光照只覆盖部分效果 |
-| miuix-glass | [底栏](../src/glass.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[顶栏](../src/glass_top_app_bar.rs)、[底部面板](../src/glass_bottom_sheet.rs)、[形变弹窗](../src/glass_popup/transform.rs)、[二级菜单](../src/glass_secondary_popup.rs)、[按压效果](../src/glass_press.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板与普通面板共用手势和动画状态。形变弹窗已分离位置、尺寸、图标与菜单内容的透明度和模糊。锚点回弹和多级菜单转场仍需逐帧对照 |
+| miuix-glass | [底栏](../src/glass.rs)、[尾部按钮布局](../src/glass_actions/navigation_layout.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[顶栏](../src/glass_top_app_bar.rs)、[底部面板](../src/glass_bottom_sheet.rs)、[形变弹窗](../src/glass_popup/transform.rs)、[二级菜单](../src/glass_secondary_popup.rs)、[按压效果](../src/glass_press.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板与普通面板共用手势和动画状态。形变弹窗已分离位置、尺寸、图标与菜单内容的透明度和模糊。锚点回弹和多级菜单转场仍需逐帧对照 |
 | miuix-preference | [偏好行和范围滑块](../src/preferences.rs)、[玻璃下拉偏好行](../src/glass_dropdown_preference.rs)、[下拉菜单和选择器](../src/menus.rs) | 分组选择、图标和两级菜单支持覆盖层与窗口模式，详见[变体清单](PREFERENCES.md) |
 | miuix-nav | [类型化返回栈](../src/nav.rs)、[路由保存与恢复](../src/nav/snapshot.rs)、[分层转场与拖动返回](../src/nav/display.rs)、[路由示例](../desktop/src/routes.rs) | 支持预测返回、[来源形变](../src/nav/renderer.rs)、[AOSP 转场](../src/nav/cross_activity.rs)和退场重入。系统返回回调、页面内部状态持久化和多窗格过渡仍有差异 |
 | miuix-window | [Tauri 双窗口与事件分发](../desktop/src/host.rs)、[标题栏和缩放边缘](../src/window.rs)、[输入适配](../desktop/src/events.rs) | 主窗和 Color 子窗分别维护绘制、输入和缩放。窗口版菜单使用各自的[原生弹层窗口](../desktop/src/host/dialog.rs)，其他弹窗仍有部分使用 egui 图层。[Windows 输入法](../desktop/src/host/ime.rs)已接入预编辑、取消和提交去重。[原生封装](../desktop/ime-win32/src/lib.rs)只在窗口线程调用 IMM。实际候选框位置和原生窗口材质仍需核对 |
@@ -114,19 +126,25 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 | 页面 | 浅色主体 | 深色主体 | 浅色底栏 | 深色底栏 |
 | --- | ---: | ---: | ---: | ---: |
-| Home | 1.37 | 1.62 | 4.13 | 4.12 |
-| Icon | 7.87 | 6.74 | 5.68 | 5.18 |
-| Color | 3.54 | 49.28 | 5.40 | 50.28 |
-| TextStyle | 6.00 | 5.42 | 4.73 | 4.32 |
-| Settings | 4.94 | 4.41 | 3.91 | 3.76 |
+| Home | 1.31 | 1.58 | 3.22 | 3.37 |
+| Icon | 7.82 | 6.69 | 4.77 | 4.40 |
+| Color | 3.49 | 49.31 | 4.52 | 50.69 |
+| TextStyle | 5.95 | 5.38 | 3.83 | 3.59 |
+| Settings | 4.89 | 4.37 | 3.01 | 3.01 |
 | Theme Settings | 3.53 | 3.46 | — | — |
-| About | 3.41 | 3.15 | — | — |
+| About | 11.93 | 10.49 | — | — |
 
-**切换主题的对照实验**
+### 关于页的采样时刻
+
+旧版在浅色和深色模式下分别偏移动画起点，且固定配色。现在 [About](../desktop/src/settings/about.rs) 从零时刻开始，按动画时间和滚动位置更新背景。主表统一记录启动 0.05 秒后的画面。旧版的 3.41 和 3.15 不能直接代表同一时刻的效果。关于页还保留本项目的名称、版本、仓库和许可。
+
+为分辨时间的影响，另用 `--snapshot-time=2.55` 截取浅色、`--snapshot-time=0.9333333333333333` 截取深色。两张图的主体误差为 6.43 和 3.48。上游未提供拍摄时刻，无法证明相位一致。所有页面均可指定采样时间，不针对截图单独修改动画。
+
+### 切换主题的对照实验
 
 [ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/example/shared/src/commonMain/kotlin/ColorPage.kt) 按当前颜色对象记住色块列表。[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt) 会原地更新这个对象。翻页时相邻页也保留，切换系统主题后卡片底色即时更新，色块列表在页面卸载后重建。Rust 示例复现此行为。
 
-从浅色切至深色时，Color 页对深色参考图的主体和底栏误差为 **3.62 / 6.07**。从深色切至浅色时，对浅色参考图分别为 **48.64 / 46.24**。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
+从浅色切至深色时，Color 页对深色参考图的主体和底栏误差为 **3.60 / 5.67**。从深色切至浅色时，对浅色参考图分别为 **48.60 / 45.58**。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
 
 - Icon 页按当前符号名排序，包含 README 参考图首屏未展示的 Abstract 和 Ac。TextStyle 页的行高、字距和换行与 Compose 有差异。
 - 上表覆盖静止画面。自动化测试另行检查快速短划、取消、旋转、弹窗和滑块的输入优先级，以及动画结束帧的连续点按。触控板已用合成事件验证，尚未在实体设备上逐帧对照。
@@ -140,19 +158,22 @@ git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
 git -C ../miuix-upstream checkout 853eaa33cd23378ad3e1857cedb794f1c841fb89
 cargo run --release --locked -p miuix-desktop -- --bar-snapshots target/bar-frames
 python tools/bar-gallery.py target/bar-frames --html target/bars.html
+cargo run --release --locked -p miuix-desktop -- --action-snapshots target/action-frames
+python tools/action-gallery.py target/action-frames --html target/actions.html
 cargo run --release --locked -p miuix-desktop -- --transition-snapshots target/transitions
 cargo run --release --locked -p miuix-desktop -- --menu-snapshots target/menus
 python tools/menu-gallery.py target/menus --html target/menus.html
 cargo run --release --locked -p miuix-desktop -- --dialog-snapshots target/dialogs
 python tools/dialog-gallery.py target/dialogs --html target/dialogs.html
+cargo run --release --locked -p miuix-desktop -- --snapshot target/about.png --page=6 --readme --snapshot-time=2.55
 cargo run --release --locked -p miuix-desktop -- --snapshots target/captures
 cargo run --release --locked -p miuix-desktop -- --snapshots target/switched --switch-theme
 python tools/compare-screenshots.py ../miuix-upstream target/captures --switched target/switched --html target/compare.html
 cargo test --workspace --locked
 # 在有可用 wgpu 设备的机器上另行运行
-cargo test --locked -p miuix-desktop gpu::tests -- --ignored
+cargo test --locked -p miuix-desktop gpu:: -- --ignored --test-threads=1
 ```
 
-打开 `target/bars.html` 可以同时查看三种底栏，放大局部，或查看 720 × 1563 的原图。打开 `target/dialogs.html` 可按尺寸、主题和列表切换对话框阶段，`target/menus.html` 可查看两种宿主的菜单过程。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
+打开 `target/actions.html` 可以逐帧查看搜索按钮如何收放。打开 `target/bars.html` 可以同时查看三种底栏，放大局部，或查看 720 × 1563 的原图。打开 `target/dialogs.html` 可按尺寸、主题和列表切换对话框阶段，`target/menus.html` 可查看两种宿主的菜单过程。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
 
 更新符号时在仓库根目录执行 `node tools/import-symbols.mjs ../miuix-upstream`。生成结果随仓库提交，运行时不下载图标。

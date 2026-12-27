@@ -210,14 +210,16 @@ fn original_bar_uses_start_center_and_end_with_real_icon_pitch() {
 }
 
 #[test]
-fn original_bar_padding_and_disabled_tabs_consume_clicks() {
+fn only_inner_gaps_and_disabled_tabs_consume_floating_bar_background_clicks() {
     let ctx = Context::default();
     let mut selected = 0;
     let mut run = |events| {
         let mut changed = false;
+        let mut passed = false;
         frame(&ctx, events, |ui| {
-            let under = ui.interact(ui.max_rect(), Id::new("under"), Sense::click());
-            assert!(!under.clicked());
+            passed = ui
+                .interact(ui.max_rect(), Id::new("under"), Sense::click())
+                .clicked();
             changed = ui
                 .add(
                     FloatingNavigationBar::new(&mut selected, &["A", "B", "C"])
@@ -226,21 +228,27 @@ fn original_bar_padding_and_disabled_tabs_consume_clicks() {
                 )
                 .changed();
         });
-        (selected, changed)
+        (selected, changed, passed)
     };
     run(vec![]);
-    for x in [120., 180., 210.] {
+    // The painted surface is x=114..306. The gesture consumer follows
+    // the 12 dp horizontal padding and includes spaces between items.
+    for (x, passed) in [(120., true), (300., true), (180., false), (210., false)] {
         run(vec![
             Event::PointerMoved(pos2(x, 26.)),
             button(x, 26., true),
         ]);
-        assert_eq!(run(vec![button(x, 26., false)]), (0, false));
+        assert_eq!(
+            run(vec![button(x, 26., false)]),
+            (0, false, passed),
+            "x={x}"
+        );
     }
     run(vec![
         Event::PointerMoved(pos2(270., 26.)),
         button(270., 26., true),
     ]);
-    assert_eq!(run(vec![button(270., 26., false)]), (2, true));
+    assert_eq!(run(vec![button(270., 26., false)]), (2, true, false));
 }
 
 #[test]
@@ -705,4 +713,61 @@ fn changing_to_a_wider_bold_face_remeasures_before_the_frame_is_presented() {
     let changed = run(vec![button(100., 22., false)]);
     assert!(changed > old);
     assert_eq!(changed, run(vec![]));
+}
+
+#[test]
+fn a_constrained_docked_icon_fits_inside_its_weighted_slot() {
+    frame(&Context::default(), vec![], |ui| {
+        let mut selected = 0;
+        let icons = Cell::new([Rect::NOTHING; 2]);
+        let response = ui.add(
+            NavigationBar::new(&mut selected, &["Left", "Right"])
+                .width(40.)
+                .mode(NavigationBarDisplayMode::IconOnly)
+                .icon_painter(|_, i, rect, _, _| {
+                    let mut bounds = icons.get();
+                    bounds[i] = rect;
+                    icons.set(bounds);
+                }),
+        );
+        let [left, right] = icons.get();
+        assert_eq!(left.size(), Vec2::splat(20.));
+        assert_eq!(right.size(), Vec2::splat(20.));
+        assert_eq!(left.left(), response.rect.left());
+        assert_eq!(left.right(), right.left());
+        assert_eq!(right.right(), response.rect.right());
+    });
+}
+
+#[test]
+fn a_constrained_floating_badge_keeps_the_full_height_icon_anchor() {
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 180.))),
+        ..Default::default()
+    };
+    let output = ctx.run(raw, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            let mut selected = 0;
+            ui.add(
+                FloatingNavigationBar::new(&mut selected, &["A", "B", "C", "D"])
+                    .width(270.)
+                    .horizontal_alignment(Align::Min)
+                    .icon_painter(|_, _, _, _, _| {})
+                    .badge(3, Badge::dot()),
+            );
+        });
+    });
+    let dot = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Path(p) if p.fill == Color32::from_rgb(0xe9, 0x46, 0x34) => {
+                Some(Rect::from_points(&p.points))
+            }
+            _ => None,
+        })
+        .expect("a badge on the narrow last destination");
+    assert!((dot.top() - 12.).abs() < 0.01, "{dot:?}");
 }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Exercise the actual page tree, hit testing and handoff to the compositor.
-//! Coordinates are logical points on the 420 × 840 desktop sample viewport.
+//! Resolve the control positions with the font and layout used by the demo.
 
 use super::*;
 use egui::{
@@ -10,13 +10,14 @@ use egui::{
     TouchId, TouchPhase, pos2,
 };
 
-const SINGLE: Pos2 = pos2(180., 125.);
-const TRIPLE: Pos2 = pos2(180., 196.);
-const POP_ALL: Pos2 = pos2(180., 266.);
-const BAR: Pos2 = pos2(180., 390.);
-const CARD: Pos2 = pos2(64., 492.);
-const CIRCLE: Pos2 = pos2(180., 492.);
-const STAR: Pos2 = pos2(296., 492.);
+type Target = (&'static str, usize);
+const SINGLE: Target = ("Push another Navigation page", 0);
+const TRIPLE: Target = ("Push three pages at once", 0);
+const POP_ALL: Target = ("Pop all Navigation pages", 0);
+const BAR: Target = ("Push another Navigation page", 1);
+const CARD: Target = ("Title", 0);
+const CIRCLE: Target = ("Title", 1);
+const STAR: Target = ("Title", 2);
 const BACK: Pos2 = pos2(32., 30.);
 
 struct Screen {
@@ -24,18 +25,26 @@ struct Screen {
     routes: Routes,
     time: f64,
     finger: u64,
+    layout: FullOutput,
+    size: Vec2,
 }
 
 impl Screen {
     fn new() -> Self {
+        Self::at("Navigation test", vec2(420., 840.))
+    }
+
+    fn at(route: &'static str, size: Vec2) -> Self {
         let mut s = Self {
             ctx: Context::default(),
             routes: Routes::default(),
             time: 0.,
             finger: 0,
+            layout: FullOutput::default(),
+            size,
         };
-        s.routes.open("Navigation test").unwrap();
-        s.wait(0.);
+        s.routes.open(route).unwrap();
+        s.layout = s.wait(0.);
         s
     }
 
@@ -44,7 +53,7 @@ impl Screen {
         self.ctx.run(
             RawInput {
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
                 ..Default::default()
             },
@@ -88,9 +97,32 @@ impl Screen {
         self.frame(seconds, events)
     }
 
-    fn tap(&mut self, pos: Pos2) -> FullOutput {
+    fn position(&self, target: Target) -> Pos2 {
+        snapshots::target(&self.layout, target.0, target.1)
+            .unwrap_or_else(|| panic!("Missing navigation control {target:?}"))
+    }
+
+    fn tap(&mut self, target: Target) -> FullOutput {
+        self.tap_at(self.position(target))
+    }
+
+    fn tap_at(&mut self, pos: Pos2) -> FullOutput {
         self.touch(0.016, pos, TouchPhase::Start);
         self.touch(0.016, pos, TouchPhase::End)
+    }
+
+    fn wheel(&mut self, delta: f32) {
+        self.frame(
+            0.02,
+            vec![
+                Event::PointerMoved(pos2(200., 400.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., delta),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
     }
 
     fn escape(&mut self) {
@@ -110,6 +142,123 @@ impl Screen {
 
     fn current(&self) -> Id {
         self.routes.display.current_id().unwrap()
+    }
+}
+
+#[test]
+fn component_headers_follow_appearance_and_collapse_to_a_pinned_wide_row() {
+    for (route, label) in [
+        ("Preferences", "SwitchPreference"),
+        ("Slider", "Range Slider"),
+        ("Texture Blur", "Settings"),
+        (NESTED_ROUTE, "Back semantics"),
+        ("Navigation test", "Continuous depth"),
+    ] {
+        let mut s = Screen::at(route, vec2(420., 840.));
+        let y = |out: &FullOutput| {
+            snapshots::target(out, label, 0)
+                .unwrap_or_else(|| panic!("Missing {label} on {route}"))
+                .y
+        };
+        let expanded = y(&s.layout);
+        s.routes.show_top_app_bar = false;
+        let hidden = y(&s.wait(0.02));
+        assert!(expanded - hidden > 64., "{route}: {expanded} vs {hidden}");
+        s.size = vec2(920., 720.);
+        let wide_hidden = y(&s.wait(0.02));
+        s.routes.show_top_app_bar = true;
+        for (glass, height) in [(true, 64.), (false, 60.)] {
+            s.routes.glass_top = glass;
+            let delta = y(&s.wait(0.02)) - wide_hidden;
+            assert!(
+                (delta - height).abs() < 1.,
+                "{route}, glass={glass}: {delta}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wheel_settles_the_title_at_either_end_and_rotation_preserves_list_distance() {
+    let mut s = Screen::new();
+    let y = |out: &FullOutput| snapshots::target(out, "Continuous depth", 0).unwrap().y;
+    let expanded = y(&s.layout);
+    s.routes.show_top_app_bar = false;
+    let hidden = y(&s.wait(0.02));
+    s.routes.show_top_app_bar = true;
+    let collapsed = hidden + 64.;
+    let travel = expanded - collapsed;
+    s.wait(0.02);
+    for (fraction, end) in [(0.3, expanded), (0.7, collapsed)] {
+        s.wheel(-travel * fraction);
+        for _ in 0..3 {
+            s.wait(0.03);
+        }
+        let mid = y(&s.wait(0.03));
+        assert!(
+            collapsed < mid && mid < expanded,
+            "{collapsed} {mid} {expanded}"
+        );
+        for _ in 0..14 {
+            s.wait(0.04);
+        }
+        assert!((y(&s.wait(0.03)) - end).abs() < 1.);
+    }
+    s.wheel(-22.);
+    for _ in 0..10 {
+        s.wait(0.05);
+    }
+    let scrolled = y(&s.wait(0.03));
+    assert!(scrolled < collapsed - 20.);
+    s.size = vec2(920., 720.);
+    assert!((y(&s.wait(0.03)) - scrolled).abs() < 1.);
+    s.size = vec2(420., 840.);
+    assert!((y(&s.wait(0.03)) - scrolled).abs() < 1.);
+}
+
+#[test]
+fn scrolling_under_the_header_applies_only_its_own_blur_and_blocks_click_through() {
+    use egui::{TextureId, epaint::Primitive};
+
+    for (glass, blur) in [(true, true), (false, true), (true, false), (false, false)] {
+        let mut s = Screen::at("Navigation test", vec2(420., 510.));
+        s.routes.glass_top = glass;
+        s.routes.blur = blur;
+        let initial = s.wait(0.02);
+        let y = snapshots::target(&initial, SINGLE.0, 0).unwrap().y;
+        s.wheel(34. - y);
+        for _ in 0..12 {
+            s.wait(0.05);
+        }
+        let out = s.wait(0.05);
+        let covered = snapshots::target(&out, SINGLE.0, 0).unwrap();
+        assert!(covered.y < 60., "{covered:?}");
+        let draws = s.ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+        let uses = |id| {
+            draws
+                .iter()
+                .any(|p| matches!(&p.primitive, Primitive::Mesh(m) if m.texture_id == id))
+        };
+        assert_eq!(uses(crate::gpu::NAV_BLUR), !glass && blur);
+        assert_eq!(uses(TextureId::User(u64::MAX - 3)), glass && blur);
+        assert_eq!(uses(TextureId::User(u64::MAX - 1)), glass && blur);
+        let preview = out.shapes.iter().find_map(|s| {
+            let Shape::Callback(c) = &s.shape else {
+                return None;
+            };
+            c.callback.downcast_ref::<crate::effects::Preview>()
+        });
+        assert_eq!(preview.is_some(), glass && blur);
+        if let Some(p) = preview {
+            assert_eq!(
+                (p.config.direction, p.config.radius, p.config.curve),
+                (0, 32., 0.6)
+            );
+        }
+        s.tap_at(covered);
+        assert_eq!(s.routes.nav.back_stack.len(), 2);
+        s.tap_at(BACK);
+        assert_eq!(s.routes.nav.back_stack.len(), 1);
     }
 }
 
@@ -156,7 +305,7 @@ fn expansion_hands_off_each_shape_and_restores_the_original_on_return() {
         let detail = s.current();
         let source = &s.routes.anchors[&detail];
         assert!(anchors.insert(source.anchor));
-        assert!(source.bounds.full.contains(point));
+        assert!(source.bounds.full.contains(s.position(point)));
         match &source.shape {
             NavSourceShape::Corners(corners) => {
                 assert!(point == BAR || point == CARD);
@@ -207,7 +356,7 @@ fn three_pushes_share_a_transition_and_pop_all_returns_to_home() {
     assert_eq!(underneath(&end, "Navigate Test 4"), 1);
     let fourth = s.current();
     assert_ne!(first, fourth);
-    s.tap(BACK);
+    s.tap_at(BACK);
     s.wait(0.016);
     assert_ne!(s.current(), fourth);
     assert!(s.routes.pages.contains_key(&fourth));

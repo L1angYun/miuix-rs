@@ -38,8 +38,8 @@ const LABEL_INSETS: f32 = LABEL_START + CONTENT_PADDING;
 const BADGE_SPACING: f32 = 4.;
 const BADGE_RESERVE: f32 = 32.; // Twice BadgeDefaults.LargeSize, also for dots.
 
-/// The toggle is pinned while the destination column scrolls. When all rows
-/// fit, a vertical drag previews a choice. In the capsule, drag horizontally.
+/// The toggle is pinned while the destination column scrolls. In the
+/// capsule, drag horizontally. Expanded vertical drags are for scrolling.
 /// Selection commits on release. Escape cancels an in-progress gesture.
 /// An index outside `labels` leaves the rail unselected until a destination
 /// is activated. Layout never rewrites the caller's selection.
@@ -54,7 +54,7 @@ pub struct GlassNavigationRail<'a> {
     width: f32,
     toggle: bool,
     primary: usize,
-    dynamic: bool,
+    dynamic: Option<bool>,
     overlay: bool,
 }
 
@@ -73,7 +73,7 @@ impl<'a> GlassNavigationRail<'a> {
             width: Self::EXPANDED_WIDTH,
             toggle: true,
             primary: labels.len(),
-            dynamic: false,
+            dynamic: None,
             overlay: false,
         }
     }
@@ -134,8 +134,9 @@ impl<'a> GlassNavigationRail<'a> {
         self
     }
 
+    /// Override the installed theme’s use of the primary color on the selected item.
     pub fn dynamic_color(mut self, enabled: bool) -> Self {
-        self.dynamic = enabled;
+        self.dynamic = Some(enabled);
         self
     }
 }
@@ -407,7 +408,7 @@ impl Widget for GlassNavigationRail<'_> {
         if !viewport.is_positive() {
             return ui.allocate_response(Vec2::ZERO, Sense::hover());
         }
-        let id = ui.next_auto_id().with(("glass_rail", count, self.primary));
+        let id = ui.next_auto_id().with("glass_rail");
         let animate = ui.style().animation_time > 0.;
         let rtl = ui.layout().prefer_right_to_left();
         let font = FontId::proportional(16.);
@@ -450,6 +451,7 @@ impl Widget for GlassNavigationRail<'_> {
         if let Some(expanded) = self.expanded.as_deref() {
             state.expanded = *expanded;
         }
+        let structure_changed = state.reconcile(count, self.primary, &slots);
         // Badges borrow their text for one frame. Keep an owned copy through
         // the outgoing fade, including when the row scrolls out of view.
         for (i, &alpha) in badge_alpha.iter().enumerate() {
@@ -467,6 +469,7 @@ impl Widget for GlassNavigationRail<'_> {
         let dt = if fresh { ui.input(|i| i.stable_dt) } else { 0. };
         let spring_dt = if animate { dt } else { f32::INFINITY };
         let target = f32::from(expanded);
+        let expanding = expanded && !state.flight.expanded;
         let mut moving = state.flight.step(expanded, spring_dt);
         let morph = state.flight.morph;
         let (speed, damping) = if expanded {
@@ -511,121 +514,112 @@ impl Widget for GlassNavigationRail<'_> {
         };
         let reserved = response.rect;
         let p = Palette::of(ui);
+        let dynamic = self
+            .dynamic
+            .unwrap_or_else(|| crate::Colors::of(ui).is_dynamic());
         let mut surface = GlassSurface::new().corner_radius(egui::lerp(22.0..=20.0, morph));
         if let Some(texture) = self.texture {
             surface = surface.backdrop_texture(texture);
         }
         surface.paint(ui, panel);
-        if self.toggle {
-            let center = pos2(
-                relative_x(panel, 28. + 10. * morph, rtl),
-                panel.top() + 22. + 12. * morph,
-            );
-            let area =
-                Rect::from_center_size(center, Vec2::splat(if expanded { CAPSULE } else { 38. }))
-                    .intersect(panel);
-            let toggle = ui
-                .interact(area, id.with("toggle"), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            toggle.widget_info(|| {
-                WidgetInfo::labeled(
-                    WidgetType::Button,
-                    toggle.enabled(),
-                    if expanded {
-                        "Collapse navigation rail"
-                    } else {
-                        "Expand navigation rail"
-                    },
-                )
-            });
-            let glyph = Rect::from_center_size(center, Vec2::splat(28.));
-            let painter = ui.painter_at(panel);
-            if expanded
-                && (toggle.hovered() || toggle.has_focus() || toggle.is_pointer_button_down_on())
-            {
-                let alpha = if toggle.is_pointer_button_down_on() {
-                    0.14
-                } else {
-                    0.07
-                };
-                fill_squircle(&painter, area, 22., p.on_surface.gamma_multiply(alpha));
-            }
-            let press = GlassPress::new().enabled(!expanded).progress(ui, &toggle);
-            let content = 1. - 0.4 * press;
-            moving |= state
-                .toggle
-                .step(target, std::f32::consts::TAU / 0.3, 1., spring_dt);
-            let top = state.toggle.value.clamp(0., 1.);
-            if top > 0. {
-                Symbol::TopNavigation.paint(
-                    &painter,
-                    glyph,
-                    p.on_surface.gamma_multiply(top * content),
-                );
-            }
-            if top < 1. {
-                Symbol::SidebarExpand.paint(
-                    &painter,
-                    glyph,
-                    p.on_surface.gamma_multiply((1. - top) * content),
-                );
-            }
-            if toggle.clicked() {
-                state.expanded = !expanded;
-                if let Some(value) = self.expanded.as_deref_mut() {
-                    *value = state.expanded;
-                }
-                ui.ctx().request_repaint();
-            }
-            response |= toggle;
-        }
+        let panel_bg = ui.painter().add(Shape::Noop);
 
         let body = Rect::from_min_max(panel.min + vec2(0., HEADER * morph), panel.max);
         let max_scroll = (content_height(count, self.primary) - panel_h).max(0.);
         let settled = expanded && morph == 1. && state.rows.iter().all(|s| s.value == 1.);
+        let visible_count = if expanded {
+            (self.primary..count)
+                .rfind(|&i| secondary_alpha(state.row_fraction(i, self.primary)) > 0.)
+                .map_or(self.primary, |i| i + 1)
+        } else {
+            self.primary
+        };
+        let focus = ui
+            .memory(|m| m.focused())
+            .and_then(|owner| (0..visible_count).find(|&i| owner == id.with(i)));
+        let resize = panel_h != state.panel_height || structure_changed || expanding;
+        state.panel_height = panel_h;
         if expanded
-            && (state.last_selected != selected || state.frame == u64::MAX)
-            && let Some(index) = selected
+            && (resize || state.last_selected != selected)
+            && let Some(index) = if resize { focus.or(selected) } else { selected }
         {
             state.reveal(index, self.primary, panel_h, max_scroll);
         }
+        state.last_selected = selected;
         if settled && fresh {
             state.scroll(ui, body, id.with("scroll"), max_scroll, dt);
         }
         let mut rows = Vec::with_capacity(count);
         let mut hits = Vec::with_capacity(count);
-        let visible_count = if expanded { count } else { self.primary };
         let drag_rows = !expanded || max_scroll == 0.;
-        let (key_press, key_release, cancel, press, down, release, origin, pointer) =
-            ui.input(|i| {
-                (
-                    i.key_pressed(Key::Space) || i.key_pressed(Key::Enter),
-                    i.key_released(Key::Space) || i.key_released(Key::Enter),
-                    i.key_pressed(Key::Escape)
-                        || !i.focused
-                        || i.events.iter().any(|e| {
-                            matches!(
-                                e,
-                                egui::Event::Touch {
+        let (cancel, press, down, release, origin) = ui.input(|i| {
+            (
+                i.key_pressed(Key::Escape)
+                    || !i.focused
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::WindowFocused(false)
+                                | egui::Event::Touch {
                                     phase: egui::TouchPhase::Cancel,
                                     ..
                                 }
-                            )
-                        }),
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_down(),
-                    i.pointer.primary_released(),
-                    i.pointer.press_origin(),
-                    i.pointer.interact_pos(),
-                )
-            });
+                        )
+                    }),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                i.pointer.press_origin(),
+            )
+        });
+        // pointerInput(interaction, layoutDirection) is restarted on RTL
+        // changes; a press must never finish in the opposite coordinate frame.
+        let cancel = cancel || state.drag.is_some_and(|gesture| gesture.rtl != rtl);
         if press {
             state.cancelled = false;
         }
         if cancel && (state.drag.is_some() || down) {
             state.cancelled = true;
         }
-        let mut focus = None;
+        // Move focus and reveal it before making any hit or paint rectangles.
+        if !ui.is_enabled() || cancel || focus != state.key.map(|(owner, _)| owner) {
+            state.key = None;
+        }
+        if let Some(from) = focus
+            && ui.is_enabled()
+            && !cancel
+            && fresh
+        {
+            let (prev, next) = if expanded {
+                (Key::ArrowUp, Key::ArrowDown)
+            } else if rtl {
+                (Key::ArrowRight, Key::ArrowLeft)
+            } else {
+                (Key::ArrowLeft, Key::ArrowRight)
+            };
+            let target = ui.input(|input| {
+                if input.key_pressed(Key::Home) {
+                    Some(0)
+                } else if input.key_pressed(Key::End) {
+                    Some(visible_count - 1)
+                } else if input.key_pressed(prev) {
+                    Some(from.saturating_sub(1))
+                } else if input.key_pressed(next) {
+                    Some((from + 1).min(visible_count - 1))
+                } else {
+                    None
+                }
+            });
+            if let Some(index) = target {
+                if index != from {
+                    state.key = None;
+                    ui.memory_mut(|m| m.request_focus(id.with(index)));
+                }
+                if expanded {
+                    state.reveal(index, self.primary, panel_h, max_scroll);
+                }
+            }
+        }
         let mut captured = false;
         for i in 0..count {
             let t = state.row_fraction(i, self.primary);
@@ -638,7 +632,11 @@ impl Widget for GlassNavigationRail<'_> {
             let row = relative_rect(panel, from.lerp_towards(&to, t), rtl);
             rows.push(row);
             let clipped = row.intersect(body);
-            if !clipped.is_positive() || i >= visible_count {
+            if !clipped.is_positive()
+                || !ui.is_rect_visible(clipped)
+                || i >= visible_count
+                || (i >= self.primary && secondary_alpha(t) == 0.)
+            {
                 hits.push(None);
                 continue;
             }
@@ -647,43 +645,54 @@ impl Widget for GlassNavigationRail<'_> {
             } else {
                 Sense::click()
             };
-            let hit = ui
+            let mut hit = ui
                 .interact(clipped, id.with(i), sense)
                 .on_hover_cursor(CursorIcon::PointingHand);
             if hit.enabled() && !cancel {
+                let mut activated = false;
                 if hit.has_focus() {
-                    focus = ui.input(|input| {
-                        if input.key_pressed(Key::Home) {
-                            Some(0)
-                        } else if input.key_pressed(Key::End) {
-                            Some(visible_count - 1)
-                        } else if input.key_pressed(if expanded {
-                            Key::ArrowUp
-                        } else if rtl {
-                            Key::ArrowRight
-                        } else {
-                            Key::ArrowLeft
-                        }) {
-                            Some(i.saturating_sub(1))
-                        } else if input.key_pressed(if expanded {
-                            Key::ArrowDown
-                        } else if rtl {
-                            Key::ArrowLeft
-                        } else {
-                            Key::ArrowRight
-                        }) {
-                            Some((i + 1).min(visible_count - 1))
-                        } else {
-                            None
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            hit.id,
+                            egui::EventFilter {
+                                horizontal_arrows: !expanded,
+                                vertical_arrows: expanded,
+                                ..Default::default()
+                            },
+                        )
+                    });
+                    ui.input(|input| {
+                        for event in &input.events {
+                            if let egui::Event::Key {
+                                key: key @ (Key::Enter | Key::Space),
+                                pressed,
+                                repeat,
+                                ..
+                            } = event
+                            {
+                                if *pressed {
+                                    // egui synthesizes a click on key down, including repeats.
+                                    hit.flags
+                                        .remove(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+                                    if !repeat && state.key.is_none() {
+                                        state.key = Some((i, *key));
+                                    }
+                                } else if state.key == Some((i, *key)) {
+                                    state.key = None;
+                                    activated = true;
+                                }
+                            }
                         }
                     });
                 }
-                if (hit.clicked() && !key_press && !state.cancelled && state.drag.is_none())
-                    || (hit.has_focus() && key_release)
-                {
+                if activated || (hit.clicked() && !state.cancelled && state.drag.is_none()) {
                     selected = Some(i);
                 }
-                if drag_rows && hit.is_pointer_button_down_on() && down {
+                if (drag_rows || state.drag.is_some())
+                    && i < self.primary
+                    && hit.is_pointer_button_down_on()
+                    && down
+                {
                     captured = true;
                     if press
                         && state.drag.is_none()
@@ -699,6 +708,8 @@ impl Widget for GlassNavigationRail<'_> {
                         state.drag = Some(Gesture {
                             origin: start,
                             horizontal: !expanded,
+                            dragging: false,
+                            rtl,
                             index: i,
                             last_x: start.x,
                             grab,
@@ -711,65 +722,46 @@ impl Widget for GlassNavigationRail<'_> {
             }
             hits.push(Some(hit));
         }
-        if let Some(index) = focus {
-            selected = Some(index);
-            ui.memory_mut(|m| m.request_focus(id.with(index)));
-        }
         if !ui.is_enabled() || cancel || state.cancelled || (!captured && !release) {
             state.drag = None;
-        } else if let (Some(mut drag), Some(pos)) = (state.drag, pointer) {
-            let delta = pos - drag.origin;
-            if (drag.horizontal && delta.y.abs() > 8. && delta.y.abs() > delta.x.abs())
-                || (!drag.horizontal && delta.x.abs() > 8. && delta.x.abs() > delta.y.abs())
-            {
+        } else if let Some(mut drag) = state.drag {
+            // Use each motion event in order. A reversal or vertical movement
+            // later in the same frame must not undo an accepted horizontal drag.
+            let density = ui.pixels_per_point();
+            let cancelled = ui.input(|input| {
+                let mut tracking = !press;
+                for event in &input.events {
+                    match *event {
+                        egui::Event::PointerMoved(pos) if tracking => {
+                            if !drag.update(pos, false, &slots, &rows, density) {
+                                return true;
+                            }
+                        }
+                        egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pos,
+                            pressed,
+                            ..
+                        } => {
+                            if !pressed && tracking {
+                                drag.update(pos, true, &slots, &rows, density);
+                                break;
+                            }
+                            tracking = pressed;
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            });
+            if cancelled {
                 state.drag = None;
                 state.cancelled = true;
+            } else if release {
+                selected = Some(drag.index);
+                state.drag = None;
             } else {
-                if drag.horizontal {
-                    // Integrate physical motion in the original slot's frame.
-                    // The row itself can move under a stationary press when
-                    // another badge appears or the panel finishes collapsing.
-                    let scale = (slots[drag.index + 1] - slots[drag.index])
-                        / rows[drag.index].width().max(1.);
-                    let dx = (pos.x - drag.last_x) * scale * if rtl { -1. } else { 1. };
-                    drag.position += dx;
-                    if delta.x.abs() > 8. && dx != 0. {
-                        let x = drag.position;
-                        let index = slot_at(&slots, x);
-                        let w = drag_width(&slots, x);
-                        let min = slots[0] - 3.;
-                        let left = (x - drag.grab).clamp(min, (collapsed_w - w).max(min));
-                        let right = left + w;
-                        drag.follow = index == drag.index;
-                        let trail = if drag.follow {
-                            (dx.abs() * 4.).min(60. / ui.pixels_per_point())
-                        } else {
-                            0.
-                        };
-                        drag.edges = [
-                            if dx > 0. && right < collapsed_w {
-                                left - trail
-                            } else {
-                                left
-                            },
-                            if dx < 0. && left > min {
-                                right + trail
-                            } else {
-                                right
-                            },
-                        ];
-                        drag.index = index;
-                    }
-                    drag.last_x = pos.x;
-                } else if let Some(index) = rows.iter().position(|r| r.contains(pos)) {
-                    drag.index = index;
-                }
-                if release {
-                    selected = Some(drag.index);
-                    state.drag = None;
-                } else {
-                    state.drag = Some(drag);
-                }
+                state.drag = Some(drag);
             }
         }
         if ui.is_enabled()
@@ -778,12 +770,8 @@ impl Widget for GlassNavigationRail<'_> {
         {
             *self.selected = index;
             response.mark_changed();
-            if expanded {
-                state.reveal(index, self.primary, panel_h, max_scroll);
-            }
             ui.ctx().request_repaint();
         }
-        state.last_selected = selected;
         if let Some(index) = selected.filter(|&index| index < self.primary) {
             state.last_primary = index;
         }
@@ -838,7 +826,7 @@ impl Widget for GlassNavigationRail<'_> {
             let chip = relative_rect(panel, collapsed.lerp_towards(&column, fraction), rtl);
             let pressed = state.fill.value.clamp(0., 1.);
             let chip = Rect::from_center_size(chip.center(), chip.size() * state.scale.value);
-            let tint = if self.dynamic {
+            let tint = if dynamic {
                 p.primary
             } else if p.dark {
                 Color32::WHITE
@@ -922,9 +910,8 @@ impl Widget for GlassNavigationRail<'_> {
                     nav_content,
                 )
             };
-            let tint = if self.dynamic {
-                p.on_surface
-                    .lerp_to_gamma(p.primary, tween("tint", selected))
+            let tint = if dynamic {
+                crate::nav::mix_oklab(p.on_surface, p.primary, tween("tint", selected))
             } else {
                 p.on_surface
             };
@@ -946,6 +933,7 @@ impl Widget for GlassNavigationRail<'_> {
                 t,
                 primary,
             );
+            let row_bg = painter.add(Shape::Noop);
             let row_painter = painter.with_clip_rect(row);
             let mut job = egui::text::LayoutJob::simple_singleline(
                 self.labels[i].into(),
@@ -986,7 +974,85 @@ impl Widget for GlassNavigationRail<'_> {
                 ui.set_opacity(original_alpha);
                 ui.set_clip_rect(clip);
             }
+            crate::material::clip::children(
+                ui,
+                row_bg,
+                row,
+                &squircle_points(row, row.height() * 0.5),
+                false,
+            );
         }
+        if self.toggle {
+            let center = pos2(
+                relative_x(panel, 28. + 10. * morph, rtl),
+                panel.top() + 22. + 12. * morph,
+            );
+            let area =
+                Rect::from_center_size(center, Vec2::splat(if expanded { CAPSULE } else { 38. }))
+                    .intersect(panel);
+            let toggle = ui
+                .interact(area, id.with("toggle"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            toggle.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Button,
+                    toggle.enabled(),
+                    if expanded {
+                        "Collapse navigation rail"
+                    } else {
+                        "Expand navigation rail"
+                    },
+                )
+            });
+            let glyph = Rect::from_center_size(center, Vec2::splat(28.));
+            let painter = ui.painter_at(panel);
+            if expanded
+                && (toggle.hovered() || toggle.has_focus() || toggle.is_pointer_button_down_on())
+            {
+                let alpha = if toggle.is_pointer_button_down_on() {
+                    0.14
+                } else {
+                    0.07
+                };
+                fill_squircle(&painter, area, 22., p.on_surface.gamma_multiply(alpha));
+            }
+            let press = GlassPress::new().enabled(!expanded).progress(ui, &toggle);
+            let content = 1. - 0.4 * press;
+            moving |= state
+                .toggle
+                .step(target, std::f32::consts::TAU / 0.3, 1., spring_dt);
+            let top = state.toggle.value.clamp(0., 1.);
+            if top > 0. {
+                Symbol::TopNavigation.paint(
+                    &painter,
+                    glyph,
+                    p.on_surface.gamma_multiply(top * content),
+                );
+            }
+            if top < 1. {
+                Symbol::SidebarExpand.paint(
+                    &painter,
+                    glyph,
+                    p.on_surface.gamma_multiply((1. - top) * content),
+                );
+            }
+            if toggle.clicked() {
+                state.expanded = !expanded;
+                if let Some(value) = self.expanded.as_deref_mut() {
+                    *value = state.expanded;
+                }
+                ui.ctx().request_repaint();
+            }
+            response |= toggle;
+        }
+
+        crate::material::clip::children(
+            ui,
+            panel_bg,
+            panel,
+            &squircle_points(panel, egui::lerp(22.0..=20.0, morph)),
+            false,
+        );
         if moving {
             ui.ctx().request_repaint();
         }
@@ -1013,6 +1079,8 @@ fn easing(x: f32) -> f32 {
 struct Gesture {
     origin: Pos2,
     horizontal: bool,
+    dragging: bool,
+    rtl: bool,
     index: usize,
     grab: f32,
     position: f32,
@@ -1021,12 +1089,79 @@ struct Gesture {
     follow: bool,
 }
 
+impl Gesture {
+    fn update(
+        &mut self,
+        pos: Pos2,
+        release: bool,
+        slots: &[f32],
+        rows: &[Rect],
+        density: f32,
+    ) -> bool {
+        let delta = pos - self.origin;
+        if !release && !self.dragging {
+            if delta.y.abs() > 8. && delta.y.abs() > delta.x.abs() {
+                return false;
+            }
+            if delta.x.abs() > 8. {
+                if !self.horizontal {
+                    return false;
+                }
+                self.dragging = true;
+            }
+        }
+        if !self.horizontal {
+            return true;
+        }
+        // Integrate pointer deltas in logical slot coordinates, even if
+        // badge changes or morphing move the slot under a stationary finger.
+        let scale = (slots[self.index + 1] - slots[self.index]) / rows[self.index].width().max(1.);
+        let dx = (pos.x - self.last_x) * scale * if self.rtl { -1. } else { 1. };
+        self.last_x = pos.x;
+        self.position += dx;
+        if release {
+            if self.dragging || delta.x != 0. {
+                self.index = slot_at(slots, self.position);
+            }
+        } else if self.dragging && dx != 0. {
+            let index = slot_at(slots, self.position);
+            let w = drag_width(slots, self.position);
+            let min = slots[0] - 3.;
+            let max = slots[slots.len() - 1] + 3.;
+            let left = (self.position - self.grab).clamp(min, (max - w).max(min));
+            let right = left + w;
+            self.follow = index == self.index;
+            let trail = if self.follow {
+                (dx.abs() * 4.).min(60. / density)
+            } else {
+                0.
+            };
+            self.edges = [
+                if dx > 0. && right < max {
+                    left - trail
+                } else {
+                    left
+                },
+                if dx < 0. && left > min {
+                    right + trail
+                } else {
+                    right
+                },
+            ];
+            self.index = index;
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 struct State {
     expanded: bool,
     last_primary: usize,
     last_selected: Option<usize>,
     frame: u64,
+    panel_height: f32,
+    key: Option<(usize, Key)>,
     rows: Vec<Spring>,
     badge_text: Vec<Option<std::sync::Arc<str>>>,
     height: Spring,
@@ -1056,6 +1191,8 @@ impl State {
             last_primary: main,
             last_selected: selected,
             frame: u64::MAX,
+            panel_height: 0.,
+            key: None,
             rows: vec![fraction; count + usize::from(primary < count)],
             badge_text: vec![None; primary],
             height: fraction,
@@ -1069,6 +1206,29 @@ impl State {
             drag: None,
             cancelled: false,
         }
+    }
+
+    fn reconcile(&mut self, count: usize, primary: usize, slots: &[f32]) -> bool {
+        let row_count = count + usize::from(primary < count);
+        let primary_changed = primary != self.badge_text.len();
+        if self.rows.len() == row_count && !primary_changed {
+            return false;
+        }
+        // Kotlin remembers row springs by count but keeps expansion,
+        // the last valid primary and the existing scroll offset.
+        self.rows = vec![Spring::at(f32::from(self.expanded)); row_count];
+        self.badge_text.resize(primary, None);
+        if self.last_primary >= primary {
+            self.last_primary = 0;
+        }
+        if primary_changed {
+            if self.drag.take().is_some() {
+                self.cancelled = true;
+            }
+            let tab = self.last_primary;
+            self.indicator = [Spring::at(slots[tab]), Spring::at(slots[tab + 1])];
+        }
+        true
     }
 
     fn row_fraction(&self, index: usize, primary: usize) -> f32 {
@@ -1094,7 +1254,8 @@ impl State {
             self.speed = 0.;
             return;
         }
-        let drag = ui.interact(rect, id, Sense::drag());
+        // Scrolling is not an extra tab stop before the first destination.
+        let drag = ui.interact(rect, id, Sense::DRAG);
         let wheel = if ui.rect_contains_pointer(rect) {
             ui.input_mut(|input| {
                 let delta = input.smooth_scroll_delta.y;
@@ -1298,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_previews_then_commits_or_cancels() {
+    fn expanded_vertical_swipes_do_not_retarget_a_press() {
         let ctx = egui::Context::default();
         let mut selected = 0;
         let mut frame = |events| {
@@ -1337,6 +1498,8 @@ mod tests {
         frame(vec![]);
         frame(vec![Event::PointerMoved(first), button(first, true)]);
         assert_eq!(frame(vec![Event::PointerMoved(last)]), (0, false));
+        assert_eq!(frame(vec![button(last, false)]), (0, false));
+        frame(vec![Event::PointerMoved(last), button(last, true)]);
         assert_eq!(frame(vec![button(last, false)]), (2, true));
         frame(vec![Event::PointerMoved(first), button(first, true)]);
         frame(vec![Event::Key {

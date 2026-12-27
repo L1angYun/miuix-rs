@@ -6,21 +6,25 @@
 
 use egui::{
     Context, Event, InputState, MouseWheelUnit, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase,
-    util::History,
+    Vec2, util::History,
 };
 
 pub const PAGER_STIFFNESS: f32 = 322.2;
 const DECAY: f32 = 32.31 / 2.;
 const FLING_THRESHOLD: f32 = 400.; // logical points / second
 const WHEEL_TIMEOUT: f64 = 0.050;
+const WHEEL_IMMEDIATE: f32 = 6.; // points; the rest animates at 1 point/ms
+const WHEEL_MAX_DURATION: f64 = 0.1;
+
+type Finger = (TouchDeviceId, TouchId);
 
 #[derive(Clone, Debug)]
 struct Drag {
-    id: (TouchDeviceId, TouchId),
-    start: Pos2,
-    // Capture the offset when horizontal motion wins, since a previous
-    // animation may still be running while the finger rests on the screen.
-    origin: Option<f32>,
+    id: Finger,
+    other: Vec<(Finger, Pos2)>,
+    last: Pos2,
+    accumulated: Vec2,
+    acquired: bool,
     history: History<f32>,
 }
 
@@ -29,6 +33,9 @@ struct Wheel {
     last: f64,
     history: History<f32>,
     single_velocity: f32,
+    from: f32,
+    to: f32,
+    duration: f64,
 }
 
 /// Continuous position measured in pages. Keep one instance per pager.
@@ -39,8 +46,11 @@ pub struct PagerState {
     target: usize,
     drag: Option<Drag>,
     wheel: Option<Wheel>,
-    viewport: Option<(Rect, f32)>,
+    viewport: Option<(Rect, f32, usize)>,
     frame: Option<u64>,
+    requested: Option<usize>,
+    reversed: bool,
+    horizontal_children: Vec<Rect>,
 }
 
 impl PagerState {
@@ -53,6 +63,9 @@ impl PagerState {
             wheel: None,
             viewport: None,
             frame: None,
+            requested: None,
+            reversed: false,
+            horizontal_children: Vec::new(),
         }
     }
 
@@ -61,16 +74,73 @@ impl PagerState {
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.origin.is_some()) || self.wheel.is_some()
+        self.drag.as_ref().is_some_and(|d| d.acquired) || self.wheel.is_some()
     }
 
     /// Visible page indices and their left offsets as fractions of the viewport.
     pub fn visible_pages(&self, count: usize) -> impl Iterator<Item = (usize, f32)> + use<> {
         let x = self.position;
+        let sign = self.direction();
         let first = x.floor() as usize;
         (first..=(x.ceil() as usize))
             .take_while(move |&i| i < count)
-            .map(move |i| (i, i as f32 - x))
+            .map(move |i| (i, (x - i as f32) * sign))
+    }
+
+    fn direction(&self) -> f32 {
+        if self.reversed { 1. } else { -1. }
+    }
+
+    /// Set the physical order of pages. Reversing a right-to-left layout
+    /// restores left-to-right order. Defaults to left-to-right.
+    pub fn set_layout_direction(&mut self, rtl: bool, reverse_layout: bool) {
+        let reversed = rtl ^ reverse_layout;
+        if reversed != self.reversed {
+            self.reversed = reversed;
+            self.drag = None;
+            self.wheel = None;
+            self.velocity = 0.;
+        }
+    }
+
+    /// Explicit navigation overrides an outstanding gesture, including
+    /// a request for the current page. The next update clamps and returns
+    /// the request. Ordinary per-frame selection sync has no such effect.
+    pub fn request_page(&mut self, page: usize) {
+        self.drag = None;
+        self.wheel = None;
+        self.velocity = 0.;
+        self.requested = Some(page);
+    }
+
+    /// Bounded page-left action for keyboard or accessibility hosts.
+    pub fn page_left(&mut self, count: usize) -> bool {
+        self.navigate_by(self.direction() as isize, count)
+    }
+
+    /// Bounded page-right action for keyboard or accessibility hosts.
+    pub fn page_right(&mut self, count: usize) -> bool {
+        self.navigate_by(-self.direction() as isize, count)
+    }
+
+    fn navigate_by(&mut self, pages: isize, count: usize) -> bool {
+        let Some(next) = (self.position.round() as usize)
+            .checked_add_signed(pages)
+            .filter(|&p| p < count)
+        else {
+            return false;
+        };
+        self.request_page(next);
+        true
+    }
+
+    /// Reserve the visible bounds of a nested horizontal list, rebounding
+    /// row or inner pager. Call after drawing each child in every frame.
+    /// egui drag-only controls do not expose their axis to their parent.
+    pub fn register_horizontal_child(&mut self, bounds: Rect) {
+        if bounds.is_positive() && bounds.is_finite() {
+            self.horizontal_children.push(bounds);
+        }
     }
 
     fn select(&mut self, page: usize) {
@@ -118,7 +188,23 @@ impl PagerState {
         }
     }
 
-    fn touch(&mut self, e: &Event, rect: Rect, last: usize, cross_axis: bool, now: f64) {
+    fn cancel_touch(&mut self, width: f32) {
+        if self.drag.take().is_some_and(|drag| drag.acquired) {
+            self.release(0., width);
+        }
+    }
+
+    /// Returns whether this touch change belongs to the pager, including
+    /// an End that crosses the slop without a preceding Move.
+    fn touch(
+        &mut self,
+        e: &Event,
+        rect: Rect,
+        last: usize,
+        cross_axis: bool,
+        now: f64,
+        slop: f32,
+    ) -> bool {
         let Event::Touch {
             device_id,
             id,
@@ -127,63 +213,109 @@ impl PagerState {
             ..
         } = *e
         else {
-            return;
+            return false;
         };
         let finger = (device_id, id);
+        let sign = self.direction();
         if phase == TouchPhase::Start {
-            if self.drag.is_none() && rect.contains(pos) {
+            if !rect.contains(pos) {
+                return false;
+            }
+            if let Some(drag) = &mut self.drag {
+                if device_id == drag.id.0
+                    && finger != drag.id
+                    && !drag.other.iter().any(|(id, _)| *id == finger)
+                {
+                    drag.other.push((finger, pos));
+                    return drag.acquired;
+                }
+            } else {
                 self.wheel = None;
                 let mut history = History::new(1..32, 0.1);
                 history.add(now, pos.x);
                 self.drag = Some(Drag {
                     id: finger,
-                    start: pos,
-                    origin: None,
+                    other: Vec::new(),
+                    last: pos,
+                    accumulated: Vec2::ZERO,
+                    acquired: false,
                     history,
                 });
             }
-            return;
+            return false;
         }
-        let Some(drag) = self.drag.as_mut().filter(|d| d.id == finger) else {
-            return;
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
         };
+        if drag.id != finger {
+            if let Some(index) = drag.other.iter().position(|(id, _)| *id == finger) {
+                if phase == TouchPhase::Move {
+                    drag.other[index].1 = pos;
+                } else {
+                    drag.other.remove(index);
+                }
+                return drag.acquired;
+            }
+            return false;
+        }
         if phase == TouchPhase::Cancel {
-            self.drag = None;
-            return;
+            let acquired = drag.acquired;
+            self.cancel_touch(rect.width());
+            return acquired;
+        }
+        if phase == TouchPhase::End && !drag.other.is_empty() {
+            // The primary pointer stream ends here, but raw Touch events
+            // keep the other contacts alive. Preserve displacement, never
+            // the spatial jump or the previous finger's velocity.
+            (drag.id, drag.last) = drag.other.remove(0);
+            drag.history = History::new(1..32, 0.1);
+            drag.history.add(now, drag.last.x);
+            return drag.acquired;
         }
         drag.history.add(now, pos.x);
-        let delta = pos - drag.start;
-        if drag.origin.is_none() && delta.length() >= 8. {
-            if delta.x.abs() <= delta.y.abs() * if cross_axis { 1. } else { 2. } {
+        let delta = pos - drag.last;
+        drag.last = pos;
+        let mut dx = delta.x;
+        if !drag.acquired {
+            drag.accumulated += delta;
+            let x = drag.accumulated.x.abs();
+            let y = drag.accumulated.y.abs();
+            let threshold = y * if cross_axis { 1. } else { 2. };
+            if x > slop && x > threshold {
+                drag.acquired = true;
+                dx = drag.accumulated.x - slop.copysign(drag.accumulated.x);
+            } else if (y > slop && x < threshold) || phase == TouchPhase::End {
                 self.drag = None;
-                return;
-            }
-            drag.origin = Some(self.position);
-        }
-        if let Some(origin) = drag.origin {
-            self.velocity = 0.;
-            self.position = (origin - delta.x / rect.width()).clamp(0., last as f32);
-            if phase == TouchPhase::End {
-                let speed = -drag.history.velocity().unwrap_or_default();
-                self.release(speed, rect.width());
+                return false;
+            } else {
+                return false;
             }
         }
+        self.velocity = 0.;
+        self.position = (self.position + sign * dx / rect.width()).clamp(0., last as f32);
         if phase == TouchPhase::End {
+            let speed = sign * drag.history.velocity().unwrap_or_default();
             self.drag = None;
+            self.release(speed, rect.width());
         }
+        true
     }
 
     fn scroll(&mut self, input: &mut InputState, viewport: Rect, last: usize) {
         let width = viewport.width();
         let now = input.time;
-        // Winit exposes wheel deltas without a reliable end event. Settle
-        // after a quiet interval, using the velocity before that interval.
-        if let Some(wheel) = &self.wheel
-            && now >= wheel.last + WHEEL_TIMEOUT
-        {
-            let speed = wheel.history.velocity().unwrap_or(wheel.single_velocity);
-            self.wheel = None;
-            self.release(speed, width);
+        // The desktop adapter forwards precise PixelDelta as Point and
+        // notched LineDelta as Line. Neither egui event includes PanEnd.
+        if let Some(wheel) = &self.wheel {
+            if wheel.duration > 0. {
+                let t = ((now - wheel.last) / wheel.duration).clamp(0., 1.) as f32;
+                self.position = egui::lerp(wheel.from..=wheel.to, t);
+            }
+            if now >= wheel.last + WHEEL_TIMEOUT.max(wheel.duration) {
+                let speed = wheel.history.velocity().unwrap_or(wheel.single_velocity);
+                self.wheel = None;
+                self.release(speed, width);
+            }
         }
         // egui already normalizes units and projects Shift+wheel onto x.
         let delta = input.raw_scroll_delta;
@@ -197,6 +329,7 @@ impl PagerState {
         {
             return;
         }
+        let mut smooth = false;
         let mut notch = false;
         for event in &input.events {
             if let Event::MouseWheel {
@@ -208,25 +341,43 @@ impl PagerState {
                 if modifiers.command || modifiers.ctrl {
                     return;
                 }
+                smooth |= *unit != MouseWheelUnit::Point;
                 notch |= *unit == MouseWheelUnit::Line && delta.abs().max_elem() >= 1.;
             }
         }
-        let next = (self.position - delta.x / width).clamp(0., last as f32);
+        let dx = self.direction() * delta.x;
+        let base = self.wheel.as_ref().map_or(self.position, |w| w.to);
+        let next = (base + dx / width).clamp(0., last as f32);
         if next == self.position && self.wheel.is_none() {
             return;
         }
-        self.position = next;
+        let distance = (next - self.position) * width;
+        let duration = if smooth && distance.abs() > WHEEL_IMMEDIATE {
+            self.position += WHEEL_IMMEDIATE.copysign(distance) / width;
+            f64::from((distance.abs() - WHEEL_IMMEDIATE).round() / 1000.).min(WHEEL_MAX_DURATION)
+        } else {
+            0.
+        };
+        if duration == 0. {
+            self.position = next;
+        }
         self.velocity = 0.;
         let wheel = self.wheel.get_or_insert_with(|| Wheel {
             last: now,
             history: History::new(1..32, 0.1),
             single_velocity: 0.,
+            from: self.position,
+            to: next,
+            duration,
         });
         wheel.last = now;
+        wheel.from = self.position;
+        wheel.to = next;
+        wheel.duration = duration;
         wheel.history.add(now, next * width);
         // A single wheel tick has no inter-event velocity. Model a 100ms
         // scroll, allowing a full line notch to advance even on small screens.
-        wheel.single_velocity = -delta.x.signum()
+        wheel.single_velocity = dx.signum()
             * if notch {
                 1000.
             } else {
@@ -237,7 +388,7 @@ impl PagerState {
     }
 
     fn input(&mut self, ctx: &Context, viewport: Rect, last: usize, mode: Option<PagerGesture>) {
-        let geometry = (viewport, ctx.pixels_per_point());
+        let geometry = (viewport, ctx.pixels_per_point(), last);
         let resized = self
             .viewport
             .replace(geometry)
@@ -255,9 +406,14 @@ impl PagerState {
             || !viewport.is_positive()
             || ctx.memory(|m| m.top_modal_layer().is_some())
             || egui::Popup::is_any_open(ctx)
-            || ctx.input(|i| !i.focused || i.multi_touch().is_some())
         {
             self.drag = None;
+            self.wheel = None;
+            return;
+        }
+        if ctx.input(|i| !i.focused) {
+            // The host may deliver Cancel in the same frame as focus loss.
+            self.cancel_touch(viewport.width());
             self.wheel = None;
             return;
         }
@@ -285,27 +441,69 @@ impl PagerState {
                 .interaction_snapshot(|s| s.hovered.clone())
                 .into_iter()
                 .any(child_drag);
-        if over_control {
+        let reserved = self.drag.is_none()
+            && !self.horizontal_children.is_empty()
+            && ctx.input(|i| {
+                let inside = |p| self.horizontal_children.iter().any(|r| r.contains(p));
+                i.events.iter().any(|e| {
+                    matches!(e,
+                    Event::Touch { phase: TouchPhase::Start, pos, .. } if inside(*pos))
+                }) || (i.raw_scroll_delta.x != 0. && i.pointer.hover_pos().is_some_and(inside))
+            });
+        if over_control || reserved {
+            self.wheel = None;
             return;
         }
+        let slop = ctx.options(|o| o.input_options.max_click_dist).max(0.);
+        // Raw touch events have no consumed flag in egui. Share ownership
+        // only for this viewport and frame, so an outer pager updated first
+        // can take over a contact without stealing unrelated touches.
+        let key = egui::Id::new(("miuix.pager.contacts", ctx.viewport_id()));
+        let frame = ctx.cumulative_frame_nr();
+        let mut consumed = ctx
+            .data_mut(|data| data.remove_temp::<(u64, Vec<bool>)>(key))
+            .filter(|(n, _)| *n == frame)
+            .map(|(_, changes)| changes)
+            .unwrap_or_default();
         ctx.input_mut(|i| {
-            for event in &i.events {
-                self.touch(
+            // Other widgets may remove consumed key events between calls.
+            // Number the touch changes alone to preserve their ordering.
+            let touches = i.events.iter().filter(|e| matches!(e, Event::Touch { .. }));
+            for (idx, event) in touches.enumerate() {
+                if consumed.get(idx) == Some(&true) {
+                    if matches!((event, &self.drag),
+                        (Event::Touch { device_id, id, .. }, Some(d)) if d.id == (*device_id, *id))
+                    {
+                        self.cancel_touch(viewport.width());
+                    }
+                    continue;
+                }
+                if self.touch(
                     event,
                     viewport,
                     last,
                     mode == Some(PagerGesture::CrossAxis),
                     i.time,
-                );
+                    slop,
+                ) {
+                    consumed.resize(i.events.len(), false);
+                    consumed[idx] = true;
+                }
             }
             if self.drag.is_none() {
                 self.scroll(i, viewport, last);
             }
         });
+        if !consumed.is_empty() {
+            ctx.data_mut(|data| data.insert_temp(key, (frame, consumed)));
+        }
         if let Some(wheel) = &self.wheel {
-            ctx.request_repaint_after_secs(
-                (wheel.last + WHEEL_TIMEOUT - ctx.input(|i| i.time)) as f32,
-            );
+            let elapsed = ctx.input(|i| i.time) - wheel.last;
+            if elapsed < wheel.duration {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after_secs((WHEEL_TIMEOUT - elapsed).max(0.) as f32);
+            }
         } else if self.is_dragging() && ctx.dragged_id().is_some() {
             ctx.stop_dragging();
         }
@@ -323,12 +521,14 @@ impl PagerState {
         snap: bool,
     ) -> usize {
         let last = count.saturating_sub(1);
+        let selected = self.requested.take().unwrap_or(selected);
         self.select(selected.min(last));
         self.position = self.position.min(last as f32);
         let frame = ctx.cumulative_frame_nr();
         if self.frame != Some(frame) {
             self.frame = Some(frame);
             self.input(ctx, viewport, last, gesture);
+            self.horizontal_children.clear();
             if !self.is_dragging() {
                 if snap || ctx.style().animation_time <= 0. {
                     self.position = self.target as f32;
@@ -360,6 +560,8 @@ pub enum PagerGesture {
 mod tests {
     use super::*;
     use egui::{Id, Modifiers, RawInput, Sense, Vec2, pos2, vec2};
+
+    mod contracts;
 
     struct Scene {
         ctx: Context,
@@ -574,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_tracks_one_finger_and_cancel_returns_to_selected_page() {
+    fn an_unrelated_finger_end_is_ignored_and_cancel_snaps_to_nearest_page() {
         let mut p = PagerState::new(1);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 800.));
         let touch = |id, phase, x, y| Event::Touch {
@@ -584,10 +786,31 @@ mod tests {
             pos: pos2(x, y),
             force: None,
         };
-        p.touch(&touch(1, TouchPhase::Start, 300., 100.), rect, 4, true, 0.);
-        p.touch(&touch(1, TouchPhase::Move, 60., 105.), rect, 4, true, 0.02);
-        assert_eq!(p.position(), 1.6);
-        p.touch(&touch(2, TouchPhase::End, 300., 100.), rect, 4, true, 0.04);
+        p.touch(
+            &touch(1, TouchPhase::Start, 300., 100.),
+            rect,
+            4,
+            true,
+            0.,
+            8.,
+        );
+        p.touch(
+            &touch(1, TouchPhase::Move, 60., 105.),
+            rect,
+            4,
+            true,
+            0.02,
+            8.,
+        );
+        assert!((p.position() - 1.58).abs() < 1e-5);
+        p.touch(
+            &touch(2, TouchPhase::End, 300., 100.),
+            rect,
+            4,
+            true,
+            0.04,
+            8.,
+        );
         assert!(p.is_dragging());
         p.touch(
             &touch(1, TouchPhase::Cancel, 60., 105.),
@@ -595,12 +818,28 @@ mod tests {
             4,
             true,
             0.05,
+            8.,
         );
-        assert_eq!(p.target, 1);
+        assert_eq!(p.target, 2);
+        assert_eq!(p.velocity, 0.);
         assert!(!p.is_dragging());
-        p.touch(&touch(3, TouchPhase::Start, 250., 90.), rect, 4, true, 0.1);
-        p.touch(&touch(3, TouchPhase::End, 230., 520.), rect, 4, true, 0.2);
-        assert_eq!(p.target, 1);
+        p.touch(
+            &touch(3, TouchPhase::Start, 250., 90.),
+            rect,
+            4,
+            true,
+            0.1,
+            8.,
+        );
+        p.touch(
+            &touch(3, TouchPhase::End, 230., 520.),
+            rect,
+            4,
+            true,
+            0.2,
+            8.,
+        );
+        assert_eq!(p.target, 2);
         assert!(!p.is_dragging());
     }
 }

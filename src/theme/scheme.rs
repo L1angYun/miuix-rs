@@ -90,6 +90,7 @@ macro_rules! roles {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct Colors {
             pub dark:bool,
+            dynamic: bool,
             // A premultiplied Color32 cannot reproduce every original ARGB.
             // Retain these six straight values for the swatch labels and clipboard.
             translucent: [u32; 6],
@@ -100,12 +101,12 @@ macro_rules! roles {
             pub fn fixed(dark:bool)->Self {
                 let mut translucent = [0; 6];
                 $($(translucent[$slot] = if dark {$dark}else{$light};)?)+
-                Self {dark, translucent, $($field: from_argb(if dark {$dark}else{$light}),)+}
+                Self {dark, dynamic: false, translucent, $($field: from_argb(if dark {$dark}else{$light}),)+}
             }
             fn tonal(scheme:&DynamicScheme)->Self {
                 let dark=scheme.is_dark;
                 let mut translucent = [0; 6];
-                Self{dark,$($field: {
+                Self{dark,dynamic: true,$($field: {
                     let c=scheme.$palette.tone(if dark {$dt}else{$lt});
                     let a=roles!(@alpha dark $(,$la,$da)?);
                     $(translucent[$slot] = u32::from_be_bytes([a,c.red,c.green,c.blue]);)?
@@ -187,6 +188,12 @@ roles! {
 }
 
 impl Colors {
+    /// Whether the color roles were generated from a dynamic tonal palette.
+    /// Static palettes, including a custom `Palette`, retain fixed materials.
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
     pub fn from_seed(
         seed: Color32,
         spec: ThemeColorSpec,
@@ -247,6 +254,14 @@ impl Colors {
     pub fn installed(ui: &Ui) -> Option<Self> {
         let dark = ui.visuals().dark_mode;
         ui.data(|d| d.get_temp::<Self>(Id::new("miuix.colors")))
+            .filter(|c| c.dark == dark)
+    }
+
+    /// Read the current role set in a renderer, after the UI pass has ended.
+    /// A palette applied without its originating scheme clears this value.
+    pub fn installed_in(ctx: &Context) -> Option<Self> {
+        let dark = ctx.style().visuals.dark_mode;
+        ctx.data(|d| d.get_temp::<Self>(Id::new("miuix.colors")))
             .filter(|c| c.dark == dark)
     }
 
@@ -404,6 +419,30 @@ impl From<Palette> for Colors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dynamic_materials_follow_the_installed_scheme_not_its_rgb_values() {
+        let ctx = Context::default();
+        for dark in [false, true] {
+            let colors = Colors::platform_dynamic(dark);
+            let palette = Palette::from(colors);
+            assert!(colors.is_dynamic());
+            assert!(!Colors::fixed(dark).is_dynamic());
+            assert!(!Colors::from(palette).is_dynamic());
+            colors.apply(&ctx);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(Colors::of(ui).is_dynamic());
+                });
+            });
+            palette.apply(&ctx);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(!Colors::of(ui).is_dynamic());
+                });
+            });
+        }
+    }
 
     #[test]
     fn fixed_roles_keep_palette_defaults_and_straight_argb() {
