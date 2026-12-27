@@ -3,15 +3,16 @@
 // Rust adaptation of the Apache-2.0 example/shared PullToRefreshPage.kt,
 // ComponentPage.kt and corresponding component/*Section.kt demos.
 
-use egui::{
-    Color32 as C, FontId, Frame, Id, Margin, Rect, RichText, Sense, Ui, ecolor::Hsva, vec2,
-};
+mod colors;
+use colors::Colors;
+
+use egui::{Color32 as C, FontId, Frame, Id, Margin, RichText, Ui, vec2};
 use miuix::{
-    ArrowPreference, BottomSheet, Button, Card, CheckboxPreference, ChoiceLocation, ColorPalette,
-    ColorPicker, Dialog, DropdownEntry, DropdownItem, DropdownMenu, GlassCard, IconButton,
-    NumberPicker, Palette, Preference, PullToRefresh, RadioButtonPreference, RangeSlider,
-    SheetMotion, Slider, SliderPreference, SmallTitle, Snackbar, SpinnerPreference,
-    SwitchPreference, Symbol, TextField, VerticalScrollBar, geometry::fill_squircle,
+    ArrowPreference, BottomSheet, Button, Card, CheckboxPreference, ChoiceLocation, Dialog,
+    DropdownEntry, DropdownItem, DropdownMenu, GlassCard, IconButton, NumberPicker, Palette,
+    Preference, PullToRefresh, RadioButtonPreference, RangeSlider, SheetMotion, Slider,
+    SliderPreference, SmallTitle, Snackbar, SpinnerPreference, SwitchPreference, Symbol, TextField,
+    VerticalScrollBar,
 };
 use std::{collections::VecDeque, time::Duration};
 
@@ -640,32 +641,6 @@ impl Sliders {
     }
 }
 
-struct Colors {
-    color: Option<C>,
-    opacity: f32,
-    space: usize,
-    preview: bool,
-    gray: bool,
-    rows: f32,
-    hues: f32,
-    radius: f32,
-}
-
-impl Default for Colors {
-    fn default() -> Self {
-        Self {
-            color: None,
-            opacity: 255.,
-            space: 0,
-            preview: false,
-            gray: true,
-            rows: 7.,
-            hues: 12.,
-            radius: 16.,
-        }
-    }
-}
-
 fn channel(ui: &mut Ui, title: &str, x: &mut f32, min: u16, max: u16, unit: &str) {
     let text = format!("{x:.0}{unit}");
     ui.add(
@@ -673,170 +648,6 @@ fn channel(ui: &mut Ui, title: &str, x: &mut f32, min: u16, max: u16, unit: &str
             .steps(max - min - 1)
             .value_text(&text),
     );
-}
-
-// The center row uses the old nine-row palette's 220/3% HSV value.
-// Interpolate the upper and lower halves independently in sRGB.
-fn swatch(x: usize, y: usize, hues: usize, rows: usize) -> C {
-    if x == hues {
-        return C::from_gray((255. * (1. - y as f32 / (rows - 1) as f32)).round() as u8);
-    }
-    let base = Hsva::new(x as f32 / hues as f32, 1., 220. / 300., 1.).to_rgb();
-    let mid = rows / 2;
-    let (end, t) = if y < mid {
-        (1., 0.75 * (mid - y) as f32 / mid as f32)
-    } else {
-        (0., 0.60 * (y - mid) as f32 / (rows - 1 - mid) as f32)
-    };
-    let [r, g, b] = base.map(|v| (255. * (v + (end - v) * t)).round() as u8);
-    C::from_rgb(r, g, b)
-}
-
-fn palette_grid(ui: &mut Ui, selected: &mut C, rows: usize, hues: usize, gray: bool, radius: f32) {
-    let cols = hues + usize::from(gray);
-    let width = ui.available_width();
-    let size = vec2(width / cols as f32, (width / cols as f32).clamp(20., 46.));
-    let (area, response) =
-        ui.allocate_exact_size(vec2(width, size.y * rows as f32), Sense::click_and_drag());
-    if (response.clicked() || response.is_pointer_button_down_on())
-        && let Some(p) = response.interact_pointer_pos()
-    {
-        let x = ((p.x - area.left()) / size.x) as usize;
-        let y = ((p.y - area.top()) / size.y) as usize;
-        *selected = swatch(x.min(cols - 1), y.min(rows - 1), hues, rows);
-    }
-    if !ui.is_rect_visible(area) {
-        return;
-    }
-    for y in 0..rows {
-        for x in 0..cols {
-            let rect =
-                Rect::from_min_size(area.min + vec2(size.x * x as f32, size.y * y as f32), size);
-            let c = swatch(x, y, hues, rows);
-            // Only the cells touching a rounded corner need the full outline.
-            if (rect.left() < area.left() + radius || rect.right() > area.right() - radius)
-                && (rect.top() < area.top() + radius || rect.bottom() > area.bottom() - radius)
-            {
-                fill_squircle(&ui.painter_at(rect), area, radius, c);
-            } else {
-                ui.painter().rect_filled(rect, 0., c);
-            }
-            if *selected == c {
-                let r = size.x.min(size.y) * 0.32;
-                ui.painter()
-                    .circle_stroke(rect.center(), r, (3., C::from_black_alpha(90)));
-                ui.painter().circle_stroke(rect.center(), r, (2., C::WHITE));
-            }
-        }
-    }
-}
-
-fn codes(c: C, alpha: u8) -> [String; 3] {
-    let [r, g, b, _] = c.to_array();
-    let hex = if alpha == 255 {
-        format!("#{r:02X}{g:02X}{b:02X}")
-    } else {
-        format!("#{alpha:02X}{r:02X}{g:02X}{b:02X}")
-    };
-    let opacity = (f32::from(alpha) * 1000. / 255.).round() / 1000.;
-    let hsv = Hsva::from_rgb([r, g, b].map(|c| f32::from(c) / 255.));
-    let hue = (hsv.h * 360.).round() as u16 % 360;
-    let chroma = hsv.s * hsv.v;
-    let l = hsv.v - chroma * 0.5;
-    let s = if chroma == 0. {
-        0.
-    } else {
-        chroma / (1. - (2. * l - 1.).abs())
-    };
-    [
-        hex,
-        format!("{r}, {g}, {b}, {opacity:?}"),
-        format!("{hue}°, {}, {}", percent(s), percent(l)),
-    ]
-}
-
-impl Colors {
-    fn show(&mut self, ui: &mut Ui, palette: bool) -> Option<String> {
-        let mut copied = None;
-        let color = self.color.get_or_insert(Palette::of(ui).primary);
-        ui.add_space(12.);
-        group(ui, "", 16, |ui| {
-            if palette {
-                palette_grid(
-                    ui,
-                    color,
-                    self.rows as usize,
-                    self.hues as usize,
-                    self.gray,
-                    self.radius,
-                );
-            } else if self.space == 0 {
-                ui.add(ColorPicker::new(color));
-            } else {
-                let mut rgb = [color.r(), color.g(), color.b()].map(f32::from);
-                for (name, ch) in ["Red", "Green", "Blue"].into_iter().zip(&mut rgb) {
-                    channel(ui, name, ch, 0, 255, "");
-                }
-                let [r, g, b] = rgb.map(|v| v.round() as u8);
-                *color = C::from_rgb(r, g, b);
-            }
-            if self.preview {
-                ui.add_space(12.);
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-                let c = C::from_rgba_unmultiplied(
-                    color.r(),
-                    color.g(),
-                    color.b(),
-                    self.opacity.round() as u8,
-                );
-                fill_squircle(ui.painter(), rect, 12., c);
-            }
-        });
-        group(ui, "Color Code", 0, |ui| {
-            let values = codes(*color, self.opacity.round() as u8);
-            for (key, value) in ["HEX", "RGBA", "HSL"].into_iter().zip(values) {
-                let row = Preference::new(key).clickable().show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&value)
-                                .size(15.)
-                                .color(Palette::of(ui).foreground_variant),
-                        )
-                        .sense(Sense::click()),
-                    )
-                });
-                if row.response.clicked() || row.inner.clicked() || row.inner.long_touched() {
-                    ui.ctx().copy_text(value.clone());
-                    copied = Some(format!("Copied {value}"));
-                }
-            }
-        });
-        group(ui, "Settings", 0, |ui| {
-            if palette {
-                ui.add(SwitchPreference::new("Grayscale Column", &mut self.gray));
-            } else {
-                ui.add(SpinnerPreference::new(
-                    "Color Space",
-                    &mut self.space,
-                    &["HSV", "RGB"],
-                ));
-            }
-            ui.add(SwitchPreference::new("Color Preview", &mut self.preview));
-            if palette {
-                channel(ui, "Rows", &mut self.rows, 3, 12, "");
-                channel(ui, "Hue Columns", &mut self.hues, 6, 18, "");
-                channel(ui, "Corner Radius", &mut self.radius, 0, 32, " dp");
-            } else {
-                channel(ui, "Alpha", &mut self.opacity, 0, 255, "");
-            }
-        });
-        let presets = std::array::from_fn::<_, 8, _>(|i| swatch(i, 3, 8, 7));
-        group(ui, "Presets", 16, |ui| {
-            ui.add(ColorPalette::new(color, &presets));
-        });
-        copied
-    }
 }
 
 struct Numbers {
@@ -1209,6 +1020,7 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Rect;
 
     #[test]
     fn picker_bounds_follow_gregorian_leap_years() {
@@ -1217,19 +1029,6 @@ mod tests {
         assert_eq!(last_day(2024, 2), 29);
         assert_eq!(last_day(2026, 4), 30);
         assert_eq!(last_day(2026, 12), 31);
-    }
-
-    #[test]
-    fn palette_and_copy_formats() {
-        assert_eq!(swatch(12, 0, 12, 7), C::WHITE);
-        assert_eq!(swatch(12, 6, 12, 7), C::BLACK);
-        assert_eq!(swatch(0, 3, 12, 7), C::from_rgb(187, 0, 0));
-        assert_eq!(
-            codes(C::RED, 255),
-            ["#FF0000", "255, 0, 0, 1.0", "0°, 100%, 50%"]
-        );
-        assert_eq!(codes(C::BLUE, 0)[0], "#000000FF");
-        assert_eq!(codes(C::WHITE, 255)[2], "0°, 0%, 100%");
     }
 
     #[test]

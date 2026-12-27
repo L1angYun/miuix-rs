@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of ComponentDemo.kt and the component destinations.
 use crate::examples::Examples;
-use egui::{Align2, Context, FontId, Frame, Pos2, Rect, Sense, Ui, Vec2, vec2};
+use egui::{
+    Align2, Context, FontId, Frame, Id, LayerId, Order, Rect, Sense, Ui, UiBuilder, Vec2,
+    emath::TSTransform, vec2,
+};
+use miuix::nav::{NavDisplay, NavLayer, NavPhase};
 use miuix::{ArrowPreference, Button, Card, NavController, Palette, SmallTitle, Snackbar, Symbol};
+use std::collections::HashMap;
 
 const GROUPS: &[(&str, &[&str])] = &[
     (
@@ -38,31 +43,46 @@ const GROUPS: &[(&str, &[&str])] = &[
 
 pub struct Routes {
     nav: NavController<&'static str>,
-    examples: Examples,
-    message: Option<Snackbar>,
-    started: f64,
-    origin: Option<Pos2>,
-    drag: f32,
-    effect: f32,
-    effects: crate::effects::Effects,
-    enabled: bool,
-    count: usize,
-    nested: usize,
+    display: NavDisplay<&'static str>,
+    pages: HashMap<Id, Destination>,
+    pub swipe_back: bool,
 }
+
 impl Default for Routes {
     fn default() -> Self {
         Self {
             nav: NavController::new("Home"),
+            display: NavDisplay::new("component-routes"),
+            pages: HashMap::new(),
+            swipe_back: true,
+        }
+    }
+}
+
+// Keep state per stack entry. Two copies of the same route must never share
+// scroll position, controls, or an inner navigation stack.
+struct Destination {
+    examples: Examples,
+    message: Option<Snackbar>,
+    glass: crate::glass_page::GlassPage,
+    effects: crate::effects::Effects,
+    count: usize,
+    nested: usize,
+    inner: NavController<usize>,
+    inner_display: NavDisplay<usize>,
+}
+
+impl Destination {
+    fn new(id: Id) -> Self {
+        Self {
             examples: Examples::default(),
             message: None,
-            started: 0.,
-            origin: None,
-            drag: 0.,
-            effect: 1.,
+            glass: Default::default(),
             effects: Default::default(),
-            enabled: true,
             count: 20,
             nested: 0,
+            inner: NavController::new(1),
+            inner_display: NavDisplay::new(id.with("inner")),
         }
     }
 }
@@ -84,7 +104,10 @@ impl Routes {
             }
             Card::new().show(ui, |ui| {
                 for name in links.iter().copied().filter(visible) {
-                    if ui.add(ArrowPreference::new(name)).clicked() {
+                    if ui.add(ArrowPreference::new(name)).clicked()
+                        && self.nav.current() == Some(&"Home")
+                        && self.display.driver().phase() == NavPhase::Idle
+                    {
                         self.push(ui.ctx(), name);
                     }
                 }
@@ -102,201 +125,176 @@ impl Routes {
             return Err(format!("Unknown component: {name}"));
         };
         self.nav.push(route);
-        self.started = -1.;
         Ok(())
     }
 
     fn push(&mut self, ctx: &Context, route: &'static str) {
-        self.started = ctx.input(|i| i.time);
         self.nav.push(route);
         ctx.request_repaint();
     }
 
+    /// Returning false lets Demo draw its real shell on the background layer.
+    /// The entering or leaving page is drawn above it for the entire transition.
     pub fn show(&mut self, ctx: &Context, p: Palette) -> bool {
-        let Some(&route) = self.nav.current().filter(|&&page| page != "Home") else {
-            return false;
-        };
-        let mut back = ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            && ctx.memory(|m| m.top_modal_layer().is_none());
         let screen = ctx.screen_rect();
-        let elapsed = ctx.input(|i| i.time) - self.started;
-        let fraction = (elapsed as f32 / miuix::nav::NAV_DURATION.as_secs_f32()).clamp(0., 1.);
-        let offset = if fraction < 1. && ctx.style().animation_time > 0. {
-            ctx.request_repaint();
-            (1. - miuix::nav::nav_settle(fraction)) * screen.width()
+        let inner_owns_back = self.nav.current() == Some(&"Nested Navigation Test")
+            && self
+                .display
+                .current_id()
+                .and_then(|id| self.pages.get(&id))
+                .is_some_and(|page| page.inner.back_stack.len() > 1);
+        self.display.swipe_enabled = self.swipe_back;
+        self.display
+            .update(ctx, &mut self.nav, screen, !inner_owns_back);
+        self.pages.retain(|id, _| self.display.contains(*id));
+
+        let home = self.display.layers().find(|layer| layer.index == 0);
+        let translation = home.as_ref().map_or(0.0, |layer| layer.translation);
+        ctx.set_transform_layer(
+            LayerId::background(),
+            TSTransform::from_translation(vec2(translation * screen.width(), 0.0)),
+        );
+        let moving = self.display.driver().phase() != NavPhase::Idle;
+        if !moving && home.is_some() {
+            return false;
+        }
+        let id = Id::new("component-viewport");
+        let layer_id = if home.is_some() {
+            let overlay = LayerId::new(Order::Middle, id);
+            ctx.move_to_top(overlay);
+            overlay
         } else {
-            0.
+            LayerId::background()
         };
-        ctx.input(|i| {
-            for e in &i.events {
-                match e {
-                    egui::Event::PointerButton {
-                        pos,
-                        pressed: true,
-                        button: egui::PointerButton::Primary,
-                        ..
-                    } if pos.x < 24. => self.origin = Some(*pos),
-                    egui::Event::PointerMoved(pos) => {
-                        if let Some(start) = self.origin {
-                            let d = *pos - start;
-                            if d.y.abs() > d.x.abs().max(16.) {
-                                self.origin = None;
-                                self.drag = 0.;
-                            } else {
-                                self.drag = d.x.max(0.);
-                            }
-                        }
-                    }
-                    egui::Event::PointerButton { pressed: false, .. } => {
-                        back |= self.drag > screen.width() * 0.25;
-                        self.origin = None;
-                        self.drag = 0.;
-                    }
-                    egui::Event::PointerGone => {
-                        self.origin = None;
-                        self.drag = 0.;
-                    }
-                    _ => {}
-                }
-            }
-        });
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(p.page_surface))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let (header, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 60.), Sense::hover());
-                let center = header.left_center() + vec2(32., 0.);
-                let hit = ui.interact(
-                    Rect::from_center_size(center, Vec2::splat(44.)),
-                    ui.id().with("back"),
-                    Sense::click(),
-                );
-                if hit.is_pointer_button_down_on() {
-                    ui.painter().circle_filled(center, 22., p.secondary);
-                }
-                Symbol::Back.paint(
-                    ui.painter(),
-                    Rect::from_center_size(center, Vec2::splat(28.)),
-                    p.on_background,
-                );
-                back |= hit
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked();
-                ui.painter().text(
-                    header.left_center() + vec2(63., 0.),
-                    Align2::LEFT_CENTER,
-                    route,
-                    FontId::proportional(19.),
-                    p.on_background,
-                );
-                ui.push_id(route, |ui| {
-                    if route.ends_with("Blur") || route == "Glass Component" {
-                        self.material(ui, route);
-                    } else if GROUPS.last().unwrap().1.contains(&route) {
-                        self.other(ui, route);
-                    } else if let Some(text) = self.examples.show(ui, route) {
-                        self.message = Some(Snackbar::new(text));
-                    }
+        let mut host = Ui::new(
+            ctx.clone(),
+            id,
+            UiBuilder::new().layer_id(layer_id).max_rect(screen),
+        );
+        host.spacing_mut().item_spacing = Vec2::ZERO;
+        if moving {
+            // Suppress global raw touch handlers (including the Home pager)
+            // and wheel scrolling while the navigation gesture owns input.
+            ctx.input_mut(|i| {
+                i.raw_scroll_delta = Vec2::ZERO;
+                i.smooth_scroll_delta = Vec2::ZERO;
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Touch { .. } | egui::Event::MouseWheel { .. }
+                    )
                 });
-                let shift = offset + self.drag;
-                if shift > 0. {
-                    ctx.transform_layer_shapes(
-                        ui.layer_id(),
-                        egui::emath::TSTransform::from_translation(vec2(shift, 0.)),
-                    );
+            });
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
                 }
             });
-        if let Some(msg) = &mut self.message
-            && msg.show(ctx).finished
+        }
+        if let Some(home) = &home {
+            // Alpha of the covered shell, composited against the backdrop.
+            host.painter().rect_filled(
+                screen,
+                0.0,
+                p.page_surface.gamma_multiply(1.0 - home.opacity),
+            );
+        }
+        for layer in self.display.layers().filter(|layer| layer.index != 0) {
+            let page = self
+                .pages
+                .entry(layer.id)
+                .or_insert_with(|| Destination::new(layer.id));
+            page.inner_display.swipe_enabled = self.swipe_back;
+            layer.show(&mut host, screen, p.page_surface, |ui| {
+                page.show(ui, p, &layer, &mut self.nav);
+            });
+        }
+        if moving {
+            self.display.shield(&mut host, screen);
+        }
+        home.is_none()
+    }
+}
+
+impl Destination {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        p: Palette,
+        layer: &NavLayer<'_, &'static str>,
+        nav: &mut NavController<&'static str>,
+    ) {
+        let route = *layer.key;
+        if route == "Glass Component" {
+            if self.glass.show(ui, &mut self.effects) && layer.interactive {
+                nav.pop();
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 60.), Sense::hover());
+        let center = header.left_center() + vec2(32., 0.);
+        let hit = ui.interact(
+            Rect::from_center_size(center, Vec2::splat(44.)),
+            ui.id().with("back"),
+            Sense::click(),
+        );
+        if hit.is_pointer_button_down_on() {
+            ui.painter().circle_filled(center, 22., p.secondary);
+        }
+        Symbol::Back.paint(
+            ui.painter(),
+            Rect::from_center_size(center, Vec2::splat(28.)),
+            p.on_background,
+        );
+        if hit
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && layer.interactive
+        {
+            nav.pop();
+            ui.ctx().request_repaint();
+        }
+        let title = match route {
+            "Navigation test" => format!("Navigate Test {}", layer.index),
+            "Nested Navigation Test" => "Nested Navigation".into(),
+            _ => route.into(),
+        };
+        ui.painter().text(
+            header.left_center() + vec2(63., 0.),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(19.),
+            p.on_background,
+        );
+        if route.ends_with("Blur") {
+            self.material(ui, route);
+        } else if GROUPS.last().unwrap().1.contains(&route) {
+            self.other(ui, route, nav);
+        } else if let Some(text) = self.examples.show(ui, route) {
+            self.message = Some(Snackbar::new(text));
+        }
+        if layer.interactive
+            && let Some(msg) = &mut self.message
+            && msg.show(ui.ctx()).finished
         {
             self.message = None;
         }
-        if back {
-            self.nav.pop();
-            self.origin = None;
-            self.drag = 0.;
-            ctx.request_repaint();
-        }
-        true
     }
 
     fn material(&mut self, ui: &mut Ui, route: &str) {
-        use miuix::{GlassCard, GlassFloatingActionButton, GlassIconButton, SwitchPreference};
-        let glass = egui::TextureId::User(u64::MAX - 1);
         miuix::VerticalScrollBar::new()
             .id_salt(route)
             .show(ui, |ui| {
                 Frame::NONE
                     .inner_margin(egui::Margin::symmetric(12, 0))
                     .show(ui, |ui| {
-                        if route != "Glass Component" {
-                            self.effects.show(ui, route);
-                            return;
-                        }
-                        let (field, _) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 280.), Sense::hover());
-                        self.effects.background(ui, field);
-                        let panel = field.shrink(22.);
-                        {
-                            let mut layer = ui.new_child(egui::UiBuilder::new().max_rect(panel));
-                            layer.spacing_mut().item_spacing = Vec2::splat(12.);
-                            let card = GlassCard::new().padding(18).clickable(true);
-                            let card = if self.enabled {
-                                card.backdrop_texture(glass)
-                            } else {
-                                card
-                            };
-                            if card
-                                .show(&mut layer, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.label(egui::RichText::new("Glass Card").size(21.));
-                                    ui.label("Miuix");
-                                })
-                                .response
-                                .clicked()
-                            {
-                                self.message = Some(Snackbar::new("Glass Card"));
-                            }
-                            layer.horizontal(|ui| {
-                                for sym in [Symbol::Edit, Symbol::Share, Symbol::More] {
-                                    let b = GlassIconButton::new(sym, sym.name())
-                                        .surface_alpha(self.effect);
-                                    let b = if self.enabled {
-                                        b.backdrop_texture(glass)
-                                    } else {
-                                        b
-                                    };
-                                    if ui.add(b).clicked() {
-                                        self.message = Some(Snackbar::new(sym.name()));
-                                    }
-                                }
-                            });
-                            let b = GlassFloatingActionButton::new(Symbol::Add, "Add")
-                                .surface_alpha(self.effect);
-                            let b = if self.enabled {
-                                b.backdrop_texture(glass)
-                            } else {
-                                b
-                            };
-                            if layer.add(b).clicked() {
-                                self.message = Some(Snackbar::new("Add"));
-                            }
-                        }
-                        ui.add_space(12.);
-                        ui.add(SmallTitle::new("Material").inset(16.));
-                        Card::new().show(ui, |ui| {
-                            ui.add(SwitchPreference::new("Enable Blur", &mut self.enabled));
-                            ui.add(miuix::SliderPreference::new(
-                                "Alpha",
-                                &mut self.effect,
-                                0.0..=1.0,
-                            ));
-                        });
+                        self.effects.show(ui, route);
                     });
             });
     }
-    fn other(&mut self, ui: &mut Ui, route: &str) {
+
+    fn other(&mut self, ui: &mut Ui, route: &str, nav: &mut NavController<&'static str>) {
         match route {
             "MultiScaffold Test" => {
                 miuix::Scaffold::new()
@@ -337,36 +335,63 @@ impl Routes {
                     ui.ctx().request_repaint();
                 }
             }
+            "Nested Navigation Test" => {
+                let p = Palette::of(ui);
+                Frame::NONE.inner_margin(12).show(ui, |ui| {
+                    ui.add(SmallTitle::new("Back semantics"));
+                    Card::new().show(ui, |ui| {
+                        miuix::Preference::new("One back stream, nested")
+                            .summary("Back pops the inner stack first. At level 1 it returns to the previous page.")
+                            .show(ui, |_| {});
+                    });
+                    ui.add_space(12.);
+                    ui.add(SmallTitle::new("Inner stack"));
+                    Card::new().show(ui, |ui| {
+                        ui.set_height(420.0_f32.min(ui.available_height().max(180.0)));
+                        self.inner_display.show(ui, &mut self.inner, p.surface_container, |ui, &depth, inner| {
+                            let title = (1..=depth).map(|n| n.to_string()).collect::<Vec<_>>().join(" / ");
+                            ui.add(SmallTitle::new(&format!("Level {title}")));
+                            if ui.add(ArrowPreference::new("Push inner level").summary("System back pops it before this page")).clicked() {
+                                inner.push(depth + 1);
+                            }
+                            if depth > 1 && ui.add(ArrowPreference::new("Pop inner level")).clicked() {
+                                inner.pop();
+                            }
+                            if ui.add(ArrowPreference::new("Push an outer page on top").summary("Back then pops the outer page")).clicked() {
+                                nav.push("Navigation test");
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                    });
+                });
+            }
             _ => {
-                Frame::NONE.inner_margin(16).show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Page {}", self.nav.back_stack.len() - 1))
-                            .size(22.),
-                    );
-                    ui.add_space(16.);
-                    if ui
-                        .add(
-                            Button::new("Next page")
-                                .primary()
-                                .width(ui.available_width()),
-                        )
-                        .clicked()
-                    {
-                        self.push(
-                            ui.ctx(),
-                            if route == "Nested Navigation Test" {
-                                "Navigation test"
-                            } else {
-                                "Nested Navigation Test"
-                            },
-                        );
-                    }
+                Frame::NONE.inner_margin(12).show(ui, |ui| {
+                    ui.add(SmallTitle::new("Continuous depth"));
+                    Card::new().show(ui, |ui| {
+                        for (label, steps) in [
+                            ("Push another Navigation page", 1),
+                            ("Push three pages at once", 3),
+                            ("Pop all Navigation pages", 0),
+                        ] {
+                            if ui.add(ArrowPreference::new(label)).clicked() {
+                                if steps == 0 {
+                                    nav.pop_until(|route| *route != "Navigation test");
+                                } else {
+                                    for _ in 0..steps {
+                                        nav.push("Navigation test");
+                                    }
+                                }
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
                     ui.add_space(12.);
                     if ui
                         .add(Button::new("Back to Home").width(ui.available_width()))
                         .clicked()
                     {
-                        self.nav.pop_until(|s| *s == "Home");
+                        nav.pop_until(|route| *route == "Home");
                         ui.ctx().request_repaint();
                     }
                 });
@@ -378,6 +403,89 @@ impl Routes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+
+    fn escape() -> Event {
+        Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn draw(ctx: &Context, routes: &mut Routes, time: f64, events: Vec<Event>) -> bool {
+        let mut root = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                root = !routes.show(ctx, Palette::LIGHT);
+                if root {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let hit = ui.interact(ui.max_rect(), Id::new("root-hit"), Sense::click());
+                        assert!(!hit.clicked(), "a press leaked through the moving page");
+                    });
+                }
+            },
+        );
+        root
+    }
+
+    #[test]
+    fn home_is_drawn_under_transitions_without_accepting_input() {
+        let ctx = Context::default();
+        let mut routes = Routes::default();
+        assert!(draw(&ctx, &mut routes, 0.0, vec![]));
+        routes.open("Navigation test").unwrap();
+        draw(&ctx, &mut routes, 0.1, vec![]);
+        assert!(draw(&ctx, &mut routes, 0.2, vec![]));
+        assert!(!draw(&ctx, &mut routes, 0.7, vec![]));
+        let id = routes.display.current_id().unwrap();
+        draw(&ctx, &mut routes, 0.8, vec![escape()]);
+        assert_eq!(routes.nav.current(), Some(&"Home"));
+        assert!(draw(&ctx, &mut routes, 0.9, vec![]));
+        assert!(routes.pages.contains_key(&id));
+        let click = [true, false].map(|pressed| Event::PointerButton {
+            pos: pos2(60.0, 300.0),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        assert!(draw(&ctx, &mut routes, 1.0, click.into()));
+        assert!(draw(&ctx, &mut routes, 1.4, vec![]));
+        assert!(!routes.pages.contains_key(&id));
+        assert!(
+            ctx.layer_transform_to_global(LayerId::background())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn outer_page_temporarily_takes_back_ownership_from_inner_stack() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut routes = Routes::default();
+        routes.open("Nested Navigation Test").unwrap();
+        draw(&ctx, &mut routes, 0.0, vec![]);
+        let page = routes.display.current_id().unwrap();
+        routes.pages.get_mut(&page).unwrap().inner.push(2);
+        draw(&ctx, &mut routes, 0.1, vec![]);
+        routes.open("Navigation test").unwrap();
+        draw(&ctx, &mut routes, 0.2, vec![]);
+        draw(&ctx, &mut routes, 0.3, vec![escape()]);
+        assert_eq!(routes.display.current_id(), Some(page));
+        assert_eq!(routes.pages[&page].inner.current(), Some(&2));
+        draw(&ctx, &mut routes, 0.4, vec![escape()]);
+        assert_eq!(routes.display.current_id(), Some(page));
+        assert_eq!(routes.pages[&page].inner.current(), Some(&1));
+        assert!(draw(&ctx, &mut routes, 0.5, vec![escape()]));
+    }
     #[test]
     fn each_route_opens_and_returns_to_home() {
         let ctx = egui::Context::default();

@@ -570,34 +570,28 @@ fn colors(ui: &mut Ui, copied: &mut Option<String>) {
 }
 
 fn typography(ui: &mut Ui, copied: &mut Option<String>) {
-    const STYLES: &[(&str, f32)] = &[
-        ("title1", 32.),
-        ("title2", 24.),
-        ("title3", 20.),
-        ("title4", 18.),
-        ("headline1", 17.),
-        ("headline2", 16.),
-        ("subtitle", 14.),
-        ("main", 17.),
-        ("paragraph", 17.),
-        ("body1", 16.),
-        ("body2", 14.),
-        ("button", 17.),
-        ("footnote1", 13.),
-        ("footnote2", 11.),
-    ];
+    use miuix::typography::{FontWeight, TextStyles};
+
+    let scale = TextStyles::default();
+    let entries = scale.entries();
     let p = Palette::of(ui);
     let summary = if p.dark {
         C::from_white_alpha(128)
     } else {
         C::from_black_alpha(153)
     };
+    const SAMPLE_GAP: f32 = 2.0;
+    let density = ui.pixels_per_point();
+    let gap = (SAMPLE_GAP * density).round() / density;
+    let heading = scale.footnote1.line_height_points();
+    let before_samples = 10.0 + heading + 8.0;
+    let heading_center = 10.0 + heading * 0.5;
     for (title, styles) in [
-        ("Title Styles", &STYLES[..4]),
-        ("Headline Styles", &STYLES[4..6]),
-        ("Body Styles", &STYLES[6..12]),
-        ("Footnote Styles", &STYLES[12..]),
-        ("All Styles Overview", STYLES),
+        ("Title Styles", &entries[..4]),
+        ("Headline Styles", &entries[4..6]),
+        ("Body Styles", &entries[6..12]),
+        ("Footnote Styles", &entries[12..]),
+        ("All Styles Overview", &entries[..]),
     ] {
         ui.add(SmallTitle::new(title));
         inset(ui, |ui| {
@@ -605,17 +599,12 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                 Frame::NONE
                     .inner_margin(Margin::symmetric(16, 0))
                     .show(ui, |ui| {
-                        for (index, &(name, size)) in styles.iter().enumerate() {
+                        for (index, &(name, style)) in styles.iter().enumerate() {
                             if index > 0 {
-                                ui.add_space(2.0);
+                                ui.add_space(gap);
                                 ui.add(Divider);
-                                ui.add_space(2.0);
+                                ui.add_space(gap);
                             }
-                            let detail = match name {
-                                "paragraph" => "17sp / lineHeight 1.2em".to_owned(),
-                                "subtitle" => "14sp / Bold".to_owned(),
-                                _ => format!("{size}sp"),
-                            };
                             let width = ui.available_width().max(1.0);
                             let samples = [
                                 ("天地玄黄 宇宙洪荒", p.on_surface),
@@ -623,48 +612,57 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                                 ("0123456789 !@#$%&", summary),
                             ]
                             .map(|(text, fg)| {
-                                let mut job = LayoutJob::simple(
-                                    text.to_owned(),
-                                    FontId::proportional(size),
-                                    fg,
-                                    width,
-                                );
-                                job.sections[0].format.line_height =
-                                    Some(size * if name == "paragraph" { 1.2 } else { 1.17 });
-                                ui.painter().layout_job(job)
+                                ui.painter()
+                                    .layout_job(style.layout_job(ui, text, fg, width))
                             });
-                            let height = 47.5 + samples.iter().map(|g| g.size().y).sum::<f32>();
+                            // Keep the card extent in dp. The text and thin dividers
+                            // inside the card use physical-pixel-aligned spacing.
+                            let height = before_samples
+                                + (samples.len() - 1) as f32 * SAMPLE_GAP
+                                + 10.0
+                                + samples.iter().map(|g| g.size().y).sum::<f32>();
                             let (rect, _) =
                                 ui.allocate_exact_size(vec2(width, height), Sense::hover());
                             if !ui.is_rect_visible(rect) {
                                 continue;
                             }
                             let painter = ui.painter().with_clip_rect(rect);
-                            painter.text(
-                                rect.left_top() + vec2(0., 18.),
-                                Align2::LEFT_CENTER,
+                            let mut detail = format!("{}sp", style.font_size);
+                            if style.font_weight == FontWeight::Bold {
+                                detail.push_str(" / Bold");
+                            }
+                            if let Some(em) = style.line_height_em {
+                                detail.push_str(&format!(" / lineHeight {em}em"));
+                            }
+                            let label = painter.layout_job(scale.footnote1.layout_job(
+                                ui,
                                 name,
-                                FontId::proportional(13.),
+                                p.on_surface,
+                                f32::INFINITY,
+                            ));
+                            let info = painter.layout_job(scale.footnote2.layout_job(
+                                ui,
+                                &detail,
+                                summary,
+                                f32::INFINITY,
+                            ));
+                            let text_y = |s: miuix::typography::TextStyle| {
+                                heading_center - 0.5 * s.line_height_points() + s.top_offset(ui)
+                            };
+                            painter.galley(
+                                rect.left_top() + vec2(0., text_y(scale.footnote1)),
+                                label,
                                 p.on_surface,
                             );
-                            painter.text(
-                                rect.right_top() + vec2(0., 18.),
-                                Align2::RIGHT_CENTER,
-                                detail,
-                                FontId::proportional(11.),
+                            painter.galley(
+                                rect.right_top() + vec2(-info.size().x, text_y(scale.footnote2)),
+                                info,
                                 summary,
                             );
-                            let mut pos = rect.min + vec2(0., 30.8);
+                            let mut pos =
+                                rect.min + vec2(0., before_samples + style.top_offset(ui));
                             for sample in samples {
-                                let advance = sample.size().y + 2.;
-                                if name == "subtitle" {
-                                    // Synthesize the heavier subtitle with a one-pixel overstrike.
-                                    painter.galley(
-                                        pos + vec2(1. / painter.pixels_per_point(), 0.),
-                                        sample.clone(),
-                                        p.on_surface,
-                                    );
-                                }
+                                let advance = sample.size().y + gap;
                                 painter.galley(pos, sample, p.on_surface);
                                 pos.y += advance;
                             }

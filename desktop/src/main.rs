@@ -10,6 +10,7 @@ mod effects;
 mod events;
 mod examples;
 mod gallery;
+mod glass_page;
 mod gpu;
 mod home;
 mod host;

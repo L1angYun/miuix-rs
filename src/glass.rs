@@ -10,7 +10,7 @@
 
 use crate::{
     Palette,
-    geometry::{fill_squircle, squircle_points},
+    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points, squircle_points_with_extension},
 };
 use egui::{
     Align, Align2, Color32, FontId, Key, Mesh, Painter, Rect, Response, Sense, Shape, Stroke,
@@ -42,6 +42,10 @@ pub struct GlassNavigationBar<'a> {
     limit: f32,
     backdrop: Option<Color32>,
     backdrop_texture: Option<TextureId>,
+    radius: Option<f32>,
+    extension: f32,
+    surface_alpha: f32,
+    stroke_width: f32,
     dynamic: bool,
     font_scale: f32,
 }
@@ -59,6 +63,10 @@ impl<'a> GlassNavigationBar<'a> {
             limit: f32::INFINITY,
             backdrop: None,
             backdrop_texture: None,
+            radius: None,
+            extension: DEFAULT_EXTENSION,
+            surface_alpha: 1.0,
+            stroke_width: 0.8,
             dynamic: false,
             font_scale: 1.,
         }
@@ -110,6 +118,36 @@ impl<'a> GlassNavigationBar<'a> {
     /// Takes precedence over [`Self::backdrop`].
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
         self.backdrop_texture = Some(texture);
+        self
+    }
+
+    /// Override the capsule's default radius of half its measured height.
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius.max(0.0));
+        self
+    }
+
+    /// Continuous corner span, from circular (1) to the maximum extension (2).
+    pub fn corner_extension(mut self, extension: f32) -> Self {
+        if extension.is_finite() {
+            self.extension = extension.clamp(1.0, 2.0);
+        }
+        self
+    }
+
+    /// Fade the material without changing the selected indicator or labels.
+    pub fn surface_alpha(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.surface_alpha = alpha.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// Width of the illuminated rim in points. Zero removes the rim.
+    pub fn stroke_width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.stroke_width = width.max(0.0);
+        }
         self
     }
 
@@ -169,12 +207,12 @@ fn material(color: Color32, dark: bool) -> Color32 {
 
 // GlassShadows.Float and GlassEdgeStrokes.Middle. Sample their distance
 // profiles along the contour normals, outside the captured backdrop.
-fn glass_edges(painter: &Painter, contour: &[egui::Pos2], dark: bool) {
+fn glass_edges(painter: &Painter, contour: &[egui::Pos2], dark: bool, stroke: f32) {
     let density = painter.pixels_per_point();
     let reach = (24. / 3. * density).max(1.);
     // EdgeStrokeDrawing.kt biases both measures by half a physical pixel.
-    let bevel = 1.2 * density + 0.5;
-    let width = (0.8 * density + 0.5).max(0.75);
+    let bevel = 1.5 * stroke * density + 0.5;
+    let width = (stroke * density + 0.5).max(0.75);
     let (primary, secondary) = if dark { (0.4, 0.2) } else { (0.5, 0.3) };
     let light1 = vec2(-0.3, -0.2).normalized();
     let light2 = vec2(0.2, 0.1).normalized();
@@ -223,7 +261,11 @@ fn glass_edges(painter: &Painter, contour: &[egui::Pos2], dark: bool) {
         for (j, &(d, shadow, flat, bevel_light)) in profile.iter().enumerate() {
             // egui's premultiplied blending adds RGB and attenuates the
             // destination by alpha. This combines the additive rim and shade.
-            let white = (flat + lights * bevel_light).round() as u8;
+            let white = if stroke > 0.0 {
+                (flat + lights * bevel_light).round() as u8
+            } else {
+                0
+            };
             let color = Color32::from_rgba_premultiplied(white, white, white, shadow);
             mesh.colored_vertex(point + normal * d, color);
             if j > 0 {
@@ -237,12 +279,26 @@ fn glass_edges(painter: &Painter, contour: &[egui::Pos2], dark: bool) {
     painter.add(mesh);
 }
 
-fn surface(painter: &Painter, bar: Rect, color: Color32, dark: bool, texture: Option<TextureId>) {
-    let radius = bar.height() / 2.;
-    if let Some(texture) = texture {
-        let contour = squircle_points(bar, radius);
+fn surface(
+    painter: &Painter,
+    bar: Rect,
+    color: Color32,
+    dark: bool,
+    style: &GlassNavigationBar<'_>,
+) {
+    if style.surface_alpha <= 0.0 {
+        return;
+    }
+    let mut painter = painter.clone();
+    painter.multiply_opacity(style.surface_alpha);
+    let radius = style.radius.unwrap_or(bar.height() / 2.);
+    let contour = squircle_points_with_extension(bar, radius, style.extension);
+    if contour.len() < 3 {
+        return;
+    }
+    if let Some(texture) = style.backdrop_texture {
         let screen = painter.ctx().screen_rect();
-        if contour.len() < 3 || !screen.is_positive() || !painter.clip_rect().intersects(bar) {
+        if !screen.is_positive() || !painter.clip_rect().intersects(bar) {
             return;
         }
         let feather = painter.ctx().tessellation_options(|options| {
@@ -264,7 +320,7 @@ fn surface(painter: &Painter, bar: Rect, color: Color32, dark: bool, texture: Op
             &mut mesh,
         );
         painter.add(mesh);
-        glass_edges(painter, &contour, dark);
+        glass_edges(&painter, &contour, dark, style.stroke_width);
         return;
     }
     let shadow = egui::epaint::Shadow {
@@ -273,15 +329,22 @@ fn surface(painter: &Painter, bar: Rect, color: Color32, dark: bool, texture: Op
         ..Default::default()
     };
     painter.add(shadow.as_shape(bar, radius.round() as u8));
-    fill_squircle(painter, bar, radius, color);
+    painter.add(Shape::convex_polygon(contour, color, Stroke::NONE));
+    if style.stroke_width == 0.0 {
+        return;
+    }
     // Approximate the middle edge stroke with a contour and two highlights.
-    let rim = squircle_points(bar.shrink(0.4), radius);
+    let rim = squircle_points_with_extension(
+        bar.shrink(style.stroke_width * 0.5),
+        radius,
+        style.extension,
+    );
     if rim.len() < 3 {
         return;
     }
     painter.add(Shape::closed_line(
         rim.clone(),
-        Stroke::new(0.8_f32, Color32::from_white_alpha(26)),
+        Stroke::new(style.stroke_width, Color32::from_white_alpha(26)),
     ));
     for (a, b) in rim.iter().zip(rim.iter().cycle().skip(1)) {
         let normal = (*b - *a).normalized().rot90();
@@ -295,7 +358,7 @@ fn surface(painter: &Painter, bar: Rect, color: Color32, dark: bool, texture: Op
         let alpha = (255. * opacity * normal.y.abs().powi(4)).round() as u8;
         painter.line_segment(
             [*a, *b],
-            Stroke::new(0.8_f32, Color32::from_white_alpha(alpha)),
+            Stroke::new(style.stroke_width, Color32::from_white_alpha(alpha)),
         );
     }
 }
@@ -467,6 +530,13 @@ fn nav_content(x: f32) -> f32 {
 
 impl Widget for GlassNavigationBar<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        self.render(ui, None)
+    }
+}
+
+impl GlassNavigationBar<'_> {
+    pub(crate) fn render(self, ui: &mut Ui, mut action: Option<&mut Option<usize>>) -> Response {
+        let actions = action.is_some();
         let n = self.labels.len();
         if n == 0 {
             return ui.allocate_response(Vec2::ZERO, Sense::hover());
@@ -504,7 +574,8 @@ impl Widget for GlassNavigationBar<'_> {
                     (slot - 2. * OVERHANG).max(1.),
                 );
                 job.halign = Align::Center;
-                job.sections[0].format.extra_letter_spacing = -0.32;
+                // Compensate for egui's rounded glyph advances at footnote size.
+                job.sections[0].format.extra_letter_spacing = -0.4;
                 job.wrap.max_rows = 2;
                 let galley = ui.painter().layout_job(job);
                 height = height.max(galley.size().y + icon_height(i) + 12.);
@@ -520,7 +591,7 @@ impl Widget for GlassNavigationBar<'_> {
             pos2(rect.center().x, rect.top() + height / 2.),
             vec2(w, height),
         );
-        let id = response.id.with(("glass", n));
+        let id = response.id.with(("glass", n, actions));
         let mut active = (*self.selected).min(n - 1);
         let mut state = ui
             .data(|data| data.get_temp::<Motion>(id))
@@ -554,13 +625,28 @@ impl Widget for GlassNavigationBar<'_> {
                 bar.min + vec2(INSET + i as f32 * slot, 0.),
                 vec2(slot, height),
             );
-            if i == 0 {
+            if !actions && i == 0 {
                 cell.min.x = bar.left();
             }
-            if i + 1 == n {
+            if !actions && i + 1 == n {
                 cell.max.x = bar.right();
             }
-            let item = ui.interact(cell, id.with(i), Sense::click_and_drag());
+            let item = ui.interact(
+                cell,
+                id.with(i),
+                if actions {
+                    Sense::click()
+                } else {
+                    Sense::click_and_drag()
+                },
+            );
+            if let Some(fired) = action.as_deref_mut() {
+                if !cancel && item.enabled() && item.clicked() {
+                    *fired = Some(i);
+                }
+                items.push(item);
+                continue;
+            }
             capture |= item.is_pointer_button_down_on();
             // Only same-frame taps bypass gesture capture. Defer egui's
             // synthetic key click until key-up, as in Compose.
@@ -570,7 +656,7 @@ impl Widget for GlassNavigationBar<'_> {
             }
             items.push(item);
         }
-        if !ui.is_enabled() || cancel || (!capture && !release) {
+        if actions || !ui.is_enabled() || cancel || (!capture && !release) {
             state.gesture = None;
         } else if let Some(pos) = pointer {
             if state.gesture.is_none()
@@ -621,7 +707,7 @@ impl Widget for GlassNavigationBar<'_> {
                 }
             }
         }
-        if ui.is_enabled() && *self.selected != active {
+        if !actions && ui.is_enabled() && *self.selected != active {
             *self.selected = active;
             response.mark_changed();
         }
@@ -635,7 +721,7 @@ impl Widget for GlassNavigationBar<'_> {
         let body = self
             .backdrop
             .map_or(p.surface_container, |c| material(c, p.dark));
-        surface(ui.painter(), bar, body, p.dark, self.backdrop_texture);
+        surface(ui.painter(), bar, body, p.dark, &self);
         let left = state.edges[0].value.clamp(EDGE, w - EDGE);
         let right = state.edges[1].value.clamp(left, w - EDGE);
         let chip = Rect::from_min_max(
@@ -651,20 +737,25 @@ impl Widget for GlassNavigationBar<'_> {
             Color32::BLACK
         };
         let alpha = if p.dark { 0.12..=0.26 } else { 0.06..=0.16 };
-        fill_squircle(
-            ui.painter(),
-            chip,
-            chip.height() / 2.,
-            tint.gamma_multiply(egui::lerp(alpha, state.fill.value)),
-        );
+        if !actions {
+            fill_squircle(
+                ui.painter(),
+                chip,
+                chip.height() / 2.,
+                tint.gamma_multiply(egui::lerp(alpha.clone(), state.fill.value)),
+            );
+        }
         let duration = if ui.style().animation_time > 0. {
             0.15
         } else {
             0.
         };
         for (i, (item, caption)) in items.into_iter().zip(captions).enumerate() {
-            let selected = i == active;
+            let selected = !actions && i == active;
             item.widget_info(|| {
+                if actions {
+                    return WidgetInfo::labeled(WidgetType::Button, item.enabled(), self.labels[i]);
+                }
                 WidgetInfo::selected(
                     WidgetType::RadioButton,
                     item.enabled(),
@@ -672,7 +763,11 @@ impl Widget for GlassNavigationBar<'_> {
                     self.labels[i],
                 )
             });
-            let held = state.gesture.is_some_and(|g| g.current == i);
+            let held = if actions {
+                item.is_pointer_button_down_on() && item.enabled()
+            } else {
+                state.gesture.is_some_and(|g| g.current == i)
+            };
             let animate = |id, on| {
                 ui.ctx()
                     .animate_bool_with_time_and_easing(id, on, duration, nav_content)
@@ -681,9 +776,23 @@ impl Widget for GlassNavigationBar<'_> {
             if self.dynamic {
                 color = color.lerp_to_gamma(p.primary, animate(item.id.with("tint"), selected));
             }
-            color = color.gamma_multiply(1. - 0.4 * animate(item.id.with("press"), held));
+            let strength = animate(item.id.with("press"), held);
+            if actions && strength > 0. {
+                let r = item.rect.expand2(vec2(OVERHANG, -EDGE));
+                fill_squircle(
+                    ui.painter(),
+                    r,
+                    r.height() / 2.,
+                    tint.gamma_multiply(*alpha.end() * strength),
+                );
+            }
+            color = color.gamma_multiply(1. - 0.4 * strength);
             let painter = ui.painter_at(item.rect);
-            let x = bar.left() + INSET + (i as f32 + 0.5) * slot;
+            // Compose measures the weighted row in physical pixels, then
+            // rounds each child's center within those measured slot edges.
+            let ppp = ui.pixels_per_point();
+            let edge = |n: usize| ((bar.left() + INSET + n as f32 * slot) * ppp).round();
+            let x = ((edge(i) + edge(i + 1)) * 0.5).ceil() / ppp;
             let text_h = caption
                 .as_ref()
                 .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
@@ -759,7 +868,7 @@ mod tests {
                 assert_eq!(color, palette.on_background);
                 assert!((rect.width() - 25.).abs() < 0.01);
                 // 24dp outer margin, 8dp inset and five equal 67.2dp slots.
-                assert!((rect.center().x - (65.6 + i as f32 * 67.2)).abs() < 0.01);
+                assert_eq!(rect.center().x, [66., 133., 200., 268., 335.][i]);
                 assert!((rect.center().y - 20.5).abs() < 2.);
             }
             let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
@@ -867,6 +976,52 @@ mod tests {
         assert!(state.edges[0].value > old);
         assert!(!state.edges[0].step(3., FOLLOW, 1.));
         assert_eq!(state.edges[0].value, 3.);
+    }
+
+    #[test]
+    fn navigation_material_options_preserve_the_default_capsule_and_allow_flat_edges() {
+        let ctx = egui::Context::default();
+        let texture = TextureId::User(7);
+        let vertices = |radius: Option<f32>, extension: f32, alpha: f32| {
+            let result = ctx.run(Default::default(), |ctx| {
+                let mut selected = 0;
+                let mut style = GlassNavigationBar::new(&mut selected, &["A", "B"])
+                    .backdrop_texture(texture)
+                    .corner_extension(extension)
+                    .surface_alpha(alpha)
+                    .stroke_width(0.);
+                if let Some(radius) = radius {
+                    style = style.corner_radius(radius);
+                }
+                let rect = Rect::from_min_size(pos2(10., 10.), vec2(300., 54.));
+                surface(
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    rect,
+                    Color32::BLACK,
+                    false,
+                    &style,
+                );
+            });
+            result
+                .shapes
+                .into_iter()
+                .find_map(|s| {
+                    if let Shape::Mesh(m) = s.shape
+                        && m.texture_id == texture
+                    {
+                        Some(m.vertices.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let default = vertices(None, DEFAULT_EXTENSION, 1.);
+        let half = vertices(Some(27.), DEFAULT_EXTENSION, 1.);
+        assert_eq!(default, half);
+        assert_ne!(default, vertices(Some(27.), 2., 1.));
+        assert!(vertices(Some(0.), 1., 1.).len() < default.len());
+        assert!(vertices(None, DEFAULT_EXTENSION, 0.).is_empty());
     }
 
     #[test]

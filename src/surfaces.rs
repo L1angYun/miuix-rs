@@ -17,7 +17,9 @@ use egui::{
 use crate::{
     geometry::{fill_squircle, squircle_points, squircle_shape},
     motion::spring,
+    press_feedback::PressFeedbackType,
     theme::Palette,
+    toolbar::Surface,
 };
 
 fn width_or(requested: Option<f32>, fallback: f32) -> f32 {
@@ -167,6 +169,9 @@ impl Widget for Button<'_> {
 #[derive(Clone, Copy, Default)]
 pub struct Card {
     padding: i8,
+    feedback: PressFeedbackType,
+    indication: bool,
+    held: bool,
 }
 
 impl Card {
@@ -179,13 +184,42 @@ impl Card {
         self
     }
 
+    /// Sink or tilt the card on press. A non-None effect enables clicks on
+    /// the returned response without intercepting interactive children.
+    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
+        self.feedback = feedback;
+        self
+    }
+
+    /// Enable the clickable card's hover and press tint. Off by default.
+    pub fn show_indication(mut self, show: bool) -> Self {
+        self.indication = show;
+        self
+    }
+
+    /// Keep the press effect active after a long press until dismissed.
+    pub fn hold_down(mut self, held: bool) -> Self {
+        self.held = held;
+        self
+    }
+
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        let bg = ui.painter().add(Shape::Noop);
-        let result = Frame::NONE.inner_margin(self.padding).show(ui, |ui| {
+        let body = |ui: &mut Ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             content(ui)
-        });
+        };
+        if self.feedback != PressFeedbackType::None || self.indication {
+            return Surface::new()
+                .corner_radius(16.)
+                .padding(egui::Vec2::splat(f32::from(self.padding)))
+                .clickable(self.indication)
+                .press_feedback(self.feedback)
+                .hold_down(self.held)
+                .show(ui, body);
+        }
+        let bg = ui.painter().add(Shape::Noop);
+        let result = Frame::NONE.inner_margin(self.padding).show(ui, body);
         ui.painter().set(
             bg,
             squircle_shape(result.response.rect, 16.0, Palette::of(ui).surface),

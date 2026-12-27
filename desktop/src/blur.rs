@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Glass shares one half-resolution backdrop. Each ordinary blur captures the
+//! Inline glass shares one half-resolution backdrop. Overlays and ordinary blurs capture the
 //! draw list up to its own marker, sharing full-resolution horizontal scratch
 //! space and retaining only a cropped output for the final egui pass.
 
@@ -13,14 +13,49 @@ const BACKDROP: TextureId = TextureId::User(u64::MAX - 1);
 const TEXTURE: TextureId = TextureId::User(u64::MAX - 2);
 const PROGRESSIVE: TextureId = TextureId::User(u64::MAX - 3);
 const FOREGROUND: TextureId = TextureId::User(u64::MAX - 4);
+// A menu or modal must also see glass and content painted since the first capture.
+pub(super) const OVERLAY: TextureId = TextureId::User(u64::MAX - 5);
 // GlassMaterials.kt radius and BlurEffect.kt BLUR_RADIUS_TO_SIGMA.
 const RADIUS_TO_SIGMA: f32 = 0.45;
-const GLASS_SIGMA: f32 = 20.0 * RADIUS_TO_SIGMA;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GlassMaterial {
+    Thin(bool),
+    Popup(bool),
+    Action(bool),
+}
+
+impl GlassMaterial {
+    pub fn selected(index: usize, dark: bool) -> Self {
+        match index {
+            1 | 2 => Self::Thin(index == 2),
+            3 | 4 => Self::Popup(index == 4),
+            5 | 6 => Self::Action(index == 6),
+            _ => Self::Thin(dark),
+        }
+    }
+
+    fn sigma(self) -> f32 {
+        let radius = match self {
+            Self::Thin(_) => 20.0,
+            Self::Action(false) => 40.0,
+            Self::Popup(_) | Self::Action(true) => 60.0,
+        };
+        radius * RADIUS_TO_SIGMA
+    }
+
+    fn uniforms(self) -> (bool, f32) {
+        match self {
+            Self::Thin(dark) => (dark, 0.0),
+            Self::Popup(dark) => (dark, 1.0),
+            Self::Action(dark) => (dark, 2.0),
+        }
+    }
+}
 // Four vec4f uniforms, in the order declared by BlurParams in blur.wgsl.
 type Params = [f32; 16];
 
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
-    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND))
+    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY))
 }
 
 // egui batches consecutive images with the same texture and clipping rectangle.
@@ -96,7 +131,7 @@ pub(super) struct Targets {
     layers: Vec<Layer>,
     size: [u32; 2],
     density: f32,
-    dark: bool,
+    material: GlassMaterial,
     passes: [(wgpu::BindGroup, TextureView); 2],
     id: TextureId,
 }
@@ -152,14 +187,14 @@ impl Blur {
         renderer: &mut Renderer,
         screen: &ScreenDescriptor,
         format: TextureFormat,
-        dark: bool,
+        material: GlassMaterial,
     ) -> &Targets {
         let size = screen.size_in_pixels;
         let density = screen.pixels_per_point;
         if self
             .targets
             .as_ref()
-            .is_some_and(|t| t.size != size || t.density != density || t.dark != dark)
+            .is_some_and(|t| t.size != size || t.density != density || t.material != material)
         {
             self.release(renderer);
         }
@@ -194,9 +229,11 @@ impl Blur {
                 .create_view(&Default::default());
             let bind = |view: &TextureView, axis: usize| {
                 let step = 1.0 / reduced[axis] as f32;
-                let sigma = GLASS_SIGMA * density / (size[axis] as f32 * step);
+                let sigma = material.sigma() * density / (size[axis] as f32 * step);
+                let (dark, preset) = material.uniforms();
                 let mut params = Params::default();
                 params[2..8].copy_from_slice(&[sigma, f32::from(dark), 0., 0., 1., 1.]);
+                params[8] = preset;
                 params[axis] = step;
                 let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("Glass kernel"),
@@ -215,7 +252,7 @@ impl Blur {
                 layers: Vec::new(),
                 size,
                 density,
-                dark,
+                material,
                 id,
                 passes: [(horizontal, intermediate), (vertical, glass)],
             }
@@ -231,11 +268,11 @@ impl Blur {
         renderer: &mut Renderer,
         jobs: &mut Vec<ClippedPrimitive>,
         config: Config,
+        overlay: GlassMaterial,
     ) -> Vec<Capture> {
         separate_regions(jobs);
         let t = self.targets.as_mut().expect("prepared blur targets");
-        let sigma = config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA * t.density;
-        let padding = (3.0 * sigma).ceil() as u32 + 1;
+        let (overlay_dark, overlay_preset) = overlay.uniforms();
         let mut captures = Vec::new();
         let mut glass = false;
         let mut count = 0;
@@ -252,8 +289,16 @@ impl Blur {
                 TEXTURE => 2.0,
                 PROGRESSIVE => 3.0,
                 FOREGROUND => 4.0,
+                OVERLAY => 5.0 + f32::from(overlay_dark),
                 _ => continue,
             };
+            let popup = mesh.texture_id == OVERLAY;
+            let sigma = if popup {
+                overlay.sigma()
+            } else {
+                config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
+            } * t.density;
+            let padding = (3.0 * sigma).ceil() as u32 + 1;
             let mut region = Rect::NOTHING;
             for vertex in &mesh.vertices {
                 region.extend_with(vertex.uv);
@@ -313,7 +358,11 @@ impl Blur {
                     region.top(),
                     region.right(),
                     region.bottom(),
-                    config.direction.min(3) as f32,
+                    if popup {
+                        overlay_preset
+                    } else {
+                        config.direction.min(3) as f32
+                    },
                     config.start,
                     config.end,
                     config.curve.clamp(0.05, 20.),
@@ -397,7 +446,7 @@ impl Blur {
         for (i, (bind, target)) in t.passes.iter().enumerate() {
             // Include the second pass's vertical taps and bilinear footprint.
             let padding = if i == 0 {
-                (3.0 * GLASS_SIGMA * scale.y).ceil() as u32
+                (3.0 * t.material.sigma() * scale.y).ceil() as u32
             } else {
                 0
             };

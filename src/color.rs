@@ -2,24 +2,99 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of basic/ColorPalette.kt and basic/ColorPicker.kt.
 
-//! Preset colors and an HSV editor. Both keep the selected color's opacity.
+//! Presets, a generated palette, and channel editors for the Miuix color spaces.
+//!
+//! ```
+//! use miuix::{ColorPalette, ColorPicker, color::ColorSpace};
+//! fn editor(ui: &mut egui::Ui, color: &mut egui::Color32) {
+//!     ui.add(ColorPicker::new(color).color_space(ColorSpace::OkLch));
+//!     ui.add(ColorPalette::grid(color).rows(7).hue_columns(12).show_preview(false));
+//! }
+//! ```
 
-use crate::{geometry::fill_squircle, motion::spring, theme::Palette};
+mod grid;
+mod sliders;
+
+pub use sliders::ColorSpace;
+
+use crate::{color_space::Hsv, geometry::fill_squircle, motion::spring, theme::Palette};
 use egui::{
     Color32, CursorIcon, EventFilter, Key, Mesh, PointerButton, Pos2, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, ecolor::Hsva, pos2, vec2,
+    Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
 
-/// Circular presets in a wrapping grid. The swatches contribute RGB only.
+/// Circular presets with [`Self::new`], or a continuous grid of tints and
+/// shades with [`Self::grid`]. Swatch selection preserves opacity.
 #[must_use = "add the palette to a Ui"]
 pub struct ColorPalette<'a> {
     selected: &'a mut Color32,
     colors: &'a [Color32],
+    grid: Option<grid::Grid>,
+    width: Option<f32>,
+    preview: bool,
+    alpha: bool,
 }
 
 impl<'a> ColorPalette<'a> {
     pub fn new(selected: &'a mut Color32, colors: &'a [Color32]) -> Self {
-        Self { selected, colors }
+        Self {
+            selected,
+            colors,
+            grid: None,
+            width: None,
+            preview: false,
+            alpha: false,
+        }
+    }
+
+    /// Generate the Miuix palette with 7 rows, 12 hues and a gray column.
+    /// The 26-point preview and alpha track are enabled by default.
+    pub fn grid(selected: &'a mut Color32) -> Self {
+        Self {
+            selected,
+            colors: &[],
+            grid: Some(grid::Grid::default()),
+            width: None,
+            preview: true,
+            alpha: true,
+        }
+    }
+
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// Number of tint and shade rows for the generated grid, clamped to 1–256.
+    pub fn rows(mut self, rows: usize) -> Self {
+        self.grid.get_or_insert_default().rows = rows.clamp(1, 256);
+        self
+    }
+
+    /// Number of hues, clamped to 1–360, excluding the optional grayscale column.
+    pub fn hue_columns(mut self, columns: usize) -> Self {
+        self.grid.get_or_insert_default().hues = columns.clamp(1, 360);
+        self
+    }
+
+    pub fn include_gray_column(mut self, enabled: bool) -> Self {
+        self.grid.get_or_insert_default().gray = enabled;
+        self
+    }
+
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.grid.get_or_insert_default().radius = radius.max(0.);
+        self
+    }
+
+    pub fn show_preview(mut self, enabled: bool) -> Self {
+        self.preview = enabled;
+        self
+    }
+
+    pub fn show_alpha(mut self, enabled: bool) -> Self {
+        self.alpha = enabled;
+        self
     }
 }
 
@@ -30,32 +105,48 @@ fn with_alpha(color: Color32, alpha: u8) -> Color32 {
 
 impl Widget for ColorPalette<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        if let Some(grid) = self.grid {
+            return grid.show(ui, self.selected, self.width, self.preview, self.alpha);
+        }
         if self.colors.is_empty() {
             return ui.allocate_response(Vec2::ZERO, Sense::hover());
         }
         const PITCH: f32 = 42.0;
         const SIZE: f32 = 32.0;
-        let columns =
-            (((ui.available_width() + PITCH - SIZE) / PITCH) as usize).clamp(1, self.colors.len());
+        let width = self.width.unwrap_or(ui.available_width());
+        let columns = (((width + PITCH - SIZE) / PITCH) as usize).clamp(1, self.colors.len());
         let rows = self.colors.len().div_ceil(columns);
-        let size = vec2((columns - 1) as f32, (rows - 1) as f32) * PITCH + Vec2::splat(SIZE);
+        let mut size = vec2((columns - 1) as f32, (rows - 1) as f32) * PITCH + Vec2::splat(SIZE);
+        if self.preview || self.alpha {
+            size.x = size.x.max(52.);
+            size.y += sliders::PITCH * (f32::from(self.preview) + f32::from(self.alpha));
+        }
         let (rect, mut response) = ui.allocate_exact_size(size, Sense::hover());
         let palette = Palette::of(ui);
         let old = *self.selected;
+        let start = rect.min + vec2(0., sliders::PITCH * f32::from(self.preview));
+        let memory = response.id.with("swatch_color");
+        let mut base = sliders::solid(ui, memory, old);
         let mut items = Vec::with_capacity(self.colors.len());
         for (i, &color) in self.colors.iter().enumerate() {
             let offset = vec2((i % columns) as f32, (i / columns) as f32) * PITCH;
-            let swatch = Rect::from_min_size(rect.min + offset, Vec2::splat(SIZE));
+            let swatch = Rect::from_min_size(start + offset, Vec2::splat(SIZE));
             let item = ui.interact(swatch, response.id.with(i), Sense::click());
             if item.clicked() {
-                *self.selected = with_alpha(color, old.a());
+                base = with_alpha(color, 255);
+                *self.selected = with_alpha(base, old.a());
             }
             items.push(item);
         }
         let selection = self
             .colors
             .iter()
-            .position(|&c| with_alpha(c, old.a()) == *self.selected);
+            .position(|&c| with_alpha(c, 255) == base)
+            .or_else(|| {
+                self.colors
+                    .iter()
+                    .position(|&c| old.a() > 0 && with_alpha(c, old.a()) == *self.selected)
+            });
         for (index, item) in items.into_iter().enumerate() {
             let color = with_alpha(self.colors[index], 255);
             let selected = selection == Some(index);
@@ -91,6 +182,14 @@ impl Widget for ColorPalette<'_> {
             }
             response |= item.on_hover_cursor(CursorIcon::PointingHand);
         }
+        ui.data_mut(|d| d.insert_temp(memory, base));
+        if self.alpha {
+            let id = response.id.with("alpha");
+            response |= sliders::alpha_slider(ui, id, sliders::bottom(rect), base, self.selected);
+        }
+        if self.preview {
+            sliders::preview(ui, rect, *self.selected);
+        }
         if old != *self.selected {
             response.mark_changed();
         }
@@ -98,17 +197,27 @@ impl Widget for ColorPalette<'_> {
     }
 }
 
-/// An sRGB saturation/value field and hue strip. Arrow keys move the focused cursor.
+/// By default, the compact HSV field and hue strip. [`Self::color_space`]
+/// switches to Miuix's channel sliders. Arrow keys move the focused cursor.
 /// Hue and saturation survive passing through gray or black, independently per picker.
 #[must_use = "add the color picker to a Ui"]
 pub struct ColorPicker<'a> {
     color: &'a mut Color32,
     width: Option<f32>,
+    space: Option<ColorSpace>,
+    preview: bool,
+    alpha: bool,
 }
 
 impl<'a> ColorPicker<'a> {
     pub fn new(color: &'a mut Color32) -> Self {
-        Self { color, width: None }
+        Self {
+            color,
+            width: None,
+            space: None,
+            preview: true,
+            alpha: true,
+        }
     }
 
     /// Override the available width. At least 52 points are reserved for the hue strip.
@@ -116,12 +225,32 @@ impl<'a> ColorPicker<'a> {
         self.width = Some(width);
         self
     }
+
+    /// Show a 26-point slider per channel, plus preview and alpha by default.
+    pub fn color_space(mut self, space: ColorSpace) -> Self {
+        self.space = Some(space);
+        self
+    }
+
+    /// Select the channel layout and toggle its color preview.
+    pub fn show_preview(mut self, enabled: bool) -> Self {
+        self.space.get_or_insert_default();
+        self.preview = enabled;
+        self
+    }
+
+    /// Select the channel layout and toggle its checkerboard alpha slider.
+    pub fn show_alpha(mut self, enabled: bool) -> Self {
+        self.space.get_or_insert_default();
+        self.alpha = enabled;
+        self
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Selection {
     rgb: Color32,
-    hsv: Hsva,
+    hsv: Hsv,
 }
 
 impl Selection {
@@ -131,9 +260,7 @@ impl Selection {
         {
             return saved;
         }
-        let [r, g, b, _] = color.to_srgba_unmultiplied();
-        // Use HSV over the sRGB channels, not the linear-light conversion of Hsva::from(Color32).
-        let mut hsv = Hsva::from_rgb([r, g, b].map(|x| f32::from(x) / 255.0));
+        let mut hsv = Hsv::from(color);
         if let Some(saved) = previous {
             if hsv.s == 0.0 {
                 hsv.h = saved.hsv.h;
@@ -146,11 +273,6 @@ impl Selection {
     }
 }
 
-fn rgb(hsv: Hsva) -> Color32 {
-    let [r, g, b] = hsv.to_rgb().map(|x| (x * 255.0).round() as u8);
-    Color32::from_rgb(r, g, b)
-}
-
 fn ring(ui: &Ui, center: Pos2) {
     ui.painter().circle_stroke(
         center,
@@ -161,7 +283,7 @@ fn ring(ui: &Ui, center: Pos2) {
         .circle_stroke(center, 7.0, Stroke::new(6.0_f32, Color32::WHITE));
 }
 
-fn edit(ui: &Ui, part: &Response, hsv: &mut Hsva, hue: bool) {
+fn edit(ui: &Ui, part: &Response, hsv: &mut Hsv, hue: bool) {
     if !part.enabled() {
         return;
     }
@@ -173,10 +295,10 @@ fn edit(ui: &Ui, part: &Response, hsv: &mut Hsva, hue: bool) {
         part.request_focus();
         let rect = part.rect;
         if hue {
-            hsv.h = ((point.x - rect.left() - 13.0) / (rect.width() - 26.0)).clamp(0.0, 1.0);
+            hsv.h = 360. * ((point.x - rect.left() - 13.0) / (rect.width() - 26.0)).clamp(0.0, 1.0);
         } else {
-            hsv.s = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-            hsv.v = ((rect.bottom() - point.y) / rect.height()).clamp(0.0, 1.0);
+            hsv.s = 100. * ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+            hsv.v = 100. * ((rect.bottom() - point.y) / rect.height()).clamp(0.0, 1.0);
         }
     }
     if part.has_focus() {
@@ -196,10 +318,10 @@ fn edit(ui: &Ui, part: &Response, hsv: &mut Hsva, hue: bool) {
             };
             let dx = delta(Key::ArrowRight, Key::ArrowLeft);
             if hue {
-                hsv.h = (hsv.h + dx).clamp(0.0, 1.0);
+                hsv.h = (hsv.h + dx * 360.).clamp(0.0, 360.);
             } else {
-                hsv.s = (hsv.s + dx).clamp(0.0, 1.0);
-                hsv.v = (hsv.v + delta(Key::ArrowUp, Key::ArrowDown)).clamp(0.0, 1.0);
+                hsv.s = (hsv.s + dx * 100.).clamp(0.0, 100.);
+                hsv.v = (hsv.v + delta(Key::ArrowUp, Key::ArrowDown) * 100.).clamp(0.0, 100.);
             }
         });
         ui.painter().rect_stroke(
@@ -225,7 +347,7 @@ fn field(ui: &Ui, rect: Rect, hue: f32) {
         let inset = radius - (radius * radius - dy * dy).sqrt();
         for col in 0..=COLS {
             let x = inset + (rect.width() - 2.0 * inset) * col as f32 / COLS as f32;
-            let color = rgb(Hsva::new(hue, x / rect.width(), 1.0 - y, 1.0));
+            let color = Hsv::new(hue, 100. * x / rect.width(), 100. * (1.0 - y)).to_color();
             mesh.colored_vertex(rect.min + vec2(x, rect.height() * y), color);
             if row > 0 && col > 0 {
                 let bottom = row * (COLS + 1) + col;
@@ -244,7 +366,7 @@ fn strip(ui: &Ui, rect: Rect) {
     for i in 0..=6 {
         let t = i as f32 / 6.0;
         let x = rect.left() + 13.0 + (rect.width() - 26.0) * t;
-        let color = rgb(Hsva::new(t, 1.0, 1.0, 1.0));
+        let color = Hsv::new(t * 360., 100., 100.).to_color();
         mesh.colored_vertex(pos2(x, rect.top()), color);
         mesh.colored_vertex(pos2(x, rect.bottom()), color);
         if i > 0 {
@@ -264,6 +386,9 @@ impl Widget for ColorPicker<'_> {
         } else {
             260.0
         };
+        if let Some(space) = self.space {
+            return sliders::show(ui, self.color, width, space, self.preview, self.alpha);
+        }
         let height = (width * 0.6).clamp(96.0, 180.0);
         let (rect, mut response) =
             ui.allocate_exact_size(vec2(width, height + 38.0), Sense::hover());
@@ -277,7 +402,7 @@ impl Widget for ColorPicker<'_> {
         edit(ui, &sv, &mut state.hsv, false);
         edit(ui, &hue, &mut state.hsv, true);
         if before != state.hsv {
-            state.rgb = with_alpha(rgb(state.hsv), self.color.a());
+            state.rgb = state.hsv.to_color();
             if state.rgb != *self.color {
                 *self.color = state.rgb;
                 response.mark_changed();
@@ -288,15 +413,18 @@ impl Widget for ColorPicker<'_> {
         sv.widget_info(|| {
             WidgetInfo::labeled(WidgetType::ColorButton, sv.enabled(), "Saturation / value")
         });
-        hue.widget_info(|| WidgetInfo::slider(hue.enabled(), f64::from(hsv.h) * 360.0, "Hue"));
+        hue.widget_info(|| WidgetInfo::slider(hue.enabled(), f64::from(hsv.h), "Hue"));
         if ui.is_rect_visible(rect) {
             field(ui, area, hsv.h);
             strip(ui, bar);
-            let center = area.min + vec2(width * hsv.s, height * (1.0 - hsv.v));
+            let center = area.min + vec2(width * hsv.s / 100., height * (1.0 - hsv.v / 100.));
             ring(ui, area.shrink(11.0).clamp(center));
             ring(
                 ui,
-                pos2(bar.left() + 13.0 + (width - 26.0) * hsv.h, bar.center().y),
+                pos2(
+                    bar.left() + 13.0 + (width - 26.0) * hsv.h / 360.,
+                    bar.center().y,
+                ),
             );
         }
         response |= sv.on_hover_cursor(CursorIcon::Crosshair);
@@ -378,5 +506,254 @@ mod tests {
         let pos = draw(None).rect.center();
         assert!(!draw(Some(pos)).changed());
         assert_eq!(color, Color32::RED);
+    }
+
+    #[test]
+    fn channel_layouts_do_not_emit_on_repaint_or_external_sync() {
+        let ctx = Context::default();
+        for color in [
+            Color32::BLUE,
+            Color32::from_rgba_unmultiplied(14, 93, 207, 83),
+            Color32::BLACK,
+            Color32::TRANSPARENT,
+        ] {
+            let mut edited = color;
+            for space in ColorSpace::ALL {
+                for _ in 0..3 {
+                    let r = frame(&ctx, None, |ui| {
+                        ui.add(ColorPicker::new(&mut edited).color_space(space).width(266.))
+                    });
+                    assert_eq!(r.rect.size(), vec2(266., 178.));
+                    assert!(!r.changed());
+                    assert_eq!(edited, color);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_picks_are_idempotent_and_preserve_alpha() {
+        use crate::color_space::{OkHsv, OkLab, OkLch};
+        for (space, start, offset, expected) in [
+            (
+                ColorSpace::Hsv,
+                Color32::RED,
+                vec2(93., 13.),
+                Hsv::new(120., 100., 100.).to_color(),
+            ),
+            (
+                ColorSpace::OkHsv,
+                Color32::BLUE,
+                vec2(93., 13.),
+                OkHsv::new(120., 100., 100.).to_color(),
+            ),
+            (
+                ColorSpace::OkLab,
+                Color32::BLACK,
+                vec2(133., 13.),
+                OkLab::new(50., 0., 0.).to_color(),
+            ),
+            (
+                ColorSpace::OkLch,
+                Color32::BLACK,
+                vec2(133., 51.),
+                OkLch::new(50., 0., 0.).to_color(),
+            ),
+        ] {
+            let ctx = Context::default();
+            let mut value = with_alpha(start, 197);
+            let mut draw = |pos| {
+                frame(&ctx, pos, |ui| {
+                    ui.style_mut().animation_time = 0.;
+                    ui.add(
+                        ColorPicker::new(&mut value)
+                            .width(266.)
+                            .color_space(space)
+                            .show_preview(false),
+                    )
+                })
+            };
+            let target = draw(None).rect.min + offset;
+            assert!(draw(Some(target)).changed(), "{space:?}");
+            assert!(!draw(Some(target)).changed());
+            assert!(!draw(Some(target + vec2(6., 0.))).changed());
+            assert!(!draw(None).changed());
+            assert_eq!(value, with_alpha(expected, 197), "{space:?}");
+        }
+    }
+
+    #[test]
+    fn zero_alpha_keeps_straight_rgb_across_color_space_changes() {
+        let ctx = Context::default();
+        let original = Color32::from_rgb(33, 62, 220);
+        let mut value = original;
+        let mut draw = |space, pos| {
+            let response = frame(&ctx, pos, |ui| {
+                ui.add(ColorPicker::new(&mut value).width(266.).color_space(space))
+            });
+            (value, response)
+        };
+        let bottom = draw(ColorSpace::Hsv, None).1.rect.left_bottom();
+        let clear = bottom + vec2(13., -13.);
+        let opaque = bottom + vec2(253., -13.);
+        assert_eq!(draw(ColorSpace::Hsv, Some(clear)).0, Color32::TRANSPARENT);
+        assert!(!draw(ColorSpace::OkLch, None).1.changed());
+        assert_eq!(draw(ColorSpace::OkLch, Some(opaque)).0, original);
+    }
+
+    #[test]
+    fn generated_palette_drags_and_keeps_selection_when_transparent() {
+        let ctx = Context::default();
+        let mut color = Color32::from_black_alpha(122);
+        let mut draw = |events| {
+            let mut changed = false;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let r = ui.add(
+                                ColorPalette::grid(&mut color)
+                                    .width(260.)
+                                    .show_preview(false),
+                            );
+                            assert_eq!(r.rect.size(), vec2(260., 178.));
+                            changed |= r.changed();
+                        });
+                },
+            );
+            (color, changed)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let start = pos2(10., 70.);
+        let end = pos2(90., 70.);
+        let red = Color32::from_rgb(187, 0, 0);
+        let green = Color32::from_rgb(0, 187, 0);
+        draw(vec![]);
+        assert_eq!(
+            draw(vec![Event::PointerMoved(start), button(start, true)]),
+            (with_alpha(red, 122), true)
+        );
+        assert_eq!(
+            draw(vec![Event::PointerMoved(end)]),
+            (with_alpha(green, 122), true)
+        );
+        assert_eq!(
+            draw(vec![button(end, false)]),
+            (with_alpha(green, 122), false)
+        );
+        let click = |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ]
+        };
+        assert_eq!(draw(click(pos2(13., 165.))), (Color32::TRANSPARENT, true));
+        assert_eq!(draw(click(start)), (Color32::TRANSPARENT, false));
+        assert_eq!(draw(click(pos2(247., 165.))), (red, true));
+        assert_eq!(draw(click(start)), (red, false));
+    }
+
+    #[test]
+    fn disabled_channels_and_generated_palette_are_read_only() {
+        for grid in [false, true] {
+            let ctx = Context::default();
+            let mut color = Color32::BLUE;
+            let mut draw = |pos| {
+                frame(&ctx, pos, |ui| {
+                    if grid {
+                        ui.add_enabled(false, ColorPalette::grid(&mut color).width(260.))
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            ColorPicker::new(&mut color)
+                                .width(260.)
+                                .color_space(ColorSpace::OkLab),
+                        )
+                    }
+                })
+            };
+            let rect = draw(None).rect;
+            for y in [51., 89., rect.height() - 13.] {
+                assert!(!draw(Some(rect.min + vec2(45., y))).changed());
+            }
+            assert_eq!(color, Color32::BLUE);
+        }
+    }
+
+    #[test]
+    fn hue_and_saturation_set_while_black_survive_keyboard_and_drag_edits() {
+        let ctx = Context::default();
+        let mut color = Color32::from_black_alpha(132);
+        let mut draw = |events| {
+            let mut changed = false;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let r = ui.add(
+                                ColorPicker::new(&mut color)
+                                    .color_space(ColorSpace::Hsv)
+                                    .show_preview(false)
+                                    .show_alpha(false)
+                                    .width(266.),
+                            );
+                            assert_eq!(r.rect.height(), 102.);
+                            changed |= r.changed();
+                        });
+                },
+            );
+            (color, changed)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let click = |pos| {
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ]
+        };
+        draw(vec![]);
+        assert!(!draw(click(pos2(93., 13.))).1);
+        assert!(!draw(click(pos2(253., 51.))).1);
+        let black = pos2(13., 89.);
+        assert!(!draw(click(black)).1);
+        let end = Event::Key {
+            key: Key::End,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let green = Color32::from_rgba_unmultiplied(0, 255, 0, 132);
+        assert_eq!(draw(vec![end]), (green, true));
+        let full = pos2(253., 89.);
+        draw(vec![Event::PointerMoved(full), button(full, true)]);
+        assert_eq!(
+            draw(vec![Event::PointerMoved(black)]),
+            (Color32::from_black_alpha(132), true)
+        );
+        assert!(!draw(vec![button(black, false)]).1);
+        assert_eq!(draw(click(full)), (green, true));
     }
 }

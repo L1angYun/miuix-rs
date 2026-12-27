@@ -8,8 +8,10 @@ use egui::{
     RectAlign, Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use miuix::{
-    Button, Card, ColorPalette, Dialog, Palette, Preference, Slider, SmallTitle, Switch, TextField,
+    Button, Card, ColorPalette, Dialog, GlassCard, Palette, Preference, Slider, SmallTitle, Switch,
+    TextField,
     geometry::{fill_squircle, squircle_points, squircle_shape},
+    typography::TextStyle,
 };
 
 pub struct Settings {
@@ -38,8 +40,9 @@ pub struct Settings {
     applied_scale: f32,
     scale_input: Option<String>,
     license: Option<bool>,
-    swipe_back: bool,
+    pub swipe_back: bool,
     swipe_origin: Option<egui::Pos2>,
+    about_started: Option<f64>,
 }
 
 impl Settings {
@@ -72,6 +75,7 @@ impl Settings {
             license: None,
             swipe_back: false,
             swipe_origin: None,
+            about_started: None,
         }
     }
 
@@ -84,6 +88,9 @@ impl Settings {
     }
 
     pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+        if self.sub != 2 {
+            self.about_started = None;
+        }
         let previous = self.sub;
         let message = ui
             .push_id(("settings", self.sub), |ui| {
@@ -148,13 +155,21 @@ impl Settings {
                     &mut self.glass_top,
                 );
             }
-            toggle(ui, "Show NavigationBar", &mut self.nav);
+            toggle(
+                ui,
+                if self.wide {
+                    "Show NavigationRail"
+                } else {
+                    "Show NavigationBar"
+                },
+                &mut self.nav,
+            );
             if self.nav {
                 toggle(ui, "Show Navigation Badge", &mut self.badges);
                 if self.wide {
                     choice(
                         ui,
-                        "NavigationRail Style",
+                        "Sidebar Style",
                         ["Original", "Glass"],
                         &mut self.glass_rail,
                     );
@@ -184,9 +199,13 @@ impl Settings {
     fn theme(&mut self, ui: &mut Ui) -> Option<String> {
         let mut message = None;
         let width = ((ui.available_width() - 28.) * 0.5).max(1.);
-        let height = width.min(224.);
+        let height = if self.wide {
+            (width - 12.) * 0.5 + 12.
+        } else {
+            width
+        };
         // The top bar reserves an extra subtitle line on the root Settings page.
-        ui.add_space(-14.5);
+        ui.add_space(-14.8);
         let (area, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), height + 43.), Sense::hover());
         for (idx, name) in ["Light Mode", "Dark Mode"].iter().enumerate() {
@@ -359,64 +378,105 @@ impl Settings {
         } else {
             C::from_rgba_unmultiplied(40, 90, 188, 153)
         };
-        let unit = area.size() / 680.;
+        let width = if self.wide {
+            area.width() * 0.7
+        } else {
+            area.width()
+        };
+        let inset = (area.width() - width) * 0.5;
+        let unit = vec2(width, area.height()) / 680.;
         let draw = |x, y, w, h, r, c| {
-            let bounds = Rect::from_min_size(area.min + vec2(x, y) * unit, vec2(w, h) * unit);
+            let bounds = Rect::from_min_size(
+                area.min + vec2(inset, 0.) + vec2(x, y) * unit,
+                vec2(w, h) * unit,
+            );
             fill_squircle(painter, bounds, corners(r * unit.min_elem()), c);
         };
-        for y in [148., 356.] {
+        for (i, y) in [148., 356.].into_iter().enumerate() {
+            let (panel, line) = if let Some(accent) = self.accent {
+                let scheme = if dark { Palette::DARK } else { Palette::LIGHT };
+                let tint = if i == 0 { 0.32 } else { 0.06 };
+                (
+                    scheme.surface.lerp_to_gamma(accent, tint),
+                    scheme.on_surface.gamma_multiply(0.75),
+                )
+            } else {
+                (panel, line)
+            };
             draw(48., y, 584., 176., 44., panel);
             draw(112., y + 52., 460., 24., 12., line);
             draw(112., y + 100., 312., 24., 12., line);
         }
-        painter.text(
-            rect.center_bottom() + vec2(0., 16.5),
-            Align2::CENTER_CENTER,
-            name,
-            FontId::proportional(14.),
-            if selected {
-                p.primary
-            } else {
-                p.on_surface.gamma_multiply(0.8)
-            },
+        let color = if selected {
+            p.primary
+        } else {
+            p.on_surface.gamma_multiply(0.8)
+        };
+        let label = settings_text(ui, name, 14., color, width);
+        painter.galley(
+            rect.center_bottom() + vec2(0., 16.) - label.size() * 0.5,
+            label,
+            color,
         );
     }
 
     fn about(&mut self, ui: &mut Ui) -> Option<String> {
         let p = Palette::of(ui);
         let mut message = None;
-        about_background(ui, p.dark);
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 485.5), Sense::hover());
-        let origin = header.center_top();
-        let painter = ui.painter();
-        let logo = Rect::from_center_size(origin + vec2(0., 239.), Vec2::splat(88.));
-        fill_squircle(painter, logo, 24., C::WHITE);
-        brand(painter, logo.center());
-        let ink = if p.dark { rgb(0x527ce3) } else { rgb(0x8752a1) };
-        let title = origin + vec2(0., 316.);
-        let size = 35.0_f32.min(header.width() / 8.);
-        for x in [0., 1. / painter.pixels_per_point()] {
-            painter.text(
-                title + vec2(x, 0.),
-                Align2::CENTER_CENTER,
-                "Miuix for Rust",
-                FontId::proportional(size),
-                ink,
-            );
+        let now = ui.input(|i| i.time);
+        let elapsed = (now - *self.about_started.get_or_insert(now)) as f32;
+        let top = ui.ctx().screen_rect().top();
+        let progress = ((top - header.top()) / (header.height() - 100.)).clamp(0., 1.);
+        about_background(ui, p.dark, elapsed, progress);
+        let origin = pos2(header.center().x, top);
+        let stage = |start: f32| ((progress - start) / 0.15).clamp(0., 1.);
+        let layer = |fade: f32| {
+            let mut painter = ui.painter().clone();
+            painter.multiply_opacity(1. - fade);
+            painter
+        };
+        let logo_scale = 1. - 0.05 * stage(0.35);
+        let painter = layer(stage(0.35));
+        let logo = Rect::from_center_size(origin + vec2(0., 239.2), Vec2::splat(88. * logo_scale));
+        fill_squircle(&painter, logo, 24. * logo_scale, C::WHITE);
+        brand(&painter, logo.center(), logo_scale);
+        let size = 35.0_f32.min(header.width() / 7.8) * (1. - 0.05 * stage(0.20));
+        let painter = layer(stage(0.20));
+        let style = TextStyle::new(size).bold();
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            "Miuix for Rust".to_owned(),
+            style.font_id(ui),
+            C::WHITE,
+        );
+        job.sections[0].format.extra_letter_spacing = -size * 0.035;
+        let mut title = painter.layout_job(job);
+        let width = title.size().x.max(1.);
+        let colors = if p.dark {
+            [rgb(0x5674bc), rgb(0x4875ea), rgb(0x6081e9)]
+        } else {
+            [rgb(0x7e49a3), rgb(0x89539f), rgb(0x935f93)]
+        };
+        // Tint the actual glyph vertices so the ink follows the backdrop gradient.
+        for row in &mut std::sync::Arc::make_mut(&mut title).rows {
+            let row = std::sync::Arc::make_mut(&mut row.row);
+            for vertex in &mut row.visuals.mesh.vertices {
+                let t = (2. * vertex.pos.x / width).clamp(0., 2.);
+                let i = usize::from(t >= 1.);
+                vertex.color = colors[i].lerp_to_gamma(colors[i + 1], t - i as f32);
+            }
         }
+        let at = origin + vec2(0., 315.5) - title.size() * 0.5;
+        painter.galley(at, title, colors[1]);
+        let painter = layer(stage(0.05));
         painter.text(
             origin + vec2(0., 350.),
             Align2::CENTER_CENTER,
             concat!("v", env!("CARGO_PKG_VERSION")),
-            FontId::proportional(14.),
-            p.on_surface.gamma_multiply(0.58),
+            FontId::proportional(14. * (1. - 0.05 * stage(0.05))),
+            p.on_surface.gamma_multiply(if p.dark { 0.5 } else { 0.6 }),
         );
-        let tint = if p.dark {
-            C::from_white_alpha(18)
-        } else {
-            C::from_white_alpha(145)
-        };
-        panel(ui, tint, 20., |ui| {
+        glass_group(ui, |ui| {
             for (title, site, url) in [
                 (
                     "View Source",
@@ -434,7 +494,7 @@ impl Settings {
                 }
             }
         });
-        panel(ui, tint, 20., |ui| {
+        glass_group(ui, |ui| {
             if arrow(ui, "License", "GPL-3.0-only", None).clicked() {
                 self.license = Some(false);
             }
@@ -512,16 +572,104 @@ fn panel(ui: &mut Ui, color: C, radius: f32, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(12.);
 }
 
+fn glass_group(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .inner_margin(Margin::symmetric(12, 0))
+        .show(ui, |ui| {
+            GlassCard::new().padding(0).show(ui, rows);
+        });
+    ui.add_space(12.);
+}
+
+fn settings_text(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    ink: C,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let family = egui::FontFamily::Name("Miuix Subtitle".into());
+    let demi = ui.fonts(|fonts| fonts.families().contains(&family));
+    let font = if demi {
+        FontId::new(size, family)
+    } else {
+        FontId::proportional(size)
+    };
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+    job.sections[0].format.extra_letter_spacing = if demi { -0.023 * size } else { -0.16 };
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    ui.painter().layout_job(job)
+}
+
+// Settings uses a medium-weight title and a taller hit area for switch rows.
+// Lay out the trailing control first so long titles can elide without touching it.
+fn setting_row<R>(
+    ui: &mut Ui,
+    title: &str,
+    height: f32,
+    trailing: impl FnOnce(&mut Ui) -> R,
+) -> (Response, R) {
+    let scale = ui.pixels_per_point();
+    let height = (height * scale).round() / scale;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    let p = Palette::of(ui);
+    let active = response.enabled();
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, title));
+    let row = rect.shrink2(vec2(16.5_f32.min(rect.width() * 0.2), 0.));
+    if active && (response.hovered() || response.has_focus()) {
+        let strength = if response.is_pointer_button_down_on() {
+            0.14
+        } else {
+            0.06
+        };
+        fill_squircle(
+            ui.painter(),
+            rect,
+            16.,
+            p.on_surface.gamma_multiply(strength),
+        );
+    }
+    let mut end = row;
+    end.min.x += row.width() * 0.4;
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(end)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    child.shrink_clip_rect(end);
+    let inner = trailing(&mut child);
+    let color = if active {
+        p.on_surface
+    } else {
+        p.disabled_text
+    };
+    let text = settings_text(
+        ui,
+        title,
+        17.,
+        color,
+        child.min_rect().left() - row.left() - 8.,
+    );
+    let truncated = text.elided;
+    ui.painter().galley(
+        row.left_center() - vec2(0.5, text.size().y * 0.5 + 0.85),
+        text,
+        color,
+    );
+    let mut response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if truncated {
+        response = response.on_hover_text(title);
+    }
+    (response, inner)
+}
+
 fn toggle(ui: &mut Ui, title: &str, state: &mut bool) -> bool {
     let old = *state;
-    ui.add_space(2.25);
-    let item = Preference::new(title)
-        .clickable()
-        .show(ui, |ui| ui.add(Switch::new(state)));
-    if item.response.clicked() && !item.inner.changed() {
+    let (row, control) = setting_row(ui, title, 60.5, |ui| ui.add(Switch::new(state)));
+    if row.clicked() && !control.changed() {
         *state = !*state;
     }
-    ui.add_space(2.25);
     if old != *state {
         ui.ctx().request_repaint();
     }
@@ -529,11 +677,15 @@ fn toggle(ui: &mut Ui, title: &str, state: &mut bool) -> bool {
 }
 
 fn arrow(ui: &mut Ui, title: &str, value: &str, summary: Option<&str>) -> Response {
-    let mut pref = Preference::new(title).clickable();
     if let Some(text) = summary {
-        pref = pref.summary(text);
+        Preference::new(title)
+            .summary(text)
+            .clickable()
+            .show(ui, |ui| trailing(ui, value, false))
+            .response
+    } else {
+        setting_row(ui, title, 56.5, |ui| trailing(ui, value, false)).0
     }
-    pref.show(ui, |ui| trailing(ui, value, false)).response
 }
 
 fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
@@ -542,9 +694,9 @@ fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
     } else {
         C::from_black_alpha(102)
     };
-    let text = ui
-        .painter()
-        .layout_no_wrap(value.to_owned(), FontId::proportional(14.), color);
+    let mut job = TextStyle::new(14.).layout_job(ui, value, color, f32::INFINITY);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((ui.available_width() - 18.).max(1.));
+    let text = ui.painter().layout_job(job);
     let (r, _) = ui.allocate_exact_size(
         vec2(
             text.size().x + if value.is_empty() { 10. } else { 18. },
@@ -552,17 +704,21 @@ fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
         ),
         Sense::hover(),
     );
-    ui.painter()
-        .galley(r.left_center() - vec2(0., text.size().y * 0.5), text, color);
+    let shift = TextStyle::new(14.).top_offset(ui);
+    ui.painter().galley(
+        r.left_center() - vec2(0., text.size().y * 0.5 - shift),
+        text,
+        color,
+    );
     let stroke = Stroke::new(1.45_f32, color);
     let center = r.right_center() - vec2(5., 0.);
     if dropdown {
         for dir in [-1., 1.] {
             ui.painter().add(Shape::line(
                 vec![
-                    center + vec2(-4., 3.5 * dir),
-                    center + vec2(0., 7.5 * dir),
-                    center + vec2(4., 3.5 * dir),
+                    center + vec2(-4.4, 3.5 * dir),
+                    center + vec2(0., 7.9 * dir),
+                    center + vec2(4.4, 3.5 * dir),
                 ],
                 stroke,
             ));
@@ -581,10 +737,10 @@ fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
 
 fn choice(ui: &mut Ui, title: &str, labels: [&str; 2], selected: &mut bool) {
     let p = Palette::of(ui);
-    let row = Preference::new(title)
-        .clickable()
-        .show(ui, |ui| trailing(ui, labels[usize::from(*selected)], true))
-        .response;
+    let row = setting_row(ui, title, 56.5, |ui| {
+        trailing(ui, labels[usize::from(*selected)], true)
+    })
+    .0;
     let frame = Frame::popup(ui.style())
         .corner_radius(16)
         .fill(p.surface)
@@ -641,70 +797,141 @@ fn gradient(painter: &Painter, rect: Rect, radius: f32, top: C, bottom: C) {
     painter.add(mesh);
 }
 
-// The sample's launcher mark consists of three nested, rounded hexagons.
-fn brand(painter: &Painter, center: egui::Pos2) {
-    for (radius, color) in [
-        (27., rgb(0x2e6ee0)),
-        (16.5, rgb(0x2d5098)),
-        (11., rgb(0xe9f3ff)),
+// Vector approximation of the 74 dp launcher mark in the 88 dp logo tile.
+// The two upper facets are lit from above, the base from its outer edges.
+fn brand(painter: &Painter, center: egui::Pos2, scale: f32) {
+    for (radius, middle, edge, top, bottom) in [
+        (27.5, 0x326fe0, 0x2d61de, 0x36a5fe, 0x215cc7),
+        (16.6, 0x2e529a, 0x2d5096, 0x2a4990, 0x2e529a),
+        (11.1, 0xe8f3ff, 0xe8f3ff, 0xe8f3ff, 0xe8f3ff),
     ] {
+        let radius = radius * scale;
         let vertex = |i: f32| {
-            center
+            egui::Pos2::ZERO
                 + Vec2::angled(i * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_2)
                     * radius
         };
-        let mut points = Vec::new();
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(center, rgb(middle));
         for i in 0..6 {
             let corner = vertex(i as f32);
-            let start = corner.lerp(vertex(i as f32 - 1.), 0.16);
-            let end = corner.lerp(vertex(i as f32 + 1.), 0.16);
-            for j in 0..=6 {
-                let t = j as f32 / 6.;
-                points.push(start.lerp(corner, t).lerp(corner.lerp(end, t), t));
+            let start = corner.lerp(vertex(i as f32 - 1.), 0.14);
+            let end = corner.lerp(vertex(i as f32 + 1.), 0.14);
+            for j in 0..=8 {
+                let t = j as f32 / 8.;
+                let v = start.lerp(corner, t).lerp(corner.lerp(end, t), t);
+                let color = if radius > 20. && v.y > 0. {
+                    rgb(0x347eff).lerp_to_gamma(rgb(bottom), (v.y / radius * 2. - 1.).clamp(0., 1.))
+                } else {
+                    rgb(edge)
+                        .lerp_to_gamma(rgb(top), (1. - v.x.abs() / (radius * 0.82)).clamp(0., 1.))
+                };
+                mesh.colored_vertex(center + v.to_vec2(), color);
             }
         }
-        painter.add(Shape::convex_polygon(points, color, Stroke::NONE));
+        let n = mesh.vertices.len() as u32 - 1;
+        for i in 0..n {
+            mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
+        }
+        painter.add(mesh);
     }
 }
 
-fn about_background(ui: &Ui, dark: bool) {
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn field_noise(at: Vec2) -> f32 {
+    let hash = |x: f32, y: f32| {
+        let p = (x * 0.13).rem_euclid(1.);
+        let q = (y * 0.13).rem_euclid(1.);
+        let v = p * (q + 3.333) + q * (p + 3.333) + p * (p + 3.333);
+        ((p + q + 2. * v) * (p + v)).rem_euclid(1.)
+    };
+    let x = at.x.floor();
+    let y = at.y.floor();
+    let u = smooth(at.x - x);
+    let v = smooth(at.y - y);
+    let row = |y| hash(x, y) * (1. - u) + hash(x + 1., y) * u;
+    smooth(row(y) * (1. - v) + row(y + 1.) * v)
+}
+
+// Sample the four moving control points from BgEffectPainter and OS3BgFrag
+// on a coarse mesh. This keeps the same field on both native GPU backends.
+fn about_background(ui: &Ui, dark: bool, elapsed: f32, progress: f32) {
     let screen = ui.ctx().screen_rect();
-    let stops = if dark {
+    let mut bounds = screen;
+    bounds.min.x = ui.max_rect().left();
+    bounds.max.x = ui.max_rect().right();
+    if !bounds.is_positive() || progress >= 1. {
+        return;
+    }
+
+    let moving = ui.style().animation_time > 0.;
+    let time = if dark { 0.93 } else { 3.31 } + if moving { elapsed } else { 0. };
+    if moving {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
+    let colors: [[f32; 4]; 4] = if dark {
         [
-            [0x08122c, 0x0a226a, 0x1c2156],
-            [0x071431, 0x041a61, 0x1b1f56],
-            [0x010817, 0x041542, 0x101950],
+            [0.07, 0.15, 0.79, 0.5],
+            [0.62, 0.21, 0.67, 0.5],
+            [0.06, 0.25, 0.84, 0.5],
+            [0., 0.20, 0.78, 0.5],
         ]
     } else {
         [
-            [0xdde5ff, 0xf3ebff, 0xfff5f9],
-            [0xf9d9f1, 0xf4dff6, 0xdce5ff],
-            [0xffdae8, 0xedd7ee, 0xb9d8ff],
+            [0.58, 0.74, 1., 1.],
+            [1., 0.90, 0.93, 1.],
+            [0.74, 0.76, 1., 1.],
+            [0.97, 0.77, 0.84, 1.],
         ]
     };
+    let offset = if dark { 0.4 } else { 0.2 };
+    let points = [(0.8, 0.2), (0.8, 0.9), (0.2, 0.9), (0.2, 0.2)].map(|(x, y)| {
+        let x = x + (time + y).sin() * offset;
+        vec2(x, y + (time + x).cos() * offset)
+    });
+    let h = (bounds.width() / bounds.height()).max(0.8);
     let mut mesh = Mesh::default();
-    for i in 0..=20 {
-        for j in 0..=20 {
-            let u = j as f32 / 20.;
-            let v = i as f32 / 20.;
-            let x = (j >= 10) as usize;
-            let y = (i >= 10) as usize;
-            let row =
-                |k: usize| rgb(stops[k][x]).lerp_to_gamma(rgb(stops[k][x + 1]), 2. * u - x as f32);
-            let color = row(y).lerp_to_gamma(row(y + 1), 2. * v - y as f32);
+    const NX: u32 = 32;
+    const NY: u32 = 48;
+    for i in 0..=NY {
+        for j in 0..=NX {
+            let uv = vec2(j as f32 / NX as f32, i as f32 / NY as f32);
+            let at = vec2(uv.x, 0.5 + (0.4 - uv.y) / h);
+            let noise = field_noise(vec2(uv.x, 1. - uv.y) * 1.5 - Vec2::splat(time));
+            let mut rgb = [0_f32; 3];
+            let mut alpha = 0.;
+            for (point, c) in points.iter().zip(colors) {
+                let t = smooth(1. - (at - *point).length());
+                for (channel, value) in rgb.iter_mut().zip(c) {
+                    *channel += (value * c[3] - *channel) * t;
+                }
+                alpha += (c[3] - alpha) * t;
+            }
+            // Desaturating HSV at fixed value is a mix with the largest channel.
+            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+            let saturation = if dark { 0.17 } else { 0.20 };
+            let light = if dark { 0. } else { 0.1 };
+            let [r, g, b] = rgb.map(|v| {
+                let color = v + noise * ((peak - v) * saturation + light * alpha);
+                (255. * color.min(alpha) * (1. - progress)).round() as u8
+            });
+            let a = (255. * alpha * (1. - progress)).round() as u8;
             mesh.colored_vertex(
-                pos2(
-                    screen.left() + u * screen.width(),
-                    screen.top() + v * screen.height(),
-                ),
-                color,
+                bounds.min + uv * bounds.size(),
+                C::from_rgba_premultiplied(r, g, b, a),
             );
             if i > 0 && j > 0 {
-                let n = (21 * i + j) as u32;
-                mesh.add_triangle(n - 22, n - 1, n);
-                mesh.add_triangle(n - 22, n, n - 21);
+                let n = (NX + 1) * i + j;
+                mesh.add_triangle(n - NX - 2, n - 1, n);
+                mesh.add_triangle(n - NX - 2, n, n - NX - 1);
             }
         }
     }
-    ui.ctx().layer_painter(ui.layer_id()).add(mesh);
+    ui.painter_at(bounds).add(mesh);
 }

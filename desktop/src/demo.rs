@@ -27,10 +27,11 @@ pub struct Demo {
     options: Options,
     pub routes: crate::routes::Routes,
     message: Option<Snackbar>,
-    touch: Option<Pos2>,
+    pager: miuix::PagerState,
     fps: f32,
     last_time: f64,
     expanded: bool,
+    expand_by_default: Option<bool>,
 }
 impl Demo {
     pub fn new(page: usize, dark: bool, readme: bool) -> Self {
@@ -45,10 +46,11 @@ impl Demo {
             options: Options::default(),
             routes: Default::default(),
             message: None,
-            touch: None,
+            pager: miuix::PagerState::new(page.min(4)),
             fps: 0.,
             last_time: 0.,
-            expanded: true,
+            expanded: false,
+            expand_by_default: None,
         }
     }
     pub fn show(&mut self, ctx: &Context) {
@@ -63,6 +65,7 @@ impl Demo {
             p = p.accent(accent);
         }
         p.apply(ctx);
+        self.routes.swipe_back = s.swipe_back;
         if self.routes.show(ctx, p) {
             return;
         }
@@ -72,6 +75,11 @@ impl Demo {
         let screen = ctx.screen_rect();
         let wide = screen.width() >= 840.
             || (screen.width() >= 600. && screen.height() < 1.2 * screen.width());
+        let initial_expansion = screen.width() >= 1200.;
+        if self.expand_by_default != Some(initial_expansion) {
+            self.expanded = initial_expansion;
+            self.expand_by_default = Some(initial_expansion);
+        }
         let before = (self.page, s.sub, s.dark, s.accent);
         s.wide = wide;
         let glass_rail = wide && s.nav && s.glass_rail;
@@ -113,121 +121,6 @@ impl Demo {
                     0.
                 };
                 let top = s.top || s.sub != 0;
-                let title = match s.sub {
-                    1 => "Theme Settings",
-                    2 => "About",
-                    _ => LABELS[self.page],
-                };
-                let header = if !top || s.sub == 2 {
-                    0.
-                } else if self.page == 4 {
-                    128.6 + inset
-                } else {
-                    92. + inset
-                };
-                let mut scroll = egui::ScrollArea::vertical()
-                    .id_salt(("content", self.page, s.sub))
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(bounds.width());
-                        let y = ui.cursor().top();
-                        if header > 0. {
-                            ui.add_space(header);
-                            ui.painter().text(
-                                pos2(bounds.left() + 25.5, y + inset + 72.6),
-                                Align2::LEFT_CENTER,
-                                title,
-                                FontId::proportional(31.6),
-                                p.on_background,
-                            );
-                            if self.page == 4 && s.sub == 0 {
-                                ui.painter().text(
-                                    pos2(bounds.left() + 26., y + inset + 99.),
-                                    Align2::LEFT_CENTER,
-                                    concat!("v", env!("CARGO_PKG_VERSION")),
-                                    FontId::proportional(14.),
-                                    p.foreground_variant,
-                                );
-                            }
-                        } else if s.sub != 2 {
-                            ui.add_space(inset + 12.);
-                        }
-                        let message = match self.page {
-                            0 => self.home.show(ui, &mut self.routes),
-                            1..=3 => self.catalog.show(ui, self.page),
-                            _ => s.show(ui),
-                        };
-                        if let Some(text) = message {
-                            self.message = Some(Snackbar::new(text));
-                        }
-                        if s.sub != 2 {
-                            ui.add_space(if bar { 104. } else { 16. });
-                        }
-                    });
-                miuix::VerticalScrollBar::new()
-                    .id_salt(("track", self.page, s.sub))
-                    .track_padding(egui::Margin {
-                        top: if top { 56 } else { 0 },
-                        bottom: if bar { 78 } else { 0 },
-                        ..Default::default()
-                    })
-                    .attach(ui, &mut scroll);
-                if top {
-                    let y = bounds.top() + inset + 28.;
-                    let collapsed = scroll.state.offset.y > 41. && s.sub != 2;
-                    if collapsed {
-                        let r = Rect::from_min_max(bounds.min, pos2(bounds.right(), y + 28.));
-                        if s.glass_top && s.blur {
-                            let uv = Rect::from_min_max(
-                                pos2((r.min.x - screen.min.x) / screen.width(), 0.),
-                                pos2(1., (r.max.y - screen.min.y) / screen.height()),
-                            );
-                            ui.painter().image(BACKDROP, r, uv, Color32::WHITE);
-                        } else {
-                            ui.painter().rect_filled(r, 0., p.page_surface);
-                        }
-                        ui.painter().text(
-                            pos2(bounds.center().x, y),
-                            Align2::CENTER_CENTER,
-                            title,
-                            FontId::proportional(20.),
-                            p.on_background,
-                        );
-                    }
-                    if s.sub != 0 {
-                        if action(
-                            ui,
-                            Symbol::Back,
-                            pos2(bounds.left() + 34., y),
-                            p.on_background,
-                        )
-                        .clicked()
-                        {
-                            s.sub = 0;
-                        }
-                    } else if self.page == 0 {
-                        for (sym, offset, more) in
-                            [(Symbol::Tune, 87., false), (Symbol::More, 34., true)]
-                        {
-                            let r =
-                                action(ui, sym, pos2(bounds.right() - offset, y), p.on_background);
-                            if r.clicked() {
-                                self.options.toggle(more, r.rect);
-                            }
-                        }
-                    } else if self.page == 1
-                        && action(
-                            ui,
-                            Symbol::Search,
-                            pos2(bounds.right() - 34., y),
-                            p.on_background,
-                        )
-                        .clicked()
-                    {
-                        self.catalog.toggle_search();
-                    }
-                }
                 let gap = if self.readme { 50. / 1.75 } else { 21. };
                 let height = if !bar {
                     0.
@@ -237,42 +130,159 @@ impl Demo {
                     57.
                 };
                 let bottom = bounds.bottom() - height;
-                if s.page_scroll && s.sub == 0 && s.nav {
-                    let allow_swipe = !ctx.is_using_pointer();
-                    ui.input(|i| {
-                        for e in &i.events {
-                            if let egui::Event::Touch { phase, pos, .. } = e {
-                                match phase {
-                                    egui::TouchPhase::Start
-                                        if pos.y < bottom && bounds.contains(*pos) =>
-                                    {
-                                        self.touch = Some(*pos)
-                                    }
-                                    egui::TouchPhase::End => {
-                                        if let Some(start) = self.touch.take() {
-                                            let d = *pos - start;
-                                            let slope = if s.cross_axis { 1. } else { 2. };
-                                            if d.x.abs() > 60.
-                                                && d.x.abs() > slope * d.y.abs()
-                                                && allow_swipe
-                                            {
-                                                self.page = self
-                                                    .page
-                                                    .saturating_add_signed(if d.x > 0. {
-                                                        -1
-                                                    } else {
-                                                        1
-                                                    })
-                                                    .min(4);
-                                            }
-                                        }
-                                    }
-                                    egui::TouchPhase::Cancel => self.touch = None,
-                                    _ => {}
+                let gesture = (s.page_scroll && s.sub == 0 && s.nav).then_some(if s.cross_axis {
+                    miuix::PagerGesture::CrossAxis
+                } else {
+                    miuix::PagerGesture::Horizontal
+                });
+                let viewport = Rect::from_min_max(bounds.min, pos2(bounds.right(), bottom));
+                self.page = self.pager.update(
+                    ctx,
+                    self.page,
+                    LABELS.len(),
+                    viewport,
+                    gesture,
+                    (glass_rail && self.expanded) || s.sub != 0,
+                );
+                // Keep the navigation controls' auto IDs independent of how
+                // many pages are visible during a spring or drag.
+                let mut pages =
+                    ui.new_child(egui::UiBuilder::new().id_salt("pages").max_rect(bounds));
+                let moving = self.pager.is_dragging() || self.pager.position() != self.page as f32;
+                for (page, offset) in self.pager.visible_pages(LABELS.len()) {
+                    let viewport = bounds;
+                    let bounds = viewport.translate(vec2(viewport.width() * offset, 0.));
+                    let mut panel = pages.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt(("pager", page))
+                            .max_rect(bounds),
+                    );
+                    let ui = &mut panel;
+                    ui.shrink_clip_rect(bounds.intersect(viewport));
+                    let title = match s.sub {
+                        1 => "Theme Settings",
+                        2 => "About",
+                        _ if page == 3 => "Text Style",
+                        _ => LABELS[page],
+                    };
+                    let header = if !top || s.sub == 2 {
+                        0.
+                    } else if page == 4 {
+                        128.6 + inset
+                    } else {
+                        92. + inset
+                    };
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt(("content", page, s.sub))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(bounds.width());
+                            let y = ui.cursor().top();
+                            if header > 0. {
+                                ui.add_space(header);
+                                ui.painter().text(
+                                    pos2(bounds.left() + 25.5, y + inset + 72.6),
+                                    Align2::LEFT_CENTER,
+                                    title,
+                                    FontId::proportional(31.6),
+                                    p.on_background,
+                                );
+                                if page == 4 && s.sub == 0 {
+                                    ui.painter().text(
+                                        pos2(bounds.left() + 26., y + inset + 99.),
+                                        Align2::LEFT_CENTER,
+                                        concat!("v", env!("CARGO_PKG_VERSION")),
+                                        FontId::proportional(14.),
+                                        p.foreground_variant,
+                                    );
+                                }
+                            } else if s.sub != 2 {
+                                ui.add_space(inset + 12.);
+                            }
+                            let message = match page {
+                                0 => self.home.show(ui, &mut self.routes),
+                                1..=3 => self.catalog.show(ui, page),
+                                _ => s.show(ui),
+                            };
+                            if let Some(text) = message {
+                                self.message = Some(Snackbar::new(text));
+                            }
+                            if s.sub != 2 {
+                                ui.add_space(if bar { 104. } else { 16. });
+                            }
+                        });
+                    miuix::VerticalScrollBar::new()
+                        .id_salt(("track", page, s.sub))
+                        .track_padding(egui::Margin {
+                            top: if top { 56 } else { 0 },
+                            bottom: if bar { 78 } else { 0 },
+                            ..Default::default()
+                        })
+                        .attach(ui, &mut scroll);
+                    if top {
+                        let y = bounds.top() + inset + 28.;
+                        let collapsed = scroll.state.offset.y > 41. && s.sub != 2;
+                        if collapsed {
+                            let r = Rect::from_min_max(bounds.min, pos2(bounds.right(), y + 28.));
+                            if s.glass_top && s.blur {
+                                let uv = Rect::from_min_max(
+                                    pos2((r.min.x - screen.min.x) / screen.width(), 0.),
+                                    pos2(1., (r.max.y - screen.min.y) / screen.height()),
+                                );
+                                ui.painter().image(BACKDROP, r, uv, Color32::WHITE);
+                            } else {
+                                ui.painter().rect_filled(r, 0., p.page_surface);
+                            }
+                            ui.painter().text(
+                                pos2(bounds.center().x, y),
+                                Align2::CENTER_CENTER,
+                                title,
+                                FontId::proportional(20.),
+                                p.on_background,
+                            );
+                        }
+                        if s.sub != 0 {
+                            if action(
+                                ui,
+                                Symbol::ChevronBackward,
+                                pos2(bounds.left() + 33.5, y),
+                                p.on_background,
+                            )
+                            .clicked()
+                            {
+                                s.sub = 0;
+                            }
+                        } else if page == 0 {
+                            for (sym, offset, more) in
+                                [(Symbol::Tune, 87., false), (Symbol::More, 34., true)]
+                            {
+                                let r = action(
+                                    ui,
+                                    sym,
+                                    pos2(bounds.right() - offset, y),
+                                    p.on_background,
+                                );
+                                if r.clicked() {
+                                    self.options.toggle(more, r.rect);
                                 }
                             }
+                        } else if page == 1
+                            && action(
+                                ui,
+                                Symbol::Search,
+                                pos2(bounds.right() - 34., y),
+                                p.on_background,
+                            )
+                            .clicked()
+                        {
+                            self.catalog.toggle_search();
                         }
-                    });
+                    }
+                }
+                if moving {
+                    // Keep navigation above the shield so it can interrupt travel.
+                    ui.interact(viewport, ui.id().with("paging"), Sense::click_and_drag());
                 }
                 if s.sub == 0 && (s.fab || s.toolbar) {
                     let center = pos2(bounds.right() - 48., bottom - 48.);
@@ -513,6 +523,33 @@ mod tests {
         }
     }
     #[test]
+    fn navigation_release_survives_the_last_frame_of_page_travel() {
+        let ctx = Context::default();
+        let mut app = Demo::new(0, false, false);
+        frame(&ctx, &mut app, vec![]);
+        click(&ctx, &mut app, pos2(352.4, 792.));
+        assert_eq!(app.page, 4);
+        assert!(app.pager.position() > 0. && app.pager.position() < 4.);
+        let pos = pos2(138.8, 792.);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![Event::PointerMoved(pos), button(true)]);
+        // Finish the previous transition while keeping the pointer down.
+        ctx.style_mut(|s| s.animation_time = 0.);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.pager.position(), 4.);
+        frame(&ctx, &mut app, vec![button(false)]);
+        assert_eq!(app.page, 1);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.pager.position(), 1.);
+        assert_eq!(app.settings.sub, 0);
+    }
+
+    #[test]
     fn classic_and_docked_modes_remain_interactive() {
         for floating in [true, false] {
             let ctx = Context::default();
@@ -543,6 +580,7 @@ mod layout_tests {
             (420., 840.),
             (820., 1100.),
             (960., 640.),
+            (1200., 800.),
         ] {
             let ctx = Context::default();
             let mut app = Demo::new(0, false, false);
@@ -568,6 +606,7 @@ mod layout_tests {
             }
             if width >= 840. {
                 assert!(bar.is_none());
+                assert_eq!(app.expanded, width >= 1200.);
             } else {
                 let bar = bar.unwrap();
                 assert!((height - bar.bottom() - 21.).abs() < 1., "{width} {bar:?}");

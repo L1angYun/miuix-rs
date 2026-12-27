@@ -7,11 +7,12 @@
 @group(0) @binding(1) var bilinear: sampler;
 struct BlurParams {
     // xy: sample step, z: sigma, w: light/dark glass (0/1), raw (2),
-    // progressive (3), or isolated foreground (4).
+    // progressive (3), isolated foreground (4), light/dark overlay glass (5/6).
     kernel: vec4f,
     // Original source region in normalized screen coordinates.
     region: vec4f,
     // Top / Bottom / Left / Right, start, end, falloff exponent.
+    // For glass, x instead selects thin (0), popup (1) or action (2).
     ramp: vec4f,
     // Brightness, contrast, saturation, dither coefficient.
     controls: vec4f,
@@ -29,24 +30,43 @@ fn fullscreen(@builtin(vertex_index) i: u32) -> Vertex {
     return Vertex(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
 }
 
-// PuredThinGlass is defined on straight, gamma-encoded channels.
+// GlassMaterials.kt applies ordered blends to straight, gamma-encoded channels.
 fn material(rgb: vec3f) -> vec3f {
-    if params.kernel.w == 0.0 {
+    let preset = params.ramp.x;
+    let light = params.kernel.w == 0.0 || params.kernel.w == 5.0;
+    if preset == 2.0 {
+        if light {
+            // Overlay #33f9f9f9 then hard light #b3ffffff.
+            let overlay = select(1.0 - 2.0 * (1.0 - rgb) * (6.0 / 255.0),
+                                 2.0 * rgb * (249.0 / 255.0), rgb <= vec3f(0.5));
+            return mix(mix(rgb, overlay, 0.2), vec3f(1), 179.0 / 255.0);
+        }
+        // Color burn #75000000 then source-over #52000000.
+        let burn = 1.0 - min(vec3f(1), (1.0 - rgb) / 0.0001);
+        return mix(rgb, burn, 117.0 / 255.0) * (173.0 / 255.0);
+    }
+    let popup = preset == 1.0;
+    if light {
         // Plus darker, white soft light, white hard light.
         let d = max(rgb - 5.0 / 255.0, vec3f(0));
         let soft = select(sqrt(d), ((16.0 * d - 12.0) * d + 4.0) * d, d <= vec3f(0.25));
-        return mix(mix(d, soft, 0.6), vec3f(1), 0.4);
+        return mix(mix(d, soft, 0.6), vec3f(1), select(0.4, 0.6, popup));
     }
 
     // Plus darker, luminosity with gamut clipping, overlay.
     let d = max(rgb - 26.0 / 255.0, vec3f(0));
-    let l = 86.0 / 255.0;
+    let l = select(86.0, 108.0, popup) / 255.0;
     var c = d + (l - dot(d, vec3f(0.3, 0.59, 0.11)));
     let low = min(min(c.r, c.g), c.b);
     let high = max(max(c.r, c.g), c.b);
     if low < 0.0 { c = l + (c - l) * (l / (l - low)); }
     if high > 1.0 { c = l + (c - l) * ((1.0 - l) / (high - l)); }
-    let x = mix(d, c, 0.4);
+    let x = mix(d, c, select(0.4, 0.6, popup));
+    if popup {
+        // Soft light #99060606.
+        let soft = x - (1.0 - 12.0 / 255.0) * x * (1.0 - x);
+        return mix(x, soft, 0.6);
+    }
     let overlay = select(1.0 - 2.0 * (1.0 - x) * (192.0 / 255.0),
                          2.0 * x * (63.0 / 255.0), x <= vec3f(0.5));
     return mix(x, overlay, 0.6);
@@ -132,7 +152,7 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
         sum = sum / total;
     }
     if kernel.y == 0.0 || sum.a == 0.0 { return sum; }
-    if kernel.w >= 2.0 { return adjust(sum, v.position.xy); }
+    if kernel.w >= 2.0 && kernel.w < 5.0 { return adjust(sum, v.position.xy); }
     if sigma < 0.1 { return sum; }
     return vec4f(material(sum.rgb / sum.a) * sum.a, sum.a);
 }

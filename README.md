@@ -20,7 +20,7 @@ cd miuix-rs
 cargo run --release --locked -p miuix-desktop
 ```
 
-默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏。
+默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏，窗口宽度达到 1200 个逻辑像素时默认展开。
 
 首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先使用本机 MiSans，未安装时使用系统字体。环境变量 `MIUIX_FONT` 可指定 TTF 或 TTC 文件。仓库不分发字体。
 
@@ -29,10 +29,19 @@ cargo run --release --locked -p miuix-desktop
 | `--dark` | 深色启动 |
 | `--page=0` 到 `--page=6` | 五个主页面、主题设置、关于 |
 | `--route=Preferences` | 直接打开偏好组件演示，同样可用 Slider、Dialog、BottomSheet 等 |
+| `"--route=Glass Component"` | 玻璃材质、四组标签、操作栏、弹出菜单和嵌套对话框 |
+| `--route=ColorPicker` | HSV、OkHSV、OkLab 和 OkLch 通道编辑与色码复制 |
+| `--route=ColorPalette` | 可调行列数的色板和透明度滑块 |
 | `--gallery` | 中文桌面组件预览 |
 | `--snapshot home.png --readme` | 以 README 截图尺寸输出首页，不模拟 Android 系统栏 |
 | `--snapshot wide.png --wide` | 宽屏布局 |
 | `--snapshots captures` | 输出七个页面的深浅色截图 |
+
+<p>
+  <img src="docs/glass.png" alt="玻璃组件示例" width="31%">
+  <img src="docs/color-picker.png" alt="通道编辑器" width="31%">
+  <img src="docs/color-palette.png" alt="可调色板" width="31%">
+</p>
 
 ## 组件库
 

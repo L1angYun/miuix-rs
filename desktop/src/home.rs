@@ -319,7 +319,9 @@ fn progress(ui: &mut Ui) {
 }
 
 fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
+    use miuix::PressFeedbackType;
     let p = Palette::of(ui);
+    let paragraph = miuix::typography::TextStyles::default().paragraph;
     let first = miuix::Surface::new()
         .color(p.primary)
         .content_color(p.on_primary)
@@ -328,7 +330,13 @@ fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
         .clickable(true)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label("Card");
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.label(
+                egui::RichText::new("Card")
+                    .size(19.)
+                    .strong()
+                    .color(p.on_primary),
+            );
             ui.label("ShowIndication: true");
         });
     if first.response.clicked() {
@@ -336,32 +344,41 @@ fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
     }
     ui.add_space(GAP);
     ui.columns(2, |cols| {
-        for (i, col) in cols.iter_mut().enumerate() {
-            let kind = if i == 0 { "Sink" } else { "Tilt" };
-            let r = miuix::Surface::new()
-                .color(p.surface)
-                .corner_radius(16.)
-                .padding(vec2(16., 16.))
-                .clickable(true)
+        let effects = [PressFeedbackType::Sink, PressFeedbackType::Tilt];
+        for (kind, col) in effects.into_iter().zip(cols) {
+            let r = Card::new()
+                .padding(16)
+                .press_feedback(kind)
                 .show(col, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.label("Card");
-                    ui.label(
-                        egui::RichText::new(format!("PressFeedback\nType: {kind}"))
-                            .color(p.foreground_variant),
-                    );
+                    ui.label(egui::RichText::new("Card").size(18.));
+                    ui.label(paragraph.layout_job(
+                        ui,
+                        &format!("PressFeedback\nType: {kind:?}"),
+                        p.foreground_variant,
+                        ui.available_width(),
+                    ));
                 });
-            if r.response.clicked() {
-                *notice = Some(kind.into());
+            if r.response.clicked() || r.response.long_touched() || r.response.secondary_clicked() {
+                *notice = Some(format!("{kind:?}"));
             }
         }
     });
     ui.add_space(GAP);
-    let r = Card::new().padding(16).show(ui, |ui| {
-        ui.label("Card");
-        ui.label("Long press to show dialog");
-    });
-    let hit = r.response.interact(Sense::click());
+    let hit = Card::new()
+        .padding(16)
+        .press_feedback(PressFeedbackType::Sink)
+        .show_indication(true)
+        .hold_down(*long_dialog)
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new("Card").size(18.));
+            ui.label(paragraph.layout_job(
+                ui,
+                "Long press to show dialog",
+                p.foreground_variant,
+                ui.available_width(),
+            ));
+        })
+        .response;
     if hit.long_touched()
         || hit.secondary_clicked()
         || (hit.is_pointer_button_down_on()

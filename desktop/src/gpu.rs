@@ -10,7 +10,14 @@ use wgpu::{SurfaceError, TextureFormat};
 #[path = "blur.rs"]
 mod blur;
 
+pub const OVERLAY_GLASS: egui::TextureId = blur::OVERLAY;
+
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Apply only to this render. Returning to a different page restores theme glass.
+pub fn glass_preview(ctx: &egui::Context, index: usize) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("glass-material"), index));
+}
 
 pub struct Gpu {
     window: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
@@ -118,7 +125,15 @@ impl Gpu {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, image);
         }
+        let preview = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new("glass-material")));
         let filters = if jobs.iter().any(blur::is_backdrop) {
+            let dark = ctx.style().visuals.dark_mode;
+            let material = blur::GlassMaterial::selected(preview.unwrap_or(0), dark);
+            let overlay = if preview.unwrap_or(0) == 0 {
+                blur::GlassMaterial::Popup(dark)
+            } else {
+                material
+            };
             let blur = self
                 .blur
                 .get_or_insert_with(|| blur::Blur::new(&self.device));
@@ -128,17 +143,26 @@ impl Gpu {
                     &mut self.renderer,
                     &screen,
                     texture.format(),
-                    ctx.style().visuals.dark_mode,
+                    material,
                 )
                 .scene
                 .clone();
-            let config = crate::effects::Config::get(ctx);
+            let config = if preview.is_some() {
+                // TopAppBar blurs from the upper edge toward clear content.
+                crate::effects::Config {
+                    direction: 0,
+                    ..Default::default()
+                }
+            } else {
+                crate::effects::Config::get(ctx)
+            };
             let captures = blur.prepare(
                 &self.device,
                 &self.queue,
                 &mut self.renderer,
                 &mut jobs,
                 config,
+                overlay,
             );
             Some((scene, captures))
         } else {
@@ -348,6 +372,56 @@ mod tests {
             assert!(pixel(245, 80)[0].abs_diff(raw) < 3);
             assert_eq!(pixel(250, 97), Color32::GREEN.to_array());
             assert_eq!(pixel(12, 175)[0], 102);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn glass_presets_apply_per_frame_and_overlays_recapture_the_page() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(96., 64.));
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        // Each mode's result on black, from the ordered GlassMaterials.kt blends.
+        for (preset, expected) in [
+            (1, 102u8),
+            (2, 24),
+            (3, 153),
+            (4, 37),
+            (5, 179),
+            (6, 0),
+            (0, 102),
+        ] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if preset != 0 {
+                        glass_preview(ctx, preset);
+                    }
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    p.rect_filled(rect, 0., Color32::BLACK);
+                    p.image(TextureId::User(u64::MAX - 1), rect, uv, Color32::WHITE);
+                    // Black painted over the first capture must appear in the second.
+                    p.rect_filled(rect, 0., Color32::BLACK);
+                    p.image(OVERLAY_GLASS, rect, uv, Color32::WHITE);
+                },
+            );
+            let bytes = gpu.readback([96, 64], &ctx, output)?;
+            let center = (32 * 96 + 48) * 4;
+            let pixel = &bytes[center..center + 4];
+            let expected = if preset == 0 { 153 } else { expected };
+            assert!(
+                pixel[0].abs_diff(expected) <= 1,
+                "preset {preset}: {pixel:?}"
+            );
+            assert_eq!(pixel[0], pixel[1]);
+            assert_eq!(pixel[1], pixel[2]);
+            assert_eq!(pixel[3], 255);
         }
         Ok(())
     }

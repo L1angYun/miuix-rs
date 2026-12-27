@@ -19,6 +19,7 @@ use crate::{
     Palette,
     geometry::{squircle_points, squircle_shape},
     motion,
+    press_feedback::PressFeedbackType,
 };
 use egui::{
     Align2, Area, Color32, Context, CursorIcon, FontId, Frame, Id, InnerResponse, Key, LayerId,
@@ -56,6 +57,8 @@ pub struct Surface {
     blur: f32,
     padding: Vec2,
     clickable: bool,
+    feedback: PressFeedbackType,
+    held: bool,
     enabled: bool,
 }
 
@@ -75,6 +78,8 @@ impl Surface {
             blur: 0.,
             padding: Vec2::ZERO,
             clickable: false,
+            feedback: PressFeedbackType::None,
+            held: false,
             enabled: true,
         }
     }
@@ -115,6 +120,19 @@ impl Surface {
         self
     }
 
+    /// Enable press tracking and transform the entire surface, including its
+    /// shadow, border and child widgets. Use `clickable(true)` to also show tint.
+    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
+        self.feedback = feedback;
+        self
+    }
+
+    /// Retain the pressed appearance after release, e.g. while a menu is open.
+    pub fn hold_down(mut self, held: bool) -> Self {
+        self.held = held;
+        self
+    }
+
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
@@ -131,7 +149,8 @@ impl Surface {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
         let p = Palette::of(ui);
-        let sense = if self.clickable || toolbar {
+        let interactive = self.clickable || self.feedback != PressFeedbackType::None;
+        let sense = if interactive || toolbar {
             Sense::click()
         } else {
             Sense::hover()
@@ -144,6 +163,11 @@ impl Surface {
         let base = ui.painter().add(Shape::Noop);
         let mut out = ui.scope_builder(builder, |ui| {
             ui.visuals_mut().override_text_color = Some(self.content_color.unwrap_or(p.on_surface));
+            if self.feedback != PressFeedbackType::None {
+                // Plain captions belong to the press target. Explicitly
+                // selectable labels and other child controls still win clicks.
+                ui.style_mut().interaction.selectable_labels = false;
+            }
             Frame::NONE
                 .inner_margin(margin(self.padding))
                 .show(ui, content)
@@ -164,7 +188,7 @@ impl Surface {
         ));
         if self.clickable && out.response.enabled() {
             let hover = out.response.hovered() || out.response.has_focus();
-            let active = out.response.is_pointer_button_down_on();
+            let active = self.held || out.response.is_pointer_button_down_on();
             let alpha = motion::spring(
                 ui,
                 out.response.id.with("surface"),
@@ -188,6 +212,8 @@ impl Surface {
                     tint.gamma_multiply(alpha),
                 ));
             }
+        }
+        if interactive && out.response.enabled() {
             out.response = out.response.on_hover_cursor(CursorIcon::PointingHand);
         }
         ui.painter().set(base, Shape::Vec(layers));
@@ -207,6 +233,7 @@ impl Surface {
                 }
             }
         }
+        self.feedback.apply(ui, &out.response, base, self.held);
         out
     }
 }

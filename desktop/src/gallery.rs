@@ -67,6 +67,7 @@ pub struct Gallery {
 }
 
 fn fonts(ctx: &Context) {
+    use miuix::typography::FontWeight;
     let paths = [
         "C:/Windows/Fonts/MiSans-Medium.ttf",
         "C:/Windows/Fonts/msyh.ttc",
@@ -77,11 +78,11 @@ fn fonts(ctx: &Context) {
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ];
-    if let Some(bytes) = std::env::var_os("MIUIX_FONT")
+    if let Some((path, bytes)) = std::env::var_os("MIUIX_FONT")
         .map(std::path::PathBuf::from)
         .into_iter()
         .chain(paths.into_iter().map(std::path::PathBuf::from))
-        .find_map(|p| std::fs::read(p).ok())
+        .find_map(|p| std::fs::read(&p).ok().map(|data| (p, data)))
     {
         let mut fonts = FontDefinitions::default();
         let data = FontData::from_owned(bytes);
@@ -112,6 +113,21 @@ fn fonts(ctx: &Context) {
                 FontFamily::Name("Miuix Subtitle".into()),
                 vec!["MiSans-Demibold".into(), "CJK".into()],
             );
+        }
+        // Only the typography scale opts into these faces. Keep the existing
+        // proportional, monospace and section-title stacks unchanged.
+        let mut text = fonts.families[&FontFamily::Proportional].clone();
+        if path.ends_with("MiSans-Medium.ttf") {
+            fonts
+                .families
+                .insert(FontWeight::Normal.family(), text.clone());
+        }
+        if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Bold.ttf") {
+            fonts
+                .font_data
+                .insert("MiSans-Bold".into(), FontData::from_owned(bytes).into());
+            text.insert(0, "MiSans-Bold".into());
+            fonts.families.insert(FontWeight::Bold.family(), text);
         }
         ctx.set_fonts(fonts);
     }

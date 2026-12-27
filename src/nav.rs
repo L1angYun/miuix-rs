@@ -2,7 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of NavController.kt, NavBackStack.kt and NavSettleEasing.kt.
 
-//! Typed destinations. The host owns the stack and the page state.
+//! Typed destinations with interruptible forward and predictive back transitions.
+//! The controller owns the logical stack. The display keeps outgoing entries
+//! alive until their visible part has left the viewport.
+
+mod display;
+mod driver;
+#[cfg(test)]
+mod gesture_tests;
+pub use display::{NavDisplay, NavLayer};
+pub use driver::{NavDriver, NavPhase, nav_back_commit_decision};
+
 pub type NavBackStack<K> = Vec<K>;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -44,12 +54,21 @@ pub const NAV_DURATION: std::time::Duration = std::time::Duration::from_millis(5
 /// Programmatic 500 ms navigation uses the fixed response 0.8, damping 0.95
 /// underdamped step. The driver snaps to its final target at the deadline.
 pub fn nav_settle(fraction: f32) -> f32 {
+    settle_sample(fraction).0
+}
+
+// The second component is the analytic derivative per unit of tween time.
+fn settle_sample(fraction: f32) -> (f32, f32) {
     let t = fraction.clamp(0., 1.) as f64;
     let omega = std::f64::consts::TAU / 0.8;
     let rate = -0.95 * omega;
     let freq = (omega * omega - rate * rate).sqrt();
     let (sin, cos) = (freq * t).sin_cos();
-    (1. + (rate * t).exp() * (rate / freq * sin - cos)) as f32
+    let decay = (rate * t).exp();
+    (
+        (1. + decay * (rate / freq * sin - cos)) as f32,
+        (decay * omega * omega / freq * sin) as f32,
+    )
 }
 
 #[cfg(test)]
