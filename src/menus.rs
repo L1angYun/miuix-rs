@@ -178,6 +178,7 @@ pub struct DropdownMenu<'a> {
     dialog: Option<&'a str>,
     dialog_title: Option<&'a str>,
     window: bool,
+    root_scaffold: bool,
 }
 
 impl<'a> DropdownMenu<'a> {
@@ -211,6 +212,7 @@ impl<'a> DropdownMenu<'a> {
             dialog: None,
             dialog_title: None,
             window: false,
+            root_scaffold: true,
         }
     }
 
@@ -223,6 +225,13 @@ impl<'a> DropdownMenu<'a> {
         if height.is_finite() && height > 0.0 {
             self.height = height;
         }
+        self
+    }
+
+    /// False confines the overlay and its dim layer to the closest Scaffold.
+    /// Defaults to the entire host window, matching OverlayDropdownPreference.
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.root_scaffold = root;
         self
     }
 
@@ -336,6 +345,7 @@ impl<'a> DropdownMenu<'a> {
                 self.collapse,
                 self.height,
                 self.window,
+                self.root_scaffold,
             );
         }
         if let Some((_, i)) = activated {
@@ -410,6 +420,12 @@ impl<'a> SpinnerPreference<'a> {
 
     pub fn summary(mut self, text: &'a str) -> Self {
         self.0 = self.0.summary(text);
+        self
+    }
+
+    /// Confine a dropdown to the nearest scaffold instead of the host window.
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.0.root_scaffold = root;
         self
     }
 
@@ -554,6 +570,7 @@ fn show_options(
     collapse: bool,
     max_height: f32,
     window: bool,
+    root_scaffold: bool,
 ) -> (bool, Option<(usize, usize)>) {
     let ctx = &response.ctx;
     let id = Popup::default_response_id(response);
@@ -576,8 +593,23 @@ fn show_options(
         .rtl(rtl)
         .window(window)
         .max_height(max_height);
+    let mut visible = ctx.screen_rect();
+    if !root_scaffold
+        && !window
+        && let Some(pane) = ui.stack().iter().find_map(|s| {
+            s.tags()
+                .get_downcast::<Rect>("miuix.scaffold.bounds")
+                .copied()
+        })
+    {
+        let global = ctx
+            .layer_transform_to_global(ui.layer_id())
+            .map_or(pane, |t| t * pane);
+        visible = visible.intersect(global);
+        popup = popup.bounds(visible);
+    }
     if open || response.clicked() {
-        let width = menu_width(ui, rows).min(ctx.screen_rect().width());
+        let width = menu_width(ui, rows).min(visible.width().max(0.));
         popup = popup.measured_size(vec2(width, rows_height(ui, rows, width, false)));
     }
     if let Some(out) = popup.show(|ui| {

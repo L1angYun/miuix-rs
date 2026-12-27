@@ -4,22 +4,35 @@
 // The original example and theme definitions are licensed under Apache-2.0.
 
 use egui::{
-    Align, Align2, Color32 as C, CursorIcon, FontId, Frame, Key, Margin, Rect, Sense, Shape,
-    Stroke, Ui, Vec2, WidgetInfo, WidgetType, text::TextWrapping, vec2,
+    Align, Color32 as C, CursorIcon, Frame, Key, Margin, Rect, Sense, Shape, Stroke, Ui, Vec2,
+    WidgetInfo, WidgetType, text::TextWrapping, vec2,
 };
 use miuix::{
-    Button, Card, Dialog, Divider, Palette, SearchBar, Slider, SmallTitle, Symbol,
+    Card, Divider, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
     geometry::{fill_squircle, squircle_points},
 };
+
+mod icon_catalog;
+#[cfg(test)]
+mod icon_interaction;
+mod icon_search;
+mod icon_search_pager;
 
 pub struct Pages {
     weight: f32,
     retained_colors: Option<miuix::Colors>,
     preview: Option<IconPreview>,
-    icons: Vec<(Symbol, String)>,
+    icons: Vec<Symbol>,
+    glass_top: bool,
+    blur_icons: bool,
     searching: bool,
-    focus_search: bool,
     query: String,
+    last_query: String,
+    matches: Vec<Symbol>,
+    search_offset: f32,
+    search_pager: icon_search_pager::SearchPager,
+    pending_icon: Option<Symbol>,
+    jump_after: f64,
 }
 
 impl Default for Pages {
@@ -29,21 +42,36 @@ impl Default for Pages {
             retained_colors: None,
             preview: None,
             icons: {
-                let mut sorted: Vec<_> = Symbol::ALL
-                    .iter()
-                    .map(|&s| (s, s.name().to_ascii_lowercase()))
-                    .collect();
-                sorted.sort_by_key(|(s, _)| (icon_initial(*s), s.name()));
+                let mut sorted = Symbol::ALL.to_vec();
+                sorted.sort_by_key(|s| (icon_initial(*s), s.name()));
                 sorted
             },
+            glass_top: true,
+            blur_icons: true,
             searching: false,
-            focus_search: false,
             query: String::new(),
+            last_query: String::new(),
+            matches: Vec::new(),
+            search_offset: 0.,
+            search_pager: Default::default(),
+            pending_icon: None,
+            jump_after: 0.,
         }
     }
 }
 
 impl Pages {
+    pub fn icon_options(&mut self, glass_top: bool, blur: bool) {
+        if glass_top != self.glass_top {
+            self.searching = false;
+            self.reset_query();
+            self.search_pager = Default::default();
+            self.pending_icon = None;
+        }
+        self.glass_top = glass_top;
+        self.blur_icons = blur;
+    }
+
     // AppPager keeps one neighboring page composed. ColorPage remembers
     // its swatches by the identity of the mutable Colors object. The card
     // fill, however, is read afresh when a system theme change occurs.
@@ -56,9 +84,14 @@ impl Pages {
     }
 
     pub fn toggle_search(&mut self) {
+        if self.preview.is_some() {
+            return;
+        }
         self.searching = !self.searching;
-        self.focus_search = self.searching;
-        self.query.clear();
+        if self.searching {
+            self.reset_query();
+        }
+        self.pending_icon = None;
     }
 
     pub fn show(&mut self, ui: &mut Ui, page: usize) -> Option<String> {
@@ -70,7 +103,7 @@ impl Pages {
                 1 => {
                     self.icons(ui, &mut copied);
                     if let Some(preview) = &mut self.preview
-                        && preview.show(ui.ctx(), &mut copied)
+                        && preview.show(ui.ctx(), &mut copied, self.blur_icons)
                     {
                         self.preview = None;
                         ui.ctx().request_repaint();
@@ -95,24 +128,20 @@ impl Pages {
         let styles = miuix::typography::TextStyles::default();
         let density = ui.pixels_per_point();
         let snap = |dp: f32| (dp * density).round() / density;
-        let muted = if p.dark {
-            C::from_white_alpha(102)
-        } else {
-            C::from_black_alpha(102)
-        };
+        let muted = miuix::Colors::of(ui).on_surface_variant_actions;
         ui.add_space(12.0);
-        if self.preview.is_none() && self.searching && ui.input(|i| i.key_pressed(Key::Escape)) {
-            self.toggle_search();
+        let overlay = self.show_icon_search(ui.ctx());
+        if overlay {
+            // Keep the grid composed for its scroll state, but do not let
+            // it accept input or keyboard focus behind either search layer.
+            let opacity = ui.opacity();
+            ui.disable();
+            ui.set_opacity(opacity * self.search_page_alpha(ui.ctx()));
+        }
+        if !self.glass_top {
+            self.reserve_icon_search_bar(ui);
         }
         inset(ui, |ui| {
-            if self.searching {
-                let search = ui.add(SearchBar::new(&mut self.query).hint("Search icons"));
-                if std::mem::take(&mut self.focus_search) {
-                    search.request_focus();
-                    search.scroll_to_me(Some(Align::Min));
-                }
-                ui.add_space(12.0);
-            }
             Card::new().padding(16).show(ui, |ui| {
                 let style = styles.body2;
                 let width = ui.available_width();
@@ -135,7 +164,7 @@ impl Pages {
                 ui.add_space(snap(8.0));
                 ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
                 let value =
-                    style.layout_galley(ui, &format!("{:.0}", self.weight), muted, f32::INFINITY);
+                    style.layout_galley(ui, &self.weight.round().to_string(), muted, f32::INFINITY);
                 ui.painter_at(line).galley(
                     line.min + style.galley_offset(ui, &caption),
                     caption,
@@ -152,24 +181,14 @@ impl Pages {
                 );
             });
         });
-        let query = self.query.trim().to_ascii_lowercase();
-        let matches: Vec<_> = self
-            .icons
-            .iter()
-            .filter(|(_, key)| key.contains(&query))
-            .map(|(symbol, _)| *symbol)
-            .collect();
-        if matches.is_empty() {
-            ui.add_space(12.0);
-            inset(ui, |ui| {
-                Card::new().padding(16).show(ui, |ui| {
-                    ui.label("No matching icons");
-                });
-            });
-            return;
-        }
+        // Keep the complete grid under search. Wait for the overlay exit,
+        // then resolve the target against this frame's column count.
+        let target = self.take_search_target(ui.ctx(), overlay);
         let label_style = styles.footnote2;
-        for section in matches.chunk_by(|a, b| icon_initial(*a) == icon_initial(*b)) {
+        for section in self
+            .icons
+            .chunk_by(|a, b| icon_initial(*a) == icon_initial(*b))
+        {
             ui.add(SmallTitle::new(&icon_initial(section[0]).to_string()));
             inset(ui, |ui| {
                 Card::new().show(ui, |ui| {
@@ -182,6 +201,13 @@ impl Pages {
                         vec2(ui.available_width(), layout.height(section.len())),
                         Sense::hover(),
                     );
+                    if let Some(symbol) = target
+                        && let Some(i) = section.iter().position(|s| *s == symbol)
+                    {
+                        let mut destination = layout.cell(grid, i);
+                        destination.min.y -= self.search_pager.grid_clearance(self.glass_top);
+                        ui.scroll_to_rect(destination, Some(Align::Min));
+                    }
                     if !ui.is_rect_visible(grid) {
                         return;
                     }
@@ -212,12 +238,16 @@ impl Pages {
                         let response =
                             icon_action(ui, cell, egui::Id::new(("icon.cell", icon)), name);
                         // egui reports a long touch as a secondary click.
+                        if overlay || self.preview.is_some() {
+                            continue;
+                        }
                         if response.secondary_clicked() {
                             copy_icon(ui.ctx(), *icon, copied);
                         } else if response.clicked() {
                             self.preview = Some(IconPreview {
                                 icon: *icon,
                                 weight: self.weight,
+                                open: true,
                             });
                         }
                         response.on_hover_text(format!("{name} · Right-click to copy"));
@@ -254,6 +284,9 @@ impl IconGrid {
             columns: ((width / 80.) as usize).clamp(3, 8),
             density,
             inset: vec2(snap(6.), snap(8.)),
+            // The caption uses the desktop em box, including fractional
+            // leading. Round the entire column once. Summing five rounded
+            // terms drifts by two physical pixels per row at 175%.
             cell_height: snap(2. * 10. + 28. + 6. + label_height),
             gap: 2. * snap(2.),
         }
@@ -329,23 +362,40 @@ const PRESETS: [(&str, f32); 5] = [
 struct IconPreview {
     icon: Symbol,
     weight: f32,
+    open: bool,
+}
+
+fn keyboard_back(ui: &Ui) -> bool {
+    ui.is_enabled()
+        && ui.memory(|m| {
+            m.top_modal_layer()
+                .is_none_or(|layer| layer == ui.layer_id())
+        })
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::BrowserBack))
 }
 
 impl IconPreview {
     // Copy the grid weight at open time. Editing or closing the dialog never
     // changes the grid, its filter, or its scroll position.
-    fn show(&mut self, ctx: &egui::Context, copied: &mut Option<String>) -> bool {
+    fn show(&mut self, ctx: &egui::Context, copied: &mut Option<String>, blur: bool) -> bool {
         let name = self.icon.name();
         let id = egui::Id::new(("icon.preview", self.icon));
-        let dialog = Dialog::new(name).id(id).show(ctx, |ui| {
+        let mut dialog = GlassDialog::new(name).id(id);
+        if blur {
+            dialog = dialog
+                .backdrop_texture(crate::gpu::OVERLAY_GLASS)
+                .before_scrim(crate::gpu::dialog_capture);
+        }
+        let response = dialog.show(ctx, &mut self.open, |ui| {
+            if keyboard_back(ui) {
+                ui.close();
+            }
             ui.spacing_mut().item_spacing.y = 0.0;
             let p = Palette::of(ui);
             let tint = self.icon.default_color().unwrap_or(p.on_background);
-            let muted = if p.dark {
-                C::from_white_alpha(102)
-            } else {
-                C::from_black_alpha(102)
-            };
+            let muted = miuix::Colors::of(ui).on_surface_variant_actions;
+            let footnote = miuix::typography::TextStyles::default().footnote2;
             let width = ui.available_width();
             ui.add_space(8.0);
             let (_, preview) = ui.allocate_space(vec2(width, 56.0));
@@ -357,23 +407,25 @@ impl IconPreview {
                 Rect::from_center_size(copy_rect.center(), Vec2::splat(22.0)),
                 p.foreground_variant,
             );
-            if copy.clicked() || ui.input(|i| i.events.contains(&egui::Event::Copy)) {
+            if copy.clicked()
+                || (ui.is_enabled() && ui.input(|i| i.events.contains(&egui::Event::Copy)))
+            {
                 copy_icon(ctx, self.icon, copied);
             }
             copy.on_hover_text(format!("Copy {name}"));
             ui.add_space(6.0);
-            let (_, caption) = ui.allocate_space(vec2(width, 14.0));
+            let (_, caption) = ui.allocate_space(vec2(width, footnote.line_height_points()));
             ui.add_space(8.0);
             ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
             ui.add_space(12.0);
-            let (_, strip) = ui.allocate_space(vec2(width, 54.0));
+            let (_, strip) = ui.allocate_space(vec2(width, 40. + footnote.line_height_points()));
             let cell_width = width / PRESETS.len() as f32;
             for (i, (label, weight)) in PRESETS.into_iter().enumerate() {
                 let cell = Rect::from_min_size(
                     strip.min + vec2(i as f32 * cell_width, 0.0),
                     vec2(cell_width, strip.height()),
                 );
-                let response = icon_action(ui, cell, id.with(i), label);
+                let response = icon_action(ui, cell, id.with(i), &format!("{name} ({label})"));
                 if response.clicked() {
                     self.weight = weight;
                     ctx.request_repaint();
@@ -384,18 +436,17 @@ impl IconPreview {
                     tint,
                     weight,
                 );
-                let text = if self.weight.round() == weight {
-                    p.primary
-                } else {
-                    muted
-                };
-                let font_size = ((cell_width - 2.0) / 5.2).clamp(8.0, 11.0);
-                ui.painter_at(cell).text(
-                    cell.center_bottom() - vec2(0.0, 11.0),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::proportional(font_size),
+                let text = Rect::from_min_max(
+                    cell.left_top() + vec2(0., 36.),
+                    cell.right_bottom() - vec2(0., 4.),
+                );
+                ui.place(
                     text,
+                    miuix::Text::new(label)
+                        .color(muted)
+                        .style(footnote)
+                        .text_align(Align::Center)
+                        .max_lines(1),
                 );
                 response.on_hover_text(format!("{label} ({weight:.0})"));
             }
@@ -410,19 +461,24 @@ impl IconPreview {
             ui.place(
                 caption,
                 miuix::Text::new(format!(
-                    "wght = {:.0} ({})",
-                    self.weight,
+                    "wght = {} ({})",
+                    self.weight.round(),
                     self.icon.category()
                 ))
                 .color(muted)
-                .font_size(11.)
+                .style(footnote)
                 .text_align(Align::Center)
                 .max_lines(1),
             );
             ui.add_space(12.0);
-            ui.add(Button::new("Close").width(width)).clicked()
+            if ui
+                .add(GlassDialogButton::new("Close").width(width))
+                .clicked()
+            {
+                ui.close();
+            }
         });
-        dialog.inner || dialog.should_close()
+        response.finished
     }
 }
 
@@ -436,18 +492,14 @@ fn icon_action(ui: &Ui, rect: Rect, id: egui::Id, name: &str) -> egui::Response 
         .interact(rect, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), name));
-    if response.hovered() || response.has_focus() {
-        let alpha = if response.is_pointer_button_down_on() {
-            40
-        } else {
-            18
-        };
-        let tint = if ui.visuals().dark_mode {
-            C::from_white_alpha(alpha)
-        } else {
-            C::from_black_alpha(alpha)
-        };
-        fill_squircle(ui.painter(), rect, 12.0, tint);
+    // Hover and press must not change either the swatch or its label.
+    if response.has_focus() && !response.hovered() {
+        ui.painter().rect_stroke(
+            rect.expand(2.),
+            14.,
+            Stroke::new(1_f32, Palette::of(ui).primary),
+            egui::StrokeKind::Outside,
+        );
     }
     response
 }
@@ -463,18 +515,14 @@ fn copy_cell(ui: &mut Ui, rect: Rect, index: usize, value: &str, copied: &mut Op
         .interact(rect, ui.auto_id_with(index), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), value));
-    if response.hovered() || response.has_focus() {
-        let alpha = if response.is_pointer_button_down_on() {
-            40
-        } else {
-            18
-        };
-        let tint = if ui.visuals().dark_mode {
-            C::from_white_alpha(alpha)
-        } else {
-            C::from_black_alpha(alpha)
-        };
-        fill_squircle(ui.painter(), rect, 12.0, tint);
+    // Hover and press must not change either the swatch or its label.
+    if response.has_focus() && !response.hovered() {
+        ui.painter().rect_stroke(
+            rect.expand(2.),
+            14.,
+            Stroke::new(1_f32, Palette::of(ui).primary),
+            egui::StrokeKind::Outside,
+        );
     }
     if response.clicked() {
         ui.ctx().copy_text(value.to_owned());
@@ -486,6 +534,52 @@ fn copy_cell(ui: &mut Ui, rect: Rect, index: usize, value: &str, copied: &mut Op
 fn color(value: u32) -> C {
     let [a, r, g, b] = value.to_be_bytes();
     C::from_rgba_unmultiplied(r, g, b, a)
+}
+
+// Keep the desktop stroke centered around a 100 dp interior. This uses
+// one more logical point per row than the Kotlin layout modifier alone.
+// Snap the row stride once to keep every swatch the same physical height.
+#[derive(Clone, Copy)]
+struct SwatchGrid {
+    padding: f32,
+    block: f32,
+    density: f32,
+}
+
+impl SwatchGrid {
+    fn new(density: f32) -> Self {
+        let px = |dp: f32| (dp * density).round() / density;
+        Self {
+            padding: px(16.),
+            block: px(101.),
+            density,
+        }
+    }
+
+    fn height(self, count: usize) -> f32 {
+        self.padding + self.row_offset(count.div_ceil(2))
+    }
+
+    fn row_offset(self, row: usize) -> f32 {
+        row as f32 * (self.block + self.padding)
+    }
+
+    fn cell(self, card: Rect, index: usize) -> Rect {
+        let pad = self.padding.min(card.width().max(0.) * 0.2);
+        let total = (card.width() - 2. * pad).max(0.);
+        // Row.weight distributes rounding remainder to the first item.
+        let right = (total * self.density * 0.5).round() / self.density;
+        let first = total - right;
+        let (x, w) = if index.is_multiple_of(2) {
+            (0., first - pad)
+        } else {
+            (first, right)
+        };
+        let row = index / 2;
+        let offset = self.row_offset(row);
+        let origin = card.min + vec2(pad + x, self.padding + offset);
+        Rect::from_min_size(origin, vec2(w.max(0.), self.block))
+    }
 }
 
 fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
@@ -503,12 +597,8 @@ fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
     {
         ui.add(SmallTitle::new(title));
         let roles = &scheme.swatches()[..52];
-        let columns = 2;
-        // Reserve the centered outline around the 100dp swatch. Compose
-        // measures the repeated row in whole physical pixels.
-        let density = ui.pixels_per_point();
-        let row_stride = (117.0 * density).round() / density;
-        let height = 16.0 + roles.len().div_ceil(columns) as f32 * row_stride;
+        let grid = SwatchGrid::new(ui.pixels_per_point());
+        let height = grid.height(roles.len());
         let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let card = card.shrink2(vec2(12.0, 0.0));
         let fill = if section == 0 {
@@ -517,20 +607,12 @@ fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
             scheme.surface_container
         };
         fill_squircle(ui.painter(), card, 16.0, fill);
-        let step = ((card.width() - 32.0) / columns as f32).max(1.0);
         for (index, &(label, value, partner)) in roles.iter().enumerate() {
-            let col = index % columns;
-            let row = index / columns;
-            let origin = card.min + vec2(16.0 + col as f32 * step, 16.0 + row as f32 * row_stride);
-            let width = if col + 1 == columns {
-                step
-            } else {
-                step - 16.0
-            };
-            let rect = Rect::from_min_size(origin, vec2(width.max(1.), row_stride - 16.0));
-            if !ui.is_rect_visible(rect) {
+            let rect = grid.cell(card, index);
+            if !rect.is_positive() || !ui.is_rect_visible(rect) {
                 continue;
             }
+            let label_rect = rect.shrink2(vec2(12.0_f32.min(rect.width() * 0.45), 12.));
             let bg = color(value);
             let fg = match partner {
                 Some(idx) => color(roles[idx].1),
@@ -542,16 +624,16 @@ fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
                 }
             };
             ui.painter().add(Shape::convex_polygon(
-                squircle_points(rect.shrink(0.5), 12.0),
+                squircle_points(rect.shrink(0.5), 11.5),
                 bg,
                 Stroke::new(1.0_f32, fg),
             ));
             let style = miuix::typography::TextStyles::default().main;
-            let mut job = style.layout_job(ui, label, fg, (width - 24.).max(1.));
+            let mut job = style.layout_job(ui, label, fg, label_rect.width().max(1.));
             job.halign = Align::Center;
             let text = ui.painter().layout_job(job);
             let pos = rect.center() - text.rect.center().to_vec2() + style.galley_offset(ui, &text);
-            ui.painter_at(rect).galley(pos, text, fg);
+            ui.painter_at(label_rect).galley(pos, text, fg);
             copy_cell(
                 ui,
                 rect,
@@ -570,11 +652,7 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
     let scale = TextStyles::default();
     let entries = scale.entries();
     let p = Palette::of(ui);
-    let summary = if p.dark {
-        C::from_white_alpha(128)
-    } else {
-        C::from_black_alpha(153)
-    };
+    let summary = miuix::Colors::of(ui).on_surface_variant_summary;
     let density = ui.pixels_per_point();
     let physical = |dp: f32| (dp * density).round() / density;
     let gap = physical(2.);
@@ -613,7 +691,8 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                                 ui.painter()
                                     .layout_job(s.layout_job(ui, text, fg, max_width))
                             };
-                            let info = layout(scale.footnote2, &detail, summary, width * 0.65);
+                            // The unweighted description is measured before the weighted name.
+                            let info = layout(scale.footnote2, &detail, summary, width);
                             let label = layout(
                                 scale.footnote1,
                                 name,
@@ -684,9 +763,33 @@ mod icon_tests {
         let pages = Pages::default();
         let mut expected = Symbol::ALL.to_vec();
         expected.sort_by_key(|&icon| (icon_initial(icon), icon.name()));
-        assert!(pages.icons.iter().map(|(icon, _)| *icon).eq(expected));
-        for (symbol, key) in pages.icons {
-            assert_eq!(key, symbol.name().to_ascii_lowercase());
+        assert_eq!(pages.icons, expected);
+    }
+
+    #[test]
+    fn grid_uses_one_rounded_column_and_preserves_the_reference_row_pitch() {
+        let line = miuix::typography::TextStyles::default()
+            .footnote2
+            .line_height_points();
+        // At 175% in both README images the first seven labels are
+        // 125 physical pixels apart. Check the far end of a long grid too.
+        for (density, pitch) in [
+            (1., 71.),
+            (1.25, 90.),
+            (1.5, 106.),
+            (1.75, 125.),
+            (2., 142.),
+        ] {
+            let layout = IconGrid::new(380., density, line);
+            let grid = Rect::from_min_size(Pos2::ZERO, vec2(380., layout.height(100)));
+            let first = layout.cell(grid, 0);
+            for row in [1, 7, 24] {
+                let cell = layout.cell(grid, row * layout.columns);
+                assert_eq!(
+                    ((cell.top() - first.top()) * density).round(),
+                    row as f32 * pitch
+                );
+            }
         }
     }
 
@@ -763,20 +866,19 @@ mod icon_tests {
     }
 
     #[test]
-    fn preview_copies_names_and_keeps_grid_weight_and_search() {
+    fn preview_copies_names_and_keeps_grid_weight() {
         let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
         let mut pages = Pages {
-            searching: true,
-            query: "VerticalSplit".into(),
             weight: 412.0,
             ..Default::default()
         };
-        let icon = Symbol::VerticalSplit;
+        let icon = Symbol::Abstract;
         let cell = Id::new(("icon.cell", icon));
         let dialog = Id::new(("icon.preview", icon));
         frame(&ctx, &mut pages, vec![]);
         let notice = click(&ctx, &mut pages, cell, PointerButton::Secondary);
-        assert_eq!(notice.as_deref(), Some("Copied \"VerticalSplit\""));
+        assert_eq!(notice.as_deref(), Some("Copied \"Abstract\""));
         assert!(pages.preview.is_none());
         click(&ctx, &mut pages, cell, PointerButton::Primary);
         assert_eq!(pages.preview.as_ref().unwrap().weight, 412.0);
@@ -792,7 +894,7 @@ mod icon_tests {
             dialog.with("copy"),
             PointerButton::Primary,
         );
-        assert_eq!(notice.as_deref(), Some("Copied \"VerticalSplit\""));
+        assert_eq!(notice.as_deref(), Some("Copied \"Abstract\""));
         frame(
             &ctx,
             &mut pages,
@@ -806,10 +908,13 @@ mod icon_tests {
         );
         assert!(pages.preview.is_none());
         assert_eq!(pages.weight, 412.0);
-        assert!(pages.searching);
-        assert_eq!(pages.query, icon.name());
+        assert!(!pages.searching);
+        assert!(pages.query.is_empty());
     }
 }
+
+#[cfg(test)]
+mod layout_tests;
 
 #[cfg(test)]
 mod color_page_tests {

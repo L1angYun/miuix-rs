@@ -32,6 +32,9 @@ pub struct GlassTextField<'a> {
     password: bool,
     read_only: bool,
     limit: usize,
+    reject_limit: Option<usize>,
+    accept: Option<fn(&str) -> bool>,
+    suffix: Option<&'a str>,
     leading: Option<Symbol>,
     trailing: Option<Symbol>,
     background: Option<Color32>,
@@ -53,6 +56,9 @@ impl<'a> GlassTextField<'a> {
             password: false,
             read_only: false,
             limit: usize::MAX,
+            reject_limit: None,
+            accept: None,
+            suffix: None,
             leading: None,
             trailing: None,
             background: None,
@@ -118,12 +124,33 @@ impl<'a> GlassTextField<'a> {
         self
     }
 
+    /// Reject the entire edit when the result would exceed this UTF-16 length.
+    /// Unlike char_limit this preserves the selected range on a failed paste.
+    pub fn max_length_reject(mut self, limit: usize) -> Self {
+        self.reject_limit = Some(limit);
+        self
+    }
+
+    /// Validate each complete insertion, including paste and IME edits.
+    pub fn accept_insertion(mut self, predicate: fn(&str) -> bool) -> Self {
+        self.accept = Some(predicate);
+        self
+    }
+
+    /// Render an uneditable suffix in the trailing slot, e.g. a percent sign.
+    pub fn suffix(mut self, text: &'a str) -> Self {
+        self.suffix = (!text.is_empty()).then_some(text);
+        self.trailing = None;
+        self
+    }
+
     pub fn leading_icon(mut self, icon: Symbol) -> Self {
         self.leading = Some(icon);
         self
     }
 
     pub fn trailing_icon(mut self, icon: Symbol) -> Self {
+        self.suffix = None;
         self.trailing = Some(icon);
         self
     }
@@ -169,19 +196,40 @@ impl Widget for GlassTextField<'_> {
         let [horizontal, vertical] = self.margin;
         // Preserve the editor's 24-point minimum when the containing UI shrinks.
         let room = (width - 24.).max(0.);
-        let icons = usize::from(self.leading.is_some()) + usize::from(self.trailing.is_some());
-        let show_icons = room >= icons as f32 * ICON_SPACE as f32 + 8.;
+        let suffix = self.suffix.map(|text| {
+            let tint = if enabled {
+                crate::Colors::of(ui).on_surface_variant_actions
+            } else {
+                p.disabled_text
+            };
+            ui.painter()
+                .layout_no_wrap(text.into(), FontId::proportional(FONT), tint)
+        });
+        let right_space = suffix.as_ref().map_or(
+            if self.trailing.is_some() {
+                ICON_SPACE
+            } else {
+                0
+            },
+            |g| (g.size().x.ceil() + f32::from(horizontal)).min(127.) as i8,
+        );
+        let required = f32::from(right_space)
+            + if self.leading.is_some() {
+                f32::from(ICON_SPACE)
+            } else {
+                0.
+            };
+        let show_icons = room >= required + 8.
+            && suffix
+                .as_ref()
+                .is_none_or(|g| g.size().x + f32::from(horizontal) <= 127.);
         let left = if self.leading.is_some() && show_icons {
             ICON_SPACE
         } else {
             0
         };
-        let right = if self.trailing.is_some() && show_icons {
-            ICON_SPACE
-        } else {
-            0
-        };
-        let pad = horizontal.min(((room - f32::from(left + right)) * 0.5) as i8);
+        let right = if show_icons { right_space } else { 0 };
+        let pad = horizontal.min(((room - f32::from(left) - f32::from(right)) * 0.5).max(0.) as i8);
         let mut margin = Margin {
             left: left.saturating_add(pad),
             right: right.saturating_add(pad),
@@ -220,6 +268,11 @@ impl Widget for GlassTextField<'_> {
         let painter = ui.painter_at(rect);
         fill_squircle(&painter, rect, self.radius, background);
         if show_icons {
+            if let Some(galley) = suffix {
+                let pos = rect.right_center()
+                    - vec2(galley.size().x + f32::from(pad), galley.size().y * 0.5);
+                painter.galley(pos, galley, label);
+            }
             let dx = f32::from(pad) + ICON / 2.;
             for (icon, x) in [
                 (self.leading, rect.left() + dx),
@@ -251,6 +304,20 @@ impl Widget for GlassTextField<'_> {
         visuals.selection.bg_fill = accent.gamma_multiply(0.22);
         visuals.selection.stroke.color = accent;
         visuals.text_cursor.stroke.color = accent;
+        let original = if enabled
+            && (self.read_only || self.reject_limit.is_some() || self.accept.is_some())
+        {
+            crate::input::transform::filter(
+                &child,
+                edit_id,
+                self.text,
+                self.read_only,
+                self.reject_limit,
+                self.accept,
+            )
+        } else {
+            None
+        };
         let mut borrowed;
         let buffer: &mut dyn TextBuffer = if self.read_only {
             borrowed = self.text.as_str();
@@ -276,6 +343,9 @@ impl Widget for GlassTextField<'_> {
             edit = edit.hint_text(RichText::new(self.label).font(font).color(label));
         }
         let mut response = child.add(edit);
+        if let Some(events) = original {
+            ui.input_mut(|input| input.events = events);
+        }
         if self.read_only {
             // egui counts attempted edits on an immutable buffer as changes.
             response.flags.remove(egui::response::Flags::CHANGED);

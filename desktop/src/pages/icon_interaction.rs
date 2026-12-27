@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Multi-frame input tests for the actual icon page and its modal layers.
+
+use super::Pages;
+use egui::{
+    CentralPanel, Context, Event, FullOutput, Id, Key, Modifiers, PointerButton, Pos2, RawInput,
+    Rect, ScrollArea, Shape, vec2,
+};
+use miuix::Symbol;
+
+fn frame(ctx: &Context, pages: &mut Pages, events: Vec<Event>) -> FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 640.))),
+        time: Some(ctx.cumulative_frame_nr() as f64 * 0.06),
+        events,
+        ..Default::default()
+    };
+    ctx.run(input, |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            ScrollArea::vertical().animated(false).show(ui, |ui| {
+                pages.show(ui, 1);
+                ui.add_space(104.);
+            });
+        });
+    })
+}
+
+fn label(output: &FullOutput, name: &str) -> Option<Pos2> {
+    // The exact result is below the focused editor repeating the same text.
+    output
+        .shapes
+        .iter()
+        .filter_map(|s| {
+            if let Shape::Text(t) = &s.shape
+                && t.galley.text() == name
+            {
+                let p = s.shape.visual_bounding_rect().center();
+                return s.clip_rect.contains(p).then_some(p);
+            }
+            None
+        })
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+}
+
+fn click(ctx: &Context, pages: &mut Pages, pos: Pos2) {
+    let event = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    // Move the mouse before pressing. An abrupt jump and press together
+    // would apply the whole cursor delta as a ScrollArea drag.
+    frame(ctx, pages, vec![Event::PointerMoved(pos)]);
+    frame(ctx, pages, vec![event(true)]);
+    frame(ctx, pages, vec![event(false)]);
+}
+
+fn settle(ctx: &Context, pages: &mut Pages) -> FullOutput {
+    // Include hits built on the first unobscured frame after a modal spring finishes.
+    for _ in 0..12 {
+        frame(ctx, pages, vec![]);
+    }
+    frame(ctx, pages, vec![])
+}
+
+#[test]
+fn glass_suggestion_fills_and_refocuses_the_editor_at_the_end() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.toggle_search();
+    let visible = settle(&ctx, &mut pages);
+    let [alarm, search, settings] =
+        ["Alarm", "Search", "Settings"].map(|s| label(&visible, s).unwrap());
+    assert!(alarm.y < search.y && search.y < settings.y);
+    click(&ctx, &mut pages, alarm);
+    assert_eq!(pages.query, "Alarm");
+    frame(&ctx, &mut pages, vec![Event::Text("X".into())]);
+    assert_eq!(pages.query, "AlarmX");
+    frame(&ctx, &mut pages, vec![]);
+    assert!(pages.matches.is_empty());
+}
+
+#[test]
+fn selecting_search_hit_jumps_to_full_grid_after_dismissal() {
+    for glass in [true, false] {
+        let ctx = Context::default();
+        let mut pages = Pages {
+            weight: 417.,
+            ..Pages::default()
+        };
+        pages.icon_options(glass, true);
+        let first = settle(&ctx, &mut pages);
+        let cell = Id::new(("icon.cell", Symbol::VerticalSplit));
+        assert!(ctx.read_response(cell).is_none());
+        if glass {
+            pages.toggle_search();
+        } else {
+            click(&ctx, &mut pages, label(&first, "Search icons").unwrap());
+        }
+        let visible = settle(&ctx, &mut pages);
+        assert!(pages.searching);
+        assert_eq!(label(&visible, "Settings").is_some(), glass);
+        frame(&ctx, &mut pages, vec![Event::Text("VerticalSplit".into())]);
+        let results = frame(&ctx, &mut pages, vec![]);
+        click(&ctx, &mut pages, label(&results, "VerticalSplit").unwrap());
+        assert!(
+            !pages.searching,
+            "glass={glass}, hit={:?}",
+            pages.pending_icon
+        );
+        assert_eq!(pages.pending_icon, Some(Symbol::VerticalSplit));
+        settle(&ctx, &mut pages);
+        assert!(pages.query.is_empty() && pages.pending_icon.is_none());
+        assert!(pages.preview.is_none());
+        assert_eq!(pages.weight, 417.);
+        let hit = ctx
+            .read_response(cell)
+            .expect("target not scrolled into view");
+        assert!(hit.interact_rect.is_positive() && hit.rect.top() >= 56.);
+        assert_eq!(pages.icons.len(), Symbol::ALL.len());
+    }
+}
+
+#[test]
+fn keyboard_back_clears_results_without_moving_the_grid() {
+    for back in [Key::Escape, Key::BrowserBack] {
+        let ctx = Context::default();
+        let mut pages = Pages::default();
+        pages.toggle_search();
+        settle(&ctx, &mut pages);
+        frame(&ctx, &mut pages, vec![Event::Text("Search".into())]);
+        frame(&ctx, &mut pages, vec![key(back)]);
+        settle(&ctx, &mut pages);
+        assert!(!pages.searching && pages.query.is_empty());
+        assert!(pages.pending_icon.is_none() && pages.preview.is_none());
+        assert!(
+            ctx.read_response(Id::new(("icon.cell", Symbol::Abstract)))
+                .is_some()
+        );
+    }
+}
+
+fn release(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn plain_search_has_a_non_editable_launcher_and_a_focused_expanded_input() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.icon_options(false, true);
+    settle(&ctx, &mut pages);
+    let launch = Id::new("icon.search.launch");
+    let pager = Id::new("icon.search.pager");
+    let field = pager.with("query");
+    ctx.memory_mut(|m| m.request_focus(launch));
+    frame(&ctx, &mut pages, vec![]);
+    assert!(!pages.searching);
+    frame(&ctx, &mut pages, vec![key(Key::Enter), release(Key::Enter)]);
+    assert!(pages.searching);
+    let open = settle(&ctx, &mut pages);
+    assert!(ctx.memory(|m| m.has_focus(field)));
+    assert!(label(&open, "Search icons").is_none());
+    assert!(label(&open, "Settings").is_none());
+    assert!(label(&open, "Cancel").is_some());
+    assert!(ctx.read_response(launch).is_none());
+    let bounds = ctx.read_response(field).unwrap().rect;
+    frame(&ctx, &mut pages, vec![Event::Text("Alarm".into())]);
+    let results = settle(&ctx, &mut pages);
+    assert!(label(&results, "Alarm").unwrap().y > bounds.bottom());
+    frame(&ctx, &mut pages, vec![key(Key::Enter), release(Key::Enter)]);
+    assert!(pages.searching && pages.query == "Alarm");
+    assert!(ctx.memory(|m| m.has_focus(field)));
+    click(&ctx, &mut pages, bounds.right_center() - vec2(26., 0.));
+    assert!(pages.query.is_empty() && pages.matches.is_empty());
+    assert!(ctx.memory(|m| m.has_focus(field)));
+    frame(&ctx, &mut pages, vec![Event::Text("Search".into())]);
+    let open = frame(&ctx, &mut pages, vec![]);
+    assert_eq!(pages.query, "Search");
+    click(&ctx, &mut pages, label(&open, "Cancel").unwrap());
+    assert!(!pages.searching && pages.query.is_empty());
+    assert!(!ctx.memory(|m| m.has_focus(field)));
+    settle(&ctx, &mut pages);
+    assert!(pages.last_query.is_empty() && pages.matches.is_empty());
+    assert!(ctx.read_response(launch).is_some());
+}
+
+#[test]
+fn ordinary_escape_waits_for_key_up_and_keeps_the_modal_until_the_return_is_done() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.icon_options(false, false);
+    let grid = settle(&ctx, &mut pages);
+    click(&ctx, &mut pages, label(&grid, "Search icons").unwrap());
+    settle(&ctx, &mut pages);
+    frame(&ctx, &mut pages, vec![Event::Text("Alarm".into())]);
+    frame(&ctx, &mut pages, vec![key(Key::Escape)]);
+    assert!(pages.searching && pages.query == "Alarm");
+    frame(&ctx, &mut pages, vec![release(Key::Escape)]);
+    assert!(!pages.searching);
+    assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+    frame(&ctx, &mut pages, vec![Event::Text("ignore".into())]);
+    assert_eq!(pages.query, "Alarm");
+    // read_response may fall back to the previous pass for a removed widget.
+    frame(&ctx, &mut pages, vec![]);
+    assert!(
+        ctx.read_response(Id::new("icon.search.pager").with("cancel"))
+            .is_none()
+    );
+    settle(&ctx, &mut pages);
+    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+    assert!(pages.query.is_empty() && pages.last_query.is_empty() && pages.matches.is_empty());
+    assert!(pages.pending_icon.is_none());
+    assert_eq!(pages.search_offset, 0.);
+}
+
+#[test]
+fn browser_back_during_ordinary_expansion_cannot_leave_a_stale_query_or_focus() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.icon_options(false, true);
+    let grid = settle(&ctx, &mut pages);
+    click(&ctx, &mut pages, label(&grid, "Search icons").unwrap());
+    frame(&ctx, &mut pages, vec![]);
+    frame(&ctx, &mut pages, vec![Event::Text("Icon".into())]);
+    let closed = frame(&ctx, &mut pages, vec![key(Key::BrowserBack)]);
+    assert!(!pages.searching && pages.query.is_empty());
+    assert!(closed.platform_output.ime.is_none());
+    let grid = settle(&ctx, &mut pages);
+    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+    click(&ctx, &mut pages, label(&grid, "Search icons").unwrap());
+    settle(&ctx, &mut pages);
+    frame(&ctx, &mut pages, vec![Event::Text("New".into())]);
+    assert_eq!(pages.query, "New");
+}
+
+#[test]
+fn switching_search_style_disposes_the_inactive_overlay() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.toggle_search();
+    settle(&ctx, &mut pages);
+    frame(&ctx, &mut pages, vec![Event::Text("Alarm".into())]);
+    pages.icon_options(false, true);
+    let plain = settle(&ctx, &mut pages);
+    assert!(!pages.searching && pages.query.is_empty());
+    assert!(label(&plain, "Search icons").is_some());
+    pages.icon_options(true, true);
+    frame(&ctx, &mut pages, vec![]);
+    assert!(
+        ctx.memory(|m| m.top_modal_layer().is_none()),
+        "disposed glass overlay reappeared"
+    );
+    pages.toggle_search();
+    settle(&ctx, &mut pages);
+    frame(&ctx, &mut pages, vec![Event::Text("New".into())]);
+    assert_eq!(pages.query, "New");
+}
+
+#[test]
+fn ordinary_search_resets_a_scrolled_result_list_on_query_change() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut pages = Pages::default();
+    pages.icon_options(false, false);
+    let grid = settle(&ctx, &mut pages);
+    click(&ctx, &mut pages, label(&grid, "Search icons").unwrap());
+    settle(&ctx, &mut pages);
+    frame(&ctx, &mut pages, vec![Event::Text("S".into())]);
+    frame(
+        &ctx,
+        &mut pages,
+        vec![
+            Event::PointerMoved(Pos2::new(180., 290.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -200.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    settle(&ctx, &mut pages);
+    assert!(pages.search_offset > 0.);
+    frame(&ctx, &mut pages, vec![Event::Text("earch".into())]);
+    assert_eq!(pages.query, "Search");
+    assert_eq!(pages.search_offset, 0.);
+    assert_eq!(pages.matches.first(), Some(&Symbol::Search));
+    frame(&ctx, &mut pages, vec![key(Key::BrowserBack)]);
+    frame(&ctx, &mut pages, vec![]);
+    assert!(pages.query.is_empty() && pages.matches.is_empty());
+    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+}
+
+#[test]
+fn plain_header_is_pinned_then_the_field_travels_from_it_to_the_safe_top() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.icon_options(false, true);
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(420., 640.));
+    let launch = Id::new("icon.search.launch");
+    let pager = Id::new("icon.search.pager");
+    let field = pager.with("query");
+    let mut draw = |header, scroll, events| {
+        let mut positions = [None; 2];
+        let input = RawInput {
+            screen_rect: Some(bounds),
+            time: Some(ctx.cumulative_frame_nr() as f64 * 0.06),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    pages.icon_viewport(bounds, 16., header);
+                    ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(header);
+                        pages.show(ui, 1);
+                    });
+                    pages.icon_search_bar(ui, scroll);
+                    positions =
+                        [launch, field].map(|id| ctx.read_response(id).map(|hit| hit.rect.top()));
+                });
+        });
+        positions
+    };
+    assert!(draw(0., 0., vec![])[0].is_none());
+    assert_eq!(draw(108., 0., vec![])[0], Some(108.));
+    let origin = draw(108., 350., vec![])[0].unwrap();
+    assert_eq!(origin, 72.);
+    ctx.memory_mut(|m| m.request_focus(launch));
+    draw(108., 350., vec![key(Key::Space), release(Key::Space)]);
+    assert_eq!(draw(108., 350., vec![])[1], Some(origin));
+    let middle = draw(108., 350., vec![])[1].unwrap();
+    assert!(middle > 28. && middle < origin, "{middle}");
+    assert!(ctx.read_response(pager.with("cancel")).is_none());
+    for _ in 0..6 {
+        draw(108., 350., vec![]);
+    }
+    assert_eq!(ctx.read_response(field).unwrap().rect.top(), 28.);
+    assert!(ctx.read_response(pager.with("cancel")).is_some());
+}
+
+fn key(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn preview_slider_drag_and_keys_stay_local_and_reopen_at_the_grid_weight() {
+    let ctx = Context::default();
+    let mut pages = Pages {
+        weight: 412.5,
+        ..Pages::default()
+    };
+    let grid = settle(&ctx, &mut pages);
+    assert!(label(&grid, "413").is_some());
+    let icon = Symbol::Abstract;
+    let cell = ctx
+        .read_response(Id::new(("icon.cell", icon)))
+        .unwrap()
+        .rect
+        .center();
+    let dialog = Id::new(("icon.preview", icon));
+    click(&ctx, &mut pages, cell);
+    let visible = settle(&ctx, &mut pages);
+    assert!(label(&visible, "wght = 413 (Content)").is_some());
+    let preset = ctx.read_response(dialog.with(0usize)).unwrap().rect;
+    let start = Pos2::new(preset.center().x, preset.top() - 12. - 14.);
+    let end = start + vec2(preset.width() * 3., 0.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &ctx,
+        &mut pages,
+        vec![Event::PointerMoved(start), button(start, true)],
+    );
+    frame(&ctx, &mut pages, vec![Event::PointerMoved(end)]);
+    frame(&ctx, &mut pages, vec![button(end, false)]);
+    let dragged = pages.preview.as_ref().unwrap().weight;
+    assert!((500. ..700.).contains(&dragged), "{dragged}");
+    frame(&ctx, &mut pages, vec![key(Key::ArrowLeft)]);
+    assert!((pages.preview.as_ref().unwrap().weight - (dragged - 5.5)).abs() < 0.01);
+    for (k, expected) in [(Key::Home, 150.), (Key::End, 700.)] {
+        frame(&ctx, &mut pages, vec![key(k)]);
+        assert_eq!(pages.preview.as_ref().unwrap().weight, expected);
+    }
+    assert_eq!(pages.weight, 412.5);
+    let shown = frame(&ctx, &mut pages, vec![]);
+    click(&ctx, &mut pages, label(&shown, "Close").unwrap());
+    assert!(!pages.preview.as_ref().unwrap().open);
+    settle(&ctx, &mut pages);
+    assert!(pages.preview.is_none());
+    let restored = ctx.read_response(Id::new(("icon.cell", icon))).unwrap();
+    assert_eq!(restored.rect.center(), cell);
+    assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+    click(&ctx, &mut pages, cell);
+    assert_eq!(pages.preview.as_ref().unwrap().weight, 412.5);
+}
+
+#[test]
+fn glass_preview_obeys_blur_and_keeps_the_modal_through_exit() {
+    for (blur, back) in [(false, Key::Escape), (true, Key::BrowserBack)] {
+        let ctx = Context::default();
+        let mut pages = Pages::default();
+        pages.icon_options(true, blur);
+        settle(&ctx, &mut pages);
+        let cell = ctx
+            .read_response(Id::new(("icon.cell", Symbol::Abstract)))
+            .unwrap()
+            .rect
+            .center();
+        click(&ctx, &mut pages, cell);
+        let visible = settle(&ctx, &mut pages);
+        let primitives = ctx.tessellate(visible.shapes, visible.pixels_per_point);
+        assert_eq!(
+            primitives.iter().any(|p| matches!(&p.primitive,
+                egui::epaint::Primitive::Mesh(m) if m.texture_id == crate::gpu::OVERLAY_GLASS
+            )),
+            blur
+        );
+        frame(&ctx, &mut pages, vec![key(back)]);
+        assert!(!pages.preview.as_ref().unwrap().open);
+        pages.toggle_search();
+        assert!(!pages.searching);
+        let exit = frame(&ctx, &mut pages, vec![Event::Copy]);
+        assert!(exit.platform_output.commands.is_empty());
+        settle(&ctx, &mut pages);
+        assert!(pages.preview.is_none());
+    }
+}

@@ -16,7 +16,7 @@
 //! ```
 
 use crate::{
-    Badge, GlassSurface, Palette, Symbol,
+    Badge, GlassPress, GlassSurface, Palette, Symbol,
     geometry::{fill_squircle, squircle_points},
     glass::{Badges, nav_content},
 };
@@ -32,12 +32,17 @@ const PITCH: f32 = 46.;
 const ROW: f32 = 42.;
 const CAPSULE: f32 = 44.;
 const DIVIDER: f32 = 17.;
+const CONTENT_PADDING: f32 = 12.;
+const LABEL_START: f32 = CONTENT_PADDING + 36.;
+const LABEL_INSETS: f32 = LABEL_START + CONTENT_PADDING;
 const BADGE_SPACING: f32 = 4.;
 const BADGE_RESERVE: f32 = 32.; // Twice BadgeDefaults.LargeSize, also for dots.
 
 /// The toggle is pinned while the destination column scrolls. When all rows
 /// fit, a vertical drag previews a choice. In the capsule, drag horizontally.
 /// Selection commits on release. Escape cancels an in-progress gesture.
+/// An index outside `labels` leaves the rail unselected until a destination
+/// is activated. Layout never rewrites the caller's selection.
 #[must_use = "Add this rail with ui.add(...)"]
 pub struct GlassNavigationRail<'a> {
     selected: &'a mut usize,
@@ -163,13 +168,14 @@ fn relative_rect(panel: Rect, local: Rect, rtl: bool) -> Rect {
 // icon column emerges, transfer the badge to the icon's upper end.
 fn row_content(
     row: Rect,
+    collapsed_lead: f32,
     t: f32,
     label: Vec2,
     badge: Vec2,
     alpha: f32,
     rtl: bool,
 ) -> (Pos2, Pos2, Rect) {
-    let lead = egui::lerp(((row.width() - label.x) * 0.5)..=48., t);
+    let lead = egui::lerp(collapsed_lead..=LABEL_START, t);
     let label_start = lead - (badge.x + BADGE_SPACING) * alpha * 0.5 * (1. - t);
     let text = pos2(
         relative_x(row, label_start + if rtl { label.x } else { 0. }, rtl),
@@ -192,6 +198,57 @@ fn row_content(
         text,
         icon,
         relative_rect(row, Rect::from_min_size(pos2(x, y), badge), rtl),
+    )
+}
+
+// Secondary destinations retain their full icon column even while only part
+// of the row is visible. Primary labels start in the *original* slot, not
+// in the rectangle that is already halfway to the expanded width.
+fn label_geometry(slot: f32, label: f32, item: f32, t: f32, primary: bool) -> (f32, f32) {
+    let expanded = (item - LABEL_INSETS).max(1.);
+    if !primary {
+        return (LABEL_START, expanded);
+    }
+    let source = label.min(slot);
+    let minimum = if label > slot {
+        source.min(expanded)
+    } else {
+        expanded
+    };
+    (
+        (slot - source) * 0.5,
+        egui::lerp(source..=expanded, t).max(minimum).max(1.),
+    )
+}
+
+fn secondary_alpha(t: f32) -> f32 {
+    ((t - 0.35) / 0.65).clamp(0., 1.)
+}
+
+fn divider_bounds(
+    panel: Rect,
+    slots: &[f32],
+    item_width: f32,
+    scroll: f32,
+    t: f32,
+    rtl: bool,
+) -> Rect {
+    let primary = slots.len() - 1;
+    let start = slots[primary - 1];
+    let slot_width = slots[primary] - start;
+    let x = egui::lerp(start + CONTENT_PADDING..=MARGIN + CONTENT_PADDING, t);
+    let width = egui::lerp(
+        (slot_width - 2. * CONTENT_PADDING).max(0.)..=(item_width - 2. * CONTENT_PADDING).max(0.),
+        t,
+    );
+    let y = egui::lerp(
+        CAPSULE * 0.5..=FIRST + PITCH * primary as f32 + (DIVIDER - 0.5) * 0.5 - scroll,
+        t,
+    );
+    relative_rect(
+        panel,
+        Rect::from_min_size(pos2(x, y), vec2(width, 0.5)),
+        rtl,
     )
 }
 
@@ -278,6 +335,67 @@ impl Spring {
     }
 }
 
+// The panel and primary icons use different tween durations. Retarget from
+// the displayed values: easing a reversed linear clock jumps for this curve.
+#[derive(Clone, Copy)]
+struct Flight {
+    expanded: bool,
+    elapsed: f32,
+    from: [f32; 3],
+    morph: f32,
+    icons: f32,
+    start: Spring,
+}
+
+impl Flight {
+    fn at(expanded: bool) -> Self {
+        let value = f32::from(expanded);
+        Self {
+            expanded,
+            elapsed: 0.30,
+            from: [value; 3],
+            morph: value,
+            icons: value,
+            start: Spring::at(value),
+        }
+    }
+
+    fn step(&mut self, expanded: bool, dt: f32) -> bool {
+        if !dt.is_finite() {
+            *self = Self::at(expanded);
+            return false;
+        }
+        if self.expanded != expanded {
+            self.expanded = expanded;
+            self.elapsed = 0.;
+            self.from = [self.morph, self.icons, self.start.value];
+            return true;
+        }
+        self.elapsed = (self.elapsed + dt).min(0.30);
+        let [morph, icons, start] = self.from;
+        let target = f32::from(expanded);
+        let fraction = easing(self.elapsed / 0.30);
+        let icon_time = if expanded { 0.20 } else { 0.12 };
+        self.morph = egui::lerp(morph..=target, fraction);
+        self.icons = egui::lerp(icons..=target, easing((self.elapsed / icon_time).min(1.)));
+        let mut moving = self.elapsed < 0.30;
+        if expanded {
+            let x = egui::lerp(start..=1., fraction);
+            if dt > 0. {
+                self.start.velocity = if moving {
+                    (x - self.start.value) / dt
+                } else {
+                    0.
+                };
+            }
+            self.start.value = x;
+        } else {
+            moving |= self.start.step(0., 200_f32.sqrt(), 0.8, dt);
+        }
+        moving
+    }
+}
+
 impl Widget for GlassNavigationRail<'_> {
     fn ui(mut self, ui: &mut Ui) -> Response {
         let count = self.labels.len();
@@ -303,20 +421,23 @@ impl Widget for GlassNavigationRail<'_> {
                 )
             })
             .collect();
-        let widths: Vec<_> = self.labels[..self.primary]
+        let label_widths: Vec<_> = self.labels[..self.primary]
             .iter()
-            .enumerate()
-            .map(|(index, label)| {
+            .map(|label| {
                 ui.painter()
                     .layout_no_wrap((*label).into(), font.clone(), Color32::WHITE)
                     .size()
                     .x
                     .ceil()
-                    + BADGE_RESERVE * badge_alpha[index]
             })
             .collect();
+        let widths: Vec<_> = label_widths
+            .iter()
+            .zip(&badge_alpha)
+            .map(|(label, alpha)| label + BADGE_RESERVE * alpha)
+            .collect();
         let (collapsed_w, slots) = collapsed_slots(&widths, viewport.width(), self.toggle);
-        let mut selected = (*self.selected).min(count - 1);
+        let mut selected = (*self.selected < count).then_some(*self.selected);
         let mut state = ui.data(|d| d.get_temp::<State>(id)).unwrap_or_else(|| {
             State::new(
                 self.expanded.as_deref().copied().unwrap_or(true),
@@ -346,22 +467,8 @@ impl Widget for GlassNavigationRail<'_> {
         let dt = if fresh { ui.input(|i| i.stable_dt) } else { 0. };
         let spring_dt = if animate { dt } else { f32::INFINITY };
         let target = f32::from(expanded);
-        let tween = |name, duration| {
-            ui.ctx().animate_bool_with_time_and_easing(
-                id.with(name),
-                expanded,
-                if animate { duration } else { 0. },
-                easing,
-            )
-        };
-        let morph = tween("morph", 0.30);
-        let icon_alpha = tween("icons", if expanded { 0.20 } else { 0.12 });
-        let mut moving = false;
-        if expanded {
-            state.start = Spring::at(morph);
-        } else {
-            moving |= state.start.step(0., 200_f32.sqrt(), 0.8, spring_dt);
-        }
+        let mut moving = state.flight.step(expanded, spring_dt);
+        let morph = state.flight.morph;
         let (speed, damping) = if expanded {
             (220_f32.sqrt(), 0.83)
         } else {
@@ -379,11 +486,12 @@ impl Widget for GlassNavigationRail<'_> {
         };
         let panel_h = (h - 2. * MARGIN).max(CAPSULE);
         let panel_w = self.width.min((viewport.width() - 2. * MARGIN).max(1.));
+        let item_width = (panel_w - 2. * MARGIN).max(0.);
         let width = egui::lerp(collapsed_w..=panel_w, morph);
         let height = egui::lerp(CAPSULE..=panel_h, state.height.value).max(CAPSULE);
         let x = egui::lerp(
             (viewport.width() - collapsed_w) * 0.5..=MARGIN,
-            state.start.value,
+            state.flight.start.value,
         );
         let panel = relative_rect(
             viewport,
@@ -414,7 +522,8 @@ impl Widget for GlassNavigationRail<'_> {
                 panel.top() + 22. + 12. * morph,
             );
             let area =
-                Rect::from_center_size(center, Vec2::splat(38. + 6. * morph)).intersect(panel);
+                Rect::from_center_size(center, Vec2::splat(if expanded { CAPSULE } else { 38. }))
+                    .intersect(panel);
             let toggle = ui
                 .interact(area, id.with("toggle"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -431,7 +540,9 @@ impl Widget for GlassNavigationRail<'_> {
             });
             let glyph = Rect::from_center_size(center, Vec2::splat(28.));
             let painter = ui.painter_at(panel);
-            if toggle.hovered() || toggle.has_focus() || toggle.is_pointer_button_down_on() {
+            if expanded
+                && (toggle.hovered() || toggle.has_focus() || toggle.is_pointer_button_down_on())
+            {
                 let alpha = if toggle.is_pointer_button_down_on() {
                     0.14
                 } else {
@@ -439,14 +550,24 @@ impl Widget for GlassNavigationRail<'_> {
                 };
                 fill_squircle(&painter, area, 22., p.on_surface.gamma_multiply(alpha));
             }
-            if morph > 0. {
-                Symbol::TopNavigation.paint(&painter, glyph, p.on_surface.gamma_multiply(morph));
+            let press = GlassPress::new().enabled(!expanded).progress(ui, &toggle);
+            let content = 1. - 0.4 * press;
+            moving |= state
+                .toggle
+                .step(target, std::f32::consts::TAU / 0.3, 1., spring_dt);
+            let top = state.toggle.value.clamp(0., 1.);
+            if top > 0. {
+                Symbol::TopNavigation.paint(
+                    &painter,
+                    glyph,
+                    p.on_surface.gamma_multiply(top * content),
+                );
             }
-            if morph < 1. {
+            if top < 1. {
                 Symbol::SidebarExpand.paint(
                     &painter,
                     glyph,
-                    p.on_surface.gamma_multiply(1. - morph),
+                    p.on_surface.gamma_multiply((1. - top) * content),
                 );
             }
             if toggle.clicked() {
@@ -462,8 +583,11 @@ impl Widget for GlassNavigationRail<'_> {
         let body = Rect::from_min_max(panel.min + vec2(0., HEADER * morph), panel.max);
         let max_scroll = (content_height(count, self.primary) - panel_h).max(0.);
         let settled = expanded && morph == 1. && state.rows.iter().all(|s| s.value == 1.);
-        if expanded && (state.last_selected != selected || state.frame == u64::MAX) {
-            state.reveal(selected, self.primary, panel_h, max_scroll);
+        if expanded
+            && (state.last_selected != selected || state.frame == u64::MAX)
+            && let Some(index) = selected
+        {
+            state.reveal(index, self.primary, panel_h, max_scroll);
         }
         if settled && fresh {
             state.scroll(ui, body, id.with("scroll"), max_scroll, dt);
@@ -504,12 +628,12 @@ impl Widget for GlassNavigationRail<'_> {
         let mut focus = None;
         let mut captured = false;
         for i in 0..count {
-            let t = state.rows[i].value.clamp(0., 1.);
+            let t = state.row_fraction(i, self.primary);
             let tab = i.min(self.primary - 1);
             let from = Rect::from_min_max(pos2(slots[tab], 3.), pos2(slots[tab + 1], 41.));
             let to = Rect::from_min_size(
                 pos2(MARGIN, row_top(i, self.primary) - state.offset),
-                vec2((panel_w - 2. * MARGIN).max(0.), ROW),
+                vec2(item_width, ROW),
             );
             let row = relative_rect(panel, from.lerp_towards(&to, t), rtl);
             rows.push(row);
@@ -557,7 +681,7 @@ impl Widget for GlassNavigationRail<'_> {
                 if (hit.clicked() && !key_press && !state.cancelled && state.drag.is_none())
                     || (hit.has_focus() && key_release)
                 {
-                    selected = i;
+                    selected = Some(i);
                 }
                 if drag_rows && hit.is_pointer_button_down_on() && down {
                     captured = true;
@@ -588,7 +712,7 @@ impl Widget for GlassNavigationRail<'_> {
             hits.push(Some(hit));
         }
         if let Some(index) = focus {
-            selected = index;
+            selected = Some(index);
             ui.memory_mut(|m| m.request_focus(id.with(index)));
         }
         if !ui.is_enabled() || cancel || state.cancelled || (!captured && !release) {
@@ -641,34 +765,35 @@ impl Widget for GlassNavigationRail<'_> {
                     drag.index = index;
                 }
                 if release {
-                    selected = drag.index;
+                    selected = Some(drag.index);
                     state.drag = None;
                 } else {
                     state.drag = Some(drag);
                 }
             }
         }
-        if ui.is_enabled() && *self.selected != selected {
-            *self.selected = selected;
+        if ui.is_enabled()
+            && let Some(index) = selected
+            && *self.selected != index
+        {
+            *self.selected = index;
             response.mark_changed();
             if expanded {
-                state.reveal(selected, self.primary, panel_h, max_scroll);
+                state.reveal(index, self.primary, panel_h, max_scroll);
             }
             ui.ctx().request_repaint();
         }
         state.last_selected = selected;
-        if selected < self.primary {
-            state.last_primary = selected;
+        if let Some(index) = selected.filter(|&index| index < self.primary) {
+            state.last_primary = index;
         }
         // Expanded presses use a row indication. Only the collapsed capsule
         // moves its selection indicator before the user lifts their finger.
         let horizontal_drag = state.drag.filter(|d| d.horizontal);
-        let active = horizontal_drag.map_or(selected, |drag| drag.index);
-        let tab = if active < self.primary {
-            active
-        } else {
-            state.last_primary
-        };
+        let active = horizontal_drag.map(|drag| drag.index).or(selected);
+        let tab = active
+            .filter(|&i| i < self.primary)
+            .unwrap_or(state.last_primary);
         let aim = horizontal_drag.map_or([slots[tab], slots[tab + 1]], |d| d.edges);
         for (i, edge) in state.indicator.iter_mut().enumerate() {
             let lead = (aim[i] > edge.value) == (i == 1);
@@ -681,66 +806,81 @@ impl Widget for GlassNavigationRail<'_> {
             };
             moving |= edge.step(aim[i], std::f32::consts::TAU / period, damping, spring_dt);
         }
-        moving |= state
-            .y
-            .step(row_top(active, self.primary), 24., 0.88, spring_dt);
-        let fraction = state.rows[active].value.clamp(0., 1.);
-        let start = state.indicator[0]
-            .value
-            .clamp(slots[0], slots[self.primary]);
-        let end = state.indicator[1].value.clamp(start, slots[self.primary]);
-        let collapsed = Rect::from_min_max(pos2(start, 3.), pos2(end, 41.));
-        let column = Rect::from_min_size(
-            pos2(MARGIN, state.y.value - state.offset),
-            vec2((panel_w - 2. * MARGIN).max(0.), ROW),
-        );
-        let chip = relative_rect(panel, collapsed.lerp_towards(&column, fraction), rtl);
-        let pressed = ui.ctx().animate_bool_with_time(
-            id.with("press"),
-            horizontal_drag.is_some(),
-            if animate { 0.15 } else { 0. },
-        );
-        let chip = Rect::from_center_size(chip.center(), chip.size() * (1. - 0.1 * pressed));
-        let tint = if self.dynamic {
-            p.primary
-        } else if p.dark {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        };
-        let alpha = if p.dark {
-            0.12 + 0.14 * pressed
-        } else {
-            0.06 + 0.1 * pressed
-        };
         let painter = ui.painter_at(body);
-        fill_squircle(
-            &painter,
-            chip,
-            chip.height() / 2.,
-            tint.gamma_multiply(alpha),
-        );
+        if let Some(active) = active {
+            let held = horizontal_drag.is_some();
+            let period = if held { 0.15 } else { 0.30 };
+            let scale = if held {
+                crate::glass_press_scale(38., 1.)
+            } else {
+                1.
+            };
+            moving |= state
+                .scale
+                .step(scale, std::f32::consts::TAU / period, 0.99, spring_dt);
+            let (damping, period) = if held { (1., 0.20) } else { (0.95, 0.35) };
+            moving |= state.fill.step(
+                f32::from(held),
+                std::f32::consts::TAU / period,
+                damping,
+                spring_dt,
+            );
+            let fraction = state.row_fraction(active, self.primary);
+            let start = state.indicator[0]
+                .value
+                .clamp(slots[0], slots[self.primary]);
+            let end = state.indicator[1].value.clamp(start, slots[self.primary]);
+            let collapsed = Rect::from_min_max(pos2(start, 3.), pos2(end, 41.));
+            let column = Rect::from_min_size(
+                pos2(MARGIN, row_top(active, self.primary) - state.offset),
+                vec2(item_width, ROW),
+            );
+            let chip = relative_rect(panel, collapsed.lerp_towards(&column, fraction), rtl);
+            let pressed = state.fill.value.clamp(0., 1.);
+            let chip = Rect::from_center_size(chip.center(), chip.size() * state.scale.value);
+            let tint = if self.dynamic {
+                p.primary
+            } else if p.dark {
+                Color32::WHITE
+            } else {
+                Color32::BLACK
+            };
+            let alpha = if p.dark {
+                0.12 + 0.14 * pressed
+            } else {
+                0.06 + 0.1 * pressed
+            };
+            fill_squircle(
+                &painter,
+                chip,
+                chip.height() / 2.,
+                tint.gamma_multiply(alpha),
+            );
+        } else {
+            state.scale = Spring::at(1.);
+            state.fill = Spring::at(0.);
+        }
 
-        if self.primary < count && morph > 0.35 {
-            let y =
-                panel.top() + FIRST + PITCH * self.primary as f32 + DIVIDER * 0.5 - state.offset;
-            if width > 48. {
+        if self.primary < count {
+            let t = state.rows[self.primary].value.clamp(0., 1.);
+            let divider = divider_bounds(panel, &slots, item_width, state.offset, t, rtl);
+            let alpha = secondary_alpha(t);
+            if alpha > 0. && divider.is_positive() {
                 painter.hline(
-                    panel.left() + 24. ..=panel.right() - 24.,
-                    y,
-                    Stroke::new(0.5_f32, p.divider.gamma_multiply((morph - 0.35) / 0.65)),
+                    divider.x_range(),
+                    divider.center().y,
+                    Stroke::new(0.5_f32, p.divider.gamma_multiply(alpha)),
                 );
             }
         }
         for (i, (row, hit)) in rows.into_iter().zip(hits).enumerate() {
-            let selected =
-                i == selected || (!expanded && selected >= self.primary && i == state.last_primary);
-            let t = state.rows[i].value.clamp(0., 1.);
-            let visibility = if i < self.primary {
-                1.
-            } else {
-                ((t - 0.35) / 0.65).clamp(0., 1.)
-            };
+            let selected = selected == Some(i)
+                || (!expanded
+                    && selected.is_some_and(|index| index >= self.primary)
+                    && i == state.last_primary);
+            let t = state.row_fraction(i, self.primary);
+            let primary = i < self.primary;
+            let visibility = if primary { 1. } else { secondary_alpha(t) };
             if visibility == 0. || !row.intersects(body) || !row.is_positive() {
                 continue;
             }
@@ -759,7 +899,12 @@ impl Widget for GlassNavigationRail<'_> {
                     } else {
                         0.05
                     };
-                    fill_squircle(&painter, row, ROW / 2., p.on_surface.gamma_multiply(alpha));
+                    fill_squircle(
+                        &painter,
+                        row,
+                        ROW / 2.,
+                        p.on_surface.gamma_multiply(alpha * visibility),
+                    );
                 }
                 if hit.has_focus() && !hit.hovered() {
                     let path = squircle_points(row.shrink(1.), ROW / 2.);
@@ -793,8 +938,14 @@ impl Widget for GlassNavigationRail<'_> {
                     .map_or_else(Badge::dot, Badge::new)
             });
             let badge_size = badge.map_or(Vec2::ZERO, |badge| badge.size(ui));
-            let badge_space = (badge_size.x + 2. * BADGE_SPACING) * (1. - t) * badge_visibility;
-            let text_w = (row.width() - 60. * t - badge_space).max(1.);
+            let slot = i.min(self.primary - 1);
+            let (collapsed_lead, text_w) = label_geometry(
+                slots[slot + 1] - slots[slot],
+                label_widths[slot],
+                item_width,
+                t,
+                primary,
+            );
             let row_painter = painter.with_clip_rect(row);
             let mut job = egui::text::LayoutJob::simple_singleline(
                 self.labels[i].into(),
@@ -803,15 +954,26 @@ impl Widget for GlassNavigationRail<'_> {
             );
             job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
             let text = row_painter.layout_job(job);
-            let (at, icon_center, bounds) =
-                row_content(row, t, text.size(), badge_size, badge_visibility, rtl);
+            let (at, icon_center, bounds) = row_content(
+                row,
+                collapsed_lead,
+                t,
+                text.size(),
+                badge_size,
+                badge_visibility,
+                rtl,
+            );
             if let Some(icon) = self.icons.get(i)
-                && icon_alpha > 0.
+                && (!primary || state.flight.icons > 0.)
             {
                 icon.paint(
                     &row_painter,
                     Rect::from_center_size(icon_center, Vec2::splat(28.)),
-                    color.gamma_multiply(icon_alpha),
+                    if primary {
+                        color.gamma_multiply(state.flight.icons)
+                    } else {
+                        color
+                    },
                 );
             }
             row_painter.galley(at, text, color);
@@ -863,14 +1025,16 @@ struct Gesture {
 struct State {
     expanded: bool,
     last_primary: usize,
-    last_selected: usize,
+    last_selected: Option<usize>,
     frame: u64,
     rows: Vec<Spring>,
     badge_text: Vec<Option<std::sync::Arc<str>>>,
     height: Spring,
-    start: Spring,
+    flight: Flight,
+    toggle: Spring,
     indicator: [Spring; 2],
-    y: Spring,
+    scale: Spring,
+    fill: Spring,
     offset: f32,
     speed: f32,
     drag: Option<Gesture>,
@@ -878,25 +1042,40 @@ struct State {
 }
 
 impl State {
-    fn new(expanded: bool, selected: usize, count: usize, primary: usize, slots: &[f32]) -> Self {
+    fn new(
+        expanded: bool,
+        selected: Option<usize>,
+        count: usize,
+        primary: usize,
+        slots: &[f32],
+    ) -> Self {
         let fraction = Spring::at(f32::from(expanded));
-        let main = if selected < primary { selected } else { 0 };
+        let main = selected.filter(|&index| index < primary).unwrap_or(0);
         Self {
             expanded,
             last_primary: main,
             last_selected: selected,
             frame: u64::MAX,
-            rows: vec![fraction; count],
+            rows: vec![fraction; count + usize::from(primary < count)],
             badge_text: vec![None; primary],
             height: fraction,
-            start: fraction,
+            flight: Flight::at(expanded),
+            toggle: fraction,
             indicator: [Spring::at(slots[main]), Spring::at(slots[main + 1])],
-            y: Spring::at(row_top(selected, primary)),
+            scale: Spring::at(1.),
+            fill: Spring::at(0.),
             offset: 0.,
             speed: 0.,
             drag: None,
             cancelled: false,
         }
+    }
+
+    fn row_fraction(&self, index: usize, primary: usize) -> f32 {
+        // The divider flies on its own spring between the two sections.
+        self.rows[index + usize::from(index >= primary)]
+            .value
+            .clamp(0., 1.)
     }
 
     fn reveal(&mut self, index: usize, primary: usize, panel_h: f32, max: f32) {
@@ -950,6 +1129,9 @@ impl State {
 }
 
 #[cfg(test)]
+mod motion_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput};
@@ -960,7 +1142,8 @@ mod tests {
         let text = vec2(60., 18.);
         for rtl in [false, true] {
             for size in [Vec2::splat(6.), Vec2::splat(16.)] {
-                let (start, _, collapsed) = row_content(row, 0., text, size, 1., rtl);
+                let lead = (row.width() - text.x) * 0.5;
+                let (start, _, collapsed) = row_content(row, lead, 0., text, size, 1., rtl);
                 let label = Rect::from_min_size(start, text);
                 let group = label.union(collapsed);
                 assert_eq!(group.center(), row.center());
@@ -970,7 +1153,7 @@ mod tests {
                 } else {
                     assert_eq!(label.right() + 4., collapsed.left());
                 }
-                let (_, at, expanded) = row_content(row, 1., text, size, 1., rtl);
+                let (_, at, expanded) = row_content(row, lead, 1., text, size, 1., rtl);
                 let icon = Rect::from_center_size(at, Vec2::splat(28.));
                 let overlap = if size.x > 6. { 12. } else { 6. };
                 assert_eq!(
@@ -985,7 +1168,7 @@ mod tests {
                     },
                     overlap
                 );
-                let (_, _, fading) = row_content(row, 1., text, size, 0.5, rtl);
+                let (_, _, fading) = row_content(row, lead, 1., text, size, 0.5, rtl);
                 assert_eq!(expanded, fading);
             }
         }
@@ -1103,7 +1286,7 @@ mod tests {
     #[test]
     fn reveal_scrolls_under_the_fixed_header_and_across_the_divider() {
         let (_, slots) = collapsed_slots(&[30.; 4], 720., true);
-        let mut state = State::new(true, 0, 8, 4, &slots);
+        let mut state = State::new(true, Some(0), 8, 4, &slots);
         let panel = 200.;
         let limit = content_height(8, 4) - panel;
         state.reveal(7, 4, panel, limit);

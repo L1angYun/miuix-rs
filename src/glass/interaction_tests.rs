@@ -50,36 +50,64 @@ struct Scene {
     ctx: Context,
     selected: usize,
     activations: Vec<usize>,
+    id: Option<egui::Id>,
+    clicked: bool,
+    changed: bool,
+    blurred: bool,
+    rtl: bool,
+    delay: f64,
+    events: Vec<egui::output::OutputEvent>,
 }
 
 impl Scene {
+    fn focus(&self, index: usize) {
+        self.ctx
+            .memory_mut(|m| m.request_focus(self.id.unwrap().with(index)));
+    }
+
+    fn focused(&self, index: usize) -> bool {
+        self.ctx
+            .memory(|m| m.has_focus(self.id.unwrap().with(index)))
+    }
+
     fn frame(&mut self, events: Vec<Event>) -> Motion {
         self.render(events, false)
     }
 
     fn render(&mut self, events: Vec<Event>, repeat: bool) -> Motion {
         let mut state = None;
+        let time = self.ctx.input(|i| i.time) + 1. / 60. + std::mem::take(&mut self.delay);
         let input = RawInput {
             events,
+            time: Some(time),
+            focused: !self.blurred,
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(256., 180.))),
             ..Default::default()
         };
         let mut passes = 0;
-        let _ = self.ctx.run(input, |ctx| {
+        let output = self.ctx.run(input, |ctx| {
             passes += 1;
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                let response = ui.add(
-                    GlassNavigationBar::new(&mut self.selected, &["A", "B", "C"])
-                        .horizontal_margin(0.)
-                        .on_select(|index| self.activations.push(index)),
-                );
-                let id = response.id.with(("glass", 3usize, false, false));
+                let bar = GlassNavigationBar::new(&mut self.selected, &["A", "B", "C"])
+                    .horizontal_margin(0.)
+                    .on_select(|index| self.activations.push(index));
+                let response = if self.rtl {
+                    ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| ui.add(bar))
+                        .inner
+                } else {
+                    ui.add(bar)
+                };
+                let id = response.id.with(("glass", 3usize, false, self.rtl));
+                self.id = Some(id);
+                self.changed = response.changed();
+                self.clicked = response.clicked();
                 state = ui.data(|data| data.get_temp::<Motion>(id));
             });
             if repeat && ctx.current_pass_index() == 0 {
                 ctx.request_discard("Repeat navigation layout");
             }
         });
+        self.events = output.platform_output.events;
         if repeat {
             assert_eq!(passes, 2);
         }
@@ -108,6 +136,154 @@ fn mouse(phase: TouchPhase, x: f32) -> Vec<Event> {
             modifiers: Default::default(),
         },
     ]
+}
+
+fn key(key: Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        pressed,
+        physical_key: None,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn activating_keys_commit_only_on_matched_release_and_report_one_accessible_click() {
+    use egui::output::OutputEvent;
+    for activation in [Key::Space, Key::Enter] {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        s.focus(1);
+        s.frame(vec![]);
+        s.frame(vec![key(activation, false)]);
+        assert!(s.activations.is_empty(), "orphan key up");
+        for _ in 0..3 {
+            s.frame(vec![key(activation, true)]);
+            assert!(s.activations.is_empty());
+            assert!(!s.clicked);
+            assert!(s.events.is_empty());
+        }
+        s.frame(vec![key(activation, false)]);
+        assert_eq!(s.activations, [1]);
+        assert!(s.clicked && s.changed);
+        assert!(matches!(&s.events[..], [OutputEvent::Clicked(info)]
+            if info.label.as_deref() == Some("B") && info.selected == Some(true)));
+        s.render(vec![key(activation, true), key(activation, false)], true);
+        assert_eq!(s.activations, [1, 1]);
+    }
+}
+
+#[test]
+fn keyboard_navigation_moves_focus_without_transferring_a_held_key() {
+    let mut s = Scene::default();
+    s.frame(vec![]);
+    s.focus(0);
+    s.frame(vec![]);
+    s.frame(vec![key(Key::Enter, true)]);
+    s.frame(vec![
+        key(Key::ArrowRight, true),
+        key(Key::ArrowRight, false),
+    ]);
+    assert!(s.focused(1));
+    assert!(
+        matches!(&s.events[..], [egui::output::OutputEvent::FocusGained(info)]
+        if info.label.as_deref() == Some("B") && info.selected == Some(false)),
+        "{:?}",
+        s.events
+    );
+    s.frame(vec![key(Key::Enter, true)]);
+    s.frame(vec![key(Key::Enter, false)]);
+    assert!(s.activations.is_empty());
+    assert!(!s.clicked);
+    for (direction, target) in [
+        (Key::End, 2),
+        (Key::Home, 0),
+        (Key::ArrowRight, 1),
+        (Key::ArrowLeft, 0),
+    ] {
+        s.frame(vec![key(direction, true), key(direction, false)]);
+        assert!(s.focused(target), "{direction:?}");
+        assert!(s.activations.is_empty());
+    }
+}
+
+#[test]
+fn spatial_arrow_traversal_in_rtl_does_not_skip_an_item_after_home_or_end() {
+    let mut s = Scene {
+        rtl: true,
+        ..Default::default()
+    };
+    s.frame(vec![]);
+    s.focus(0);
+    for (direction, target) in [
+        (Key::ArrowLeft, 1),
+        (Key::ArrowRight, 0),
+        (Key::End, 2),
+        (Key::ArrowRight, 1),
+    ] {
+        s.frame(vec![key(direction, true), key(direction, false)]);
+        assert!(s.focused(target), "{direction:?}");
+        assert!(s.activations.is_empty());
+    }
+}
+
+#[test]
+fn focus_loss_escape_and_disposal_cancel_keyboard_activation() {
+    for reason in 0..3 {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        s.focus(2);
+        s.frame(vec![key(Key::Space, true)]);
+        match reason {
+            0 => {
+                s.blurred = true;
+                s.frame(vec![]);
+                s.blurred = false;
+            }
+            1 => {
+                s.frame(vec![key(Key::Escape, true)]);
+            }
+            _ => s.absent_frame(false),
+        }
+        s.focus(2);
+        s.frame(vec![key(Key::Space, false)]);
+        assert!(s.activations.is_empty());
+        assert!(!s.clicked);
+    }
+}
+
+#[test]
+fn holding_a_touch_past_eguis_context_menu_delay_keeps_the_primary_contact() {
+    let mut s = Scene::default();
+    s.frame(vec![]);
+    s.frame(primary(Start, 120.));
+    s.delay = 1.5;
+    assert!(s.frame(vec![]).gesture.is_some());
+    assert!(s.activations.is_empty());
+    let other = (PRIMARY.0, TouchId(88));
+    s.frame(vec![touch(other, Start, 20.), touch(other, Cancel, 20.)]);
+    assert_eq!(s.frame(primary(Move, 205.)).gesture.unwrap().pressed, 2);
+    s.frame(primary(End, 205.));
+    assert_eq!(s.activations, [2]);
+}
+
+#[test]
+fn cancellation_must_suppress_the_synthetic_pointer_click_too() {
+    let mut s = Scene::default();
+    s.frame(vec![]);
+    s.frame(primary(Start, 120.));
+    // Some hosts echo the last known coordinates on cancel.
+    let mut cancel = primary(End, 120.);
+    cancel[0] = touch(PRIMARY, Cancel, 120.);
+    s.frame(cancel);
+    assert!(s.activations.is_empty());
+    assert!(!s.clicked);
+    s.frame(mouse(Start, 205.));
+    s.frame(vec![key(Key::Escape, true)]);
+    s.frame(mouse(End, 205.));
+    assert!(s.activations.is_empty());
+    assert!(!s.clicked);
 }
 
 #[test]
@@ -228,6 +404,95 @@ fn touch_move_and_its_pointer_echo_drive_the_trail_only_once() {
 
 fn close(a: f32, b: f32) {
     assert!((a - b).abs() < 0.001, "{a} != {b}");
+}
+
+#[test]
+fn scaled_badges_keep_their_logical_icon_anchor_and_do_not_size_the_row() {
+    use std::cell::RefCell;
+    for rtl in [false, true] {
+        for (scale, density) in [(1.5, 1.), (1.75, 1.75), (0.8, 1.25)] {
+            let ctx = Context::default();
+            let mut colors = crate::Colors::fixed(false);
+            colors.error = Color32::from_rgb(212, 16, 77);
+            colors.apply(&ctx);
+            let render = |badged| {
+                let icons = RefCell::new([Rect::NOTHING; 2]);
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260., 200.))),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .entry(raw.viewport_id)
+                    .or_default()
+                    .native_pixels_per_point = Some(density);
+                let out = ctx.run(raw, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.add_space(36.);
+                        let layout = if rtl {
+                            egui::Layout::right_to_left(Align::Min)
+                        } else {
+                            egui::Layout::left_to_right(Align::Min)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            let mut active = 0;
+                            let mut bar = GlassNavigationBar::new(&mut active, &["Home", "More"])
+                                .font_scale(scale)
+                                .icon_painter(|_, i, rect, _, _| icons.borrow_mut()[i] = rect);
+                            if badged {
+                                bar = bar.badge(0, Badge::dot()).badge(1, Badge::new("99+"));
+                            }
+                            ui.add(bar);
+                        });
+                    });
+                });
+                let captions = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        Shape::Text(t) if matches!(t.galley.text(), "Home" | "More") => {
+                            Some(t.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (icons.into_inner(), captions, out.shapes)
+            };
+            let (plain_icons, plain_captions, _) = render(false);
+            let (icons, captions, shapes) = render(true);
+            assert_eq!(icons, plain_icons);
+            assert_eq!(captions, plain_captions);
+            assert_eq!(captions.len(), 2);
+            let font_size = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "99+" => {
+                        Some(t.galley.job.sections[0].format.font_id.size)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            close(font_size, 11. * scale);
+            let mut badges = shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Path(p) if p.fill == colors.error => Some(Rect::from_points(&p.points)),
+                _ => None,
+            });
+            let dot = badges.next().unwrap();
+            let count = badges.next().unwrap();
+            let px = |d: f32| (d * density).round() / density;
+            close(dot.width(), px(6.));
+            close(dot.height(), px(6.));
+            close(count.height(), px((16. * scale).max(16.)));
+            close(dot.top(), icons[0].top());
+            close(count.bottom(), icons[1].top() + px(14.));
+            if rtl {
+                close(dot.left(), icons[0].left());
+                close(count.right(), icons[1].left() + px(12.));
+            } else {
+                close(dot.right(), icons[0].right());
+                close(count.left(), icons[1].right() - px(12.));
+            }
+        }
+    }
 }
 
 #[test]

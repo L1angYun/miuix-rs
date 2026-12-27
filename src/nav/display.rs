@@ -443,6 +443,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         } else if ctx.current_pass_index() == 0 {
             let back = ctx.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Escape)
+                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
                     || i.pointer.button_pressed(PointerButton::Extra1)
             });
             if back {

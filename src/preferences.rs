@@ -43,6 +43,12 @@ macro_rules! row_options {
             self
         }
 
+        /// Insets shared by the heading, leading/trailing actions and bottom content.
+        pub fn inside_margin(mut self, margin: Margin) -> Self {
+            self.row = self.row.inside_margin(margin);
+            self
+        }
+
         /// Leading content is measured once before allocating space for the text.
         pub fn start_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
             self.row = self.row.start_action(content);
@@ -478,8 +484,26 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
         self
     }
 
+    /// Set explicit marker values independently of the number of selectable steps.
+    pub fn key_points(mut self, values: &'a [f32]) -> Self {
+        self.slider = self.slider.key_points(values);
+        self
+    }
+
+    /// Snap to key points within this fraction of the selectable range.
+    pub fn magnet_threshold(mut self, distance: f32) -> Self {
+        self.slider = self.slider.magnet_threshold(distance);
+        self
+    }
+
     pub fn show_key_points(mut self, show: bool) -> Self {
         self.slider = self.slider.show_key_points(show);
+        self
+    }
+
+    /// Set the track thickness in logical points.
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.slider = self.slider.thickness(thickness);
         self
     }
 
@@ -502,6 +526,18 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     /// Set the number of intermediate stops, excluding both endpoints.
     pub fn steps(mut self, steps: u16) -> Self {
         self.slider = self.slider.steps(steps);
+        self
+    }
+
+    /// Set explicit marker values independently of the number of selectable steps.
+    pub fn key_points(mut self, values: &'a [f32]) -> Self {
+        self.slider = self.slider.key_points(values);
+        self
+    }
+
+    /// Snap to key points within this fraction of the selectable range.
+    pub fn magnet_threshold(mut self, distance: f32) -> Self {
+        self.slider = self.slider.magnet_threshold(distance);
         self
     }
 
@@ -530,20 +566,21 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
     pub fn show(self, ui: &mut Ui) -> InnerResponse<Response> {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            let header = self.row.show(ui, |ui| {
+            let margin = self.row.margin;
+            let header = self.row.above_track().show(ui, |ui| {
                 end_actions(ui, None, self.clickable);
                 if let Some(end) = self.end {
                     end(ui);
                 }
                 end_actions(ui, self.value, false);
             });
-            let side = ((ui.available_width() - 29.) * 0.5).clamp(0., 16.) as i8;
+            let side = ((ui.available_width() - 29.) * 0.5).max(0.) as i8;
             let slider = Frame::NONE
                 .inner_margin(Margin {
-                    left: side,
-                    right: side,
+                    left: margin.left.min(side),
+                    right: margin.right.min(side),
                     top: 0,
-                    bottom: 16,
+                    bottom: margin.bottom,
                 })
                 .show(ui, |ui| ui.add(self.slider))
                 .inner;
@@ -778,6 +815,34 @@ mod tests {
             assert!(draw(click(slot(radio.rect))).1.clicked());
             assert!(draw(click(radio.rect.center())).1.clicked());
         }
+    }
+
+    #[test]
+    fn slider_insets_keep_the_gap_separate_from_the_final_bottom_padding() {
+        let ctx = Context::default();
+        let mut value = 0.;
+        let draw = |ui: &mut Ui| {
+            let margin = Margin {
+                left: 12,
+                right: 24,
+                top: 18,
+                bottom: 0,
+            };
+            let first = SliderPreference::new("Rows", &mut value, 0.0..=1.)
+                .inside_margin(margin)
+                .show(ui);
+            let second = SliderPreference::new("Height", &mut value, 0.0..=1.)
+                .inside_margin(Margin::same(16))
+                .show(ui);
+            (first, second, ui.min_rect())
+        };
+        let (first, second, bounds) = frame(&ctx, vec![], draw);
+        let track = first.inner.rect;
+        assert_eq!(track.left() - bounds.left(), 12.);
+        assert_eq!(bounds.right() - track.right(), 24.);
+        assert_eq!(track.top() - first.response.rect.top(), 18. + 24. + 8.);
+        assert_eq!(track.bottom(), second.response.rect.top());
+        assert_eq!(bounds.bottom() - second.inner.rect.bottom(), 16.);
     }
 
     #[test]

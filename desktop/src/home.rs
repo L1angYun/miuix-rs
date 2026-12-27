@@ -8,6 +8,10 @@ use miuix::{
     Symbol, TabRow, TextField,
 };
 
+#[cfg(test)]
+mod tests;
+mod tooltip;
+
 const GAP: f32 = 12.0;
 const TABS: [&str; 6] = ["Tab 1", "Tab 2", "Tab 3", "Tab 4", "Tab 5", "Tab 6"];
 const PATH: [&str; 5] = [
@@ -112,7 +116,7 @@ impl Home {
                                 .clicked()
                             {
                                 *count += 1;
-                                notice = Some(format!("{name} · {count}"));
+                                ui.ctx().request_repaint();
                             }
                         }
                     });
@@ -141,28 +145,22 @@ impl Home {
                     ui.add_enabled(false, BreadcrumbBar::new(&PATH, &mut None));
                 });
                 sections.add("TextField", |ui| {
-                    let hints = [
-                        "",
-                        "With title",
-                        "State-based (max 20)",
-                        "Placeholder & SingleLine",
-                    ];
                     for (i, field) in self.fields.iter_mut().enumerate() {
                         if i != 0 {
                             ui.add_space(GAP);
                         }
-                        let before = (i == 2).then(|| field.clone());
-                        if ui.add(TextField::new(field).hint(hints[i])).changed()
-                            && let Some(previous) = before
-                            && field.chars().count() > 20
-                        {
-                            *field = previous;
-                        }
+                        let input = TextField::new(field);
+                        ui.add(match i {
+                            1 => input.label("With title"),
+                            2 => input.label("State-based (max 20)").max_length_reject(20),
+                            3 => input.hint("Placeholder & SingleLine"),
+                            _ => input,
+                        });
                     }
                 });
                 sections.add("ProgressIndicator", progress);
-                sections.add("Card", |ui| cards(ui, &mut self.long_dialog, &mut notice));
-                sections.add("Tooltip", |ui| tooltips(ui, &mut notice));
+                sections.add("Card", |ui| cards(ui, &mut self.long_dialog));
+                sections.add("Tooltip", tooltip::show);
                 sections.add("Badge", |ui| {
                     Card::new().padding(16).show(ui, |ui| {
                         let ink = Palette::of(ui).on_surface;
@@ -188,22 +186,23 @@ impl Home {
                 }
                 ui.add_space(GAP);
             });
-        if self.long_dialog {
-            let dialog = miuix::Dialog::new("Long Press Action").show(ui.ctx(), |ui| {
+        miuix::GlassDialog::new("Long Press Action")
+            .id(ui.id().with("card-long-press"))
+            .summary("Triggered by long pressing the card.")
+            .backdrop_texture(crate::gpu::OVERLAY_GLASS)
+            .before_scrim(crate::gpu::dialog_capture)
+            .show(ui.ctx(), &mut self.long_dialog, |ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-                    if ui.add(Button::new("Cancel").width(w)).clicked() {
-                        self.long_dialog = false;
-                    }
-                    if ui.add(Button::new("Confirm").width(w).primary()).clicked() {
-                        self.long_dialog = false;
+                    let w = ((ui.available_width() - GAP) / 2.).max(1.);
+                    let cancel = ui.add(miuix::GlassDialogButton::new("Cancel").width(w));
+                    let confirm =
+                        ui.add(miuix::GlassDialogButton::new("Confirm").primary().width(w));
+                    if cancel.clicked() || confirm.clicked() {
+                        ui.close();
                     }
                 });
             });
-            if dialog.should_close() {
-                self.long_dialog = false;
-            }
-        }
         notice
     }
 }
@@ -318,30 +317,46 @@ fn progress(ui: &mut Ui) {
     });
 }
 
-fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
-    use miuix::PressFeedbackType;
-    let p = Palette::of(ui);
+fn cards(ui: &mut Ui, long_dialog: &mut bool) {
+    use miuix::{PressFeedbackType, typography::TextStyle};
+    let p = miuix::Colors::of(ui);
     let paragraph = miuix::typography::TextStyles::default().paragraph;
-    let first = miuix::Surface::new()
-        .color(p.primary)
-        .content_color(p.on_primary)
+    miuix::Surface::new()
+        .color(p.primary_variant)
+        .content_color(p.on_primary_variant)
         .corner_radius(16.)
         .padding(vec2(16., 16.))
         .clickable(true)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.style_mut().interaction.selectable_labels = false;
-            ui.label(
-                egui::RichText::new("Card")
-                    .size(19.)
-                    .strong()
-                    .color(p.on_primary),
-            );
-            ui.label("ShowIndication: true");
+            ui.label(TextStyle::new(19.).semibold().layout_job(
+                ui,
+                "Card",
+                p.on_primary_variant,
+                ui.available_width(),
+            ));
+            ui.label(TextStyle::new(17.).layout_job(
+                ui,
+                "ShowIndication: true",
+                p.on_primary_variant,
+                ui.available_width(),
+            ));
         });
-    if first.response.clicked() {
-        *notice = Some("Card".into());
-    }
+    let body = |ui: &mut Ui, summary: &str| {
+        ui.label(TextStyle::new(18.).medium().layout_job(
+            ui,
+            "Card",
+            p.on_surface,
+            ui.available_width(),
+        ));
+        ui.label(paragraph.layout_job(
+            ui,
+            summary,
+            p.on_surface_variant_summary,
+            ui.available_width(),
+        ));
+    };
     ui.add_space(GAP);
     ui.columns(2, |cols| {
         let effects = [PressFeedbackType::Sink, PressFeedbackType::Tilt];
@@ -350,16 +365,12 @@ fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
                 .padding(16)
                 .press_feedback(kind)
                 .show(col, |ui| {
-                    ui.label(egui::RichText::new("Card").size(18.));
-                    ui.label(paragraph.layout_job(
-                        ui,
-                        &format!("PressFeedback\nType: {kind:?}"),
-                        p.foreground_variant,
-                        ui.available_width(),
-                    ));
+                    body(ui, &format!("PressFeedback\nType: {kind:?}"))
                 });
-            if r.response.clicked() || r.response.long_touched() || r.response.secondary_clicked() {
-                *notice = Some(format!("{kind:?}"));
+            match kind {
+                PressFeedbackType::Sink if r.response.clicked() => println!("Card click"),
+                PressFeedbackType::Tilt if long_pressed(&r.response) => println!("Card long press"),
+                _ => {}
             }
         }
     });
@@ -369,60 +380,42 @@ fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
         .press_feedback(PressFeedbackType::Sink)
         .show_indication(true)
         .hold_down(*long_dialog)
-        .show(ui, |ui| {
-            ui.label(egui::RichText::new("Card").size(18.));
-            ui.label(paragraph.layout_job(
-                ui,
-                "Long press to show dialog",
-                p.foreground_variant,
-                ui.available_width(),
-            ));
-        })
+        .show(ui, |ui| body(ui, "Long press to show dialog"))
         .response;
-    if hit.long_touched()
-        || hit.secondary_clicked()
-        || (hit.is_pointer_button_down_on()
-            && ui.input(|i| {
-                i.pointer.button_down(egui::PointerButton::Primary)
-                    && i.pointer
-                        .press_start_time()
-                        .is_some_and(|t| i.time - t > 0.55)
-            }))
-    {
+    if long_pressed(&hit) {
         *long_dialog = true;
     }
-    if hit.is_pointer_button_down_on() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(560));
-    }
 }
-fn tooltips(ui: &mut Ui, notice: &mut Option<String>) {
-    Card::new().padding(12).show(ui, |ui| {
-        let width = ui.available_width();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            let gap = ((width - 88.) / 3.).max(0.);
-            for (symbol, label) in [
-                (Symbol::Edit, "Edit"),
-                (
-                    Symbol::Info,
-                    "Rich tooltips show a title, supporting text, and an optional action.",
-                ),
-            ] {
-                ui.add_space(gap);
-                let r = miuix::TooltipBox::new(label).show(ui, |ui| {
-                    let (rect, hit) = ui.allocate_exact_size(vec2(44., 44.), Sense::click());
-                    symbol.paint(
-                        ui.painter(),
-                        egui::Rect::from_center_size(rect.center(), vec2(26., 26.)),
-                        Palette::of(ui).on_surface,
-                    );
-                    hit
-                });
-                if r.clicked() {
-                    *notice = Some(label.into());
-                }
-            }
-        });
-    });
+
+// egui recognizes long touches. Also support a stationary mouse hold and
+// right-click, without firing repeatedly or after dragging off the card.
+fn long_pressed(hit: &egui::Response) -> bool {
+    // secondary_clicked also reports a native long touch.
+    if hit.secondary_clicked() {
+        return true;
+    }
+    if !hit.is_pointer_button_down_on() {
+        return false;
+    }
+    let ctx = &hit.ctx;
+    let Some((start, elapsed, can_click)) = ctx.input(|i| {
+        if i.any_touches() || !i.pointer.primary_down() {
+            return None;
+        }
+        let start = i.pointer.press_start_time()?;
+        Some((start, i.time - start, i.pointer.could_any_button_be_click()))
+    }) else {
+        return false;
+    };
+    let key = hit.id.with("consumed-hold");
+    if ctx.data(|d| d.get_temp::<f64>(key)) == Some(start) {
+        return false;
+    }
+    let remaining = 0.55 - elapsed;
+    if hit.contains_pointer() && can_click && remaining > 0. {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        return false;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, start));
+    hit.contains_pointer() && can_click && remaining <= 0.
 }

@@ -4,6 +4,11 @@
 
 ## 偏好行
 
+`Preference::inside_margin` 使用四边独立的内边距。滑块行将标题到轨道的间距与底部留白分别计算。`SliderPreference` 和 `RangeSliderPreference` 支持通过 `key_points` 指定关键值，用 `magnet_threshold` 调整吸附范围。水平滑块还可设置轨道厚度。
+
+多面板中可在 `SpinnerPreference` 或 `DropdownMenu` 上调用 `.render_in_root_scaffold(false)`，把列表和遮罩限制在最近的 Scaffold 内。[四面板示例](../desktop/src/routes/multi.rs)演示独立选择。[玻璃偏好行](../src/glass_dropdown_preference.rs)的 `.row(...)` 接受自定义行与尾部内容，保留锚点位置、淡出和焦点恢复。
+
+
 | 上游文件 | Rust 入口与用法 |
 | --- | --- |
 | [SwitchPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SwitchPreference.kt) | [SwitchPreference](../src/preferences.rs) 绑定 `&mut bool`。点按行或拖动开关后用 `changed()` 读取变化。`.reverse_direction(true)` 将选中端移到左侧。 |

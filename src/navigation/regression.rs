@@ -58,6 +58,81 @@ fn scaled_labels_reserve_space_above_the_system_inset() {
 }
 
 #[test]
+fn badges_follow_the_logical_icon_end_in_both_layout_directions() {
+    for rtl in [false, true] {
+        check_badges::<false>(rtl, 1.);
+        check_badges::<true>(rtl, 1.);
+    }
+}
+
+#[test]
+fn badge_text_scales_and_stays_within_the_item_without_moving_icons() {
+    for rtl in [false, true] {
+        check_badges::<false>(rtl, 1.5);
+        check_badges::<true>(rtl, 1.5);
+    }
+}
+
+fn check_badges<const FLOAT: bool>(rtl: bool, scale: f32) {
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    let render = |badges| {
+        let icons = Cell::new([Rect::NOTHING; 2]);
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 180.))),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let layout = if rtl {
+                    egui::Layout::right_to_left(Align::Min)
+                } else {
+                    egui::Layout::left_to_right(Align::Min)
+                };
+                ui.with_layout(layout, |ui| {
+                    let mut active = 0;
+                    let mut bar = Navigation::<false, FLOAT>::new(&mut active, &["Home", "More"])
+                        .show_divider(false)
+                        .font_scale(scale)
+                        .icon_painter(|_, i, icon, _, _| {
+                            let mut rects = icons.get();
+                            rects[i] = icon;
+                            icons.set(rects);
+                        });
+                    if badges {
+                        bar = bar.badge(0, Badge::dot()).badge(1, Badge::new("99+"));
+                    }
+                    ui.add(bar);
+                });
+            });
+        });
+        (icons.get(), output.shapes)
+    };
+    let (icons, shapes) = render(true);
+    assert_eq!(icons, render(false).0);
+    let mut badges = shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Path(p) if p.fill == Color32::from_rgb(0xe9, 0x46, 0x34) => {
+            Some(Rect::from_points(&p.points))
+        }
+        _ => None,
+    });
+    let dot = badges.next().unwrap();
+    let count = badges.next().unwrap();
+    assert!((dot.size() - Vec2::splat(6.)).length() < 0.01);
+    assert!((count.height() - 16. * scale).abs() < 0.01, "{count:?}");
+    let sign = if rtl { -1. } else { 1. };
+    let dot_end = dot.center().x + sign * 3.;
+    assert!((dot_end - icons[0].center().x - sign * icons[0].width() * 0.5).abs() < 0.01);
+    let end = (count.center().x - icons[1].center().x) * sign + count.width() * 0.5;
+    let limit = if FLOAT { 24. } else { 105. };
+    assert!((end - (icons[1].width() * 0.5 - 12. + count.width()).min(limit)).abs() < 0.01);
+    let top = (icons[1].top() + 14. - count.height()).max(if FLOAT { 2. } else { 0. });
+    assert!((count.top() - top).abs() < 0.01);
+    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.text() == "99+" && t.galley.job.sections[0].format.font_id.size == 11. * scale)));
+}
+
+#[test]
 fn hidden_wrapped_label_still_reserves_height() {
     frame(&Context::default(), vec![], |ui| {
         let mut selected = 0;
@@ -231,6 +306,52 @@ fn keyboard_focus_skips_disabled_destinations_and_activates_on_release() {
 }
 
 #[test]
+fn repeating_a_key_after_focus_moves_cannot_activate_the_next_tab() {
+    use egui::output::OutputEvent;
+
+    fn check<const FLOAT: bool>(activation_key: Key) {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut run = |events, focus| {
+            let mut result = (false, Vec::new());
+            frame(&ctx, events, |ui| {
+                let response = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "Search"])
+                        .icons(&["H", "S"]),
+                );
+                if focus {
+                    ui.memory_mut(|m| m.request_focus(response.id.with(0usize)));
+                }
+                result = (response.clicked(), ui.output(|o| o.events.clone()));
+            });
+            (selected, result.0, result.1)
+        };
+        run(vec![], true);
+        run(vec![], false);
+        run(vec![key(activation_key, true)], false);
+        let (_, _, focus) = run(vec![key(Key::ArrowRight, true)], false);
+        assert!(matches!(&focus[..], [OutputEvent::FocusGained(info)]
+            if info.label.as_deref() == Some("Search") && info.selected == Some(false)));
+        run(vec![key(Key::ArrowRight, false)], false);
+        // The OS repeats the held key. Only a new key down can arm Search.
+        assert!(!run(vec![key(activation_key, true)], false).1);
+        let (index, clicked, events) = run(vec![key(activation_key, false)], false);
+        assert_eq!((index, clicked), (0, false));
+        assert!(events.is_empty());
+        run(vec![key(activation_key, true)], false);
+        let (index, clicked, events) = run(vec![key(activation_key, false)], false);
+        assert_eq!((index, clicked), (1, true));
+        assert!(matches!(&events[..], [OutputEvent::Clicked(info)]
+            if info.label.as_deref() == Some("Search") && info.selected == Some(true)));
+    }
+
+    for key in [Key::Space, Key::Enter] {
+        check::<false>(key);
+        check::<true>(key);
+    }
+}
+
+#[test]
 fn expanded_toggle_does_not_select_a_destination() {
     let ctx = Context::default();
     let mut selected = 1;
@@ -297,6 +418,51 @@ fn measure_reports_the_same_wrapped_height_as_paint() {
         assert!(height > 56.75 && height < 156.75);
         assert_eq!(height, ui.add(bar).rect.height());
     });
+}
+
+#[test]
+fn a_cancelled_press_cannot_click_on_return_or_on_a_late_pointer_release() {
+    fn check<const FLOAT: bool>(x: f32) {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut run = |events| {
+            let mut clicked = false;
+            frame(&ctx, events, |ui| {
+                clicked = ui
+                    .add(
+                        Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                            .icons(&["H", "M"]),
+                    )
+                    .clicked();
+            });
+            (selected, clicked)
+        };
+        let pos = pos2(x, 25.);
+        run(vec![]);
+        for cancel in [
+            // Crossing the left edge by one pixel stays within egui's click slop.
+            Event::PointerMoved(pos2(x - 2., 25.)),
+            Event::Touch {
+                device_id: egui::TouchDeviceId(0),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel,
+                pos,
+                force: None,
+            },
+        ] {
+            run(vec![Event::PointerMoved(pos), button(x, 25., true)]);
+            run(vec![cancel]);
+            run(vec![Event::PointerMoved(pos)]);
+            assert_eq!(run(vec![button(x, 25., false)]), (0, false));
+        }
+        // A complete new tap can arrive together in one frame.
+        assert_eq!(
+            run(vec![button(x, 25., true), button(x, 25., false)]),
+            (1, true)
+        );
+    }
+    check::<false>(211.);
+    check::<true>(217.);
 }
 
 #[test]

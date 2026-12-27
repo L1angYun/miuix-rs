@@ -1,0 +1,10 @@
+logo.png is the unmodified ic_launcher.png from Miuix for Compose Multiplatform.
+Copyright 2025-2026, compose-miuix-ui contributors.
+SPDX-License-Identifier: Apache-2.0
+
+Source:
+https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/example/shared/src/commonMain/composeResources/drawable/ic_launcher.png
+SHA-256: 81322b1fc2d1390eb2288e622aa539b36b573c6b352d8553c405eb23f7acd402
+
+The license is included at ../../licenses/Apache-2.0.txt.
+Used to identify the upstream example on the About page of this independent Rust port.

@@ -16,7 +16,11 @@ pollster = "0.4"
 png = "0.17"
 arboard = { version = "3", default-features = false }
 image-webp = "0.2"
+open = "=5.4.5"
 tauri-runtime = "=2.13.1"
+
+[target.'cfg(windows)'.dependencies]
+miuix-ime-win32 = { path = "ime-win32" }
 
 [build-dependencies]
 tauri-build = "2"

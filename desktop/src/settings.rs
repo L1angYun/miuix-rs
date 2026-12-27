@@ -9,11 +9,17 @@ use egui::{
 };
 use miuix::{
     Button, Card, ColorSchemeMode, Dialog, GlassCard, GlassDropdownPreference, PALETTE_STYLES,
-    Palette, Preference, Slider, SmallTitle, SpinnerPreference, Switch, SwitchPreference,
-    TextField, ThemeColorSpec, ThemeController,
+    Palette, Preference, Slider, SmallTitle, Switch, SwitchPreference, ThemeColorSpec,
+    ThemeController,
     geometry::{fill_squircle, squircle_points, squircle_shape},
     typography::TextStyle,
 };
+
+mod brand;
+mod floating;
+mod licenses;
+mod scale;
+const REPOSITORY: &str = "https://github.com/L1angYun/miuix-rs";
 
 pub struct Settings {
     pub dark: bool,
@@ -25,8 +31,7 @@ pub struct Settings {
     pub floating_position: usize,
     pub floating: bool,
     pub glass: bool,
-    pub toolbar: bool,
-    pub fab: bool,
+    pub floating_actions: floating::FloatingActions,
     pub glass_top: bool,
     pub glass_rail: bool,
     pub wide: bool,
@@ -43,8 +48,9 @@ pub struct Settings {
     seed: usize,
     scale: f32,
     applied_scale: f32,
-    scale_input: Option<String>,
-    license: Option<bool>,
+    scale_input: Option<scale::ScaleDialog>,
+    scroll_end_haptic: bool,
+    license: bool,
     pub transition_style: usize,
     pub corner_clip: bool,
     pub dim: bool,
@@ -66,8 +72,7 @@ impl Settings {
             badges: false,
             floating: true,
             glass: true,
-            toolbar: false,
-            fab: false,
+            floating_actions: floating::FloatingActions::default(),
             glass_top: true,
             glass_rail: true,
             wide: false,
@@ -85,7 +90,8 @@ impl Settings {
             scale: 100.,
             applied_scale: 100.,
             scale_input: None,
-            license: None,
+            scroll_end_haptic: true,
+            license: false,
             transition_style: 0,
             corner_clip: true,
             dim: true,
@@ -124,6 +130,13 @@ impl Settings {
         }
     }
 
+    pub fn back(&mut self) {
+        self.sub = if self.sub == 3 { 2 } else { 0 };
+        self.license = false;
+        self.scale_input = None;
+        self.swipe_origin = None;
+    }
+
     pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
         if self.sub != 2 {
             self.about_started = None;
@@ -135,6 +148,7 @@ impl Settings {
                 match self.sub {
                     1 => self.theme(ui),
                     2 => self.about(ui),
+                    3 => licenses::show(ui),
                     _ => {
                         self.main_page(ui);
                         None
@@ -142,7 +156,12 @@ impl Settings {
                 }
             })
             .inner;
-        if self.sub != 0 && self.swipe_back && self.license.is_none() && self.scale_input.is_none()
+        if self.sub != 0
+            && self.swipe_back
+            && !self.license
+            && self.scale_input.is_none()
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && !egui::Popup::is_any_open(ui.ctx())
         {
             ui.input(|i| {
                 for event in &i.events {
@@ -159,14 +178,14 @@ impl Settings {
                             && pos.x - a.x > 64.
                             && (pos.y - a.y).abs() < 48.
                         {
-                            self.sub = 0;
+                            self.back();
                         }
                     }
                 }
             });
         }
         if previous != self.sub {
-            self.license = None;
+            self.license = false;
             self.scale_input = None;
             self.swipe_origin = None;
             ui.ctx().request_repaint();
@@ -202,7 +221,6 @@ impl Settings {
                 &mut self.nav,
             );
             if self.nav {
-                toggle(ui, "Show Navigation Badge", &mut self.badges);
                 if self.wide {
                     choice(
                         ui,
@@ -210,34 +228,37 @@ impl Settings {
                         ["Original", "Glass"],
                         &mut self.glass_rail,
                     );
-                } else {
-                    toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
+                }
+                toggle(ui, "Show Navigation Badge", &mut self.badges);
+                if !self.wide {
                     if !self.floating {
-                        ui.add(SpinnerPreference::new(
+                        dropdown(
+                            ui,
                             "NavigationBar Mode",
                             &mut self.nav_mode,
                             &["IconAndText", "IconOnly", "IconWithSelectedLabel"],
-                        ));
+                        );
                     }
-                }
-                if self.floating && !self.wide {
-                    choice(
-                        ui,
-                        "FloatingNavigationBar Style",
-                        ["Original", "Glass"],
-                        &mut self.glass,
-                    );
-                    if !self.glass {
-                        ui.add(SpinnerPreference::new(
-                            "FloatingNavigationBar Position",
-                            &mut self.floating_position,
-                            &["Center", "Start", "End"],
-                        ));
+                    toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
+                    if self.floating {
+                        choice(
+                            ui,
+                            "FloatingNavigationBar Style",
+                            ["Original", "Glass"],
+                            &mut self.glass,
+                        );
+                        if !self.glass {
+                            dropdown(
+                                ui,
+                                "FloatingNavigationBar Position",
+                                &mut self.floating_position,
+                                &["Center", "Start", "End"],
+                            );
+                        }
                     }
                 }
             }
-            toggle(ui, "Show FloatingToolbar", &mut self.toolbar);
-            toggle(ui, "Show FloatingActionButton", &mut self.fab);
+            self.floating_actions.options(ui);
         });
         ui.add(SmallTitle::new("Other"));
         group(ui, self.squircle, |ui| {
@@ -259,7 +280,9 @@ impl Settings {
         ui.add_space(-14.8);
         let (area, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), height + 43.), Sense::hover());
-        for (idx, name) in ["Light Mode", "Dark Mode"].iter().enumerate() {
+        // Resolve both hits before drawing either preview. A click on the
+        // second card must not leave two selected outlines in the same frame.
+        let previews = [(0, "Light Mode"), (1, "Dark Mode")].map(|(idx, name)| {
             let dark = idx == 1;
             let rect = Rect::from_min_size(
                 area.min + vec2(12. + (width + 4.) * idx as f32, 0.),
@@ -270,26 +293,32 @@ impl Settings {
             let response = ui
                 .interact(target, ui.auto_id_with(name), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            response.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::RadioButton,
-                    response.enabled(),
-                    self.dark == dark,
-                    *name,
-                )
-            });
+
             if response.clicked() {
                 self.dark = dark;
                 self.follow_system = false;
                 ui.ctx().request_repaint();
             }
-            self.preview(
-                ui,
-                rect,
-                dark,
-                name,
-                response.has_focus() || response.hovered(),
-            );
+            (rect, name, dark, response)
+        });
+        for (rect, name, dark, response) in previews {
+            response.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::RadioButton,
+                    response.enabled(),
+                    self.dark == dark,
+                    name,
+                )
+            });
+            self.preview(ui, rect, dark, name);
+            if response.has_focus() && !response.hovered() {
+                ui.painter().rect_stroke(
+                    rect.expand(2.),
+                    26.,
+                    (1., Palette::of(ui).primary),
+                    egui::StrokeKind::Outside,
+                );
+            }
         }
         group(ui, self.squircle, |ui| {
             if toggle(ui, "Follow System", &mut self.follow_system) {
@@ -300,15 +329,17 @@ impl Settings {
         group(ui, self.squircle, |ui| {
             toggle(ui, "Monet Dynamic Color", &mut self.monet);
             if self.monet {
-                ui.add(SpinnerPreference::new(
+                dropdown(
+                    ui,
                     "Key Color",
                     &mut self.seed,
                     &[
                         "Default", "Blue", "Green", "Purple", "Yellow", "Orange", "Pink", "Teal",
                     ],
-                ));
+                );
                 if self.seed > 0 {
-                    ui.add(SpinnerPreference::new(
+                    dropdown(
+                        ui,
                         "Palette Style",
                         &mut self.style,
                         &[
@@ -323,21 +354,13 @@ impl Settings {
                             "Content",
                             "Cmf",
                         ],
-                    ));
+                    );
                     let year = ThemeColorSpec::Spec2025.effective_year(PALETTE_STYLES[self.style]);
                     if year == 2025 {
-                        ui.add(SpinnerPreference::new(
-                            "Color Spec",
-                            &mut self.spec,
-                            &["Spec2021", "Spec2025"],
-                        ));
+                        dropdown(ui, "Color Spec", &mut self.spec, &["Spec2021", "Spec2025"]);
                     } else {
-                        let mut fixed = 0;
                         let label = if year == 2026 { "Spec2026" } else { "Spec2021" };
-                        ui.add_enabled(
-                            false,
-                            SpinnerPreference::new("Color Spec", &mut fixed, &[label]),
-                        );
+                        ui.add_enabled_ui(false, |ui| dropdown(ui, "Color Spec", &mut 0, &[label]));
                     }
                 }
             }
@@ -346,13 +369,12 @@ impl Settings {
         group(ui, self.squircle, |ui| {
             toggle(ui, "Enable Squircle Shapes", &mut self.squircle);
             toggle(ui, "Enable Blur Effect", &mut self.blur);
-            // The desktop host does not expose a vibration actuator.
-            ui.add_enabled_ui(false, |ui| {
-                let mut haptics = false;
-                toggle(ui, "Enable Scroll End Haptic", &mut haptics);
-            })
-            .response
-            .on_disabled_hover_text("Haptic feedback is unavailable on desktop");
+            // Keep the preference even when the current host has no actuator.
+            let row = ui.scope(|ui| {
+                toggle(ui, "Enable Scroll End Haptic", &mut self.scroll_end_haptic);
+            });
+            row.response
+                .on_hover_text("This desktop host has no vibration actuator");
             toggle(ui, "Enable Page User Scroll", &mut self.page_scroll);
             if self.page_scroll {
                 choice(
@@ -362,8 +384,15 @@ impl Settings {
                     &mut self.cross_axis,
                 );
             }
-            if arrow(ui, "Global Scale", &format!("{:.0}%", self.scale), None).clicked() {
-                self.scale_input = Some(format!("{:.0}", self.scale));
+            if arrow(
+                ui,
+                "Global Scale",
+                &format!("{:.0}%", self.scale.round()),
+                None,
+            )
+            .clicked()
+            {
+                self.scale_input = Some(scale::ScaleDialog::new(self.scale));
             }
             Frame::NONE
                 .inner_margin(Margin {
@@ -373,8 +402,19 @@ impl Settings {
                     bottom: 16,
                 })
                 .show(ui, |ui| {
-                    let slider = ui.add(Slider::new(&mut self.scale, 80.0..=110.0).steps(29));
-                    if !slider.dragged() && self.scale != self.applied_scale {
+                    let slider = ui.add(
+                        Slider::new(&mut self.scale, 80.0..=110.0)
+                            .key_points(scale::POINTS)
+                            .show_key_points(true)
+                            .magnet_threshold(0.01),
+                    );
+                    if !slider.dragged() && !slider.is_pointer_button_down_on() {
+                        self.scale = self.scale.round().clamp(80., 110.);
+                    }
+                    if !slider.dragged()
+                        && !slider.is_pointer_button_down_on()
+                        && self.scale != self.applied_scale
+                    {
                         let ctx = ui.ctx();
                         ctx.set_zoom_factor(ctx.zoom_factor() * self.scale / self.applied_scale);
                         self.applied_scale = self.scale;
@@ -409,54 +449,24 @@ impl Settings {
                     .summary("Swipe a pushed page to pop it; direction follows layout"),
             );
         });
-        if let Some(input) = &mut self.scale_input {
-            let dialog = Dialog::new("Global Scale").show(ui.ctx(), |ui| {
-                ui.label("Choose a scale between 80% and 110%.");
-                ui.add_space(8.);
-                let edit = ui.add(TextField::new(input).hint("100"));
-                input.retain(|c| c.is_ascii_digit());
-                input.truncate(3);
-                let value = input.parse::<u8>().ok().filter(|v| (80..=110).contains(v));
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(12.);
-                let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new("Cancel").width(width)).clicked() {
-                        return true;
-                    }
-                    if (ui
-                        .add_enabled(
-                            value.is_some(),
-                            Button::new("Confirm").primary().width(width),
-                        )
-                        .clicked()
-                        || enter)
-                        && let Some(v) = value
-                    {
-                        self.scale = f32::from(v);
-                        return true;
-                    }
-                    false
-                })
-                .inner
-            });
-            if dialog.inner || dialog.should_close() {
-                self.scale_input = None;
-                ui.ctx().request_repaint();
-            }
+        if let Some(dialog) = &mut self.scale_input
+            && dialog.show(ui.ctx(), &mut self.scale, self.blur)
+        {
+            self.scale_input = None;
+            ui.ctx().request_repaint();
         }
         message
     }
 
-    fn preview(&self, ui: &Ui, rect: Rect, dark: bool, name: &str, highlight: bool) {
+    fn preview(&self, ui: &Ui, rect: Rect, dark: bool, name: &str) {
         let p = Palette::of(ui);
         let selected = self.dark == dark;
         let painter = ui.painter();
         let corners = |radius| if self.squircle { radius } else { 0. };
-        if selected || highlight {
+        if selected {
             painter.add(Shape::closed_line(
                 squircle_points(rect.shrink(1.5), corners(24.5)),
-                Stroke::new(3_f32, if selected { p.primary } else { p.outline }),
+                Stroke::new(3_f32, p.primary),
             ));
         }
         let area = rect.shrink(6.);
@@ -511,7 +521,7 @@ impl Settings {
         let color = if selected {
             p.primary
         } else {
-            p.on_surface.gamma_multiply(0.8)
+            miuix::Colors::of(ui).on_surface_secondary
         };
         let label = settings_text(ui, name, 14., color, width);
         painter.galley(
@@ -523,7 +533,6 @@ impl Settings {
 
     fn about(&mut self, ui: &mut Ui) -> Option<String> {
         let p = Palette::of(ui);
-        let mut message = None;
         let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 485.5), Sense::hover());
         let now = ui.input(|i| i.time);
         let elapsed = (now - *self.about_started.get_or_insert(now)) as f32;
@@ -540,8 +549,7 @@ impl Settings {
         let logo_scale = 1. - 0.05 * stage(0.35);
         let painter = layer(stage(0.35));
         let logo = Rect::from_center_size(origin + vec2(0., 239.2), Vec2::splat(88. * logo_scale));
-        fill_squircle(&painter, logo, 24. * logo_scale, C::WHITE);
-        brand(&painter, logo.center(), logo_scale);
+        brand::paint(&painter, logo.center(), logo_scale);
         let size = 35.0_f32.min(header.width() / 7.8) * (1. - 0.05 * stage(0.20));
         let painter = layer(stage(0.20));
         let style = TextStyle::new(size).bold();
@@ -579,58 +587,39 @@ impl Settings {
         );
         glass_group(ui, |ui| {
             for (title, site, url) in [
-                (
-                    "View Source",
-                    "GitHub",
-                    "https://github.com/L1angYun/miuix-rs",
-                ),
+                ("View Source", "GitHub", REPOSITORY),
                 ("Join Group", "Telegram", "https://t.me/YuKongA13579"),
             ] {
-                if arrow(ui, title, site, None)
-                    .on_hover_text(format!("Copy {url}"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(url.to_owned());
-                    message = Some(format!("Copied {site} link"));
+                if arrow(ui, title, site, None).on_hover_text(url).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
             }
         });
         glass_group(ui, |ui| {
             if arrow(ui, "License", "GPL-3.0-only", None).clicked() {
-                self.license = Some(false);
+                self.license = true;
             }
             if arrow(ui, "Third Party Licenses", "", None).clicked() {
-                self.license = Some(true);
+                self.sub = 3;
             }
         });
-        if let Some(upstream) = self.license {
-            let (title, license) = if upstream {
-                (
-                    "Miuix · Apache-2.0",
-                    concat!(
-                        include_str!("../../NOTICE"),
-                        "\n",
-                        include_str!("../../licenses/Apache-2.0.txt")
-                    ),
-                )
-            } else {
-                ("GNU GPL v3.0", include_str!("../../LICENSE"))
-            };
+        if self.license {
+            let (title, license) = ("GNU GPL v3.0", include_str!("../../LICENSE"));
             let dialog = Dialog::new(title).show(ui.ctx(), |ui| {
                 if ui
                     .add(Button::new("Close").width(ui.available_width()))
                     .clicked()
                 {
-                    self.license = None;
+                    self.license = false;
                 }
                 ui.add_space(12.);
                 ui.label(license);
             });
             if dialog.should_close() {
-                self.license = None;
+                self.license = false;
             }
         }
-        message
+        None
     }
 }
 
@@ -835,45 +824,23 @@ fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
     }
 }
 
-fn choice(ui: &mut Ui, title: &str, labels: [&str; 2], selected: &mut bool) {
-    let p = Palette::of(ui);
-    let row = setting_row(ui, title, 56.5, |ui| {
-        trailing(ui, labels[usize::from(*selected)], true)
+fn dropdown(ui: &mut Ui, title: &str, selected: &mut usize, labels: &[&str]) -> Response {
+    ui.push_id(("settings.dropdown", title), |ui| {
+        ui.add(
+            GlassDropdownPreference::new(title, selected, labels)
+                .row(|ui, end| setting_row(ui, title, 56.5, end).0)
+                .backdrop_texture(crate::gpu::OVERLAY_GLASS),
+        )
     })
-    .0;
-    miuix::OverlayListPopup::new(&row)
-        .align(miuix::ListPopupAlign::End)
-        .show(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            for (idx, name) in labels.into_iter().enumerate() {
-                let current = idx == usize::from(*selected);
-                let (rect, r) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
-                if current || r.hovered() || r.has_focus() {
-                    fill_squircle(
-                        ui.painter(),
-                        rect,
-                        12.,
-                        if current {
-                            p.primary.gamma_multiply(0.13)
-                        } else {
-                            p.secondary_variant
-                        },
-                    );
-                }
-                ui.painter().text(
-                    rect.left_center() + vec2(14., 0.),
-                    Align2::LEFT_CENTER,
-                    name,
-                    FontId::proportional(16.),
-                    if current { p.primary } else { p.on_surface },
-                );
-                if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                    *selected = idx == 1;
-                    ui.close();
-                }
-            }
-        });
+    .inner
+}
+
+fn choice(ui: &mut Ui, title: &str, labels: [&str; 2], selected: &mut bool) {
+    let mut index = usize::from(*selected);
+    if dropdown(ui, title, &mut index, &labels).changed() {
+        *selected = index == 1;
+        ui.ctx().request_repaint();
+    }
 }
 
 fn gradient(painter: &Painter, rect: Rect, radius: f32, top: C, bottom: C) {
@@ -893,44 +860,6 @@ fn gradient(painter: &Painter, rect: Rect, radius: f32, top: C, bottom: C) {
 
 // Vector approximation of the 74 dp launcher mark in the 88 dp logo tile.
 // The two upper facets are lit from above, the base from its outer edges.
-fn brand(painter: &Painter, center: egui::Pos2, scale: f32) {
-    for (radius, middle, edge, top, bottom) in [
-        (27.5, 0x326fe0, 0x2d61de, 0x36a5fe, 0x215cc7),
-        (16.6, 0x2e529a, 0x2d5096, 0x2a4990, 0x2e529a),
-        (11.1, 0xe8f3ff, 0xe8f3ff, 0xe8f3ff, 0xe8f3ff),
-    ] {
-        let radius = radius * scale;
-        let vertex = |i: f32| {
-            egui::Pos2::ZERO
-                + Vec2::angled(i * std::f32::consts::FRAC_PI_3 - std::f32::consts::FRAC_PI_2)
-                    * radius
-        };
-        let mut mesh = Mesh::default();
-        mesh.colored_vertex(center, rgb(middle));
-        for i in 0..6 {
-            let corner = vertex(i as f32);
-            let start = corner.lerp(vertex(i as f32 - 1.), 0.14);
-            let end = corner.lerp(vertex(i as f32 + 1.), 0.14);
-            for j in 0..=8 {
-                let t = j as f32 / 8.;
-                let v = start.lerp(corner, t).lerp(corner.lerp(end, t), t);
-                let color = if radius > 20. && v.y > 0. {
-                    rgb(0x347eff).lerp_to_gamma(rgb(bottom), (v.y / radius * 2. - 1.).clamp(0., 1.))
-                } else {
-                    rgb(edge)
-                        .lerp_to_gamma(rgb(top), (1. - v.x.abs() / (radius * 0.82)).clamp(0., 1.))
-                };
-                mesh.colored_vertex(center + v.to_vec2(), color);
-            }
-        }
-        let n = mesh.vertices.len() as u32 - 1;
-        for i in 0..n {
-            mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
-        }
-        painter.add(mesh);
-    }
-}
-
 fn smooth(t: f32) -> f32 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)

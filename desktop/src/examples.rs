@@ -5,13 +5,15 @@
 
 mod colors;
 pub(crate) mod dialog;
+mod refresh;
 use colors::Colors;
+use refresh::RefreshDemo;
 
 use egui::{Color32 as C, FontId, Frame, Id, Margin, RichText, Ui, vec2};
 use miuix::{
     ArrowPreference, BottomSheet, Button, Card, CheckboxPreference, ChoiceLocation, Dialog,
     DropdownEntry, DropdownItem, DropdownMenu, GlassCard, IconButton, NumberPicker, Palette,
-    Preference, PullToRefresh, RadioButtonPreference, RangeSliderPreference, SheetMotion, Slider,
+    Preference, RadioButtonPreference, RangeSlider, RangeSliderPreference, SheetMotion, Slider,
     SliderPreference, SmallTitle, Snackbar, SpinnerPreference, SwitchPreference, Symbol, TextField,
     VerticalScrollBar,
 };
@@ -40,7 +42,7 @@ impl Examples {
         ui.spacing_mut().item_spacing = vec2(12., 0.);
         ui.style_mut().override_font_id = Some(FontId::proportional(17.));
         if route == "PullToRefresh" {
-            self.refresh.show(ui);
+            self.show_refresh(ui, true);
             return None;
         }
         VerticalScrollBar::new()
@@ -82,88 +84,6 @@ fn group(ui: &mut Ui, title: &str, padding: i8, content: impl FnOnce(&mut Ui)) {
 
 fn percent(x: f32) -> String {
     format!("{:.0}%", 100. * x)
-}
-
-struct RefreshDemo {
-    refreshing: bool,
-    threshold: f32,
-    finish: f64,
-    progress: f32,
-    count: usize,
-    selected: usize,
-}
-
-impl Default for RefreshDemo {
-    fn default() -> Self {
-        Self {
-            refreshing: false,
-            threshold: 0.25,
-            finish: 0.,
-            progress: 0.,
-            count: 6,
-            selected: 0,
-        }
-    }
-}
-
-impl RefreshDemo {
-    fn show(&mut self, ui: &mut Ui) {
-        let now = ui.input(|i| i.time);
-        if self.refreshing && now >= self.finish {
-            self.refreshing = false;
-            self.count += 6;
-        }
-        let mut manual = false;
-        let output = PullToRefresh::new(&mut self.refreshing)
-            .id_salt("refresh_demo")
-            .refresh_threshold(self.threshold)
-            .show(ui, |ui| {
-                ui.add_space(12.);
-                group(ui, "", 0, |ui| {
-                    let row = Preference::new("Pull Progress").clickable().show(ui, |ui| {
-                        let refresh = ui.add(IconButton::new("↻", "Refresh"));
-                        ui.colored_label(Palette::of(ui).primary, percent(self.progress));
-                        refresh.clicked()
-                    });
-                    manual = row.response.clicked() || row.inner;
-                });
-                group(ui, "Settings", 0, |ui| {
-                    let value = percent(self.threshold);
-                    ui.add(
-                        SliderPreference::new("Refresh Threshold", &mut self.threshold, 0.0..=1.0)
-                            .steps(99)
-                            .value_text(&value),
-                    );
-                });
-                group(ui, "Dropdown Demos", 0, |ui| {
-                    for n in 1..=self.count {
-                        if n % 2 == 1 {
-                            ui.add(DropdownMenu::new(
-                                &format!("DropdownPref {n}"),
-                                &mut self.selected,
-                                OPTIONS,
-                            ));
-                        } else {
-                            ui.add(SpinnerPreference::new(
-                                &format!("SpinnerPref {n}"),
-                                &mut self.selected,
-                                OPTIONS,
-                            ));
-                        }
-                    }
-                });
-            });
-        self.progress = output.state.full_drag_progress;
-        if output.refresh_requested || (manual && !self.refreshing) {
-            self.refreshing = true;
-            self.finish = now + 0.1;
-            ui.ctx().request_repaint();
-        }
-        if self.refreshing {
-            ui.ctx()
-                .request_repaint_after_secs((self.finish - now).max(0.) as f32);
-        }
-    }
 }
 
 fn buttons(ui: &mut Ui, valid: bool) -> Option<bool> {
@@ -290,14 +210,60 @@ impl SheetDemo {
     }
 }
 
+struct SnackRequest {
+    bar: Snackbar,
+    updates_title: bool,
+    performed: bool,
+}
+
 #[derive(Default)]
 struct SnackDemo {
-    queue: VecDeque<(usize, Snackbar)>,
+    queue: VecDeque<SnackRequest>,
     counter: u64,
     action: Option<&'static str>,
 }
 
 impl SnackDemo {
+    fn enqueue(&mut self, bar: Snackbar, updates_title: bool) {
+        if updates_title {
+            self.action = Some("Action: Alive");
+        }
+        self.queue.push_back(SnackRequest {
+            bar,
+            updates_title,
+            performed: false,
+        });
+    }
+
+    fn dismiss(&mut self, oldest: bool) {
+        let entry = if oldest {
+            self.queue.pop_front()
+        } else {
+            self.queue.pop_back()
+        };
+        if let Some(request) = entry
+            && request.updates_title
+            && !request.performed
+        {
+            self.action = Some("Action: Expired");
+        }
+    }
+
+    fn resolve_front(&mut self, result: miuix::SnackbarResponse) {
+        // Undo fires on press. The same request can finish several frames
+        // later, after a second action has already joined the queue.
+        if let Some(current) = self.queue.front_mut()
+            && current.updates_title
+            && result.action_clicked
+        {
+            current.performed = true;
+            self.action = Some("Action: Undo");
+        }
+        if result.finished {
+            self.dismiss(true);
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui) {
         group(ui, "Show Snackbar", 0, |ui| {
             let choices = [
@@ -364,46 +330,29 @@ impl SnackDemo {
                     if let Some(action) = action {
                         bar = bar.action(action);
                     }
-                    if kind == 3 {
-                        self.action = Some("Action: Alive");
-                    }
-                    self.queue.push_back((kind, bar));
+                    self.enqueue(bar, kind == 3);
                 }
             }
         });
         group(ui, "Queue Actions", 0, |ui| {
             for (first, name) in [(true, "Dismiss Oldest"), (false, "Dismiss Newest")] {
-                if ui
-                    .add_enabled(!self.queue.is_empty(), ArrowPreference::new(name))
-                    .clicked()
-                {
-                    let removed = if first {
-                        self.queue.pop_front()
-                    } else {
-                        self.queue.pop_back()
-                    };
-                    if matches!(removed, Some((3, _))) {
-                        self.action = Some("Action: Expired");
-                    }
+                if ui.add(ArrowPreference::new(name)).clicked() {
+                    self.dismiss(first);
                 }
             }
         });
-        if let Some((kind, bar)) = self.queue.front_mut() {
-            let result = bar.show(ui.ctx());
-            if *kind == 3 {
-                if result.action_clicked {
-                    self.action = Some("Action: Undo");
-                } else if result.finished && self.action == Some("Action: Alive") {
-                    self.action = Some("Action: Expired");
-                }
-            }
+        if let Some(current) = self.queue.front_mut() {
+            let result = current.bar.show(ui.ctx());
+            self.resolve_front(result);
             if result.finished {
-                self.queue.pop_front();
                 ui.ctx().request_repaint();
             }
         }
     }
 }
+
+#[cfg(test)]
+mod slider_tests;
 
 struct Sliders {
     value: f32,
@@ -420,51 +369,37 @@ impl Default for Sliders {
             steps: 3.,
             range: [0.2, 0.8],
             stops: [2., 6.],
-            vertical: [0.3, 5., 5., 50., 0.5],
+            vertical: [0.3, 5., 5., 50., 0.7],
         }
     }
 }
 
-fn slider_row(ui: &mut Ui, title: &str, value: &str, slider: impl egui::Widget) {
-    Preference::new(title).show(ui, |ui| {
-        ui.label(
-            RichText::new(value)
-                .color(Palette::of(ui).foreground_variant)
-                .size(15.),
-        );
-    });
-    Frame::NONE
-        .inner_margin(Margin::symmetric(16, 0))
-        .show(ui, |ui| {
-            ui.add(slider);
-        });
-    ui.add_space(16.);
-}
+const CUSTOM_MARKS: &[f32] = &[0., 25., 50., 75., 100.];
+const RANGE_MARKS: &[f32] = &[0., 20., 40., 60., 80., 100.];
 
-fn ranges(ui: &mut Ui, range: &mut [f32; 2], stops: &mut [f32; 2], prefs: bool) {
-    let [a, b] = *range;
-    let label = format!("{} - {}", percent(a), percent(b));
-    ui.add(RangeSliderPreference::new("Range", range, 0.0..=1.0).value_text(&label));
-    let [a, b] = *stops;
-    let label = format!("{a:.0} - {b:.0}");
-    ui.add(
-        RangeSliderPreference::new(
-            if prefs {
-                "Range with Key Points"
-            } else {
-                "Steps"
-            },
-            stops,
-            0.0..=8.0,
-        )
-        .value_text(&label)
-        .steps(7)
-        .show_key_points(true),
-    );
-    ui.add_enabled(
-        false,
-        RangeSliderPreference::new("Disabled", &mut [0.3, 0.7], 0.0..=1.0).value_text("30% - 70%"),
-    );
+fn slider_row<'a>(
+    ui: &mut Ui,
+    title: &'a str,
+    value: Option<&str>,
+    slider: impl egui::Widget + 'a,
+) {
+    Preference::new(title)
+        .inside_margin(Margin {
+            bottom: if value.is_some() { 0 } else { 16 },
+            ..Margin::same(16)
+        })
+        .bottom_action(move |ui| {
+            ui.add(slider);
+        })
+        .show(ui, |ui| {
+            if let Some(value) = value {
+                ui.label(
+                    RichText::new(value)
+                        .color(miuix::Colors::of(ui).on_surface_variant_actions)
+                        .size(14.),
+                );
+            }
+        });
 }
 
 impl Sliders {
@@ -473,46 +408,76 @@ impl Sliders {
             slider_row(
                 ui,
                 "Value",
-                &percent(self.value),
+                Some(&percent(self.value)),
                 Slider::new(&mut self.value, 0.0..=1.0),
             );
             slider_row(
                 ui,
                 "Steps",
-                &format!("{:.0}/8", self.steps),
+                Some(&format!("{:.0}/8", self.steps)),
                 Slider::new(&mut self.steps, 0.0..=8.0)
                     .steps(7)
                     .show_key_points(true),
             );
             ui.add_enabled_ui(false, |ui| {
-                slider_row(ui, "Disabled", "50%", Slider::new(&mut 0.5, 0.0..=1.0));
+                slider_row(
+                    ui,
+                    "Disabled",
+                    None,
+                    Slider::new(&mut 0.7, 0.0..=1.0)
+                        .steps(9)
+                        .show_key_points(true),
+                );
             });
         });
         group(ui, "Range Slider", 0, |ui| {
-            ranges(ui, &mut self.range, &mut self.stops, false)
+            let [a, b] = self.range.map(|v| (v * 100.) as i32);
+            slider_row(
+                ui,
+                "Range",
+                Some(&format!("{a}% - {b}%")),
+                RangeSlider::new(&mut self.range, 0.0..=1.0),
+            );
+            let [a, b] = self.stops;
+            slider_row(
+                ui,
+                "Steps",
+                Some(&format!("{a:.0} - {b:.0}")),
+                RangeSlider::new(&mut self.stops, 0.0..=8.0)
+                    .steps(7)
+                    .show_key_points(true),
+            );
+            ui.add_enabled_ui(false, |ui| {
+                slider_row(
+                    ui,
+                    "Disabled",
+                    None,
+                    RangeSlider::new(&mut [0.3, 0.7], 0.0..=1.0),
+                );
+            });
         });
-        group(ui, "Vertical Slider", 16, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.;
+        group(ui, "Vertical Slider", 12, |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             ui.columns(5, |cols| {
                 for (i, (col, value)) in cols.iter_mut().zip(&mut self.vertical).enumerate() {
                     col.vertical_centered(|ui| {
                         let name = ["Normal", "Steps", "Points", "Custom", "Disabled"][i];
                         let max = [1., 6., 6., 100., 1.][i];
-                        let stops = [0, 5, 5, 3, 0][i];
-                        ui.add_enabled(
-                            i != 4,
-                            Slider::new(value, 0.0..=max)
-                                .vertical()
-                                .width(160.)
-                                .steps(stops)
-                                .show_key_points(i == 2 || i == 3),
-                        );
+                        let mut slider = Slider::new(value, 0.0..=max)
+                            .vertical()
+                            .width(160.)
+                            .thickness(25.)
+                            .steps(if matches!(i, 1 | 2) { 5 } else { 0 })
+                            .show_key_points(i == 2 || i == 3);
+                        if i == 3 {
+                            slider = slider.key_points(CUSTOM_MARKS);
+                        }
+                        ui.add_enabled(i != 4, slider);
                         let label = if max == 6. {
                             format!("{value:.0}/6")
                         } else {
                             percent(*value / max)
                         };
-                        ui.add_space(8.);
                         ui.label(RichText::new(format!("{name}\n{label}")).size(12.));
                     });
                 }
@@ -588,13 +553,13 @@ impl Numbers {
                             .label(|n| {
                                 if self.demo == 2 {
                                     [
-                                        "Monday",
-                                        "Tuesday",
-                                        "Wednesday",
-                                        "Thursday",
-                                        "Friday",
-                                        "Saturday",
-                                        "Sunday",
+                                        "星期一",
+                                        "星期二",
+                                        "星期三",
+                                        "星期四",
+                                        "星期五",
+                                        "星期六",
+                                        "星期日",
                                     ][(n - 1) as usize]
                                         .to_owned()
                                 } else if self.leading_zero {
@@ -612,25 +577,30 @@ impl Numbers {
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
-                        let separator = |ui: &mut Ui, mark| {
-                            ui.add_sized(
-                                [20., size.y],
-                                egui::Label::new(RichText::new(mark).size(22.)),
-                            );
+                        let separator_style = miuix::typography::TextStyles::default().title1;
+                        let mark = if self.demo == 0 { "∶" } else { "/" };
+                        let ink = miuix::Colors::of(ui).on_surface_container;
+                        let glyph = separator_style.layout_galley(ui, mark, ink, f32::INFINITY);
+                        let gap = glyph.size().x.min(width / 3.);
+                        let separator = |ui: &mut Ui| {
+                            let (box_rect, _) =
+                                ui.allocate_exact_size(vec2(gap, size.y), egui::Sense::hover());
+                            let at = box_rect.center() - glyph.rect.center().to_vec2();
+                            ui.painter_at(box_rect).galley(at, glyph.clone(), ink);
                         };
                         match self.demo {
                             0 => {
-                                let w = (width - 20.) * 0.5;
+                                let w = (width - gap) * 0.5;
                                 pick(ui, &mut self.hour, 0..=23, w);
-                                separator(ui, ":");
+                                separator(ui);
                                 pick(ui, &mut self.minute, 0..=59, w);
                             }
                             1 => {
-                                let w = (width - 40.) / 3.4;
+                                let w = (width - 2. * gap) / 3.4;
                                 pick(ui, &mut self.year, 1900..=2100, 1.4 * w);
-                                separator(ui, "/");
+                                separator(ui);
                                 pick(ui, &mut self.month, 1..=12, w);
-                                separator(ui, "/");
+                                separator(ui);
                                 let last = last_day(self.year, self.month);
                                 self.day = self.day.min(last);
                                 pick(ui, &mut self.day, 1..=last, w);
@@ -642,11 +612,14 @@ impl Numbers {
             });
         });
         group(ui, "Settings", 0, |ui| {
-            ui.add(SpinnerPreference::new(
-                "Demo",
-                &mut self.demo,
-                &["Time", "Date", "Custom"],
-            ));
+            ui.add(
+                miuix::GlassDropdownPreference::new(
+                    "Demo",
+                    &mut self.demo,
+                    &["Time", "Date", "Custom"],
+                )
+                .backdrop_texture(crate::gpu::OVERLAY_GLASS),
+            );
             ui.add(SwitchPreference::new("Enabled", &mut self.enabled));
             ui.add(SwitchPreference::new("Wrap Around", &mut self.wrap));
             if self.demo < 2 {
@@ -663,6 +636,10 @@ impl Numbers {
             let count = format!("{:.0}", self.count);
             ui.add(
                 SliderPreference::new("Visible Items", &mut self.count, 3.0..=7.0)
+                    .inside_margin(Margin {
+                        bottom: 0,
+                        ..Margin::same(16)
+                    })
                     .steps(1)
                     .value_text(&count),
             );
@@ -777,12 +754,14 @@ impl Preferences {
                     .show_key_points(true)
                     .value_text(&points),
             );
-            let label = format!("{:.0}%", self.custom);
-            let track = SliderPreference::new("Custom Key Points", &mut self.custom, 0.0..=100.0)
-                .value_text(&label)
-                .show(ui)
-                .inner;
-            preference_points(ui, &track, std::slice::from_mut(&mut self.custom), 4);
+            slider_row(
+                ui,
+                "Custom Key Points",
+                Some(&format!("{}%", self.custom.round())),
+                Slider::new(&mut self.custom, 0.0..=100.0)
+                    .key_points(CUSTOM_MARKS)
+                    .show_key_points(true),
+            );
             ui.add_enabled(
                 false,
                 SliderPreference::new("Disabled", &mut 0.7, 0.0..=1.0).value_text("70%"),
@@ -802,15 +781,14 @@ impl Preferences {
                     .value_text(&format!("{a:.0} - {b:.0}")),
             );
             let [a, b] = self.custom_range;
-            let track = RangeSliderPreference::new(
+            slider_row(
+                ui,
                 "Custom Range Points",
-                &mut self.custom_range,
-                0.0..=100.0,
-            )
-            .value_text(&format!("{a:.0}% - {b:.0}%"))
-            .show(ui)
-            .inner;
-            preference_points(ui, &track, &mut self.custom_range, 5);
+                Some(&format!("{}% - {}%", a.round(), b.round())),
+                RangeSlider::new(&mut self.custom_range, 0.0..=100.0)
+                    .key_points(RANGE_MARKS)
+                    .show_key_points(true),
+            );
             ui.add_enabled(
                 false,
                 RangeSliderPreference::new("Disabled", &mut [0.3, 0.7], 0.0..=1.0)
@@ -929,50 +907,87 @@ fn preference_value(ui: &Ui, row: &egui::Response, value: bool, control: f32, si
     }
 }
 
-// The two custom examples remain continuous between the 2% magnetic zones.
-// Leave keyboard edits alone so a one-percent step can escape a marked point.
-fn preference_points(ui: &Ui, track: &egui::Response, values: &mut [f32], intervals: u8) {
-    let step = 100. / f32::from(intervals);
-    if track.changed() && track.interact_pointer_pos().is_some() {
-        for value in values.iter_mut() {
-            let mark = (*value / step).round() * step;
-            if (*value - mark).abs() <= 2. {
-                *value = mark;
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-    let rect = track.rect.shrink2(vec2(14., 0.));
-    if !ui.is_rect_visible(rect) || rect.width() <= 8. * f32::from(intervals) {
-        return;
-    }
-    let colors = miuix::Colors::of(ui);
-    let to_x = |v: f32| rect.left() + rect.width() * v / 100.;
-    let (low, high) = match *values {
-        [a, b] => (a, b),
-        [v] => (0., v),
-        _ => return,
-    };
-    for i in 0..=intervals {
-        let value = f32::from(i) * step;
-        let x = to_x(value);
-        if values.iter().any(|&v| (x - to_x(v)).abs() < 12.) {
-            continue;
-        }
-        let color = if (low..=high).contains(&value) {
-            colors.slider_key_point_foreground
-        } else {
-            colors.slider_key_point
-        };
-        ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), 28. / 7.5, color);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::Rect;
+
+    #[test]
+    fn queued_snackbar_timeout_cannot_inherit_an_earlier_undo() {
+        let mut demo = SnackDemo::default();
+        demo.enqueue(Snackbar::new("one"), true);
+        demo.enqueue(Snackbar::new("two"), true);
+        let mut event = miuix::SnackbarResponse {
+            action_clicked: true,
+            ..Default::default()
+        };
+        demo.resolve_front(event);
+        event.action_clicked = false;
+        event.finished = true;
+        demo.resolve_front(event);
+        assert_eq!(demo.action, Some("Action: Undo"));
+        demo.resolve_front(event);
+        assert_eq!(demo.action, Some("Action: Expired"));
+        assert!(demo.queue.is_empty());
+    }
+
+    #[test]
+    fn snackbar_manual_dismissal_and_action_plus_close_keep_independent_results() {
+        let mut demo = SnackDemo::default();
+        demo.dismiss(false);
+        demo.enqueue(Snackbar::new("one"), true);
+        demo.enqueue(Snackbar::new("two"), true);
+        demo.dismiss(false);
+        assert_eq!(demo.action, Some("Action: Expired"));
+        let performed = miuix::SnackbarResponse {
+            action_clicked: true,
+            finished: true,
+            ..Default::default()
+        };
+        demo.resolve_front(performed);
+        assert_eq!(demo.action, Some("Action: Undo"));
+        demo.enqueue(Snackbar::new("three"), false);
+        demo.resolve_front(performed);
+        demo.dismiss(true);
+        assert_eq!(demo.action, Some("Action: Undo"));
+        assert!(demo.queue.is_empty());
+    }
+
+    #[test]
+    fn picker_demos_keep_native_labels_and_clamp_the_day_after_a_month_change() {
+        let ctx = egui::Context::default();
+        let mut picker = Numbers {
+            month: 2,
+            day: 31,
+            ..Default::default()
+        };
+        for (demo, expected) in [(0, "∶"), (1, "/"), (2, "星期一")] {
+            picker.demo = demo;
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 840.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| picker.show(ui));
+                },
+            );
+            let labels = out
+                .shapes
+                .iter()
+                .filter_map(|entry| {
+                    if let egui::Shape::Text(t) = &entry.shape {
+                        Some(t.galley.text())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert!(labels.contains(&expected), "{labels:?}");
+            assert_eq!(labels.contains(&"Leading Zero"), demo != 2);
+        }
+        assert_eq!(picker.day, 28);
+    }
 
     #[test]
     fn picker_bounds_follow_gregorian_leap_years() {

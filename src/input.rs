@@ -1,6 +1,6 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from Apache-2.0 basic/SearchBar.kt and basic/SearchClearButton.kt.
+// Adapted from Apache-2.0 basic/TextField.kt, SearchBar.kt and SearchClearButton.kt.
 
 //! Single-line text inputs with Miuix surfaces and native egui editing.
 
@@ -15,6 +15,8 @@ use crate::Symbol;
 use crate::geometry::fill_squircle;
 use crate::motion::spring;
 use crate::theme::{Colors, Palette};
+
+pub(crate) mod transform;
 
 const HEIGHT: f32 = 44.0;
 const SEARCH_HEIGHT: f32 = 45.0;
@@ -161,8 +163,12 @@ fn paint_clear(ui: &Ui, rect: Rect, pressed: bool, opacity: f32) {
 pub struct TextField<'a> {
     text: &'a mut String,
     hint: &'a str,
+    floating_label: bool,
     width: Option<f32>,
     password: bool,
+    read_only: bool,
+    max_length: Option<usize>,
+    accept: Option<fn(&str) -> bool>,
 }
 
 impl<'a> TextField<'a> {
@@ -171,14 +177,27 @@ impl<'a> TextField<'a> {
         Self {
             text,
             hint: "",
+            floating_label: false,
             width: None,
             password: false,
+            read_only: false,
+            max_length: None,
+            accept: None,
         }
     }
 
     /// Sets the placeholder shown when the string is empty.
     pub fn hint(mut self, hint: &'a str) -> Self {
         self.hint = hint;
+        self.floating_label = false;
+        self
+    }
+
+    /// Use a label that moves above the value when the field is populated.
+    /// Use [Self::hint] for a placeholder that disappears instead.
+    pub fn label(mut self, label: &'a str) -> Self {
+        self.hint = label;
+        self.floating_label = !label.is_empty();
         self
     }
 
@@ -191,6 +210,28 @@ impl<'a> TextField<'a> {
     /// Enables or disables password masking and egui's password protections.
     pub fn password(mut self, password: bool) -> Self {
         self.password = password;
+        self
+    }
+
+    /// Reject a complete insertion or replacement that would exceed this many
+    /// UTF-16 code units. Pasting never truncates a value or deletes the
+    /// selection on rejection. Programmatic changes are left untouched.
+    pub fn max_length_reject(mut self, length: usize) -> Self {
+        self.max_length = Some(length);
+        self
+    }
+
+    /// Reject an entire insertion or paste if the predicate returns false.
+    /// Deletions, cursor movement and selection are independent of this filter.
+    pub fn accept_insertion(mut self, predicate: fn(&str) -> bool) -> Self {
+        self.accept = Some(predicate);
+        self
+    }
+
+    /// Retain focus, selection and copying, but prevent changes by the user.
+    /// Password fields keep their usual clipboard restrictions.
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
         self
     }
 
@@ -292,19 +333,49 @@ impl<'a> TextField<'a> {
             visuals.text_cursor.stroke.color = palette.primary;
         }
 
+        let inset = if self.floating_label { 16 } else { 14 };
         let margin = Margin {
-            left: if show_lens { 44 } else { 14 },
-            right: if reserve_clear { 0 } else { 14 },
-            top: 0,
+            left: if show_lens { 44 } else { inset },
+            right: if reserve_clear { 0 } else { inset },
+            // A 16-point top margin shifts the centered value down by 8.
+            top: if self.floating_label && !was_empty {
+                16
+            } else {
+                0
+            },
             bottom: 0,
         };
 
-        let mut edit = TextEdit::singleline(self.text)
+        let original =
+            if enabled && (self.read_only || self.max_length.is_some() || self.accept.is_some()) {
+                transform::filter(
+                    &child,
+                    edit_id,
+                    self.text,
+                    self.read_only,
+                    self.max_length,
+                    self.accept,
+                )
+            } else {
+                None
+            };
+        let mut immutable;
+        let buffer: &mut dyn egui::TextBuffer = if self.read_only {
+            immutable = self.text.as_str();
+            &mut immutable
+        } else {
+            self.text
+        };
+        let mut hint = RichText::new(self.hint).color(muted);
+        if self.floating_label {
+            hint = hint.font(crate::typography::TextStyle::new(17.).medium().font_id(ui));
+        }
+        let mut edit = TextEdit::singleline(buffer)
             .id(edit_id)
             .frame(false)
             .interactive(enabled)
             .password(self.password)
-            .hint_text(RichText::new(self.hint).color(muted))
+            .hint_text(hint)
             .text_color(foreground)
             .margin(margin)
             .desired_width(f32::INFINITY)
@@ -314,6 +385,27 @@ impl<'a> TextField<'a> {
             edit = edit.font(FontId::proportional(17.0));
         }
         let mut response = child.add(edit);
+        if let Some(events) = original {
+            ui.input_mut(|input| input.events = events);
+        }
+        if self.floating_label {
+            let populated = !self.text.is_empty();
+            let float = spring(ui, id.with("label"), f32::from(populated)).clamp(0., 1.);
+            if was_empty == populated {
+                ui.ctx().request_repaint();
+            }
+            if populated && !was_empty {
+                let style = crate::typography::TextStyle::new(17. - 7. * float).medium();
+                let area = rect.shrink2(vec2(16., 0.));
+                painter.with_clip_rect(area).text(
+                    area.left_center() - vec2(0., 11. * float),
+                    egui::Align2::LEFT_CENTER,
+                    self.hint,
+                    style.font_id(ui),
+                    muted,
+                );
+            }
+        }
 
         // Register the action after the editor so Tab follows reading order.
         // During fade-out the old icon is decoration only.

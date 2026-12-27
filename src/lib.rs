@@ -90,7 +90,7 @@ pub use icon::Icon;
 pub use symbols::Symbol;
 pub use text::*;
 
-pub use actions::{BreadcrumbBar, FloatingActionButton, IconButton};
+pub use actions::{BreadcrumbBar, ButtonIcon, FloatingActionButton, IconButton};
 pub use color::{ColorPalette, ColorPicker};
 pub use color_space::*;
 pub use controls::{Checkbox, ProgressIndicator, RadioButton, Slider, Switch};
@@ -109,7 +109,7 @@ pub use navigation::{
     FloatingNavigationBar, NavigationBar, NavigationBarDisplayMode, NavigationRail,
 };
 pub use pager::*;
-pub use pickers::NumberPicker;
+pub use pickers::{NumberPicker, NumberPickerColors};
 pub use preferences::*;
 pub use press_feedback::PressFeedbackType;
 pub use ranges::*;

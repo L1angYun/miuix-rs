@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Exercise the demo bars, pager and GPU path at a fixed 60 Hz.
+//! Only the initial page is set directly. All changes come from pointer events.
+
+use super::Demo;
+use crate::{
+    SnapshotViewport,
+    events::Input,
+    gallery::Gallery,
+    gpu::{Gpu, Result},
+};
+use egui::{Context, Event, FullOutput, PointerButton, Theme, pos2};
+use std::path::Path;
+
+struct Scene {
+    ctx: Context,
+    gallery: Gallery,
+    input: Input,
+    theme: Theme,
+    frame: usize,
+    output: FullOutput,
+}
+
+impl Scene {
+    fn new(dark: bool, kind: &str) -> Result<Self> {
+        let ctx = Context::default();
+        let mut gallery = Gallery::new(&ctx, dark);
+        let mut demo = Demo::new(0, dark, true);
+        demo.navigation(kind, false)?;
+        gallery.demo = Some(demo);
+        Ok(Self {
+            ctx,
+            gallery,
+            input: Input::default(),
+            theme: if dark { Theme::Dark } else { Theme::Light },
+            frame: 0,
+            output: FullOutput::default(),
+        })
+    }
+
+    fn advance(&mut self, events: Vec<Event>) {
+        let SnapshotViewport { size, density } = SnapshotViewport::README;
+        let mut input = self.input.take(size, density, self.frame as f64 / 60.);
+        input.system_theme = Some(self.theme);
+        input.events = events;
+        self.output
+            .append(self.ctx.run(input, |ctx| self.gallery.show(ctx)));
+        self.frame += 1;
+    }
+
+    fn at(&self, target: usize, settled: bool) -> Result<()> {
+        let demo = self.gallery.demo.as_ref().unwrap();
+        let pos = demo.pager.position();
+        if demo.page != target || (settled && (pos - target as f32).abs() > 0.001) {
+            return Err(format!(
+                "frame {} expected page {target}, selected {} pager {pos}",
+                self.frame, demo.page
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn pointer(&mut self, index: usize, pressed: bool) {
+        let SnapshotViewport {
+            size: [w, h],
+            density,
+        } = SnapshotViewport::README;
+        let s = &self.gallery.demo.as_ref().unwrap().settings;
+        let w = w as f32 / density;
+        let h = h as f32 / density;
+        let (pitch, bottom) = if s.floating {
+            let stride = if s.glass { (w - 48.) / 5. } else { 60. };
+            (stride, h - 50. / density - 27.)
+        } else {
+            (w / 5., h - 32.)
+        };
+        let pos = pos2(0.5 * w + (index as f32 - 2.) * pitch, bottom);
+        let event = Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        self.advance(vec![Event::PointerMoved(pos), event]);
+    }
+
+    fn run(&mut self, mut save: impl FnMut(&mut Self, &str) -> Result<()>) -> Result<()> {
+        for _ in 0..4 {
+            self.advance(vec![]);
+        }
+        self.at(0, true)?;
+        save(self, "idle")?;
+        self.pointer(1, true);
+        for _ in 0..5 {
+            self.advance(vec![]);
+        }
+        self.at(0, true)?;
+        save(self, "press")?;
+        self.pointer(1, false);
+        self.at(1, false)?;
+        save(self, "release")?;
+        for i in 1..=60 {
+            self.advance(if i == 1 {
+                vec![Event::PointerGone]
+            } else {
+                vec![]
+            });
+            if i == 5 || i == 12 {
+                let pos = self.gallery.demo.as_ref().unwrap().pager.position();
+                if !(pos > 0. && pos < 1.) {
+                    return Err(format!("Pager skipped in-flight frame {i} at {pos}").into());
+                }
+                save(self, if i == 5 { "early" } else { "middle" })?;
+            }
+        }
+        self.at(1, true)?;
+        save(self, "settled")?;
+        self.pointer(0, true);
+        self.pointer(0, false);
+        for i in 1..=60 {
+            self.advance(if i == 1 {
+                vec![Event::PointerGone]
+            } else {
+                vec![]
+            });
+        }
+        self.at(0, true)?;
+        save(self, "restored")
+    }
+}
+
+pub(crate) fn capture(folder: &Path) -> Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    for (theme, dark) in [("light", false), ("dark", true)] {
+        for kind in ["glass", "original", "docked"] {
+            let mut scene = Scene::new(dark, kind)?;
+            scene.run(|scene, stage| {
+                gpu.snapshot(
+                    &folder.join(format!("{theme}-{kind}-{stage}.png")),
+                    SnapshotViewport::README.size,
+                    &scene.ctx,
+                    std::mem::take(&mut scene.output),
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_bars_switch_by_click_reach_intermediate_frames_and_return_home() {
+        for kind in ["glass", "original", "docked"] {
+            let mut scene = Scene::new(false, kind).unwrap();
+            let mut checkpoints = vec![];
+            scene
+                .run(|scene, stage| {
+                    checkpoints.push(stage.to_owned());
+                    assert!(!scene.output.shapes.is_empty());
+                    scene.output = FullOutput::default();
+                    Ok(())
+                })
+                .unwrap_or_else(|err| panic!("{kind}: {err}"));
+            assert_eq!(
+                checkpoints,
+                [
+                    "idle", "press", "release", "early", "middle", "settled", "restored"
+                ]
+            );
+        }
+    }
+}

@@ -2,6 +2,8 @@
 
 //! Native Tauri surfaces sharing one Tao event loop. No WebViews.
 mod dialog;
+#[cfg(windows)]
+mod ime;
 mod smoke;
 
 use crate::{Gallery, Gpu, Input, Result};
@@ -130,6 +132,8 @@ struct View {
     size: [u32; 2],
     scale: f32,
     input: Input,
+    #[cfg(windows)]
+    ime: ime::Bridge,
     cursor_known: bool,
     focused: bool,
     focus_dirty: bool,
@@ -162,6 +166,8 @@ impl View {
             ui,
             gpu,
             input: Input::default(),
+            #[cfg(windows)]
+            ime: ime::Bridge(slot),
             cursor_known: false,
             focused: true,
             focus_dirty: true,
@@ -184,6 +190,8 @@ impl View {
     }
 
     fn stop(&mut self) {
+        #[cfg(windows)]
+        self.ime.clear(&mut self.input);
         self.closing = true;
         self.next = None;
     }
@@ -199,6 +207,10 @@ impl View {
 
     fn remove_dialog(&mut self) -> Option<Dialog> {
         let dialog = self.dialog.take()?;
+        #[cfg(windows)]
+        if dialog.active {
+            self.ime.clear(&mut self.input);
+        }
         self.gpu.detach_dialog();
         if dialog.active && !self.closing {
             self.focus_dirty = true;
@@ -210,6 +222,10 @@ impl View {
     fn handle(&mut self, event: &WindowEvent<'_>, dialog: bool) {
         if self.closing {
             return;
+        }
+        #[cfg(windows)]
+        if self.ime.drain(&mut self.input) {
+            self.redraw();
         }
         let active = self.dialog_active();
         match event {
@@ -331,6 +347,8 @@ impl View {
             }
         }
         if suspended {
+            #[cfg(windows)]
+            self.ime.clear(&mut self.input);
             self.focus_dirty = true;
             if let Some(d) = &mut self.dialog {
                 d.suspend()?;
@@ -370,12 +388,19 @@ impl View {
             return Ok(());
         };
         let cursor = out.platform_output.cursor_icon;
+        let target = self
+            .dialog
+            .as_ref()
+            .filter(|_| popup)
+            .map_or(&self.window, |d| &d.window);
+        #[cfg(windows)]
+        if self.focused && !smoke {
+            self.ime
+                .update(&mut self.input, &self.ctx, &out, target, popup);
+        } else {
+            self.ime.clear(&mut self.input);
+        }
         if cursor != self.cursor || popup != was_dialog {
-            let target = self
-                .dialog
-                .as_ref()
-                .filter(|_| popup)
-                .map_or(&self.window, |d| &d.window);
             target.set_cursor_icon(native_cursor(cursor))?;
             self.cursor = cursor;
         }
@@ -465,6 +490,10 @@ impl Host {
             if view.closing || view.frames >= target {
                 view.next = None;
                 continue;
+            }
+            #[cfg(windows)]
+            if view.ime.drain(&mut view.input) {
+                view.redraw();
             }
             if view.next.is_some_and(|t| t <= Instant::now()) {
                 let before = view.frames;
@@ -562,6 +591,9 @@ impl Plugin<AppEvent> for Host {
         _: &WebContextStore,
     ) -> bool {
         if matches!(event, Event::LoopDestroyed) {
+            for view in self.views.iter_mut().flatten() {
+                view.stop();
+            }
             self.views = [None, None];
             return false;
         }

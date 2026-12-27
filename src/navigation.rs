@@ -146,7 +146,7 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         self
     }
 
-    /// Scale caption text independently of icons and hit targets.
+    /// Scale captions and bar badge text independently of icon sizes.
     pub fn font_scale(mut self, scale: f32) -> Self {
         if scale.is_finite() && scale > 0. {
             self.font_scale = scale;
@@ -232,9 +232,13 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
             );
         }
         if let Some(badge) = self.item(tab.index).badge {
-            let mut layer = ui.new_child(UiBuilder::new().max_rect(tab.hit.rect));
-            layer.shrink_clip_rect(tab.hit.rect);
-            badge.paint_on(&layer, bounds);
+            if V {
+                let mut layer = ui.new_child(UiBuilder::new().max_rect(tab.hit.rect));
+                layer.shrink_clip_rect(tab.hit.rect);
+                badge.paint_on(&layer, bounds);
+            } else {
+                bars::paint_badge(ui, badge, bounds, tab.hit.rect, self.font_scale);
+            }
         }
     }
 
@@ -342,32 +346,53 @@ fn activation(ui: &Ui, hit: &mut Response) -> (bool, bool) {
         });
         return (false, false);
     }
-    let (press, release, pointer_down, pointer_press, pointer_up, pointer) = ui.input(|input| {
-        let keys = [Key::Enter, Key::Space];
+    // Keep a key press with its original focus owner. egui treats every
+    // auto-repeat as a fresh synthetic click, even after focus has moved.
+    let previous = ui.data(|data| data.get_temp::<Key>(id));
+    let mut held = previous.filter(|_| focused);
+    let mut key_down = false;
+    let mut key_up = false;
+    if focused {
+        ui.input(|input| {
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key: key @ (Key::Enter | Key::Space),
+                    pressed,
+                    repeat,
+                    ..
+                } = event
+                {
+                    if *pressed {
+                        key_down = true;
+                        if !repeat && held.is_none() {
+                            held = Some(*key);
+                        }
+                    } else if held == Some(*key) {
+                        held = None;
+                        key_up = true;
+                    }
+                }
+            }
+        });
+    }
+    if previous != held {
+        ui.data_mut(|data| match held {
+            Some(key) => data.insert_temp(id, key),
+            None => data.remove::<Key>(id),
+        });
+    }
+    let (pointer_down, pointer_press, pointer_up, pointer) = ui.input(|input| {
         (
-            keys.into_iter().find(|&key| input.key_pressed(key)),
-            keys.into_iter().find(|&key| input.key_released(key)),
             input.pointer.primary_down(),
             input.pointer.primary_pressed(),
             input.pointer.primary_released(),
             input.pointer.interact_pos(),
         )
     });
-    let held = ui.data_mut(|data| {
-        if !focused {
-            data.remove::<Key>(id);
-            return None;
-        }
-        if let Some(key) = press {
-            data.insert_temp(id, key);
-        }
-        let held = data.get_temp::<Key>(id);
-        if release.is_some() && release == held {
-            data.remove::<Key>(id);
-        }
-        held
-    });
-    let key_up = held.is_some() && release == held;
+    let inside = hit.contains_pointer()
+        && hit
+            .interact_pointer_pos()
+            .is_none_or(|at| hit.interact_rect.contains(at));
     // egui times out a stationary click. Retain the initial target until
     // release unless scrolling, movement or leaving the tab cancels it.
     let stationary = ui.data_mut(|data| {
@@ -377,7 +402,7 @@ fn activation(ui: &Ui, hit: &mut Response) -> (bool, bool) {
         {
             data.insert_temp(pointer_id, at);
         }
-        let stationary = hit.contains_pointer()
+        let stationary = inside
             && data
                 .get_temp::<egui::Pos2>(pointer_id)
                 .zip(pointer)
@@ -387,19 +412,19 @@ fn activation(ui: &Ui, hit: &mut Response) -> (bool, bool) {
         }
         stationary
     });
-    let pressed = (held.is_some() && !key_up) || (pointer_down && stationary);
+    let pressed = held.is_some() || (pointer_down && stationary);
     // egui synthesizes a click on key down. Compose commits on matching
     // key up. Allow synthetic accessibility clicks that have no pointer.
-    if focused && press.is_some() {
+    if key_down {
         hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
     }
     if key_up || (pointer_up && stationary && !hit.clicked() && ui.ctx().dragged_id().is_none()) {
         hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
     }
-    if hit
-        .interact_pointer_pos()
-        .is_some_and(|at| !hit.interact_rect.contains(at))
-    {
+    // egui may still report a click after a touch cancel or a short
+    // excursion over the item edge. Only a same-pass down/up can click
+    // without a retained press.
+    if (pointer_up && !pointer_press && !stationary) || !inside {
         hit.flags.remove(Flags::CLICKED);
     }
     (pressed, hit.clicked())

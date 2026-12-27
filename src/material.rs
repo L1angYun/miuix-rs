@@ -18,7 +18,7 @@
 //! }
 //! ```
 
-use crate::{Palette, Symbol, geometry::squircle_points};
+use crate::{Palette, geometry::squircle_points};
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, InnerResponse, Mesh, Painter, Pos2, Rect, Response,
     Sense, Shape, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType, vec2,
@@ -413,24 +413,8 @@ impl GlassCard {
     }
 }
 
-/// Accept either a native Miuix vector symbol or an application font glyph.
-#[derive(Clone, Copy, Debug)]
-pub enum GlassIcon<'a> {
-    Symbol(Symbol),
-    Glyph(&'a str),
-}
-
-impl From<Symbol> for GlassIcon<'_> {
-    fn from(symbol: Symbol) -> Self {
-        Self::Symbol(symbol)
-    }
-}
-
-impl<'a> From<&'a str> for GlassIcon<'a> {
-    fn from(glyph: &'a str) -> Self {
-        Self::Glyph(glyph)
-    }
-}
+/// The shared native symbol or font glyph used by glass buttons.
+pub use crate::actions::ButtonIcon as GlassIcon;
 
 /// A 44-point action-bar button. Pressing it adds the theme's state overlay.
 pub type GlassIconButton<'a> = GlassButton<'a, false>;
@@ -614,7 +598,8 @@ mod tests {
                         .padding(8)
                         .show(ui, |ui| ui.label("Card"));
                     let icon = ui.add(
-                        GlassIconButton::new(Symbol::Settings, "Settings").backdrop_texture(ids[2]),
+                        GlassIconButton::new(crate::Symbol::Settings, "Settings")
+                            .backdrop_texture(ids[2]),
                     );
                     let fab = GlassFloatingActionButton::new("+", "Add")
                         .backdrop_texture(ids[3])

@@ -1,0 +1,436 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the Apache-2.0 component/SuperSearchBar.kt and SearchStatus.kt.
+
+use super::{Pages, icon_action, keyboard_back};
+use egui::{
+    Align, Align2, Color32, Context, Frame, Id, Key, Layout, Margin, Modal, PointerButton, Rect,
+    Sense, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+};
+use miuix::{Colors, SearchClearButton, Symbol, geometry::fill_squircle, typography::TextStyle};
+
+const HEIGHT: f32 = 45.;
+const MARGIN: f32 = 12.;
+const BOTTOM: f32 = 6.;
+const COLLAPSED_TITLE: f32 = 56.;
+const TITLE: &str = "Search icons";
+
+#[derive(Clone, Copy)]
+struct Viewport {
+    bounds: Rect,
+    inset: f32,
+    header: f32,
+}
+
+#[derive(Default)]
+pub(super) struct SearchPager {
+    viewport: Option<Viewport>,
+    inline_top: Option<f32>,
+    padding: f32,
+    motion: Option<Motion>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    position: f32,
+    alpha: f32,
+    cancel: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Motion {
+    start: f64,
+    expanding: bool,
+    focus_pending: bool,
+    from: Sample,
+}
+
+// Compose's LinearOutSlowIn and FastOutSlowIn share the last control point.
+fn ease(t: f32, x1: f32) -> f32 {
+    if t <= 0. || t >= 1. {
+        return t.clamp(0., 1.);
+    }
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..15 {
+        let u = (lo + hi) * 0.5;
+        let v = 1. - u;
+        if 3. * u * v * (v * x1 + u * 0.2) + u * u * u < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    let u = (lo + hi) * 0.5;
+    u * u * (3. - 2. * u)
+}
+
+impl Motion {
+    fn sample(&self, now: f64, animate: bool) -> Sample {
+        let elapsed = if animate {
+            (now - self.start).max(0.) as f32
+        } else {
+            1.
+        };
+        let blend = |from, progress| egui::lerp(from..=f32::from(self.expanding), progress);
+        let t = 20. * elapsed;
+        Sample {
+            position: blend(self.from.position, ease(elapsed / 0.3, 0.)),
+            alpha: blend(self.from.alpha, ease(elapsed / 0.2, 0.4)),
+            cancel: blend(
+                self.from.cancel,
+                if elapsed >= 0.3 {
+                    1.
+                } else {
+                    1. - (1. + t) * (-t).exp()
+                },
+            ),
+        }
+    }
+
+    fn target(&mut self, expanded: bool, now: f64, animate: bool) {
+        if self.expanding != expanded {
+            self.from = self.sample(now, animate);
+            self.expanding = expanded;
+            self.focus_pending = expanded;
+            self.start = now;
+        }
+    }
+}
+
+impl SearchPager {
+    pub(super) fn area(&self, screen: Rect) -> (Rect, f32) {
+        self.viewport.map_or((screen, 0.), |v| (v.bounds, v.inset))
+    }
+
+    pub(super) fn grid_clearance(&self, glass: bool) -> f32 {
+        match self.viewport {
+            Some(v) if v.header > 0. => {
+                v.inset + 72. + if glass { 0. } else { HEIGHT + 2. * BOTTOM }
+            }
+            _ => 72.,
+        }
+    }
+}
+
+impl Pages {
+    pub fn icon_viewport(&mut self, bounds: Rect, inset: f32, header: f32) {
+        self.search_pager.viewport = Some(Viewport {
+            bounds,
+            inset,
+            header,
+        });
+    }
+
+    /// Draw the regular top bar's bottom content after the scrolling page.
+    pub fn icon_search_bar(&mut self, ui: &mut Ui, scroll_y: f32) {
+        let Some(v) = self.search_pager.viewport else {
+            return;
+        };
+        if v.header <= 0. || self.glass_top {
+            return;
+        }
+        let travel = (v.header - v.inset - COLLAPSED_TITLE).max(0.);
+        let offset = scroll_y.clamp(0., travel);
+        let fraction = if travel > 0. { offset / travel } else { 1. };
+        let origin = v.bounds.min + vec2(0., v.header - offset);
+        self.search_launcher(ui, origin, v.bounds.width(), MARGIN * (1. - fraction));
+    }
+
+    pub(super) fn reserve_icon_search_bar(&mut self, ui: &mut Ui) {
+        let height = MARGIN + HEIGHT + 2. * BOTTOM;
+        if let Some(v) = self.search_pager.viewport {
+            if v.header > 0. {
+                ui.add_space(height);
+            }
+        } else {
+            // A standalone catalog has no host app bar.
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+            self.search_launcher(ui, rect.min, rect.width(), MARGIN);
+        }
+    }
+
+    fn search_launcher(&mut self, ui: &mut Ui, origin: egui::Pos2, width: f32, padding: f32) {
+        if self.searching || self.search_pager.motion.is_some() {
+            return;
+        }
+        let outer = Rect::from_min_size(origin, vec2(width, padding + HEIGHT + 2. * BOTTOM));
+        let rect = Rect::from_min_size(
+            origin + vec2(MARGIN, padding),
+            vec2((width - 2. * MARGIN).max(1.), HEIGHT),
+        );
+        self.search_pager.inline_top = Some(rect.top());
+        self.search_pager.padding = padding;
+        let colors = Colors::of(ui);
+        ui.painter().rect_filled(outer, 0., colors.surface);
+        capsule(ui, rect, colors);
+        let style = TextStyle::new(17.).medium();
+        ui.painter_at(rect).text(
+            rect.left_center() + vec2(44., 0.),
+            Align2::LEFT_CENTER,
+            TITLE,
+            style.font_id(ui),
+            colors.on_surface_container_high,
+        );
+        // The collapsed input is decorative. Its parent is the only tab stop.
+        let launch = icon_action(ui, outer, Id::new("icon.search.launch"), TITLE);
+        if launch.clicked() && self.preview.is_none() {
+            launch.surrender_focus();
+            self.toggle_search();
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(super) fn plain_search(&mut self, ctx: &Context) -> bool {
+        if !self.searching && self.search_pager.motion.is_none() {
+            return false;
+        }
+        let id = Id::new("icon.search.pager");
+        let edit_id = id.with("query");
+        let now = ctx.input(|i| i.time);
+        let animate = ctx.style().animation_time > 0.;
+        let mut motion = self.search_pager.motion.unwrap_or_default();
+        if self.searching && !motion.expanding {
+            TextEdit::store_state(ctx, edit_id, Default::default());
+        }
+        motion.target(self.searching, now, animate);
+        let sample = motion.sample(now, animate);
+        if !self.searching && sample.position <= 0. {
+            self.search_pager.motion = None;
+            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            TextEdit::store_state(ctx, edit_id, Default::default());
+            ctx.request_repaint();
+            return false;
+        }
+
+        let screen = ctx.screen_rect();
+        let (bounds, inset) = self.search_pager.area(screen);
+        let padding = self.search_pager.padding;
+        let end = bounds.top() + inset + MARGIN + padding;
+        let start = self.search_pager.inline_top.unwrap_or(end);
+        let top = egui::lerp(start..=end, sample.position);
+        let ready = self.searching && sample.position >= 1.;
+        let results_alpha = ctx.animate_bool_with_time(
+            id.with("result-visibility"),
+            ready,
+            if animate { 0.15 } else { 0. },
+        );
+        let area = Modal::default_area(id)
+            .anchor(Align2::LEFT_TOP, Vec2::ZERO)
+            .default_size(screen.size())
+            .fade_in(false)
+            .constrain(false);
+        let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|l| l == area.layer()))
+            && !egui::Popup::is_any_open(ctx);
+        let escape = topmost && ctx.input(|i| i.key_released(Key::Escape));
+        let modal = Modal::new(id)
+            .area(area)
+            .frame(Frame::NONE)
+            .backdrop_color(Color32::TRANSPARENT)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_clip_rect(bounds.intersect(screen));
+                let colors = Colors::of(ui);
+                ui.painter()
+                    .rect_filled(bounds, 0., colors.surface.gamma_multiply(sample.alpha));
+                if !self.searching {
+                    let opacity = ui.opacity();
+                    ui.disable();
+                    ui.set_opacity(opacity);
+                }
+                let back = topmost
+                    && (keyboard_back(ui)
+                        || ui.input(|i| i.pointer.button_pressed(PointerButton::Extra1)));
+                let cancel = TextStyle::new(17.).bold().layout_galley(
+                    ui,
+                    "Cancel",
+                    colors.primary,
+                    f32::INFINITY,
+                );
+                let cancel_width = cancel.size().x + 20.;
+                let field_width =
+                    (bounds.width() - 2. * MARGIN - sample.cancel * cancel_width).max(1.);
+                let rect = Rect::from_min_size(
+                    pos2(bounds.left() + MARGIN, top),
+                    vec2(field_width, HEIGHT),
+                );
+                let bottom = rect.bottom() + BOTTOM;
+                let band = Rect::from_min_max(
+                    pos2(bounds.left(), top - padding),
+                    pos2(bounds.right(), bottom),
+                );
+                ui.painter().rect_filled(band, 0., colors.surface);
+                capsule(ui, rect, colors);
+                if motion.focus_pending && !ui.is_sizing_pass() && topmost {
+                    ui.memory_mut(|m| m.request_focus(edit_id));
+                    motion.focus_pending = false;
+                }
+                let mut query = std::mem::take(&mut self.query);
+                let text_alpha = if self.searching {
+                    1.
+                } else {
+                    // InputField waits 100ms before fading an uncleared value.
+                    1. - ease(((now - motion.start) as f32 - 0.1) / 0.2, 0.4)
+                };
+                editor(ui, rect, edit_id, &mut query, colors, text_alpha);
+                let button = Rect::from_center_size(
+                    pos2(
+                        bounds.right()
+                            + cancel_width * (1. - 2. * sample.cancel)
+                            + 4.
+                            + cancel.size().x / 2.,
+                        rect.center().y,
+                    ),
+                    cancel.size(),
+                );
+                ui.painter().galley(button.min, cancel, colors.primary);
+                let cancel =
+                    ready && icon_action(ui, button, id.with("cancel"), "Cancel").clicked();
+                if ready || results_alpha > 0. {
+                    let area = Rect::from_min_max(
+                        pos2(bounds.left(), bottom.min(bounds.bottom())),
+                        bounds.max,
+                    );
+                    let mut results =
+                        ui.new_child(UiBuilder::new().id_salt(id.with("results")).max_rect(area));
+                    results.shrink_clip_rect(area);
+                    results.multiply_opacity(results_alpha);
+                    self.search_results(&mut results, &query, 0.);
+                }
+                self.query = query;
+                back || cancel
+            });
+        if self.searching && (escape || modal.inner || modal.response.should_close()) {
+            self.searching = false;
+            if modal.inner {
+                self.reset_query();
+            }
+            motion.target(false, now, animate);
+            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            ctx.output_mut(|o| o.ime = None);
+        }
+        if motion.focus_pending || !ready || !self.searching {
+            ctx.request_repaint();
+        }
+        self.search_pager.motion = Some(motion);
+        true
+    }
+}
+
+fn capsule(ui: &Ui, rect: Rect, colors: Colors) {
+    let painter = ui.painter_at(rect);
+    fill_squircle(
+        &painter,
+        rect,
+        rect.height() * 0.5,
+        colors.surface_container_high,
+    );
+    Symbol::Search.paint(
+        &painter,
+        Rect::from_center_size(rect.left_center() + vec2(26., 0.), Vec2::splat(20.)),
+        colors.on_surface_container_high,
+    );
+}
+
+fn editor(ui: &mut Ui, rect: Rect, id: Id, query: &mut String, colors: Colors, alpha: f32) {
+    let clear = !query.is_empty() && rect.width() >= 96.;
+    let visibility = ui.ctx().animate_bool_with_time(
+        id.with("clear"),
+        clear,
+        if ui.style().animation_time > 0. {
+            0.15
+        } else {
+            0.
+        },
+    );
+    let mut area = rect;
+    if clear || visibility > 0. {
+        area.max.x -= 44.;
+    }
+    let mut edit = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(area)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    edit.shrink_clip_rect(area);
+    edit.multiply_opacity(alpha);
+    edit.visuals_mut().text_cursor.stroke.color = colors.primary;
+    let response = edit.add(
+        TextEdit::singleline(query)
+            .id(id)
+            .font(TextStyle::new(17.).medium().font_id(&edit))
+            .interactive(ui.is_enabled())
+            .return_key(None)
+            .text_color(colors.on_surface)
+            .frame(false)
+            .vertical_align(Align::Center)
+            .desired_width(f32::INFINITY)
+            .min_size(vec2(0., HEIGHT))
+            .margin(Margin {
+                left: 44,
+                right: if clear { 0 } else { 16 },
+                top: 0,
+                bottom: 0,
+            }),
+    );
+    if response.changed() {
+        ui.ctx().request_repaint();
+    }
+    if visibility > 0. {
+        let target = Rect::from_center_size(
+            rect.right_center() - vec2(26., 0.),
+            Vec2::splat(44. * visibility),
+        );
+        let mut clear_ui = ui.new_child(
+            UiBuilder::new()
+                .id_salt(id.with("clear-button"))
+                .max_rect(target),
+        );
+        if !clear {
+            clear_ui.disable();
+        }
+        clear_ui.set_opacity(ui.opacity() * visibility * alpha);
+        if clear_ui
+            .put(
+                target,
+                SearchClearButton::new().content_description("Clean"),
+            )
+            .clicked()
+        {
+            query.clear();
+            TextEdit::store_state(ui.ctx(), id, Default::default());
+            response.request_focus();
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_surface_finishes_before_the_field_and_a_reversal_keeps_both_values() {
+        let mut motion = Motion::default();
+        motion.target(true, 0., true);
+        let start = motion.sample(0., true);
+        assert_eq!((start.position, start.alpha, start.cancel), (0., 0., 0.));
+        let middle = motion.sample(0.1, true);
+        assert!((middle.position - 0.68509).abs() < 0.0001);
+        assert!((middle.alpha - 0.77556).abs() < 0.0001);
+        let surface = motion.sample(0.2, true);
+        assert_eq!(surface.alpha, 1.);
+        assert!(surface.position < 1.);
+        assert_eq!(motion.sample(0.3, true).position, 1.);
+        motion.target(false, 0.2, true);
+        let reversed = motion.sample(0.2, true);
+        assert_eq!(surface.position, reversed.position);
+        assert_eq!(surface.alpha, reversed.alpha);
+        assert_eq!(surface.cancel, reversed.cancel);
+        assert_eq!(motion.sample(0.5, true).position, 0.);
+        motion.target(true, 0.6, false);
+        let direct = motion.sample(0.6, false);
+        assert_eq!((direct.position, direct.alpha, direct.cancel), (1., 1., 1.));
+    }
+}

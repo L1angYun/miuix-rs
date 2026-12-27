@@ -3,8 +3,13 @@
 // Rust adaptation of ComponentDemo.kt and the component destinations.
 pub(crate) mod dialog_snapshots;
 mod expansion;
+mod load_more;
 pub(crate) mod menu_snapshots;
+mod multi;
 mod navigation;
+mod nested;
+#[cfg(test)]
+mod nested_tests;
 pub(crate) mod snapshots;
 #[cfg(test)]
 mod transition_tests;
@@ -19,6 +24,8 @@ use miuix::nav::{
 };
 use miuix::{ArrowPreference, Card, NavController, Palette, SmallTitle, Snackbar, Symbol};
 use std::collections::HashMap;
+
+const NESTED_ROUTE: &str = "Nested Navigation Test";
 
 const GROUPS: &[(&str, &[&str])] = &[
     (
@@ -45,7 +52,7 @@ const GROUPS: &[(&str, &[&str])] = &[
         &[
             "Navigation test",
             "MultiScaffold Test",
-            "Nested Navigation Test",
+            NESTED_ROUTE,
             "Overscroll + Load More Test",
         ],
     ),
@@ -61,6 +68,9 @@ pub struct Routes {
     pub corner_clip: bool,
     pub squircle: bool,
     pub block_input: bool,
+    pub(crate) show_top_app_bar: bool,
+    pub(crate) glass_top: bool,
+    pub(crate) blur: bool,
     pending: Option<NavTransitionSource>,
     anchors: HashMap<Id, NavTransitionSource>,
     lifecycle: NavLifecycle,
@@ -78,6 +88,9 @@ impl Default for Routes {
             corner_clip: true,
             squircle: true,
             block_input: false,
+            show_top_app_bar: true,
+            glass_top: true,
+            blur: true,
             pending: None,
             anchors: HashMap::new(),
             lifecycle: NavLifecycle::default(),
@@ -92,13 +105,18 @@ struct Destination {
     message: Option<Snackbar>,
     glass: crate::glass_page::GlassPage,
     effects: crate::effects::Effects,
-    count: usize,
-    nested: usize,
+    multi: multi::MultiScaffold,
+    load_more: load_more::LoadMore,
+    glass_top: bool,
+    blur: bool,
     selected: Option<NavTransitionSource>,
     squircle: bool,
     expand_rows: bool,
     inner: NavController<usize>,
     inner_display: NavDisplay<usize>,
+    inner_owns_back: bool,
+    show_top_app_bar: bool,
+    nested_scroll: f32,
 }
 
 impl Destination {
@@ -108,13 +126,18 @@ impl Destination {
             message: None,
             glass: Default::default(),
             effects: Default::default(),
-            count: 20,
-            nested: 0,
+            multi: Default::default(),
+            load_more: Default::default(),
             selected: None,
             squircle: true,
             expand_rows: false,
             inner: NavController::new(1),
             inner_display: NavDisplay::new(id.with("inner")),
+            inner_owns_back: false,
+            show_top_app_bar: true,
+            glass_top: true,
+            blur: true,
+            nested_scroll: 0.,
         }
     }
 }
@@ -160,6 +183,10 @@ impl Routes {
         any
     }
 
+    pub(crate) fn home_active(&self) -> bool {
+        self.nav.current() == Some(&"Home")
+    }
+
     pub fn open(&mut self, name: &str) -> Result<(), String> {
         let Some(&route) = GROUPS
             .iter()
@@ -187,7 +214,7 @@ impl Routes {
     pub fn present(&mut self, ctx: &Context, p: Palette, shell: impl FnOnce(&mut Self)) -> bool {
         let screen = ctx.available_rect();
         let previous = self.display.current_id();
-        let inner_owns_back = self.nav.current() == Some(&"Nested Navigation Test")
+        let inner_owns_back = self.nav.current() == Some(&NESTED_ROUTE)
             && previous
                 .and_then(|id| self.pages.get(&id))
                 .is_some_and(|page| page.inner.back_stack.len() > 1);
@@ -197,6 +224,7 @@ impl Routes {
             && !previous.is_some_and(|id| self.anchors.contains_key(&id));
         self.display
             .update(ctx, &mut self.nav, screen, !inner_owns_back);
+        let presented_len = self.nav.back_stack.len();
         self.pages.retain(|id, _| self.display.contains(*id));
 
         self.anchors.retain(|id, _| self.display.contains(*id));
@@ -310,7 +338,13 @@ impl Routes {
                 .pages
                 .entry(layer.id)
                 .or_insert_with(|| Destination::new(layer.id));
-            page.inner_display.swipe_enabled = self.swipe_back;
+            // Pick a single system-back owner before disabling pointer input.
+            // Extra1, unlike Escape, cannot be consumed in egui's InputState.
+            page.inner_owns_back = inner_owns_back && layer.interactive;
+            page.inner_display.swipe_enabled = self.swipe_back && !shield;
+            page.show_top_app_bar = self.show_top_app_bar;
+            page.glass_top = self.glass_top;
+            page.blur = self.blur;
             page.expand_rows = self.style == 2;
             page.squircle = self.squircle;
             if !self.dim {
@@ -386,6 +420,12 @@ impl Routes {
                 self.pending = Some(origin);
             }
         }
+        // A header click or "Pop all" edits the logical stack during paint.
+        // Reconcile a newly revealed nested page now, without reading the
+        // same event twice. Its ID must already own the next frame's Back.
+        if self.nav.back_stack.len() < presented_len && self.nav.current() == Some(&NESTED_ROUTE) {
+            self.display.update(ctx, &mut self.nav, screen, false);
+        }
         if shield {
             host.interact(
                 screen,
@@ -415,6 +455,32 @@ impl Destination {
         nav: &mut NavController<&'static str>,
     ) {
         let route = *layer.key;
+        let routed_back = match route {
+            "MultiScaffold Test" => {
+                Some(
+                    self.multi
+                        .show(ui, self.show_top_app_bar, self.glass_top, self.blur),
+                )
+            }
+            "Overscroll + Load More Test" => Some(self.load_more.show(ui, self.show_top_app_bar)),
+            "PullToRefresh" => Some(self.examples.show_refresh_styled(
+                ui,
+                self.show_top_app_bar,
+                self.glass_top,
+                self.blur,
+            )),
+            _ => None,
+        };
+        if let Some(back) = routed_back {
+            if back && layer.interactive && nav.pop() {
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        if route == NESTED_ROUTE {
+            self.show_nested(ui, p, nav);
+            return;
+        }
         if route == "Glass Component" {
             if self.glass.show(ui, &mut self.effects) && layer.interactive {
                 nav.pop();
@@ -429,6 +495,13 @@ impl Destination {
             ui.id().with("back"),
             Sense::click(),
         );
+        hit.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, hit.enabled(), "Back")
+        });
+        if hit.enabled() && hit.has_focus() {
+            ui.painter()
+                .circle_stroke(center, 22., (1.5_f32, p.primary));
+        }
         if hit.is_pointer_button_down_on() {
             ui.painter().circle_filled(center, 22., p.secondary);
         }
@@ -447,7 +520,6 @@ impl Destination {
         }
         let title = match route {
             "Navigation test" | "Expansion detail" => format!("Navigate Test {}", layer.index),
-            "Nested Navigation Test" => "Nested Navigation".into(),
             _ => route.into(),
         };
         ui.painter().text(
@@ -460,7 +532,7 @@ impl Destination {
         if route.ends_with("Blur") {
             self.material(ui, route);
         } else if route == "Expansion detail" || GROUPS.last().unwrap().1.contains(&route) {
-            self.other(ui, route, nav);
+            self.navigation_page(ui, nav);
         } else if let Some(text) = self.examples.show(ui, route) {
             self.message = Some(Snackbar::new(text));
         }
@@ -484,106 +556,33 @@ impl Destination {
             });
     }
 
-    fn other(&mut self, ui: &mut Ui, route: &str, nav: &mut NavController<&'static str>) {
-        match route {
-            "MultiScaffold Test" => {
-                miuix::Scaffold::new()
-                    .top_bar(52., |ui| {
-                        ui.add(SmallTitle::new("Outer scaffold"));
-                    })
-                    .show(ui, |ui| {
-                        miuix::Scaffold::new()
-                            .top_bar(52., |ui| {
-                                ui.add(SmallTitle::new("Inner scaffold"));
-                            })
-                            .bottom_bar(56., |ui| {
-                                ui.add(miuix::NavigationBar::new(
-                                    &mut self.nested,
-                                    &["Home", "Settings"],
-                                ));
-                            })
-                            .show(ui, |ui| {
-                                ui.centered_and_justified(|ui| ui.label("Miuix"));
-                            });
-                    });
-            }
-            "Overscroll + Load More Test" => {
-                let count = self.count;
-                let out = miuix::VerticalScrollBar::new()
-                    .id_salt("load-more")
-                    .show(ui, |ui| {
-                        Card::new().show(ui, |ui| {
-                            for i in 1..=count {
-                                miuix::Preference::new(&format!("Item {i}")).show(ui, |_| {});
-                            }
+    fn navigation_page(&mut self, ui: &mut Ui, nav: &mut NavController<&'static str>) {
+        miuix::VerticalScrollBar::new()
+            .id_salt("nav-test")
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                if let Some((steps, origin)) = navigation::continuous(ui) {
+                    if steps == 0 {
+                        nav.pop_until(|route| {
+                            !matches!(*route, "Navigation test" | "Expansion detail")
                         });
-                    });
-                if out.state.offset.y > 0.
-                    && out.state.offset.y + out.inner_rect.height() >= out.content_size.y - 1.
-                {
-                    self.count += 10;
+                    } else {
+                        if self.expand_rows && steps == 1 {
+                            self.selected = Some(origin);
+                        }
+                        for _ in 0..steps {
+                            nav.push("Navigation test");
+                        }
+                    }
                     ui.ctx().request_repaint();
                 }
-            }
-            "Nested Navigation Test" => {
-                let p = Palette::of(ui);
-                Frame::NONE.inner_margin(12).show(ui, |ui| {
-                    ui.add(SmallTitle::new("Back semantics"));
-                    Card::new().show(ui, |ui| {
-                        miuix::Preference::new("One back stream, nested")
-                            .summary("Back pops the inner stack first. At level 1 it returns to the previous page.")
-                            .show(ui, |_| {});
-                    });
-                    ui.add_space(12.);
-                    ui.add(SmallTitle::new("Inner stack"));
-                    Card::new().show(ui, |ui| {
-                        ui.set_height(420.0_f32.min(ui.available_height().max(180.0)));
-                        self.inner_display.show(ui, &mut self.inner, p.surface_container, |ui, &depth, inner| {
-                            let title = (1..=depth).map(|n| n.to_string()).collect::<Vec<_>>().join(" / ");
-                            ui.add(SmallTitle::new(&format!("Level {title}")));
-                            if ui.add(ArrowPreference::new("Push inner level").summary("System back pops it before this page")).clicked() {
-                                inner.push(depth + 1);
-                            }
-                            if depth > 1 && ui.add(ArrowPreference::new("Pop inner level")).clicked() {
-                                inner.pop();
-                            }
-                            if ui.add(ArrowPreference::new("Push an outer page on top").summary("Back then pops the outer page")).clicked() {
-                                nav.push("Navigation test");
-                                ui.ctx().request_repaint();
-                            }
-                        });
-                    });
-                });
-            }
-            _ => {
-                miuix::VerticalScrollBar::new()
-                    .id_salt("nav-test")
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        if let Some((steps, origin)) = navigation::continuous(ui) {
-                            if steps == 0 {
-                                nav.pop_until(|route| {
-                                    !matches!(*route, "Navigation test" | "Expansion detail")
-                                });
-                            } else {
-                                if self.expand_rows && steps == 1 {
-                                    self.selected = Some(origin);
-                                }
-                                for _ in 0..steps {
-                                    nav.push("Navigation test");
-                                }
-                            }
-                            ui.ctx().request_repaint();
-                        }
-                        if let Some(origin) = expansion::section(ui, self.squircle) {
-                            self.selected = Some(origin);
-                            nav.push("Expansion detail");
-                            ui.ctx().request_repaint();
-                        }
-                        navigation::details(ui);
-                    });
-            }
-        }
+                if let Some(origin) = expansion::section(ui, self.squircle) {
+                    self.selected = Some(origin);
+                    nav.push("Expansion detail");
+                    ui.ctx().request_repaint();
+                }
+                navigation::details(ui);
+            });
     }
 }
 

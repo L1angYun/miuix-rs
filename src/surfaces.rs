@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use egui::{
     Align, Align2, Color32, Context, CursorIcon, EventFilter, FontId, Frame, Id, InnerResponse,
-    Key, Layout, Modifiers, Rect, Response, Sense, Shape, Stroke, Ui, UiBuilder, Widget,
+    Key, Layout, Margin, Modifiers, Rect, Response, Sense, Shape, Stroke, Ui, UiBuilder, Widget,
     WidgetInfo, WidgetType,
     text::{LayoutJob, TextWrapping},
     vec2,
@@ -396,6 +396,8 @@ pub(crate) type PreferenceAction<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 /// A settings row with optional leading, trailing and bottom content.
 pub struct Preference<'a> {
     pub(crate) title: &'a str,
+    pub(crate) margin: Margin,
+    above_track: bool,
     summary: Option<&'a str>,
     clickable: bool,
     held: bool,
@@ -408,6 +410,8 @@ impl<'a> Preference<'a> {
     pub fn new(title: &'a str) -> Self {
         Self {
             title,
+            margin: Margin::same(16),
+            above_track: false,
             summary: None,
             clickable: false,
             held: false,
@@ -419,6 +423,25 @@ impl<'a> Preference<'a> {
 
     pub fn summary(mut self, summary: &'a str) -> Self {
         self.summary = Some(summary);
+        self
+    }
+
+    /// Content padding in logical points. Negative insets are treated as zero.
+    pub fn inside_margin(mut self, margin: Margin) -> Self {
+        self.margin = Margin {
+            left: margin.left.max(0),
+            right: margin.right.max(0),
+            top: margin.top.max(0),
+            bottom: margin.bottom.max(0),
+        };
+        self
+    }
+
+    /// A slider is the bottom action of this component. Its own frame
+    /// applies the final bottom inset after the track.
+    pub(crate) fn above_track(mut self) -> Self {
+        self.margin.bottom = 8;
+        self.above_track = true;
         self
     }
 
@@ -499,12 +522,26 @@ impl<'a> Preference<'a> {
             .sense(sense)
             .layout(Layout::top_down(Align::Min));
         let mut result = ui.scope_builder(builder, |ui| {
-            let height = if self.summary.is_some() { 76.0 } else { 56.0 };
-            let width = ui.available_width();
-            ui.set_min_size(vec2(width, height));
-            let side = 16.0_f32.min(width * 0.2);
-            let full = ui.min_rect().shrink2(vec2(side, 0.0));
+            let top = self.margin.top as f32;
+            let bottom_pad = self.margin.bottom as f32;
+            let header = if self.summary.is_some() { 44.0 } else { 24.0 };
+            let height = top + header + bottom_pad;
+            let minimum = if self.above_track { 0. } else { 56. };
+            let width = ui.available_width().max(0.);
+            ui.set_min_size(vec2(width, height.max(minimum)));
+            let mut full = ui.min_rect();
+            full.min.x += (self.margin.left as f32).min(width * 0.45);
+            full.max.x -= (self.margin.right as f32).min(width * 0.45);
+            // Keep room for controls higher than the nominal text line.
             let mut row = full;
+            let center = if self.bottom.is_some() {
+                full.top() + top + header * 0.5
+            } else {
+                full.center().y + (top - bottom_pad) * 0.5
+            };
+            let half = (center - full.top()).min(full.bottom() - center);
+            row.min.y = center - half;
+            row.max.y = center + half;
             if let Some(start) = start {
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -560,9 +597,8 @@ impl<'a> Preference<'a> {
                 Align2::LEFT_CENTER,
             );
             if let Some(bottom) = self.bottom {
-                // The header already includes 16 points of bottom margin.
                 let mut area = full;
-                area.min.y = full.bottom() - 8.;
+                area.min.y = full.top() + top + header + 8.;
                 area.max.y = ui.max_rect().bottom().max(area.min.y);
                 let mut child = ui.new_child(
                     UiBuilder::new()
@@ -571,7 +607,7 @@ impl<'a> Preference<'a> {
                         .layout(Layout::top_down(Align::Min)),
                 );
                 bottom(&mut child);
-                ui.set_min_height(height + 8. + child.min_size().y);
+                ui.set_min_height((height + 8. + child.min_size().y).max(minimum));
             }
             inner
         });

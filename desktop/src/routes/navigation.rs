@@ -12,7 +12,7 @@ use miuix::{
     typography::TextStyles,
 };
 
-fn section<R>(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn section<R>(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add(SmallTitle::new(title));
     let out = Frame::NONE
         .inner_margin(Margin::symmetric(12, 0))
@@ -107,7 +107,13 @@ fn paint(ui: &Ui, layout: TextLayoutResult, x: f32, top: f32) {
 
 // The regular Preference uses a single-line label. The layout examples need
 // BasicComponent's intrinsic start, capped trailing actions and multiline center.
-fn row(ui: &mut Ui, title: &str, summary: &str, start: bool, actions: Option<&[&str]>) -> Response {
+pub(super) fn row(
+    ui: &mut Ui,
+    title: &str,
+    summary: &str,
+    start: bool,
+    actions: Option<&[&str]>,
+) -> Response {
     let colors = Colors::of(ui);
     let styles = TextStyles::default();
     let width = ui.available_width();

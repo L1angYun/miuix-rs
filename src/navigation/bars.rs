@@ -108,6 +108,40 @@ impl<const F: bool> Navigation<'_, false, F> {
     }
 }
 
+// NavigationItemIcon uses a BadgedBox. Its end and top rulers come from
+// the item, independently of any narrower viewport clipping the bar.
+pub(super) fn paint_badge(ui: &Ui, badge: Badge<'_>, icon: Rect, item: Rect, scale: f32) {
+    let ppp = ui.pixels_per_point();
+    let painter = ui.painter_at(item);
+    let colors = crate::Colors::of(ui);
+    let style = TextStyle::new(11. * scale).line_height(16. / 11.);
+    let label = badge.text().map(|text| {
+        let mut job = style.layout_job(ui, text, colors.on_error, f32::INFINITY);
+        job.break_on_newline = false;
+        painter.layout_job(job)
+    });
+    let min = if label.is_some() { 16. } else { 6. };
+    let mut size = Vec2::splat(min).round_to_pixels(ppp);
+    if let Some(label) = &label {
+        let pad = 4.0_f32.round_to_pixels(ppp);
+        let text = label.size().round_to_pixels(ppp);
+        size = size.max(vec2(text.x + 2. * pad, text.y));
+    }
+    let overlap = crate::glass::Badges::overlap(min).round_to_pixels(ppp);
+    let left = if ui.layout().prefer_right_to_left() {
+        (icon.left() + overlap.x - size.x).max(item.left())
+    } else {
+        (icon.right() - overlap.x).min(item.right() - size.x)
+    };
+    let top = (icon.top() + overlap.y - size.y).max(item.top());
+    let rect = Rect::from_min_size(pos2(left, top), size);
+    fill_squircle(&painter, rect, size.y * 0.5, colors.error);
+    if let Some(label) = label {
+        let at = rect.center() - label.rect.center().to_vec2() + style.galley_offset(ui, &label);
+        painter.galley(at, label, colors.on_error);
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Padding {
     bottom: f32,
@@ -160,6 +194,7 @@ struct BarTween {
     from: f32,
     to: f32,
     start: f64,
+    last_frame: u64,
 }
 
 impl BarTween {
@@ -173,20 +208,27 @@ impl BarTween {
 
     fn animated(ui: &Ui, id: Id, target: f32) -> f32 {
         let now = ui.input(|i| i.time);
+        let frame = ui.ctx().cumulative_frame_nr();
         let reduced = ui.style().animation_time <= 0.;
         let value = ui.data_mut(|data| {
-            let motion = data.get_temp_mut_or_insert_with(id, || Self {
+            let initial = Self {
                 from: target,
                 to: target,
                 start: now,
-            });
-            if reduced || motion.to != target {
+                last_frame: frame,
+            };
+            let motion = data.get_temp_mut_or_insert_with(id, || initial);
+            // A tab that left composition no longer owns its slot's tween.
+            // Repeated measurement passes in one frame still share it.
+            if reduced || frame.saturating_sub(motion.last_frame) > 1 {
+                *motion = initial;
+            } else if motion.to != target {
                 *motion = Self {
-                    from: if reduced { target } else { motion.at(now) },
-                    to: target,
-                    start: now,
+                    from: motion.at(now),
+                    ..initial
                 };
             }
+            motion.last_frame = frame;
             motion.at(now)
         });
         if value != target {
@@ -664,6 +706,42 @@ mod tests {
         assert_eq!(run(0., IconWithSelectedLabel, 0), (15., Some(0.)));
         assert_eq!(run(0.1, IconOnly, 1), (15., None));
         assert_eq!(run(0.2, IconWithSelectedLabel, 1), (8., Some(1.)));
+    }
+
+    #[test]
+    fn reinserted_destination_has_its_own_selected_label_and_icon_position() {
+        let ctx = Context::default();
+        let run = |time, labels: &[&str], selected| {
+            let mut result = None;
+            frame(&ctx, time, |ui| {
+                let mut selected = selected;
+                let top = Cell::new(0.);
+                let response = ui.add(
+                    NavigationBar::new(&mut selected, labels)
+                        .show_divider(false)
+                        .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                        .icon_painter(|_, index, rect, _, _| {
+                            if index == 2 {
+                                top.set(rect.top());
+                            }
+                        }),
+                );
+                if labels.len() > 2 {
+                    let id = response.id.with(2_usize).with("label");
+                    let alpha = ui.data(|data| data.get_temp::<BarTween>(id).unwrap().at(time));
+                    result = Some((top.get() - response.rect.top(), alpha));
+                }
+            });
+            result
+        };
+        assert_eq!(run(0., &["A", "B", "C"], 0), Some((15., 0.)));
+        assert_eq!(run(0.1, &["A", "B"], 1), None);
+        // A new destination enters already selected, without C's hidden state.
+        assert_eq!(run(0.2, &["A", "B", "D"], 2), Some((8., 1.)));
+        assert_eq!(run(0.3, &["A", "B", "D"], 0), Some((8., 1.)));
+        let (top, alpha) = run(0.45, &["A", "B", "D"], 0).unwrap();
+        assert!((8.0..15.).contains(&top) && (0.0..1.).contains(&alpha));
+        assert_eq!(run(0.61, &["A", "B", "D"], 0), Some((15., 0.)));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use egui::{
 };
 
 type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
+type Row<'a> = Box<dyn FnOnce(&mut Ui, &mut dyn FnMut(&mut Ui)) -> Response + 'a>;
 
 #[derive(Clone, Copy)]
 enum Choices<'a> {
@@ -105,6 +106,7 @@ pub struct GlassDropdownPreference<'a> {
     collapse: bool,
     surface: GlassSurface,
     width: Option<f32>,
+    row: Option<Row<'a>>,
     start: Option<(f32, Slot<'a>)>,
     bottom: Option<Slot<'a>>,
     on_expanded_change: Option<Box<dyn FnOnce(bool) + 'a>>,
@@ -152,6 +154,7 @@ impl<'a> GlassDropdownPreference<'a> {
             collapse: !matches!(choices, Choices::Groups(groups) if groups.len() > 1),
             surface: GlassSurface::new(),
             width: None,
+            row: None,
             start: None,
             bottom: None,
             on_expanded_change: None,
@@ -163,6 +166,17 @@ impl<'a> GlassDropdownPreference<'a> {
 
     pub fn summary(mut self, summary: &'a str) -> Self {
         self.summary = Some(summary);
+        self
+    }
+
+    /// Supply a custom clickable row in place of the standard title,
+    /// summary and leading slot. Call the trailing renderer once within
+    /// the row so the glass popup can follow and fade the live value.
+    pub fn row(
+        mut self,
+        draw: impl FnOnce(&mut Ui, &mut dyn FnMut(&mut Ui)) -> Response + 'a,
+    ) -> Self {
+        self.row = Some(Box::new(draw));
         self
     }
 
@@ -236,6 +250,24 @@ impl<'a> GlassDropdownPreference<'a> {
         };
         let row = ui
             .add_enabled_ui(enabled, |ui| {
+                let paint_value = |ui: &mut Ui| {
+                    let start = ui
+                        .ctx()
+                        .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
+                    let rect = end_action(ui, &value);
+                    let end = ui
+                        .ctx()
+                        .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
+                    (rect, start..end)
+                };
+                if let Some(draw) = self.row {
+                    let mut anchor = None;
+                    let response = draw(ui, &mut |ui| anchor = Some(paint_value(ui)));
+                    return egui::InnerResponse {
+                        inner: anchor.unwrap_or((response.rect, 0..0)),
+                        response,
+                    };
+                }
                 let mut preference = Preference::new(self.title).clickable();
                 if let Some(summary) = self.summary {
                     preference = preference.summary(summary);
@@ -249,18 +281,9 @@ impl<'a> GlassDropdownPreference<'a> {
                         }),
                     ..Default::default()
                 };
-                let frame = Frame::NONE.inner_margin(margin).show(ui, |ui| {
-                    preference.show(ui, |ui| {
-                        let start = ui
-                            .ctx()
-                            .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
-                        let rect = end_action(ui, &value);
-                        let end = ui
-                            .ctx()
-                            .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
-                        (rect, start..end)
-                    })
-                });
+                let frame = Frame::NONE
+                    .inner_margin(margin)
+                    .show(ui, |ui| preference.show(ui, paint_value));
                 let mut row = frame.inner;
                 if let Some((_, start)) = self.start {
                     let mut slot = frame.response.rect;

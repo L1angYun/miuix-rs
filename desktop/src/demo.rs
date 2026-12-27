@@ -7,6 +7,7 @@ use miuix::{
     Badge, FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationBarDisplayMode,
     NavigationRail, Snackbar, Symbol, navigation::Navigation,
 };
+pub(crate) mod bar_snapshots;
 const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];
 const ICONS: [Symbol; 5] = [
     Symbol::HomeScreen,
@@ -73,13 +74,21 @@ impl Demo {
         let colors = controller.resolve(ctx);
         let p = colors.apply(ctx);
         let mut routes = std::mem::take(&mut self.routes);
+        routes.show_top_app_bar = s.top;
+        routes.glass_top = s.glass_top;
+        routes.blur = s.blur;
         routes.swipe_back = s.swipe_back;
         routes.style = s.transition_style;
         routes.corner_clip = s.corner_clip;
         routes.block_input = s.block_input;
         routes.dim = s.dim;
         routes.squircle = s.squircle;
-        routes.present(ctx, p, |routes| self.shell(ctx, routes, colors, p));
+        // A pointer side button is still readable after the outer display
+        // has popped. Take the owner before dispatch, not during repaint.
+        let home_owns_back = routes.home_active();
+        routes.present(ctx, p, |routes| {
+            self.shell(ctx, routes, colors, p, home_owns_back)
+        });
         self.routes = routes;
     }
 
@@ -89,15 +98,22 @@ impl Demo {
         routes: &mut crate::routes::Routes,
         colors: miuix::Colors,
         p: miuix::Palette,
+        home_owns_back: bool,
     ) {
         let s = &mut self.settings;
         let controller = s.controller(s.dark);
-        if ctx.input(|i| i.key_pressed(Key::Escape))
+        if home_owns_back
             && s.sub != 0
+            && ctx.current_pass_index() == 0
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                    || i.consume_key(egui::Modifiers::NONE, Key::BrowserBack)
+                    || i.pointer.button_pressed(egui::PointerButton::Extra1)
+            })
         {
-            s.sub = 0;
+            s.back();
         }
         let screen = ctx.available_rect();
         let wide = screen.width() >= 840.
@@ -177,6 +193,7 @@ impl Demo {
                     gesture,
                     (glass_rail && self.expanded) || s.sub != 0,
                 );
+                self.catalog.icon_options(s.glass_top, s.blur);
                 self.catalog
                     .retain_color_page(self.pager.position(), colors);
                 // Keep the navigation controls' auto IDs independent of how
@@ -197,16 +214,20 @@ impl Demo {
                     let title = match s.sub {
                         1 => "Theme Settings",
                         2 => "About",
+                        3 => "Third Party Licenses",
                         _ if page == 3 => "Text Style",
                         _ => LABELS[page],
                     };
                     let header = if !top || s.sub == 2 {
                         0.
-                    } else if page == 4 {
+                    } else if page == 4 && s.sub != 3 {
                         128.6 + inset
                     } else {
                         92. + inset
                     };
+                    if page == 1 {
+                        self.catalog.icon_viewport(bounds, inset, header);
+                    }
                     let mut scroll = egui::ScrollArea::vertical()
                         .id_salt(("content", page, s.sub))
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -244,7 +265,13 @@ impl Demo {
                                 self.message = Some(Snackbar::new(text));
                             }
                             if s.sub != 2 {
-                                ui.add_space(if bar { 104. } else { 16. });
+                                ui.add_space(if bar {
+                                    104.
+                                } else if s.sub == 1 {
+                                    12.
+                                } else {
+                                    16.
+                                });
                             }
                         });
                     miuix::VerticalScrollBar::new()
@@ -289,7 +316,7 @@ impl Demo {
                             )
                             .clicked()
                             {
-                                s.sub = 0;
+                                s.back();
                             }
                         } else if page == 0 {
                             for (sym, offset, more) in
@@ -306,6 +333,7 @@ impl Demo {
                                 }
                             }
                         } else if page == 1
+                            && s.glass_top
                             && action(
                                 ui,
                                 Symbol::Search,
@@ -317,38 +345,13 @@ impl Demo {
                             self.catalog.toggle_search();
                         }
                     }
+                    if page == 1 && !s.glass_top {
+                        self.catalog.icon_search_bar(ui, scroll.state.offset.y);
+                    }
                 }
                 if moving {
                     // Keep navigation above the shield so it can interrupt travel.
                     ui.interact(viewport, ui.id().with("paging"), Sense::click_and_drag());
-                }
-                if s.sub == 0 && (s.fab || s.toolbar) {
-                    let center = pos2(bounds.right() - 48., bottom - 48.);
-                    if s.fab {
-                        ui.painter().circle_filled(center, 28., p.primary);
-                        if action(ui, Symbol::Link, center, p.on_primary).clicked() {
-                            ctx.copy_text("https://github.com/L1angYun/miuix-rs".into());
-                            self.message = Some(Snackbar::new("Repository URL copied"));
-                        }
-                    }
-                    if s.toolbar {
-                        let c = pos2(bounds.center().x - if s.fab { 30. } else { 0. }, center.y);
-                        miuix::geometry::fill_squircle(
-                            ui.painter(),
-                            Rect::from_center_size(c, vec2(164., 56.)),
-                            20.,
-                            p.primary,
-                        );
-                        for (sym, x) in [
-                            (Symbol::Edit, -52.),
-                            (Symbol::Delete, 0.),
-                            (Symbol::More, 52.),
-                        ] {
-                            if action(ui, sym, c + vec2(x, 0.), p.on_primary).clicked() {
-                                self.message = Some(Snackbar::new(sym.name()));
-                            }
-                        }
-                    }
                 }
                 if bar {
                     // Anchor to the lower safe edge, even with two lines of text.
@@ -392,6 +395,17 @@ impl Demo {
                         }
                         nav.add(destinations(bar, s.badges));
                     }
+                }
+                if s.sub == 0 {
+                    // Floating items paint above both the pager and the navigation
+                    // bar. EndOverlay is allowed to overlap the bottom bar.
+                    let mut safe = bounds;
+                    safe.min.y = (safe.top() + inset).min(safe.bottom());
+                    if self.readme {
+                        safe.max.y = (safe.bottom() - gap).max(safe.top());
+                    }
+                    s.floating_actions
+                        .show(ui, safe, bottom, s.blur.then_some(BACKDROP));
                 }
                 if glass_rail {
                     let mut layer = ui.new_child(
@@ -540,6 +554,65 @@ mod tests {
         }
         frame(ctx, app, vec![]);
     }
+    #[test]
+    fn one_system_back_cannot_dismiss_both_a_route_and_a_settings_page() {
+        for key in [Some(Key::Escape), Some(Key::BrowserBack), None] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut app = Demo::new(5, false, false);
+            app.routes.open("Slider").unwrap();
+            frame(&ctx, &mut app, vec![]);
+            let event = |pressed| match key {
+                Some(key) => Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                None => Event::PointerButton {
+                    pos: pos2(40., 40.),
+                    button: PointerButton::Extra1,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            };
+            for expected in [1, 0] {
+                frame(&ctx, &mut app, vec![event(true)]);
+                frame(&ctx, &mut app, vec![event(false)]);
+                assert_eq!(app.settings.sub, expected, "{key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_list_returns_to_about_before_the_main_settings_page() {
+        for key in [Key::Escape, Key::BrowserBack] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut app = Demo::new(6, false, false);
+            app.settings.sub = 3;
+            frame(&ctx, &mut app, vec![]);
+            for target in [2, 0] {
+                for pressed in [true, false] {
+                    frame(
+                        &ctx,
+                        &mut app,
+                        vec![Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        }],
+                    );
+                }
+                assert_eq!(app.settings.sub, target);
+                assert_eq!(app.page, 4);
+            }
+        }
+    }
+
     #[test]
     fn default_demo_selects_all_five_pages_above_scroll_content() {
         let ctx = Context::default();

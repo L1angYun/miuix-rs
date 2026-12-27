@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[基础 UI 和玻璃组件逐项清单](docs/COVERAGE.md)和[模块差异、上游版本与逐页对比](docs/PORTING.md)。
+以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[基础 UI 和玻璃组件逐项清单](docs/COVERAGE.md)、[模块差异与逐页对比](docs/PORTING.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -40,6 +40,7 @@ cargo run --release --locked -p miuix-desktop
 | `--bar=docked`、`--bar=original`、`--bar=glass` | 窄屏下使用贴底、原版悬浮、玻璃悬浮导航，可加 `--badges` 显示徽标 |
 | `--route="Navigation test"` | 直接体验连续推入、组件展开、手势返回和长文本布局 |
 | `--route=Dialog` | 体验普通、宽版、居中和玻璃对话框，支持窗口内叠层及独立窗口 |
+| `--bar-snapshots bar-frames` | 实际点按三种底栏，保存从 Home 切至 Icon 再返回的 42 张明暗过程图。[离线查看](docs/PORTING.md#复现) |
 | `--dialog-snapshots dialogs` | 采集手机、横屏和宽屏下 72 张[对话框过程图](docs/PORTING.md#对话框) |
 | `--menu-snapshots menus` | 按实际点击顺序保存 34 张明暗主题普通和级联菜单过程图，[离线浏览方法](docs/PORTING.md#复现) |
 | `--transition-snapshots transitions` | 用指针点击和 Escape 返回，保存浅、深色下 32 张导航过程截图 |
@@ -91,6 +92,10 @@ cargo run --locked -p miuix-desktop -- --smoke-test --two-windows --custom-capti
 
 后三条需要本机图形适配器，窗口测试还需要图形桌面。双窗测试要求两个窗口分别渲染三帧，再关闭子窗口，主窗口渲染第四帧。Windows GitHub Actions 运行前三条。
 
+Windows 输入使用系统当前输入法。[独立适配层](desktop/ime-win32)处理预编辑、提交、取消及候选框定位。输入法不可用时保留窗口原有的文字提交路径。
+
 ## 许可
+
+About → Third Party Licenses 按 Windows x64 默认构建列出依赖名称、版本和 Cargo 声明的许可证。可用 `python tools/generate-licenses.py --check` 在已缓存依赖的环境中复核。[启动图标的来源和许可](desktop/assets/logo.NOTICE)随仓库保留。
 
 本项目使用 [GNU GPL v3.0 only](LICENSE)，独立于小米和上游维护者。上游采用 [Apache License 2.0](licenses/Apache-2.0.txt)。图标数据、示例资源和改写来源见 [NOTICE](NOTICE)。

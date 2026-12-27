@@ -15,6 +15,24 @@ use tauri_runtime_wry::tao::{
     window::Theme,
 };
 
+const PROJECT: &str = "https://github.com/L1angYun/miuix-rs";
+const GROUP: &str = "https://t.me/YuKongA13579";
+
+// Allow only the two destinations offered by the desktop demo. No parsing,
+// normalization, prefix or user-provided shell arguments are needed.
+fn dispatch(
+    command: &OutputCommand,
+    launch: impl FnOnce(&str) -> std::io::Result<()>,
+) -> Option<&str> {
+    match command {
+        OutputCommand::CopyText(text) => Some(text),
+        OutputCommand::OpenUrl(link) if matches!(link.url.as_str(), PROJECT | GROUP) => {
+            launch(&link.url).err().map(|_| link.url.as_str())
+        }
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct Input {
     raw: RawInput,
@@ -22,6 +40,10 @@ pub struct Input {
     cursor_px: Option<Pos2>,
     pressed: Vec<PointerButton>,
     primary_touch: Option<(TouchDeviceId, TouchId)>,
+    #[cfg(windows)]
+    composing: bool,
+    #[cfg(windows)]
+    marked: bool,
     // Keeping the owner alive matters on X11. Open only on user request.
     clipboard: Option<Clipboard>,
 }
@@ -73,6 +95,12 @@ impl Input {
                     // Focus restoration must not retype keys or trigger paste.
                     return false;
                 }
+                // VK_PROCESSKEY has a physical letter/arrow code, but the
+                // IME owns it. Never fall back to the underlying accelerator.
+                #[cfg(windows)]
+                if event.logical_key == TaoKey::Process || (pressed && self.composing) {
+                    return false;
+                }
                 let physical = physical_key(event.physical_key);
                 let logical = match &event.logical_key {
                     TaoKey::Character(s) => Key::from_name(s),
@@ -91,13 +119,18 @@ impl Input {
                 }
             }
             WindowEvent::ReceivedImeText(text) => {
-                // Tao 0.38 reports committed text without composition ranges.
+                // Fallback when IMM is unavailable. A handled native result
+                // does not re-enter Tao's END composition path.
                 self.text(text);
             }
             WindowEvent::Focused(focused) => {
                 self.raw.focused = *focused;
                 self.raw.events.push(Event::WindowFocused(*focused));
                 if !focused {
+                    #[cfg(windows)]
+                    if self.composing {
+                        self.ime(miuix_ime_win32::Edit::End);
+                    }
                     self.raw.modifiers = Modifiers::NONE;
                     self.cursor_px = None;
                     if let Some((device_id, id)) = self.primary_touch.take() {
@@ -152,6 +185,58 @@ impl Input {
         true
     }
 
+    #[cfg(windows)]
+    pub fn ime(&mut self, edit: miuix_ime_win32::Edit) {
+        use egui::ImeEvent;
+        use miuix_ime_win32::Edit;
+        let events = &mut self.raw.events;
+        match edit {
+            Edit::Begin => {
+                if !self.composing {
+                    events.push(Event::Ime(ImeEvent::Enabled));
+                    self.composing = true;
+                }
+            }
+            Edit::Preedit(text) => {
+                if text.is_empty() && !self.marked {
+                    // An empty initial prediction must not delete a selection.
+                    return;
+                }
+                if !self.composing {
+                    events.push(Event::Ime(ImeEvent::Enabled));
+                    self.composing = true;
+                }
+                self.marked = !text.is_empty();
+                events.push(Event::Ime(ImeEvent::Preedit(text)));
+            }
+            Edit::Commit(text) => {
+                if text.is_empty() || text.chars().any(char::is_control) {
+                    return;
+                }
+                if !self.composing || self.marked {
+                    // egui checks the secondary cursor at commit. With a
+                    // backwards selection the first preedit moved that anchor.
+                    events.push(Event::Ime(ImeEvent::Enabled));
+                }
+                events.push(Event::Ime(ImeEvent::Commit(text)));
+                self.reset_ime();
+            }
+            Edit::End => {
+                if self.marked {
+                    events.push(Event::Ime(ImeEvent::Preedit(String::new())));
+                }
+                events.push(Event::Ime(ImeEvent::Disabled));
+                self.reset_ime();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn reset_ime(&mut self) {
+        self.composing = false;
+        self.marked = false;
+    }
+
     /// Drain one frame while retaining keyboard focus, modifiers and theme.
     pub fn take(&mut self, size: [u32; 2], scale: f32, time: f64) -> RawInput {
         let scale = valid_scale(scale);
@@ -166,14 +251,14 @@ impl Input {
         raw
     }
 
-    /// egui resolves the selection for both Copy and Cut and returns its text.
+    /// Only explicit egui output commands can launch a link. If handing it
+    /// off to the OS fails, copy the exact trusted address instead.
     pub fn output(&mut self, output: &PlatformOutput) {
         for command in &output.commands {
-            let OutputCommand::CopyText(text) = command else {
-                continue;
-            };
-            if let Some(clipboard) = self.clipboard() {
-                let _ = clipboard.set_text(text.as_str());
+            if let Some(text) = dispatch(command, |url| open::that_detached(url))
+                && let Some(clipboard) = self.clipboard()
+            {
+                let _ = clipboard.set_text(text);
             }
         }
     }
@@ -364,6 +449,40 @@ fn physical_key(code: KeyCode) -> Option<Key> {
 mod tests {
     use super::*;
     use tauri_runtime_wry::tao::dpi::PhysicalPosition;
+
+    #[test]
+    fn only_explicit_trusted_links_dispatch_and_failed_launch_copies() {
+        for trusted in [PROJECT, GROUP] {
+            let command = OutputCommand::OpenUrl(egui::OpenUrl::new_tab(trusted));
+            let mut called = false;
+            assert_eq!(
+                dispatch(&command, |url| {
+                    called = true;
+                    assert_eq!(url, trusted);
+                    Ok(())
+                }),
+                None
+            );
+            assert!(called);
+            assert_eq!(
+                dispatch(&command, |_| Err(std::io::Error::other("no handler"))),
+                Some(trusted)
+            );
+            let copy = OutputCommand::CopyText(trusted.into());
+            assert_eq!(dispatch(&copy, |_| panic!("plain copy")), Some(trusted));
+        }
+        for other in [
+            format!("{PROJECT}/issues"),
+            format!("{GROUP}?x=1"),
+            format!("{PROJECT}\n"),
+            "http://github.com/L1angYun/miuix-rs".into(),
+            "https://github.com.example/L1angYun/miuix-rs".into(),
+            "file:///example".into(),
+        ] {
+            let command = OutputCommand::OpenUrl(egui::OpenUrl::same_tab(other));
+            assert_eq!(dispatch(&command, |_| panic!("unexpected link")), None);
+        }
+    }
 
     #[test]
     fn scale_and_frame_lifetime() {

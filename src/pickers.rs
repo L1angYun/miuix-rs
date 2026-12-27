@@ -7,13 +7,56 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Align2, Color32, CursorIcon, EventFilter, FontId, Key, Modifiers, Rect, Response, Rgba, Sense,
-    Ui, Widget, WidgetInfo, vec2,
+    Align, Align2, Color32, CursorIcon, EventFilter, FontId, Key, Modifiers, Response, Sense, Ui,
+    Widget, WidgetInfo, vec2,
 };
 
-use crate::{geometry::fill_squircle, motion::spring, theme::Palette};
+use crate::{
+    Colors,
+    typography::{TextStyle, TextStyles},
+};
 
 const ROW: f32 = 42.0;
+
+/// Text colors for the selected row and outer rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumberPickerColors {
+    pub selected: Color32,
+    pub unselected: Color32,
+    pub disabled_selected: Color32,
+    pub disabled_unselected: Color32,
+}
+
+impl NumberPickerColors {
+    pub fn of(ui: &Ui) -> Self {
+        let c = Colors::of(ui);
+        Self {
+            selected: c.on_surface,
+            unselected: c.on_surface_secondary,
+            disabled_selected: c.disabled_on_secondary_variant,
+            disabled_unselected: c.disabled_on_secondary_variant,
+        }
+    }
+
+    fn sample(self, enabled: bool, t: f32) -> Color32 {
+        let (a, b) = if enabled {
+            (self.selected, self.unselected)
+        } else {
+            (self.disabled_selected, self.disabled_unselected)
+        };
+        // Kotlin interpolates straight sRGB before applying graphicsLayer alpha.
+        let start = a.to_srgba_unmultiplied();
+        let end = b.to_srgba_unmultiplied();
+        let channel = |i: usize| egui::lerp(start[i] as f32..=end[i] as f32, t);
+        let fade = (1. - t) * (1. - 0.5 * t);
+        Color32::from_rgba_unmultiplied(
+            channel(0).round() as u8,
+            channel(1).round() as u8,
+            channel(2).round() as u8,
+            (channel(3) * fade).round() as u8,
+        )
+    }
+}
 
 /// An integer picker with an emphasized center selection.
 ///
@@ -41,20 +84,36 @@ pub struct NumberPicker<'a> {
     height: f32,
     wrap: bool,
     label: Option<Box<dyn Fn(i32) -> String + 'a>>,
+    colors: Option<NumberPickerColors>,
+    style: TextStyle,
 }
 
 impl<'a> NumberPicker<'a> {
-    /// Creates a picker with inclusive bounds and a default width of 112 points.
+    /// Five visible rows and inclusive bounds. Fills the available width.
     pub fn new(value: &'a mut i32, range: RangeInclusive<i32>) -> Self {
         Self {
             value,
             range,
-            width: 112.0,
-            count: 3,
+            width: f32::INFINITY,
+            count: 5,
             height: ROW,
             wrap: false,
             label: None,
+            colors: None,
+            style: TextStyles::default().title1.semibold(),
         }
+    }
+
+    /// Override the four theme colors for enabled and disabled rows.
+    pub fn colors(mut self, colors: NumberPickerColors) -> Self {
+        self.colors = Some(colors);
+        self
+    }
+
+    /// Set the center text style. Outer rows scale with their distance.
+    pub fn text_style(mut self, style: TextStyle) -> Self {
+        self.style = style;
+        self
     }
 
     /// Sets the requested width in logical points.
@@ -107,18 +166,69 @@ struct PickerState {
     wheel: f64,
     last_wheel: f64,
     last_y: Option<f32>,
-    phase: bool,
+    // Only the primary press acquired by this picker may finish a drag.
+    // egui may keep reporting the same drag after a touch cancellation.
+    held: bool,
+    // Changes during touch drags belong to the wheel until fling and snap finish.
+    preview: Option<i32>,
     from: f32,
+    snap_start: f64,
+    painted_offset: f32,
+    frame: u64,
     velocity: f64,
     fling_frame: u64,
 }
 
 impl PickerState {
-    fn settle(&mut self) {
-        self.from = -(self.drag as f32);
-        self.phase = !self.phase;
-        self.drag = 0.0;
-        self.velocity = 0.0;
+    fn snap(&mut self, from: f32, now: f64) {
+        self.from = from;
+        self.snap_start = now;
+        self.drag = 0.;
+        self.velocity = 0.;
+    }
+
+    fn settle(&mut self, now: f64) {
+        self.snap(-(self.drag as f32), now);
+    }
+
+    fn hold(&mut self) {
+        self.velocity = 0.;
+        self.drag = -f64::from(self.painted_offset);
+        self.from = 0.;
+        self.wheel = 0.;
+    }
+
+    fn sample(&mut self, now: f64, animate: bool) -> f32 {
+        // Unit-mass critically damped spring, stiffness 400 as in NumberPicker.kt.
+        let t = (now - self.snap_start).max(0.) as f32 * 20.;
+        let remaining = self.from * (1. + t) * (-t).exp();
+        self.painted_offset = if !animate || remaining.abs() < 0.001 {
+            self.from = 0.;
+            0.
+        } else {
+            remaining
+        } - self.drag as f32;
+        self.painted_offset
+    }
+
+    fn click_delta(&self, from_center: f32, pitch: f32, half: i32) -> i32 {
+        // The painter includes an extra row when a snap moves its center
+        // inside the visible span. At exactly half a pitch it is still hidden.
+        let first = -half - i32::from(self.painted_offset > 0.5);
+        let last = half + i32::from(self.painted_offset < -0.5);
+        (nearest_row(f64::from(from_center / pitch - self.painted_offset)) as i32)
+            .clamp(first, last)
+    }
+}
+
+// Compose fastRoundToInt breaks ties toward positive infinity. Keeping
+// -0.5 on the current row stabilizes the residual of a +0.5 step.
+fn nearest_row(position: f64) -> f64 {
+    let floor = position.floor();
+    if position - floor >= 0.5 {
+        floor + 1.
+    } else {
+        floor
     }
 }
 
@@ -128,10 +238,15 @@ fn advance(value: i32, rows: f64, carry: &mut f64, lo: i32, hi: i32) -> i32 {
     if !rows.is_finite() {
         return value;
     }
-    let position = (f64::from(value) + *carry + rows).clamp(f64::from(lo), f64::from(hi));
-    let next = position.round() as i32;
-    *carry = position - f64::from(next);
-    next
+    // Accumulate relative to the current row. Adding each small wheel delta
+    // to the absolute value first can change a tie with large integer bounds.
+    let distance = (*carry + rows).clamp(
+        f64::from(lo) - f64::from(value),
+        f64::from(hi) - f64::from(value),
+    );
+    let whole = nearest_row(distance);
+    *carry = distance - whole;
+    (i64::from(value) + whole as i64) as i32
 }
 
 fn step(value: i32, delta: i32, lo: i32, hi: i32) -> i32 {
@@ -183,7 +298,7 @@ impl Wheel {
             return value;
         }
         let distance = *carry + rows % self.len() as f64;
-        let whole = distance.round();
+        let whole = nearest_row(distance);
         *carry = distance - whole;
         self.wrapped(value, whole as i64)
     }
@@ -236,6 +351,7 @@ impl Widget for NumberPicker<'_> {
             Sense::hover()
         };
         let width = self.width.min(ui.available_width().max(0.0));
+        let width = if width.is_finite() { width } else { 112. };
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), sense);
         let id = response
             .id
@@ -245,22 +361,61 @@ impl Widget for NumberPicker<'_> {
         } else {
             (*self.value).clamp(lo, hi)
         };
-        let before = value;
-
+        let bound = value;
+        let frame = ui.ctx().cumulative_frame_nr();
+        let now = ui.input(|i| i.time);
+        let animate = ui.style().animation_time > 0.;
         let mut state = ui.data_mut(|data| data.get_temp::<PickerState>(id).unwrap_or_default());
-        if !active || state.value != value {
+        let (pressed, down, released, cancelled) = ui.input(|i| {
+            let cancel = !i.focused
+                || (state.held && i.key_pressed(Key::Escape))
+                || i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Touch {
+                            phase: egui::TouchPhase::Cancel,
+                            ..
+                        } | egui::Event::WindowFocused(false)
+                    )
+                });
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+                cancel,
+            )
+        });
+        // A parent can take pointer capture or call stop_dragging without
+        // a matching release. Its velocity must not launch our preview.
+        let cancelled = cancelled
+            || (state.last_y.is_some()
+                && !response.dragged()
+                && !(released && response.drag_stopped()));
+        if !active || state.value != bound || cancelled || frame.wrapping_sub(state.frame) > 1 {
             state = PickerState::default();
         }
+        state.frame = frame;
+        let owns_press = state.held || (pressed && response.is_pointer_button_down_on());
+        let dragging = owns_press && down && response.dragged();
+        let stopped = owns_press && released && response.drag_stopped();
+        let clicked = (owns_press || pressed) && response.clicked_by(egui::PointerButton::Primary);
+        state.held = active
+            && !cancelled
+            && owns_press
+            && down
+            && (dragging || response.is_pointer_button_down_on());
+        value = state.preview.unwrap_or(bound);
+        let before = value;
+        let mut defer = state.preview.is_some();
 
-        if active {
-            let dragging = response.dragged();
+        if active && !cancelled {
             response = response.on_hover_cursor(if dragging {
                 CursorIcon::Grabbing
             } else {
                 CursorIcon::Grab
             });
 
-            if response.clicked() || response.drag_started() {
+            if clicked || (dragging && response.drag_started()) {
                 response.request_focus();
             }
             if response.has_focus() {
@@ -275,22 +430,22 @@ impl Widget for NumberPicker<'_> {
                 });
             }
 
-            if dragging || response.drag_stopped() {
-                state.wheel = 0.0;
-                state.from = 0.0;
-                state.velocity = 0.0;
+            if dragging || stopped {
+                defer = true;
+                if response.drag_started() || state.last_y.is_none() {
+                    state.hold();
+                }
                 let (origin, pointer) =
                     ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
                 if response.drag_started() {
                     state.last_y = origin.map(|p| p.y);
-                    state.drag = 0.0;
                 }
                 if let Some(pos) = pointer {
                     let previous = state.last_y.replace(pos.y).unwrap_or(pos.y);
                     let rows = f64::from(previous - pos.y) / f64::from(pitch);
                     value = wheel.advance(value, rows, &mut state.drag);
                 }
-                if response.drag_stopped() {
+                if stopped {
                     let velocity =
                         -f64::from(ui.input(|i| i.pointer.velocity().y)) / f64::from(pitch);
                     if ui.style().animation_time > 0.
@@ -302,7 +457,7 @@ impl Widget for NumberPicker<'_> {
                         state.fling_frame = ui.ctx().cumulative_frame_nr();
                         ui.ctx().request_repaint();
                     } else {
-                        state.settle();
+                        state.settle(now);
                     }
                     state.last_y = None;
                 }
@@ -310,11 +465,12 @@ impl Widget for NumberPicker<'_> {
                 state.last_y = None;
                 let mut direction = 0.;
 
-                if response.clicked() {
+                if clicked {
+                    defer = false;
                     state.wheel = 0.0;
                     if let Some(pos) = response.interact_pointer_pos() {
                         let dy = pos.y - rect.center().y;
-                        let delta = ((dy / pitch).round() as i32).clamp(-half, half);
+                        let delta = state.click_delta(dy, pitch, half);
                         if let Some(next) = wheel.row(value, delta) {
                             direction = delta.signum() as f32;
                             value = next;
@@ -327,8 +483,21 @@ impl Widget for NumberPicker<'_> {
                         {
                             return;
                         }
+                        // A fresh wheel gesture supersedes a held tap. Its
+                        // later release must not activate the moving label.
+                        // egui's smoothing tail has no new physical event.
+                        if input.raw_scroll_delta.y != 0. {
+                            state.held = false;
+                        }
                         if input.time - state.last_wheel > 0.3 {
                             state.wheel = 0.0;
+                        }
+                        if defer || state.velocity != 0. {
+                            // Changing input source cancels the old fling even
+                            // when this wheel event belongs to the parent.
+                            state.wheel = -f64::from(state.painted_offset);
+                            state.snap(0., now);
+                            defer = false;
                         }
                         // Let an enclosing scroll area continue at the bounds.
                         if state.wheel == 0.0 && wheel.at_edge(value, -f64::from(delta)) {
@@ -345,19 +514,20 @@ impl Widget for NumberPicker<'_> {
                 if response.has_focus()
                     && let Some((next, sign)) = keyboard(ui, value, wheel)
                 {
+                    state.held = false;
                     state.wheel = 0.0;
                     value = next;
                     direction = sign;
                 }
 
-                if direction != 0. || response.is_pointer_button_down_on() || response.clicked() {
-                    state.velocity = 0.;
-                    state.drag = 0.;
-                    if value != before {
-                        // A wrap from the last row to the first still moves forward.
-                        state.from = direction;
-                        state.phase = !state.phase;
-                    }
+                if direction != 0. || clicked {
+                    defer = false;
+                    // An animated row moves with the text. A tap on it
+                    // must not select the next row as though it were still.
+                    let step = if value == before { 0. } else { direction };
+                    state.snap((state.painted_offset + step).clamp(-1., 1.), now);
+                } else if state.held {
+                    state.hold();
                 } else if state.velocity != 0. {
                     // Integrate the exponential decay once per frame, even during
                     // multiple egui layout passes. The final fraction springs home.
@@ -375,16 +545,29 @@ impl Widget for NumberPicker<'_> {
                         || ui.style().animation_time <= 0.
                         || (state.drag == 0. && wheel.at_edge(value, state.velocity))
                     {
-                        state.settle();
+                        state.settle(now);
                     } else {
                         ui.ctx().request_repaint();
                     }
+                } else if state.drag != 0. {
+                    // egui can receive motion and release in one frame
+                    // without producing either a click or a completed drag.
+                    // Resume the snap that the initial press interrupted.
+                    state.settle(now);
                 }
             }
         }
 
-        if ui.is_enabled() && !empty && value != *self.value {
-            *self.value = value;
+        let offset = state.sample(now, animate);
+        let settling = state.from != 0. || state.velocity != 0.;
+        if settling {
+            ui.ctx().request_repaint();
+        }
+        let pending = defer && (state.held || settling);
+        state.preview = pending.then_some(value);
+        let committed = if pending { bound } else { value };
+        if ui.is_enabled() && !empty && committed != *self.value {
+            *self.value = committed;
             response.mark_changed();
         }
         if !empty {
@@ -397,44 +580,21 @@ impl Widget for NumberPicker<'_> {
             });
         }
 
-        state.value = value;
+        state.value = committed;
         ui.data_mut(|data| data.insert_temp(id, state));
 
-        // Animate a local displacement to preserve precision at large values.
-        let target = if state.phase { 1.0 } else { 0.0 };
-        let progress = spring(ui, id.with("snap"), target).clamp(0.0, 1.0);
-        let offset = state.from * (target - progress).abs() - state.drag as f32;
-
         if ui.is_rect_visible(rect) && rect.width() > 0.0 {
-            let palette = Palette::of(ui);
+            let colors = self.colors.unwrap_or_else(|| NumberPickerColors::of(ui));
             let painter = ui.painter_at(rect);
             let center = rect.center();
-            let band =
-                Rect::from_center_size(center, vec2((width - 6.0).max(0.0), (pitch - 2.0).max(1.)));
-            let radius = 13.0_f32.min(band.width().min(band.height()) * 0.5);
-            let main = if active {
-                palette.primary
-            } else {
-                palette.disabled_text
-            };
-            let dim = if active {
-                palette.foreground_variant
-            } else {
-                palette.disabled_text
-            };
-            let fill = if active {
-                palette.secondary_variant
-            } else {
-                palette.disabled
-            };
-
-            if active && response.has_focus() {
-                fill_squircle(&painter, band.expand(1.5), radius + 1.5, main);
-            }
-            fill_squircle(&painter, band, radius, fill);
-
-            if active && response.hovered() {
-                fill_squircle(&painter, band, radius, main.gamma_multiply(0.06));
+            let enabled = ui.is_enabled() && !empty;
+            if active && response.has_focus() && !response.hovered() {
+                painter.rect_stroke(
+                    rect.shrink(1.),
+                    12.,
+                    egui::Stroke::new(1_f32, colors.selected),
+                    egui::StrokeKind::Inside,
+                );
             }
 
             if empty {
@@ -443,7 +603,7 @@ impl Widget for NumberPicker<'_> {
                     Align2::CENTER_CENTER,
                     "—",
                     FontId::proportional(20.0),
-                    dim,
+                    colors.disabled_unselected,
                 );
                 return response;
             }
@@ -465,33 +625,24 @@ impl Widget for NumberPicker<'_> {
                 }
 
                 let normalized = distance / span;
-                let (emphasis, opacity, size) = if half == 1 {
-                    let focus = (1.0 - distance).clamp(0.0, 1.0);
-                    (
-                        focus,
-                        ((1.5 - distance) * 2.0).clamp(0.0, 1.0),
-                        17. + 6. * focus,
-                    )
-                } else {
-                    (
-                        1. - normalized,
-                        (1. - normalized) * (1. - normalized * 0.5),
-                        23. * (1. - normalized * 0.2),
-                    )
-                };
-                let color =
-                    Color32::from(Rgba::from(dim) * (1.0 - emphasis) + Rgba::from(main) * emphasis);
+                let color = colors.sample(enabled, normalized);
                 let text = self.text(number);
-                let fit = (width - 14.0).max(1.0) / (text.chars().count().max(1) as f32 * 0.62);
-                let font = FontId::proportional(size.min(fit).min(pitch));
+                // Measure and ellipsize before applying the graphics-layer scale.
+                let mut job = self.style.layout_job(ui, &text, color, width);
+                job.halign = Align::Center;
+                job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+                let galley = painter.layout_job(job);
                 let pos = center + vec2(0.0, row * pitch);
-                painter.text(
-                    pos,
-                    Align2::CENTER_CENTER,
-                    text,
-                    font,
-                    color.gamma_multiply(opacity),
+                let mut shape = egui::Shape::galley(
+                    egui::Pos2::ZERO - galley.rect.center().to_vec2(),
+                    galley,
+                    color,
                 );
+                shape.transform(egui::emath::TSTransform::new(
+                    pos.to_vec2(),
+                    1. - normalized * 0.2,
+                ));
+                painter.add(shape);
             }
         }
 
@@ -500,9 +651,12 @@ impl Widget for NumberPicker<'_> {
 }
 
 #[cfg(test)]
+mod input_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput};
+    use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, Rect};
 
     #[test]
     fn cyclic_motion_crosses_negative_and_full_integer_bounds() {
@@ -530,10 +684,88 @@ mod tests {
     }
 
     #[test]
-    fn legacy_defaults_and_custom_labels() {
+    fn half_row_drag_stays_put_while_the_pointer_is_stationary() {
+        for (lo, hi, start, rows, expected) in [
+            (0, 23, 16, 0.5, 17),
+            (0, 23, 16, -0.5, 16),
+            (0, 23, 23, 0.5, 0),
+            (0, 23, 0, -1.5, 23),
+            (-2, 2, 2, 5.5, -2),
+        ] {
+            let wheel = Wheel { lo, hi, wrap: true };
+            let mut carry = 0.;
+            let value = wheel.advance(start, rows, &mut carry);
+            assert_eq!(value, expected);
+            for _ in 0..10 {
+                assert_eq!(wheel.advance(value, 0., &mut carry), expected);
+                assert_eq!(carry, -0.5);
+            }
+            assert_eq!(
+                wheel.advance(value, -0.01, &mut carry),
+                wheel.step(value, -1)
+            );
+        }
+        let mut fraction = 0.;
+        assert_eq!(advance(-2, 0.5, &mut fraction, -3, 0), -1);
+        assert_eq!(advance(-1, 0.0, &mut fraction, -3, 0), -1);
+    }
+
+    #[test]
+    fn wheel_paints_only_scaled_centered_text_in_theme_colors() {
+        let ctx = Context::default();
+        let mut value = 5;
+        let colors = NumberPickerColors {
+            selected: Color32::from_rgb(50, 100, 150),
+            unselected: Color32::from_rgb(150, 200, 250),
+            disabled_selected: Color32::GRAY,
+            disabled_unselected: Color32::LIGHT_GRAY,
+        };
+        assert_eq!(colors.sample(true, 0.), colors.selected);
+        assert_eq!(colors.sample(false, 0.), colors.disabled_selected);
+        assert_eq!(colors.sample(true, 1.), Color32::TRANSPARENT);
+        assert_eq!(colors.sample(true, 0.4).a(), 122);
+        for count in [3, 5, 7] {
+            let mut rect = Rect::NOTHING;
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let width = ui.available_width();
+                    let picker = NumberPicker::new(&mut value, 0..=10)
+                        .colors(colors)
+                        .visible_item_count(count);
+                    rect = ui.add(picker).rect;
+                    assert_eq!(rect.width(), width);
+                });
+            });
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    egui::Shape::Path(_) => panic!("unexpected filled selection band"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(texts.len(), count);
+            let center = texts[count / 2];
+            assert_eq!(center.galley.text(), "5");
+            assert_eq!(center.galley.job.sections[0].format.font_id.size, 32.);
+            assert_eq!(center.galley.job.sections[0].format.color, colors.selected);
+            for (i, text) in texts.iter().enumerate() {
+                let offset = i as f32 - (count / 2) as f32;
+                let t = offset.abs() / (count as f32 * 0.5);
+                let scale = text.galley.rect.height() / center.galley.rect.height();
+                assert!((scale - (1. - t * 0.2)).abs() < 0.001);
+                let origin = text.pos + text.galley.rect.center().to_vec2();
+                assert!(origin.distance(rect.center() + vec2(0., offset * ROW)) < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_defaults_and_custom_labels() {
         let mut value = 7;
         let picker = NumberPicker::new(&mut value, 0..=59);
-        assert_eq!((picker.count, picker.height, picker.wrap), (3, 42., false));
+        assert_eq!((picker.count, picker.height, picker.wrap), (5, 42., false));
         assert_eq!(picker.text(7), "7");
         let picker = picker
             .visible_item_count(4)
@@ -640,6 +872,79 @@ mod tests {
         frame(&ctx, &mut value, vec![Event::PointerMoved(end)], 0., true);
         frame(&ctx, &mut value, vec![button(end, false)], 0., true);
         assert_eq!(value, 22);
+    }
+
+    #[test]
+    fn steady_half_pitch_is_independent_of_wheel_packet_size() {
+        for start in [5, 2_100_000_000, -2_100_000_000] {
+            for wrap in [false, true] {
+                let wheel = Wheel {
+                    lo: i32::MIN,
+                    hi: i32::MAX,
+                    wrap,
+                };
+                let mut carry = 0.;
+                let mut value = start;
+                for _ in 0..3 {
+                    value = wheel.advance(value, -7. / 42., &mut carry);
+                }
+                assert_eq!(value, start);
+                assert_eq!(carry, -0.5);
+                assert_eq!(wheel.advance(start, -0.5, &mut 0.), value);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_wheel_motion_preserves_visible_rows_and_cancels_velocity() {
+        let wheel = Wheel {
+            lo: 0,
+            hi: 10,
+            wrap: false,
+        };
+        let mut s = PickerState {
+            drag: 0.4,
+            velocity: 2.,
+            ..Default::default()
+        };
+        assert_eq!(s.sample(0., true), -0.4);
+        s.hold();
+        assert_eq!(s.velocity, 0.);
+        assert_eq!(wheel.advance(5, 12. / 40., &mut s.drag), 6);
+        s.snap(0.75, 1.);
+        assert_eq!(s.sample(1., true), 0.75);
+        assert_eq!(s.click_delta(30., 40., 2), 0);
+        assert_eq!(s.click_delta(-10., 40., 2), -1);
+        let mid = s.sample(1.05, true);
+        assert!((mid - 1.5 / std::f32::consts::E).abs() < 0.0001);
+        s.hold();
+        assert_eq!(s.sample(2., true), mid);
+        s.settle(2.);
+        assert_eq!(s.sample(3., true), 0.);
+    }
+
+    #[test]
+    fn dragging_sends_only_the_final_selection_to_the_caller() {
+        let ctx = Context::default();
+        let mut value = 12;
+        let center = frame(&ctx, &mut value, vec![], 0., false).0.center();
+        for end_rows in [0., -1.] {
+            frame(
+                &ctx,
+                &mut value,
+                vec![Event::PointerMoved(center)],
+                0.,
+                false,
+            );
+            frame(&ctx, &mut value, vec![button(center, true)], 0., false);
+            let end = center + vec2(0., 36. * end_rows);
+            for pos in [center - vec2(0., 72.), end] {
+                frame(&ctx, &mut value, vec![Event::PointerMoved(pos)], 0., false);
+                assert_eq!(value, 12, "drag is still a preview");
+            }
+            frame(&ctx, &mut value, vec![button(end, false)], 0., false);
+            assert_eq!(value, 12 - end_rows as i32);
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ struct Sample {
 
 #[derive(Clone, Copy, Default)]
 struct Transition {
+    frame: u64,
     from: Sample,
     expanded: bool,
     start: f64,
@@ -258,10 +259,24 @@ impl<'a> GlassSearchOverlay<'a> {
         self
     }
 
+    // Leaving composition (for example when switching to a regular search
+    // bar) disposes the overlay. A second layout pass is still the same frame.
+    fn transition(&self, ctx: &Context) -> Option<Transition> {
+        let state = ctx.data(|d| d.get_temp::<Transition>(self.id))?;
+        if ctx.cumulative_frame_nr().wrapping_sub(state.frame) <= 1 {
+            return Some(state);
+        }
+        let editor = self.id.with("query");
+        ctx.data_mut(|d| d.remove::<Transition>(self.id));
+        ctx.memory_mut(|m| m.surrender_focus(editor));
+        TextEdit::store_state(ctx, editor, Default::default());
+        None
+    }
+
     /// Sample the underlying page opacity, top-bar scale and normalized
     /// top-bar blur strength before painting the page.
     pub fn page_transition(&self, ctx: &Context) -> (f32, f32, f32) {
-        let Some(state) = ctx.data(|d| d.get_temp::<Transition>(self.id)) else {
+        let Some(state) = self.transition(ctx) else {
             return (1., 1., 0.);
         };
         let sample = state.sample(ctx.input(|i| i.time), ctx.style().animation_time > 0.);
@@ -478,11 +493,12 @@ impl<'a> GlassSearchOverlay<'a> {
     ) -> Option<GlassSearchResponse<R>> {
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
-        let previous = ctx.data(|d| d.get_temp::<Transition>(self.id));
+        let previous = self.transition(ctx);
         if previous.is_none() && !*expanded {
             return None;
         }
         let mut state = previous.unwrap_or_default();
+        state.frame = ctx.cumulative_frame_nr();
         let edit_id = self.id.with("query");
         if state.expanded != *expanded {
             state.switch(*expanded, now, animate);

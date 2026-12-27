@@ -1,0 +1,283 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::Home;
+use crate::routes::Routes;
+use egui::{
+    CentralPanel, Context, Event, Frame, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape,
+    TouchDeviceId, TouchId, TouchPhase, vec2,
+};
+
+#[derive(Default)]
+struct Scene {
+    ctx: Context,
+    home: Home,
+    routes: Routes,
+    time: f64,
+    output: FullOutput,
+}
+
+impl Scene {
+    fn section(name: &str) -> Self {
+        let mut scene = Self::default();
+        scene.home.query = name.into();
+        miuix::Palette::LIGHT.apply(&scene.ctx);
+        scene.ctx.style_mut(|style| style.animation_time = 0.);
+        scene.settle();
+        scene
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.05;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        self.output = self.ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let notice = self.home.show(ui, &mut self.routes);
+                assert_eq!(notice, None, "unexpected snackbar");
+            });
+        });
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+    }
+
+    fn labels(&self, text: &str) -> Vec<Pos2> {
+        self.output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Text(label) = &shape.shape else {
+                    return None;
+                };
+                let center = label.visual_bounding_rect().center();
+                (label.galley.text() == text && shape.clip_rect.contains(center)).then_some(center)
+            })
+            .collect()
+    }
+
+    fn label(&self, text: &str) -> Pos2 {
+        let labels = self.labels(text);
+        assert_eq!(labels.len(), 1, "expected one visible {text:?}");
+        labels[0]
+    }
+
+    fn pointer(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+
+    fn click(&mut self, pos: Pos2) {
+        self.pointer(pos, true);
+        self.pointer(pos, false);
+        self.settle();
+    }
+
+    fn touch(&mut self, pos: Pos2, duration: f64) {
+        // Mirror the shell's primary touch and synthesized pointer pair.
+        for pressed in [true, false] {
+            let mut events = vec![Event::Touch {
+                device_id: TouchDeviceId(1),
+                id: TouchId(1),
+                phase: if pressed {
+                    TouchPhase::Start
+                } else {
+                    TouchPhase::End
+                },
+                pos,
+                force: None,
+            }];
+            if pressed {
+                events.push(Event::PointerMoved(pos));
+            }
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+            if !pressed {
+                events.push(Event::PointerGone);
+            }
+            self.frame(events);
+            if pressed {
+                self.time += duration;
+                self.frame(vec![]);
+            }
+        }
+        self.settle();
+    }
+}
+
+#[test]
+fn button_clicks_only_update_their_own_labels() {
+    let mut scene = Scene::section("Button");
+    scene.click(scene.label("Cancel"));
+    scene.click(scene.label("Click: 1"));
+    scene.click(scene.label("Submit"));
+    assert!(scene.label("Click: 2").x < scene.label("Click: 1").x);
+    let disabled = scene.labels("Disabled");
+    assert_eq!(disabled.len(), 2);
+    for pos in disabled {
+        scene.click(pos);
+    }
+    assert_eq!(scene.home.clicks, [2, 1]);
+}
+
+#[test]
+fn card_long_press_uses_the_glass_backdrop_and_both_actions_release_it() {
+    let mut scene = Scene::section("Card");
+    let hint = "Long press to show dialog";
+    scene.click(scene.label(hint));
+    assert!(!scene.home.long_dialog);
+    for action in ["Cancel", "Confirm"] {
+        let pos = scene.label(hint);
+        scene.pointer(pos, true);
+        scene.time += 0.6;
+        scene.frame(vec![]);
+        assert!(scene.home.long_dialog);
+        scene.pointer(pos, false);
+        scene.settle();
+        let title = scene.label("Long Press Action");
+        let summary = scene.label("Triggered by long pressing the card.");
+        let target = scene.label(action);
+        assert!(title.y < summary.y && summary.y < target.y);
+        let meshes = scene
+            .ctx
+            .tessellate(scene.output.shapes.clone(), scene.output.pixels_per_point);
+        assert!(meshes.iter().any(|item| matches!(
+            &item.primitive,
+            egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == crate::gpu::OVERLAY_GLASS
+        )));
+        scene.click(target);
+        assert!(!scene.home.long_dialog);
+        assert!(scene.labels("Long Press Action").is_empty());
+    }
+}
+
+#[test]
+fn card_indications_and_cancelled_presses_do_not_open_a_dialog() {
+    let mut scene = Scene::section("Card");
+    scene.click(scene.label("ShowIndication: true"));
+    scene.click(scene.label("PressFeedback\nType: Sink"));
+    scene.click(scene.label("PressFeedback\nType: Tilt"));
+    let pos = scene.label("Long press to show dialog");
+    scene.pointer(pos, true);
+    scene.frame(vec![Event::PointerMoved(pos + vec2(0., 120.))]);
+    scene.time += 0.6;
+    scene.frame(vec![Event::PointerMoved(pos)]);
+    scene.pointer(pos, false);
+    scene.settle();
+    assert!(!scene.home.long_dialog);
+}
+
+fn tooltip_anchors(scene: &Scene) -> [Pos2; 2] {
+    // The two evenly distributed icons sit immediately under the section
+    // caption. The other copy of "Tooltip" is in the search field.
+    let caption = scene
+        .labels("Tooltip")
+        .into_iter()
+        .max_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    let screen = scene.ctx.screen_rect();
+    [1., 2.].map(|n| egui::pos2(screen.left() + screen.width() * n / 3., caption.y + 49.))
+}
+
+#[test]
+fn rich_tooltip_stays_interactive_and_dismisses_by_action_or_outside_click() {
+    let mut scene = Scene::section("Tooltip");
+    let [edit, info] = tooltip_anchors(&scene);
+    for outside in [false, true] {
+        scene.frame(vec![Event::PointerMoved(info)]);
+        scene.settle();
+        let title = scene.label("Rich tooltip");
+        let body = scene.label(
+            "Rich tooltips show a title, supporting text, and an optional action. \
+            Move onto the tooltip to use the action, or tap outside to dismiss.",
+        );
+        let action = scene.label("Got it");
+        assert!(info.y < title.y && title.y < body.y && body.y < action.y);
+        assert!(title.x < body.x && body.x < action.x);
+        assert!(action.y - title.y < 200., "popup stretched to {action:?}");
+        scene.frame(vec![Event::PointerMoved(title)]);
+        scene.settle();
+        scene.label("Got it");
+        scene.click(if outside {
+            egui::pos2(10., 620.)
+        } else {
+            action
+        });
+        assert!(scene.labels("Rich tooltip").is_empty());
+    }
+    scene.click(edit);
+    scene.label("Edit");
+    scene.frame(vec![Event::PointerMoved(info)]);
+    scene.settle();
+    scene.label("Rich tooltip");
+    assert!(scene.labels("Edit").is_empty());
+}
+
+#[test]
+fn escape_closes_rich_tooltip_until_the_next_pointer_entry() {
+    let mut scene = Scene::section("Tooltip");
+    let [edit, info] = tooltip_anchors(&scene);
+    scene.frame(vec![Event::PointerMoved(info)]);
+    scene.settle();
+    scene.label("Got it");
+    scene.frame(
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            })
+            .to_vec(),
+    );
+    scene.settle();
+    assert!(scene.labels("Got it").is_empty());
+    scene.frame(vec![Event::PointerMoved(edit)]);
+    scene.frame(vec![Event::PointerMoved(info)]);
+    scene.settle();
+    scene.label("Got it");
+    scene.frame(vec![Event::PointerMoved(edit)]);
+    scene.settle();
+    assert!(scene.labels("Got it").is_empty());
+    scene.label("Edit");
+}
+
+#[test]
+fn touch_tap_and_hold_are_distinct_for_rich_tooltip_and_card() {
+    let mut scene = Scene::section("Tooltip");
+    let [_, info] = tooltip_anchors(&scene);
+    scene.touch(info, 0.);
+    assert!(scene.labels("Got it").is_empty());
+    scene.touch(info, 0.9);
+    scene.touch(scene.label("Got it"), 0.);
+    assert!(scene.labels("Got it").is_empty());
+
+    scene.home.query = "Card".into();
+    scene.settle();
+    let pos = scene.label("Long press to show dialog");
+    scene.touch(pos, 0.);
+    assert!(!scene.home.long_dialog);
+    scene.touch(pos, 0.9);
+    assert!(scene.home.long_dialog);
+    scene.touch(scene.label("Cancel"), 0.);
+    assert!(!scene.home.long_dialog);
+}

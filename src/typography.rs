@@ -29,6 +29,7 @@ pub enum FontWeight {
     #[default]
     Normal,
     Medium,
+    Semibold,
     Bold,
 }
 
@@ -40,6 +41,7 @@ impl FontWeight {
             match self {
                 Self::Normal => "Miuix Text",
                 Self::Medium => "Miuix Medium",
+                Self::Semibold => "Miuix Semibold",
                 Self::Bold => "Miuix Bold",
             }
             .into(),
@@ -72,6 +74,11 @@ impl TextStyle {
 
     pub const fn medium(mut self) -> Self {
         self.font_weight = FontWeight::Medium;
+        self
+    }
+
+    pub const fn semibold(mut self) -> Self {
+        self.font_weight = FontWeight::Semibold;
         self
     }
 
@@ -162,7 +169,10 @@ impl TextStyle {
             let bearings = first.advance_width - first.uv_rect.size.x;
             (bearings * 0.25).max(0.).min(self.font_size * 0.025)
         };
-        vec2(inset, baseline - first.pos.y)
+        // A wrapped row can already reach the right edge of the allocated
+        // box. Its available overhang bounds the translation of all rows.
+        let slack = (galley.job.wrap.max_width - galley.rect.right()).max(0.);
+        vec2(inset.min(slack), baseline - first.pos.y)
     }
 
     /// Lay out text for painting with [Self::galley_offset]. On soft wraps,
@@ -429,6 +439,34 @@ mod tests {
     }
 
     #[test]
+    fn optical_inset_stays_inside_a_tight_multiline_box() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = TextStyles::default().title1;
+                let sample = "天地\nFull width";
+                let layout = |width| style.layout_galley(ui, sample, Color32::WHITE, width);
+                let wide = layout(500.);
+                assert!(style.galley_offset(ui, &wide).x > 0.);
+                let width = wide.rect.right();
+                let tight = layout(width);
+                let dx = style.galley_offset(ui, &tight).x;
+                assert!(
+                    tight
+                        .rows
+                        .iter()
+                        .all(|row| row.rect().right() + dx <= width + 0.001)
+                );
+                assert_eq!(tight.text(), sample);
+            });
+        });
+    }
+
+    #[test]
     fn wrapped_lines_preserve_breaks_indents_and_cached_layout() {
         let ctx = egui::Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -498,7 +536,12 @@ mod tests {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let stack = fonts.families[&FontFamily::Proportional].clone();
-        for face in [FontWeight::Normal, FontWeight::Medium, FontWeight::Bold] {
+        for face in [
+            FontWeight::Normal,
+            FontWeight::Medium,
+            FontWeight::Semibold,
+            FontWeight::Bold,
+        ] {
             fonts.families.insert(face.family(), stack.clone());
         }
         ctx.set_fonts(fonts);

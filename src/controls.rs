@@ -283,13 +283,193 @@ fn rounded_line(painter: &Painter, points: Vec<Pos2>, stroke: Stroke) {
     painter.add(Shape::line(points, stroke));
 }
 
-/// A 28-point capsule slider. Use `Home` / `End` or the arrow keys along its axis.
+/// Custom marks are expressed in the same units as the slider value.
+#[derive(Clone, Copy)]
+pub(crate) struct SliderPoints<'a> {
+    pub values: Option<&'a [f32]>,
+    pub threshold: f32,
+}
+
+impl Default for SliderPoints<'_> {
+    fn default() -> Self {
+        Self {
+            values: None,
+            threshold: 0.02,
+        }
+    }
+}
+
+impl SliderPoints<'_> {
+    // Only pointer edits are magnetic. Work in value space to preserve
+    // exact custom marks and exclude the boundary of a magnetic zone.
+    pub fn snap(self, value: f32, a: f32, b: f32) -> f32 {
+        let mut nearest = value;
+        let mut distance = (f64::from(b) - f64::from(a)).abs() * f64::from(self.threshold);
+        for &mark in self.values.unwrap_or_default() {
+            if mark.is_finite() {
+                let mark = mark.clamp(a.min(b), a.max(b));
+                let d = (f64::from(mark) - f64::from(value)).abs();
+                if d < distance {
+                    nearest = mark;
+                    distance = d;
+                }
+            }
+        }
+        nearest
+    }
+
+    pub fn ticks(self, a: f32, b: f32, steps: u16, pixels: f32, mut draw: impl FnMut(f32)) {
+        if let Some(marks) = self.values {
+            let span = f64::from(b) - f64::from(a);
+            for &mark in marks {
+                if mark.is_finite() {
+                    draw(unit(((f64::from(mark) - f64::from(a)) / span) as f32));
+                }
+            }
+        } else if steps > 0 {
+            let n = u32::from(steps) + 1;
+            // Avoid thousands of indistinguishable subpixel dots.
+            let stride = (n as f32 / pixels.max(1.)).ceil() as usize;
+            for i in (0..n).step_by(stride.max(1)) {
+                draw(i as f32 / n as f32);
+            }
+            draw(1.);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SliderPress {
+    origin: Pos2,
+    frame: u64,
+    accepted: bool,
+}
+
+pub(crate) struct SliderPointer {
+    pub origin: Pos2,
+    pub pos: Pos2,
+    pub started: bool,
+    pub tap: bool,
+    pub released: bool,
+}
+
+// egui detects movement by distance alone. Slider.kt waits until one axis
+// reaches touch slop, then commits to that direction for the entire press.
+pub(crate) fn slider_pointer(
+    ui: &Ui,
+    response: &Response,
+    vertical: bool,
+) -> Option<SliderPointer> {
+    let id = response.id.with("slider-press");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let clicked = response.clicked_by(PointerButton::Primary);
+    let released = clicked || response.drag_stopped_by(PointerButton::Primary);
+    let captured =
+        response.is_pointer_button_down_on() || response.dragged_by(PointerButton::Primary);
+    if !response.enabled() || !(captured || released) {
+        return None;
+    }
+    let mut press = ui
+        .data(|d| d.get_temp::<SliderPress>(id))
+        .filter(|p| frame.saturating_sub(p.frame) <= 1);
+    let (cancel, origin) = ui.input(|input| {
+        let cancel = !input.focused
+            || input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
+                    } | egui::Event::WindowFocused(false)
+                )
+            });
+        let origin = input
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, e)| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => Some((i + 1, *pos)),
+                _ => None,
+            });
+        (cancel, origin)
+    });
+    if cancel {
+        if press.is_some() {
+            ui.data_mut(|d| d.remove::<SliderPress>(id));
+        }
+        return None;
+    }
+    let pos = response.interact_pointer_pos()?;
+    let transform = ui.ctx().layer_transform_from_global(response.layer_id);
+    let local = |at| transform.map_or(at, |t| t * at);
+    if let Some((_, at)) = origin {
+        press = Some(SliderPress {
+            origin: local(at),
+            frame,
+            accepted: false,
+        });
+    }
+    let mut press = press?;
+    let started = !press.accepted;
+    if started {
+        // Native backends can batch several moves into one frame. The first
+        // move beyond slop decides the axis, even if the pointer turns back.
+        let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
+        let first = origin.map_or(0, |(index, _)| index);
+        let delta = ui
+            .input(|input| {
+                input.events[first..].iter().find_map(|event| {
+                    let egui::Event::PointerMoved(at) = event else {
+                        return None;
+                    };
+                    let d = (local(*at) - press.origin).abs();
+                    (d.x.max(d.y) >= slop).then_some(d)
+                })
+            })
+            .unwrap_or_else(|| (pos - press.origin).abs());
+        let (along, cross) = if vertical {
+            (delta.y, delta.x)
+        } else {
+            (delta.x, delta.y)
+        };
+        if cross >= slop && cross > along {
+            ui.data_mut(|d| d.remove::<SliderPress>(id));
+            return None;
+        }
+        press.accepted = along >= slop && along > 0.;
+    }
+    press.frame = frame;
+    ui.data_mut(|d| {
+        if released {
+            d.remove::<SliderPress>(id);
+        } else {
+            d.insert_temp(id, press);
+        }
+    });
+    (press.accepted || released).then_some(SliderPointer {
+        origin: press.origin,
+        pos,
+        started,
+        tap: !press.accepted,
+        released,
+    })
+}
+
+/// A capsule slider. Use `Home` / `End` or the arrow keys along its axis.
 /// A reversed range runs backwards. Equal or non-finite endpoints disable input.
 #[must_use = "add the slider to a Ui"]
 pub struct Slider<'a> {
     value: &'a mut f32,
     range: RangeInclusive<f32>,
     length: Option<f32>,
+    thickness: f32,
+    points: SliderPoints<'a>,
     steps: u16,
     show_points: bool,
     vertical: bool,
@@ -302,6 +482,8 @@ impl<'a> Slider<'a> {
             value,
             range,
             length: None,
+            thickness: 28.,
+            points: SliderPoints::default(),
             steps: 0,
             show_points: false,
             vertical: false,
@@ -321,7 +503,27 @@ impl<'a> Slider<'a> {
         self
     }
 
-    /// Show the discrete stops as dots when there is room for them.
+    /// Set the track diameter, including the round caps. Defaults to 28 points.
+    pub fn thickness(mut self, points: f32) -> Self {
+        if points.is_finite() && points > 0. {
+            self.thickness = points;
+        }
+        self
+    }
+
+    /// Set marks in value units. Continuous pointer edits snap near a mark.
+    pub fn key_points(mut self, values: &'a [f32]) -> Self {
+        self.points.values = Some(values);
+        self
+    }
+
+    /// Magnetic distance as a fraction of the range. The default is 0.02.
+    pub fn magnet_threshold(mut self, distance: f32) -> Self {
+        self.points.threshold = unit(distance);
+        self
+    }
+
+    /// Show custom marks, or discrete stops if no custom marks were supplied.
     pub fn show_key_points(mut self, show: bool) -> Self {
         self.show_points = show;
         self
@@ -402,20 +604,30 @@ impl<'a> Slider<'a> {
 struct Track {
     start: Pos2,
     end: Pos2,
+    radius: f32,
 }
 
 impl Track {
     fn new(rect: Rect, vertical: bool, reverse: bool) -> Self {
-        let caps = rect.shrink(14.0);
+        let radius = rect.size().min_elem() * 0.5;
+        let caps = rect.shrink(radius);
         let (a, b) = if vertical {
             (caps.center_bottom(), caps.center_top())
         } else {
             (caps.left_center(), caps.right_center())
         };
         if reverse {
-            Self { start: b, end: a }
+            Self {
+                start: b,
+                end: a,
+                radius,
+            }
         } else {
-            Self { start: a, end: b }
+            Self {
+                start: a,
+                end: b,
+                radius,
+            }
         }
     }
 
@@ -425,31 +637,27 @@ impl Track {
 
     fn along(&self, point: Pos2) -> f32 {
         let axis = self.end - self.start;
-        (point - self.start).dot(axis) / axis.length_sq()
+        (point - self.start).dot(axis) / axis.length_sq().max(f32::EPSILON)
     }
 
     fn near(&self, point: Pos2, current: f32) -> bool {
-        (self.along(point) - current).abs() * self.start.distance(self.end) <= 14.0 * 1.22
+        (self.along(point) - current).abs() * self.start.distance(self.end) <= self.radius * 1.22
     }
 
-    fn drag(&self, ui: &Ui, response: &Response, current: f32) -> Option<f32> {
-        let pos = response.interact_pointer_pos()?;
-        if response.clicked_by(PointerButton::Primary) {
+    fn drag(
+        &self,
+        ui: &Ui,
+        response: &Response,
+        current: f32,
+        pointer: &SliderPointer,
+    ) -> Option<f32> {
+        let origin = pointer.origin;
+        if pointer.tap {
             // A tap on the knob itself must not move it toward the fingertip.
-            return (!self.near(pos, current)).then(|| self.along(pos));
-        }
-        if !response.dragged_by(PointerButton::Primary)
-            && !response.drag_stopped_by(PointerButton::Primary)
-        {
-            return None;
+            return (!self.near(origin, current)).then(|| self.along(origin));
         }
         let id = response.id.with("slider_grab");
-        if response.drag_started() {
-            let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-            let origin = ui
-                .ctx()
-                .layer_transform_from_global(response.layer_id)
-                .map_or(origin, |transform| transform * origin);
+        if pointer.started {
             let offset = if self.near(origin, current) {
                 self.along(origin) - current
             } else {
@@ -458,7 +666,7 @@ impl Track {
             ui.data_mut(|d| d.insert_temp(id, offset));
         }
         let offset = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or_default();
-        Some(self.along(pos) - offset)
+        Some(self.along(pointer.pos) - offset)
     }
 }
 
@@ -473,11 +681,11 @@ impl Widget for Slider<'_> {
             .length
             .filter(|n| n.is_finite())
             .unwrap_or(default_length)
-            .max(29.0);
+            .max(self.thickness + 1.);
         let size = if self.vertical {
-            vec2(28.0, length)
+            vec2(self.thickness, length)
         } else {
-            vec2(length, 28.0)
+            vec2(length, self.thickness)
         };
         let valid = self.range.start().is_finite()
             && self.range.end().is_finite()
@@ -488,32 +696,42 @@ impl Widget for Slider<'_> {
             Sense::hover()
         };
         let (rect, mut response) = ui.allocate_exact_size(size, sense);
-        let reverse = self.reverse;
+        let reverse = self.reverse ^ (!self.vertical && ui.layout().prefer_right_to_left());
         let track = Track::new(rect, self.vertical, reverse);
         let enabled = response.enabled() && valid;
+        let pointer = slider_pointer(ui, &response, self.vertical);
+        let dragging = pointer.as_ref().is_some_and(|p| !p.tap && !p.released);
         if enabled {
-            if response.clicked_by(PointerButton::Primary)
-                || response.drag_started_by(PointerButton::Primary)
-            {
-                response.request_focus();
-            }
-            let input = track
-                .drag(ui, &response, self.fraction())
-                .or_else(|| self.keyboard(ui, &response, reverse));
-            if let Some(t) = input {
-                let value = self.value_at(t);
-                if *self.value != value {
-                    *self.value = value;
-                    response.mark_changed();
+            let edit = if let Some(pointer) = &pointer {
+                if pointer.started {
+                    response.request_focus();
                 }
+                track
+                    .drag(ui, &response, self.fraction(), pointer)
+                    .map(|t| {
+                        let value = self.value_at(t);
+                        if self.steps == 0 {
+                            self.points
+                                .snap(value, *self.range.start(), *self.range.end())
+                        } else {
+                            value
+                        }
+                    })
+            } else {
+                self.keyboard(ui, &response, reverse)
+                    .map(|t| self.value_at(t))
+            };
+            if let Some(value) = edit
+                && *self.value != value
+            {
+                *self.value = value;
+                response.mark_changed();
             }
         }
         response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*self.value), ""));
         let colors = Palette::of(ui);
-        let scheme = Colors::installed(ui);
         let id = response.id.with("slider_fraction");
         let target = if valid { self.fraction() } else { 0.0 };
-        let dragging = response.dragged_by(PointerButton::Primary);
         let fraction = if dragging {
             snap(ui, id, target);
             target
@@ -524,63 +742,37 @@ impl Widget for Slider<'_> {
         let over_thumb = response
             .hover_pos()
             .is_some_and(|pos| track.near(pos, fraction));
-        let scale = thumb_scale(ui, &response, over_thumb);
-        let (background, fill, thumb) = if enabled {
-            (
-                scheme
-                    .as_ref()
-                    .map_or(colors.track, |c| c.slider_background),
-                colors.primary,
-                colors.on_primary,
-            )
-        } else {
-            (
-                colors.disabled,
-                colors.disabled_primary_slider,
-                colors.disabled_on_primary,
-            )
-        };
+        let scale = spring(
+            ui,
+            response.id.with("thumb_scale"),
+            if enabled && (dragging || over_thumb) {
+                1.127
+            } else {
+                1.
+            },
+        );
+        let (fill, thumb, selected, unselected) =
+            paint_slider_track(ui, &response, rect, enabled, dragging);
         let painter = ui.painter();
-        fill_squircle(painter, rect, 14.0, background);
-        // Miuix adds a 4.4% black overlay behind the selection while dragging.
-        let drag_alpha = if scheme.is_some() && ui.style().animation_time > 0. {
-            let progress = ui.ctx().animate_bool_with_time(
-                response.id.with("slider_track_alpha"),
-                dragging,
-                0.15,
-            );
-            (progress * 0.044 * 255.).round() as u8
-        } else {
-            11 * u8::from(dragging)
-        };
-        if drag_alpha > 0 {
-            fill_squircle(painter, rect, 14.0, Color32::from_black_alpha(drag_alpha));
-        }
         fill_squircle(
             painter,
-            Rect::from_two_pos(track.start, center).expand(14.0),
-            14.0,
+            Rect::from_two_pos(track.start, center).expand(track.radius),
+            track.radius,
             fill,
         );
-        let intervals = u32::from(self.steps) + 1;
-        if self.show_points && self.steps > 0 && (length - 28.0) / intervals as f32 > 8.0 {
-            let (selected, unselected) = if !enabled {
-                (thumb.gamma_multiply(0.6), thumb.gamma_multiply(0.3))
-            } else if let Some(c) = scheme {
-                (c.slider_key_point_foreground, c.slider_key_point)
-            } else {
-                (
-                    colors.on_primary.gamma_multiply(0.48),
-                    colors.foreground_variant.gamma_multiply(0.48),
-                )
-            };
-            for index in 0..=intervals {
-                let t = index as f32 / intervals as f32;
-                let color = if t <= fraction { selected } else { unselected };
-                painter.circle_filled(track.point(t), 28.0 / 7.5, color);
-            }
+        if self.show_points && valid {
+            self.points.ticks(
+                *self.range.start(),
+                *self.range.end(),
+                self.steps,
+                track.start.distance(track.end) * ui.pixels_per_point(),
+                |t| {
+                    let color = if t <= fraction { selected } else { unselected };
+                    painter.circle_filled(track.point(t), self.thickness / 7.5, color);
+                },
+            );
         }
-        painter.circle_filled(center, 14.0 * 0.72 * scale, thumb);
+        painter.circle_filled(center, track.radius * 0.72 * scale, thumb);
         focus(ui, &response, colors.primary);
         if enabled {
             response.on_hover_cursor(CursorIcon::PointingHand)
@@ -588,6 +780,58 @@ impl Widget for Slider<'_> {
             response
         }
     }
+}
+
+pub(crate) fn paint_slider_track(
+    ui: &Ui,
+    response: &Response,
+    rect: Rect,
+    enabled: bool,
+    dragging: bool,
+) -> (Color32, Color32, Color32, Color32) {
+    let colors = Palette::of(ui);
+    let scheme = Colors::installed(ui);
+    let radius = rect.size().min_elem() * 0.5;
+    let (background, fill, thumb) = if enabled {
+        (
+            scheme
+                .as_ref()
+                .map_or(colors.track, |c| c.slider_background),
+            colors.primary,
+            colors.on_primary,
+        )
+    } else {
+        (
+            colors.disabled,
+            colors.disabled_primary_slider,
+            colors.disabled_on_primary,
+        )
+    };
+    let painter = ui.painter();
+    fill_squircle(painter, rect, radius, background);
+    // Miuix adds a 4.4% black overlay behind the selection while dragging.
+    let drag_alpha = if scheme.is_some() && ui.style().animation_time > 0. {
+        let progress =
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("slider_track_alpha"), dragging, 0.15);
+        (progress * 0.044 * 255.).round() as u8
+    } else {
+        11 * u8::from(dragging)
+    };
+    if drag_alpha > 0 {
+        fill_squircle(painter, rect, radius, Color32::from_black_alpha(drag_alpha));
+    }
+    let (selected, unselected) = if !enabled {
+        (thumb.gamma_multiply(0.6), thumb.gamma_multiply(0.3))
+    } else if let Some(c) = scheme {
+        (c.slider_key_point_foreground, c.slider_key_point)
+    } else {
+        (
+            colors.on_primary.gamma_multiply(0.48),
+            colors.foreground_variant.gamma_multiply(0.48),
+        )
+    };
+    (fill, thumb, selected, unselected)
 }
 
 /// A 6-point linear bar or a 30-point ring, with optional indeterminate motion.
@@ -703,6 +947,9 @@ impl Widget for ProgressIndicator {
         response
     }
 }
+
+#[cfg(test)]
+mod slider_tests;
 
 #[cfg(test)]
 mod tests {

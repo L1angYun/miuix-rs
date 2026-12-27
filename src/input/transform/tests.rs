@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use crate::TextField;
+use egui::{CentralPanel, Context, Modifiers, OutputCommand, RawInput, output::OutputEvent};
+
+struct Editor {
+    ctx: Context,
+    text: String,
+    id: Id,
+    read_only: bool,
+    enabled: bool,
+    limit: usize,
+}
+
+impl Editor {
+    fn new(text: &str) -> Self {
+        let mut editor = Self {
+            ctx: Context::default(),
+            id: Id::NULL,
+            text: text.into(),
+            read_only: false,
+            enabled: true,
+            limit: 20,
+        };
+        editor.frame(vec![], false);
+        editor.ctx.memory_mut(|m| m.request_focus(editor.id));
+        editor.frame(vec![], false);
+        editor
+    }
+
+    fn frame(&mut self, events: Vec<Event>, changed: bool) -> Vec<OutputCommand> {
+        let output = self.ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let response = ui.add_enabled(
+                        self.enabled,
+                        TextField::new(&mut self.text)
+                            .max_length_reject(self.limit)
+                            .read_only(self.read_only),
+                    );
+                    self.id = response.id;
+                    assert_eq!(response.changed(), changed, "value {:?}", self.text);
+                });
+            },
+        );
+        assert_eq!(
+            output
+                .platform_output
+                .events
+                .iter()
+                .filter(|e| matches!(e, OutputEvent::ValueChanged(_)))
+                .count(),
+            usize::from(changed)
+        );
+        output.platform_output.commands
+    }
+
+    fn selection(&self) -> CCursorRange {
+        TextEdit::load_state(&self.ctx, self.id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap()
+    }
+
+    fn focused(&self) -> bool {
+        self.ctx.memory(|m| m.has_focus(self.id))
+    }
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        modifiers,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+    }
+}
+
+#[test]
+fn exact_paste_changes_once_and_oversize_paste_changes_nothing() {
+    let mut editor = Editor::new("");
+    editor.frame(vec![Event::Paste("a".repeat(20))], true);
+    assert_eq!(editor.text, "a".repeat(20));
+    editor.frame(vec![key(Key::Backspace, Modifiers::NONE)], true);
+    let cursor = editor.selection();
+    editor.frame(vec![Event::Paste("XY".into())], false);
+    assert_eq!(editor.text, "a".repeat(19));
+    assert_eq!(editor.selection(), cursor);
+    assert!(editor.focused());
+    editor.frame(vec![Event::Text("Z".into())], true);
+    assert_eq!(editor.text, format!("{}Z", "a".repeat(19)));
+}
+
+#[test]
+fn replacement_rejection_preserves_backwards_selection_and_next_edit() {
+    let mut editor = Editor::new("abcdefghijklmnopqrst");
+    editor.frame(vec![key(Key::ArrowLeft, Modifiers::SHIFT)], false);
+    let selected = editor.selection();
+    assert_eq!((selected.primary.index, selected.secondary.index), (19, 20));
+    for insertion in [Event::Text("😀".into()), Event::Paste("XY".into())] {
+        editor.frame(vec![insertion], false);
+        assert_eq!(editor.text, "abcdefghijklmnopqrst");
+        assert_eq!(editor.selection(), selected);
+    }
+    editor.frame(vec![Event::Text("Z".into())], true);
+    assert_eq!(editor.text, "abcdefghijklmnopqrsZ");
+}
+
+#[test]
+fn counts_utf16_units_for_emoji_combining_marks_and_ime_replacements() {
+    let mut editor = Editor::new(&"文".repeat(18));
+    editor.frame(vec![Event::Paste("😀".into())], true);
+    assert_eq!(editor.text.encode_utf16().count(), 20);
+    editor.frame(vec![key(Key::ArrowLeft, Modifiers::SHIFT)], false);
+    let selected = editor.selection();
+    editor.frame(
+        vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Commit("😀a".into())),
+        ],
+        false,
+    );
+    assert_eq!(editor.selection(), selected);
+    editor.frame(vec![Event::Text("e\u{301}".into())], true);
+    assert_eq!(editor.text, format!("{}e\u{301}", "文".repeat(18)));
+}
+
+#[test]
+fn coalesced_selection_and_paste_are_atomic_per_event() {
+    let mut editor = Editor::new(&"x".repeat(20));
+    editor.frame(
+        vec![
+            key(Key::A, Modifiers::COMMAND),
+            Event::Paste("y".repeat(21)),
+        ],
+        false,
+    );
+    assert_eq!(editor.selection().as_sorted_char_range(), 0..20);
+    editor.frame(
+        vec![
+            Event::Text("文".repeat(19)),
+            Event::Paste("😀".into()),
+            Event::Text("z".into()),
+        ],
+        true,
+    );
+    assert_eq!(editor.text, format!("{}z", "文".repeat(19)));
+    editor.frame(
+        vec![
+            key(Key::Backspace, Modifiers::NONE),
+            Event::Text("A".into()),
+        ],
+        true,
+    );
+    assert!(editor.text.ends_with('A'));
+}
+
+#[test]
+fn read_only_can_select_and_copy_but_cannot_edit_or_cut() {
+    let mut editor = Editor::new("Select me");
+    editor.read_only = true;
+    editor.frame(vec![key(Key::A, Modifiers::COMMAND)], false);
+    let selected = editor.selection();
+    assert_eq!(selected.as_sorted_char_range(), 0..9);
+    for event in [Event::Copy, Event::Cut] {
+        let commands = editor.frame(vec![event], false);
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, OutputCommand::CopyText(s) if s == "Select me"))
+        );
+    }
+    editor.frame(
+        vec![
+            Event::Text("x".into()),
+            Event::Paste("paste".into()),
+            key(Key::Delete, Modifiers::NONE),
+            key(Key::Backspace, Modifiers::NONE),
+            Event::Ime(ImeEvent::Preedit("拼音".into())),
+        ],
+        false,
+    );
+    assert_eq!(editor.text, "Select me");
+    assert_eq!(editor.selection(), selected);
+    assert!(editor.focused());
+}
+
+#[test]
+fn zero_limit_external_values_done_and_disable_are_independent() {
+    let mut editor = Editor::new("set externally");
+    editor.limit = 0;
+    editor.frame(vec![Event::Paste("a".into())], false);
+    assert_eq!(editor.text, "set externally");
+    editor.frame(vec![key(Key::Enter, Modifiers::NONE)], false);
+    assert!(!editor.focused());
+    editor.ctx.memory_mut(|m| m.request_focus(editor.id));
+    editor.enabled = false;
+    editor.frame(vec![Event::Text("x".into())], false);
+    assert!(!editor.focused());
+    assert_eq!(editor.text, "set externally");
+}
+
+#[test]
+fn populated_label_floats_above_the_value_while_a_hint_disappears() {
+    let ctx = Context::default();
+    let mut first = String::from("hello");
+    let mut second = String::from("world");
+    let out = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            ui.add(TextField::new(&mut first).label("Name").width(250.));
+            ui.add(TextField::new(&mut second).hint("Hint").width(250.));
+        });
+    });
+    let bounds = |s: &str| {
+        out.shapes.iter().find_map(|item| {
+            if let egui::Shape::Text(t) = &item.shape
+                && t.galley.text() == s
+            {
+                return Some(item.shape.visual_bounding_rect());
+            }
+            None
+        })
+    };
+    assert!(bounds("Hint").is_none());
+    assert!(bounds("Name").unwrap().bottom() <= bounds("hello").unwrap().top());
+    assert!(bounds("world").is_some());
+}

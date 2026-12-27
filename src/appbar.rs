@@ -22,6 +22,7 @@ pub struct TopAppBar<'a> {
     subtitle: &'a str,
     fraction: f32,
     small: bool,
+    backdrop: Option<egui::TextureId>,
 }
 
 impl<'a> TopAppBar<'a> {
@@ -33,6 +34,7 @@ impl<'a> TopAppBar<'a> {
             subtitle: "",
             fraction: 0.0,
             small: false,
+            backdrop: None,
         }
     }
 
@@ -55,6 +57,12 @@ impl<'a> TopAppBar<'a> {
         } else {
             fraction.clamp(0.0, 1.0)
         };
+        self
+    }
+
+    /// Use a host-supplied screen-space blur with the example's 80% surface tint.
+    pub fn backdrop_texture(mut self, texture: egui::TextureId) -> Self {
+        self.backdrop = Some(texture);
         self
     }
 
@@ -94,7 +102,18 @@ impl<'a> TopAppBar<'a> {
         let (bar, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), self.title));
-        ui.painter().rect_filled(bar, 0.0, palette.background);
+        if let Some(texture) = self.backdrop {
+            let uv = egui::emath::RectTransform::from_to(
+                ui.ctx().screen_rect(),
+                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+            )
+            .transform_rect(bar);
+            ui.painter().image(texture, bar, uv, Color32::WHITE);
+            ui.painter()
+                .rect_filled(bar, 0., crate::Colors::of(ui).surface.gamma_multiply(0.8));
+        } else {
+            ui.painter().rect_filled(bar, 0.0, palette.background);
+        }
 
         let padding = ICON_PADDING.min(width / 6.0);
         let mut row =

@@ -32,7 +32,7 @@ fn margin(v: Vec2) -> Margin {
     Margin::symmetric(v.x.round().max(0.) as i8, v.y.round().max(0.) as i8)
 }
 
-fn shadow(rect: Rect, radius: f32, blur: f32, alpha: u8) -> Shape {
+pub(crate) fn shadow(rect: Rect, radius: f32, blur: f32, alpha: u8) -> Shape {
     egui::epaint::Shadow {
         blur: blur.round() as u8,
         color: Color32::from_black_alpha(alpha),
@@ -150,8 +150,11 @@ impl Surface {
     ) -> InnerResponse<R> {
         let p = Palette::of(ui);
         let interactive = self.clickable || self.feedback != PressFeedbackType::None;
-        let sense = if interactive || toolbar {
+        let sense = if interactive {
             Sense::click()
+        } else if toolbar {
+            // Consume taps on the background without adding an empty tab stop.
+            Sense::click() - Sense::focusable_noninteractive()
         } else {
             Sense::hover()
         };
@@ -219,9 +222,7 @@ impl Surface {
         ui.painter().set(base, Shape::Vec(layers));
         if let Some(mut stroke) = self.border {
             let density = ui.pixels_per_point();
-            if !toolbar {
-                stroke.width = (stroke.width * density).ceil().max(1.) / density;
-            }
+            stroke.width = (stroke.width * density).ceil().max(1.) / density;
             if stroke.width * 2. >= rect.width().min(rect.height()) {
                 ui.painter()
                     .add(squircle_shape(rect, self.radius, stroke.color));
@@ -257,17 +258,15 @@ impl Default for FloatingToolbar {
 }
 
 impl FloatingToolbar {
-    /// Includes the sample app's 8-point action padding and spacing.
+    /// Apply the default 12 × 8 outer padding. Inner padding and spacing are
+    /// owned by the caller, as in the original toolbar's content slot.
     pub fn new() -> Self {
         Self {
-            surface: Surface::new()
-                .corner_radius(50.)
-                .shadow_elevation(4.)
-                .padding(Vec2::splat(8.)),
+            surface: Surface::new().corner_radius(50.).shadow_elevation(4.),
             outside: vec2(12., 8.),
             divider: false,
             vertical: false,
-            spacing: 8.,
+            spacing: 0.,
         }
     }
 
@@ -307,6 +306,8 @@ impl FloatingToolbar {
         self
     }
 
+    /// Reserve a 0.75-point divider around the toolbar, rounded per side
+    /// to physical pixels like Compose layout padding.
     pub fn show_divider(mut self, show: bool) -> Self {
         self.divider = show;
         self
@@ -316,14 +317,11 @@ impl FloatingToolbar {
         let p = Palette::of(ui);
         self.surface.color.get_or_insert(p.surface_container);
         self.surface.content_color = Some(p.on_surface_container);
-        if self.divider {
-            self.surface.border = Some(Stroke::new(0.75_f32, p.divider));
-        }
         Frame::NONE
             .inner_margin(margin(self.outside))
             .show(ui, |ui| {
-                self.surface
-                    .paint(ui, true, |ui| {
+                let body = |ui: &mut Ui| {
+                    self.surface.paint(ui, true, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::splat(self.spacing);
                         if self.vertical {
                             ui.vertical(content).inner
@@ -331,7 +329,23 @@ impl FloatingToolbar {
                             ui.horizontal(content).inner
                         }
                     })
-                    .inner
+                };
+                if !self.divider {
+                    return body(ui).inner;
+                }
+                // The divider is the outer background. The shadow belongs
+                // to the smaller surface inside it and must follow it in paint order.
+                let ppp = ui.pixels_per_point();
+                let inset = (0.75 * ppp).round() / ppp;
+                let base = ui.painter().add(Shape::Noop);
+                let bounds = ui.available_rect_before_wrap().shrink(inset);
+                let mut inner = ui.new_child(UiBuilder::new().max_rect(bounds));
+                let result = body(&mut inner);
+                let outer = result.response.rect.expand(inset);
+                ui.advance_cursor_after_rect(outer);
+                ui.painter()
+                    .set(base, squircle_shape(outer, self.surface.radius, p.divider));
+                result.inner
             })
     }
 
@@ -620,6 +634,48 @@ mod tests {
     }
 
     #[test]
+    fn toolbar_reserves_outer_padding_and_a_pixel_rounded_divider_around_the_hit_rect() {
+        for ppp in [1., 1.75, 2., 3.] {
+            let ctx = Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().interact_size.y = 18.;
+                        for vertical in [false, true] {
+                            for divider in [false, true] {
+                                let bar = FloatingToolbar::new()
+                                    .vertical(vertical)
+                                    .show_divider(divider)
+                                    .show(ui, |ui| {
+                                        ui.add(crate::IconButton::symbol(
+                                            crate::Symbol::Edit,
+                                            "Edit",
+                                        ))
+                                    });
+                                let hit = bar.inner.interact_rect;
+                                assert_eq!(hit.size(), Vec2::splat(40.));
+                                let inset = if divider {
+                                    (0.75 * ppp).round() / ppp
+                                } else {
+                                    0.
+                                };
+                                let perimeter = vec2(12., 8.) + Vec2::splat(inset);
+                                assert!(
+                                    (hit.min - bar.response.rect.min - perimeter).length() < 0.03
+                                );
+                                assert!(
+                                    (bar.response.rect.max - hit.max - perimeter).length() < 0.03
+                                );
+                            }
+                        }
+                    });
+            });
+        }
+    }
+
+    #[test]
     fn toolbar_direction_and_surface_color_are_local() {
         let ctx = Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -644,9 +700,9 @@ mod tests {
                     assert_eq!(
                         delta,
                         if vertical {
-                            vec2(0., 40.)
+                            vec2(0., 32.)
                         } else {
-                            vec2(40., 0.)
+                            vec2(32., 0.)
                         }
                     );
                 }

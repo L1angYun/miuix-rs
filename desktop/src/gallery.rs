@@ -139,6 +139,17 @@ fn fonts(ctx: &Context) {
                     .insert(miuix::typography::control_family(), regular);
             }
         }
+        if path.ends_with("MiSans-Medium.ttf")
+            && std::env::var_os("MIUIX_FONT").is_none()
+            && let Ok(bytes) = std::fs::read(path.with_file_name("MiSans-Semibold.ttf"))
+        {
+            fonts
+                .font_data
+                .insert("MiSans-Semibold".into(), FontData::from_owned(bytes).into());
+            let mut stack = text.clone();
+            stack.insert(0, "MiSans-Semibold".into());
+            fonts.families.insert(FontWeight::Semibold.family(), stack);
+        }
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Bold.ttf") {
             fonts
                 .font_data

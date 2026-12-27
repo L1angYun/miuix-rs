@@ -55,6 +55,42 @@ impl<'a> Badges<'a> {
             Vec2::splat(6.)
         }
     }
+
+    // GlassBarItemContent uses BadgedBox without the docked bar's
+    // badgeBounds rulers. Anchor the measured badge to the icon itself,
+    // independently of the slot and of any clipping by the parent.
+    fn paint(ui: &Ui, badge: Badge<'_>, icon: Rect, scale: f32, opacity: f32) {
+        use egui::emath::GuiRounding;
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(opacity);
+        let colors = crate::Colors::of(ui);
+        let ppp = ui.pixels_per_point();
+        let style = crate::typography::TextStyle::new(11. * scale).line_height(16. / 11.);
+        let label = badge.text().map(|text| {
+            let mut job = style.layout_job(ui, text, colors.on_error, f32::INFINITY);
+            job.break_on_newline = false;
+            painter.layout_job(job)
+        });
+        let min = if label.is_some() { 16. } else { 6. };
+        let mut size = Vec2::splat(min).round_to_pixels(ppp);
+        if let Some(galley) = &label {
+            let pad = 4.0_f32.round_to_pixels(ppp);
+            size = size.max(galley.size().round_to_pixels(ppp) + vec2(2. * pad, 0.));
+        }
+        let overlap = Self::overlap(min).round_to_pixels(ppp);
+        let left = if ui.layout().prefer_right_to_left() {
+            icon.left() + overlap.x - size.x
+        } else {
+            icon.right() - overlap.x
+        };
+        let rect = Rect::from_min_size(pos2(left, icon.top() + overlap.y - size.y), size);
+        fill_squircle(&painter, rect, size.y * 0.5, colors.error);
+        if let Some(label) = label {
+            let at =
+                rect.center() - label.rect.center().to_vec2() + style.galley_offset(ui, &label);
+            painter.galley(at, label, colors.on_error);
+        }
+    }
 }
 
 /// Equal-width destinations with an animated indicator. Dragging previews the
@@ -197,9 +233,12 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
-    /// System text scale, independent of egui's global zoom.
+    /// System text scale, independent of egui's global zoom. Badge labels
+    /// scale continuously, while captions use the large style from 1.6.
     pub fn font_scale(mut self, scale: f32) -> Self {
-        self.font_scale = scale;
+        if scale.is_finite() && scale > 0. {
+            self.font_scale = scale;
+        }
         self
     }
 
@@ -517,6 +556,7 @@ struct Gesture {
     current: usize,
     pressed: usize,
     following: bool,
+    long_touch: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +649,8 @@ struct Motion {
     scale: Spring,
     fill: Spring,
     gesture: Option<Gesture>,
+    armed: Option<(usize, Key)>,
+    focus_target: Option<usize>,
     frame: u64,
 }
 
@@ -621,6 +663,8 @@ impl Motion {
             scale: Spring::at(1.),
             fill: Spring::default(),
             gesture: None,
+            armed: None,
+            focus_target: None,
             frame: u64::MAX,
         }
     }
@@ -654,6 +698,7 @@ impl Motion {
             current,
             pressed: current,
             following: false,
+            long_touch: false,
         });
     }
 
@@ -688,6 +733,77 @@ impl Motion {
             drag.slot,
             layout.count,
         ))
+    }
+
+    // egui synthesizes a click on every key-down, including OS repeats.
+    // A tab owns its original key until key-up, cancellation or focus loss.
+    fn keyboard(&mut self, ui: &Ui, items: &[Response]) -> Option<usize> {
+        let Some(index) = items
+            .iter()
+            .position(|item| item.enabled() && item.has_focus())
+        else {
+            self.armed = None;
+            return None;
+        };
+        self.armed = self.armed.filter(|(owner, _)| *owner == index);
+        let rtl = ui.layout().prefer_right_to_left();
+        let mut focus = index;
+        let mut arrow = false;
+        let mut activate = None;
+        ui.input(|input| {
+            for event in &input.events {
+                let egui::Event::Key {
+                    key,
+                    pressed,
+                    repeat,
+                    ..
+                } = *event
+                else {
+                    continue;
+                };
+                if matches!(key, Key::Enter | Key::Space) {
+                    if pressed && !repeat && self.armed.is_none() {
+                        self.armed = Some((focus, key));
+                    } else if !pressed && self.armed == Some((focus, key)) {
+                        self.armed = None;
+                        activate = Some(focus);
+                    }
+                } else if pressed {
+                    let next = match key {
+                        Key::Home => 0,
+                        Key::End => items.len() - 1,
+                        Key::ArrowLeft | Key::ArrowRight => {
+                            arrow = true;
+                            if (key == Key::ArrowLeft) != rtl {
+                                focus.saturating_sub(1)
+                            } else {
+                                (focus + 1).min(items.len() - 1)
+                            }
+                        }
+                        _ => continue,
+                    };
+                    if next != focus {
+                        self.armed = None;
+                        focus = next;
+                    }
+                }
+            }
+        });
+        if focus != index {
+            if arrow {
+                // egui also moves focus at the end of this pass, after
+                // widget_info. Defer our focus change to the repaint so
+                // that it neither skips a slot nor loses the focus event.
+                ui.ctx().request_discard("Resolve glass navigation focus");
+                if ui.ctx().will_discard() {
+                    items[index].surrender_focus();
+                    self.focus_target = Some(focus);
+                }
+            } else {
+                items[focus].request_focus();
+            }
+        }
+        activate
     }
 
     fn animate(&mut self, ui: &Ui) {
@@ -741,11 +857,7 @@ impl Widget for GlassNavigationBar<'_> {
 }
 
 impl GlassNavigationBar<'_> {
-    pub(crate) fn render(
-        mut self,
-        ui: &mut Ui,
-        mut action: Option<&mut Option<usize>>,
-    ) -> Response {
+    pub(crate) fn render(mut self, ui: &mut Ui, action: Option<&mut Option<usize>>) -> Response {
         let actions = action.is_some();
         let n = self.labels.len();
         if n == 0 {
@@ -820,16 +932,18 @@ impl GlassNavigationBar<'_> {
             // layout pass in the same frame still belongs to the same gesture.
             .filter(|motion| frame.wrapping_sub(motion.frame) <= 1)
             .unwrap_or_else(|| Motion::new(at_slot(active, slot)));
-        let (release, cancel, key_down, key_up) = ui.input(|i| {
+        let (release, cancel, key_down) = ui.input(|i| {
             (
                 i.pointer.primary_released(),
                 !i.focused
                     || i.key_pressed(Key::Escape)
                     || (i.pointer.primary_down() && !i.pointer.has_pointer()),
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
-                i.key_released(Key::Enter) || i.key_released(Key::Space),
             )
         });
+        let cancel =
+            cancel || !ui.is_enabled() || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
+        let first_pass = state.frame != frame;
         let mut items = Vec::with_capacity(n);
         let mut capture = false;
         let mut select = None;
@@ -845,7 +959,7 @@ impl GlassNavigationBar<'_> {
             if !actions && column + 1 == n {
                 cell.max.x = bar.right();
             }
-            let item = ui.interact(
+            let mut item = ui.interact(
                 cell,
                 id.with(i),
                 if actions {
@@ -854,30 +968,40 @@ impl GlassNavigationBar<'_> {
                     Sense::click_and_drag()
                 },
             );
-            if let Some(fired) = action.as_deref_mut() {
-                if !cancel && item.enabled() && item.clicked() {
-                    *fired = Some(i);
-                }
-                items.push(item);
-                continue;
-            }
+            use egui::response::Flags;
             capture |= item.is_pointer_button_down_on();
-            // Pointer activation is handled below, including quick taps.
-            // Defer egui's synthetic key click until key-up, as in Compose.
-            let activate = item.clicked() && !key_down && !release;
-            if !cancel && item.enabled() && (activate || (item.has_focus() && key_up)) {
+            if !actions
+                && item.long_touched()
+                && let Some(drag) = &mut state.gesture
+            {
+                // egui clears pointer capture for a touch context menu. The
+                // navigation gesture instead owns this contact through up.
+                drag.long_touch = drag.contact.is_some();
+                item.flags.remove(Flags::LONG_TOUCHED);
+            }
+            if key_down || cancel {
+                item.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
+            }
+            // Preserve accessibility activations. Pointer selection below
+            // uses the release slot, which can differ from the hit at down.
+            if !cancel && item.enabled() && item.clicked() && (actions || !release) {
                 select = Some(i);
             }
             items.push(item);
         }
-        if actions
-            || !ui.is_enabled()
-            || cancel
-            || (!capture && !release)
-            || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
-        {
+        let pending = state.focus_target.take();
+        if cancel {
+            state.armed = None;
+        } else if first_pass {
+            select = state.keyboard(ui, &items).or(select);
+        } else if let Some(target) = pending {
+            items[target].request_focus();
+        }
+        capture |= state.gesture.is_some_and(|g| g.long_touch)
+            && ui.input(|i| i.pointer.primary_down() && i.any_touches());
+        if actions || cancel || (!capture && !release) {
             state.gesture = None;
-        } else if state.frame != frame {
+        } else if first_pass {
             let layout = DragLayout {
                 edge: if rtl { bar.right() } else { bar.left() },
                 sign: if rtl { -1. } else { 1. },
@@ -924,8 +1048,10 @@ impl GlassNavigationBar<'_> {
                 }
             }
         }
-        if let Some(index) = select
-            && state.frame != frame
+        if let Some(fired) = action {
+            *fired = select;
+        } else if let Some(index) = select
+            && first_pass
         {
             active = index;
             if *self.selected != active {
@@ -976,7 +1102,16 @@ impl GlassNavigationBar<'_> {
         } else {
             0.
         };
-        for (i, (item, caption)) in items.into_iter().zip(captions).enumerate() {
+        for (i, (mut item, caption)) in items.into_iter().zip(captions).enumerate() {
+            use egui::response::Flags;
+            // Match the public response and accessibility events to the
+            // actual activation, including a drag or a cancelled tap.
+            if select != Some(i) {
+                item.flags
+                    .remove(Flags::CLICKED | Flags::FAKE_PRIMARY_CLICKED);
+            } else if !item.clicked() {
+                item.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+            }
             let selected = !actions && i == active;
             item.widget_info(|| {
                 if actions {
@@ -1069,16 +1204,7 @@ impl GlassNavigationBar<'_> {
             {
                 // BadgedBox is inside the pressed graphics layer. Its own
                 // error color is independent of the animated icon tint.
-                let opacity = ui.opacity();
-                ui.multiply_opacity(press_alpha);
-                if rtl {
-                    let size = badge.size(ui);
-                    let origin = icon.left_top() + Badges::overlap(size.x) - size;
-                    badge.paint(ui, Rect::from_min_size(origin, size));
-                } else {
-                    badge.paint_on(ui, icon);
-                }
-                ui.set_opacity(opacity);
+                Badges::paint(ui, badge, icon, self.font_scale, press_alpha);
             }
             if let Some(g) = caption {
                 let center = pos2(

@@ -156,6 +156,7 @@ impl IconMenu<'_, false> {
             self.collapse,
             self.max_height,
             self.window,
+            true,
         );
         if activated.is_some() {
             response.mark_changed();

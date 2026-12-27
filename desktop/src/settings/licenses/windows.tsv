@@ -1,0 +1,303 @@
+normal	ab_glyph	0.2.33	Apache-2.0
+normal	ab_glyph_rasterizer	0.1.10	Apache-2.0
+normal	ahash	0.8.17	MIT OR Apache-2.0
+normal	arboard	3.7.0	MIT OR Apache-2.0
+normal	arrayvec	0.7.9	MIT OR Apache-2.0
+normal	ash	0.38.0+1.3.281	MIT OR Apache-2.0
+normal	bit-set	0.8.0	Apache-2.0 OR MIT
+normal	bit-vec	0.8.0	Apache-2.0 OR MIT
+normal	bitflags	1.3.2	MIT/Apache-2.0
+normal	bytemuck	1.25.2	Zlib OR Apache-2.0 OR MIT
+normal	byteorder-lite	0.1.0	Unlicense OR MIT
+normal	clipboard-win	5.5.1	BSL-1.0
+normal	codespan-reporting	0.12.0	Apache-2.0
+normal	cookie	0.18.4	MIT OR Apache-2.0
+normal	crossbeam-channel	0.5.17	MIT OR Apache-2.0
+normal	crossbeam-utils	0.8.23	MIT OR Apache-2.0
+normal	dpi	0.1.2	Apache-2.0 AND MIT
+normal	ecolor	0.32.3	MIT OR Apache-2.0
+normal	egui	0.32.3	MIT OR Apache-2.0
+normal	egui-wgpu	0.32.3	MIT OR Apache-2.0
+normal	emath	0.32.3	MIT OR Apache-2.0
+normal	epaint	0.32.3	MIT OR Apache-2.0
+normal	epaint_default_fonts	0.32.3	(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
+normal	error-code	3.4.0	BSL-1.0
+normal	foldhash	0.1.5	Zlib
+normal	getrandom	0.3.4	MIT OR Apache-2.0
+normal	glow	0.16.0	MIT OR Apache-2.0 OR Zlib
+normal	glutin_wgl_sys	0.6.1	Apache-2.0
+normal	gpu-alloc	0.6.2	MIT OR Apache-2.0
+normal	gpu-alloc-types	0.3.1	MIT OR Apache-2.0
+normal	gpu-allocator	0.27.0	MIT OR Apache-2.0
+normal	gpu-descriptor	0.3.2	MIT OR Apache-2.0
+normal	gpu-descriptor-types	0.2.0	MIT OR Apache-2.0
+normal	half	2.7.1	MIT OR Apache-2.0
+normal	hashbrown	0.15.5	MIT OR Apache-2.0
+normal	hexf-parse	0.2.1	CC0-1.0
+normal	image-webp	0.2.5	MIT OR Apache-2.0
+normal	keyboard-types	0.8.3	MIT OR Apache-2.0
+normal	khronos-egl	6.0.0	MIT/Apache-2.0
+normal	libloading	0.8.9	ISC
+normal	libm	0.2.16	MIT
+normal	material-colors	0.5.0	MIT OR Apache-2.0
+normal	mime	0.3.18	MIT OR Apache-2.0
+normal	muda	0.22.3	Apache-2.0 OR MIT
+normal	naga	25.0.1	MIT OR Apache-2.0
+normal	nohash-hasher	0.2.0	Apache-2.0 OR MIT
+normal	num-traits	0.2.19	MIT OR Apache-2.0
+normal	once_cell	1.21.4	MIT OR Apache-2.0
+normal	open	5.4.5	MIT
+normal	ordered-float	4.6.0	MIT
+normal	owned_ttf_parser	0.25.3	Apache-2.0
+normal	pin-project-lite	0.2.19	Apache-2.0 OR MIT
+normal	png	0.17.16	MIT OR Apache-2.0
+normal	pollster	0.4.0	Apache-2.0/MIT
+normal	presser	0.3.1	MIT OR Apache-2.0
+normal	profiling	1.0.18	MIT OR Apache-2.0
+normal	quick-error	2.0.1	MIT/Apache-2.0
+normal	range-alloc	0.1.5	MIT OR Apache-2.0
+normal	raw-window-handle	0.6.2	MIT OR Apache-2.0 OR Zlib
+normal	renderdoc-sys	1.1.0	MIT OR Apache-2.0
+normal	rustc-hash	1.1.0	Apache-2.0/MIT
+normal	serialize-to-javascript	0.1.2	MIT OR Apache-2.0
+normal	spirv	0.3.0+sdk-1.3.268.0	Apache-2.0
+normal	static_assertions	1.1.0	MIT OR Apache-2.0
+normal	strum	0.26.3	MIT
+normal	tao	0.38.0	Apache-2.0
+normal	tauri	2.13.1	Apache-2.0 OR MIT
+normal	tauri-runtime	2.13.1	Apache-2.0 OR MIT
+normal	tauri-runtime-wry	2.14.0	Apache-2.0 OR MIT
+normal	termcolor	1.4.1	Unlicense OR MIT
+normal	thiserror	1.0.69	MIT OR Apache-2.0
+normal	tokio	1.55.0	MIT
+normal	ttf-parser	0.25.1	MIT OR Apache-2.0
+normal	type-map	0.5.1	MIT/Apache-2.0
+normal	unicode-segmentation	1.14.0	MIT OR Apache-2.0
+normal	unicode-width	0.2.3	MIT OR Apache-2.0
+normal	webview2-com	0.39.1	MIT
+normal	webview2-com-sys	0.39.1	MIT
+normal	wgpu	25.0.2	MIT OR Apache-2.0
+normal	wgpu-core	25.0.2	MIT OR Apache-2.0
+normal	wgpu-core-deps-windows-linux-android	25.0.0	MIT OR Apache-2.0
+normal	wgpu-hal	25.0.2	MIT OR Apache-2.0
+normal	wgpu-types	25.0.0	MIT OR Apache-2.0
+normal	window-vibrancy	0.8.1	Apache-2.0 OR MIT
+normal	windows	0.58.0	MIT OR Apache-2.0
+normal	windows	0.62.2	MIT OR Apache-2.0
+normal	windows-collections	0.3.2	MIT OR Apache-2.0
+normal	windows-core	0.58.0	MIT OR Apache-2.0
+normal	windows-core	0.62.2	MIT OR Apache-2.0
+normal	windows-future	0.3.2	MIT OR Apache-2.0
+normal	windows-numerics	0.3.1	MIT OR Apache-2.0
+normal	windows-result	0.2.0	MIT OR Apache-2.0
+normal	windows-result	0.4.1	MIT OR Apache-2.0
+normal	windows-strings	0.1.0	MIT OR Apache-2.0
+normal	windows-strings	0.5.1	MIT OR Apache-2.0
+normal	windows-targets	0.52.6	MIT OR Apache-2.0
+normal	windows-threading	0.2.1	MIT OR Apache-2.0
+normal	windows-version	0.1.7	MIT OR Apache-2.0
+normal	windows_x86_64_msvc	0.52.6	MIT OR Apache-2.0
+normal	wry	0.58.2	Apache-2.0 OR MIT
+normal	zerocopy	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT
+both	adler2	2.0.1	0BSD OR MIT OR Apache-2.0
+both	aho-corasick	1.1.5	Unlicense OR MIT
+both	alloc-no-stdlib	3.0.0	BSD-3-Clause
+both	alloc-stdlib	0.3.0	BSD-3-Clause
+both	anyhow	1.0.105	MIT OR Apache-2.0
+both	base64	0.23.1	MIT OR Apache-2.0
+both	bitflags	2.13.2	MIT OR Apache-2.0
+both	brotli	9.1.6	BSD-3-Clause AND MIT
+both	brotli-decompressor	6.4.2	BSD-3-Clause/MIT
+both	bytes	1.12.2	MIT
+both	cfb	0.14.0	MIT
+both	cfg-if	1.0.5	MIT OR Apache-2.0
+both	crc32fast	1.5.6	MIT OR Apache-2.0
+both	ctor	1.0.15	Apache-2.0 OR MIT
+both	deranged	0.5.9	MIT OR Apache-2.0
+both	dirs	7.0.0	MIT OR Apache-2.0
+both	dirs-sys	0.5.0	MIT OR Apache-2.0
+both	dunce	1.0.5	CC0-1.0 OR MIT-0 OR Apache-2.0
+both	equivalent	1.0.3	Apache-2.0 OR MIT
+both	erased-serde	0.4.12	MIT OR Apache-2.0
+both	fdeflate	0.3.7	MIT OR Apache-2.0
+both	flate2	1.1.11	MIT OR Apache-2.0
+both	fnv	1.0.7	Apache-2.0 / MIT
+both	form_urlencoded	1.2.3	MIT OR Apache-2.0
+both	glob	0.3.4	MIT OR Apache-2.0
+both	hashbrown	0.17.2	MIT OR Apache-2.0
+both	http	1.6.0	MIT OR Apache-2.0
+both	icu_collections	2.4.0	Unicode-3.0
+both	icu_locale_core	2.4.0	Unicode-3.0
+both	icu_normalizer	2.4.0	Unicode-3.0
+both	icu_normalizer_data	2.4.0	Unicode-3.0
+both	icu_properties	2.4.0	Unicode-3.0
+both	icu_properties_data	2.4.0	Unicode-3.0
+both	icu_provider	2.4.0	Unicode-3.0
+both	idna	1.1.0	MIT OR Apache-2.0
+both	idna_adapter	1.2.2	Apache-2.0 OR MIT
+both	indexmap	2.15.0	Apache-2.0 OR MIT
+both	infer	0.22.0	MIT
+both	itoa	1.0.19	MIT OR Apache-2.0
+both	json-patch	5.0.0	MIT/Apache-2.0
+both	jsonptr	0.8.2	MIT OR Apache-2.0
+both	libc	0.2.192	MIT OR Apache-2.0
+both	litemap	0.8.3	Unicode-3.0
+both	lock_api	0.4.14	MIT OR Apache-2.0
+both	log	0.4.35	MIT OR Apache-2.0
+both	memchr	2.8.4	Unlicense OR MIT
+both	miniz_oxide	0.8.9	MIT OR Zlib OR Apache-2.0
+both	miniz_oxide	0.9.1	MIT OR Zlib OR Apache-2.0
+both	num-conv	0.2.2	MIT OR Apache-2.0
+both	option-ext	0.2.0	MPL-2.0
+both	parking_lot	0.12.5	MIT OR Apache-2.0
+both	parking_lot_core	0.9.12	MIT OR Apache-2.0
+both	percent-encoding	2.3.2	MIT OR Apache-2.0
+both	phf	0.14.0	MIT
+both	phf_shared	0.14.0	MIT
+both	plist	1.11.0	MIT
+both	potential_utf	0.1.6	Unicode-3.0
+both	powerfmt	0.2.1	MIT OR Apache-2.0
+both	quick-xml	0.42.0	MIT
+both	regex	1.13.2	MIT OR Apache-2.0
+both	regex-automata	0.4.19	MIT OR Apache-2.0
+both	regex-syntax	0.8.12	MIT OR Apache-2.0
+both	rustc-hash	2.1.5	Apache-2.0 OR MIT
+both	same-file	1.0.6	Unlicense/MIT
+both	scopeguard	1.2.0	MIT OR Apache-2.0
+both	semver	1.0.28	MIT OR Apache-2.0
+both	serde	1.0.230	MIT OR Apache-2.0
+both	serde-untagged	0.1.9	MIT OR Apache-2.0
+both	serde_core	1.0.230	MIT OR Apache-2.0
+both	serde_json	1.0.157	MIT OR Apache-2.0
+both	serde_spanned	1.1.3	MIT OR Apache-2.0
+both	serde_with	3.25.0	MIT OR Apache-2.0
+both	simd-adler32	0.3.10	MIT
+both	siphasher	1.0.6	MIT OR Apache-2.0
+both	smallvec	1.16.7	MIT OR Apache-2.0
+both	stable_deref_trait	1.2.1	MIT OR Apache-2.0
+both	tauri-utils	2.11.1	Apache-2.0 OR MIT
+both	thiserror	2.0.24	MIT OR Apache-2.0
+both	time	0.3.55	MIT OR Apache-2.0
+both	time-core	0.1.9	MIT OR Apache-2.0
+both	tinystr	0.8.5	Unicode-3.0
+both	toml	1.2.3+spec-1.1.0	MIT OR Apache-2.0
+both	toml_datetime	1.1.3+spec-1.1.0	MIT OR Apache-2.0
+both	toml_parser	1.1.7+spec-1.1.0	MIT OR Apache-2.0
+both	toml_writer	1.2.0+spec-1.1.0	MIT OR Apache-2.0
+both	typeid	1.0.3	MIT OR Apache-2.0
+both	unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0
+both	url	2.5.9	MIT OR Apache-2.0
+both	urlpattern	0.6.0	MIT
+both	utf8_iter	1.1.0	Apache-2.0 OR MIT
+both	utf_types	1.0.0	Apache-2.0 OR MIT
+both	uuid	1.30.0	Apache-2.0 OR MIT
+both	walkdir	2.5.1	Unlicense/MIT
+both	web-time	1.1.0	MIT OR Apache-2.0
+both	winapi-util	0.1.11	Unlicense OR MIT
+both	windows-link	0.101.0	MIT OR Apache-2.0
+both	windows-link	0.2.1	MIT OR Apache-2.0
+both	windows-sys	0.101.0	MIT OR Apache-2.0
+both	windows-sys	0.61.2	MIT OR Apache-2.0
+both	winnow	1.0.5	MIT
+both	writeable	0.6.4	Unicode-3.0
+both	yoke	0.8.4	Unicode-3.0
+both	zerofrom	0.1.8	Unicode-3.0
+both	zerotrie	0.2.5	Unicode-3.0
+both	zerovec	0.11.9	Unicode-3.0
+both	zmij	1.0.23	MIT
+build	autocfg	1.5.2	Apache-2.0 OR MIT
+build	bit-set	0.11.1	Apache-2.0 OR MIT
+build	bit-vec	0.10.2	Apache-2.0 OR MIT
+build	block-buffer	0.12.3	MIT OR Apache-2.0
+build	bytemuck_derive	1.12.1	Zlib OR Apache-2.0 OR MIT
+build	byteorder	1.5.1	Unlicense OR MIT
+build	camino	1.2.6	MIT OR Apache-2.0
+build	cargo-platform	0.3.5	MIT OR Apache-2.0
+build	cargo_metadata	0.23.1	MIT
+build	cargo_toml	1.0.1	Apache-2.0 OR MIT
+build	cc	1.16.0	MIT OR Apache-2.0
+build	cfg_aliases	0.2.2	MIT
+build	const-oid	0.10.3	Apache-2.0 OR MIT
+build	cpufeatures	0.3.2	MIT OR Apache-2.0
+build	crypto-common	0.2.2	MIT OR Apache-2.0
+build	cssparser	0.38.0	MPL-2.0
+build	cssparser-macros	0.7.1	MPL-2.0
+build	darling	0.24.1	MIT
+build	darling_core	0.24.1	MIT
+build	darling_macro	0.24.1	MIT
+build	derive_more	2.1.1	MIT
+build	derive_more-impl	2.1.1	MIT
+build	digest	0.11.3	MIT OR Apache-2.0
+build	displaydoc	0.2.7	MIT OR Apache-2.0
+build	document-features	0.2.12	MIT OR Apache-2.0
+build	dom_query	0.30.1	MIT
+build	dtoa	1.0.11	MIT OR Apache-2.0
+build	dtoa-short	0.3.5	MPL-2.0
+build	dyn-clone	1.0.20	MIT OR Apache-2.0
+build	embed-resource	3.0.12	MIT
+build	fastrand	2.5.0	Apache-2.0 OR MIT
+build	find-msvc-tools	0.1.18	MIT OR Apache-2.0
+build	foldhash	0.2.0	Zlib
+build	getrandom	0.4.4	MIT OR Apache-2.0
+build	gl_generator	0.14.0	Apache-2.0
+build	heck	0.5.0	MIT OR Apache-2.0
+build	html5ever	0.40.1	MIT OR Apache-2.0
+build	hybrid-array	0.4.16	MIT OR Apache-2.0
+build	ico	0.6.0	MIT
+build	ident_case	1.0.1	MIT/Apache-2.0
+build	khronos_api	3.1.0	Apache-2.0
+build	litrs	1.1.0	MIT OR Apache-2.0
+build	markup5ever	0.40.0	MIT OR Apache-2.0
+build	new_debug_unreachable	1.0.6	MIT
+build	phf_codegen	0.14.0	MIT
+build	phf_generator	0.14.0	MIT
+build	phf_macros	0.14.0	MIT
+build	png	0.18.1	MIT OR Apache-2.0
+build	precomputed-hash	0.1.1	MIT
+build	proc-macro2	1.0.112	MIT OR Apache-2.0
+build	quote	1.0.47	MIT OR Apache-2.0
+build	rustc_version	0.4.1	MIT OR Apache-2.0
+build	rustversion	1.0.23	MIT OR Apache-2.0
+build	schemars	0.8.22	MIT
+build	schemars_derive	0.8.22	MIT
+build	selectors	0.41.0	MPL-2.0
+build	serde_derive	1.0.230	MIT OR Apache-2.0
+build	serde_derive_internals	0.29.1	MIT OR Apache-2.0
+build	serde_repr	0.1.21	MIT OR Apache-2.0
+build	serde_with_macros	3.25.0	MIT OR Apache-2.0
+build	serialize-to-javascript-impl	0.1.2	MIT OR Apache-2.0
+build	servo_arc	0.5.0	MIT OR Apache-2.0
+build	sha2	0.11.3	MIT OR Apache-2.0
+build	shlex	2.0.1	MIT OR Apache-2.0
+build	static_vcruntime	3.0.0	MIT OR Apache-2.0 OR Zlib
+build	string_cache	0.11.0	MIT OR Apache-2.0
+build	string_cache_codegen	0.11.2	MIT OR Apache-2.0
+build	strsim	0.11.1	MIT
+build	strum_macros	0.26.4	MIT
+build	syn	2.0.119	MIT OR Apache-2.0
+build	syn	3.0.10	MIT OR Apache-2.0
+build	synstructure	0.14.0	MIT
+build	tauri-build	2.8.1	Apache-2.0 OR MIT
+build	tauri-codegen	2.8.1	Apache-2.0 OR MIT
+build	tauri-macros	2.8.1	Apache-2.0 OR MIT
+build	tauri-winres	0.3.7	MIT
+build	tendril	0.5.1	MIT OR Apache-2.0
+build	thiserror-impl	1.0.69	MIT OR Apache-2.0
+build	thiserror-impl	2.0.24	MIT OR Apache-2.0
+build	time-macros	0.2.32	MIT OR Apache-2.0
+build	typenum	1.20.1	MIT OR Apache-2.0
+build	version_check	0.9.5	MIT/Apache-2.0
+build	vswhom	0.1.0	MIT
+build	vswhom-sys	0.1.3	MIT
+build	web_atoms	0.3.0	MIT OR Apache-2.0
+build	webview2-com-macros	0.8.1	MIT
+build	windows-implement	0.58.0	MIT OR Apache-2.0
+build	windows-implement	0.60.2	MIT OR Apache-2.0
+build	windows-interface	0.58.0	MIT OR Apache-2.0
+build	windows-interface	0.59.3	MIT OR Apache-2.0
+build	winreg	0.56.0	MIT
+build	xml-rs	0.8.29	MIT
+build	yoke-derive	0.8.4	Unicode-3.0
+build	zerocopy-derive	0.8.66	BSD-2-Clause OR Apache-2.0 OR MIT
+build	zerofrom-derive	0.1.8	Unicode-3.0
+build	zerovec-derive	0.11.7	Unicode-3.0
