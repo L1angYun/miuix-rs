@@ -28,10 +28,66 @@ pub fn dialog_capture(ui: &egui::Ui) {
 /// Render just this bar into a transparent layer. The surrounding page must
 /// remain sharp through the transparent corners and beyond the moving shadow.
 pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, opacity: f32) {
-    let screen = ui.ctx().screen_rect();
     let radius = (1. - opacity) * 18.;
-    let rect = bar.expand(24. + 1.35 * radius).intersect(screen);
-    if !rect.is_positive() || !screen.is_positive() || !ui.is_rect_visible(rect) {
+    isolated_filter(ui.painter(), slot, bar, opacity, radius);
+}
+
+/// Composite one transform-popup layer, including its overlapping rows, as a
+/// group. Reserve `slot` with `painter.add(egui::Shape::Noop)` immediately
+/// before painting the group and call this before any later foreground draws.
+/// GlassTransformPopup.kt supplies a physical-pixel radius, independent of DPI.
+pub fn popup_filter(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    rect: egui::Rect,
+    opacity: f32,
+    radius_px: f32,
+) {
+    let opacity = opacity.clamp(0., 1.);
+    let radius = if radius_px > 0.5 {
+        // Blur::prepare multiplies by density when computing the kernel.
+        radius_px.min(50.) / painter.pixels_per_point()
+    } else {
+        0.
+    };
+    if opacity == 1. && radius == 0. {
+        return;
+    }
+    // The source shapes already include painter opacity. Do not multiply
+    // by it a second time when compositing the filtered image.
+    let group = painter
+        .ctx()
+        .layer_painter(painter.layer_id())
+        .with_clip_rect(painter.clip_rect());
+    isolated_filter(&group, slot, rect, opacity, radius);
+}
+
+fn isolated_filter(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    bounds: egui::Rect,
+    opacity: f32,
+    radius: f32,
+) {
+    if opacity <= 0. {
+        // A transparent image can be culled before the renderer encounters
+        // the end marker. Remove this group directly at the hidden endpoint.
+        painter.ctx().graphics_mut(|graphics| {
+            let list = graphics.entry(painter.layer_id());
+            for i in slot.0..list.next_idx().0 {
+                list.reset_shape(egui::layers::ShapeIdx(i));
+            }
+        });
+        return;
+    }
+    let screen = painter.ctx().screen_rect();
+    // Reserve the shadow and the Gaussian's full 3 * 0.45 radius support.
+    let rect = bounds.expand(24. + 1.35 * radius).intersect(screen);
+    if !rect.is_positive()
+        || !screen.is_positive()
+        || !painter.is_visible()
+        || !painter.clip_rect().intersects(rect)
+    {
         return;
     }
     let uv = egui::emath::RectTransform::from_to(
@@ -39,9 +95,8 @@ pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, 
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
     )
     .transform_rect(rect);
-    ui.painter()
-        .set(slot, marker(rect, blur::Boundary::Bar { radius }));
-    ui.painter().image(
+    painter.set(slot, marker(rect, blur::Boundary::Bar { radius }));
+    painter.image(
         blur::BAR,
         rect,
         uv,
@@ -506,6 +561,64 @@ mod tests {
         let gray = pixel(100, 135);
         assert!((125..=140).contains(&gray[0]));
         assert_eq!(&gray[..3], &[gray[0]; 3]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn popup_filter_keeps_physical_blur_and_applies_opacity_to_the_group() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let mut render = |density: f32| -> Result<Vec<u8>> {
+            let ctx = egui::Context::default();
+            let rect =
+                |x0, y0, x1, y1| Rect::from_min_max(pos2(x0, y0) / density, pos2(x1, y1) / density);
+            let screen = rect(0., 0., 320., 256.);
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let output = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(rect(0., 0., 80., 256.), 0., Color32::BLACK);
+                let panel = rect(120., 48., 280., 208.);
+                let slot = p.add(egui::Shape::Noop);
+                p.rect_filled(panel, 0., Color32::GREEN);
+                p.rect_filled(panel, 0., Color32::RED);
+                popup_filter(&p, slot, panel, 0.5, 50.);
+                // A later layer must stay sharp, and a hidden layer disappears.
+                p.rect_filled(rect(150., 80., 160., 90.), 0., Color32::BLUE);
+                let hidden = p.add(egui::Shape::Noop);
+                p.rect_filled(panel, 0., Color32::BLACK);
+                popup_filter(&p, hidden, panel, 0., 50.);
+            });
+            assert_eq!(output.pixels_per_point, density);
+            gpu.readback([320, 256], &ctx, output)
+        };
+        let low = render(1.)?;
+        let high = render(2.)?;
+        for bytes in [&low, &high] {
+            let pixel = |x: usize, y: usize| {
+                let i = (y * 320 + x) * 4;
+                &bytes[i..i + 4]
+            };
+            // A 50 px radius gives sigma 22.5 px at both scale factors.
+            assert!((225..=237).contains(&pixel(100, 128)[1]));
+            assert!(pixel(79, 128)[1] < 5 && pixel(80, 128)[1] > 240);
+            assert_eq!(pixel(155, 85), Color32::BLUE.to_array());
+            let center = pixel(200, 128);
+            assert_eq!(center[0], 255);
+            assert!((126..=129).contains(&center[1]));
+            assert_eq!(center[1], center[2]);
+        }
+        for x in 80..280 {
+            let i = (128 * 320 + x) * 4 + 1;
+            assert!(low[i].abs_diff(high[i]) <= 2, "DPI drift at pixel {x}");
+        }
         Ok(())
     }
 

@@ -4,8 +4,8 @@
 // The original examples are distributed under Apache-2.0.
 
 use egui::{
-    Align2, Color32 as C, Context, CursorIcon, FontId, Frame, Margin, Mesh, Painter, Popup, Rect,
-    RectAlign, Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Align2, Color32 as C, Context, CursorIcon, FontId, Frame, Margin, Mesh, Painter, Rect,
+    Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use miuix::{
     Button, Card, ColorSchemeMode, Dialog, GlassCard, PALETTE_STYLES, Palette, Preference, Slider,
@@ -809,14 +809,8 @@ fn choice(ui: &mut Ui, title: &str, labels: [&str; 2], selected: &mut bool) {
         trailing(ui, labels[usize::from(*selected)], true)
     })
     .0;
-    let frame = Frame::popup(ui.style())
-        .corner_radius(16)
-        .fill(p.surface)
-        .inner_margin(6);
-    Popup::menu(&row)
-        .align(RectAlign::BOTTOM_END)
-        .width(172.)
-        .frame(frame)
+    miuix::OverlayListPopup::new(&row)
+        .align(miuix::ListPopupAlign::End)
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             for (idx, name) in labels.into_iter().enumerate() {

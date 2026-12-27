@@ -31,7 +31,7 @@ use egui::{
 };
 
 use crate::{
-    Checkbox, Palette, Preference, RadioButton, Slider, Switch, Symbol,
+    Checkbox, Palette, Preference, RadioButton, RangeSlider, Slider, Switch, Symbol,
     geometry::{fill_squircle, squircle_points},
     motion::spring,
 };
@@ -399,17 +399,41 @@ impl Widget for ArrowPreference<'_> {
     }
 }
 
-/// A caption followed by a full-width slider. Use [`Self::show`] to distinguish
-/// an optional heading action from track clicks and completed drags.
+/// A settings row with a caption and a full-width track.
 #[must_use = "add the slider preference with ui.add(...)"]
-pub struct SliderPreference<'a> {
+pub struct SliderSetting<'a, S> {
     row: Preference<'a>,
-    slider: Slider<'a>,
+    slider: S,
     value: Option<&'a str>,
     clickable: bool,
 }
 
-impl<'a> SliderPreference<'a> {
+/// Single-value slider preference.
+pub type SliderPreference<'a> = SliderSetting<'a, Slider<'a>>;
+/// A caption followed by a full-width, two-thumb [`RangeSlider`].
+///
+/// The selection contains the lower and upper endpoints, respectively.
+/// Use `ui.add_enabled(false, row)` to disable the entire preference.
+///
+/// ```rust
+/// # use miuix::RangeSliderPreference;
+/// # fn example(ui: &mut egui::Ui) {
+/// let mut selection = [20.0, 80.0];
+/// let text = format!("{} – {}", selection[0], selection[1]);
+/// let response = ui.add(
+///     RangeSliderPreference::new("Price", &mut selection, 0.0..=100.0)
+///         .summary("Select a price range")
+///         .value_text(&text)
+///         .steps(9)
+///         .show_key_points(true),
+/// );
+/// if response.changed() {
+///     // Read the updated endpoints from selection.
+/// }
+/// # }
+/// ```
+pub type RangeSliderPreference<'a> = SliderSetting<'a, RangeSlider<'a>>;
+impl<'a> SliderSetting<'a, Slider<'a>> {
     pub fn new(title: &'a str, value: &'a mut f32, range: RangeInclusive<f32>) -> Self {
         Self {
             row: Preference::new(title),
@@ -417,23 +441,6 @@ impl<'a> SliderPreference<'a> {
             value: None,
             clickable: false,
         }
-    }
-
-    pub fn summary(mut self, summary: &'a str) -> Self {
-        self.row = self.row.summary(summary);
-        self
-    }
-
-    pub fn value_text(mut self, value: &'a str) -> Self {
-        self.value = Some(value);
-        self
-    }
-
-    /// Display a chevron and enable a separate action on the heading.
-    pub fn clickable(mut self) -> Self {
-        self.clickable = true;
-        self.row = self.row.clickable();
-        self
     }
 
     /// Set the number of intermediate stops, excluding both endpoints.
@@ -449,6 +456,45 @@ impl<'a> SliderPreference<'a> {
 
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
         self.slider = self.slider.reverse_direction(reverse);
+        self
+    }
+}
+impl<'a> SliderSetting<'a, RangeSlider<'a>> {
+    pub fn new(title: &'a str, value: &'a mut [f32; 2], range: RangeInclusive<f32>) -> Self {
+        Self {
+            row: Preference::new(title),
+            slider: RangeSlider::new(value, range),
+            value: None,
+            clickable: false,
+        }
+    }
+
+    /// Set the number of intermediate stops, excluding both endpoints.
+    pub fn steps(mut self, steps: u16) -> Self {
+        self.slider = self.slider.steps(steps);
+        self
+    }
+
+    pub fn show_key_points(mut self, show: bool) -> Self {
+        self.slider = self.slider.show_key_points(show);
+        self
+    }
+}
+impl<'a, S: Widget> SliderSetting<'a, S> {
+    pub fn summary(mut self, summary: &'a str) -> Self {
+        self.row = self.row.summary(summary);
+        self
+    }
+
+    pub fn value_text(mut self, value: &'a str) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    /// Display a chevron and enable a separate action on the heading.
+    pub fn clickable(mut self) -> Self {
+        self.clickable = true;
+        self.row = self.row.clickable();
         self
     }
 
@@ -479,11 +525,131 @@ impl<'a> SliderPreference<'a> {
     }
 }
 
-impl Widget for SliderPreference<'_> {
+impl<S: Widget> Widget for SliderSetting<'_, S> {
     fn ui(self, ui: &mut Ui) -> Response {
         let row = self.show(ui);
         // Retain the slider's id so requesting focus targets its keyboard input.
         row.inner | row.response
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    use egui::{
+        CentralPanel, Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2,
+    };
+
+    fn frame(
+        ctx: &Context,
+        selection: &mut [f32; 2],
+        enabled: bool,
+        events: Vec<Event>,
+    ) -> InnerResponse<Response> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 240.))),
+            events,
+            ..Default::default()
+        };
+        let mut result = None;
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                if !enabled {
+                    ui.disable();
+                }
+                result = Some(
+                    RangeSliderPreference::new("Price", selection, 0.0..=100.0)
+                        .summary("Choose an interval")
+                        .value_text("Selected range")
+                        .clickable()
+                        .steps(3)
+                        .show_key_points(true)
+                        .show(ui),
+                );
+            });
+        });
+        result.unwrap()
+    }
+
+    fn click(
+        ctx: &Context,
+        selection: &mut [f32; 2],
+        enabled: bool,
+        pos: Pos2,
+    ) -> InnerResponse<Response> {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            ctx,
+            selection,
+            enabled,
+            vec![Event::PointerMoved(pos), button(true)],
+        );
+        frame(ctx, selection, enabled, vec![button(false)])
+    }
+
+    #[test]
+    fn track_clicks_update_the_nearest_endpoint() {
+        let ctx = Context::default();
+        let mut selection = [0., 100.];
+        let row = frame(&ctx, &mut selection, true, vec![]);
+        let track = row.inner.rect;
+        let at = |t: f32| pos2(track.left() + t * track.width(), track.center().y);
+
+        assert!(track.top() >= row.response.rect.bottom());
+
+        let lower = click(&ctx, &mut selection, true, at(0.25));
+        assert!(lower.inner.changed());
+        assert!(!lower.response.clicked());
+        assert_eq!(selection, [25., 100.]);
+
+        let upper = click(&ctx, &mut selection, true, at(0.75));
+        assert!(upper.inner.changed());
+        assert!(!upper.response.clicked());
+        assert_eq!(selection, [25., 75.]);
+    }
+
+    #[test]
+    fn heading_click_is_independent_of_selection() {
+        let ctx = Context::default();
+        let mut selection = [25., 75.];
+        let row = frame(&ctx, &mut selection, true, vec![]);
+        let result = click(&ctx, &mut selection, true, row.response.rect.center());
+
+        assert!(result.response.clicked());
+        assert!(!result.inner.changed());
+        assert_eq!(selection, [25., 75.]);
+    }
+
+    #[test]
+    fn disabled_preference_ignores_heading_and_track_clicks() {
+        let ctx = Context::default();
+        let mut selection = [0., 100.];
+        let row = frame(&ctx, &mut selection, false, vec![]);
+
+        assert!(!row.response.enabled());
+        assert!(!row.inner.enabled());
+
+        let heading = click(&ctx, &mut selection, false, row.response.rect.center());
+        assert!(!heading.response.clicked());
+
+        let track = click(&ctx, &mut selection, false, row.inner.rect.center());
+        assert!(!track.inner.changed());
+        assert_eq!(selection, [0., 100.]);
+    }
+
+    #[test]
+    fn display_does_not_rewrite_external_selection() {
+        let ctx = Context::default();
+        let mut selection = [120., -10.];
+        let row = frame(&ctx, &mut selection, true, vec![]);
+
+        assert!(!row.inner.changed());
+        assert_eq!(selection, [120., -10.]);
     }
 }
 

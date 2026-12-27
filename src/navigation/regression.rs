@@ -326,3 +326,217 @@ fn dragging_out_cancels_activation_and_restores_tint() {
     assert_eq!(run(vec![Event::PointerMoved(pos2(20., 20.))]), (0, 80));
     assert_eq!(run(vec![button(20., 20., false)]), (0, 80));
 }
+
+fn timed_frame(ctx: &Context, time: f64, mut show: impl FnMut(&mut Ui)) {
+    let input = RawInput {
+        time: Some(time),
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 720.))),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| show(ui));
+    });
+}
+
+#[test]
+fn measured_and_rendered_caption_gap_follow_the_same_interrupted_tween() {
+    let ctx = Context::default();
+    let run = |time, caption| {
+        let mut height = 0.;
+        timed_frame(&ctx, time, |ui| {
+            let mut selected = 0;
+            let bar = NavigationBar::new(&mut selected, &["Home"])
+                .icons(&["X"])
+                .mode(NavigationBarDisplayMode::IconOnly)
+                .show_divider(false)
+                .caption_inset(caption);
+            height = bar.height(ui);
+            if caption > 0. {
+                ui.label("Additional page content");
+            }
+            assert_eq!(height, ui.add(bar).rect.height());
+        });
+        height
+    };
+    assert_eq!(run(0., 0.), 56.);
+    assert_eq!(run(0.1, 40.), 56.);
+    // At half-time the easing is 0.7756. The 31-pixel gap compacts by 8.
+    assert_eq!(run(0.25, 40.), 48. + 31.);
+    assert_eq!(run(0.25, 0.), 48. + 31.);
+    assert_eq!(run(0.4, 0.), 56. + 7.);
+    assert_eq!(run(0.6, 0.), 56.);
+}
+
+#[test]
+fn hidden_label_icon_tweens_on_compaction_and_selection_retargets_it() {
+    let ctx = Context::default();
+    let run = |time, inset, active| {
+        let top = Cell::new(f32::NAN);
+        timed_frame(&ctx, time, |ui| {
+            let mut selected = active;
+            ui.add(
+                NavigationBar::new(&mut selected, &["One", "Two"])
+                    .show_divider(false)
+                    .bottom_inset(inset)
+                    .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                    .icon_painter(|_, i, r, _, _| {
+                        if i == 1 {
+                            top.set(r.top());
+                        }
+                    }),
+            );
+        });
+        top.get()
+    };
+    assert_eq!(run(0., 0., 0), 15.);
+    assert_eq!(run(0.1, 32., 0), 15.);
+    assert_eq!(run(0.25, 32., 0), 12.);
+    assert_eq!(run(0.25, 32., 1), 12.);
+    assert_eq!(run(0.4, 32., 1), 9.);
+    assert_eq!(run(0.6, 32., 1), 8.);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(run(0.61, 32., 0), 11.);
+}
+
+#[test]
+fn fractional_density_rounds_the_system_threshold_and_corner_gaps_in_pixels() {
+    let ctx = Context::default();
+    let ppp = 1.75;
+    ctx.set_pixels_per_point(ppp);
+    frame(&ctx, vec![], |ui| {
+        let mut selected = 0;
+        let mode = NavigationBarDisplayMode::IconOnly;
+        let docked = NavigationBar::new(&mut selected, &["Home"])
+            .mode(mode)
+            .icons(&["X"])
+            .show_divider(false)
+            .screen_corner_radius(55.);
+        assert!((docked.height(ui) * ppp - (98. + 24.)).abs() < 0.01);
+        ui.add(docked);
+        let compact = NavigationBar::new(&mut selected, &["Home"])
+            .mode(mode)
+            .icons(&["X"])
+            .show_divider(false)
+            .bottom_inset(39. / ppp);
+        // The threshold rounds to 37 px, so the 98 px item shrinks by 2 px.
+        assert!((compact.height(ui) * ppp - (96. + 39.)).abs() < 0.01);
+        ui.add(compact);
+        let floating = FloatingNavigationBar::new(&mut selected, &["Home"])
+            .icons(&["X"])
+            .screen_corner_radius(55.);
+        assert!((floating.height(ui) * ppp - (91. + 37.)).abs() < 0.01);
+    });
+}
+
+#[test]
+fn constrained_floating_bar_reserves_outside_padding_before_measuring_the_row() {
+    frame(&Context::default(), vec![], |ui| {
+        for rtl in [false, true] {
+            for (align, start) in [(Align::Min, 36.), (Align::Max, 0.)] {
+                let layout = if rtl {
+                    egui::Layout::right_to_left(Align::Min)
+                } else {
+                    egui::Layout::left_to_right(Align::Min)
+                };
+                ui.with_layout(layout, |ui| {
+                    let mut selected = 0;
+                    let bounds = Cell::new([Rect::NOTHING; 4]);
+                    let response = ui.add(
+                        FloatingNavigationBar::new(&mut selected, &["A", "B", "C", "D"])
+                            .width(270.)
+                            .horizontal_alignment(align)
+                            .icon_painter(|_, i, r, _, _| {
+                                let mut rects = bounds.get();
+                                rects[i] = r;
+                                bounds.set(rects);
+                            }),
+                    );
+                    for (i, r) in bounds.get().iter().enumerate() {
+                        let x = if rtl {
+                            response.rect.right() - r.center().x
+                        } else {
+                            r.center().x - response.rect.left()
+                        };
+                        assert_eq!(x, start + [36., 96., 156., 207.][i]);
+                        assert_eq!(r.size(), Vec2::splat(if i == 3 { 10. } else { 28. }));
+                    }
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn floating_divider_precedes_the_squircle_shadow_and_fill() {
+    let ctx = Context::default();
+    for shadow in [true, false] {
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut selected = 0;
+                ui.add(
+                    FloatingNavigationBar::new(&mut selected, &["A", "B"])
+                        .width(320.)
+                        .icon_painter(|_, _, _, _, _| {})
+                        .color(Color32::RED)
+                        .show_divider(true)
+                        .shadow_elevation(f32::from(shadow)),
+                );
+            });
+        });
+        let layers: Vec<_> = out
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Path(p) if p.fill == Color32::RED => Some("fill"),
+                egui::Shape::Path(_) => Some("outline"),
+                egui::Shape::Mesh(m) => {
+                    assert_eq!(m.vertices.iter().map(|v| v.color.a()).max(), Some(51));
+                    Some("shadow")
+                }
+                _ => None,
+            })
+            .collect();
+        if shadow {
+            assert_eq!(layers, ["outline", "shadow", "fill"]);
+        } else {
+            assert_eq!(layers, ["outline", "fill"]);
+        }
+    }
+}
+
+#[test]
+fn changing_to_a_wider_bold_face_remeasures_before_the_frame_is_presented() {
+    let ctx = Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let monospace = fonts.families[&egui::FontFamily::Monospace].clone();
+    fonts
+        .families
+        .insert(crate::typography::FontWeight::Bold.family(), monospace);
+    ctx.set_fonts(fonts);
+    let mut selected = 0;
+    let mut run = |events| {
+        let mut height = 0.;
+        frame(&ctx, events, |ui| {
+            height = ui
+                .add(
+                    NavigationBar::new(&mut selected, &["A", "iiiiiiiiiiiiiiiiii"])
+                        .width(136.)
+                        .icons(&["X", "Y"])
+                        .show_divider(false),
+                )
+                .rect
+                .height();
+        });
+        height
+    };
+    let old = run(vec![]);
+    run(vec![
+        Event::PointerMoved(pos2(100., 22.)),
+        button(100., 22., true),
+    ]);
+    let changed = run(vec![button(100., 22., false)]);
+    assert!(changed > old);
+    assert_eq!(changed, run(vec![]));
+}

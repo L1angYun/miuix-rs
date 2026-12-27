@@ -1,0 +1,673 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from basic/ScrollBar.kt, originally licensed under Apache-2.0.
+
+//! Shared overlay scrollbars and adapters for both scrolling axes.
+
+use std::{hash::Hash, time::Duration};
+
+use egui::{
+    Color32, CursorIcon, Id, Key, Margin, PointerButton, Rect, Response, Sense, Ui, WidgetInfo,
+    pos2, scroll_area::ScrollAreaOutput, vec2,
+};
+
+use super::scroll_area;
+use crate::{Palette, geometry::fill_squircle};
+
+const THUMB_WIDTH: f32 = 3.64;
+const DRAG_WIDTH: f32 = 6.;
+const END_PADDING: f32 = 3.46;
+const MIN_LENGTH: f32 = 36.;
+const TOUCH_WIDTH: f32 = 24.;
+const ANIMATION_TIME: f32 = 0.15;
+const FADE_DELAY: f64 = 1.;
+const FADE_DURATION: f64 = 0.5;
+
+/// Scroll metrics and visual offsets in egui points.
+pub trait ScrollBarAdapter {
+    fn scroll_offset(&self) -> f32;
+    fn content_size(&self) -> f32;
+    fn viewport_size(&self) -> f32;
+    fn scroll_to(&mut self, offset: f32);
+
+    fn max_scroll_offset(&self) -> f32 {
+        let content = self.content_size();
+        let viewport = self.viewport_size();
+        if content.is_finite() && viewport.is_finite() && viewport > 0. {
+            (content - viewport).max(0.)
+        } else {
+            0.
+        }
+    }
+}
+
+/// Adapter for a horizontal offset, content width and viewport width.
+pub type HorizontalScrollAdapter<'a> = ScrollOffsetAdapter<'a>;
+/// Adapter for a vertical offset, content height and viewport height.
+pub type VerticalScrollAdapter<'a> = ScrollOffsetAdapter<'a>;
+
+/// An adapter backed by a borrowed scroll offset in logical points.
+#[derive(Debug)]
+pub struct ScrollOffsetAdapter<'a> {
+    offset: &'a mut f32,
+    content: f32,
+    viewport: f32,
+    reverse: bool,
+}
+
+impl<'a> ScrollOffsetAdapter<'a> {
+    pub fn new(offset: &'a mut f32, content_size: f32, viewport_size: f32) -> Self {
+        Self {
+            offset,
+            content: content_size,
+            viewport: viewport_size,
+            reverse: false,
+        }
+    }
+
+    /// Translate between reversed logical offsets and visual offsets.
+    pub fn reverse_layout(mut self, reverse: bool) -> Self {
+        self.reverse = reverse;
+        self
+    }
+
+    fn translate(&self, offset: f32) -> f32 {
+        let max = self.max_scroll_offset();
+        let offset = offset.max(0.).min(max);
+        if self.reverse { max - offset } else { offset }
+    }
+}
+
+impl ScrollBarAdapter for ScrollOffsetAdapter<'_> {
+    fn scroll_offset(&self) -> f32 {
+        self.translate(*self.offset)
+    }
+
+    fn content_size(&self) -> f32 {
+        self.content
+    }
+
+    fn viewport_size(&self) -> f32 {
+        self.viewport
+    }
+
+    fn scroll_to(&mut self, offset: f32) {
+        if self.max_scroll_offset() > 0. && offset.is_finite() {
+            *self.offset = self.translate(offset);
+        }
+    }
+}
+
+/// A floating bottom scrollbar that leaves the content viewport unchanged.
+///
+/// ```
+/// # fn example(ui: &mut egui::Ui) {
+/// use miuix::HorizontalScrollBar;
+/// HorizontalScrollBar::new().fade(false).show(ui, |ui| {
+///     ui.horizontal(|ui| {
+///         for index in 0..50 { ui.label(format!("Photo {index}")); }
+///     });
+/// });
+/// # }
+/// ```
+pub type HorizontalScrollBar = ScrollBar<true>;
+/// A floating scrollbar at the trailing edge of a vertical viewport.
+pub type VerticalScrollBar = ScrollBar<false>;
+
+/// Common implementation of [VerticalScrollBar] and [HorizontalScrollBar].
+#[derive(Clone, Copy, Debug)]
+#[must_use = "call show, attach or show_adapter to display a scrollbar"]
+pub struct ScrollBar<const HORIZONTAL: bool> {
+    fade: bool,
+    pub(super) interactive: bool,
+    padding: Margin,
+    color: Option<Color32>,
+    track: Option<Color32>,
+    width: f32,
+    min_length: f32,
+    end_padding: f32,
+    radius: Option<f32>,
+    rtl: Option<bool>,
+    reverse: bool,
+    salt: Option<Id>,
+}
+
+impl<const HORIZONTAL: bool> Default for ScrollBar<HORIZONTAL> {
+    fn default() -> Self {
+        Self {
+            fade: true,
+            interactive: true,
+            padding: Margin::ZERO,
+            color: None,
+            track: None,
+            width: THUMB_WIDTH,
+            min_length: MIN_LENGTH,
+            end_padding: END_PADDING,
+            radius: None,
+            rtl: None,
+            reverse: false,
+            salt: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    origin: f32,
+    offset: f32,
+    scale: f32,
+}
+
+impl Drag {
+    fn target(self, x: f32, max: f32) -> f32 {
+        (self.offset + (x - self.origin) * self.scale).clamp(0., max)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BarState {
+    offset: f32,
+    activity: f64,
+    active: bool,
+    drag: Option<Drag>,
+}
+
+#[derive(Clone, Copy)]
+struct Track {
+    start: f32,
+    span: f32,
+    length: f32,
+    max: f32,
+    rtl: bool,
+}
+
+impl Track {
+    fn travel(self) -> f32 {
+        self.span - self.length
+    }
+
+    fn thumb_start(self, offset: f32) -> f32 {
+        let fraction = (offset / self.max).clamp(0., 1.);
+        let fraction = if self.rtl { 1. - fraction } else { fraction };
+        self.start + fraction * self.travel()
+    }
+
+    fn grab(self, x: f32, offset: f32, touch: bool) -> Option<Drag> {
+        let left = self.thumb_start(offset);
+        let start = if (left..=left + self.length).contains(&x) {
+            offset
+        } else if touch {
+            return None;
+        } else {
+            let fraction = ((x - self.start - self.length / 2.) / self.travel()).clamp(0., 1.);
+            self.max * if self.rtl { 1. - fraction } else { fraction }
+        };
+        // Anchor at the press so overshooting either end preserves the grab.
+        Some(Drag {
+            origin: x,
+            offset: start,
+            scale: (if self.rtl { -self.max } else { self.max }) / self.travel(),
+        })
+    }
+}
+
+impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fade(mut self, enabled: bool) -> Self {
+        self.fade = enabled;
+        self
+    }
+
+    pub fn interactive(mut self, enabled: bool) -> Self {
+        self.interactive = enabled;
+        self
+    }
+
+    pub fn track_padding(mut self, padding: Margin) -> Self {
+        self.padding = padding;
+        self
+    }
+
+    pub fn thumb_color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn track_color(mut self, color: Color32) -> Self {
+        self.track = Some(color);
+        self
+    }
+
+    pub fn thumb_width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.width = width.max(0.);
+        }
+        self
+    }
+
+    pub fn thumb_min_length(mut self, length: f32) -> Self {
+        if length.is_finite() {
+            self.min_length = length.max(0.);
+        }
+        self
+    }
+
+    pub fn end_padding(mut self, padding: f32) -> Self {
+        if padding.is_finite() {
+            self.end_padding = padding.max(0.);
+        }
+        self
+    }
+
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.radius = radius.is_finite().then_some(radius.max(0.));
+        self
+    }
+
+    /// Mirror horizontal scrolling, or move the vertical thumb to the left.
+    /// Defaults to the surrounding layout direction.
+    pub fn right_to_left(mut self, rtl: bool) -> Self {
+        self.rtl = Some(rtl);
+        self
+    }
+
+    /// Reverse the backing egui offset for `show` and `attach`.
+    pub fn reverse_layout(mut self, reverse: bool) -> Self {
+        self.reverse = reverse;
+        self
+    }
+
+    pub fn id_salt(mut self, salt: impl Hash) -> Self {
+        self.salt = Some(Id::new(salt));
+        self
+    }
+
+    fn strip_width(self) -> f32 {
+        self.width.max(DRAG_WIDTH) + 2. * self.end_padding
+    }
+
+    const AXIS: usize = if HORIZONTAL { 0 } else { 1 };
+    const CROSS: usize = 1 - Self::AXIS;
+
+    fn bounds(start: f32, edge: f32, length: f32, width: f32) -> Rect {
+        if HORIZONTAL {
+            Rect::from_min_size(pos2(start, edge), vec2(length, width))
+        } else {
+            Rect::from_min_size(pos2(edge, start), vec2(width, length))
+        }
+    }
+
+    /// Create a native scroll area with wheel, touch and kinetic scrolling.
+    pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R> {
+        let name = if HORIZONTAL {
+            "miuix-horizontal-scroll"
+        } else {
+            "miuix-scroll"
+        };
+        let salt = self.salt.unwrap_or_else(|| ui.auto_id_with(name));
+        let mut out = scroll_area(salt, HORIZONTAL).show(ui, content);
+        self.attach(ui, &mut out);
+        out
+    }
+
+    /// Overlay an existing scroll area configured with `AlwaysHidden`.
+    pub fn attach<R>(self, ui: &mut Ui, out: &mut ScrollAreaOutput<R>) -> Option<Response> {
+        let view = out.inner_rect;
+        let mut adapter = ScrollOffsetAdapter::new(
+            &mut out.state.offset[Self::AXIS],
+            out.content_size[Self::AXIS],
+            view.size()[Self::AXIS],
+        )
+        .reverse_layout(self.reverse);
+        let response = self.attach_adapter(ui, out.id, view, &mut adapter)?;
+        if response.changed() {
+            out.state.store(ui.ctx(), out.id);
+        }
+        Some(response)
+    }
+
+    /// Allocate a standalone strip for a custom scrollable component.
+    pub fn show_adapter(self, ui: &mut Ui, adapter: &mut dyn ScrollBarAdapter) -> Option<Response> {
+        let available = ui.available_size();
+        let thickness = self
+            .strip_width()
+            .max(TOUCH_WIDTH)
+            .min(available[Self::CROSS].max(0.));
+        let span = if available[Self::AXIS].is_finite() {
+            available[Self::AXIS].max(0.)
+        } else {
+            ui.clip_rect().size()[Self::AXIS]
+        };
+        let size = if HORIZONTAL {
+            vec2(span, thickness)
+        } else {
+            vec2(thickness, span)
+        };
+        let (view, response) = ui.allocate_exact_size(size, Sense::hover());
+        let id = self
+            .salt
+            .map_or(response.id, |salt| ui.make_persistent_id(salt));
+        self.attach_adapter(ui, id, view, adapter)
+    }
+
+    /// Overlay a custom viewport. The adapter supplies visual scroll offsets.
+    pub fn attach_adapter(
+        self,
+        ui: &mut Ui,
+        id: Id,
+        view: Rect,
+        adapter: &mut dyn ScrollBarAdapter,
+    ) -> Option<Response> {
+        let id = id.with(if HORIZONTAL {
+            "miuix-horizontal-thumb"
+        } else {
+            "miuix-thumb"
+        });
+        let max = adapter.max_scroll_offset();
+        let viewport = adapter.viewport_size();
+        let content = adapter.content_size();
+        let rtl = self
+            .rtl
+            .unwrap_or_else(|| ui.layout().prefer_right_to_left());
+        let low_edge = !HORIZONTAL && rtl;
+        let (before, after, inset) = if HORIZONTAL {
+            (self.padding.left, self.padding.right, self.padding.bottom)
+        } else {
+            (
+                self.padding.top,
+                self.padding.bottom,
+                if low_edge {
+                    self.padding.left
+                } else {
+                    self.padding.right
+                },
+            )
+        };
+        let start = view.min[Self::AXIS] + f32::from(before.max(0));
+        let span = view.max[Self::AXIS] - f32::from(after.max(0)) - start;
+        let inset = f32::from(inset.max(0));
+        let edge = if low_edge {
+            view.min[Self::CROSS] + inset
+        } else {
+            view.max[Self::CROSS] - inset
+        };
+        let available = view.size()[Self::CROSS] - inset;
+        if !view.is_finite()
+            || !view.is_positive()
+            || !max.is_finite()
+            || max <= 0.
+            || !viewport.is_finite()
+            || viewport <= 0.
+            || !content.is_finite()
+            || content <= viewport
+            || span <= self.min_length
+            || available <= self.end_padding
+        {
+            ui.data_mut(|d| d.remove::<BarState>(id));
+            return None;
+        }
+
+        let animate = ui.style().animation_time > 0.;
+        let target = (span * (viewport / content)).clamp(self.min_length, span);
+        let length = if animate {
+            ui.ctx()
+                .animate_value_with_time(id.with("length"), target, ANIMATION_TIME)
+                .clamp(self.min_length, span)
+        } else {
+            target
+        };
+        if length >= span || length <= 0. {
+            return None;
+        }
+        let track = Track {
+            start,
+            span,
+            length,
+            max,
+            rtl: HORIZONTAL && rtl,
+        };
+        let (now, touch) = ui.input(|i| {
+            (
+                i.time,
+                i.any_touches()
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Touch { .. })),
+            )
+        });
+        let mut offset = adapter.scroll_offset().max(0.).min(max);
+        let mut state = ui.data(|d| d.get_temp::<BarState>(id)).unwrap_or(BarState {
+            offset,
+            activity: f64::NEG_INFINITY,
+            active: false,
+            drag: None,
+        });
+        let visible = !self.fade
+            || state.offset != offset
+            || state.active
+            || now - state.activity < FADE_DELAY + if animate { FADE_DURATION } else { 0. };
+        let enabled = self.interactive && ui.is_enabled() && (!touch || visible);
+        let strip_width = if touch {
+            self.strip_width().max(TOUCH_WIDTH)
+        } else {
+            self.strip_width()
+        }
+        .min(available);
+        let strip_origin = if low_edge { edge } else { edge - strip_width };
+        let hit = if touch {
+            Self::bounds(track.thumb_start(offset), strip_origin, length, strip_width)
+        } else {
+            Self::bounds(start, strip_origin, span, strip_width)
+        };
+        let sense = if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        };
+        let mut response = ui.interact(hit, id, sense);
+        if enabled {
+            let primary = PointerButton::Primary;
+            let held =
+                response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+            let dragging = response.dragged_by(primary);
+            let released = response.drag_stopped_by(primary) || response.clicked_by(primary);
+            let mut next = offset;
+            if (held || dragging || released)
+                && let Some(pos) = response.interact_pointer_pos()
+            {
+                if state.drag.is_none() {
+                    let origin = ui.input(|i| i.pointer.press_origin()).map_or(pos, |p| {
+                        ui.ctx()
+                            .layer_transform_from_global(response.layer_id)
+                            .map_or(p, |t| t * p)
+                    });
+                    if hit.contains(origin) {
+                        state.drag = track.grab(origin[Self::AXIS], offset, touch);
+                    }
+                }
+                if let Some(drag) = state.drag {
+                    next = drag.target(pos[Self::AXIS], max);
+                }
+            }
+            if !held && !dragging {
+                state.drag = None;
+            }
+            if response.has_focus() {
+                next = ui
+                    .input(|i| {
+                        let step = viewport * if track.rtl { -0.1 } else { 0.1 };
+                        if i.key_pressed(Key::Home) {
+                            0.
+                        } else if i.key_pressed(Key::End) {
+                            max
+                        } else if i.key_pressed(Key::PageDown) {
+                            next + viewport
+                        } else if i.key_pressed(Key::PageUp) {
+                            next - viewport
+                        } else if i.key_pressed(if HORIZONTAL {
+                            Key::ArrowRight
+                        } else {
+                            Key::ArrowDown
+                        }) {
+                            next + step
+                        } else if i.key_pressed(if HORIZONTAL {
+                            Key::ArrowLeft
+                        } else {
+                            Key::ArrowUp
+                        }) {
+                            next - step
+                        } else {
+                            next
+                        }
+                    })
+                    .clamp(0., max);
+            }
+            if next != offset {
+                adapter.scroll_to(next);
+                let actual = adapter.scroll_offset().max(0.).min(max);
+                if actual != offset {
+                    offset = actual;
+                    response.mark_changed();
+                    ui.ctx().request_repaint();
+                }
+            }
+            response = response.on_hover_cursor(if state.drag.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            });
+        } else {
+            state.drag = None;
+        }
+
+        response.widget_info(|| {
+            WidgetInfo::slider(
+                enabled,
+                f64::from(offset),
+                if HORIZONTAL {
+                    "Horizontal scroll position"
+                } else {
+                    "Vertical scroll position"
+                },
+            )
+        });
+        let active = enabled
+            && ((!touch && response.hovered()) || response.has_focus() || state.drag.is_some());
+        if active || state.active || state.offset != offset || !self.fade {
+            state.activity = now;
+        }
+        state.active = active;
+        state.offset = offset;
+        ui.data_mut(|d| d.insert_temp(id, state));
+
+        let elapsed = (now - state.activity).max(0.);
+        let opacity = if !self.fade || active {
+            1.
+        } else if elapsed < FADE_DELAY {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(FADE_DELAY - elapsed));
+            1.
+        } else if animate && elapsed < FADE_DELAY + FADE_DURATION {
+            ui.ctx().request_repaint();
+            (1. - (elapsed - FADE_DELAY) / FADE_DURATION) as f32
+        } else {
+            0.
+        };
+        let highlight = if animate {
+            ui.ctx()
+                .animate_bool_with_time(id.with("highlight"), active, ANIMATION_TIME)
+        } else if active {
+            1.
+        } else {
+            0.
+        };
+
+        if opacity > 0. {
+            let width = egui::lerp(self.width..=DRAG_WIDTH, highlight);
+            let radius = self.radius.unwrap_or(width / 2.).min(width / 2.);
+            let cross = if low_edge {
+                edge + self.end_padding
+            } else {
+                edge - self.end_padding - width
+            };
+            let painter = ui.painter().with_clip_rect(view);
+            if let Some(color) = self.track {
+                let rect = Self::bounds(start, cross, span, width);
+                fill_squircle(&painter, rect, radius, color.gamma_multiply(opacity));
+            }
+            let thumb = Self::bounds(track.thumb_start(offset), cross, length, width);
+            let color = self.color.unwrap_or_else(|| {
+                Palette::of(ui)
+                    .on_surface
+                    .to_opaque()
+                    .gamma_multiply(0.1 + 0.2 * highlight)
+            });
+            fill_squircle(
+                &painter,
+                thumb,
+                radius.min(length / 2.),
+                color.gamma_multiply(opacity),
+            );
+        }
+        Some(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_clamps_and_reverses_offsets() {
+        let mut x = 20.;
+        let mut adapter = ScrollOffsetAdapter::new(&mut x, 500., 100.).reverse_layout(true);
+        assert_eq!(adapter.max_scroll_offset(), 400.);
+        assert_eq!(adapter.scroll_offset(), 380.);
+        adapter.scroll_to(150.);
+        assert_eq!(adapter.scroll_offset(), 150.);
+        adapter.scroll_to(-10.);
+        assert_eq!(x, 400.);
+    }
+
+    #[test]
+    fn invalid_or_fitting_content_has_no_scroll_range() {
+        for (content, viewport) in [
+            (50., 100.),
+            (100., 0.),
+            (f32::INFINITY, 10.),
+            (100., f32::NAN),
+        ] {
+            let mut x = 0.;
+            let mut adapter = ScrollOffsetAdapter::new(&mut x, content, viewport);
+            assert_eq!(adapter.max_scroll_offset(), 0.);
+            adapter.scroll_to(30.);
+            assert_eq!(x, 0.);
+        }
+    }
+
+    #[test]
+    fn track_click_centers_and_touch_requires_the_thumb() {
+        let track = Track {
+            start: 10.,
+            span: 200.,
+            length: 40.,
+            max: 800.,
+            rtl: false,
+        };
+        assert!(track.grab(110., 0., true).is_none());
+        let drag = track.grab(110., 0., false).unwrap();
+        assert_eq!(drag.target(110., track.max), 400.);
+        assert_eq!(drag.target(250., track.max), 800.);
+        assert_eq!(drag.target(200., track.max), 800.);
+        assert_eq!(drag.target(180., track.max), 750.);
+
+        let rtl = Track { rtl: true, ..track };
+        assert_eq!(rtl.thumb_start(0.), 170.);
+        assert_eq!(rtl.thumb_start(800.), 10.);
+        let drag = rtl.grab(180., 0., true).unwrap();
+        assert_eq!(drag.target(160., rtl.max), 100.);
+    }
+}

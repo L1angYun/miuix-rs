@@ -76,6 +76,8 @@ pub struct GlassNavigationBar<'a> {
     stroke_width: f32,
     dynamic: bool,
     font_scale: f32,
+    touch_slop: Option<f32>,
+    on_select: Option<Box<dyn FnMut(usize) + 'a>>,
 }
 
 impl<'a> GlassNavigationBar<'a> {
@@ -98,6 +100,8 @@ impl<'a> GlassNavigationBar<'a> {
             stroke_width: 0.8,
             dynamic: false,
             font_scale: 1.,
+            touch_slop: None,
+            on_select: None,
         }
     }
 
@@ -195,6 +199,20 @@ impl<'a> GlassNavigationBar<'a> {
     /// System text scale, independent of egui's global zoom.
     pub fn font_scale(mut self, scale: f32) -> Self {
         self.font_scale = scale;
+        self
+    }
+
+    /// Horizontal distance before the indicator follows the pointer. Uses
+    /// egui's configured click distance when no platform value is supplied.
+    pub fn touch_slop(mut self, points: f32) -> Self {
+        self.touch_slop = points.is_finite().then_some(points.max(0.));
+        self
+    }
+
+    /// Called on each activation, including a tap on the selected tab.
+    /// The egui response reports a change only when the index changes.
+    pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
+        self.on_select = Some(Box::new(select));
         self
     }
 }
@@ -442,11 +460,24 @@ impl Spring {
 #[derive(Clone, Copy)]
 struct Gesture {
     origin: f32,
+    down: f32,
     last: f32,
     slot: f32,
     grab: f32,
     current: usize,
+    pressed: usize,
     following: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DragLayout {
+    edge: f32,
+    sign: f32,
+    width: f32,
+    slot: f32,
+    count: usize,
+    density: f32,
+    slop: f32,
 }
 
 fn index_at(x: f32, slot: f32, count: usize) -> usize {
@@ -525,6 +556,56 @@ impl Motion {
         };
     }
 
+    fn press(&mut self, x: f32, layout: DragLayout) {
+        let local = layout.sign * (x - layout.edge);
+        let current = index_at(local, layout.slot, layout.count);
+        let target = at_slot(current, layout.slot);
+        self.aim(target, false, None);
+        self.gesture = Some(Gesture {
+            origin: layout.edge,
+            down: x,
+            last: x,
+            slot: layout.slot,
+            grab: local - target[0],
+            current,
+            pressed: current,
+            following: false,
+        });
+    }
+
+    fn move_to(&mut self, x: f32, layout: DragLayout) {
+        let Some(mut drag) = self.gesture else { return };
+        // Selection uses the press-time slots. Only the floating chip follows
+        // a relocated or resized bar during the gesture.
+        drag.pressed = index_at(layout.sign * (x - drag.origin), drag.slot, layout.count);
+        if drag.following || (x - drag.down).abs() >= layout.slop {
+            let delta = layout.sign * (x - drag.last);
+            let changed = drag.current != drag.pressed;
+            let target = drag_target(
+                layout.sign * (x - layout.edge) - drag.grab,
+                layout.slot + 2. * OVERHANG,
+                layout.width,
+                delta,
+                changed,
+                layout.density,
+            );
+            self.aim(target, !changed, Some(delta > 0.));
+            drag.following = true;
+            drag.current = drag.pressed;
+        }
+        drag.last = x;
+        self.gesture = Some(drag);
+    }
+
+    fn release(&mut self, x: f32, layout: DragLayout) -> Option<usize> {
+        let drag = self.gesture.take()?;
+        Some(index_at(
+            layout.sign * (x - drag.origin),
+            drag.slot,
+            layout.count,
+        ))
+    }
+
     fn animate(&mut self, ui: &Ui) {
         let frame = ui.ctx().cumulative_frame_nr();
         let held = self.gesture.is_some();
@@ -570,7 +651,11 @@ impl Widget for GlassNavigationBar<'_> {
 }
 
 impl GlassNavigationBar<'_> {
-    pub(crate) fn render(self, ui: &mut Ui, mut action: Option<&mut Option<usize>>) -> Response {
+    pub(crate) fn render(
+        mut self,
+        ui: &mut Ui,
+        mut action: Option<&mut Option<usize>>,
+    ) -> Response {
         let actions = action.is_some();
         let n = self.labels.len();
         if n == 0 {
@@ -626,20 +711,19 @@ impl GlassNavigationBar<'_> {
             pos2(rect.center().x, rect.top() + height / 2.),
             vec2(w, height),
         );
-        let id = response.id.with(("glass", n, actions));
+        let rtl = ui.layout().prefer_right_to_left();
+        let id = response.id.with(("glass", n, actions, rtl));
         let mut active = (*self.selected).min(n - 1);
         let mut state = ui
             .data(|data| data.get_temp::<Motion>(id))
             .unwrap_or_else(|| Motion::new(at_slot(active, slot)));
-        let (pointer, origin, press, down, release, cancel, key_down, key_up) = ui.input(|i| {
+        let (release, cancel, key_down, key_up) = ui.input(|i| {
             (
-                i.pointer.interact_pos(),
-                i.pointer.press_origin(),
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
                 i.pointer.primary_released(),
                 !i.focused
                     || i.key_pressed(Key::Escape)
+                    || i.multi_touch().is_some()
+                    || (i.pointer.primary_down() && !i.pointer.has_pointer())
                     || i.events.iter().any(|event| {
                         matches!(
                             event,
@@ -655,10 +739,8 @@ impl GlassNavigationBar<'_> {
         });
         let mut items = Vec::with_capacity(n);
         let mut capture = false;
-        let rtl = ui.layout().prefer_right_to_left();
+        let mut select = None;
         let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
-        let start_edge = if rtl { bar.right() } else { bar.left() };
-        let sign = if rtl { -1. } else { 1. };
         for i in 0..n {
             let column = visual_index(i);
             let mut cell = Rect::from_min_size(
@@ -688,68 +770,89 @@ impl GlassNavigationBar<'_> {
                 continue;
             }
             capture |= item.is_pointer_button_down_on();
-            // Only same-frame taps bypass gesture capture. Defer egui's
-            // synthetic key click until key-up, as in Compose.
-            let activate = item.clicked() && !key_down && (!release || press);
+            // Pointer activation is handled below, including quick taps.
+            // Defer egui's synthetic key click until key-up, as in Compose.
+            let activate = item.clicked() && !key_down && !release;
             if !cancel && item.enabled() && (activate || (item.has_focus() && key_up)) {
-                active = i;
+                select = Some(i);
             }
             items.push(item);
         }
-        if actions || !ui.is_enabled() || cancel || (!capture && !release) {
+        if actions
+            || !ui.is_enabled()
+            || cancel
+            || (!capture && !release)
+            || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        {
             state.gesture = None;
-        } else if let Some(pos) = pointer {
-            if state.gesture.is_none()
-                && press
-                && down
-                && capture
-                && let Some(start) = origin
-            {
-                let x = sign * (start.x - start_edge);
-                let i = index_at(x, slot, n);
-                let target = at_slot(i, slot);
-                state.aim(target, false, None);
-                state.gesture = Some(Gesture {
-                    origin: start_edge,
-                    last: start.x,
-                    slot,
-                    grab: x - target[0],
-                    current: i,
-                    following: false,
-                });
-            }
-            if let Some(mut gesture) = state.gesture {
-                let next = index_at(sign * (pos.x - gesture.origin), gesture.slot, n);
-                if release {
-                    active = next;
-                    state.gesture = None;
-                } else if down {
-                    let delta = sign * (pos.x - gesture.last);
-                    let moved = origin.is_some_and(|start| (pos.x - start.x).abs() >= 8.);
-                    if (gesture.following || moved) && delta != 0. {
-                        let changed = gesture.current != next;
-                        let target = drag_target(
-                            sign * (pos.x - start_edge) - gesture.grab,
-                            slot + 2. * OVERHANG,
-                            w,
-                            delta,
-                            changed,
-                            ui.ctx().pixels_per_point(),
-                        );
-                        state.aim(target, !changed, Some(delta > 0.));
-                        gesture.following = true;
+        } else if state.frame != ui.ctx().cumulative_frame_nr() {
+            let layout = DragLayout {
+                edge: if rtl { bar.right() } else { bar.left() },
+                sign: if rtl { -1. } else { 1. },
+                width: w,
+                slot,
+                count: n,
+                density: ui.pixels_per_point(),
+                slop: self
+                    .touch_slop
+                    .unwrap_or_else(|| ui.ctx().options(|o| o.input_options.max_click_dist)),
+            };
+            let to_local = ui
+                .ctx()
+                .layer_transform_from_global(ui.layer_id())
+                .unwrap_or_default();
+            // egui drops capture if a complete drag arrives in one frame.
+            // Preserve its event order, and recheck the actual down position
+            // against the clip and the frontmost layer in that case.
+            let events = ui.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            ..
+                        } => Some((*pos, Some(*pressed))),
+                        egui::Event::PointerMoved(pos) => Some((*pos, None)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            for (global, button) in events {
+                let pos = to_local * global;
+                match button {
+                    Some(true) => {
+                        let coalesced = release
+                            && ui.ctx().layer_id_at(global) == Some(ui.layer_id())
+                            && ui.ctx().interaction_snapshot(|s| {
+                                s.clicked
+                                    .is_none_or(|id| items.iter().any(|item| item.id == id))
+                            });
+                        if (capture || coalesced) && bar.intersect(ui.clip_rect()).contains(pos) {
+                            state.press(pos.x, layout);
+                        }
                     }
-                    gesture.current = next;
-                    gesture.last = pos.x;
-                    state.gesture = Some(gesture);
-                } else {
-                    state.gesture = None;
+                    None => state.move_to(pos.x, layout),
+                    Some(false) => {
+                        if let Some(index) = state.release(pos.x, layout) {
+                            select = Some(index);
+                        }
+                    }
                 }
             }
         }
-        if !actions && ui.is_enabled() && *self.selected != active {
-            *self.selected = active;
-            response.mark_changed();
+        if let Some(index) = select
+            && state.frame != ui.ctx().cumulative_frame_nr()
+        {
+            active = index;
+            if *self.selected != active {
+                *self.selected = active;
+                response.mark_changed();
+            }
+            if let Some(on_select) = self.on_select.as_mut() {
+                on_select(active);
+            }
         }
         if state.gesture.is_none() {
             state.aim(at_slot(active, slot), false, None);
@@ -811,7 +914,7 @@ impl GlassNavigationBar<'_> {
             let held = if actions {
                 item.is_pointer_button_down_on() && item.enabled()
             } else {
-                state.gesture.is_some_and(|g| g.current == i)
+                state.gesture.is_some_and(|g| g.pressed == i)
             };
             let animate = |id, on| {
                 ui.ctx()
@@ -1085,6 +1188,133 @@ mod tests {
         assert_eq!(index_at(-200., slot, 4), 0);
         assert_eq!(index_at(90., slot, 4), 1);
         assert_eq!(index_at(500., slot, 4), 3);
+    }
+
+    fn drag_layout() -> DragLayout {
+        DragLayout {
+            edge: 0.,
+            sign: 1.,
+            width: 256.,
+            slot: 80.,
+            count: 3,
+            density: 1.,
+            slop: 8.,
+        }
+    }
+
+    #[test]
+    fn crossing_before_slop_only_changes_press_feedback() {
+        let layout = drag_layout();
+        let mut motion = Motion::new(at_slot(0, layout.slot));
+        motion.press(87., layout);
+        motion.move_to(89., layout);
+        let drag = motion.gesture.unwrap();
+        assert_eq!((drag.current, drag.pressed), (0, 1));
+        assert_eq!(motion.target, [3., 93.]);
+        motion.move_to(97., layout);
+        assert_eq!(motion.target, [13., 103.]);
+        assert_eq!(motion.specs, [TRAIL, LEAD]);
+        assert_eq!(motion.release(175., layout), Some(2));
+    }
+
+    #[test]
+    fn vertical_motion_removes_an_active_trail_and_resize_preserves_frozen_slots() {
+        let layout = DragLayout {
+            slop: 12.,
+            ..drag_layout()
+        };
+        let mut motion = Motion::new(at_slot(1, layout.slot));
+        motion.press(100., layout);
+        motion.move_to(110., layout);
+        assert_eq!(motion.target, [83., 173.]);
+        motion.move_to(112., layout);
+        assert_eq!(motion.target, [87., 185.]);
+        assert_eq!(motion.specs, [FOLLOW; 2]);
+        motion.move_to(112., layout);
+        assert_eq!(motion.target, [95., 185.]);
+        let wider = DragLayout {
+            edge: 40.,
+            width: 376.,
+            slot: 120.,
+            ..layout
+        };
+        motion.move_to(164., wider);
+        assert_eq!(motion.target, [47., 237.]);
+        assert_eq!(motion.release(170., wider), Some(2));
+    }
+
+    #[test]
+    fn logical_rtl_direction_drives_both_the_springs_and_the_release() {
+        let layout = DragLayout {
+            edge: 256.,
+            sign: -1.,
+            ..drag_layout()
+        };
+        let mut motion = Motion::new(at_slot(0, layout.slot));
+        motion.press(169., layout);
+        motion.move_to(167., layout);
+        motion.move_to(159., layout);
+        assert_eq!(motion.target, [13., 103.]);
+        assert_eq!(motion.specs, [TRAIL, LEAD]);
+        assert_eq!(motion.release(48., layout), Some(2));
+    }
+
+    #[test]
+    fn single_frame_drag_commits_once_and_reselection_is_an_activation() {
+        use egui::{Event, Frame, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut selected = 99;
+        let mut draw = |events, enabled| {
+            let mut notifications = vec![];
+            let mut changed = false;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(256., 180.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let bar = GlassNavigationBar::new(&mut selected, &["A", "B", "C"])
+                                .horizontal_margin(0.)
+                                .touch_slop(12.)
+                                .on_select(|i| notifications.push(i));
+                            changed = ui.add_enabled(enabled, bar).changed();
+                        });
+                },
+            );
+            (selected, changed, notifications)
+        };
+        let press = |x, pressed| Event::PointerButton {
+            pos: pos2(x, 24.),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let drag = |from, to| {
+            vec![
+                press(from, true),
+                Event::PointerMoved(pos2(to, 24.)),
+                press(to, false),
+            ]
+        };
+        assert_eq!(draw(vec![], true), (99, false, vec![]));
+        assert_eq!(draw(drag(20., 210.), true), (2, true, vec![2]));
+        assert_eq!(
+            draw(
+                vec![
+                    press(210., true),
+                    Event::PointerMoved(pos2(10., 24.)),
+                    press(210., false)
+                ],
+                true
+            ),
+            (2, false, vec![2])
+        );
+        assert_eq!(draw(drag(-1., 20.), true), (2, false, vec![]));
+        assert_eq!(draw(drag(210., 20.), false), (2, false, vec![]));
     }
 
     #[test]

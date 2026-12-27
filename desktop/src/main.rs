@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 mod bars;
+mod caption;
 mod demo;
 mod effects;
 mod events;
@@ -39,6 +40,7 @@ fn main() -> Result<()> {
         .find_map(|a| a.strip_prefix("--page="))
         .unwrap_or("0")
         .parse::<usize>()?;
+    let custom_caption = args.iter().any(|s| s == "--custom-caption");
     let gallery = args.iter().any(|a| a == "--gallery");
     let readme = args.iter().any(|a| a == "--readme");
     if gallery {
@@ -94,6 +96,8 @@ fn main() -> Result<()> {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE)
                             .show(ctx, |ui| bars.show(ui));
+                    } else if custom_caption {
+                        caption::show(ctx, &mut ui, false);
                     } else {
                         ui.show(ctx)
                     }
@@ -102,7 +106,13 @@ fn main() -> Result<()> {
         }
         return gpu.snapshot(Path::new(path), size, &ctx, output);
     }
-    host::run(ctx, ui, args.iter().any(|s| s == "--smoke-test"))
+    host::run(
+        ctx,
+        ui,
+        args.iter().any(|s| s == "--smoke-test"),
+        args.iter().any(|s| s == "--two-windows"),
+        custom_caption,
+    )
 }
 
 /// Render the README comparison set with a fresh widget state per screen,

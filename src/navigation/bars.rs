@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::TextureId;
+use crate::{GlassShadow, GlassShape, glass_shadow};
+use egui::{TextureId, emath::GuiRounding};
+use std::cell::OnceCell;
 
 pub(super) struct Options {
     align: Align,
@@ -11,6 +13,7 @@ pub(super) struct Options {
     shadow: bool,
     colors: Option<[Color32; 2]>,
     blur: Option<TextureId>,
+    caption_motion: OnceCell<Id>,
 }
 
 impl Default for Options {
@@ -22,6 +25,7 @@ impl Default for Options {
             shadow: true,
             colors: None,
             blur: None,
+            caption_motion: OnceCell::new(),
         }
     }
 }
@@ -60,14 +64,14 @@ impl Navigation<'_, false, true> {
 }
 
 impl<const F: bool> Navigation<'_, false, F> {
-    /// Total target height including wrapped captions, divider and safe area.
+    /// Current height including wrapped captions, divider and animated safe area.
     /// Call before allocating a pager or any other content above this bar.
     /// Use `.width(...)` if the host reserves a narrower viewport.
     pub fn height(&self, ui: &Ui) -> f32 {
         if self.labels.is_empty() {
             return 0.;
         }
-        let layout = self.measure_bar(ui, self.insets.caption);
+        let layout = self.measure_bar(ui);
         layout.top + layout.row + layout.padding.bottom
     }
 
@@ -112,8 +116,19 @@ struct Padding {
 }
 
 impl Insets {
-    fn padding(&self, caption: f32, floating: bool) -> Padding {
-        let inset = self.bottom.max(caption);
+    fn padding(&self, ui: &Ui, floating: bool, caption_id: Id) -> Padding {
+        if self.disabled {
+            return Padding {
+                bottom: 0.,
+                label: 0.,
+                minimum_height: 56.,
+            };
+        }
+        let ppp = ui.pixels_per_point();
+        let caption = BarTween::animated(ui, caption_id, self.caption.round_to_pixels(ppp));
+        // WindowInsets reports integer pixels. Compose rounds the animated
+        // caption before taking the union, then subtracts a pixel threshold.
+        let inset = self.bottom.max(caption).round_to_pixels(ppp);
         let minimum = if floating {
             if self.screen_radius > 0. {
                 (self.screen_radius * 0.38).clamp(12., 28.)
@@ -123,47 +138,37 @@ impl Insets {
         } else {
             (self.screen_radius * 0.25).min(21.)
         };
-        let bottom = if self.disabled {
-            0.
-        } else {
-            inset.max(minimum)
-        };
-        let compact = if self.disabled {
-            0.
-        } else {
-            (inset - 21.).clamp(0., 8.)
-        };
+        let bottom = inset.max(minimum.round_to_pixels(ppp));
+        let compact = (inset - 21.0_f32.round_to_pixels(ppp)).clamp(0., 8.);
         Padding {
             bottom,
-            label: if self.disabled {
-                0.
-            } else {
-                (8. - bottom).max(0.)
-            },
+            label: (8. - bottom).max(0.).round_to_pixels(ppp),
             minimum_height: 56. - compact,
         }
     }
 }
 
-// Tween the host caption independently of the navigation/cutout inset.
-// Preserve the actual intermediate value across direction changes.
+// Caption insets, icon placement and label alpha each have their own 300 ms
+// tween. Restart from the actual intermediate value when a target changes.
 #[derive(Clone, Copy)]
-struct CaptionInset {
+struct BarTween {
     from: f32,
     to: f32,
     start: f64,
 }
 
-impl CaptionInset {
+impl BarTween {
     fn at(self, now: f64) -> f32 {
+        if self.from == self.to {
+            return self.to;
+        }
         let t = (((now - self.start) / 0.3) as f32).clamp(0., 1.);
         egui::lerp(self.from..=self.to, fast_out_slow_in(t))
     }
 
-    fn animated(ui: &Ui, target: f32) -> f32 {
+    fn animated(ui: &Ui, id: Id, target: f32) -> f32 {
         let now = ui.input(|i| i.time);
         let reduced = ui.style().animation_time <= 0.;
-        let id = ui.next_auto_id().with("caption-inset");
         let value = ui.data_mut(|data| {
             let motion = data.get_temp_mut_or_insert_with(id, || Self {
                 from: target,
@@ -189,28 +194,48 @@ impl CaptionInset {
 struct FloatingLayout {
     start: f32,
     width: f32,
+    inset: f32,
     gap: f32,
     item: f32,
 }
 
+impl FloatingLayout {
+    // Non-weighted Row children are measured in order. Earlier destinations
+    // keep their preferred sizes, and the last child gets the remaining width.
+    fn slot(&self, index: usize) -> (f32, f32) {
+        let inner = (self.width - 2. * self.inset).max(0.);
+        let offset = ((self.item + self.gap) * index as f32).min(inner);
+        (
+            self.start + self.inset + offset,
+            self.item.min(inner - offset),
+        )
+    }
+}
+
 impl Options {
-    fn floating(&self, width: f32, count: f32, divider: f32) -> FloatingLayout {
-        // Keep 48-point targets as far as possible. When constrained, release
-        // the outside margin before consuming the 12-point inner gutters.
-        let natural = count * 60. + 12. + 2. * divider;
-        let free = (width - natural).max(0.);
-        let start = match self.align {
-            Align::Min => self.outside.min(free),
-            Align::Center => free / 2.,
-            Align::Max => free - self.outside.min(free),
+    fn floating(&self, width: f32, count: f32, divider: f32, ppp: f32) -> FloatingLayout {
+        // Column padding is applied before the Row measures its fixed gutters,
+        // spacing, and icon padding. Centered bars have no outside padding.
+        let outside = if self.align == Align::Center {
+            0.
+        } else {
+            self.outside.round_to_pixels(ppp).min(width)
         };
-        let width = width.min(natural);
-        let inner = (width - 2. * divider).max(0.);
-        let gap = ((inner - count * 48.) / (count + 1.)).clamp(0., 12.);
-        let item = ((inner - gap * (count + 1.)) / count).clamp(0., 48.);
+        let gap = 12.0_f32.round_to_pixels(ppp);
+        let item = 28.0_f32.round_to_pixels(ppp) + 2. * 10.0_f32.round_to_pixels(ppp);
+        let natural = count * (item + gap) + gap + 2. * divider;
+        let width_limit = width - outside;
+        let width = width_limit.min(natural);
+        let free = width_limit - width;
+        let start = match self.align {
+            Align::Min => outside,
+            Align::Center => (free / 2.).round_to_pixels(ppp).min(free),
+            Align::Max => free,
+        };
         FloatingLayout {
             start,
             width,
+            inset: (gap + divider).min(width * 0.5),
             gap,
             item,
         }
@@ -221,7 +246,7 @@ struct BarLayout {
     width: f32,
     start: f32,
     top: f32,
-    slot: f32,
+    docked_slot: f32,
     row: f32,
     padding: Padding,
     floating: FloatingLayout,
@@ -248,22 +273,27 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
 
     fn bar_surface(&self, ui: &Ui, rect: Rect, id: Id) {
         let p = Palette::of(ui);
-        let divider = self.divider_size();
+        let divider = self.bar_divider(ui);
         let radius = if F { self.bar.radius } else { 0. };
         let inner = if F { rect.shrink(divider) } else { rect };
         consume_background(ui, id, rect);
         if F {
-            if self.bar.shadow {
-                let shadow = egui::epaint::Shadow {
-                    blur: 10,
-                    color: Color32::from_black_alpha(51),
-                    ..Default::default()
-                };
-                ui.painter()
-                    .add(shadow.as_shape(inner, radius.min(26.).round() as u8));
-            }
             if self.divider {
                 fill_squircle(ui.painter(), rect, radius, p.divider);
+            }
+            if self.bar.shadow {
+                // The shared shadow renderer uses three design units per point.
+                glass_shadow(
+                    ui,
+                    inner,
+                    GlassShape::new(radius),
+                    GlassShadow {
+                        radius: 30.,
+                        color: Color32::from_black_alpha(51),
+                        ..GlassShadow::FLOAT
+                    },
+                    1.,
+                );
             }
         }
         let default = if F {
@@ -295,7 +325,16 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         }
     }
 
-    fn measure_bar(&self, ui: &Ui, caption: f32) -> BarLayout {
+    fn bar_divider(&self, ui: &Ui) -> f32 {
+        let thickness = self.divider_size();
+        if F {
+            thickness.round_to_pixels(ui.pixels_per_point())
+        } else {
+            thickness
+        }
+    }
+
+    fn measure_bar(&self, ui: &Ui) -> BarLayout {
         let count = self.labels.len() as f32;
         let available = ui.available_width();
         let width = self.width.unwrap_or_else(|| {
@@ -305,29 +344,37 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 72. * count
             }
         });
-        let padding = self.insets.padding(caption, F);
+        // A pager can add widgets between height() and add(bar). Keep the
+        // animation tied to the first measurement even if the auto ID moves.
+        let caption_id = *self
+            .bar
+            .caption_motion
+            .get_or_init(|| ui.auto_id_with(("caption-inset", F)));
+        let padding = self.insets.padding(ui, F, caption_id);
+        let ppp = ui.pixels_per_point();
         let (start, end) = if self.insets.disabled {
             (0., 0.)
         } else {
             (self.insets.start.min(width), self.insets.end)
         };
         let usable = (width - start - end).max(0.);
-        let divider = self.divider_size();
-        let floating = self.bar.floating(usable, count, divider);
-        let slot = if F { floating.item } else { usable / count };
+        let divider = self.bar_divider(ui);
+        let floating = self.bar.floating(usable, count, divider, ppp);
+        let docked_slot = usable / count;
         let selected = (*self.selected).min(self.labels.len() - 1);
         let mut captions = Vec::with_capacity(self.labels.len());
         let mut heights = Vec::with_capacity(self.labels.len());
         let mut row = if F {
-            FLOATING_HEIGHT
+            FLOATING_HEIGHT.round_to_pixels(ppp)
         } else {
             padding.minimum_height
         };
         for i in 0..self.labels.len() {
+            let slot = if F { floating.slot(i).1 } else { docked_slot };
             let text = self.bar_caption(ui, i, slot, i == selected);
             let text_height = text.as_ref().map_or(0., |c| c.size().y);
             let height = if F {
-                text_height.max(48.)
+                text_height.max(floating.item)
             } else if self.has_icon(i) && text.is_some() {
                 padding
                     .minimum_height
@@ -344,7 +391,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             width,
             start,
             top,
-            slot,
+            docked_slot,
             row,
             padding,
             floating,
@@ -354,19 +401,17 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
     }
 
     pub(super) fn show_bar(&mut self, ui: &mut Ui) -> Response {
-        let caption = CaptionInset::animated(ui, self.insets.caption);
         let BarLayout {
             width,
             start,
             top,
-            slot,
+            docked_slot,
             row,
             padding,
             floating,
             heights,
             mut captions,
-        } = self.measure_bar(ui, caption);
-        let divider = self.divider_size();
+        } = self.measure_bar(ui);
         let selected = (*self.selected).min(self.labels.len() - 1);
         let (rect, mut response) =
             ui.allocate_exact_size(vec2(width, top + row + padding.bottom), Sense::hover());
@@ -392,12 +437,12 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             .into_iter()
             .enumerate()
             .map(|(index, height)| {
-                let offset = if F {
-                    floating.start + divider + floating.gap * (index as f32 + 1.)
+                let (offset, slot) = if F {
+                    floating.slot(index)
                 } else {
-                    0.
+                    (docked_slot * index as f32, docked_slot)
                 };
-                let center = pos2(x(offset + slot * (index as f32 + 0.5)), y);
+                let center = pos2(x(offset + slot * 0.5), y);
                 Rect::from_center_size(center, vec2(slot, height))
             })
             .collect();
@@ -410,35 +455,47 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             let colors = self.item(i).colors.or(self.bar.colors).unwrap_or([base; 2]);
             let tint = content_color(colors[tab.selected as usize], tab.selected, tab.pressed);
             let icon = self.has_icon(i);
-            let alpha =
+            let (alpha, icon_top) =
                 if icon && !F && self.mode == NavigationBarDisplayMode::IconWithSelectedLabel {
-                    ui.ctx().animate_bool_with_time_and_easing(
-                        tab.hit.id.with("label"),
-                        tab.selected,
-                        if ui.style().animation_time > 0. {
-                            0.3
-                        } else {
-                            0.
-                        },
-                        fast_out_slow_in,
+                    let top = if tab.selected {
+                        8.
+                    } else {
+                        (padding.minimum_height - 26.) * 0.5
+                    };
+                    (
+                        BarTween::animated(ui, tab.hit.id.with("label"), f32::from(tab.selected)),
+                        BarTween::animated(ui, tab.hit.id.with("icon-top"), top)
+                            .round_to_pixels(ui.pixels_per_point()),
                     )
                 } else {
-                    1.
+                    (1., 8.)
                 };
             if icon {
                 // The selected-label mode reserves a fixed 8-point layout
                 // slot even while its icon moves over an invisible label.
                 let cy = if captions[i].is_some() {
-                    cell.top() + egui::lerp(padding.minimum_height * 0.5..=21., alpha)
+                    cell.top() + icon_top + 13.
                 } else {
                     cell.center().y
                 };
-                let size = Vec2::splat(if F { 28. } else { 26. });
+                let size = Vec2::splat(if F {
+                    let ppp = ui.pixels_per_point();
+                    (cell.width() - 2. * 10.0_f32.round_to_pixels(ppp))
+                        .clamp(0., 28.0_f32.round_to_pixels(ppp))
+                } else {
+                    26.
+                });
                 let bounds = Rect::from_center_size(pos2(cell.center().x, cy), size);
                 self.paint_icon(ui, &tab, bounds, tint);
             }
             if tab.selected != (i == selected) {
-                captions[i] = self.bar_caption(ui, i, slot, tab.selected);
+                let changed = self.bar_caption(ui, i, cell.width(), tab.selected);
+                if changed.as_ref().map(|c| c.size().y) != captions[i].as_ref().map(|c| c.size().y)
+                {
+                    ui.ctx()
+                        .request_discard("Navigation label wrapped after selection");
+                }
+                captions[i] = changed;
             }
             if let Some(caption) = &captions[i]
                 && alpha > 0.

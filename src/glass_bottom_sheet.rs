@@ -1,0 +1,239 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from GlassBottomSheet.kt and GlassBottomSheetSurface.kt (Apache-2.0).
+
+//! A glass sheet sharing the normal bottom sheet's modal host and gestures.
+//! Call `show` during both entry and exit. A host without a backdrop texture
+//! gets the theme's opaque sheet color.
+//!
+//! ```
+//! # fn example(ctx: &egui::Context, open: &mut bool, texture: egui::TextureId) {
+//! use miuix::GlassBottomSheet;
+//! GlassBottomSheet::new("downloads")
+//!     .title("Downloads")
+//!     .backdrop_texture(texture)
+//!     .end_action(|ui| {
+//!         if ui.button("Done").clicked() { ui.close(); }
+//!     })
+//!     .show(ctx, open, |ui| ui.label("No downloads"));
+//! # }
+//! ```
+
+mod header;
+mod surface;
+#[cfg(test)]
+mod tests;
+
+pub use surface::{GlassBottomSheetDefaults, GlassBottomSheetSurface, glass_bottom_sheet_surface};
+
+use crate::{
+    glass_effect::{EdgeStroke, GlassColorLayer},
+    sheets::{BottomSheet, BottomSheetResponse, SheetDecoration, SheetMotion, SheetPaint},
+};
+use egui::{Color32, Context, Rect, TextureId, Ui, Vec2, layers::ShapeIdx};
+use std::hash::Hash;
+
+pub type GlassBottomSheetResponse<R> = BottomSheetResponse<R>;
+
+/// Pinned title and actions above a vertically scrolling body. In progressive
+/// mode the header is overlaid and the scrollable body includes its top inset.
+#[must_use = "Call show each frame, including the exit animation"]
+pub struct GlassBottomSheet<'a> {
+    sheet: BottomSheet<'a>,
+    paint: Decoration,
+    insets: bool,
+}
+
+struct Decoration {
+    surface: GlassBottomSheetSurface,
+    overlay: bool,
+    progressive: Option<TextureId>,
+    offset: Option<f32>,
+    sample_scrim: bool,
+}
+
+impl<'a> GlassBottomSheet<'a> {
+    pub fn new(id: impl Hash) -> Self {
+        Self {
+            sheet: BottomSheet::new(("glass", id))
+                .motion(SheetMotion::Glass)
+                .inside_margin(GlassBottomSheetDefaults::INSIDE_MARGIN)
+                .dim_color(GlassBottomSheetDefaults::SCRIM_COLOR),
+            paint: Decoration {
+                surface: GlassBottomSheetSurface::new(),
+                overlay: false,
+                progressive: None,
+                offset: None,
+                sample_scrim: false,
+            },
+            insets: true,
+        }
+    }
+
+    pub fn title(mut self, title: &'a str) -> Self {
+        self.sheet = self.sheet.title(title);
+        self
+    }
+
+    pub fn start_action(mut self, action: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.sheet = self.sheet.start_action(action);
+        self
+    }
+
+    pub fn end_action(mut self, action: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.sheet = self.sheet.end_action(action);
+        self
+    }
+
+    pub fn header_bottom_content(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.sheet = self.sheet.header_bottom_content(content);
+        self
+    }
+
+    /// Replace all material settings including the corner radius.
+    pub fn surface(mut self, surface: GlassBottomSheetSurface) -> Self {
+        self.sheet = self.sheet.corner_radius(surface.radius);
+        self.paint.surface = surface;
+        self
+    }
+
+    /// A screen-space texture of the page and bars behind the sheet.
+    pub fn backdrop_texture(mut self, id: TextureId) -> Self {
+        self.paint.surface = self.paint.surface.backdrop_texture(id);
+        self
+    }
+
+    /// Use this for a page recorded *before* drawing the modal's scrim.
+    /// Leave it off for live captures which already include the animated dim.
+    pub fn sample_scrim(mut self, enabled: bool) -> Self {
+        self.paint.sample_scrim = enabled;
+        self
+    }
+
+    pub fn container_color(mut self, color: Color32) -> Self {
+        self.paint.surface = self.paint.surface.container_color(color);
+        self
+    }
+
+    pub fn material(mut self, layers: impl IntoIterator<Item = GlassColorLayer>) -> Self {
+        self.paint.surface = self.paint.surface.material(layers);
+        self
+    }
+
+    pub fn stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.paint.surface = self.paint.surface.stroke(stroke);
+        self
+    }
+
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.sheet = self.sheet.corner_radius(radius);
+        self.paint.surface = self.paint.surface.corner_radius(radius);
+        self
+    }
+
+    /// Enable the floating header. The first body item is padded automatically.
+    pub fn progressive_blur(mut self, enabled: bool) -> Self {
+        self.paint.overlay = enabled;
+        self
+    }
+
+    /// A second live capture of the panel and body, strongest at the top.
+    /// The title, actions and edge are painted after the capture. Without
+    /// this texture, progressive mode uses an opaque-to-clear gradient.
+    pub fn progressive_texture(mut self, id: TextureId) -> Self {
+        self.paint.progressive = Some(id);
+        self
+    }
+
+    /// Override the internal scroll reading, e.g. for the current pager tab.
+    pub fn scroll_offset(mut self, offset: f32) -> Self {
+        self.paint.offset = offset.is_finite().then_some(offset);
+        self
+    }
+
+    pub fn enable_window_dim(mut self, enabled: bool) -> Self {
+        self.sheet = self.sheet.enable_window_dim(enabled);
+        self
+    }
+
+    pub fn dim_color(mut self, color: Color32) -> Self {
+        self.sheet = self.sheet.dim_color(color);
+        self
+    }
+
+    pub fn drag_handle_color(mut self, color: Color32) -> Self {
+        self.sheet = self.sheet.drag_handle_color(color);
+        self
+    }
+
+    pub fn inside_margin(mut self, margin: Vec2) -> Self {
+        self.sheet = self.sheet.inside_margin(margin);
+        self
+    }
+
+    pub fn outside_margin(mut self, margin: Vec2) -> Self {
+        self.sheet = self.sheet.outside_margin(margin);
+        self
+    }
+
+    pub fn sheet_max_width(mut self, width: f32) -> Self {
+        self.sheet = self.sheet.sheet_max_width(width);
+        self
+    }
+
+    pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
+        self.insets = enabled;
+        self
+    }
+
+    /// Safe area above the panel and keyboard height below it, in points.
+    pub fn window_insets(mut self, top: f32, bottom: f32) -> Self {
+        self.sheet = self.sheet.window_insets(top, bottom);
+        self
+    }
+
+    pub fn allow_dismiss(mut self, allow: bool) -> Self {
+        self.sheet = self.sheet.allow_dismiss(allow);
+        self
+    }
+
+    pub fn enable_nested_scroll(mut self, enabled: bool) -> Self {
+        self.sheet = self.sheet.enable_nested_scroll(enabled);
+        self
+    }
+
+    /// Pass zero on cancellation or set the open flag to false on commit.
+    pub fn back_progress(mut self, fraction: f32) -> Self {
+        self.sheet = self.sheet.back_progress(fraction);
+        self
+    }
+
+    pub fn show<R>(
+        mut self,
+        ctx: &Context,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> GlassBottomSheetResponse<R> {
+        if !self.insets {
+            self.sheet = self.sheet.window_insets(0., 0.);
+        }
+        self.sheet.show_with(ctx, open, Some(&self.paint), content)
+    }
+}
+
+impl SheetDecoration for Decoration {
+    fn panel(&self, ui: &mut Ui, mut surface: SheetPaint) {
+        if !self.sample_scrim {
+            surface.scrim = Color32::TRANSPARENT;
+        }
+        self.surface.decorate(ui, surface);
+    }
+
+    fn overlay_header(&self) -> bool {
+        self.overlay
+    }
+
+    fn header(&self, ui: &Ui, header: Rect, radius: f32, scroll_y: f32, slot: ShapeIdx) {
+        self.paint_band(ui, header, radius, self.offset.unwrap_or(scroll_y), slot);
+    }
+}

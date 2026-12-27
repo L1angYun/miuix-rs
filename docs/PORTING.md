@@ -4,7 +4,7 @@
 
 ## 默认导航
 
-窄屏默认使用 [GlassNavigationBar](../src/glass.rs)。Home、Icon、Color、TextStyle 和 Settings 分别使用 HomeScreen、Photos、DecorationMaintenance、Book 和 AppSettings 图标。左右各留 24 个逻辑像素，胶囊最小高度为 54。桌面默认底距为 21，长标签可折成两行。选中指示器两侧有独立弹簧，拖动先预览，抬起后提交。
+窄屏默认使用 [GlassNavigationBar](../src/glass.rs)。Home、Icon、Color、TextStyle 和 Settings 分别使用 HomeScreen、Photos、DecorationMaintenance、Book 和 AppSettings 图标。左右各留 24 个逻辑像素，胶囊最小高度为 54。桌面默认底距为 21，长标签可折成两行。选中指示器两侧有独立弹簧，拖动先预览，抬起后提交。触摸阈值以内越过相邻项时只改变按压反馈。`touch_slop` 可调整阈值，`on_select` 可处理重复选中同一项。
 
 设置页可切换三种底栏。贴底款 [NavigationBar](../src/navigation/bars.rs) 支持图标配文字、仅图标、仅选中项显示文字。原版 [FloatingNavigationBar](../src/navigation/bars.rs) 只显示图标，可选居中、靠起点、靠终点。两者在开启模糊时分别覆盖 80% 和 60% 的主题底色。下图为同一窗口尺寸、同一页面的 Rust 实测，依次为贴底、原版悬浮、玻璃悬浮。上游首页参考图只用于第三种。
 
@@ -22,14 +22,16 @@
 
 | 上游 | Rust 代码和可操作内容 | 仍有差异 |
 | --- | --- | --- |
-| miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
+| miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[文本](../src/text.rs)、[图标](../src/icon.rs)、[列表弹窗](../src/list_popup.rs)、[横纵滚动条](../src/scaffold/scrollbar.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
 | miuix-icons-symbol | [920 个轮廓](../src/symbols)、[光栅化及字重插值](../src/symbols.rs)。支持 150–700 字重 | 字重主节点做了遍历测试，未对所有中间字重逐像素验证 |
 | miuix-core / miuix-squircle | [几何](../src/geometry.rs)、[主题](../src/theme.rs)、[53 个颜色角色及动态配色](../src/theme/scheme.rs)、[动画](../src/motion.rs)、[缓动和弹簧参数](../src/easing.rs) | 部分子控件仍用矩形裁剪。更改圆角的设置只影响部分示例 |
 | miuix-blur / miuix-material | [wgpu 渲染](../desktop/src/gpu.rs)、[背景捕获](../desktop/src/blur.rs)、[WGSL](../desktop/src/blur.wgsl)、[示例参数](../desktop/src/effects.rs) | 半分辨率玻璃模糊与系统渲染器不同。玻璃示例支持六种预设和弹层背景重新采样。前景隔离和设备倾斜光照只覆盖部分效果 |
-| miuix-glass | [底栏](../src/glass.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[锚点弹窗](../src/glass_popup.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板复用 BottomSheet。弹窗退场仅重放绘制内容，尚缺逐帧的前景模糊、控件变形弹窗和完整的多级菜单 |
-| miuix-preference | [五类偏好行](../src/preferences.rs)、[下拉菜单和选择器](../src/menus.rs) | 各种多级菜单、独立窗口和覆盖层的组合尚未全面覆盖 |
+| miuix-glass | [底栏](../src/glass.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[顶栏](../src/glass_top_app_bar.rs)、[底部面板](../src/glass_bottom_sheet.rs)、[形变弹窗](../src/glass_popup/transform.rs)、[二级菜单](../src/glass_secondary_popup.rs)、[按压效果](../src/glass_press.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板与普通面板共用手势和动画状态。形变弹窗已分离位置、尺寸、图标与菜单内容的透明度和模糊。锚点回弹和多级菜单转场仍需逐帧对照 |
+| miuix-preference | [偏好行和范围滑块](../src/preferences.rs)、[玻璃下拉偏好行](../src/glass_dropdown_preference.rs)、[下拉菜单和选择器](../src/menus.rs) | 各种多级菜单、独立窗口和覆盖层的组合尚未全面覆盖 |
 | miuix-nav | [类型化返回栈](../src/nav.rs)、[路由保存与恢复](../src/nav/snapshot.rs)、[分层转场与拖动返回](../src/nav/display.rs)、[路由示例](../desktop/src/routes.rs) | 支持预测进度、取消、速度衔接和退场前状态保留。系统返回回调、共享元素形变、页面内部状态持久化和多窗格过渡仍有差异 |
-| miuix-window | [Tauri 原生单窗口及运行时插件](../desktop/src/host.rs)、[输入适配](../desktop/src/events.rs) | 独立弹窗使用 egui 窗口。输入法支持提交文本，预编辑串和多原生窗口尚未打通 |
+| miuix-window | [Tauri 双窗口与事件分发](../desktop/src/host.rs)、[标题栏和缩放边缘](../src/window.rs)、[输入适配](../desktop/src/events.rs) | 主窗和 Color 子窗分别维护绘制、输入和缩放。普通弹窗仍使用 egui 图层。输入法支持提交文本，预编辑串和原生窗口材质仍缺失 |
+
+用 `--two-windows --custom-caption` 可同时打开主窗和 Color 子窗，并使用 32 个逻辑像素高的 Miuix 标题栏。两个窗口最小尺寸均为 380 × 600。标题栏独立于页面转场，窗口全屏时隐藏。双窗冒烟测试会在子窗销毁后继续绘制主窗，尚未在多台不同缩放比例的显示器间测试拖动。
 
 Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验证。系统字体、DPI 和显卡后端都会影响像素结果。动态配色用 [material-colors](https://docs.rs/material-colors/0.5.0/material_colors/) 生成色阶，按上游 MonetMapping 映射到各个角色。示例支持 10 种调色板风格，按风格选择可用的颜色规范。无自选种子色时沿用上游桌面回退色 `#6750A4`。Android 壁纸取色和触觉反馈未接入。关于页显示本项目版本、仓库和许可证。
 

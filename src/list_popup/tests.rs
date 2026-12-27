@@ -1,0 +1,236 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from OverlayListPopupTouchReleaseTest.kt (Apache-2.0).
+
+use super::*;
+use egui::{
+    CentralPanel, Event, PointerButton, Pos2, RawInput, Sense, TouchDeviceId, TouchId, TouchPhase,
+};
+
+#[test]
+fn placement_accounts_for_host_offset_edges_and_the_actual_pivot() {
+    use ListPopupAlign::*;
+    let host = Rect::from_min_size(pos2(20., 30.), vec2(400., 400.));
+    let anchor = Rect::from_min_size(pos2(170., 200.), vec2(60., 40.));
+    let pos = |align: ListPopupAlign, height, rtl| {
+        align.position(anchor, host, vec2(200., height), align.margins(), rtl)
+    };
+    assert_eq!(pos(Start, 100., false), pos2(170., 248.));
+    assert_eq!(pos(Start, 100., true), pos(End, 100., false));
+    assert_eq!(pos(TopEnd, 100., false), pos2(30., 240.));
+    assert_eq!(pos(BottomStart, 100., false), pos2(170., 100.));
+    let centered = Rect::from_min_size(pos(Start, 300., false), vec2(200., 300.));
+    assert_eq!(centered.center().y, anchor.center().y);
+    assert_eq!(layout::pivot(anchor, centered), centered.left_center());
+    let near_bottom = anchor.translate(vec2(0., 140.));
+    let above = Start.position(near_bottom, host, vec2(200., 100.), Start.margins(), false);
+    assert_eq!(above, pos2(170., 232.));
+    let covering = Rect::from_center_size(anchor.center(), vec2(240., 140.));
+    assert_eq!(layout::pivot(anchor, covering), anchor.center());
+}
+
+#[test]
+fn reveal_dim_and_predictive_back_have_separate_tracks() {
+    let mut motion = Motion::default();
+    motion.update(0., true, 0., true);
+    motion.update(0.2, true, 0., true);
+    let (_, alpha, dim) = motion.values();
+    assert_eq!(alpha, 1.);
+    assert!((dim - 0.866).abs() < 0.001);
+    motion.update(0.6, true, 0.5, true);
+    assert_eq!(motion.values().1, 0.5);
+    motion.update(1.4, true, 0., true);
+    assert_eq!(motion.values(), (1., 1., 1.));
+    motion.update(1.4, false, 0., true);
+    motion.update(1.448, false, 0., true);
+    let partial = motion.values();
+    assert!(partial.1 > 0. && partial.1 < 1.);
+    motion.update(1.448, true, 0., true);
+    assert_eq!(motion.values(), partial);
+}
+
+#[derive(Default)]
+struct Scene {
+    ctx: Context,
+    time: f64,
+    open: bool,
+    anchor: Pos2,
+    row: Pos2,
+    row_calls: usize,
+    selected: usize,
+    underlying: usize,
+    requests: usize,
+    finished: usize,
+    height: f32,
+    area_height: f32,
+    blue: bool,
+    thumb: bool,
+}
+
+impl Scene {
+    fn frame(&mut self, events: Vec<Event>) {
+        self.time += 0.016;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let output = self.ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let anchor = ui.button("Open");
+                self.anchor = anchor.rect.center();
+                if ui
+                    .allocate_response(ui.available_size(), Sense::click())
+                    .clicked()
+                {
+                    self.underlying += 1;
+                }
+                let popup = OverlayListPopup::new(&anchor)
+                    .open(&mut self.open)
+                    .enable_window_dim(false)
+                    .max_height(self.height)
+                    .on_dismiss_request(|| self.requests += 1)
+                    .on_dismiss_finished(|| self.finished += 1)
+                    .show_rows(12, |ui, i| {
+                        let (rect, row) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+                        ui.painter().rect_filled(rect, 0., Color32::BLUE);
+                        if i == 0 {
+                            self.row_calls += 1;
+                            self.row = rect.center();
+                        }
+                        if row.clicked() {
+                            self.selected += 1;
+                            ui.close();
+                        }
+                    });
+                if let Some(popup) = popup {
+                    self.area_height = popup.response.rect.height();
+                }
+            });
+        });
+        self.blue = output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.fill.b() > 0 && r.fill.r() == 0 && r.fill.g() == 0)
+        });
+        self.thumb = output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Rect(r) if r.rect.width() < 4. && r.rect.height() > 15. && r.fill.a() > 0)
+        });
+    }
+
+    fn contact(&mut self, pos: Pos2, phase: TouchPhase) {
+        let mut events = vec![Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(2),
+            phase,
+            pos,
+            force: None,
+        }];
+        if phase != TouchPhase::End {
+            events.push(Event::PointerMoved(pos));
+        }
+        if phase != TouchPhase::Move {
+            events.push(Event::PointerButton {
+                pos,
+                pressed: phase == TouchPhase::Start,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        if phase == TouchPhase::End {
+            events.push(Event::PointerGone);
+        }
+        self.frame(events);
+    }
+
+    fn tap(&mut self, pos: Pos2) {
+        self.contact(pos, TouchPhase::Start);
+        self.contact(pos, TouchPhase::End);
+    }
+
+    fn opened(height: f32) -> Self {
+        let mut s = Self {
+            height,
+            ..Default::default()
+        };
+        s.frame(vec![]);
+        s.tap(s.anchor);
+        for _ in 0..36 {
+            s.frame(vec![]);
+        }
+        assert!(s.open && s.blue && s.thumb);
+        s
+    }
+}
+
+#[test]
+fn next_contact_reaches_the_page_while_custom_rows_and_thumb_fade() {
+    for select in [false, true] {
+        let mut s = Scene::opened(160.);
+        assert_eq!(s.area_height, 160.);
+        let row = s.row;
+        s.tap(if select { row } else { pos2(400., 510.) });
+        assert!(!s.open);
+        assert_eq!(
+            (s.requests, s.underlying, s.selected),
+            (1, 0, usize::from(select))
+        );
+        let calls = s.row_calls;
+        s.tap(row);
+        s.frame(vec![]); // 48 ms after dismissal
+        assert!(s.blue && s.thumb);
+        assert_eq!(s.row_calls, calls);
+        assert_eq!(
+            (s.requests, s.underlying, s.selected),
+            (1, 1, usize::from(select))
+        );
+        for _ in 0..12 {
+            s.frame(vec![]);
+        }
+        assert!(!s.blue && !s.thumb);
+        assert_eq!(s.finished, 1);
+    }
+}
+
+#[test]
+fn reopening_during_exit_preserves_scroll_and_cancels_completion() {
+    let mut s = Scene::opened(600.);
+    assert_eq!(s.area_height, 8. * 44.);
+    let row = s.row;
+    let start = row + vec2(0., 130.);
+    s.contact(start, TouchPhase::Start);
+    for n in 1..=5 {
+        s.contact(start - vec2(0., 20. * n as f32), TouchPhase::Move);
+    }
+    s.contact(start - vec2(0., 100.), TouchPhase::End);
+    for _ in 0..90 {
+        s.frame(vec![]);
+    }
+    let scrolled = s.row;
+    assert!(s.open && scrolled.y < row.y);
+    s.tap(pos2(400., 510.));
+    assert!(!s.open);
+    s.tap(s.anchor);
+    for _ in 0..20 {
+        s.frame(vec![]);
+    }
+    assert!(s.open);
+    assert_eq!(s.row, scrolled);
+    assert_eq!((s.requests, s.finished), (1, 0));
+}
+
+#[test]
+fn disabled_animation_finishes_immediately_on_back() {
+    let mut s = Scene::opened(150.);
+    s.ctx.style_mut(|style| style.animation_time = 0.);
+    s.frame(vec![Event::Key {
+        key: Key::BrowserBack,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(!s.open && !s.blue);
+    s.frame(vec![]);
+    assert_eq!((s.requests, s.finished), (1, 1));
+}

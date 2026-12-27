@@ -3,7 +3,7 @@
 // Adapted from basic/{Scaffold,PullToRefresh,ScrollBar}.kt and utils/SpringUtils.kt.
 // The original Kotlin implementations are licensed under Apache-2.0.
 
-//! Page layout, touch refresh and an overlay scrollbar for egui.
+//! Page layout, touch refresh and overlay scrollbars for egui.
 //!
 //! ```
 //! use miuix::{TopAppBar, FloatingActionButton, scaffold::*};
@@ -30,18 +30,18 @@
 //! });
 //! ```
 
-use std::{hash::Hash, time::Duration};
+use std::hash::Hash;
 
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Margin, PointerButton, Rect, Response,
-    ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, WidgetInfo, pos2,
+    Align, Align2, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Response, ScrollArea,
+    Sense, Shape, Stroke, Ui, UiBuilder, Vec2,
     scroll_area::{ScrollAreaOutput, ScrollBarVisibility, ScrollSource},
     vec2,
 };
 
 use crate::{
     Palette,
-    geometry::{fill_squircle, squircle_points},
+    geometry::squircle_points,
     motion::{snap, spring},
 };
 
@@ -306,230 +306,14 @@ impl<'a> Scaffold<'a> {
     }
 }
 
-/// Floating, draggable scrollbar that does not reserve horizontal space.
-#[derive(Clone, Copy, Debug)]
-#[must_use = "call show or attach to display a scrollbar"]
-pub struct VerticalScrollBar {
-    fade: bool,
-    interactive: bool,
-    padding: Margin,
-    color: Option<Color32>,
-    track: Option<Color32>,
-    salt: Option<Id>,
-}
+mod scrollbar;
+pub use scrollbar::*;
 
-#[derive(Clone, Copy)]
-struct BarState {
-    offset: f32,
-    activity: f64,
-    grab: f32,
-}
-
-impl Default for VerticalScrollBar {
-    fn default() -> Self {
-        Self {
-            fade: true,
-            interactive: true,
-            padding: Margin::ZERO,
-            color: None,
-            track: None,
-            salt: None,
-        }
-    }
-}
-
-impl VerticalScrollBar {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn fade(mut self, enabled: bool) -> Self {
-        self.fade = enabled;
-        self
-    }
-    pub fn interactive(mut self, enabled: bool) -> Self {
-        self.interactive = enabled;
-        self
-    }
-    pub fn track_padding(mut self, padding: Margin) -> Self {
-        self.padding = padding;
-        self
-    }
-    pub fn thumb_color(mut self, color: Color32) -> Self {
-        self.color = Some(color);
-        self
-    }
-    pub fn track_color(mut self, color: Color32) -> Self {
-        self.track = Some(color);
-        self
-    }
-    pub fn id_salt(mut self, salt: impl Hash) -> Self {
-        self.salt = Some(Id::new(salt));
-        self
-    }
-
-    /// Create an egui scroll area with wheel, touch and kinetic scrolling.
-    pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R> {
-        let salt = self.salt.unwrap_or_else(|| ui.auto_id_with("miuix-scroll"));
-        let mut out = scroll_area(salt).show(ui, content);
-        self.attach(ui, &mut out);
-        out
-    }
-
-    /// Overlay an existing vertical ScrollArea configured with AlwaysHidden.
-    /// Returns None when there is no overflow or the track has no room.
-    pub fn attach<R>(self, ui: &mut Ui, out: &mut ScrollAreaOutput<R>) -> Option<Response> {
-        let view = out.inner_rect;
-        let max = out.content_size.y - view.height();
-        let top = view.top() + f32::from(self.padding.top.max(0));
-        let bottom = view.bottom() - f32::from(self.padding.bottom.max(0));
-        let height = bottom - top;
-        let right = view.right() - 3.46 - f32::from(self.padding.right.max(0));
-        if !max.is_finite()
-            || max <= 0.
-            || !view.is_positive()
-            || height <= 1.
-            || right <= view.left()
-        {
-            return None;
-        }
-        let length =
-            (height * view.height() / out.content_size.y).clamp(36.0_f32.min(height * 0.8), height);
-        let travel = height - length;
-        if travel <= 0. {
-            return None;
-        }
-        let id = out.id.with("miuix-thumb");
-        let now = ui.input(|i| i.time);
-        let mut offset = out.state.offset.y.clamp(0., max);
-        let mut state = ui.data(|d| d.get_temp::<BarState>(id)).unwrap_or(BarState {
-            offset,
-            activity: f64::NEG_INFINITY,
-            grab: length / 2.,
-        });
-        let y = top + travel * offset / max;
-        let strip = Rect::from_min_max(
-            pos2((right - 20.54).max(view.left()), top),
-            pos2(view.right(), bottom),
-        );
-        let interactive = self.interactive && ui.is_enabled();
-        let sense = if interactive {
-            Sense::click_and_drag()
-        } else {
-            Sense::hover()
-        };
-        let mut response = ui.interact(strip, id, sense);
-        if interactive {
-            let pointer = response.interact_pointer_pos();
-            if response.drag_started_by(PointerButton::Primary) {
-                let origin = ui
-                    .input(|i| i.pointer.press_origin())
-                    .map(|pos| {
-                        ui.ctx()
-                            .layer_transform_from_global(response.layer_id)
-                            .map_or(pos, |t| t * pos)
-                    })
-                    .or(pointer);
-                if let Some(pos) = origin {
-                    state.grab = if (y..=y + length).contains(&pos.y) {
-                        pos.y - y
-                    } else {
-                        length / 2.
-                    };
-                }
-            }
-            let drag = response.dragged_by(PointerButton::Primary)
-                || response.drag_stopped_by(PointerButton::Primary);
-            if let Some(pos) = pointer {
-                if drag {
-                    offset = ((pos.y - top - state.grab) / travel).clamp(0., 1.) * max;
-                } else if response.clicked() && !(y..=y + length).contains(&pos.y) {
-                    offset = ((pos.y - top - length / 2.) / travel).clamp(0., 1.) * max;
-                }
-            }
-            if response.has_focus() {
-                offset = ui.input(|input| {
-                    use egui::Key;
-                    if input.key_pressed(Key::Home) {
-                        0.
-                    } else if input.key_pressed(Key::End) {
-                        max
-                    } else if input.key_pressed(Key::PageDown) {
-                        (offset + view.height()).min(max)
-                    } else if input.key_pressed(Key::PageUp) {
-                        (offset - view.height()).max(0.)
-                    } else {
-                        offset
-                    }
-                });
-            }
-            if offset != out.state.offset.y {
-                out.state.offset.y = offset;
-                out.state.store(ui.ctx(), out.id);
-                response.mark_changed();
-                ui.ctx().request_repaint();
-            }
-            response = response.on_hover_cursor(if drag {
-                CursorIcon::Grabbing
-            } else {
-                CursorIcon::Grab
-            });
-        }
-        response
-            .widget_info(|| WidgetInfo::slider(interactive, f64::from(offset), "Scroll position"));
-        let active =
-            interactive && (response.hovered() || response.dragged() || response.has_focus());
-        if active || state.offset != offset || response.changed() {
-            state.activity = now;
-            state.offset = offset;
-        }
-        ui.data_mut(|d| d.insert_temp(id, state));
-        let elapsed = (now - state.activity).max(0.);
-        let opacity = if !self.fade || active {
-            1.
-        } else if elapsed < 1. {
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(1. - elapsed));
-            1.
-        } else if elapsed < 1.5 && ui.style().animation_time > 0. {
-            ui.ctx().request_repaint();
-            (3. - 2. * elapsed) as f32
-        } else {
-            0.
-        };
-        let highlight = if ui.style().animation_time > 0. {
-            ui.ctx()
-                .animate_bool_with_time(id.with("highlight"), active, 0.15)
-        } else if active {
-            1.
-        } else {
-            0.
-        };
-        if opacity > 0. {
-            let width = egui::lerp(3.64..=6., highlight);
-            let track = Rect::from_min_max(pos2(right - width, top), pos2(right, bottom));
-            let painter = ui.painter().with_clip_rect(view);
-            if let Some(color) = self.track {
-                fill_squircle(&painter, track, width / 2., color.gamma_multiply(opacity));
-            }
-            let thumb = Rect::from_min_size(
-                track.min + vec2(0., travel * offset / max),
-                vec2(width, length),
-            );
-            let color = self.color.unwrap_or_else(|| {
-                Palette::of(ui)
-                    .on_surface
-                    .gamma_multiply(0.1 + 0.2 * highlight)
-            });
-            fill_squircle(&painter, thumb, width / 2., color.gamma_multiply(opacity));
-        }
-        Some(response)
-    }
-}
-
-fn scroll_area(id: Id) -> ScrollArea {
-    ScrollArea::vertical()
+fn scroll_area(id: Id, horizontal: bool) -> ScrollArea {
+    ScrollArea::new([horizontal, !horizontal])
         .id_salt(id)
         .min_scrolled_height(0.)
+        .min_scrolled_width(0.)
         .auto_shrink([false, false])
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
 }
@@ -759,7 +543,7 @@ impl<'a> PullToRefresh<'a> {
             } else {
                 ScrollSource::MOUSE_WHEEL
             };
-            let mut area = scroll_area(id).scroll_source(source);
+            let mut area = scroll_area(id, false).scroll_source(source);
             if let Some(offset) = scroll_to {
                 area = area.vertical_scroll_offset(offset);
             }
@@ -845,7 +629,7 @@ fn damping(distance: f32, height: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Context, Event, Frame, Modifiers, Pos2, RawInput};
+    use egui::{CentralPanel, Context, Event, Frame, Modifiers, Pos2, RawInput, pos2};
 
     fn frame<T>(ctx: &Context, events: Vec<Event>, mut draw: impl FnMut(&mut Ui) -> T) -> T {
         let mut result = None;
@@ -925,6 +709,116 @@ mod tests {
             result.floating_action_button.unwrap().left_bottom(),
             pos2(22., 578.)
         );
+    }
+
+    #[test]
+    fn horizontal_scrollbar_preserves_height_and_scrolls_only_the_x_axis() {
+        let ctx = Context::default();
+        let draw = |ui: &mut Ui| {
+            HorizontalScrollBar::new().fade(false).show(ui, |ui| {
+                ui.set_min_width(1600.);
+                ui.available_height()
+            })
+        };
+        let initial = frame(&ctx, vec![], draw);
+        assert_eq!(initial.inner, 600.);
+        let pos = initial.inner_rect.center_bottom() - vec2(0., 5.);
+        let scroll = frame(
+            &ctx,
+            vec![Event::PointerMoved(pos), button(pos, true)],
+            draw,
+        );
+        assert_eq!(scroll.state.offset, vec2(600., 0.));
+        let dragged = pos + vec2(50., 0.);
+        let scroll = frame(&ctx, vec![Event::PointerMoved(dragged)], draw);
+        assert_eq!(scroll.state.offset, vec2(800., 0.));
+        frame(&ctx, vec![button(dragged, false)], draw);
+        assert_eq!(frame(&ctx, vec![], draw).state.offset, scroll.state.offset);
+    }
+
+    #[test]
+    fn scrollbar_axes_have_independent_ids_and_mirror_in_rtl() {
+        let ctx = Context::default();
+        let mut x = 0.;
+        let mut y = 0.;
+        let mut draw = |ui: &mut Ui| {
+            let id = Id::new("canvas");
+            let view = ui.max_rect();
+            let horizontal = HorizontalScrollBar::new()
+                .right_to_left(true)
+                .track_padding(Margin::symmetric(20, 0))
+                .fade(false)
+                .attach_adapter(
+                    ui,
+                    id,
+                    view,
+                    &mut HorizontalScrollAdapter::new(&mut x, 1600., 400.),
+                )
+                .unwrap();
+            let vertical = VerticalScrollBar::new()
+                .right_to_left(true)
+                .interactive(false)
+                .attach_adapter(
+                    ui,
+                    id,
+                    view,
+                    &mut VerticalScrollAdapter::new(&mut y, 2400., 600.),
+                )
+                .unwrap();
+            assert_ne!(horizontal.id, vertical.id);
+            assert_eq!(horizontal.rect.width(), 360.);
+            assert_eq!(vertical.rect.left(), view.left());
+            assert!(!vertical.sense.senses_click());
+        };
+        frame(&ctx, vec![], &mut draw);
+        let pos = pos2(25., 594.);
+        frame(
+            &ctx,
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ],
+            &mut draw,
+        );
+        assert_eq!(x, 1200.);
+        assert_eq!(y, 0.);
+    }
+
+    #[test]
+    fn standalone_horizontal_adapter_handles_keyboard_and_hidden_tracks() {
+        use egui::Key;
+        let ctx = Context::default();
+        let mut value = 200.;
+        for (key, expected) in [
+            (None, 200.),
+            (Some(Key::ArrowRight), 190.),
+            (Some(Key::End), 400.),
+            (Some(Key::Home), 0.),
+        ] {
+            let events = key
+                .into_iter()
+                .map(|key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect();
+            frame(&ctx, events, |ui| {
+                let mut adapter = HorizontalScrollAdapter::new(&mut value, 500., 100.);
+                let bar = HorizontalScrollBar::new().right_to_left(true);
+                let response = bar.show_adapter(ui, &mut adapter).unwrap();
+                if key.is_none() {
+                    response.request_focus();
+                }
+                assert_eq!(response.changed(), key.is_some());
+                let mut fitting = HorizontalScrollAdapter::new(&mut value, 100., 100.);
+                assert!(bar.show_adapter(ui, &mut fitting).is_none());
+            });
+            assert_eq!(value, expected);
+        }
     }
 
     #[test]

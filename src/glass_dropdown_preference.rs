@@ -1,0 +1,480 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from the Apache-2.0 GlassDropdownPreference.kt and
+// GlassDropdownEntries.kt in compose-miuix-ui/miuix.
+
+//! Preference rows with caller-owned selections and an animated glass menu.
+//!
+//! ```
+//! use miuix::GlassDropdownPreference;
+//! fn settings(ui: &mut egui::Ui, theme: &mut usize) {
+//!     ui.add(GlassDropdownPreference::new("Theme", theme, &["System", "Light", "Dark"])
+//!         .summary("Choose the application appearance"));
+//! }
+//! ```
+
+use crate::{
+    Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface,
+    Palette, Preference, Symbol, Text, TextOverflow, typography::TextStyles,
+};
+use egui::{
+    Align, CursorIcon, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui, Widget,
+    WidgetInfo, WidgetType, vec2,
+};
+
+type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
+
+#[derive(Clone, Copy)]
+enum Choices<'a> {
+    Labels(&'a [&'a str]),
+    Entry(DropdownEntry<'a>),
+    Groups(&'a [DropdownEntry<'a>]),
+}
+
+impl Choices<'_> {
+    fn has_items(self) -> bool {
+        match self {
+            Self::Labels(labels) => !labels.is_empty(),
+            Self::Entry(entry) => !entry.items.is_empty(),
+            Self::Groups(groups) => groups.iter().any(|g| !g.items.is_empty()),
+        }
+    }
+
+    fn value(self, index: Option<usize>) -> String {
+        match self {
+            Self::Labels(labels) => index
+                .and_then(|i| labels.get(i).copied())
+                .unwrap_or_default()
+                .to_owned(),
+            Self::Entry(entry) => {
+                let selected = match index {
+                    Some(i) => entry.items.get(i),
+                    None => entry.items.iter().find(|item| item.selected),
+                };
+                selected.map_or_else(String::new, |item| item.text.to_owned())
+            }
+            Self::Groups(groups) => groups
+                .iter()
+                .flat_map(|g| g.items)
+                .filter(|item| item.selected && !item.text.trim().is_empty())
+                .map(|item| item.text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    // Borrow grouped and independently selected rows directly. Only indexed
+    // menus need a temporary list, and only while their panel is live.
+    fn popup(self, index: Option<usize>, popup: GlassDropdownPopup<'_>) -> Option<(usize, usize)> {
+        let items: Vec<_> = match self {
+            Self::Groups(groups) => return popup.show(groups),
+            Self::Entry(entry) if index.is_none() => return popup.show(&[entry]),
+            Self::Entry(entry) => entry
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    item.enabled(entry.enabled && item.enabled)
+                        .selected(index == Some(i))
+                })
+                .collect(),
+            Self::Labels(labels) => labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| DropdownItem::new(label).selected(index == Some(i)))
+                .collect(),
+        };
+        popup.show(&[DropdownEntry::new(&items)])
+    }
+}
+
+/// A clickable preference with a trailing selection and glass dropdown.
+///
+/// Empty lists disable the row. For independently selected groups, handle
+/// [`DropdownResponse::activated`] and supply updated item flags each frame.
+#[must_use = "call show or add the preference to a Ui"]
+pub struct GlassDropdownPreference<'a> {
+    title: &'a str,
+    summary: Option<&'a str>,
+    icon: Option<Symbol>,
+    choices: Choices<'a>,
+    selected: Option<&'a mut usize>,
+    enabled: bool,
+    show_value: bool,
+    collapse: bool,
+    surface: GlassSurface,
+    width: Option<f32>,
+    start: Option<(f32, Slot<'a>)>,
+    bottom: Option<Slot<'a>>,
+    on_expanded_change: Option<Box<dyn FnOnce(bool) + 'a>>,
+}
+
+impl<'a> GlassDropdownPreference<'a> {
+    /// Bind a list of labels to a caller-owned index.
+    pub fn new(title: &'a str, selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
+        Self::build(title, Some(selected), Choices::Labels(labels))
+    }
+
+    /// Bind an index to options with optional icons and summaries.
+    pub fn from_items(
+        title: &'a str,
+        selected: &'a mut usize,
+        items: &'a [DropdownItem<'a>],
+    ) -> Self {
+        Self::build(
+            title,
+            Some(selected),
+            Choices::Entry(DropdownEntry::new(items)),
+        )
+    }
+
+    /// Use the entry's selection flags and report activations through `show`.
+    pub fn from_entry(title: &'a str, entry: DropdownEntry<'a>) -> Self {
+        Self::build(title, None, Choices::Entry(entry))
+    }
+
+    /// Preserve original group indices, including positions occupied by empty groups.
+    pub fn from_entries(title: &'a str, entries: &'a [DropdownEntry<'a>]) -> Self {
+        Self::build(title, None, Choices::Groups(entries))
+    }
+
+    fn build(title: &'a str, selected: Option<&'a mut usize>, choices: Choices<'a>) -> Self {
+        Self {
+            title,
+            summary: None,
+            icon: None,
+            choices,
+            selected,
+            enabled: true,
+            show_value: true,
+            collapse: !matches!(choices, Choices::Groups(groups) if groups.len() > 1),
+            surface: GlassSurface::new(),
+            width: None,
+            start: None,
+            bottom: None,
+            on_expanded_change: None,
+        }
+    }
+
+    pub fn summary(mut self, summary: &'a str) -> Self {
+        self.summary = Some(summary);
+        self
+    }
+
+    /// Add a leading symbol to the preference row.
+    pub fn icon(mut self, icon: Symbol) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub fn show_value(mut self, show: bool) -> Self {
+        self.show_value = show;
+        self
+    }
+
+    /// Defaults to closing after selection for at most one supplied group.
+    pub fn collapse_on_selection(mut self, collapse: bool) -> Self {
+        self.collapse = collapse;
+        self
+    }
+
+    /// Configure the glass material, including its optional backdrop.
+    pub fn surface(mut self, surface: GlassSurface) -> Self {
+        self.surface = surface;
+        self
+    }
+
+    /// Override the default popup width, subject to the glass popup limits.
+    pub fn width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.width = Some(width);
+        }
+        self
+    }
+
+    /// Set the backdrop without changing the other surface settings.
+    pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
+        self.surface = self.surface.backdrop_texture(texture);
+        self
+    }
+
+    /// Use a custom leading slot in place of the symbol.
+    pub fn start_action(mut self, width: f32, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.start = Some((width.max(0.), Box::new(content)));
+        self
+    }
+
+    /// Append an optional control beneath the preference.
+    pub fn bottom_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.bottom = Some(Box::new(content));
+        self
+    }
+
+    /// Notify the caller once per opening or dismissal.
+    pub fn on_expanded_change(mut self, callback: impl FnOnce(bool) + 'a) -> Self {
+        self.on_expanded_change = Some(Box::new(callback));
+        self
+    }
+
+    pub fn show(self, ui: &mut Ui) -> DropdownResponse {
+        let selected = self.selected.as_deref().copied();
+        let enabled = self.enabled && self.choices.has_items();
+        let value = if self.show_value {
+            self.choices.value(selected)
+        } else {
+            String::new()
+        };
+        let row = ui
+            .add_enabled_ui(enabled, |ui| {
+                let mut preference = Preference::new(self.title).clickable();
+                if let Some(summary) = self.summary {
+                    preference = preference.summary(summary);
+                }
+                let margin = Margin {
+                    left: self
+                        .start
+                        .as_ref()
+                        .map_or(if self.icon.is_some() { 38 } else { 0 }, |(width, _)| {
+                            width.round() as i8
+                        }),
+                    ..Default::default()
+                };
+                let frame = Frame::NONE
+                    .inner_margin(margin)
+                    .show(ui, |ui| preference.show(ui, |ui| end_action(ui, &value)));
+                let mut row = frame.inner;
+                if let Some((_, start)) = self.start {
+                    let mut slot = frame.response.rect;
+                    slot.max.x = row.response.rect.left();
+                    let mut leading = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(slot)
+                            .layout(egui::Layout::left_to_right(Align::Center)),
+                    );
+                    leading.shrink_clip_rect(slot);
+                    start(&mut leading);
+                } else if let Some(icon) = self.icon {
+                    let p = Palette::of(ui);
+                    let tint = if ui.is_enabled() {
+                        p.on_surface
+                    } else {
+                        p.disabled_text
+                    };
+                    let mut slot = frame.response.rect;
+                    slot.max.x = row.response.rect.left();
+                    let rect =
+                        Rect::from_center_size(slot.left_center() + vec2(28., 0.), vec2(24., 24.));
+                    icon.paint(ui.painter(), rect, tint);
+                    let leading = ui.interact(slot, row.response.id.with("icon"), Sense::CLICK);
+                    row.response |= leading.on_hover_cursor(CursorIcon::PointingHand);
+                }
+                row
+            })
+            .inner;
+        if let Some(bottom) = self.bottom {
+            ui.add_enabled_ui(enabled, bottom);
+        }
+        let mut response = row.response;
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::ComboBox, response.enabled(), self.title)
+        });
+
+        // The row owns the action, but the panel follows the live value
+        // bounds when a scroll or a change of selection repositions them.
+        let ctx = ui.ctx();
+        let id = Popup::default_response_id(&response);
+        let was_open = Popup::is_id_open(ctx, id);
+        let enabled = enabled && response.enabled();
+        if !enabled {
+            Popup::close_id(ctx, id);
+        }
+        let bounds = ctx
+            .layer_transform_to_global(response.layer_id)
+            .map_or(row.inner, |transform| transform * row.inner);
+        let mut popup = GlassDropdownPopup::new(&response)
+            .surface(self.surface)
+            .value_anchor(bounds)
+            .collapse_on_selection(self.collapse);
+        if let Some(width) = self.width {
+            popup = popup.width(width);
+        }
+        let activated = if enabled && (was_open || response.clicked()) {
+            self.choices.popup(selected, popup)
+        } else {
+            // Continue replaying the non-interactive exit animation.
+            popup.show(&[])
+        };
+        let expanded = enabled && Popup::is_id_open(ctx, id);
+        if was_open
+            && !expanded
+            && enabled
+            && (activated.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+        {
+            response.request_focus();
+        }
+        if let Some((_, index)) = activated {
+            let changed = match self.selected {
+                Some(current) => std::mem::replace(current, index) != index,
+                None => true,
+            };
+            if changed {
+                response.mark_changed();
+            }
+            ctx.request_repaint();
+        }
+        let previous = ctx.data_mut(|data| {
+            let key = id.with("glass.preference.expanded");
+            let previous = data.get_temp::<bool>(key).unwrap_or(false);
+            if previous != expanded {
+                data.insert_temp(key, expanded);
+            }
+            previous
+        });
+        if previous != expanded
+            && let Some(notify) = self.on_expanded_change
+        {
+            notify(expanded);
+        }
+        DropdownResponse {
+            response,
+            activated,
+            expanded,
+        }
+    }
+}
+
+impl Widget for GlassDropdownPreference<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        self.show(ui).response
+    }
+}
+
+fn end_action(ui: &mut Ui, value: &str) -> Rect {
+    let p = Colors::of(ui);
+    let tint = if !ui.is_enabled() {
+        p.disabled_on_secondary_variant
+    } else {
+        p.on_surface_variant_actions
+    };
+    ui.spacing_mut().item_spacing.x = 8.;
+    let (arrow, _) = ui.allocate_exact_size(vec2(10., 16.), Sense::hover());
+    Symbol::CallOutMenu.paint_weighted(
+        ui.painter(),
+        Rect::from_center_size(arrow.center(), vec2(14., 32.)),
+        tint,
+        250.,
+    );
+    let width = ui.available_width().max(0.);
+    if value.is_empty() || width == 0. {
+        return arrow;
+    }
+    let text = Text::new(value)
+        .style(TextStyles::default().body2)
+        .color(tint)
+        .text_align(Align::Max)
+        .overflow(TextOverflow::Ellipsis);
+    let layout = text.layout(ui, ui.available_size());
+    let (rect, response) = ui.allocate_exact_size(layout.size, Sense::hover());
+    if layout.has_visual_overflow() {
+        response.on_hover_text(value);
+    }
+    ui.painter_at(rect)
+        .galley(rect.min + layout.offset, layout.galley, tint);
+    arrow.union(rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_values_skip_empty_groups_and_blank_labels() {
+        let first = [DropdownItem::new("A").selected(true)];
+        let last = [
+            DropdownItem::new("  ").selected(true),
+            DropdownItem::new("B").selected(true).enabled(false),
+        ];
+        let groups = [
+            DropdownEntry::new(&[]),
+            DropdownEntry::new(&first).enabled(false),
+            DropdownEntry::new(&last),
+        ];
+        let choices = Choices::Groups(&groups);
+        assert_eq!(choices.value(None), "A\nB");
+        assert!(choices.has_items());
+        assert!(!Choices::Groups(&[DropdownEntry::new(&[])]).has_items());
+        assert!(!GlassDropdownPreference::from_entries("Test", &groups).collapse);
+    }
+
+    #[test]
+    fn bound_index_overrides_item_flags_without_clamping() {
+        let items = [
+            DropdownItem::new("A").selected(true),
+            DropdownItem::new("B"),
+        ];
+        let choices = Choices::Entry(DropdownEntry::new(&items));
+        assert_eq!(choices.value(None), "A");
+        assert_eq!(choices.value(Some(1)), "B");
+        assert_eq!(choices.value(Some(9)), "");
+        assert_eq!(Choices::Labels(&["A", "B"]).value(Some(1)), "B");
+    }
+
+    #[test]
+    fn disabling_an_open_preference_dismisses_and_notifies_only_once() {
+        let ctx = egui::Context::default();
+        let mut state = Vec::new();
+        let mut selected = 1;
+        let mut id = egui::Id::NULL;
+        for (open, enabled) in [
+            (false, true),
+            (true, true),
+            (true, true),
+            (false, false),
+            (false, false),
+        ] {
+            if open {
+                Popup::open_id(&ctx, id);
+            }
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row = GlassDropdownPreference::new("Mode", &mut selected, &["A", "B"])
+                        .enabled(enabled)
+                        .on_expanded_change(|expanded| state.push(expanded))
+                        .show(ui);
+                    id = Popup::default_response_id(&row.response);
+                    assert_eq!(row.expanded, open);
+                    assert!(row.activated.is_none());
+                });
+            });
+        }
+        assert_eq!(state, [true, false]);
+        assert_eq!(selected, 1);
+        assert!(!Popup::is_id_open(&ctx, id));
+    }
+
+    #[test]
+    fn empty_and_disabled_rows_cannot_open_or_change_selection() {
+        let ctx = egui::Context::default();
+        let mut index = 7;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let empty = GlassDropdownPreference::new("Empty", &mut index, &[]).show(ui);
+                assert!(!empty.response.enabled() && !empty.expanded);
+                let disabled = GlassDropdownPreference::new("Disabled", &mut index, &["A"])
+                    .summary("Unavailable")
+                    .icon(Symbol::Ok)
+                    .enabled(false)
+                    .show(ui);
+                assert!(!disabled.response.enabled() && !disabled.expanded);
+                assert_eq!(disabled.activated, None);
+                assert!(!disabled.response.changed());
+            });
+        });
+        assert_eq!(index, 7);
+    }
+}

@@ -10,10 +10,11 @@ use egui::{
     UiBuilder, Vec2, emath::RectAlign, pos2, vec2,
 };
 use miuix::{
-    ArrowPreference, BottomSheet, Card, Divider, GlassActionBar, GlassCard, GlassDialog,
-    GlassDialogButton, GlassFloatingActionButton, GlassIconButton, GlassNavigationBar,
-    GlassSearchOverlay, GlassSurface, GlassTabRow, GlassTextField, Palette, Preference,
-    SheetMotion, SliderPreference, SmallTitle, SwitchPreference, Symbol, VerticalScrollBar,
+    ArrowPreference, Card, Divider, DropdownEntry, DropdownItem, GlassActionBar, GlassBottomSheet,
+    GlassCard, GlassDialog, GlassDialogButton, GlassFloatingActionButton, GlassIconButton,
+    GlassIconDropdownMenu, GlassNavigationBar, GlassSearchOverlay, GlassSurface, GlassTabRow,
+    GlassTextField, Palette, Preference, SliderPreference, SmallTitle, SwitchPreference, Symbol,
+    VerticalScrollBar,
 };
 
 const GLASS: TextureId = TextureId::User(u64::MAX - 1);
@@ -78,7 +79,6 @@ pub struct GlassPage {
     wallpaper: bool,
     sort: usize,
     reversed: bool,
-    submenu: bool,
     log: usize,
     long: usize,
     grouped: [usize; 2],
@@ -115,7 +115,6 @@ impl Default for GlassPage {
             wallpaper: false,
             sort: 0,
             reversed: false,
-            submenu: false,
             log: 2,
             long: 0,
             grouped: [2, 0],
@@ -173,18 +172,21 @@ impl GlassPage {
         } else {
             0.
         };
-        let top = 60. + pinned_height;
-        let expanded = screen.width() < 600.;
+        let appbar = miuix::GlassTopAppBar::new("Glass Component");
+        let top = appbar.expandable(screen.width() < 600.).expanded_height(ui) + pinned_height;
+        let fixed = miuix::GlassTopAppBar::new("Glass Component")
+            .expandable(false)
+            .expanded_height(ui);
         let scroll = VerticalScrollBar::new()
             .id_salt("glass-content")
             .track_padding(Margin {
-                top: top as i8,
+                top: (fixed + pinned_height) as i8,
                 bottom: 82,
                 ..Default::default()
             })
             .show(ui, |ui| {
                 ui.set_width(screen.width());
-                ui.add_space(top + if expanded { 56. } else { 0. });
+                ui.add_space(top);
                 if !pinned {
                     ui.add(SmallTitle::new("TabRow"));
                     Frame::NONE
@@ -202,12 +204,10 @@ impl GlassPage {
             state.store(ui.ctx(), scroll.id);
             ui.ctx().request_repaint();
         }
-        let extra = if expanded { (56. - offset).max(0.) } else { 0. };
         let layer = ui.layer_id();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
-        let back = self.top_bar(ui, screen, top, extra, offset > 0.);
+        let (back, band) = self.top_bar(ui, screen, offset);
         if scale < 1. && ui.opacity() > 0. {
-            let band = Rect::from_min_size(screen.min, vec2(screen.width(), top + extra));
             let transform =
                 egui::emath::TSTransform::new(band.center().to_vec2() * (1. - scale), scale);
             ui.ctx().graphics_mut(|graphics| {
@@ -230,7 +230,6 @@ impl GlassPage {
 
     fn open_search(&mut self, ctx: &egui::Context) {
         Popup::close_all(ctx);
-        self.submenu = false;
         self.search = true;
     }
 
@@ -254,92 +253,60 @@ impl GlassPage {
         }
     }
 
-    fn top_bar(
-        &mut self,
-        ui: &mut Ui,
-        screen: Rect,
-        height: f32,
-        extra: f32,
-        scrolled: bool,
-    ) -> bool {
-        let p = Palette::of(ui);
-        let band = Rect::from_min_size(screen.min, vec2(screen.width(), height + extra));
-        ui.interact(band, ui.id().with("top-band"), Sense::click());
-        if scrolled {
-            if self.progressive {
-                let viewport = ui.ctx().screen_rect();
-                let r = Rect::from_min_max(band.min, band.max + vec2(0., 16.));
-                let uv = Rect::from_min_max(
-                    ((r.min - viewport.min) / viewport.size()).to_pos2(),
-                    ((r.max - viewport.min) / viewport.size()).to_pos2(),
-                );
-                ui.painter().image(PROGRESSIVE, r, uv, C::WHITE);
-            }
-            ui.painter().rect_filled(
-                band,
-                0.,
-                p.page_surface
-                    .gamma_multiply(if self.progressive { 0.52 } else { 0.95 }),
-            );
-        }
-        let finish = self.finish;
-        let mut button = |x: f32, icon, label| {
-            let r = Rect::from_min_size(pos2(x, screen.top() + 8.), Vec2::splat(44.));
-            let mut child = ui.new_child(UiBuilder::new().id_salt(label).max_rect(r));
-            child.add(finish.icon(icon, label).shadow(scrolled))
-        };
+    fn top_bar(&mut self, ui: &mut Ui, screen: Rect, offset: f32) -> (bool, Rect) {
+        let scrolled = offset > 0.;
+        let mut header = ui.new_child(UiBuilder::new().id_salt("glass-header").max_rect(screen));
         let mut back = false;
-        if self.alternate {
-            if button(screen.left() + 12., Symbol::Close1, "Close action mode").clicked() {
-                self.alternate = false;
-            }
-        } else {
-            back = button(screen.left() + 12., Symbol::ChevronBackward, "Back").clicked();
-            let search = button(screen.right() - 108., Symbol::Search, "Search");
-            if search.clicked() {
-                self.open_search(&search.ctx);
-            }
-            self.sort_menu(button(screen.right() - 56., Symbol::Settings, "Sort"));
+        let mut close = false;
+        let mut search = false;
+        let mut settings = None;
+        let bar = miuix::GlassTopAppBar::new("Glass Component")
+            .expandable(screen.width() < 600.)
+            .scroll_offset(offset)
+            .is_content_scrolled(scrolled)
+            .backdrop_texture(GLASS)
+            .progressive_texture(PROGRESSIVE)
+            .progressive_blur(self.progressive)
+            .foreground_filter(crate::gpu::bar_filter)
+            .surface_alpha(self.finish.alpha)
+            .stroke(self.finish.stroke != 0)
+            .show_alternate_buttons(self.alternate)
+            .alternate_navigation_icon(|nav| {
+                close = nav
+                    .icon_button(Symbol::Close1, "Close action mode")
+                    .clicked();
+            })
+            .alternate_actions(|_| {})
+            .show_with_bottom(
+                &mut header,
+                |nav| back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked(),
+                |actions| {
+                    settings = Some(actions.icon_button(Symbol::Settings, "Sort"));
+                    search = actions.icon_button(Symbol::Search, "Search").clicked();
+                },
+                |ui| {
+                    if self.placement == 0 {
+                        Frame::NONE
+                            .inner_margin(Margin {
+                                left: 12,
+                                right: 12,
+                                top: 6,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| self.tab_rows(ui, self.count + 1, scrolled));
+                    }
+                },
+            );
+        if close {
+            self.alternate = false;
         }
-        if extra <= 15. {
-            let r = Rect::from_min_max(
-                screen.min + vec2(64., 0.),
-                pos2(screen.right() - 116., screen.top() + 60.),
-            );
-            let center = if screen.width() < 500. {
-                r.center()
-            } else {
-                pos2(screen.center().x, r.center().y)
-            };
-            ui.painter_at(r).text(
-                center,
-                Align2::CENTER_CENTER,
-                "Glass Component",
-                FontId::proportional(19.),
-                p.on_background,
-            );
-        } else {
-            let bounds = Rect::from_min_max(
-                screen.min + vec2(0., 60.),
-                pos2(screen.right(), screen.top() + 60. + extra),
-            );
-            ui.painter_at(bounds).text(
-                bounds.left_bottom() + vec2(26., -28.),
-                Align2::LEFT_CENTER,
-                "Glass Component",
-                FontId::proportional(31.6),
-                p.on_background,
-            );
+        if search {
+            self.open_search(ui.ctx());
         }
-        if self.placement == 0 {
-            let area = Rect::from_min_max(
-                screen.min + vec2(12., 66. + extra),
-                band.max - vec2(12., 0.),
-            );
-            let mut child = ui.new_child(UiBuilder::new().id_salt("top-tabs").max_rect(area));
-            self.tab_rows(&mut child, self.count + 1, scrolled);
+        if let Some(trigger) = settings {
+            self.sort_menu(&trigger);
         }
-        back
+        (back, bar.rect)
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui, screen: Rect) {
@@ -429,8 +396,14 @@ const MATERIALS: [&str; 7] = [
 const LOGS: [&str; 5] = ["Verbose", "Debug", "Info", "Warn", "Error"];
 const ORDER: [&str; 3] = ["Updated", "Created", "Title"];
 impl Finish {
-    fn popup(self, anchor: &Response, align: RectAlign, content: impl FnOnce(&mut Ui)) {
-        miuix::GlassPopup::new(anchor)
+    fn popup(
+        self,
+        anchor: &miuix::GlassPopupAnchor,
+        align: RectAlign,
+        content: impl FnOnce(&mut Ui),
+    ) {
+        miuix::GlassTransformPopup::anchored(anchor)
+            .foreground_filter(crate::gpu::popup_filter)
             .align(align)
             .width(244.)
             .padding(Margin::same(8))
@@ -446,12 +419,13 @@ impl Finish {
         selected: &mut usize,
         labels: &[&str],
     ) {
-        let anchor = dropdown_anchor(ui, title, summary);
-        self.popup(&anchor, RectAlign::BOTTOM_END, |ui| {
-            if choices(ui, selected, labels) {
-                ui.close();
-            }
-        });
+        let mut preference = miuix::GlassDropdownPreference::new(title, selected, labels)
+            .width(244.)
+            .surface(self.surface().backdrop_texture(OVERLAY_GLASS));
+        if let Some(text) = summary {
+            preference = preference.summary(text);
+        }
+        preference.show(ui);
     }
 }
 
@@ -534,97 +508,43 @@ fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
     ui.add_space(12.);
 }
 
-fn popup_action(
-    ui: &mut Ui,
-    symbol: Symbol,
-    title: &str,
-    subtitle: Option<&str>,
-    back: bool,
-) -> bool {
-    let p = Palette::of(ui);
-    let height = if subtitle.is_some() { 60. } else { 48. };
-    let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-    let painter = ui.painter_at(r);
-    if hit.hovered() || hit.has_focus() {
-        painter.rect_filled(r, 14., p.on_surface.gamma_multiply(0.06));
-    }
-    symbol.paint(
-        &painter,
-        Rect::from_center_size(r.left_center() + vec2(25., 0.), Vec2::splat(25.)),
-        p.on_surface,
-    );
-    let origin = r.left_center() + vec2(48., 0.);
-    let mut title_y = 0.;
-    if let Some(text) = subtitle {
-        title_y = -9.;
-        painter.text(
-            origin + vec2(0., 11.),
-            Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(13.),
-            p.on_background_variant,
-        );
-        let arrow = if back {
-            Symbol::ChevronBackward
-        } else {
-            Symbol::ChevronForward
-        };
-        arrow.paint(
-            &painter,
-            Rect::from_center_size(r.right_center() - vec2(20., 0.), Vec2::splat(18.)),
-            p.on_background_variant,
-        );
-    }
-    painter.text(
-        origin + vec2(0., title_y),
-        Align2::LEFT_CENTER,
-        title,
-        FontId::proportional(16.),
-        p.on_surface,
-    );
-    hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, hit.enabled(), title));
-    hit.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-}
-
 impl GlassPage {
-    fn sort_menu(&mut self, settings: Response) {
-        if settings.clicked() {
-            self.submenu = false;
-        }
-        if self.submenu
-            && Popup::is_id_open(&settings.ctx, Popup::default_response_id(&settings))
-            && settings
-                .ctx
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-        {
-            self.submenu = false;
-        }
-        self.finish.popup(&settings, RectAlign::BOTTOM_END, |ui| {
-            if self.submenu {
-                if popup_action(ui, Symbol::Edit, "Sort By", Some(ORDER[self.sort]), true) {
-                    self.submenu = false;
-                }
-                ui.add(Divider);
-                if choices(ui, &mut self.sort, &ORDER) {
-                    self.submenu = false;
-                }
-                ui.add(Divider);
-                if menu_item(ui, "Reverted", self.reversed) {
-                    self.reversed = !self.reversed;
-                }
-            } else {
-                if popup_action(ui, Symbol::Image, "View", Some("List View"), false) {
-                    ui.close();
-                }
-                if popup_action(ui, Symbol::Edit, "Sort By", Some(ORDER[self.sort]), false) {
-                    self.submenu = true;
-                }
-                if popup_action(ui, Symbol::Settings, "Settings", None, false) {
-                    ui.close();
-                }
+    fn sort_menu(&mut self, trigger: &Response) {
+        let actions = [
+            DropdownItem::new("View")
+                .icon(Symbol::Image)
+                .summary("List View"),
+            DropdownItem::new("Sort By")
+                .icon(Symbol::Edit)
+                .summary(ORDER[self.sort]),
+            DropdownItem::new("Settings").icon(Symbol::Settings),
+        ];
+        let options: Vec<_> = ORDER
+            .iter()
+            .enumerate()
+            .map(|(i, name)| DropdownItem::new(name).selected(self.sort == i))
+            .chain([DropdownItem::new("Reverted").selected(self.reversed)])
+            .collect();
+        let groups = [DropdownEntry::new(&actions), DropdownEntry::new(&options)];
+        let result = GlassIconDropdownMenu::new(Symbol::Settings, "Sort", &groups)
+            .submenu((0, 1), 1)
+            .collapse_on_selection(false)
+            .width(244.)
+            .surface(self.finish.surface().backdrop_texture(OVERLAY_GLASS))
+            .show_at(trigger);
+        match result.activated {
+            Some((0, _)) => {
+                Popup::close_id(&trigger.ctx, Popup::default_response_id(trigger));
+                trigger.request_focus();
+                trigger.ctx.request_discard("Dismiss the glass action menu");
             }
-        });
+            Some((1, index)) if index < ORDER.len() => {
+                self.sort = index;
+                GlassIconDropdownMenu::back(trigger);
+            }
+            Some((1, _)) => self.reversed = !self.reversed,
+            _ => {}
+        }
     }
 
     fn preferences(&mut self, ui: &mut Ui) {
@@ -649,13 +569,15 @@ impl GlassPage {
                         .id_salt(labels[i])
                         .max_rect(Rect::from_center_size(center, Vec2::splat(44.))),
                 );
-                let anchor = child.add(
-                    GlassIconButton::new(Symbol::More, labels[i])
-                        .icon_size(28.)
-                        .fill(C::TRANSPARENT)
-                        .stroke(false)
-                        .shadow(false),
-                );
+                let anchor = miuix::GlassPopupAnchor::show(&mut child, |ui| {
+                    ui.add(
+                        GlassIconButton::new(Symbol::More, labels[i])
+                            .icon_size(28.)
+                            .fill(C::TRANSPARENT)
+                            .stroke(false)
+                            .shadow(false),
+                    )
+                });
                 finish.popup(&anchor, align, |ui| {
                     if choices(ui, &mut self.sort, &ORDER) {
                         ui.close();
@@ -684,11 +606,31 @@ impl GlassPage {
                 "Grouped Dropdown",
                 Some("Multiple option groups with dividers"),
             );
-            finish.popup(&anchor, RectAlign::BOTTOM_END, |ui| {
-                choices(ui, &mut self.grouped[0], &LOGS);
-                ui.add(Divider);
-                choices(ui, &mut self.grouped[1], &["Plain", "Threadtime"]);
-            });
+            let groups = [&LOGS[..], &["Plain", "Threadtime"][..]];
+            let items: Vec<Vec<_>> = groups
+                .iter()
+                .enumerate()
+                .map(|(g, labels)| {
+                    labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, text)| {
+                            miuix::DropdownItem::new(text).selected(self.grouped[g] == i)
+                        })
+                        .collect()
+                })
+                .collect();
+            let entries = items
+                .iter()
+                .map(|group| miuix::DropdownEntry::new(group))
+                .collect::<Vec<_>>();
+            if let Some((group, index)) = miuix::GlassDropdownPopup::new(&anchor)
+                .width(244.)
+                .surface(finish.surface().backdrop_texture(OVERLAY_GLASS))
+                .show(&entries)
+            {
+                self.grouped[group] = index;
+            }
         });
         group(ui, "Layout", |ui| {
             ui.add(SwitchPreference::new(
@@ -824,31 +766,15 @@ impl GlassPage {
             });
         for (half, open) in [(false, &mut self.sheet), (true, &mut self.half)] {
             let finish = self.finish;
-            BottomSheet::new(ui.id().with(("glass-sheet", half)))
-                .motion(SheetMotion::Glass)
-                .inside_margin(vec2(12., 16.))
-                .background_color(C::TRANSPARENT)
+            GlassBottomSheet::new(ui.id().with(("glass-sheet", half)))
+                .backdrop_texture(OVERLAY_GLASS)
+                .progressive_texture(PROGRESSIVE)
                 .title(if half {
                     "Half BottomSheet"
                 } else {
                     "Glass BottomSheet"
                 })
                 .start_action(|ui| {
-                    // The action row lies 30 points below the handle strip and
-                    // shares the body's 12-point inset. Extend the surface below
-                    // the window to keep its lower corners offscreen when dragged.
-                    let row = ui.max_rect();
-                    let bottom = ui.ctx().screen_rect().bottom().max(row.bottom());
-                    let panel = Rect::from_min_max(
-                        row.min - vec2(12., 30.),
-                        pos2(row.right() + 12., bottom + 64.),
-                    );
-                    finish
-                        .surface()
-                        .backdrop_texture(OVERLAY_GLASS)
-                        .surface_alpha(0.78)
-                        .corner_radius(32.)
-                        .paint(ui, panel);
                     if finish.icon(Symbol::Close1, "Close").show(ui).clicked() {
                         ui.close();
                     }
@@ -974,6 +900,70 @@ mod tests {
                 ],
             );
         }
+    }
+
+    #[test]
+    fn sort_reversal_is_independent_and_selection_returns_to_actions() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut page = GlassPage::default();
+        let render = |page: &mut GlassPage, pointer: Option<(Pos2, bool)>, open: bool| {
+            let events = pointer.map_or_else(Vec::new, |(pos, pressed)| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            });
+            let mut id = egui::Id::NULL;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let trigger = ui.button("Sort");
+                        id = Popup::default_response_id(&trigger);
+                        if open {
+                            Popup::open_id(ctx, id);
+                        }
+                        page.sort_menu(&trigger);
+                    });
+                },
+            );
+            ctx.read_response(id).map(|response| response.rect)
+        };
+        let tap = |page: &mut GlassPage, pos| {
+            render(page, Some((pos, true)), false);
+            render(page, Some((pos, false)), false);
+        };
+        render(&mut page, None, true);
+        render(&mut page, None, false);
+        let actions = render(&mut page, None, false).unwrap();
+        tap(&mut page, actions.center_top() + vec2(0., 8. + 62. + 31.));
+        render(&mut page, None, false);
+        let sort = render(&mut page, None, false).unwrap();
+        let option = |index: usize| {
+            sort.center_top() + vec2(0., 8. + 62. + 16. + 44. * (index as f32 + 0.5))
+        };
+        tap(&mut page, option(ORDER.len()));
+        assert!(page.reversed);
+        assert_eq!(page.sort, 0);
+        tap(&mut page, option(2));
+        assert_eq!(page.sort, 2);
+        assert!(page.reversed);
+        assert!(Popup::is_any_open(&ctx));
+        render(&mut page, None, false);
+        let returned = render(&mut page, None, false).unwrap();
+        assert_eq!(returned.size(), actions.size());
+        tap(&mut page, returned.center_bottom() - vec2(0., 30.));
+        assert!(!Popup::is_any_open(&ctx));
     }
 
     #[test]

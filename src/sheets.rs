@@ -40,6 +40,38 @@ pub struct BottomSheetResponse<R> {
 
 type Action<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 
+/// Custom sheets share the overlay host, measured size and gesture state.
+pub(crate) struct SheetPaint {
+    pub slot: egui::layers::ShapeIdx,
+    pub rect: Rect,
+    pub bottom: f32,
+    pub radius: f32,
+    pub scrim: Color32,
+}
+
+pub(crate) trait SheetDecoration {
+    fn panel(&self, ui: &mut Ui, surface: SheetPaint);
+    fn overlay_header(&self) -> bool;
+    fn header(
+        &self,
+        ui: &Ui,
+        header: Rect,
+        radius: f32,
+        scroll_y: f32,
+        slot: egui::layers::ShapeIdx,
+    );
+}
+
+pub(crate) fn sheet_background(p: Palette) -> Color32 {
+    if p.dark {
+        p.background
+    } else if p.surface.intensity() < p.surface_container.intensity() {
+        p.surface
+    } else {
+        p.surface_container_high
+    }
+}
+
 /// A modal sheet. Keep calling `show` every frame, even when the open flag is
 /// false, so a closing sheet can finish animating. Use a stable, unique ID.
 ///
@@ -61,6 +93,7 @@ pub struct BottomSheet<'a> {
     title: Option<&'a str>,
     start: Option<Action<'a>>,
     end: Option<Action<'a>>,
+    below: Option<Action<'a>>,
     background: Option<Color32>,
     handle: Option<Color32>,
     dim: Option<Color32>,
@@ -72,6 +105,8 @@ pub struct BottomSheet<'a> {
     dismissible: bool,
     nested: bool,
     motion: SheetMotion,
+    back: f32,
+    insets: Vec2,
 }
 
 /// Name used for the in-viewport surface in the Compose API.
@@ -84,6 +119,7 @@ impl<'a> BottomSheet<'a> {
             title: None,
             start: None,
             end: None,
+            below: None,
             background: None,
             handle: None,
             dim: None,
@@ -95,6 +131,8 @@ impl<'a> BottomSheet<'a> {
             dismissible: true,
             nested: true,
             motion: SheetMotion::Default,
+            back: 0.,
+            insets: Vec2::ZERO,
         }
     }
 
@@ -111,6 +149,27 @@ impl<'a> BottomSheet<'a> {
 
     pub fn end_action(mut self, action: impl FnOnce(&mut Ui) + 'a) -> Self {
         self.end = Some(Box::new(action));
+        self
+    }
+
+    /// Additional pinned content below the title and actions.
+    pub fn header_bottom_content(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.below = Some(Box::new(content));
+        self
+    }
+
+    /// Host-provided top safe area and bottom keyboard inset in logical points.
+    pub fn window_insets(mut self, top: f32, bottom: f32) -> Self {
+        self.insets = vec2(top, bottom).max(Vec2::ZERO);
+        self
+    }
+
+    /// Pass zero to cancel a predictive Back gesture. Set the open flag to
+    /// false to commit an allowed dismissal.
+    pub fn back_progress(mut self, fraction: f32) -> Self {
+        if fraction.is_finite() {
+            self.back = fraction.clamp(0., 1.);
+        }
         self
     }
 
@@ -174,9 +233,19 @@ impl<'a> BottomSheet<'a> {
     }
 
     pub fn show<R>(
+        self,
+        ctx: &Context,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> BottomSheetResponse<R> {
+        self.show_with(ctx, open, None, content)
+    }
+
+    pub(crate) fn show_with<R>(
         mut self,
         ctx: &Context,
         open: &mut bool,
+        decoration: Option<&dyn SheetDecoration>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> BottomSheetResponse<R> {
         let mut result = BottomSheetResponse {
@@ -187,7 +256,8 @@ impl<'a> BottomSheet<'a> {
         };
         let key = self.id.with("motion");
         let screen = ctx.screen_rect();
-        let window_h = screen.height().max(1.);
+        let keyboard = self.insets.y.min((screen.height() - 1.).max(0.));
+        let window_h = (screen.height() - keyboard).max(1.);
         let animate = ctx.style().animation_time > 0.;
         let mut state = match ctx.data(|d| d.get_temp::<State>(key)) {
             Some(state) => state,
@@ -204,7 +274,17 @@ impl<'a> BottomSheet<'a> {
         let frame = ctx.cumulative_frame_nr();
         if state.frame != frame {
             state.frame = frame;
-            if *open && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested) {
+            if *open && self.back > 0. {
+                if state.phase != Phase::Back {
+                    state.begin(Phase::Back);
+                }
+                state.y = self.back * state.height * if self.dismissible { 1. } else { 0.1 };
+                state.velocity = 0.;
+                state.back_from = state.y;
+            } else if state.phase == Phase::Back {
+                state.begin(Phase::BackCancel);
+            } else if *open && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested)
+            {
                 result.dismiss_requested = true;
                 *open = false;
                 state.begin(Phase::Fling);
@@ -218,10 +298,10 @@ impl<'a> BottomSheet<'a> {
             return result;
         }
         let width = (screen.width().min(self.max_width) - 2. * self.outside.x).max(1.);
-        let max_h = (window_h - self.outside.y).max(1.);
+        let max_h = (window_h - self.outside.y - self.insets.x).max(1.);
         let offset = state.y.max(state.height - window_h);
         let area = Modal::default_area(self.id)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0., offset))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0., offset - keyboard))
             .constrain(false)
             .fade_in(false)
             .default_size(vec2(width, max_h));
@@ -243,19 +323,15 @@ impl<'a> BottomSheet<'a> {
             .backdrop_color(dim)
             .frame(Frame::NONE)
             .show(ctx, |ui| {
+                let mut clip = ui.clip_rect();
+                clip.max.y = clip.bottom().min(screen.bottom() - keyboard);
+                ui.set_clip_rect(clip);
                 if state.phase.closing() {
+                    ui.visuals_mut().disabled_alpha = 1.;
                     ui.disable();
                 }
                 let p = Palette::of(ui);
-                let bg = self.background.unwrap_or_else(|| {
-                    if p.dark {
-                        p.background
-                    } else if p.surface.intensity() < p.surface_container.intensity() {
-                        p.surface
-                    } else {
-                        p.surface_container_high
-                    }
-                });
+                let overlay = decoration.filter(|d| d.overlay_header());
                 ui.set_width(width);
                 ui.set_max_height(max_h);
                 let shape = ui.painter().add(Shape::Noop);
@@ -264,10 +340,9 @@ impl<'a> BottomSheet<'a> {
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
                 let mut column = ui.new_child(UiBuilder::new().max_rect(bounds));
                 column.set_width(bounds.width());
-                let spacing = column.spacing().item_spacing.y;
-                column.spacing_mut().item_spacing.y = 0.;
-                self.header(&mut column, handle_id, p);
-                column.spacing_mut().item_spacing.y = spacing;
+                if overlay.is_none() {
+                    self.header(&mut column, handle_id, p);
+                }
                 let available = column.available_rect_before_wrap();
                 let height = (available.height() - bottom).max(1.);
                 if self.nested && self.dismissible {
@@ -279,17 +354,57 @@ impl<'a> BottomSheet<'a> {
                     .max_height(height)
                     .min_scrolled_height(1.)
                     .auto_shrink([false, true])
-                    .show(&mut column, content);
+                    .show(&mut column, |ui| {
+                        if overlay.is_some() {
+                            // The header inset scrolls away with the first item.
+                            ui.add_space(state.header_h);
+                        }
+                        content(ui)
+                    });
                 state.scroll_y = scroll.state.offset.y;
                 state.scroll_drag = Some(scroll.id.with("area"));
-                let h = (column.min_rect().height() + bottom).min(max_h);
+                let mut h = (column.min_rect().height() + bottom).min(max_h);
+                if let Some(overlay) = overlay {
+                    // Paint over the body and shield it from clicks through the header.
+                    let slot = ui.painter().add(Shape::Noop);
+                    let mut header = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt("header")
+                            .max_rect(bounds)
+                            .sense(Sense::click_and_drag()),
+                    );
+                    self.header(&mut header, handle_id, p);
+                    let measured = header.min_rect().height().min(max_h);
+                    if (measured - state.header_h).abs() > 0.1 {
+                        state.header_h = measured;
+                        ctx.request_discard("sheet header resized");
+                    }
+                    h = h.max(measured);
+                    ui.set_height(h);
+                    let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
+                    overlay.header(ui, band, self.radius, state.scroll_y, slot);
+                }
                 ui.set_height(h);
                 let mut surface = ui.min_rect();
-                // Extending below the viewport leaves only the two rounded top
-                // corners visible and fills the lower edge during overscroll.
                 let radius = self.radius.min(width * 0.5).min(h);
-                surface.max.y = screen.bottom().max(surface.bottom()) + radius * 2.;
-                ui.painter().set(shape, squircle_shape(surface, radius, bg));
+                if let Some(decoration) = decoration {
+                    decoration.panel(
+                        ui,
+                        SheetPaint {
+                            slot: shape,
+                            rect: surface,
+                            bottom: screen.bottom() - keyboard,
+                            radius,
+                            scrim: dim,
+                        },
+                    );
+                } else {
+                    // Extend the bottom corners past the viewport, including overscroll.
+                    surface.max.y =
+                        (screen.bottom() - keyboard).max(surface.bottom()) + radius * 2.;
+                    let bg = self.background.unwrap_or_else(|| sheet_background(p));
+                    ui.painter().set(shape, squircle_shape(surface, radius, bg));
+                }
                 scroll.inner
             });
         let rect = modal.response.rect;
@@ -323,6 +438,16 @@ impl<'a> BottomSheet<'a> {
     }
 
     fn header(&mut self, ui: &mut Ui, id: Id, p: Palette) {
+        let spacing = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.;
+        self.title_and_handle(ui, id, p);
+        ui.spacing_mut().item_spacing.y = spacing;
+        if let Some(content) = self.below.take() {
+            content(ui);
+        }
+    }
+
+    fn title_and_handle(&mut self, ui: &mut Ui, id: Id, p: Palette) {
         let (_, strip) = ui.allocate_space(vec2(ui.available_width(), 24.));
         let handle = ui
             .interact(strip, id, Sense::drag())
@@ -357,7 +482,11 @@ impl<'a> BottomSheet<'a> {
         }
         ui.add_space(6.);
         let height = if self.start.is_some() || self.end.is_some() {
-            40.
+            if self.motion == SheetMotion::Glass {
+                44.
+            } else {
+                40.
+            }
         } else {
             22.
         };
@@ -400,6 +529,8 @@ impl<'a> BottomSheet<'a> {
 enum Phase {
     Opening,
     Settling,
+    Back,
+    BackCancel,
     Closing,
     Fling,
 }
@@ -424,6 +555,8 @@ struct State {
     y: f32,
     velocity: f32,
     height: f32,
+    header_h: f32,
+    back_from: f32,
     scroll_y: f32,
     scroll_drag: Option<Id>,
     drag: Option<Drag>,
@@ -440,6 +573,8 @@ impl State {
             y: height,
             velocity: 0.,
             height,
+            header_h: 24.,
+            back_from: 0.,
             scroll_y: 0.,
             scroll_drag: None,
             drag: None,
@@ -462,7 +597,12 @@ impl State {
     }
 
     fn opacity(&self, dismissible: bool) -> f32 {
-        if dismissible && matches!(self.phase, Phase::Settling | Phase::Fling) {
+        if dismissible
+            && matches!(
+                self.phase,
+                Phase::Settling | Phase::Fling | Phase::Back | Phase::BackCancel
+            )
+        {
             self.dim * (1. - self.y / self.height).clamp(0., 1.)
         } else {
             self.dim
@@ -472,7 +612,9 @@ impl State {
     fn moving(&self) -> bool {
         self.phase.closing()
             || self.dim < 1.
-            || (self.drag.is_none() && (self.y != 0. || self.velocity != 0.))
+            || (self.phase != Phase::Back
+                && self.drag.is_none()
+                && (self.y != 0. || self.velocity != 0.))
     }
 
     fn gesture(&mut self, ctx: &Context, handle: Id, body: Id, allow: bool, nested: bool) -> bool {
@@ -484,6 +626,8 @@ impl State {
                 i.pointer.primary_released(),
                 i.pointer.velocity().y,
                 !i.focused
+                    || i.multi_touch().is_some()
+                    || (i.pointer.primary_down() && !i.pointer.has_pointer())
                     || i.events.iter().any(|e| {
                         matches!(
                             e,
@@ -566,7 +710,19 @@ impl State {
             Phase::Closing => self.dim_start * (1. - fade),
             _ => self.dim_start + (1. - self.dim_start) * fade,
         };
-        if self.drag.is_some_and(|d| !d.pending) {
+        if self.phase == Phase::Back || self.drag.is_some_and(|d| !d.pending) {
+            return;
+        }
+        if self.phase == Phase::BackCancel {
+            let t = if animate {
+                (self.elapsed / 0.15).min(1.)
+            } else {
+                1.
+            };
+            self.y = self.back_from * (1. - t * t * (3. - 2. * t));
+            if t >= 1. {
+                self.phase = Phase::Settling;
+            }
             return;
         }
         let target = match self.phase {

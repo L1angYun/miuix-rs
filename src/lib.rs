@@ -32,10 +32,17 @@ pub mod glass;
 pub mod glass_actions;
 pub mod glass_controls;
 pub mod glass_dialog;
+pub mod glass_dropdown_preference;
+pub mod glass_effect;
+pub mod glass_icon_dropdown;
+pub mod glass_panel;
 pub mod glass_popup;
+pub mod glass_press;
 pub mod glass_rail;
 pub mod glass_search;
+pub mod icon;
 pub mod input;
+pub mod list_popup;
 pub mod material;
 pub mod menus;
 pub mod motion;
@@ -50,17 +57,37 @@ pub mod scaffold;
 pub mod sheets;
 pub mod surfaces;
 pub mod symbols;
+pub mod text;
 pub mod theme;
 pub mod toolbar;
 pub mod typography;
+pub mod window;
+pub use window::*;
 
 pub use appbar::TopAppBar;
 pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
-pub use glass_popup::GlassPopup;
+pub use glass_popup::{
+    GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassTransformPopup,
+};
+pub mod glass_top_app_bar;
+pub use glass_top_app_bar::*;
+pub mod glass_secondary_popup;
+pub use glass_secondary_popup::*;
+pub mod glass_bottom_sheet;
+pub use glass_bottom_sheet::*;
+pub use glass_dropdown_preference::GlassDropdownPreference;
+pub use glass_effect::*;
+pub use glass_icon_dropdown::GlassIconDropdownMenu;
+pub use glass_panel::GlassPanel;
+pub use glass_press::{
+    GlassPress, VisibilityPressGuard, glass_press_scale, remember_visibility_press_guard,
+};
 pub use glass_rail::GlassNavigationRail;
 pub use glass_search::*;
+pub use icon::Icon;
 pub use symbols::Symbol;
+pub use text::*;
 
 pub use actions::{BreadcrumbBar, FloatingActionButton, IconButton};
 pub use color::{ColorPalette, ColorPicker};
@@ -72,6 +99,7 @@ pub use egui;
 pub use glass_actions::*;
 pub use glass_dialog::*;
 pub use input::{SearchBar, SearchClearButton, TextField};
+pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup};
 pub use material::*;
 pub use menus::*;
 pub use nav::{NavBackStack, NavController};

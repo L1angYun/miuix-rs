@@ -76,7 +76,7 @@ impl Demo {
         if ctx.input(|i| i.key_pressed(Key::Escape)) && s.sub != 0 {
             s.sub = 0;
         }
-        let screen = ctx.screen_rect();
+        let screen = ctx.available_rect();
         let wide = screen.width() >= 840.
             || (screen.width() >= 600. && screen.height() < 1.2 * screen.width());
         let initial_expansion = screen.width() >= 1200.;

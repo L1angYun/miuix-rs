@@ -10,7 +10,7 @@ use egui::{Color32 as C, FontId, Frame, Id, Margin, RichText, Ui, vec2};
 use miuix::{
     ArrowPreference, BottomSheet, Button, Card, CheckboxPreference, ChoiceLocation, Dialog,
     DropdownEntry, DropdownItem, DropdownMenu, GlassCard, IconButton, NumberPicker, Palette,
-    Preference, PullToRefresh, RadioButtonPreference, RangeSlider, SheetMotion, Slider,
+    Preference, PullToRefresh, RadioButtonPreference, RangeSliderPreference, SheetMotion, Slider,
     SliderPreference, SmallTitle, Snackbar, SpinnerPreference, SwitchPreference, Symbol, TextField,
     VerticalScrollBar,
 };
@@ -558,33 +558,28 @@ fn slider_row(ui: &mut Ui, title: &str, value: &str, slider: impl egui::Widget) 
 
 fn ranges(ui: &mut Ui, range: &mut [f32; 2], stops: &mut [f32; 2], prefs: bool) {
     let [a, b] = *range;
-    slider_row(
-        ui,
-        "Range",
-        &format!("{} - {}", percent(a), percent(b)),
-        RangeSlider::new(range, 0.0..=1.0),
-    );
+    let label = format!("{} - {}", percent(a), percent(b));
+    ui.add(RangeSliderPreference::new("Range", range, 0.0..=1.0).value_text(&label));
     let [a, b] = *stops;
-    slider_row(
-        ui,
-        if prefs {
-            "Range with Key Points"
-        } else {
-            "Steps"
-        },
-        &format!("{a:.0} - {b:.0}"),
-        RangeSlider::new(stops, 0.0..=8.0)
-            .steps(7)
-            .show_key_points(true),
+    let label = format!("{a:.0} - {b:.0}");
+    ui.add(
+        RangeSliderPreference::new(
+            if prefs {
+                "Range with Key Points"
+            } else {
+                "Steps"
+            },
+            stops,
+            0.0..=8.0,
+        )
+        .value_text(&label)
+        .steps(7)
+        .show_key_points(true),
     );
-    ui.add_enabled_ui(false, |ui| {
-        slider_row(
-            ui,
-            "Disabled",
-            "30% - 70%",
-            RangeSlider::new(&mut [0.3, 0.7], 0.0..=1.0),
-        );
-    });
+    ui.add_enabled(
+        false,
+        RangeSliderPreference::new("Disabled", &mut [0.3, 0.7], 0.0..=1.0).value_text("30% - 70%"),
+    );
 }
 
 impl Sliders {

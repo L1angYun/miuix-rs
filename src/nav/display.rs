@@ -181,14 +181,17 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         let first = self.live == 0;
         self.swipe = None;
         if common < stack.len() {
-            self.entries.truncate(common);
-            for key in &stack[common..] {
+            // A new entry supersedes only the occupant of its own index.
+            // In [A, B, C] -> [A, D], C still has to slide away above D.
+            let end = stack.len().min(self.entries.len());
+            let incoming = stack[common..].iter().map(|key| {
                 self.serial = self.serial.wrapping_add(1);
-                self.entries.push(Entry {
+                Entry {
                     key: key.clone(),
                     id: self.id.with(self.serial),
-                });
-            }
+                }
+            });
+            self.entries.splice(common..end, incoming);
         }
         self.live = stack.len();
         let index = self.live.saturating_sub(1);
@@ -203,13 +206,20 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     pub fn begin_predictive_back(&mut self, ctx: &Context, nav: &NavController<K>) -> bool {
         let now = ctx.input(|i| i.time);
         self.reconcile(&nav.back_stack, now);
+        // An engaged pointer already owns Gesture. Keep its release path
+        // intact if the platform fails to acquire the driver.
+        if !self.driver.begin_back(now) {
+            return false;
+        }
         self.swipe = None;
-        self.driver.begin_back(now)
+        true
     }
 
     pub fn predict_back(&mut self, ctx: &Context, progress: f32) {
-        self.driver.predict_back(progress);
-        ctx.request_repaint();
+        if self.swipe.is_none() && self.driver.phase() == NavPhase::Gesture {
+            self.driver.predict_back(progress);
+            ctx.request_repaint();
+        }
     }
 
     /// Platform completion is authoritative except for a strong reverse fling.
@@ -222,6 +232,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     ) -> bool {
         let now = ctx.input(|i| i.time);
         self.reconcile(&nav.back_stack, now);
+        if self.swipe.is_some() {
+            return false;
+        }
         let commit = completed && (!velocity.is_finite() || velocity > -1.0);
         let popped = self.release(nav, now, commit, velocity);
         ctx.request_repaint();
@@ -368,9 +381,15 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         if self.driver.phase() != NavPhase::Gesture && ctx.style().animation_time <= 0.0 {
             self.driver = NavDriver::new(self.live.saturating_sub(1));
         }
-        if self.driver.phase() == NavPhase::Idle {
-            self.entries.truncate(self.live);
-        } else if self.driver.phase() != NavPhase::Gesture {
+        // Discard a leaving page when its relative depth reaches -1, even
+        // if a multi-page transition still has more pages to traverse.
+        let presented = if self.live == 0 {
+            0
+        } else {
+            self.live.max(self.driver.depth().ceil() as usize + 1)
+        };
+        self.entries.truncate(presented);
+        if !matches!(self.driver.phase(), NavPhase::Idle | NavPhase::Gesture) {
             ctx.request_repaint();
         }
         if self.swipe.is_none() && ctx.is_being_dragged(self.id.with("back")) {

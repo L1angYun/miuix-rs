@@ -27,6 +27,8 @@ cargo run --release --locked -p miuix-desktop
 | 示例参数 | 用途 |
 | --- | --- |
 | `--dark` | 深色启动 |
+| `--custom-caption` | 使用 Miuix 标题栏和拖动、缩放、最小化、最大化、还原及关闭按钮。默认使用系统窗框 |
+| `--two-windows` | 另开原生 Color 子窗口，可与自绘标题栏同时使用 |
 | `--page=0` 到 `--page=6` | 五个主页面、主题设置、关于 |
 | `--route=Preferences` | 直接打开偏好组件演示，同样可用 Slider、Dialog、BottomSheet 等 |
 | `"--route=Glass Component"` | 玻璃材质、搜索、四组标签、操作栏、弹出菜单和嵌套对话框 |
@@ -76,9 +78,10 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --locked -p miuix-desktop gpu::tests -- --ignored
 cargo run --locked -p miuix-desktop -- --smoke-test
+cargo run --locked -p miuix-desktop -- --smoke-test --two-windows --custom-caption
 ```
 
-后两条需要本机图形适配器，窗口测试还需要图形桌面。Windows GitHub Actions 运行前三条。
+后三条需要本机图形适配器，窗口测试还需要图形桌面。双窗测试要求两个窗口分别渲染三帧，再关闭子窗口，主窗口渲染第四帧。Windows GitHub Actions 运行前三条。
 
 ## 许可
 

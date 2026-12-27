@@ -399,18 +399,25 @@ impl IconPreview {
                 );
                 response.on_hover_text(format!("{label} ({weight:.0})"));
             }
-            self.icon.paint_weighted(
-                ui.painter(),
+            ui.place(
                 Rect::from_center_size(preview.center(), Vec2::splat(56.0)),
-                tint,
-                self.weight,
+                miuix::Icon::new(self.icon)
+                    .size(56.)
+                    .weight(self.weight)
+                    .tint(tint)
+                    .content_description(name),
             );
-            ui.painter().text(
-                caption.center(),
-                Align2::CENTER_CENTER,
-                format!("wght = {:.0} ({})", self.weight, self.icon.category()),
-                FontId::proportional(11.0),
-                muted,
+            ui.place(
+                caption,
+                miuix::Text::new(format!(
+                    "wght = {:.0} ({})",
+                    self.weight,
+                    self.icon.category()
+                ))
+                .color(muted)
+                .font_size(11.)
+                .text_align(Align::Center)
+                .max_lines(1),
             );
             ui.add_space(12.0);
             ui.add(Button::new("Close").width(width)).clicked()

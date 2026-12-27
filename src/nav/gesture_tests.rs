@@ -76,6 +76,50 @@ fn reversing_a_swipe_beyond_halfway_never_resumes_the_covered_entry() {
 }
 
 #[test]
+fn denied_predictive_back_keeps_the_pointer_release_path() {
+    for (x, phase) in [(118., NavPhase::Cancel), (318., NavPhase::Commit)] {
+        let mut h = Host::new();
+        h.frame(0., vec![button(10., true)]);
+        h.frame(0.2, vec![Event::PointerMoved(pos2(x, 200.))]);
+        let progress = h.display.driver().progress();
+        assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+        assert!(!h.display.begin_predictive_back(&h.ctx, &h.nav));
+
+        // Late callbacks from the rejected stream cannot move or release
+        // the active pointer gesture.
+        h.display.predict_back(&h.ctx, 0.95);
+        assert_eq!(h.display.driver().progress(), progress);
+        assert!(!h.display.end_predictive_back(&h.ctx, &mut h.nav, true, 2.));
+        assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+        h.frame(0.4, vec![button(x, false)]);
+        assert_eq!(h.display.driver().phase(), phase);
+        h.frame(1.4, vec![]);
+        assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+        assert!(!h.display.blocks_input());
+        assert_eq!(
+            h.nav.current().copied(),
+            Some(if phase == NavPhase::Commit { 1 } else { 2 })
+        );
+    }
+}
+
+#[test]
+fn predictive_back_can_take_over_before_pointer_engagement() {
+    let mut h = Host::new();
+    h.frame(0., vec![button(10., true)]);
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    h.display.predict_back(&h.ctx, 0.25);
+    h.frame(
+        0.2,
+        vec![Event::PointerMoved(pos2(330., 200.)), button(330., false)],
+    );
+    assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+    assert_eq!(h.display.driver().progress(), 0.25);
+    assert!(h.display.end_predictive_back(&h.ctx, &mut h.nav, true, 0.));
+    assert_eq!(h.nav.back_stack, [1]);
+}
+
+#[test]
 fn cancelled_predictive_back_stays_paused_through_the_return_spring() {
     let mut h = Host::new();
     h.frame(0.0, vec![]);
@@ -214,6 +258,48 @@ fn vertical_drag_locks_out_navigation_and_pointer_loss_cancels() {
     h.frame(0.5, vec![Event::PointerGone]);
     assert_eq!(h.display.driver().phase(), NavPhase::Cancel);
     assert_eq!(h.nav.current(), Some(&2));
+}
+
+#[test]
+fn shorter_replacement_keeps_unsuperseded_pages_until_each_exits() {
+    let mut h = Host::new();
+    h.frame(0., vec![]);
+    let old_second = h.display.current_id().unwrap();
+    h.nav.back_stack.extend([3, 4]);
+    h.frame(0.1, vec![]);
+    h.frame(0.7, vec![]);
+    let fourth = h.display.current_id().unwrap();
+
+    h.nav.back_stack = vec![1, 9];
+    h.frame(0.8, vec![]);
+    let replacement = h.display.current_id().unwrap();
+    assert!(!h.display.contains(old_second));
+    assert_ne!(replacement, old_second);
+    let top = h.display.layers().last().unwrap();
+    assert_eq!(top.id, fourth);
+    assert!(top.removing && !top.interactive);
+
+    h.frame(0.85, vec![]);
+    let third = h.display.layers().next().unwrap();
+    assert_eq!(*third.key, 3);
+    assert!(third.removing && !third.interactive);
+    let third = third.id;
+    assert!(h.display.contains(fourth));
+    assert!(h.display.blocks_input());
+
+    h.frame(1., vec![]);
+    assert!(!h.display.contains(fourth));
+    let layers = h.display.layers().collect::<Vec<_>>();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0].id, replacement);
+    assert!(layers[0].interactive && !layers[0].removing);
+    assert_eq!(layers[1].id, third);
+    assert!(layers[1].removing && !layers[1].interactive);
+
+    h.frame(1.5, vec![]);
+    assert!(!h.display.contains(third));
+    assert_eq!(h.display.current_id(), Some(replacement));
+    assert_eq!(h.display.layers().count(), 1);
 }
 
 #[test]

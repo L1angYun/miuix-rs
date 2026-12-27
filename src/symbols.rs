@@ -56,6 +56,12 @@ fn midpoint(a: Point, b: Point) -> Point {
 type Masks = Vec<([usize; 2], f32, TextureHandle)>;
 
 impl Symbol {
+    /// Intrinsic width divided by height at the regular weight. The painter's
+    /// layout remains stable as the outline weight changes.
+    pub fn width_ratio(self) -> f32 {
+        f32::from(short(OUTLINES, self.offset())) / EM_HEIGHT
+    }
+
     /// Center the Regular (330) symbol in `rect`, preserving native padding.
     pub fn paint(self, painter: &Painter, rect: Rect, tint: Color32) {
         self.paint_weighted(painter, rect, tint, REGULAR);
@@ -199,6 +205,13 @@ impl Symbol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intrinsic_width_tracks_the_regular_advance() {
+        assert!(Symbol::Next.width_ratio() < 1.0);
+        assert!(Symbol::SpeedPlayback0Point5x.width_ratio() > 1.0);
+        assert!(Symbol::ALL.iter().all(|s| s.width_ratio() > 0.0));
+    }
 
     #[test]
     fn the_entire_catalog_rasterizes_at_each_master() {

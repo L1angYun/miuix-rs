@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, epaint::Primitive, pos2, vec2};
+
+fn raw(events: Vec<Event>) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+        events,
+        ..Default::default()
+    }
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn escape() -> Event {
+    Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+struct Scene {
+    ctx: Context,
+    open: bool,
+    allow: bool,
+    nested: bool,
+    back: f32,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut scene = Self {
+            ctx,
+            open: true,
+            allow: true,
+            nested: true,
+            back: 0.,
+        };
+        scene.frame(vec![]);
+        scene.frame(vec![]);
+        scene
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> GlassBottomSheetResponse<Rect> {
+        let mut result = None;
+        let _ = self.ctx.run(raw(events), |ctx| {
+            result = Some(
+                GlassBottomSheet::new("test")
+                    .title("Downloads")
+                    .allow_dismiss(self.allow)
+                    .enable_nested_scroll(self.nested)
+                    .back_progress(self.back)
+                    .show(ctx, &mut self.open, |ui| {
+                        let button = ui.button("Close");
+                        if button.clicked() {
+                            ui.close();
+                        }
+                        ui.add_space(220.);
+                        button.rect
+                    }),
+            );
+        });
+        result.unwrap()
+    }
+
+    fn click(&mut self, pos: Pos2) -> GlassBottomSheetResponse<Rect> {
+        self.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+        self.frame(vec![button(pos, false)])
+    }
+}
+
+#[test]
+fn measured_width_and_padding_and_explicit_close_on_a_locked_sheet() {
+    let mut scene = Scene::new();
+    scene.allow = false;
+    let r = scene.frame(vec![]);
+    let panel = r.rect.unwrap();
+    let close = r.inner.unwrap();
+    assert_eq!(panel.width(), 640.);
+    assert_eq!(panel.bottom(), 600.);
+    assert_eq!(close.left() - panel.left(), 12.);
+    assert!(!scene.click(pos2(5., 5.)).dismiss_requested);
+    assert!(!scene.frame(vec![escape()]).dismiss_requested);
+    let closed = scene.click(close.center());
+    assert!(closed.dismiss_requested && closed.finished && !scene.open);
+    assert!(!scene.frame(vec![]).finished);
+}
+
+#[test]
+fn outside_click_and_escape_dismiss_once() {
+    for keyboard in [true, false] {
+        let mut scene = Scene::new();
+        let closed = if keyboard {
+            scene.frame(vec![escape()])
+        } else {
+            scene.click(pos2(5., 5.))
+        };
+        assert!(closed.dismiss_requested && closed.finished && !scene.open);
+        let hidden = scene.frame(vec![]);
+        assert!(!hidden.finished && hidden.rect.is_none());
+    }
+}
+
+#[test]
+fn handle_drag_obeys_damping_and_nested_scroll_policy() {
+    for (body, nested, allow, dismissed) in [
+        (false, false, true, true),
+        (false, true, false, false),
+        (true, false, true, false),
+        (true, true, true, true),
+    ] {
+        let mut scene = Scene::new();
+        scene.nested = nested;
+        scene.allow = allow;
+        let panel = scene.frame(vec![]).rect.unwrap();
+        let pos = panel.center_top() + vec2(0., if body { 100. } else { 12. });
+        scene.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+        let dest = pos + vec2(0., 160.);
+        let dragged = scene.frame(vec![Event::PointerMoved(dest)]).rect.unwrap();
+        let delta = if body && !nested {
+            0.
+        } else if allow {
+            160.
+        } else {
+            16.
+        };
+        assert!((dragged.top() - panel.top() - delta).abs() < 1.);
+        let released = scene.frame(vec![button(dest, false)]);
+        assert_eq!(released.dismiss_requested, dismissed);
+        assert_eq!(scene.open, !dismissed);
+    }
+}
+
+#[test]
+fn predictive_back_cancels_and_closing_can_be_reversed() {
+    let mut scene = Scene::new();
+    let baseline = scene.frame(vec![]).rect.unwrap();
+    scene.ctx.style_mut(|s| s.animation_time = 0.15);
+    scene.back = 0.5;
+    let preview = scene.frame(vec![]).rect.unwrap();
+    assert!((preview.top() - baseline.top() - baseline.height() * 0.5).abs() < 1.);
+    scene.back = 0.;
+    for _ in 0..16 {
+        assert!(!scene.frame(vec![]).finished);
+    }
+    assert_eq!(scene.frame(vec![]).rect, Some(baseline));
+    scene.open = false;
+    let exiting = scene.frame(vec![]);
+    assert!(exiting.inner.is_some() && !exiting.finished);
+    scene.open = true;
+    for _ in 0..60 {
+        assert!(!scene.frame(vec![]).finished);
+    }
+    assert_eq!(scene.frame(vec![]).rect, Some(baseline));
+    scene.open = false;
+    let finishes = (0..80).filter(|_| scene.frame(vec![]).finished).count();
+    assert_eq!(finishes, 1);
+}
+
+#[test]
+fn progressive_header_samples_the_body_then_paints_the_pinned_action() {
+    const PANEL: TextureId = TextureId::User(51);
+    const BAND: TextureId = TextureId::User(52);
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    let mut action = Rect::NOTHING;
+    for pass in 0..5 {
+        let events = match pass {
+            3 => vec![
+                Event::PointerMoved(action.center()),
+                button(action.center(), true),
+            ],
+            4 => vec![button(action.center(), false)],
+            _ => vec![],
+        };
+        let out = ctx.run(raw(events), |ctx| {
+            let result = GlassBottomSheet::new("scroll")
+                .title("Photos")
+                .progressive_blur(true)
+                .backdrop_texture(PANEL)
+                .progressive_texture(BAND)
+                .scroll_offset(if pass == 0 { 0. } else { 1. })
+                .header_bottom_content(|ui| ui.add_space(12.))
+                .end_action(|ui| {
+                    let button = ui.button("Done");
+                    action = button.rect;
+                    if button.clicked() {
+                        ui.close();
+                    }
+                })
+                .show(ctx, &mut open, |ui| {
+                    let (body, _) = ui.allocate_exact_size(vec2(30., 30.), egui::Sense::hover());
+                    ui.painter().rect_filled(body, 0., Color32::RED);
+                    ui.add_space(800.);
+                    body
+                });
+            if pass == 2 {
+                assert_eq!(
+                    result.inner.unwrap().top() - result.rect.unwrap().top(),
+                    98.
+                );
+            }
+        });
+        if pass == 2 {
+            let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let meshes: Vec<_> = jobs
+                .iter()
+                .filter_map(|job| match &job.primitive {
+                    Primitive::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .collect();
+            let panel = meshes.iter().position(|m| m.texture_id == PANEL).unwrap();
+            let body = meshes
+                .iter()
+                .position(|m| m.vertices.iter().any(|v| v.color == Color32::RED))
+                .unwrap();
+            let header = meshes.iter().position(|m| m.texture_id == BAND).unwrap();
+            assert!(panel < body && body < header && header + 1 < meshes.len());
+        }
+    }
+    assert!(!open);
+}
+
+#[test]
+fn fallback_surface_is_opaque_and_overscroll_extends_only_the_body() {
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(20., 20.), vec2(200., 100.));
+    let out = ctx.run(raw(vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let slot = ui.painter().add(egui::Shape::Noop);
+            let clip = ui.clip_rect();
+            GlassBottomSheetSurface::new()
+                .container_color(Color32::from_black_alpha(77))
+                .decorate(
+                    ui,
+                    SheetPaint {
+                        slot,
+                        rect,
+                        bottom: 150.,
+                        radius: 24.,
+                        scrim: Color32::from_black_alpha(51),
+                    },
+                );
+            assert_eq!(ui.clip_rect(), clip);
+        });
+    });
+    let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+    assert!(meshes.iter().any(|job| {
+        match &job.primitive {
+            Primitive::Mesh(mesh) => mesh
+                .vertices
+                .iter()
+                .any(|v| v.color == Color32::BLACK && v.pos.y > 149. && v.pos.y < 151.),
+            _ => false,
+        }
+    }));
+    assert!(meshes.iter().any(|job| job.clip_rect == rect));
+}

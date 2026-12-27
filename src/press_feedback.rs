@@ -48,7 +48,7 @@ fn direction(rect: Rect, press: Pos2) -> Vec2 {
 }
 
 #[derive(Default)]
-struct PressInput {
+pub(crate) struct PressInput {
     pointer_start: Option<Pos2>,
     pointer_down: bool,
     key_start: [bool; 2],
@@ -57,7 +57,7 @@ struct PressInput {
 }
 
 impl PressInput {
-    fn read(response: &Response) -> Self {
+    pub(crate) fn read(response: &Response) -> Self {
         let ctx = &response.ctx;
         let focused = response.has_focus();
         let captured = response.is_pointer_button_down_on();
@@ -142,20 +142,20 @@ impl PressInput {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Motion {
+pub(crate) struct Motion {
     pointer: bool,
     keys: [bool; 2],
-    tap_frame: Option<u64>,
+    pub(crate) tap_frame: Option<u64>,
     direction: Vec2,
-    position: Vec2,
-    velocity: Vec2,
-    frame: Option<u64>,
+    pub(crate) position: Vec2,
+    pub(crate) velocity: Vec2,
+    pub(crate) frame: Option<u64>,
 }
 
 impl Motion {
     // Latch ownership at the start of the press. A key held while tabbing
     // between controls or regaining focus must not depress the new target.
-    fn pressed(&mut self, input: PressInput, rect: Rect, frame: u64) -> bool {
+    pub(crate) fn pressed(&mut self, input: PressInput, rect: Rect, frame: u64) -> bool {
         self.pointer = input.pointer_down && (self.pointer || input.pointer_start.is_some());
         for (index, down) in self.keys.iter_mut().enumerate() {
             *down = input.key_down[index] && (*down || input.key_start[index]);
@@ -173,7 +173,7 @@ impl Motion {
 
     // Exact unit-mass underdamped spring. Retain both axis velocities when
     // releasing early or pressing again during the return stroke.
-    fn advance(&mut self, target: Vec2, dt: f32, damping: f32, stiffness: f32) {
+    pub(crate) fn advance(&mut self, target: Vec2, dt: f32, damping: f32, stiffness: f32) {
         let offset = self.position - target;
         let velocity = self.velocity;
         let decay = damping * stiffness.sqrt();
@@ -255,7 +255,7 @@ impl PressFeedbackType {
     }
 }
 
-fn sink(ui: &Ui, first: ShapeIdx, center: Pos2, scale: f32) {
+pub(crate) fn sink(ui: &Ui, first: ShapeIdx, center: Pos2, scale: f32) {
     let transform = TSTransform::new(center.to_vec2() * (1. - scale), scale);
     let layer = ui.layer_id();
     let clip = ui.clip_rect();

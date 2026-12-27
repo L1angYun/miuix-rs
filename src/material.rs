@@ -174,7 +174,7 @@ impl GlassSurface {
         });
         let strength = if clickable && result.response.enabled() {
             result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
-            press(ui, &result.response)
+            crate::GlassPress::new().progress(ui, &result.response)
         } else {
             0.
         };
@@ -319,7 +319,12 @@ impl GlassSurface {
     }
 }
 
-fn backdrop(painter: &Painter, contour: &[Pos2], texture: TextureId, opacity: f32) -> Option<Mesh> {
+pub(crate) fn backdrop(
+    painter: &Painter,
+    contour: &[Pos2],
+    texture: TextureId,
+    opacity: f32,
+) -> Option<Mesh> {
     let screen = painter.ctx().screen_rect();
     if !screen.is_positive() {
         return None;
@@ -527,8 +532,17 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
             self.surface.alpha *= 0.45;
             ink = p.disabled_text;
         }
-        let progress = press(ui, &response);
-        let scale = if FLOATING { 1. - 0.1 * progress } else { 1. };
+        let feedback = if FLOATING {
+            crate::GlassPress::floating_action_button()
+        } else {
+            crate::GlassPress::new()
+        };
+        let progress = feedback.progress(ui, &response);
+        let scale = if FLOATING {
+            feedback.scale(ui, &response)
+        } else {
+            1.
+        };
         let face = Rect::from_center_size(rect.center(), rect.size() * scale);
         ui.painter()
             .add(self.surface.shape(ui, face, kind, progress));
@@ -557,52 +571,6 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
         }
         response.on_hover_cursor(CursorIcon::PointingHand)
     }
-}
-
-#[derive(Clone, Copy, Default)]
-struct Press {
-    value: f32,
-    velocity: f32,
-    frame: Option<u64>,
-}
-
-impl Press {
-    fn advance(&mut self, held: bool, dt: f32) {
-        // GlassFloatingActionButton's critically damped Folme response.
-        let omega = std::f32::consts::TAU / if held { 0.15 } else { 0.3 };
-        let target = f32::from(held);
-        let x = self.value - target;
-        let c = self.velocity + omega * x;
-        let decay = (-omega * dt).exp();
-        self.value = target + (x + c * dt) * decay;
-        self.velocity = (self.velocity - c * omega * dt) * decay;
-        if (self.value - target).abs() < 0.001 && self.velocity.abs() < 0.01 {
-            self.value = target;
-            self.velocity = 0.;
-        }
-    }
-}
-
-fn press(ui: &Ui, response: &Response) -> f32 {
-    let held = response.enabled() && (response.is_pointer_button_down_on() || response.clicked());
-    let frame = ui.ctx().cumulative_frame_nr();
-    let dt = ui.input(|i| i.stable_dt);
-    let animate = ui.style().animation_time > 0.;
-    let state = ui.data_mut(|d| {
-        let state = d.get_temp_mut_or_default::<Press>(response.id.with("glass_press"));
-        if !animate {
-            state.value = f32::from(held);
-            state.velocity = 0.;
-        } else if state.frame != Some(frame) {
-            state.advance(held, dt);
-        }
-        state.frame = Some(frame);
-        *state
-    });
-    if state.value != f32::from(held) || state.velocity != 0. || response.clicked() {
-        ui.ctx().request_repaint();
-    }
-    state.value.clamp(0., 1.)
 }
 
 #[cfg(test)]
@@ -707,17 +675,5 @@ mod tests {
             (rect, false)
         );
         assert_eq!(frame(vec![button(false)]), (rect, true));
-    }
-
-    #[test]
-    fn interrupted_press_is_continuous_and_settles() {
-        let mut s = Press::default();
-        s.advance(true, 0.04);
-        let x = s.value;
-        assert!(x > 0. && x < 1.);
-        s.advance(false, 0.001);
-        assert!(s.value > x);
-        s.advance(false, 1.);
-        assert_eq!((s.value, s.velocity), (0., 0.));
     }
 }

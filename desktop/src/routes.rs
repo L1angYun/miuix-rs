@@ -136,7 +136,7 @@ impl Routes {
     /// Returning false lets Demo draw its real shell on the background layer.
     /// The entering or leaving page is drawn above it for the entire transition.
     pub fn show(&mut self, ctx: &Context, p: Palette) -> bool {
-        let screen = ctx.screen_rect();
+        let screen = ctx.available_rect();
         let previous = self.display.current_id();
         let inner_owns_back = self.nav.current() == Some(&"Nested Navigation Test")
             && previous

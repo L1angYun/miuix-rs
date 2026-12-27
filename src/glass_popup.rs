@@ -28,6 +28,14 @@ use egui::{
 };
 use std::{f32::consts::TAU, sync::Arc};
 
+mod back;
+pub use back::*;
+mod dropdown;
+mod transform;
+pub use dropdown::GlassDropdownPopup;
+pub(crate) use dropdown::row as dropdown_row;
+pub use transform::{GlassPopupAnchor, GlassPopupFilter, GlassTransformPopup};
+
 #[derive(Clone)]
 struct Picture {
     area: Rect,
@@ -41,9 +49,13 @@ struct Reveal {
     last: Option<f64>,
     progress: f32,
     speed: f32,
+    position: f32,
+    travel: f32,
+    dropdown: bool,
     alpha: f32,
     from: f32,
     changed: f64,
+    transform: Option<transform::TransformMotion>,
     open: bool,
 }
 
@@ -52,6 +64,11 @@ impl Reveal {
     // inherits the current velocity. Opacity uses its own linear clock.
     fn update(&mut self, now: f64, open: bool, animate: bool) {
         let dt = (now - self.last.replace(now).unwrap_or(now)).clamp(0., 1.) as f32;
+        if let Some(motion) = &mut self.transform {
+            motion.advance(now, dt, self.open != open, open, animate);
+            self.open = open;
+            return;
+        }
         if self.open != open {
             self.from = self.alpha;
             self.changed = now;
@@ -60,26 +77,46 @@ impl Reveal {
         let goal = f32::from(open);
         if !animate {
             self.progress = goal;
+            self.position = goal;
+            self.travel = 0.;
             self.alpha = goal;
             self.speed = 0.;
             return;
         }
-        let w = TAU / 0.33;
-        let k = 0.82 * w;
-        let freq = (w * w - k * k).sqrt();
-        let decay = (-k * dt).exp();
-        let (s, c) = (freq * dt).sin_cos();
-        let x = self.progress - goal;
-        let b = (self.speed + k * x) / freq;
-        self.progress = goal + decay * (x * c + b * s);
-        self.speed = decay * (self.speed * c - (x * freq + k * b) * s);
-        let duration = if open { 0.2 } else { 0.15 };
+        let duration = if self.dropdown {
+            let (size, center) = if open { (0.35, 0.22) } else { (0.22, 0.35) };
+            spring(&mut self.progress, &mut self.speed, dt, goal, 0.8, size);
+            spring(&mut self.position, &mut self.travel, dt, goal, 0.8, center);
+            if open { 0.05 } else { 0.2 }
+        } else {
+            spring(&mut self.progress, &mut self.speed, dt, goal, 0.82, 0.33);
+            if open { 0.2 } else { 0.15 }
+        };
         let t = ((now - self.changed) as f32 / duration).clamp(0., 1.);
         self.alpha = egui::lerp(self.from..=goal, t);
-        if (self.progress - goal).abs() < 0.001 && self.speed.abs() < 0.01 {
-            self.progress = goal;
-            self.speed = 0.;
-        }
+    }
+}
+
+pub(crate) fn spring(
+    value: &mut f32,
+    velocity: &mut f32,
+    dt: f32,
+    goal: f32,
+    damping: f32,
+    response: f32,
+) {
+    let w = TAU / response;
+    let k = damping * w;
+    let freq = (w * w - k * k).sqrt();
+    let decay = (-k * dt).exp();
+    let (s, c) = (freq * dt).sin_cos();
+    let x = *value - goal;
+    let b = (*velocity + k * x) / freq;
+    *value = goal + decay * (x * c + b * s);
+    *velocity = decay * (*velocity * c - (x * freq + k * b) * s);
+    if (*value - goal).abs() < 0.001 && velocity.abs() < 0.01 {
+        *value = goal;
+        *velocity = 0.;
     }
 }
 
@@ -107,18 +144,39 @@ fn direction_frame(anchor: Rect, area: Rect, align: Align, t: f32) -> Rect {
 
 impl Picture {
     fn paint(&self, ctx: &Context, layer: LayerId, popup: &GlassPopup<'_>, motion: &Reveal) {
+        if let (Some(options), Some(m)) = (&popup.transform, &motion.transform) {
+            options.paint(self, ctx, layer, popup, m);
+            return;
+        }
         if motion.alpha <= 0. {
             return;
         }
         let t = motion.progress.max(0.);
-        let rect = direction_frame(popup.anchor.rect, self.area, popup.align.child.x(), t);
+        let rect = if popup.dropdown {
+            if motion.open && t <= 0.1 {
+                return;
+            }
+            dropdown::arc_frame(
+                popup.value_anchor.unwrap_or(popup.anchor.rect),
+                self.area,
+                popup.align.child.x() == Align::Min,
+                t,
+                motion.position,
+            )
+        } else {
+            direction_frame(popup.anchor.rect, self.area, popup.align.child.x(), t)
+        };
         let mut paint = ctx.layer_painter(layer);
         paint.set_opacity(motion.alpha);
         let glass = popup
             .surface
             .corner_radius(egui::lerp(4.0..=popup.radius, t));
         paint.add(glass.popup_face(&paint, self.palette, rect));
-        let scale = 0.15 + 0.85 * t;
+        let scale = if popup.dropdown {
+            0.69 + 0.31 * t
+        } else {
+            0.15 + 0.85 * t
+        };
         let offset = rect.center().to_vec2() - self.area.center().to_vec2() * scale;
         let transform = TSTransform::new(offset, scale);
         // Sample the texture again at the current panel bounds. Scale
@@ -144,6 +202,9 @@ pub struct GlassPopup<'a> {
     width: f32,
     radius: f32,
     padding: Margin,
+    dropdown: bool,
+    value_anchor: Option<Rect>,
+    transform: Option<transform::Options<'a>>,
 }
 
 impl<'a> GlassPopup<'a> {
@@ -155,6 +216,9 @@ impl<'a> GlassPopup<'a> {
             width: 200.,
             radius: 24.,
             padding: Margin::symmetric(0, 8),
+            dropdown: false,
+            value_anchor: None,
+            transform: None,
         }
     }
     pub fn align(mut self, align: RectAlign) -> Self {
@@ -193,7 +257,11 @@ impl<'a> GlassPopup<'a> {
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<Reveal>(memory))
             .unwrap_or_default();
-        if self.anchor.clicked() {
+        let stacked = self.transform.as_ref().is_some_and(|t| t.stacked);
+        if stacked && Popup::is_id_open(ctx, id) {
+            // Only the secondary layer owns dismissal and input targets.
+            Popup::open_id(ctx, id);
+        } else if self.anchor.clicked() {
             Popup::toggle_id(ctx, id);
         } else if Popup::is_id_open(ctx, id) && popup_dismissed(ctx, id) {
             Popup::close_id(ctx, id);
@@ -204,25 +272,54 @@ impl<'a> GlassPopup<'a> {
         }
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
+        state.dropdown = self.dropdown;
+        if let Some(options) = &self.transform {
+            state.transform.get_or_insert_default().stacked = options.stacked;
+        } else {
+            state.transform = None;
+        }
         state.update(now, open, animate);
         let mut response = None;
-        if open {
+        if open && (!stacked || state.picture.is_none()) {
             let available = ctx.screen_rect().size() - vec2(24., 24.);
             let width = self.width.min(available.x.max(1.));
             let height = (available.y.min(416.) - self.padding.sum().y).max(1.);
             let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
             let mut colors = None;
-            response = Popup::from_response(self.anchor)
+            let mut panel = Popup::from_response(self.anchor).align(self.align).gap(2.);
+            if let Some(t) = &self.transform {
+                // Match placeGlassPopup before laying out content. Hit regions,
+                // clipping and painting must share the same settled origin.
+                let expected = panel.get_expected_size().map_or(0., |s| s.y);
+                let source = t.origin(self.anchor).translate(vec2(0., t.gap));
+                let bounds = transform::place(
+                    source,
+                    ctx.screen_rect(),
+                    vec2(width, expected),
+                    self.align.child.x(),
+                    t.rtl,
+                );
+                panel = panel
+                    .anchor(bounds.min)
+                    .align(RectAlign::BOTTOM_START)
+                    .align_alternatives(&[])
+                    .gap(0.);
+            } else if let Some(bounds) = self.value_anchor {
+                panel = panel.anchor(bounds);
+            }
+            response = panel
                 .open_memory(None)
-                .align(self.align)
                 .frame(Frame::NONE)
                 .width(width)
-                .gap(2.)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     block_popup_background(ui, id);
                     colors = Some(Palette::of(ui));
                     ui.set_width(width);
+                    // The popup may reuse a shorter parent menu's area. Give
+                    // the scroll viewport the full height budget before it
+                    // measures the new rows and shrinks to their actual size.
+                    ui.set_max_height(height + self.padding.sum().y);
                     Frame::NONE
                         .inner_margin(self.padding)
                         .show(ui, |ui| {
@@ -269,13 +366,27 @@ impl<'a> GlassPopup<'a> {
                 ctx.memory_mut(|m| m.surrender_focus(focused));
             }
         }
-        if !live && state.alpha <= 0. {
+        if !live
+            && state
+                .transform
+                .as_ref()
+                .map_or(state.alpha <= 0., |m| m.collapsed())
+        {
             return response;
         }
         if let Some(picture) = &state.picture {
             picture.paint(ctx, layer, &self, &state);
         }
-        if !live || state.alpha < 1. || state.progress != 1. || state.speed != 0. {
+        if let Some(motion) = &state.transform {
+            if !live || !motion.settled() {
+                ctx.request_repaint();
+            }
+        } else if !live
+            || state.alpha < 1.
+            || state.progress != 1.
+            || state.speed != 0.
+            || (self.dropdown && state.position != 1.)
+        {
             ctx.request_repaint();
         }
         ctx.data_mut(|d| d.insert_temp(memory, state));
