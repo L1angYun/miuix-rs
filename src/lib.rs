@@ -22,46 +22,51 @@
 
 pub mod actions;
 pub mod appbar;
-pub use appbar::TopAppBar;
 pub mod color;
 pub mod controls;
 pub mod geometry;
 pub mod glass;
-pub mod symbols;
-pub use glass::GlassNavigationBar;
-pub use symbols::Symbol;
+pub mod glass_rail;
 pub mod input;
+pub mod material;
+pub mod menus;
 pub mod motion;
+pub mod nav;
 pub mod navigation;
 pub mod pickers;
+pub mod preferences;
+pub mod ranges;
+pub mod scaffold;
+pub mod sheets;
 pub mod surfaces;
+pub mod symbols;
 pub mod theme;
+pub mod toolbar;
+
+pub use appbar::TopAppBar;
+pub use glass::GlassNavigationBar;
+pub use glass_rail::GlassNavigationRail;
+pub use symbols::Symbol;
 
 pub use actions::{BreadcrumbBar, FloatingActionButton, IconButton};
 pub use color::{ColorPalette, ColorPicker};
 pub use controls::{Checkbox, ProgressIndicator, RadioButton, Slider, Switch};
+pub use egui;
 pub use input::{SearchBar, TextField};
+pub use material::*;
+pub use menus::*;
+pub use nav::{NavBackStack, NavController};
 pub use navigation::{
     FloatingNavigationBar, NavigationBar, NavigationBarDisplayMode, NavigationRail,
 };
 pub use pickers::NumberPicker;
+pub use preferences::*;
+pub use ranges::*;
+pub use scaffold::*;
+pub use sheets::*;
 pub use surfaces::{
     Badge, Button, Card, Dialog, Divider, Preference, SmallTitle, Snackbar, SnackbarResponse,
     TabRow,
 };
 pub use theme::Palette;
-pub mod ranges;
-pub use egui;
-pub use ranges::*;
-pub mod sheets;
-pub use sheets::*;
-pub mod preferences;
-pub use preferences::*;
-pub mod menus;
-pub use menus::*;
-pub mod nav;
-pub use nav::{NavBackStack, NavController};
-pub mod scaffold;
-pub use scaffold::*;
-pub mod toolbar;
 pub use toolbar::*;

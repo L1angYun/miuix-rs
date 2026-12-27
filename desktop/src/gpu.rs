@@ -118,12 +118,41 @@ impl Gpu {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, image);
         }
+        let filters = if jobs.iter().any(blur::is_backdrop) {
+            let blur = self
+                .blur
+                .get_or_insert_with(|| blur::Blur::new(&self.device));
+            let scene = blur
+                .targets(
+                    &self.device,
+                    &mut self.renderer,
+                    &screen,
+                    texture.format(),
+                    ctx.style().visuals.dark_mode,
+                )
+                .scene
+                .clone();
+            let config = crate::effects::Config::get(ctx);
+            let captures = blur.prepare(
+                &self.device,
+                &self.queue,
+                &mut self.renderer,
+                &mut jobs,
+                config,
+            );
+            Some((scene, captures))
+        } else {
+            if let Some(blur) = &mut self.blur {
+                blur.release(&mut self.renderer);
+            }
+            None
+        };
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut commands =
             self.renderer
                 .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
-        // Upload egui's vertex/index buffers just once. The pre-glass prefix
-        // addresses the same slices in the same order as the final pass.
+        // Every capture is a prefix of this same vertex/index upload. A later
+        // filter sees earlier results and intervening draws, never later text.
         let draw = |encoder: &mut wgpu::CommandEncoder,
                     renderer: &Renderer,
                     view: &wgpu::TextureView,
@@ -144,21 +173,12 @@ impl Gpu {
                 .forget_lifetime();
             renderer.render(&mut pass, jobs, &screen);
         };
-        if let Some(first) = jobs.iter().position(blur::is_backdrop) {
-            let blur = self
-                .blur
-                .get_or_insert_with(|| blur::Blur::new(&self.device));
-            let targets = blur.targets(
-                &self.device,
-                &mut self.renderer,
-                &screen,
-                texture.format(),
-                ctx.style().visuals.dark_mode,
-            );
-            draw(&mut encoder, &self.renderer, &targets.scene, &jobs[..first]);
-            blur.apply(&mut encoder, &mut jobs[first..]);
-        } else if let Some(blur) = &mut self.blur {
-            blur.release(&mut self.renderer);
+        if let Some((scene, captures)) = filters {
+            let blur = self.blur.as_ref().expect("prepared blur");
+            for capture in captures {
+                draw(&mut encoder, &self.renderer, &scene, &jobs[..capture.index]);
+                blur.apply(&mut encoder, &mut jobs, capture);
+            }
         }
         let view = texture.create_view(&Default::default());
         draw(&mut encoder, &self.renderer, &view, &jobs);
@@ -262,6 +282,75 @@ impl Gpu {
 mod tests {
     use super::*;
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn blur_layers_keep_color_order_gradient_and_foreground_edges() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        // Moving the same mesh on the next frame must update its source UVs
+        // and the local gradient without changing the strength of other layers.
+        for offset in [0_usize, 24] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(301., 201.));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    let area = |left, top, right, bottom| {
+                        Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+                    };
+                    let effect = |mode: u64, rect| {
+                        let uv = egui::emath::RectTransform::from_to(screen, area(0., 0., 1., 1.))
+                            .transform_rect(rect);
+                        painter.image(TextureId::User(u64::MAX - mode), rect, uv, Color32::WHITE);
+                    };
+                    painter.rect_filled(area(0., 0., 50., 201.), 0., Color32::BLACK);
+                    effect(2, area(10., 20., 90., 140.));
+
+                    // Deliberately draw this edge after the texture blur marker.
+                    let y = 20. + offset as f32;
+                    painter.rect_filled(area(100., 0., 150., 201.), 0., Color32::BLACK);
+                    effect(3, area(110., y, 190., y + 120.));
+                    // Same material, separate rectangle: the ramp restarts.
+                    effect(3, area(110., y + 124., 190., y + 156.));
+
+                    painter.rect_filled(area(180., 0., 200., 201.), 0., Color32::RED);
+                    painter.rect_filled(area(200., 0., 250., 201.), 0., Color32::BLACK);
+                    effect(4, area(200., 20., 290., 140.));
+                    painter.rect_filled(area(243., 90., 257., 104.), 0., Color32::GREEN);
+                    effect(1, area(10., 160., 90., 190.));
+                },
+            );
+            let bytes = gpu.readback([301, 201], &ctx, output)?;
+            let pixel = |x: usize, y: usize| {
+                let i = (y * 301 + x) * 4;
+                &bytes[i..i + 4]
+            };
+            assert_eq!(pixel(12, 80), Color32::BLACK.to_array());
+            assert_eq!(pixel(88, 80), Color32::WHITE.to_array());
+            let raw = pixel(45, 80)[0];
+            assert!((55..=100).contains(&raw));
+            assert_eq!(pixel(45, 80)[1], raw);
+            assert_eq!(pixel(45, 80)[2], raw);
+            let sharp = pixel(145, 21 + offset)[0];
+            let middle = pixel(145, 80 + offset)[0];
+            let bottom = pixel(145, 137 + offset)[0];
+            assert!(sharp < 3 && sharp < middle && middle < bottom);
+            assert!(bottom.abs_diff(raw) < 6);
+            assert!(pixel(145, 145 + offset)[0] < 3);
+            assert!(pixel(145, 174 + offset)[0] > 40);
+            assert_eq!(pixel(199, 80), Color32::RED.to_array());
+            assert_eq!(pixel(200, 80), Color32::BLACK.to_array());
+            assert!(pixel(245, 80)[0].abs_diff(raw) < 3);
+            assert_eq!(pixel(250, 97), Color32::GREEN.to_array());
+            assert_eq!(pixel(12, 175)[0], 102);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

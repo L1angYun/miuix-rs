@@ -23,6 +23,8 @@ pub struct Settings {
     pub toolbar: bool,
     pub fab: bool,
     pub glass_top: bool,
+    pub glass_rail: bool,
+    pub wide: bool,
     pub sub: usize,
     pub follow_system: bool,
     pub accent: Option<C>,
@@ -53,6 +55,8 @@ impl Settings {
             toolbar: false,
             fab: false,
             glass_top: true,
+            glass_rail: true,
+            wide: false,
             sub: 0,
             follow_system: true,
             accent: None,
@@ -147,8 +151,17 @@ impl Settings {
             toggle(ui, "Show NavigationBar", &mut self.nav);
             if self.nav {
                 toggle(ui, "Show Navigation Badge", &mut self.badges);
-                toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
-                if self.floating {
+                if self.wide {
+                    choice(
+                        ui,
+                        "NavigationRail Style",
+                        ["Original", "Glass"],
+                        &mut self.glass_rail,
+                    );
+                } else {
+                    toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
+                }
+                if self.floating && !self.wide {
                     choice(
                         ui,
                         "FloatingNavigationBar Style",

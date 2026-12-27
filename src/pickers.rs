@@ -1,4 +1,6 @@
+// Copyright 2025, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the Apache-2.0 basic/NumberPicker.kt.
 
 //! A vertical, integer-valued wheel picker with Miuix styling.
 
@@ -6,17 +8,16 @@ use std::ops::RangeInclusive;
 
 use egui::{
     Align2, Color32, CursorIcon, EventFilter, FontId, Key, Modifiers, Rect, Response, Rgba, Sense,
-    Ui, Widget, vec2,
+    Ui, Widget, WidgetInfo, vec2,
 };
 
 use crate::{geometry::fill_squircle, motion::spring, theme::Palette};
 
 const ROW: f32 = 42.0;
-const HEIGHT: f32 = ROW * 3.0;
 
-/// A three-row integer picker with an emphasized center selection.
+/// An integer picker with an emphasized center selection.
 ///
-/// Click an adjacent row, scroll, or drag vertically to change the value.
+/// Click a visible row, scroll, or drag vertically to change the value.
 /// When focused, use ↑/↓ for single steps, Page Up/Down for ten steps,
 /// and Home/End to jump to the bounds.
 ///
@@ -27,7 +28,8 @@ const HEIGHT: f32 = ROW * 3.0;
 /// # fn demo(ui: &mut egui::Ui) {
 /// # use miuix::NumberPicker;
 /// # let mut minutes = 30;
-/// ui.add(NumberPicker::new(&mut minutes, 0..=59).width(96.0));
+/// ui.add(NumberPicker::new(&mut minutes, 0..=59).width(96.0)
+///     .visible_item_count(5).wrap_around(true).label(|n| format!("{n:02}")));
 /// # }
 /// ```
 #[must_use = "Add the picker to a Ui with ui.add(...)"]
@@ -35,6 +37,10 @@ pub struct NumberPicker<'a> {
     value: &'a mut i32,
     range: RangeInclusive<i32>,
     width: f32,
+    count: usize,
+    height: f32,
+    wrap: bool,
+    label: Option<Box<dyn Fn(i32) -> String + 'a>>,
 }
 
 impl<'a> NumberPicker<'a> {
@@ -44,6 +50,10 @@ impl<'a> NumberPicker<'a> {
             value,
             range,
             width: 112.0,
+            count: 3,
+            height: ROW,
+            wrap: false,
+            label: None,
         }
     }
 
@@ -53,6 +63,40 @@ impl<'a> NumberPicker<'a> {
             self.width = width.max(32.0);
         }
         self
+    }
+
+    /// Show an odd number of rows with a single centered selection.
+    /// Counts below three become three. Even counts round up.
+    pub fn visible_item_count(mut self, count: usize) -> Self {
+        self.count = count.max(3) | 1;
+        self
+    }
+
+    /// Vertical spacing in logical points. The outer rows retain 21 points
+    /// of padding from center to edge, as in NumberPickerDefaults.
+    pub fn item_height(mut self, height: f32) -> Self {
+        if height.is_finite() && height > 0.0 {
+            self.height = height.max(1.0);
+        }
+        self
+    }
+
+    /// Continue from the opposite bound for pointer, wheel and arrow input.
+    pub fn wrap_around(mut self, enabled: bool) -> Self {
+        self.wrap = enabled;
+        self
+    }
+
+    /// Format each visible value, e.g. for zero-padded dates or day names.
+    pub fn label(mut self, format: impl Fn(i32) -> String + 'a) -> Self {
+        self.label = Some(Box::new(format));
+        self
+    }
+
+    fn text(&self, value: i32) -> String {
+        self.label
+            .as_ref()
+            .map_or_else(|| value.to_string(), |format| format(value))
     }
 }
 
@@ -65,6 +109,17 @@ struct PickerState {
     last_y: Option<f32>,
     phase: bool,
     from: f32,
+    velocity: f64,
+    fling_frame: u64,
+}
+
+impl PickerState {
+    fn settle(&mut self) {
+        self.from = -(self.drag as f32);
+        self.phase = !self.phase;
+        self.drag = 0.0;
+        self.velocity = 0.0;
+    }
 }
 
 // Keep fractional movement between frames. Every i32 is exactly
@@ -83,14 +138,69 @@ fn step(value: i32, delta: i32, lo: i32, hi: i32) -> i32 {
     value.saturating_add(delta).clamp(lo, hi)
 }
 
-fn keyboard(ui: &Ui, value: i32, lo: i32, hi: i32) -> Option<i32> {
+#[derive(Clone, Copy)]
+struct Wheel {
+    lo: i32,
+    hi: i32,
+    wrap: bool,
+}
+
+impl Wheel {
+    // i32::MIN..=i32::MAX has 2^32 entries. Use a wider signed type for
+    // intermediate differences and Euclidean remainders in both directions.
+    fn len(self) -> i64 {
+        i64::from(self.hi) - i64::from(self.lo) + 1
+    }
+
+    fn wrapped(self, value: i32, delta: i64) -> i32 {
+        let start = i64::from(self.lo);
+        (start + (i64::from(value) - start + delta).rem_euclid(self.len())) as i32
+    }
+
+    fn step(self, value: i32, delta: i32) -> i32 {
+        if self.wrap {
+            self.wrapped(value, i64::from(delta))
+        } else {
+            step(value, delta, self.lo, self.hi)
+        }
+    }
+
+    fn row(self, value: i32, delta: i32) -> Option<i32> {
+        if self.wrap {
+            Some(self.step(value, delta))
+        } else {
+            value
+                .checked_add(delta)
+                .filter(|n| (self.lo..=self.hi).contains(n))
+        }
+    }
+
+    fn advance(self, value: i32, rows: f64, carry: &mut f64) -> i32 {
+        if !self.wrap {
+            return advance(value, rows, carry, self.lo, self.hi);
+        }
+        if !rows.is_finite() {
+            return value;
+        }
+        let distance = *carry + rows % self.len() as f64;
+        let whole = distance.round();
+        *carry = distance - whole;
+        self.wrapped(value, whole as i64)
+    }
+
+    fn at_edge(self, value: i32, direction: f64) -> bool {
+        !self.wrap && ((value == self.lo && direction < 0.) || (value == self.hi && direction > 0.))
+    }
+}
+
+fn keyboard(ui: &Ui, value: i32, wheel: Wheel) -> Option<(i32, f32)> {
     ui.input_mut(|input| {
         let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
         if pressed(Key::Home) {
-            return Some(lo);
+            return Some((wheel.lo, -1.));
         }
         if pressed(Key::End) {
-            return Some(hi);
+            return Some((wheel.hi, 1.));
         }
         for (key, delta) in [
             (Key::ArrowUp, -1),
@@ -99,7 +209,7 @@ fn keyboard(ui: &Ui, value: i32, lo: i32, hi: i32) -> Option<i32> {
             (Key::PageDown, 10),
         ] {
             if pressed(key) {
-                return Some(step(value, delta, lo, hi));
+                return Some((wheel.step(value, delta), delta.signum() as f32));
             }
         }
         None
@@ -111,6 +221,14 @@ impl Widget for NumberPicker<'_> {
         let lo = *self.range.start();
         let hi = *self.range.end();
         let empty = self.range.is_empty();
+        let wheel = Wheel {
+            lo,
+            hi,
+            wrap: self.wrap && lo < hi,
+        };
+        let pitch = self.height;
+        let half = (self.count / 2).min((i32::MAX - 2) as usize) as i32;
+        let height = (ROW + 2.0 * half as f32 * pitch).min(f32::MAX);
         let active = ui.is_enabled() && !empty && lo < hi;
         let sense = if active {
             Sense::click_and_drag()
@@ -118,8 +236,10 @@ impl Widget for NumberPicker<'_> {
             Sense::hover()
         };
         let width = self.width.min(ui.available_width().max(0.0));
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, HEIGHT), sense);
-        let id = response.id.with("number_picker");
+        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), sense);
+        let id = response
+            .id
+            .with(("number_picker", lo, hi, wheel.wrap, pitch.to_bits(), half));
         let mut value = if empty {
             *self.value
         } else {
@@ -158,6 +278,7 @@ impl Widget for NumberPicker<'_> {
             if dragging || response.drag_stopped() {
                 state.wheel = 0.0;
                 state.from = 0.0;
+                state.velocity = 0.0;
                 let (origin, pointer) =
                     ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
                 if response.drag_started() {
@@ -166,25 +287,37 @@ impl Widget for NumberPicker<'_> {
                 }
                 if let Some(pos) = pointer {
                     let previous = state.last_y.replace(pos.y).unwrap_or(pos.y);
-                    let rows = f64::from(previous - pos.y) / f64::from(ROW);
-                    value = advance(value, rows, &mut state.drag, lo, hi);
+                    let rows = f64::from(previous - pos.y) / f64::from(pitch);
+                    value = wheel.advance(value, rows, &mut state.drag);
                 }
                 if response.drag_stopped() {
-                    state.from = -(state.drag as f32);
-                    state.phase = !state.phase;
-                    state.drag = 0.0;
+                    let velocity =
+                        -f64::from(ui.input(|i| i.pointer.velocity().y)) / f64::from(pitch);
+                    if ui.style().animation_time > 0.
+                        && velocity.is_finite()
+                        && velocity.abs() > 1.
+                        && !wheel.at_edge(value, velocity)
+                    {
+                        state.velocity = velocity;
+                        state.fling_frame = ui.ctx().cumulative_frame_nr();
+                        ui.ctx().request_repaint();
+                    } else {
+                        state.settle();
+                    }
                     state.last_y = None;
                 }
             } else {
-                state.drag = 0.0;
                 state.last_y = None;
+                let mut direction = 0.;
 
                 if response.clicked() {
                     state.wheel = 0.0;
                     if let Some(pos) = response.interact_pointer_pos() {
                         let dy = pos.y - rect.center().y;
-                        if dy.abs() > ROW * 0.5 {
-                            value = step(value, dy.signum() as i32, lo, hi);
+                        let delta = ((dy / pitch).round() as i32).clamp(-half, half);
+                        if let Some(next) = wheel.row(value, delta) {
+                            direction = delta.signum() as f32;
+                            value = next;
                         }
                     }
                 } else if response.hovered() {
@@ -198,28 +331,54 @@ impl Widget for NumberPicker<'_> {
                             state.wheel = 0.0;
                         }
                         // Let an enclosing scroll area continue at the bounds.
-                        if state.wheel == 0.0
-                            && ((value == lo && delta > 0.0) || (value == hi && delta < 0.0))
-                        {
+                        if state.wheel == 0.0 && wheel.at_edge(value, -f64::from(delta)) {
                             return;
                         }
                         input.smooth_scroll_delta.y = 0.0;
                         state.last_wheel = input.time;
-                        let rows = -f64::from(delta) / f64::from(ROW);
-                        value = advance(value, rows, &mut state.wheel, lo, hi);
+                        let rows = -f64::from(delta) / f64::from(pitch);
+                        direction = rows.signum() as f32;
+                        value = wheel.advance(value, rows, &mut state.wheel);
                     });
                 }
 
                 if response.has_focus()
-                    && let Some(next) = keyboard(ui, value, lo, hi)
+                    && let Some((next, sign)) = keyboard(ui, value, wheel)
                 {
                     state.wheel = 0.0;
                     value = next;
+                    direction = sign;
                 }
 
-                if value != before {
-                    state.from = (f64::from(value) - f64::from(before)).clamp(-1.0, 1.0) as f32;
-                    state.phase = !state.phase;
+                if direction != 0. || response.is_pointer_button_down_on() || response.clicked() {
+                    state.velocity = 0.;
+                    state.drag = 0.;
+                    if value != before {
+                        // A wrap from the last row to the first still moves forward.
+                        state.from = direction;
+                        state.phase = !state.phase;
+                    }
+                } else if state.velocity != 0. {
+                    // Integrate the exponential decay once per frame, even during
+                    // multiple egui layout passes. The final fraction springs home.
+                    const FRICTION: f64 = 8.4;
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    if state.fling_frame != frame {
+                        state.fling_frame = frame;
+                        let dt = f64::from(ui.input(|i| i.stable_dt));
+                        let decay = (-FRICTION * dt).exp();
+                        let rows = state.velocity * (1. - decay) / FRICTION;
+                        state.velocity *= decay;
+                        value = wheel.advance(value, rows, &mut state.drag);
+                    }
+                    if state.velocity.abs() < 0.1
+                        || ui.style().animation_time <= 0.
+                        || (state.drag == 0. && wheel.at_edge(value, state.velocity))
+                    {
+                        state.settle();
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
         }
@@ -227,6 +386,15 @@ impl Widget for NumberPicker<'_> {
         if ui.is_enabled() && !empty && value != *self.value {
             *self.value = value;
             response.mark_changed();
+        }
+        if !empty {
+            response.widget_info(|| {
+                WidgetInfo::slider(
+                    active,
+                    f64::from(value),
+                    format!("{} ({lo}–{hi})", self.text(value)),
+                )
+            });
         }
 
         state.value = value;
@@ -241,8 +409,9 @@ impl Widget for NumberPicker<'_> {
             let palette = Palette::of(ui);
             let painter = ui.painter_at(rect);
             let center = rect.center();
-            let band = Rect::from_center_size(center, vec2((width - 6.0).max(0.0), ROW - 2.0));
-            let radius = 13.0_f32.min(band.width() * 0.5);
+            let band =
+                Rect::from_center_size(center, vec2((width - 6.0).max(0.0), (pitch - 2.0).max(1.)));
+            let radius = 13.0_f32.min(band.width().min(band.height()) * 0.5);
             let main = if active {
                 palette.primary
             } else {
@@ -279,27 +448,43 @@ impl Widget for NumberPicker<'_> {
                 return response;
             }
 
-            for index in -2_i32..=2 {
-                let Some(number) = value.checked_add(index) else {
+            let span = half as f32 + 0.5;
+            let clip = painter.clip_rect();
+            let first =
+                (((clip.top() - center.y) / pitch - offset - 1.).floor() as i32).max(-half - 1);
+            let last =
+                (((clip.bottom() - center.y) / pitch - offset + 1.).ceil() as i32).min(half + 1);
+            for index in first..=last {
+                let Some(number) = wheel.row(value, index) else {
                     continue;
                 };
-                if number < lo || number > hi {
-                    continue;
-                }
                 let row = index as f32 + offset;
                 let distance = row.abs();
-                if distance >= 1.5 {
+                if distance >= span {
                     continue;
                 }
 
-                let emphasis = (1.0 - distance).clamp(0.0, 1.0);
-                let opacity = ((1.5 - distance) * 2.0).clamp(0.0, 1.0);
+                let normalized = distance / span;
+                let (emphasis, opacity, size) = if half == 1 {
+                    let focus = (1.0 - distance).clamp(0.0, 1.0);
+                    (
+                        focus,
+                        ((1.5 - distance) * 2.0).clamp(0.0, 1.0),
+                        17. + 6. * focus,
+                    )
+                } else {
+                    (
+                        1. - normalized,
+                        (1. - normalized) * (1. - normalized * 0.5),
+                        23. * (1. - normalized * 0.2),
+                    )
+                };
                 let color =
                     Color32::from(Rgba::from(dim) * (1.0 - emphasis) + Rgba::from(main) * emphasis);
-                let text = number.to_string();
-                let fit = (width - 14.0).max(1.0) / (text.len() as f32 * 0.62);
-                let font = FontId::proportional((17.0 + 6.0 * emphasis).min(fit));
-                let pos = center + vec2(0.0, row * ROW);
+                let text = self.text(number);
+                let fit = (width - 14.0).max(1.0) / (text.chars().count().max(1) as f32 * 0.62);
+                let font = FontId::proportional(size.min(fit).min(pitch));
+                let pos = center + vec2(0.0, row * pitch);
                 painter.text(
                     pos,
                     Align2::CENTER_CENTER,
@@ -317,6 +502,145 @@ impl Widget for NumberPicker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput};
+
+    #[test]
+    fn cyclic_motion_crosses_negative_and_full_integer_bounds() {
+        let wheel = Wheel {
+            lo: -2,
+            hi: 2,
+            wrap: true,
+        };
+        assert_eq!(wheel.row(-2, -1), Some(2));
+        assert_eq!(wheel.step(2, 11), -2);
+        assert_eq!(wheel.step(-2, -11), 2);
+        let mut carry = 0.;
+        let value = wheel.advance(2, 5.75, &mut carry);
+        assert_eq!((value, carry), (-2, -0.25));
+        assert_eq!(wheel.advance(value, -0.75, &mut carry), 2);
+        assert_eq!(carry, 0.);
+        let full = Wheel {
+            lo: i32::MIN,
+            hi: i32::MAX,
+            wrap: true,
+        };
+        assert_eq!(full.step(i32::MAX, 1), i32::MIN);
+        assert_eq!(full.step(i32::MIN, -1), i32::MAX);
+        assert_eq!(full.advance(42, 4_294_967_296., &mut carry), 42);
+    }
+
+    #[test]
+    fn legacy_defaults_and_custom_labels() {
+        let mut value = 7;
+        let picker = NumberPicker::new(&mut value, 0..=59);
+        assert_eq!((picker.count, picker.height, picker.wrap), (3, 42., false));
+        assert_eq!(picker.text(7), "7");
+        let picker = picker
+            .visible_item_count(4)
+            .item_height(36.)
+            .label(|v| format!("{v:02}"));
+        assert_eq!((picker.count, picker.height), (5, 36.));
+        assert_eq!(picker.text(7), "07");
+        assert_eq!(picker.visible_item_count(0).item_height(f32::NAN).count, 3);
+    }
+
+    fn frame(
+        ctx: &Context,
+        value: &mut i32,
+        events: Vec<Event>,
+        scroll: f32,
+        wrap: bool,
+    ) -> (Rect, f32) {
+        let mut result = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 480.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.style_mut().animation_time = 0.;
+                ui.input_mut(|i| i.smooth_scroll_delta.y = scroll);
+                let response = ui.add(
+                    NumberPicker::new(value, 0..=23)
+                        .visible_item_count(7)
+                        .item_height(36.)
+                        .wrap_around(wrap),
+                );
+                result = Some((response.rect, ui.input(|i| i.smooth_scroll_delta.y)));
+            });
+        });
+        result.unwrap()
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn outer_rows_and_keyboard_share_wrapping_and_bounds() {
+        let ctx = Context::default();
+        let mut value = 22;
+        let (rect, _) = frame(&ctx, &mut value, vec![], 0., true);
+        assert_eq!(rect.height(), 6. * 36. + 42.);
+        let pos = rect.center() + vec2(0., 3. * 36.);
+        frame(
+            &ctx,
+            &mut value,
+            vec![
+                Event::PointerMoved(pos),
+                button(pos, true),
+                button(pos, false),
+            ],
+            0.,
+            true,
+        );
+        assert_eq!(value, 1);
+        for (key, expected) in [
+            (Key::Home, 0),
+            (Key::ArrowUp, 23),
+            (Key::ArrowDown, 0),
+            (Key::PageUp, 14),
+            (Key::End, 23),
+        ] {
+            let event = Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&ctx, &mut value, vec![event], 0., true);
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[test]
+    fn wheel_hands_off_at_a_fixed_edge_and_drag_respects_row_pitch() {
+        let ctx = Context::default();
+        let mut value = 23;
+        let start = frame(&ctx, &mut value, vec![], 0., false).0.center();
+        let (_, remaining) = frame(
+            &ctx,
+            &mut value,
+            vec![Event::PointerMoved(start)],
+            -36.,
+            false,
+        );
+        assert_eq!((value, remaining), (23, -36.));
+        let (_, remaining) = frame(&ctx, &mut value, vec![], -36., true);
+        assert_eq!((value, remaining), (0, 0.));
+        frame(&ctx, &mut value, vec![button(start, true)], 0., true);
+        let end = start + vec2(0., 72.);
+        frame(&ctx, &mut value, vec![Event::PointerMoved(end)], 0., true);
+        frame(&ctx, &mut value, vec![button(end, false)], 0., true);
+        assert_eq!(value, 22);
+    }
 
     #[test]
     fn steps_saturate_at_integer_and_custom_bounds() {

@@ -16,4 +16,6 @@ The 920 variable symbol contours under src/symbols are a binary conversion
 of the upstream miuix-icons-symbol module. The Rust renderer reconstructs
 the paths and interpolates the weights. The example layouts, motion curves,
 material shaders and preference controls adapt the corresponding upstream
-Kotlin sources at the revision above. No system font files are distributed.
+Kotlin sources at the revision above. desktop/assets/blur_test.webp is the
+unchanged example resource from example/shared/src/commonMain/composeResources/
+drawable/blur_test.webp. No system font files are distributed.

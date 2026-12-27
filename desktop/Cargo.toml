@@ -15,6 +15,7 @@ tauri-runtime-wry = "=2.14.0"
 pollster = "0.4"
 png = "0.17"
 arboard = { version = "3", default-features = false }
+image-webp = "0.2"
 
 [build-dependencies]
 tauri-build = "2"

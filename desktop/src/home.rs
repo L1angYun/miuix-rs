@@ -4,8 +4,8 @@
 
 use egui::{Align2, Color32, FontId, Frame, Margin, Sense, Ui, vec2};
 use miuix::{
-    Badge, BreadcrumbBar, Button, Card, Checkbox, Palette, ProgressIndicator, SearchBar, Slider,
-    Switch, Symbol, TabRow, TextField,
+    Badge, BreadcrumbBar, Button, Card, Checkbox, Palette, ProgressIndicator, SearchBar, Switch,
+    Symbol, TabRow, TextField,
 };
 
 const GAP: f32 = 12.0;
@@ -27,8 +27,7 @@ pub struct Home {
     tab: usize,
     page: usize,
     fields: [String; 4],
-    value: f32,
-    steps: f32,
+    long_dialog: bool,
 }
 
 impl Default for Home {
@@ -42,14 +41,13 @@ impl Default for Home {
             tab: 0,
             page: 0,
             fields: Default::default(),
-            value: 0.3,
-            steps: 3.0,
+            long_dialog: false,
         }
     }
 }
 
 impl Home {
-    pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+    pub fn show(&mut self, ui: &mut Ui, routes: &mut crate::routes::Routes) -> Option<String> {
         let mut notice = None;
         Frame::NONE
             .inner_margin(Margin::symmetric(12, 0))
@@ -163,6 +161,8 @@ impl Home {
                     }
                 });
                 sections.add("ProgressIndicator", progress);
+                sections.add("Card", |ui| cards(ui, &mut self.long_dialog, &mut notice));
+                sections.add("Tooltip", |ui| tooltips(ui, &mut notice));
                 sections.add("Badge", |ui| {
                     Card::new().padding(16).show(ui, |ui| {
                         let ink = Palette::of(ui).on_surface;
@@ -183,33 +183,27 @@ impl Home {
                         });
                     });
                 });
-                sections.add("Slider", |ui| {
-                    Card::new().padding(16).show(ui, |ui| {
-                        slider_label(ui, "Value", &format!("{:.0}%", self.value * 100.0));
-                        ui.add(Slider::new(&mut self.value, 0.0..=1.0));
-                        ui.add_space(16.0);
-                        slider_label(ui, "Steps", &format!("{:.0}/8", self.steps));
-                        ui.add(
-                            Slider::new(&mut self.steps, 0.0..=8.0)
-                                .steps(7)
-                                .show_key_points(true),
-                        );
-                        ui.add_space(16.0);
-                        ui.add_enabled_ui(false, |ui| {
-                            ui.label("Disabled");
-                            ui.add(
-                                Slider::new(&mut 0.7, 0.0..=1.0)
-                                    .steps(9)
-                                    .show_key_points(true),
-                            );
-                        });
-                    });
-                });
-                if sections.empty {
+                if !routes.links(sections.ui, &sections.query) && sections.empty {
                     caption(sections.ui, "No matching components");
                 }
                 ui.add_space(GAP);
             });
+        if self.long_dialog {
+            let dialog = miuix::Dialog::new("Long Press Action").show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+                    if ui.add(Button::new("Cancel").width(w)).clicked() {
+                        self.long_dialog = false;
+                    }
+                    if ui.add(Button::new("Confirm").width(w).primary()).clicked() {
+                        self.long_dialog = false;
+                    }
+                });
+            });
+            if dialog.should_close() {
+                self.long_dialog = false;
+            }
+        }
         notice
     }
 }
@@ -324,21 +318,94 @@ fn progress(ui: &mut Ui) {
     });
 }
 
-fn slider_label(ui: &mut Ui, name: &str, value: &str) {
+fn cards(ui: &mut Ui, long_dialog: &mut bool, notice: &mut Option<String>) {
     let p = Palette::of(ui);
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 26.0));
-    ui.painter().text(
-        rect.left_center(),
-        Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(17.0),
-        p.on_surface,
-    );
-    ui.painter().text(
-        rect.right_center(),
-        Align2::RIGHT_CENTER,
-        value,
-        FontId::proportional(14.0),
-        p.foreground_variant,
-    );
+    let first = miuix::Surface::new()
+        .color(p.primary)
+        .content_color(p.on_primary)
+        .corner_radius(16.)
+        .padding(vec2(16., 16.))
+        .clickable(true)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label("Card");
+            ui.label("ShowIndication: true");
+        });
+    if first.response.clicked() {
+        *notice = Some("Card".into());
+    }
+    ui.add_space(GAP);
+    ui.columns(2, |cols| {
+        for (i, col) in cols.iter_mut().enumerate() {
+            let kind = if i == 0 { "Sink" } else { "Tilt" };
+            let r = miuix::Surface::new()
+                .color(p.surface)
+                .corner_radius(16.)
+                .padding(vec2(16., 16.))
+                .clickable(true)
+                .show(col, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label("Card");
+                    ui.label(
+                        egui::RichText::new(format!("PressFeedback\nType: {kind}"))
+                            .color(p.foreground_variant),
+                    );
+                });
+            if r.response.clicked() {
+                *notice = Some(kind.into());
+            }
+        }
+    });
+    ui.add_space(GAP);
+    let r = Card::new().padding(16).show(ui, |ui| {
+        ui.label("Card");
+        ui.label("Long press to show dialog");
+    });
+    let hit = r.response.interact(Sense::click());
+    if hit.long_touched()
+        || hit.secondary_clicked()
+        || (hit.is_pointer_button_down_on()
+            && ui.input(|i| {
+                i.pointer.button_down(egui::PointerButton::Primary)
+                    && i.pointer
+                        .press_start_time()
+                        .is_some_and(|t| i.time - t > 0.55)
+            }))
+    {
+        *long_dialog = true;
+    }
+    if hit.is_pointer_button_down_on() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(560));
+    }
+}
+fn tooltips(ui: &mut Ui, notice: &mut Option<String>) {
+    Card::new().padding(12).show(ui, |ui| {
+        let width = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            let gap = ((width - 88.) / 3.).max(0.);
+            for (symbol, label) in [
+                (Symbol::Edit, "Edit"),
+                (
+                    Symbol::Info,
+                    "Rich tooltips show a title, supporting text, and an optional action.",
+                ),
+            ] {
+                ui.add_space(gap);
+                let r = miuix::TooltipBox::new(label).show(ui, |ui| {
+                    let (rect, hit) = ui.allocate_exact_size(vec2(44., 44.), Sense::click());
+                    symbol.paint(
+                        ui.painter(),
+                        egui::Rect::from_center_size(rect.center(), vec2(26., 26.)),
+                        Palette::of(ui).on_surface,
+                    );
+                    hit
+                });
+                if r.clicked() {
+                    *notice = Some(label.into());
+                }
+            }
+        });
+    });
 }

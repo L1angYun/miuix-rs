@@ -1,29 +1,48 @@
 # miuix-rs
 
-使用 Rust 移植 [Miuix](https://github.com/compose-miuix-ui/miuix)。组件库使用 egui，桌面示例用 Tauri 2 创建原生窗口，通过 wgpu 绘制。运行时不创建 WebView，无需 Node.js、Kotlin 或 JVM。
+[Miuix](https://github.com/compose-miuix-ui/miuix) 的原生 Rust 移植。组件库使用 egui，桌面示例用 Tauri 2 创建原生窗口，通过 wgpu 和 WGSL 绘制。运行时不创建 WebView，无需 Node.js、Kotlin 或 JVM。
 
-## 运行示例
+<p>
+  <img src="docs/home.png" alt="Rust 浅色首页和五项悬浮导航栏" width="31%">
+  <img src="docs/settings.png" alt="Rust 设置页" width="31%">
+  <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
+</p>
 
-在已安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/) 的机器上执行
+以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[模块覆盖、上游版本和逐页对比](docs/PORTING.md)。
+
+## 启动
+
+安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/)，然后运行
 
 ```sh
 git clone https://github.com/L1angYun/miuix-rs.git
 cd miuix-rs
-cargo run --locked -p miuix-desktop
+cargo run --release --locked -p miuix-desktop
 ```
 
-程序使用本机中文字体，可通过环境变量 `MIUIX_FONT` 指定一个带中文字形的 TTF 或 TTC 文件。当前在 Windows x64 上验证。示例里的时间、亮度、消息等仅用于交互预览，不会更改系统设置。
+默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏。
 
-## 在 egui 应用中使用
+首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先使用本机 MiSans，未安装时使用系统字体。环境变量 `MIUIX_FONT` 可指定 TTF 或 TTC 文件。仓库不分发字体。
+
+| 示例参数 | 用途 |
+| --- | --- |
+| `--dark` | 深色启动 |
+| `--page=0` 到 `--page=6` | 五个主页面、主题设置、关于 |
+| `--route=Preferences` | 直接打开偏好组件演示，同样可用 Slider、Dialog、BottomSheet 等 |
+| `--gallery` | 中文桌面组件预览 |
+| `--snapshot home.png --readme` | 以 README 截图尺寸输出首页，不模拟 Android 系统栏 |
+| `--snapshot wide.png --wide` | 宽屏布局 |
+| `--snapshots captures` | 输出七个页面的深浅色截图 |
+
+## 组件库
 
 ```toml
 [dependencies]
-egui = "0.32.3"
 miuix = { git = "https://github.com/L1angYun/miuix-rs.git" }
 ```
 
 ```rust
-use miuix::{Card, Palette, Preference, Switch};
+use miuix::{egui, Card, Palette, SwitchPreference};
 
 fn setup(ctx: &egui::Context) {
     Palette::LIGHT.apply(ctx);
@@ -31,30 +50,25 @@ fn setup(ctx: &egui::Context) {
 
 fn settings(ui: &mut egui::Ui, enabled: &mut bool) {
     Card::new().show(ui, |ui| {
-        Preference::new("通知").summary("接收应用消息").show(ui, |ui| {
-            ui.add(Switch::new(enabled));
-        });
+        ui.add(SwitchPreference::new("通知", enabled).summary("接收应用消息"));
     });
 }
 ```
 
-## 架构和验证
+[组件库](src/lib.rs)可在其他 egui 宿主中使用。玻璃组件的 `backdrop_texture` 需要宿主提供屏幕空间纹理，省略时使用主题底色。Tauri 示例的[渲染器](desktop/src/gpu.rs)提供实时背景捕获与模糊，相关纹理标识仅在这个宿主内有效。
 
-- [组件库](src/lib.rs)可在其他 egui 宿主中独立使用。状态由调用方持有，弹簧按控件 ID 存放在 egui 上下文。
-- [原生宿主](desktop/src/host.rs)用 Tauri 的 `WindowBuilder` 和 Wry 运行时插件处理单窗口事件。[输入适配](desktop/src/events.rs)处理 DPI、键盘、鼠标、触控和剪贴板。[渲染器](desktop/src/gpu.rs)用于窗口呈现和离屏快照。
-- `wry_plugin` 为非稳定接口，示例固定 Tauri 及其运行时版本。Tao 当前提供输入法提交文本，尚未接入预编辑候选串。
+## 验证
 
 ```sh
 cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --locked -p miuix-desktop gpu::tests -- --ignored
 cargo run --locked -p miuix-desktop -- --smoke-test
-cargo run --locked -p miuix-desktop -- --snapshot light.png
-cargo run --locked -p miuix-desktop -- --snapshot dark.png --dark
 ```
 
-## 上游和许可
+后两条需要本机图形适配器，窗口测试还需要图形桌面。Windows GitHub Actions 运行前三条。
 
-参考 [compose-miuix-ui/miuix @ 11f6898](https://github.com/compose-miuix-ui/miuix/tree/11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06)。本仓库是独立的 Rust 移植，组件覆盖和视觉一致性仍在验证中。
+## 许可
 
-本项目使用 [GNU GPL v3.0 only](LICENSE)。上游采用 [Apache License 2.0](licenses/Apache-2.0.txt)，来源和修改说明见 [NOTICE](NOTICE)。
+本项目使用 [GNU GPL v3.0 only](LICENSE)，独立于小米和上游维护者。上游采用 [Apache License 2.0](licenses/Apache-2.0.txt)。图标数据、示例资源和改写来源见 [NOTICE](NOTICE)。

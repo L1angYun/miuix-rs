@@ -25,10 +25,12 @@ pub struct Demo {
     catalog: Pages,
     settings: Settings,
     options: Options,
+    pub routes: crate::routes::Routes,
     message: Option<Snackbar>,
     touch: Option<Pos2>,
     fps: f32,
     last_time: f64,
+    expanded: bool,
 }
 impl Demo {
     pub fn new(page: usize, dark: bool, readme: bool) -> Self {
@@ -41,10 +43,12 @@ impl Demo {
             catalog: Pages::default(),
             settings,
             options: Options::default(),
+            routes: Default::default(),
             message: None,
             touch: None,
             fps: 0.,
             last_time: 0.,
+            expanded: true,
         }
     }
     pub fn show(&mut self, ctx: &Context) {
@@ -59,6 +63,9 @@ impl Demo {
             p = p.accent(accent);
         }
         p.apply(ctx);
+        if self.routes.show(ctx, p) {
+            return;
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape)) && s.sub != 0 {
             s.sub = 0;
         }
@@ -66,7 +73,15 @@ impl Demo {
         let wide = screen.width() >= 840.
             || (screen.width() >= 600. && screen.height() < 1.2 * screen.width());
         let before = (self.page, s.sub, s.dark, s.accent);
-        if wide && s.nav {
+        s.wide = wide;
+        let glass_rail = wide && s.nav && s.glass_rail;
+        if glass_rail && self.expanded {
+            egui::SidePanel::left("glass-gutter")
+                .frame(Frame::NONE.fill(p.page_surface))
+                .resizable(false)
+                .exact_width(miuix::GlassNavigationRail::width())
+                .show(ctx, |_| {});
+        } else if wide && s.nav && !glass_rail {
             egui::SidePanel::left("sidebar")
                 .frame(Frame::NONE.fill(p.page_surface))
                 .resizable(false)
@@ -90,7 +105,13 @@ impl Demo {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let bounds = ui.max_rect();
                 let bar = s.nav && !wide && s.sub == 0;
-                let inset = if self.readme { 44. } else { 0. };
+                let inset = if glass_rail && !self.expanded {
+                    58.
+                } else if self.readme {
+                    44.
+                } else {
+                    0.
+                };
                 let top = s.top || s.sub != 0;
                 let title = match s.sub {
                     1 => "Theme Settings",
@@ -104,7 +125,7 @@ impl Demo {
                 } else {
                     92. + inset
                 };
-                let scroll = egui::ScrollArea::vertical()
+                let mut scroll = egui::ScrollArea::vertical()
                     .id_salt(("content", self.page, s.sub))
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
@@ -133,7 +154,7 @@ impl Demo {
                             ui.add_space(inset + 12.);
                         }
                         let message = match self.page {
-                            0 => self.home.show(ui),
+                            0 => self.home.show(ui, &mut self.routes),
                             1..=3 => self.catalog.show(ui, self.page),
                             _ => s.show(ui),
                         };
@@ -144,6 +165,14 @@ impl Demo {
                             ui.add_space(if bar { 104. } else { 16. });
                         }
                     });
+                miuix::VerticalScrollBar::new()
+                    .id_salt(("track", self.page, s.sub))
+                    .track_padding(egui::Margin {
+                        top: if top { 56 } else { 0 },
+                        bottom: if bar { 78 } else { 0 },
+                        ..Default::default()
+                    })
+                    .attach(ui, &mut scroll);
                 if top {
                     let y = bounds.top() + inset + 28.;
                     let collapsed = scroll.state.offset.y > 41. && s.sub != 2;
@@ -274,9 +303,16 @@ impl Demo {
                     }
                 }
                 if bar {
-                    let r = Rect::from_min_max(pos2(bounds.left(), bottom), bounds.max);
-                    let mut nav =
-                        ui.new_child(egui::UiBuilder::new().id_salt("navigation").max_rect(r));
+                    // Anchor to the lower safe edge, even with two lines of text.
+                    let end = bounds.bottom() - if s.floating { gap } else { 0. };
+                    let r =
+                        Rect::from_min_max(pos2(bounds.left(), bottom), pos2(bounds.right(), end));
+                    let mut nav = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("navigation")
+                            .layout(egui::Layout::bottom_up(egui::Align::Center))
+                            .max_rect(r),
+                    );
                     let icons = icon(s.badges);
                     if !s.floating {
                         nav.add(NavigationBar::new(&mut self.page, &LABELS).icon_painter(icons));
@@ -294,6 +330,54 @@ impl Demo {
                                 .icon_painter(icons)
                                 .default_window_insets_padding(false),
                         );
+                    }
+                }
+                if glass_rail {
+                    let mut layer = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("glass-sidebar")
+                            .max_rect(screen),
+                    );
+                    layer.set_clip_rect(screen);
+                    let mut selected = self.page;
+                    let labels = [
+                        "Home",
+                        "Icon",
+                        "Color",
+                        "TextStyle",
+                        "Settings",
+                        "Preferences",
+                        "Glass",
+                    ];
+                    let icons = [
+                        ICONS[0],
+                        ICONS[1],
+                        ICONS[2],
+                        ICONS[3],
+                        ICONS[4],
+                        Symbol::Custom,
+                        Symbol::Wallpaper,
+                    ];
+                    let mut rail = miuix::GlassNavigationRail::new(&mut selected, &labels, &icons)
+                        .overlay(true)
+                        .expanded(&mut self.expanded)
+                        .secondary_start(5);
+                    if s.blur {
+                        rail = rail.backdrop_texture(BACKDROP);
+                    }
+                    let response = layer.add(rail);
+                    if selected >= 5 {
+                        self.routes
+                            .open(if selected == 5 {
+                                "Preferences"
+                            } else {
+                                "Glass Component"
+                            })
+                            .expect("valid secondary route");
+                        ctx.request_repaint();
+                    } else if selected != self.page || response.changed() {
+                        self.page = selected;
+                        s.sub = 0;
                     }
                 }
                 if s.fps {
@@ -444,6 +528,50 @@ mod tests {
                 pos2(210., if floating { 793. } else { 812. }),
             );
             assert_eq!(app.page, 2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn glass_preserves_bottom_gap_with_wrapped_captions_and_sidebar_replaces_it_on_wide_screens() {
+        for (width, height) in [
+            (320., 640.),
+            (390., 850.),
+            (420., 840.),
+            (820., 1100.),
+            (960., 640.),
+        ] {
+            let ctx = Context::default();
+            let mut app = Demo::new(0, false, false);
+            let mut bar = None;
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.show(ctx));
+                bar = ctx
+                    .tessellate(out.shapes, out.pixels_per_point)
+                    .into_iter()
+                    .find_map(|job| match job.primitive {
+                        egui::epaint::Primitive::Mesh(m)
+                            if m.texture_id == BACKDROP
+                                && m.calc_bounds().width() > width * 0.5 =>
+                        {
+                            Some(m.calc_bounds())
+                        }
+                        _ => None,
+                    });
+            }
+            if width >= 840. {
+                assert!(bar.is_none());
+            } else {
+                let bar = bar.unwrap();
+                assert!((height - bar.bottom() - 21.).abs() < 1., "{width} {bar:?}");
+            }
         }
     }
 }

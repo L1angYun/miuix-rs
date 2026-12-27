@@ -14,12 +14,21 @@ use tauri_runtime_wry::{
 
 pub fn run(ctx: egui::Context, ui: Gallery, smoke: bool) -> Result<()> {
     let mut app = tauri::Builder::default().build(tauri::generate_context!())?;
+    // Account for taskbar, DPI and the system window frame. The floating bar
+    // should be reachable without moving the window on shorter displays.
+    let (mut w, mut h): (f64, f64) = if ui.demo.is_some() {
+        (420., 840.)
+    } else {
+        (960., 646.)
+    };
+    if let Some(m) = app.primary_monitor()? {
+        let area = m.work_area().size.to_logical::<f64>(m.scale_factor());
+        w = w.min((area.width - 32.).max(320.));
+        h = h.min((area.height - 60.).max(480.));
+    }
     let window = tauri::window::WindowBuilder::new(&app, "miuix")
         .title("Miuix  ·  Rust")
-        .inner_size(
-            if ui.demo.is_some() { 420. } else { 960. },
-            if ui.demo.is_some() { 840. } else { 646. },
-        )
+        .inner_size(w, h)
         .min_inner_size(320.0, 480.0)
         .center()
         .visible(!smoke)

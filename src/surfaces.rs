@@ -634,6 +634,8 @@ impl<'a> Dialog<'a> {
 pub struct SnackbarResponse {
     /// True on the frame the action was triggered, before the exit fade.
     pub action_clicked: bool,
+    /// True only on the frame the separate close icon was pressed.
+    pub close_clicked: bool,
     /// Once true, the application can drop the snackbar.
     pub finished: bool,
 }
@@ -645,7 +647,8 @@ pub struct SnackbarResponse {
 pub struct Snackbar {
     message: String,
     action: Option<String>,
-    duration: Duration,
+    close_button: bool,
+    duration: Option<Duration>,
     start: Option<f64>,
     exit: Option<(f64, f32)>,
     id: Id,
@@ -656,7 +659,8 @@ impl Snackbar {
         Self {
             message: message.into(),
             action: None,
-            duration: Duration::from_secs(4),
+            close_button: false,
+            duration: Some(Duration::from_secs(4)),
             start: None,
             exit: None,
             id: Id::new("miuix_snackbar"),
@@ -664,12 +668,25 @@ impl Snackbar {
     }
 
     pub fn action(mut self, label: impl Into<String>) -> Self {
-        self.action = Some(label.into());
+        let label = label.into();
+        self.action = (!label.is_empty()).then_some(label);
+        self
+    }
+
+    /// Show a trailing dismiss icon, independently of the optional action.
+    pub fn close_button(mut self, show: bool) -> Self {
+        self.close_button = show;
+        self
+    }
+
+    /// Keep this message until dismissed. Use with an action or a close button.
+    pub fn indefinite(mut self) -> Self {
+        self.duration = None;
         self
     }
 
     pub fn duration(mut self, duration: Duration) -> Self {
-        self.duration = duration;
+        self.duration = Some(duration);
         self
     }
 
@@ -681,7 +698,7 @@ impl Snackbar {
     pub fn show(&mut self, ctx: &Context) -> SnackbarResponse {
         let now = ctx.input(|i| i.time);
         let start = *self.start.get_or_insert(now);
-        let duration = self.duration.as_secs_f64();
+        let duration = self.duration.map_or(f64::INFINITY, |d| d.as_secs_f64());
         let fade = if ctx.style().animation_time > 0.0 {
             duration.min(0.15)
         } else {
@@ -690,8 +707,8 @@ impl Snackbar {
         let (end, exit_alpha) = self.exit.unwrap_or((start + duration, 1.0));
         if now >= end + fade {
             return SnackbarResponse {
-                action_clicked: false,
                 finished: true,
+                ..Default::default()
             };
         }
         let opacity = if now >= end {
@@ -701,7 +718,7 @@ impl Snackbar {
         } else {
             1.0
         };
-        let clicked = egui::Area::new(self.id)
+        let mut result = egui::Area::new(self.id)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -12.0))
             .order(egui::Order::Foreground)
             .movable(false)
@@ -712,74 +729,100 @@ impl Snackbar {
                 self.paint(ui, now < end)
             })
             .inner;
+        let clicked = result.action_clicked || result.close_clicked;
         if clicked {
             self.exit = Some((now, opacity));
+            result.finished = fade == 0.0;
         }
         // Wake for the fade, but let an idle native app sleep during the hold.
         if clicked || now < start + fade || now >= end {
             ctx.request_repaint();
-        } else {
+        } else if end.is_finite() {
             ctx.request_repaint_after_secs((end - now) as f32);
         }
-        SnackbarResponse {
-            action_clicked: clicked,
-            finished: clicked && fade == 0.0,
-        }
+        result
     }
 
-    fn paint(&self, ui: &mut Ui, active: bool) -> bool {
+    fn paint(&self, ui: &mut Ui, active: bool) -> SnackbarResponse {
         let p = Palette::of(ui);
         let width = (ui.ctx().screen_rect().width() - 24.0).clamp(1.0, 560.0);
         let inset = 12.0_f32.min(width * 0.08);
         let available = width - 2.0 * inset;
+        // Snackbar.kt places an 8-point gap before the 20-point Close1 glyph.
+        let close_width = if self.close_button {
+            20.0_f32.min(available * 0.25)
+        } else {
+            0.0
+        };
+        let close_space = close_width * 1.4;
         let action_width = self.action.as_ref().map_or(0.0, |label| {
             let galley = ui.painter().layout_no_wrap(
                 label.clone(),
                 FontId::proportional(15.0),
                 p.on_primary,
             );
-            (galley.size().x + 24.0).max(26.0).min(available * 0.45)
+            (galley.size().x + 24.0)
+                .max(26.0)
+                .min((available - close_space) * 0.45)
         });
         let gap = if self.action.is_some() { inset } else { 0.0 };
-        let message = ui.painter().layout(
+        let mut job = LayoutJob::simple(
             self.message.clone(),
             FontId::proportional(14.0),
             p.secondary_variant,
-            (available - action_width - gap).max(1.0),
+            (available - action_width - gap - close_space).max(1.0),
         );
+        job.wrap.max_rows = 2;
+        let message = ui.painter().layout_job(job);
         let height = message
             .size()
             .y
             .max(if self.action.is_some() { 26.0 } else { 24.0 })
             + 24.0;
-        let total = (message.size().x + action_width + gap + inset * 2.0)
+        let total = (message.size().x + action_width + gap + close_space + inset * 2.0)
             .max(48.0)
             .min(width);
-        let (rect, row) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
-        fill_squircle(ui.painter(), rect, 16.0, p.on_surface);
+        let (rect, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
+        fill_squircle(ui.painter(), rect, 16.0, p.on_secondary_variant);
         let start = rect.left_center() + vec2(inset, -message.size().y / 2.0);
         ui.painter().galley(start, message, p.secondary_variant);
-        let Some(label) = &self.action else {
-            return false;
-        };
-        let button = Rect::from_center_size(
-            rect.right_center() - vec2(inset + action_width * 0.5, 0.0),
-            vec2(action_width, 26.0),
-        );
         let sense = if active {
             Sense::click()
         } else {
             Sense::hover()
         };
+        let mut result = SnackbarResponse::default();
+        if self.close_button {
+            let button = Rect::from_center_size(
+                rect.right_center() - vec2(inset + close_width * 0.5, 0.0),
+                egui::Vec2::splat(close_width),
+            );
+            let response = ui
+                .interact(button, self.id.with("close"), sense)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, "Dismiss"));
+            let tint = Color32::from_gray(if p.dark { 0x73 } else { 0x95 });
+            crate::Symbol::Close1.paint(ui.painter(), button, tint);
+            focus_ring(ui, &response, button, close_width * 0.5);
+            result.close_clicked = active && response.clicked();
+        }
+        let Some(label) = &self.action else {
+            return result;
+        };
+        let button = Rect::from_center_size(
+            rect.right_center() - vec2(inset + close_space + action_width * 0.5, 0.0),
+            vec2(action_width, 26.0),
+        );
         let response = ui
-            .interact(button, row.id.with("action"), sense)
+            .interact(button, self.id.with("action"), sense)
             .on_hover_cursor(CursorIcon::PointingHand);
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, label));
         fill_squircle(ui.painter(), button, 13.0, p.primary);
         paint_feedback(ui, &response, button, 13.0);
         focus_ring(ui, &response, button, 13.0);
         line(ui, button, label, 15.0, p.on_primary, Align2::CENTER_CENTER);
-        active && response.clicked()
+        result.action_clicked = active && !result.close_clicked && response.clicked();
+        result
     }
 }
 
@@ -951,6 +994,54 @@ mod tests {
             draw(vec![]);
         }
         assert!(draw(vec![]).finished);
+    }
+
+    #[test]
+    fn snackbar_action_and_close_are_independent() {
+        for close in [true, false] {
+            let ctx = Context::default();
+            let mut bar = Snackbar::new("Saved").action("Undo").close_button(true);
+            let id = bar.id;
+            let mut draw = |events| frame(&ctx, events, |ui| bar.show(ui.ctx()));
+            for _ in 0..12 {
+                draw(vec![]);
+            }
+            let action = ctx.read_response(id.with("action")).unwrap().rect;
+            let dismiss = ctx.read_response(id.with("close")).unwrap().rect;
+            assert!((dismiss.left() - action.right() - 8.0).abs() < 0.1);
+            let (target, other) = if close {
+                (dismiss, action)
+            } else {
+                (action, dismiss)
+            };
+            let result = draw(click(target.center()));
+            assert_eq!(result.close_clicked, close);
+            assert_eq!(result.action_clicked, !close);
+            assert!(!result.finished);
+            assert_eq!(draw(click(other.center())), SnackbarResponse::default());
+            for _ in 0..12 {
+                draw(vec![]);
+            }
+            assert!(draw(vec![]).finished);
+        }
+    }
+
+    #[test]
+    fn indefinite_snackbar_only_finishes_on_close_without_motion() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut bar = Snackbar::new("Ready").indefinite().close_button(true);
+        bar.start = Some(-1.0e9);
+        let id = bar.id;
+        let mut draw = |events| frame(&ctx, events, |ui| bar.show(ui.ctx()));
+        for _ in 0..3 {
+            assert_eq!(draw(vec![]), SnackbarResponse::default());
+        }
+        let close = ctx.read_response(id.with("close")).unwrap();
+        let result = draw(click(close.rect.center()));
+        assert!(result.finished && result.close_clicked && !result.action_clicked);
+        let next = draw(vec![]);
+        assert!(next.finished && !next.close_clicked && !next.action_clicked);
     }
 
     #[test]
