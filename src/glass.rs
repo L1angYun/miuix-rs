@@ -1008,7 +1008,9 @@ impl GlassNavigationBar<'_> {
             }
             if let Some(g) = caption {
                 let center = pos2(
-                    start + centered(width, ppp),
+                    // Snap within the same measured column as the icon.
+                    // The column and the weighted slot can have opposite parity.
+                    column + centered(column_width, ppp),
                     bar.center().y + icon_height(i) / 2.,
                 );
                 painter.galley(center - g.rect.center().to_vec2(), g, color);
@@ -1141,6 +1143,58 @@ mod tests {
         {
             assert!((icon.center().x * 1.75 - center).abs() < 0.001, "{icon:?}");
             assert!((icon.width() * 1.75 - 44.).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn labels_and_even_pixel_icons_share_the_measured_column_center() {
+        // 25 dp becomes 44 physical pixels. The text and icon must have
+        // identical physical centers even when the column width is odd.
+        let labels = ["Home", "Icon", "Color", "TextStyle", "Settings"];
+        let ctx = egui::Context::default();
+        let density = 1.75;
+        for width in [720., 724., 735.] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width / density, 120.),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let icons = std::cell::RefCell::new([0.; 5]);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut active = 0;
+                        ui.add(GlassNavigationBar::new(&mut active, &labels).icon_painter(
+                            |_, i, r, _, _| {
+                                icons.borrow_mut()[i] = r.center().x;
+                            },
+                        ));
+                    });
+            });
+            let mut found = 0;
+            for s in output.shapes {
+                if let Shape::Text(text) = s.shape
+                    && let Some(i) = labels.iter().position(|&s| s == text.galley.text())
+                {
+                    let text_center = text.pos.x + text.galley.rect.center().x;
+                    let delta = (icons.borrow()[i] - text_center) * density;
+                    assert!(
+                        delta.abs() < 0.001,
+                        "{} at {width}px drifts by {delta}px",
+                        labels[i]
+                    );
+                    found += 1;
+                }
+            }
+            assert_eq!(found, labels.len());
         }
     }
 
