@@ -30,6 +30,8 @@ pub struct Examples {
     palette: Colors,
     numbers: Numbers,
     preferences: Preferences,
+    /// One-shot request to enter Preferences at its menu examples.
+    pub preferences_end: bool,
 }
 
 impl Examples {
@@ -53,7 +55,9 @@ impl Examples {
                     "ColorPicker" => feedback = self.picker.show(ui, false),
                     "ColorPalette" => feedback = self.palette.show(ui, true),
                     "NumberPicker" => self.numbers.show(ui),
-                    "Preferences" => feedback = self.preferences.show(ui),
+                    "Preferences" => self
+                        .preferences
+                        .show(ui, std::mem::take(&mut self.preferences_end)),
                     _ => {}
                 }
                 ui.add_space(32.);
@@ -786,6 +790,8 @@ impl Numbers {
     }
 }
 
+mod preference_menus;
+
 struct Preferences {
     expanded: bool,
     switch: bool,
@@ -798,15 +804,17 @@ struct Preferences {
     stops: [f32; 2],
     volume: f32,
     edit_volume: Option<String>,
-    selected: [usize; 7],
+    custom: f32,
+    custom_range: [f32; 2],
+    menus: preference_menus::Menus,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             expanded: false,
-            switch: true,
-            check: [true, false],
+            switch: false,
+            check: [false; 2],
             radio: 0,
             value: 0.3,
             steps: 100.,
@@ -815,54 +823,39 @@ impl Default for Preferences {
             stops: [2., 8.],
             volume: 0.5,
             edit_volume: None,
-            selected: [0; 7],
+            custom: 25.,
+            custom_range: [20., 80.],
+            menus: preference_menus::Menus::new(),
         }
     }
 }
 
-fn grouped_menu(ui: &mut Ui, selected: &mut usize, spinner: bool) {
-    let items =
-        std::array::from_fn::<_, 4, _>(|i| DropdownItem::new(OPTIONS[i]).selected(i == *selected));
-    let groups = [
-        DropdownEntry::new(&items[..2]),
-        DropdownEntry::new(&items[2..]),
-    ];
-    let out = if spinner {
-        SpinnerPreference::from_entries("Grouped SpinnerPref", &groups).show(ui)
-    } else {
-        DropdownMenu::from_entries("Grouped DropdownPref", &groups).show(ui)
-    };
-    if let Some((group, index)) = out.activated {
-        *selected = 2 * group + index;
-    }
-}
-
 impl Preferences {
-    fn show(&mut self, ui: &mut Ui) -> Option<String> {
-        let mut message = None;
+    fn show(&mut self, ui: &mut Ui, jump_to_menus: bool) {
+        let jump = self.scroll_shortcut(ui, jump_to_menus);
         group(ui, "SwitchPreference", 0, |ui| {
             ui.add(
                 SwitchPreference::new("Switch", &mut self.expanded)
                     .summary("Click to expand a Switch"),
             );
             if self.expanded {
-                ui.add(SwitchPreference::new("Switch", &mut self.switch));
+                let row = ui.add(SwitchPreference::new("Switch", &mut self.switch));
+                preference_value(ui, &row, self.switch, 49., 17.);
             }
             ui.add_enabled(false, SwitchPreference::new("Disabled Switch", &mut true));
         });
         group(ui, "CheckboxPreference", 0, |ui| {
-            for (choice, location) in self
-                .check
-                .iter_mut()
-                .zip([ChoiceLocation::Start, ChoiceLocation::End])
-            {
-                let summary = format!("State: {choice}");
-                ui.add(
-                    CheckboxPreference::new("Checkbox", choice)
-                        .location(location)
-                        .summary(&summary),
-                );
-            }
+            let row = ui.add(
+                CheckboxPreference::new("Checkbox", &mut self.check[0])
+                    .location(ChoiceLocation::End),
+            );
+            preference_value(ui, &row, self.check[0], 26., 14.);
+            let summary = format!("State: {}", self.check[1]);
+            ui.add(
+                CheckboxPreference::new("Checkbox", &mut self.check[1])
+                    .location(ChoiceLocation::Start)
+                    .summary(&summary),
+            );
             ui.add_enabled(
                 false,
                 CheckboxPreference::new("Disabled Checkbox", &mut true),
@@ -903,22 +896,66 @@ impl Preferences {
                     .show_key_points(true)
                     .value_text(&points),
             );
+            let label = format!("{:.0}%", self.custom);
+            let track = SliderPreference::new("Custom Key Points", &mut self.custom, 0.0..=100.0)
+                .value_text(&label)
+                .show(ui)
+                .inner;
+            preference_points(ui, &track, std::slice::from_mut(&mut self.custom), 4);
             ui.add_enabled(
                 false,
-                SliderPreference::new("Disabled", &mut 0.5, 0.0..=1.0).value_text("50%"),
+                SliderPreference::new("Disabled", &mut 0.7, 0.0..=1.0).value_text("70%"),
             );
         });
         group(ui, "RangeSliderPreference", 0, |ui| {
-            ranges(ui, &mut self.range, &mut self.stops, true)
+            let [a, b] = self.range;
+            let label = format!("{} - {}", percent(a), percent(b));
+            ui.add(
+                RangeSliderPreference::new("Range", &mut self.range, 0.0..=1.0).value_text(&label),
+            );
+            let [a, b] = self.stops;
+            ui.add(
+                RangeSliderPreference::new("Range with Key Points", &mut self.stops, 0.0..=8.0)
+                    .steps(7)
+                    .show_key_points(true)
+                    .value_text(&format!("{a:.0} - {b:.0}")),
+            );
+            let [a, b] = self.custom_range;
+            let track = RangeSliderPreference::new(
+                "Custom Range Points",
+                &mut self.custom_range,
+                0.0..=100.0,
+            )
+            .value_text(&format!("{a:.0}% - {b:.0}%"))
+            .show(ui)
+            .inner;
+            preference_points(ui, &track, &mut self.custom_range, 5);
+            ui.add_enabled(
+                false,
+                RangeSliderPreference::new("Disabled", &mut [0.3, 0.7], 0.0..=1.0)
+                    .value_text("30% - 70%"),
+            );
         });
         group(ui, "Arrow", 0, |ui| {
-            if ui
-                .add(ArrowPreference::new("Arrow").value_text("End"))
-                .clicked()
-            {
-                message = Some("Arrow".to_owned());
-            }
-            let value = percent(self.volume);
+            let row = Frame::NONE
+                .inner_margin(Margin {
+                    left: 32,
+                    ..Margin::ZERO
+                })
+                .show(ui, |ui| {
+                    ui.add(ArrowPreference::new("Arrow").value_text("End"))
+                });
+            let icon = egui::Rect::from_center_size(
+                row.response.rect.left_center() + vec2(28., 0.),
+                vec2(24., 24.),
+            );
+            ui.place(
+                icon,
+                miuix::Icon::new(Symbol::Contacts)
+                    .content_description("Personal")
+                    .tint(Palette::of(ui).on_background),
+            );
+            let value = format!("{}%", (self.volume * 100.) as u8);
             if SliderPreference::new("Volume", &mut self.volume, 0.0..=1.0)
                 .clickable()
                 .value_text(&value)
@@ -926,7 +963,7 @@ impl Preferences {
                 .response
                 .clicked()
             {
-                self.edit_volume = Some(format!("{:.0}", 100. * self.volume));
+                self.edit_volume = Some(((100. * self.volume) as u8).to_string());
             }
             ui.add_enabled(
                 false,
@@ -936,10 +973,19 @@ impl Preferences {
         if let Some(value) = &mut self.edit_volume {
             let mut done = false;
             let modal = Dialog::new("Adjust Volume").show(ui.ctx(), |ui| {
-                ui.add(TextField::new(value).hint("Enter 0-100"));
-                let valid = value.trim().parse::<u8>().ok().filter(|&n| n <= 100);
-                if let Some(ok) = buttons(ui, valid.is_some()) {
-                    if ok && let Some(n) = valid {
+                ui.label("Enter 0-100");
+                ui.add_space(16.);
+                if ui.add(TextField::new(value)).changed() {
+                    let digits: String =
+                        value.chars().filter(char::is_ascii_digit).take(3).collect();
+                    *value = digits
+                        .parse::<u16>()
+                        .map(|n| n.min(100).to_string())
+                        .unwrap_or_default();
+                }
+                ui.spacing_mut().item_spacing.x = 20.;
+                if let Some(ok) = buttons(ui, true) {
+                    if ok && let Ok(n) = value.parse::<u8>() {
                         self.volume = f32::from(n) / 100.;
                     }
                     done = true;
@@ -950,65 +996,95 @@ impl Preferences {
                 ui.ctx().request_repaint();
             }
         }
-        group(ui, "Dropdown", 0, |ui| {
-            ui.add(DropdownMenu::new(
-                "DropdownPref",
-                &mut self.selected[0],
-                OPTIONS,
-            ));
-            grouped_menu(ui, &mut self.selected[1], false);
-            ui.add_enabled(
-                false,
-                DropdownMenu::new("Disabled DropdownPref", &mut 0, OPTIONS),
-            );
-        });
-        group(ui, "Spinner", 0, |ui| {
-            let items = std::array::from_fn::<_, 4, _>(|i| {
-                DropdownItem::new(OPTIONS[i]).summary(["Red", "Green", "Blue", "Yellow"][i])
-            });
-            ui.add(SpinnerPreference::from_items(
-                "SpinnerPref",
-                &mut self.selected[2],
-                &items,
-            ));
-            ui.add(
-                SpinnerPreference::from_items("SpinnerPref", &mut self.selected[3], &items)
-                    .dialog("OK")
-                    .summary("As Dialog"),
-            );
-            grouped_menu(ui, &mut self.selected[4], true);
-            ui.add_enabled(
-                false,
-                SpinnerPreference::new("Disabled SpinnerPref", &mut 0, &["Option 5"]),
-            );
-        });
-        group(ui, "Text menus", 0, |ui| {
-            let items = [
-                DropdownItem::new("Name"),
-                DropdownItem::new("Newest"),
-                DropdownItem::new("Size (disabled)").enabled(false),
-            ];
-            let summary = format!("Selected: {}", items[self.selected[5]].text);
-            ui.add(
-                DropdownMenu::from_items("OverlayDropdownMenu", &mut self.selected[5], &items)
-                    .summary(&summary),
-            );
-        });
-        group(ui, "Icon Menus", 0, |ui| {
-            let items = [
-                DropdownItem::new("Edit").icon(Symbol::Edit),
-                DropdownItem::new("Share").icon(Symbol::Share),
-                DropdownItem::new("Delete")
-                    .icon(Symbol::Delete)
-                    .enabled(false),
-            ];
-            let out = DropdownMenu::from_items("Overlay Icon Menu", &mut self.selected[6], &items)
-                .show(ui);
-            if let Some((_, i)) = out.activated {
-                message = Some(items[i].text.to_owned());
+        self.menus.show(ui);
+        if let Some(edge) = jump {
+            // Include the page's final 32 points so End reaches the same
+            // position as scrolling all the way down with the wheel.
+            let mut contents = ui.min_rect();
+            contents.max.y += 32.;
+            ui.scroll_to_rect_animation(contents, Some(edge), egui::style::ScrollAnimation::none());
+        }
+    }
+
+    fn scroll_shortcut(&self, ui: &Ui, end: bool) -> Option<egui::Align> {
+        use egui::{Align, Key, Modifiers};
+        if end {
+            return Some(Align::Max);
+        }
+        if !ui.is_enabled()
+            || self.edit_volume.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui.memory(|m| m.top_modal_layer().is_some())
+        {
+            return None;
+        }
+        // Focused sliders use plain Home and End to reach their endpoints.
+        let editing = ui
+            .memory(|m| m.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .is_some_and(|r| r.sense.senses_drag());
+        ui.input_mut(|input| {
+            for (key, edge) in [(Key::Home, Align::Min), (Key::End, Align::Max)] {
+                if input.consume_key(Modifiers::CTRL, key)
+                    || (!editing && input.consume_key(Modifiers::NONE, key))
+                {
+                    return Some(edge);
+                }
             }
-        });
-        message
+            None
+        })
+    }
+}
+
+fn preference_value(ui: &Ui, row: &egui::Response, value: bool, control: f32, size: f32) {
+    if ui.is_rect_visible(row.rect) && row.rect.width() > 202. {
+        ui.painter().text(
+            row.rect.right_center() - vec2(24. + control, 0.),
+            egui::Align2::RIGHT_CENTER,
+            value.to_string(),
+            FontId::proportional(size),
+            miuix::Colors::of(ui).on_surface_variant_actions,
+        );
+    }
+}
+
+// The two custom examples remain continuous between the 2% magnetic zones.
+// Leave keyboard edits alone so a one-percent step can escape a marked point.
+fn preference_points(ui: &Ui, track: &egui::Response, values: &mut [f32], intervals: u8) {
+    let step = 100. / f32::from(intervals);
+    if track.changed() && track.interact_pointer_pos().is_some() {
+        for value in values.iter_mut() {
+            let mark = (*value / step).round() * step;
+            if (*value - mark).abs() <= 2. {
+                *value = mark;
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    let rect = track.rect.shrink2(vec2(14., 0.));
+    if !ui.is_rect_visible(rect) || rect.width() <= 8. * f32::from(intervals) {
+        return;
+    }
+    let colors = miuix::Colors::of(ui);
+    let to_x = |v: f32| rect.left() + rect.width() * v / 100.;
+    let (low, high) = match *values {
+        [a, b] => (a, b),
+        [v] => (0., v),
+        _ => return,
+    };
+    for i in 0..=intervals {
+        let value = f32::from(i) * step;
+        let x = to_x(value);
+        if values.iter().any(|&v| (x - to_x(v)).abs() < 12.) {
+            continue;
+        }
+        let color = if (low..=high).contains(&value) {
+            colors.slider_key_point_foreground
+        } else {
+            colors.slider_key_point
+        };
+        ui.painter()
+            .circle_filled(egui::pos2(x, rect.center().y), 28. / 7.5, color);
     }
 }
 

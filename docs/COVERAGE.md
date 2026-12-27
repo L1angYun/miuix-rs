@@ -13,30 +13,30 @@
 ## 此表之外仍需移植或验证的工作
 
 - 导航已接入四种来源形状、AOSP 转场、手势取消与唯一键重入。多窗格过渡、系统返回桥接、页面内部状态持久化和中途变更来源宽高比仍需核对或补齐。
-- 桌面示例支持独立的 Tauri 主窗和 Color 子窗，已通过双窗绘制和关闭回归。输入法预编辑仍缺失，部分弹窗使用同一窗口内的 egui 图层。
-- 多级偏好菜单、玻璃模糊与滚动反馈有差异。Android 壁纸取色和触觉反馈未接入。920 个符号已导入，所有中间字重尚未逐一比图。
+- 桌面示例支持独立的 Tauri 主窗和 Color 子窗，窗口版偏好菜单可在各自的原生弹层窗口中绘制，已通过单窗、双窗和自定义标题栏回归。输入法预编辑仍缺失，部分弹窗使用同一窗口内的 egui 图层。
+- 另行核对了偏好模块的 19 个 Kotlin 文件。普通和两级图标菜单已接入，玻璃材质、滚动和收起动画仍有差异。Android 壁纸取色和触觉反馈未接入。920 个符号已导入，所有中间字重尚未逐一比图。
 - 14 张冷启动图都存在像素差异。Home 的玻璃底栏浅色误差 4.37、深色 4.29。深色 Color 页直接启动为 49.25，从浅色切换过去为 3.58。数字均为 8 位 RGB 通道的平均绝对误差，范围 0 到 255。详见[逐页测量和重现步骤](PORTING.md)。
-- 本地 466 项测试通过，包括单独运行的 8 项 GPU 测试。17 个示例路由和 32 张导航过程图完成渲染检查。没有逐帧验证所有动画和实体触摸设备。
+- 本地 515 项测试通过，包括单独运行的 8 项 GPU 测试。17 个示例路由、32 张导航过程图和 34 张菜单过程图完成渲染检查。没有逐帧验证所有动画和实体触摸设备。
 
 ## 61 个上游文件与 Rust 入口
 
 | 上游文件 | Rust 入口或相关实现 | 已移植内容或差异 |
 | --- | --- | --- |
-| [Badge.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Badge.kt) | [Badge](../src/surfaces.rs#L300) | 数字、圆点和导航徽标 |
+| [Badge.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Badge.kt) | [Badge](../src/surfaces.rs#L303) | 数字、圆点和导航徽标 |
 | [BreadcrumbBar.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/BreadcrumbBar.kt) | [BreadcrumbBar](../src/actions.rs#L186) | 面包屑导航 |
-| [Button.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Button.kt) | [Button](../src/surfaces.rs#L97) | 文字按钮及主要、次要样式 |
-| [Card.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Card.kt) | [Card](../src/surfaces.rs#L170) | 容器和前景主题色 |
+| [Button.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Button.kt) | [Button](../src/surfaces.rs#L100) | 文字按钮及主要、次要样式 |
+| [Card.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Card.kt) | [Card](../src/surfaces.rs#L173) | 容器和前景主题色 |
 | [Checkbox.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Checkbox.kt) | [Checkbox](../src/controls.rs#L144) | 三态选框 |
 | [ColorPalette.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/ColorPalette.kt) | [ColorPalette](../src/color.rs#L29) | 行列、透明度 |
 | [ColorPicker.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/ColorPicker.kt) | [ColorPicker](../src/color.rs#L204) | HSV、OkHSV、OkLab、OkLch |
-| [Component.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Component.kt) | [Preference](../src/surfaces.rs#L367) | 设置项的标题、摘要和首尾插槽 |
-| [Divider.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Divider.kt) | [Divider](../src/surfaces.rs#L241) | 分隔线 |
-| [Dropdown.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Dropdown.kt) | [DropdownMenu](../src/menus.rs#L146) | 单选和分组下拉 |
+| [Component.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Component.kt) | [Preference](../src/surfaces.rs#L370) | 设置项的标题、摘要和首尾插槽 |
+| [Divider.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Divider.kt) | [Divider](../src/surfaces.rs#L244) | 分隔线 |
+| [Dropdown.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Dropdown.kt) | [DropdownMenu](../src/menus.rs#L170) | 单选、分组、色块、普通和两级图标菜单 |
 | [FloatingActionButton.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/FloatingActionButton.kt) | [FloatingActionButton](../src/actions.rs#L19) | 浮动操作按钮 |
 | [FloatingToolbar.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/FloatingToolbar.kt) | [FloatingToolbar](../src/toolbar.rs#L245) | 浮动工具栏 |
 | [Icon.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Icon.kt) | [Icon](../src/icon.rs#L45) | 符号、位图、纹理和自定义绘制 |
 | [IconButton.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/IconButton.kt) | [IconButton](../src/actions.rs#L16) | 图标按钮 |
-| [ListPopup.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/ListPopup.kt) | [ListPopup](../src/list_popup.rs#L53) | 锚点定位、遮罩和退出时触摸释放 |
+| [ListPopup.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/ListPopup.kt) | [ListPopup](../src/list_popup.rs#L59) | 锚点定位、遮罩、窗口呈现和退出时触摸释放 |
 | [NavigationBar.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/NavigationBar.kt) | [NavigationBar](../src/navigation.rs#L30) | 含贴底、原版悬浮和标签模式 |
 | [NavigationRail.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/NavigationRail.kt) | [NavigationRail](../src/navigation.rs#L27) | 展开与折叠 |
 | [NumberPicker.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/NumberPicker.kt) | [NumberPicker](../src/pickers.rs#L36) | 数字滚轮 |
@@ -48,11 +48,11 @@
 | [SearchBar.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/SearchBar.kt) | [SearchBar](../src/input.rs#L374) | 搜索与清除 |
 | [SearchClearButton.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/SearchClearButton.kt) | [SearchClearButton](../src/input.rs#L32) | 可独立调用，并支持清除后恢复搜索焦点 |
 | [Slider.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Slider.kt) | [Slider](../src/controls.rs#L289) | 含纵向，范围选择见 ranges.rs |
-| [SmallTitle.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/SmallTitle.kt) | [SmallTitle](../src/surfaces.rs#L258) | 分组标题 |
-| [Snackbar.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Snackbar.kt) | [Snackbar](../src/surfaces.rs#L706) | 短时消息 |
+| [SmallTitle.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/SmallTitle.kt) | [SmallTitle](../src/surfaces.rs#L261) | 分组标题 |
+| [Snackbar.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Snackbar.kt) | [Snackbar](../src/surfaces.rs#L715) | 短时消息 |
 | [Surface.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Surface.kt) | [Surface](../src/toolbar.rs#L52) | 表面绘制 |
 | [Switch.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Switch.kt) | [Switch](../src/controls.rs#L59) | 开关 |
-| [TabRow.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/TabRow.kt) | [TabRow](../src/surfaces.rs#L487) | 标签行 |
+| [TabRow.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/TabRow.kt) | [TabRow](../src/surfaces.rs#L493) | 标签行 |
 | [Text.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Text.kt) | [Text](../src/text.rs#L114) | 纯文本、富文本、行数和溢出处理 |
 | [TextField.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/TextField.kt) | [TextField](../src/input.rs#L161) | 输入和焦点，宿主缺输入法预编辑 |
 | [Tooltip.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Tooltip.kt) | [TooltipBox](../src/toolbar.rs#L406) | 提示框，富内容仍需核对 |

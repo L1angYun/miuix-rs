@@ -14,12 +14,20 @@
 //! }
 //! ```
 
-use crate::{Button, Dialog, Palette, Preference, Symbol, geometry::fill_squircle};
+mod cascade;
+mod placement;
+mod rows;
+pub(crate) use cascade::popup_filter;
+pub use cascade::set_popup_filter;
+mod icon;
+mod morph;
+use crate::{Button, Colors, Dialog, ListPopup, ListPopupAlign, Preference, Symbol};
 use egui::{
-    Color32, CursorIcon, FontId, Frame, Id, Key, Modifiers, Popup, PopupCloseBehavior, Rect,
-    Response, ScrollArea, Sense, Stroke, Ui, Widget, WidgetInfo, WidgetType, emath::RectAlign,
-    pos2, vec2,
+    Color32, FontId, Id, Key, Modifiers, Popup, Rect, Response, ScrollArea, Sense, Ui, Widget, vec2,
 };
+pub use icon::{CascadingDropdownResponse, IconCascadingDropdownMenu, IconDropdownMenu};
+pub use placement::*;
+use rows::{draw_rows, menu_width, rows_height};
 
 /// An option with an optional leading symbol and second line.
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +35,10 @@ pub struct DropdownItem<'a> {
     pub text: &'a str,
     pub summary: Option<&'a str>,
     pub icon: Option<Symbol>,
+    /// A color preview in the leading icon slot.
+    pub swatch: Option<Color32>,
+    /// Used by cascading menus only. A child's own children are ignored.
+    pub children: &'a [DropdownItem<'a>],
     pub enabled: bool,
     /// Used by grouped menus. Indexed spinners derive selection from the bound index.
     pub selected: bool,
@@ -38,6 +50,8 @@ impl<'a> DropdownItem<'a> {
             text,
             summary: None,
             icon: None,
+            swatch: None,
+            children: &[],
             enabled: true,
             selected: false,
         }
@@ -55,6 +69,16 @@ impl<'a> DropdownItem<'a> {
 
     pub const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    pub const fn children(mut self, children: &'a [DropdownItem<'a>]) -> Self {
+        self.children = children;
+        self
+    }
+
+    pub const fn swatch(mut self, color: Color32) -> Self {
+        self.swatch = Some(color);
         self
     }
 
@@ -152,6 +176,8 @@ pub struct DropdownMenu<'a> {
     collapse: bool,
     height: f32,
     dialog: Option<&'a str>,
+    dialog_title: Option<&'a str>,
+    window: bool,
 }
 
 impl<'a> DropdownMenu<'a> {
@@ -183,6 +209,8 @@ impl<'a> DropdownMenu<'a> {
             collapse: !matches!(items, Items::Groups(entries) if entries.len() > 1),
             height: f32::INFINITY,
             dialog: None,
+            dialog_title: None,
+            window: false,
         }
     }
 
@@ -195,6 +223,12 @@ impl<'a> DropdownMenu<'a> {
         if height.is_finite() && height > 0.0 {
             self.height = height;
         }
+        self
+    }
+
+    /// Present in the owner's native dialog surface when the host supports it.
+    pub fn window(mut self, enabled: bool) -> Self {
+        self.window = enabled;
         self
     }
 
@@ -231,90 +265,53 @@ impl<'a> DropdownMenu<'a> {
             .inner;
         let id = Popup::default_response_id(&response);
         let ctx = ui.ctx();
-        let enabled = has_items && response.enabled();
+        let rows: Vec<_> = self.items.rows(index).collect();
         let mut activated = None;
-        let dialog_id = id.with("dialog");
-        let mut expanded = if self.dialog.is_some() {
+        let expanded;
+        if let Some(cancel) = self.dialog {
+            let dialog_id = id.with("dialog");
             let was_open = ctx.data(|d| d.get_temp::<bool>(dialog_id)).unwrap_or(false);
-            enabled && (was_open != response.clicked())
-        } else {
-            if !enabled {
-                Popup::close_id(ctx, id);
-            } else if response.clicked() {
-                Popup::toggle_id(ctx, id);
-            }
-            enabled && Popup::is_id_open(ctx, id)
-        };
-        if expanded {
-            let rows: Vec<_> = self.items.rows(index).collect();
-            if response.clicked()
-                && let Some(start) = rows
-                    .iter()
-                    .find(|r| r.item.selected && r.item.enabled)
-                    .or_else(|| rows.iter().find(|r| r.item.enabled))
-            {
-                ctx.memory_mut(|m| m.request_focus(id.with(start.index)));
-            }
-            // egui routes each new press using the previous pass's widget rectangles.
-            // Resolve dismissal before registering any popup widgets. Unlike Compose's
-            // fading popup there is no exit layer to paint here, so neither rows nor
-            // the outside-tap target should survive into the next hit test.
-            let mut close = false;
-            if self.dialog.is_none() && !response.clicked() {
-                close = popup_dismissed(ctx, id);
-                if !close && self.collapse {
-                    activated = popup_activation(ctx, id, &rows);
-                    close = activated.is_some();
+            let mut live = has_items && response.enabled() && (was_open != response.clicked());
+            if live {
+                if self.window {
+                    request_window(ctx);
+                }
+                if !was_open {
+                    focus_start(ctx, id, &rows);
+                }
+                let modal = Dialog::new(self.dialog_title.unwrap_or(self.title))
+                    .id(dialog_id)
+                    .show(ctx, |ui| {
+                        let limit = self
+                            .height
+                            .min((ui.ctx().screen_rect().height() - 172.).max(50.));
+                        activated = ScrollArea::vertical()
+                            .id_salt(dialog_id.with("choices"))
+                            .max_height(limit)
+                            .min_scrolled_height(0.)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| draw_rows(ui, id, &rows, true))
+                            .inner;
+                        ui.add_space(12.);
+                        ui.add(Button::new(cancel).width(ui.available_width()))
+                            .clicked()
+                    });
+                if modal.inner || modal.should_close() || self.collapse && activated.is_some() {
+                    live = false;
+                    response.request_focus();
                 }
             }
-            if let Some(cancel) = self.dialog {
-                let modal = Dialog::new(self.title).id(dialog_id).show(ctx, |ui| {
-                    activated = draw_rows(ui, id, &rows, true);
-                    ui.add_space(12.0);
-                    ui.add(Button::new(cancel).width(ui.available_width()))
-                        .clicked()
-                });
-                close = modal.inner || modal.should_close();
-            } else if !close {
-                let available = ctx.screen_rect().size() - vec2(24.0, 24.0);
-                let width = menu_width(ui, &rows).min(available.x.max(1.0));
-                let p = Palette::of(ui);
-                let frame = Frame::NONE
-                    .fill(p.surface_container)
-                    .corner_radius(16)
-                    .shadow(egui::epaint::Shadow {
-                        blur: 24,
-                        offset: [0, 4],
-                        color: Color32::from_black_alpha(32),
-                        ..Default::default()
-                    });
-                Popup::from_response(&response)
-                    .open_memory(None)
-                    .align(RectAlign::BOTTOM_END)
-                    .align_alternatives(&[RectAlign::TOP_END])
-                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                    .width(width)
-                    .frame(frame)
-                    .show(|ui| {
-                        block_popup_background(ui, id);
-                        ui.set_width(width);
-                        activated = ScrollArea::vertical()
-                            .max_height(self.height.min(available.y).max(1.0))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| draw_rows(ui, id, &rows, false))
-                            .inner;
-                    });
-            }
-            if close || (self.collapse && activated.is_some()) {
-                Popup::close_id(ctx, id);
-                expanded = false;
-                response.request_focus();
-            }
-        }
-        if self.dialog.is_some() {
-            ui.data_mut(|d| d.insert_temp(dialog_id, expanded));
+            ctx.data_mut(|d| d.insert_temp(dialog_id, live));
+            expanded = live;
         } else {
-            expanded = enabled && Popup::is_id_open(ctx, id);
+            (expanded, activated) = show_options(
+                ui,
+                &response,
+                &rows,
+                self.collapse,
+                self.height,
+                self.window,
+            );
         }
         if let Some((_, i)) = activated {
             if let Some(selected) = self.selected {
@@ -406,6 +403,16 @@ impl<'a> SpinnerPreference<'a> {
         self
     }
 
+    pub fn dialog_title(mut self, title: &'a str) -> Self {
+        self.0.dialog_title = Some(title);
+        self
+    }
+
+    pub fn window(mut self, enabled: bool) -> Self {
+        self.0.window = enabled;
+        self
+    }
+
     /// Present the options in a centered Miuix dialog with a dismiss button.
     pub fn dialog(mut self, dismiss_label: &'a str) -> Self {
         self.0.dialog = Some(dismiss_label);
@@ -424,14 +431,12 @@ impl Widget for SpinnerPreference<'_> {
 }
 
 fn end_action(ui: &mut Ui, value: &str) {
-    let p = Palette::of(ui);
+    let colors = Colors::of(ui);
     ui.spacing_mut().item_spacing.x = 0.0;
     let color = if !crate::nav::paint_enabled(ui) {
-        p.disabled_on_secondary_variant
-    } else if p.dark {
-        Color32::from_white_alpha(102)
+        colors.disabled_on_secondary_variant
     } else {
-        Color32::from_black_alpha(102)
+        colors.on_surface_variant_actions
     };
     let (arrow, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
     Symbol::CallOutMenu.paint_weighted(
@@ -454,147 +459,6 @@ fn end_action(ui: &mut Ui, value: &str) {
     }
 }
 
-fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
-    let measure = |s: &str, size| {
-        ui.painter()
-            .layout_no_wrap(s.into(), FontId::proportional(size), Color32::WHITE)
-            .size()
-            .x
-    };
-    rows.iter()
-        .map(|r| {
-            let label =
-                measure(r.item.text, 16.0).max(r.item.summary.map_or(0.0, |s| measure(s, 14.0)));
-            let icon = if r.item.icon.is_some() { 38.0 } else { 0.0 };
-            (label.ceil() + icon).min(216.0) + 68.0
-        })
-        .fold(200.0, f32::max)
-}
-
-fn draw_rows(ui: &mut Ui, id: Id, rows: &[Row<'_>], dialog: bool) -> Option<(usize, usize)> {
-    ui.spacing_mut().item_spacing.y = 0.0;
-    let p = Palette::of(ui);
-    let mut activated = None;
-    let width = ui.available_width();
-    for (i, row) in rows.iter().enumerate() {
-        if i > 0 && row.index.0 != rows[i - 1].index.0 {
-            let (_, divider) = ui.allocate_space(vec2(width, 9.5));
-            let inset = 20.0_f32.min(width * 0.2);
-            ui.painter().hline(
-                divider.left() + inset..=divider.right() - inset,
-                divider.center().y,
-                Stroke::new(1.5_f32, p.divider),
-            );
-        }
-        let item = row.item;
-        let top = if !dialog && i == 0 { 20.0 } else { 12.0 };
-        let bottom = if !dialog && i + 1 == rows.len() {
-            20.0
-        } else {
-            12.0
-        };
-        let pad = if dialog { 4.0 } else { 20.0 };
-        let icon: f32 = if item.icon.is_some() { 38.0 } else { 0.0 };
-        let text_width = (width - pad * 2.0 - icon - 28.0).max(1.0);
-        let ink = if !item.enabled {
-            p.disabled_on_secondary_variant
-        } else if item.selected {
-            p.primary
-        } else {
-            p.on_surface_container
-        };
-        let muted = if item.selected || !item.enabled {
-            ink
-        } else {
-            p.foreground_variant
-        };
-        let title = ui.painter().layout(
-            item.text.into(),
-            FontId::proportional(16.0),
-            ink,
-            text_width,
-        );
-        let summary = item.summary.map(|text| {
-            ui.painter()
-                .layout(text.into(), FontId::proportional(14.0), muted, text_width)
-        });
-        let text_height = title.size().y + summary.as_ref().map_or(0.0, |g| g.size().y);
-        let height =
-            (text_height.max(icon.min(26.0)) + top + bottom).max(if dialog { 56.0 } else { 0.0 });
-        let (_, rect) = ui.allocate_space(vec2(width, height));
-        let sense = if item.enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        };
-        let response = ui.interact(rect, id.with(row.index), sense);
-        response.widget_info(|| {
-            WidgetInfo::selected(
-                WidgetType::RadioButton,
-                item.enabled,
-                item.selected,
-                item.text,
-            )
-        });
-        if dialog && item.selected {
-            fill_squircle(
-                ui.painter(),
-                rect,
-                12.0,
-                p.primary.gamma_multiply(if p.dark { 0.18 } else { 0.10 }),
-            );
-        }
-        if item.enabled {
-            if response.clicked() {
-                activated = Some(row.index);
-            }
-            if response.has_focus() {
-                if response.gained_focus() {
-                    response.scroll_to_me(None);
-                }
-                navigate(ui, id, rows, i);
-            }
-            if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
-                let alpha = if response.is_pointer_button_down_on() {
-                    26
-                } else {
-                    14
-                };
-                let color = if p.dark {
-                    Color32::from_white_alpha(alpha)
-                } else {
-                    Color32::from_black_alpha(alpha)
-                };
-                fill_squircle(ui.painter(), rect.shrink2(vec2(4.0, 0.0)), 12.0, color);
-            }
-            response.on_hover_cursor(CursorIcon::PointingHand);
-        }
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let painter = ui.painter_at(rect);
-        let y = rect.center().y + (top - bottom) * 0.5;
-        if let Some(symbol) = item.icon {
-            symbol.paint(
-                &painter,
-                Rect::from_center_size(pos2(rect.left() + pad + 13.0, y), vec2(26.0, 26.0)),
-                ink,
-            );
-        }
-        let pos = pos2(rect.left() + pad + icon, y - text_height * 0.5);
-        let second = pos + vec2(0.0, title.size().y);
-        painter.galley(pos, title, ink);
-        if let Some(summary) = summary {
-            painter.galley(second, summary, muted);
-        }
-        if item.selected {
-            let check = Rect::from_center_size(pos2(rect.right() - pad - 8.0, y), vec2(16.0, 16.0));
-            Symbol::Ok.paint_weighted(&painter, check, ink, 700.0);
-        }
-    }
-    activated
-}
-
 fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
     let reverse = if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp)) {
         true
@@ -611,10 +475,107 @@ fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
             (current + step) % n
         };
         if rows[next].item.enabled {
-            ui.memory_mut(|m| m.request_focus(id.with(rows[next].index)));
+            let target = id.with(rows[next].index);
+            ui.memory_mut(|m| m.request_focus(target));
+            // egui applies its own directional focus search at the end of
+            // this pass. Resolve the logical row before the next key event.
+            let pass = ui.ctx().cumulative_pass_nr();
+            ui.data_mut(|d| d.insert_temp(id.with("arrow-target"), (pass, rows[next].index)));
+            ui.ctx()
+                .request_discard("Apply menu keyboard focus before painting");
             break;
         }
     }
+}
+
+/// A desktop host calls this immediately after Context::run. A window-backed
+/// popup must request its surface again on each pass.
+pub fn take_window_popup(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.remove_temp::<u64>(Id::new("miuix.window.popup")))
+        .is_some_and(|recorded| recorded.wrapping_add(1) == pass)
+}
+
+pub(crate) fn request_window(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new("miuix.window.popup"), pass));
+}
+
+fn focus_start(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) {
+    if let Some(row) = rows
+        .iter()
+        .find(|r| r.item.selected && r.item.enabled)
+        .or_else(|| rows.iter().find(|r| r.item.enabled))
+    {
+        ctx.memory_mut(|m| m.request_focus(id.with(row.index)));
+    }
+}
+
+pub(crate) fn direction_info(rtl: bool) -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag_value("miuix.reading.rtl", rtl)
+}
+
+fn menu_rtl(ui: &Ui) -> bool {
+    ui.stack()
+        .iter()
+        .find_map(|s| s.tags().get_downcast::<bool>("miuix.reading.rtl").copied())
+        .unwrap_or_else(|| ui.layout().prefer_right_to_left())
+}
+
+fn show_options(
+    ui: &Ui,
+    response: &Response,
+    rows: &[Row<'_>],
+    collapse: bool,
+    max_height: f32,
+    window: bool,
+) -> (bool, Option<(usize, usize)>) {
+    let ctx = &response.ctx;
+    let id = Popup::default_response_id(response);
+    let open = Popup::is_id_open(ctx, id);
+    let mut activated = None;
+    let pending = id.with("miuix.focus");
+    if response.clicked() && !open {
+        ctx.data_mut(|d| d.insert_temp(pending, true));
+    }
+    if open && collapse && response.enabled() && !popup_dismissed(ctx, id) {
+        activated = popup_activation(ctx, id, rows);
+        if activated.is_some() {
+            Popup::close_id(ctx, id);
+            response.request_focus();
+        }
+    }
+    let rtl = menu_rtl(ui);
+    let mut popup = ListPopup::new(response)
+        .align(ListPopupAlign::End)
+        .rtl(rtl)
+        .window(window)
+        .max_height(max_height);
+    if open || response.clicked() {
+        let width = menu_width(ui, rows).min(ctx.screen_rect().width());
+        popup = popup.measured_size(vec2(width, rows_height(ui, rows, width, false)));
+    }
+    if let Some(out) = popup.show(|ui| {
+        if !ui.is_sizing_pass() && ctx.data_mut(|d| d.remove_temp::<bool>(pending)).is_some() {
+            focus_start(ctx, id, rows);
+        }
+        if rtl {
+            let mut list = ui.new_child(egui::UiBuilder::new().ui_stack_info(direction_info(true)));
+            let hit = draw_rows(&mut list, id, rows, false);
+            ui.advance_cursor_after_rect(list.min_rect());
+            hit
+        } else {
+            draw_rows(ui, id, rows, false)
+        }
+    }) && let Some(index) = out.inner
+    {
+        activated = Some(index);
+        if collapse {
+            Popup::close_id(ctx, id);
+            response.request_focus();
+        }
+    }
+    (Popup::is_id_open(ctx, id), activated)
 }
 
 #[cfg(test)]
@@ -623,7 +584,7 @@ mod touch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput};
+    use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, pos2};
 
     #[test]
     fn grouped_items_preserve_indices_and_combine_enabled_flags() {

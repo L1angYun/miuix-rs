@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use crate::examples::Examples;
+use egui::{
+    CentralPanel, Context, Event, Frame, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput,
+    Rect, Shape, pos2, vec2,
+};
+
+fn frame(ctx: &Context, examples: &mut Examples, events: Vec<Event>) -> FullOutput {
+    ctx.run(
+        RawInput {
+            time: Some(ctx.cumulative_pass_nr() as f64 * 0.05),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            miuix::Palette::LIGHT.apply(ctx);
+            ctx.style_mut(|s| s.animation_time = 0.);
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ui.add_space(60.);
+                examples.show(ui, "Preferences");
+            });
+        },
+    )
+}
+
+fn key(key: Key) -> Vec<Event> {
+    [true, false]
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        })
+        .into()
+}
+
+fn label(output: &FullOutput, value: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == value => {
+            let p = t.visual_bounding_rect().center();
+            s.clip_rect.contains(p).then_some(p)
+        }
+        _ => None,
+    })
+}
+
+fn click(ctx: &Context, examples: &mut Examples, pos: Pos2) -> FullOutput {
+    for pressed in [true, false] {
+        frame(
+            ctx,
+            examples,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    frame(ctx, examples, vec![]);
+    frame(ctx, examples, vec![])
+}
+
+#[test]
+fn end_on_first_frame_reaches_menu_buttons_and_home_returns_to_switches() {
+    let ctx = Context::default();
+    let mut examples = Examples::default();
+    frame(&ctx, &mut examples, key(Key::End));
+    frame(&ctx, &mut examples, vec![]);
+    let end = frame(&ctx, &mut examples, vec![]);
+    for name in [
+        "Overlay Icon Menu",
+        "Window Icon Menu",
+        "Overlay Cascading Menu",
+        "Window Cascading Menu",
+    ] {
+        assert!(label(&end, name).is_some(), "missing {name}");
+    }
+    assert!(label(&end, "SwitchPreference").is_none());
+    frame(&ctx, &mut examples, key(Key::Home));
+    frame(&ctx, &mut examples, vec![]);
+    let top = frame(&ctx, &mut examples, vec![]);
+    assert!(label(&top, "SwitchPreference").is_some());
+    assert!(label(&top, "Icon Menus").is_none());
+}
+
+#[test]
+fn more_icons_open_the_right_surface_and_keep_independent_selections() {
+    for (i, title) in ["Overlay Icon Menu", "Window Icon Menu"]
+        .into_iter()
+        .enumerate()
+    {
+        let ctx = Context::default();
+        let mut examples = Examples {
+            preferences_end: true,
+            ..Examples::default()
+        };
+        frame(&ctx, &mut examples, vec![]);
+        frame(&ctx, &mut examples, vec![]);
+        let end = frame(&ctx, &mut examples, vec![]);
+        assert!(!examples.preferences_end);
+        let title = label(&end, title).unwrap();
+        click(&ctx, &mut examples, title);
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "only More opens an icon menu"
+        );
+        let output = click(&ctx, &mut examples, pos2(372., title.y + 10.));
+        assert_eq!(miuix::menus::take_window_popup(&ctx), i == 1);
+        let disabled = label(&output, "Size (disabled)").expect("disabled item");
+        let open = click(&ctx, &mut examples, disabled);
+        assert_eq!(examples.preferences.menus.icons, [0; 2]);
+        let newest = label(&open, "Newest").expect("disabled item left the menu open");
+        click(&ctx, &mut examples, newest);
+        assert_eq!(examples.preferences.menus.icons[i], 1);
+        assert_eq!(examples.preferences.menus.icons[1 - i], 0);
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+}
+
+#[test]
+fn window_cascade_reports_both_submenu_and_primary_selections() {
+    let ctx = Context::default();
+    let mut examples = Examples {
+        preferences_end: true,
+        ..Examples::default()
+    };
+    frame(&ctx, &mut examples, vec![]);
+    frame(&ctx, &mut examples, vec![]);
+    let end = frame(&ctx, &mut examples, vec![]);
+    let more = pos2(372., label(&end, "Window Cascading Menu").unwrap().y + 10.);
+    let menu = click(&ctx, &mut examples, more);
+    assert!(miuix::menus::take_window_popup(&ctx));
+    let submenu = click(&ctx, &mut examples, label(&menu, "Sort by").unwrap());
+    let newest = label(&submenu, "Newest").expect("sort submenu");
+    click(&ctx, &mut examples, newest);
+    assert_eq!(examples.preferences.menus.cascades, [0, 1]);
+    let menu = click(&ctx, &mut examples, more);
+    click(&ctx, &mut examples, label(&menu, "Favorites").unwrap());
+    assert_eq!(examples.preferences.menus.cascades, [0, 2]);
+}
+
+#[test]
+fn grouped_window_dialog_updates_both_choices_before_done() {
+    let ctx = Context::default();
+    let mut examples = Examples {
+        preferences_end: true,
+        ..Examples::default()
+    };
+    frame(&ctx, &mut examples, vec![]);
+    frame(&ctx, &mut examples, vec![]);
+    let end = frame(&ctx, &mut examples, vec![]);
+    let title = label(&end, "WindowDropdownDialog").unwrap();
+    let out = click(&ctx, &mut examples, title);
+    assert!(miuix::menus::take_window_popup(&ctx));
+    let out = click(&ctx, &mut examples, label(&out, "Date").unwrap());
+    let out = click(&ctx, &mut examples, label(&out, "Descending").unwrap());
+    assert_eq!(examples.preferences.menus.dialog, [0, 1]);
+    assert_eq!(examples.preferences.menus.order, 1);
+    let out = click(&ctx, &mut examples, label(&out, "Done").unwrap());
+    assert!(label(&out, "Sort and order").is_none());
+    assert!(!miuix::menus::take_window_popup(&ctx));
+}
+
+#[test]
+fn spinner_swatches_and_group_selection_match_the_examples() {
+    let menus = Menus::new();
+    assert_eq!(menus.spinner, [0, 1, 2, 3]);
+    let items = grouped_items(spinner_items(), 2, true);
+    assert_eq!(items.map(|item| item.enabled), [true, false, true, false]);
+    assert_eq!(items.map(|item| item.selected), [false, false, true, false]);
+    assert_eq!(items[2].swatch, Some(C::from_rgb(52, 130, 255)));
+    assert_eq!(items[2].summary, Some("Blue"));
+    assert_eq!(spinner_summary(3, true), "As Dialog (W) (Expanded)");
+}

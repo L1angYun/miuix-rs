@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of ComponentDemo.kt and the component destinations.
 mod expansion;
+pub(crate) mod menu_snapshots;
 mod navigation;
 pub(crate) mod snapshots;
 #[cfg(test)]

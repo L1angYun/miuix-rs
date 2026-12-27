@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Shared egui render pass for the native Tauri window and headless PNGs.
+//! Shared egui render pass for native Tauri windows and headless PNGs.
 
 use std::{fs::File, io::BufWriter, path::Path, sync::mpsc};
 
@@ -258,8 +258,13 @@ pub fn glass_preview(ctx: &egui::Context, index: usize) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("glass-material"), index));
 }
 
+type WindowSurface = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration);
+
 pub struct Gpu {
-    window: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
+    window: Option<WindowSurface>,
+    dialog: Option<WindowSurface>,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: Renderer,
@@ -307,6 +312,9 @@ impl Gpu {
         let renderer = Renderer::new(&device, format, None, 1, false);
         Ok(Self {
             window,
+            dialog: None,
+            instance,
+            adapter,
             device,
             queue,
             renderer,
@@ -314,22 +322,74 @@ impl Gpu {
         })
     }
 
-    /// Acquire before running egui so a skipped frame never loses texture deltas.
+    /// A second native surface for the same egui context and texture atlas.
+    /// Validate before replacing an existing dialog or configuring a swapchain.
+    pub fn attach_dialog(&mut self, window: tauri::Window) -> Result<()> {
+        let (_, main) = self.window.as_ref().ok_or("Headless GPU has no window")?;
+        let surface = self.instance.create_surface(window)?;
+        let caps = surface.get_capabilities(&self.adapter);
+        if caps.present_modes.is_empty() || !caps.formats.contains(&main.format) {
+            return Err(format!(
+                "Dialog surface cannot present the shared {:?} format",
+                main.format
+            )
+            .into());
+        }
+        // Both windows use automatic alpha and vsync. Only their sizes differ,
+        // and the first acquisition supplies the dialog's real physical size.
+        let config = wgpu::SurfaceConfiguration {
+            width: 0,
+            height: 0,
+            ..main.clone()
+        };
+        self.dialog = Some((surface, config));
+        Ok(())
+    }
+
+    /// Release the surface's Tauri handle before destroying the dialog.
+    pub fn detach_dialog(&mut self) {
+        self.dialog = None;
+    }
+
+    /// On a transient timeout retain the pending egui output for the next attempt.
     pub fn acquire(&mut self, size: [u32; 2]) -> Result<Option<wgpu::SurfaceTexture>> {
+        Self::acquire_surface(
+            &self.device,
+            self.window.as_mut(),
+            size,
+            "Headless GPU has no window",
+        )
+    }
+
+    pub fn acquire_dialog(&mut self, size: [u32; 2]) -> Result<Option<wgpu::SurfaceTexture>> {
+        Self::acquire_surface(
+            &self.device,
+            self.dialog.as_mut(),
+            size,
+            "No dialog surface attached",
+        )
+    }
+
+    fn acquire_surface(
+        device: &wgpu::Device,
+        target: Option<&mut WindowSurface>,
+        size: [u32; 2],
+        missing: &'static str,
+    ) -> Result<Option<wgpu::SurfaceTexture>> {
         if size.contains(&0) {
             return Ok(None);
         }
-        let (surface, config) = self.window.as_mut().ok_or("Headless GPU has no window")?;
+        let (surface, config) = target.ok_or(missing)?;
         if [config.width, config.height] != size {
             [config.width, config.height] = size;
-            surface.configure(&self.device, config);
+            surface.configure(device, config);
         }
         for _ in 0..2 {
             match surface.get_current_texture() {
                 Ok(frame) => return Ok(Some(frame)),
                 Err(SurfaceError::Timeout) => return Ok(None),
                 Err(SurfaceError::Lost | SurfaceError::Outdated) => {
-                    surface.configure(&self.device, config)
+                    surface.configure(device, config)
                 }
                 Err(error) => return Err(error.into()),
             }

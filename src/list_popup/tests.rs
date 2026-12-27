@@ -234,3 +234,19 @@ fn disabled_animation_finishes_immediately_on_back() {
     s.frame(vec![]);
     assert_eq!((s.requests, s.finished), (1, 1));
 }
+
+#[test]
+fn interrupted_back_resets_on_reopen_and_cancel_wakes_at_zero_dt() {
+    let mut motion = Motion::default();
+    motion.update(0., true, 0., true);
+    motion.update(1., true, 0.6, true);
+    assert!(!motion.moving());
+    motion.update(1., true, 0., true);
+    assert!(motion.moving());
+    motion.update(1.01, false, 0., true);
+    motion.update(1.02, true, 0., true);
+    assert_eq!(motion.values().0, 1.);
+    motion.update(2., true, 0., true);
+    assert_eq!(motion.values(), (1., 1., 1.));
+    assert!(!motion.moving());
+}

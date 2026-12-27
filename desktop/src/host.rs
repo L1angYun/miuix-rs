@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Native Tauri surfaces sharing one Tao event loop. No WebViews.
+mod dialog;
 mod smoke;
 
 use crate::{Gallery, Gpu, Input, Result};
+use dialog::Dialog;
 use smoke::Smoke;
 use std::{
     sync::{
@@ -96,11 +98,11 @@ pub fn run(
         color_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut color_ui = Gallery::new(&color_ctx, dark);
         color_ui.demo = Some(crate::demo::Demo::new(2, dark, false));
-        Some(View::new(window, color_ctx, color_ui)?)
+        Some(View::new(COLORS, window, color_ctx, color_ui)?)
     } else {
         None
     };
-    let main = View::new(main, ctx, ui)?;
+    let main = View::new(MAIN, main, ctx, ui)?;
     let completed = smoke.then(|| Arc::new(AtomicBool::new(false)));
     app.wry_plugin(Host {
         views: [Some(main), child],
@@ -121,34 +123,53 @@ pub fn run(
 
 struct View {
     window: Window,
+    dialog: Option<Dialog>,
     ctx: egui::Context,
     ui: Gallery,
     gpu: Gpu,
     size: [u32; 2],
     scale: f32,
     input: Input,
+    cursor_known: bool,
+    focused: bool,
+    focus_dirty: bool,
+    escape: bool,
+    // Keep texture deltas intact if the selected swapchain times out.
+    pending: Option<(egui::FullOutput, bool)>,
     cursor: egui::CursorIcon,
     start: Instant,
     next: Option<Instant>,
+    close_requested: bool,
     closing: bool,
     frames: u64,
 }
 
 impl View {
-    fn new(window: Window, ctx: egui::Context, ui: Gallery) -> Result<Box<Self>> {
-        let gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
+    fn new(slot: usize, window: Window, ctx: egui::Context, ui: Gallery) -> Result<Box<Self>> {
+        // Wry cannot synchronously create a new native window from a plugin
+        // callback. Prebuild its hidden surface before entering the event loop.
+        let dialog = Dialog::new(&window, slot)?;
+        let mut gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
+        gpu.attach_dialog(dialog.window.clone())?;
         let start = Instant::now();
         Ok(Box::new(Self {
             size: window.inner_size()?.into(),
             scale: window.scale_factor()? as f32,
             window,
+            dialog: Some(dialog),
             ctx,
             ui,
             gpu,
             input: Input::default(),
+            cursor_known: false,
+            focused: true,
+            focus_dirty: true,
+            escape: false,
+            pending: None,
             cursor: egui::CursorIcon::Default,
             start,
             next: Some(start),
+            close_requested: false,
             closing: false,
             frames: 0,
         }))
@@ -165,19 +186,82 @@ impl View {
         self.next = None;
     }
 
-    fn handle(&mut self, event: &WindowEvent<'_>) {
+    fn dialog_active(&self) -> bool {
+        self.dialog.as_ref().is_some_and(|d| d.active)
+    }
+
+    fn dismiss(&mut self) {
+        self.escape = true;
+        self.redraw();
+    }
+
+    fn remove_dialog(&mut self) -> Option<Dialog> {
+        let dialog = self.dialog.take()?;
+        self.gpu.detach_dialog();
+        if dialog.active && !self.closing {
+            self.focus_dirty = true;
+            self.dismiss();
+        }
+        Some(dialog)
+    }
+
+    fn handle(&mut self, event: &WindowEvent<'_>, dialog: bool) {
         if self.closing {
             return;
         }
+        let active = self.dialog_active();
         match event {
-            WindowEvent::Resized(s) => self.size = [s.width, s.height],
-            WindowEvent::ScaleFactorChanged {
-                scale_factor,
-                new_inner_size,
-                ..
-            } => {
-                self.scale = *scale_factor as f32;
-                self.size = [new_inner_size.width, new_inner_size.height];
+            WindowEvent::Focused(_) => {
+                // Coalesce the owner's blur and its dialog's focus events.
+                self.focus_dirty = true;
+                self.redraw();
+                return;
+            }
+            WindowEvent::DecorationsClick if !dialog && active => {
+                self.dismiss();
+                return;
+            }
+            WindowEvent::Resized(_)
+            | WindowEvent::Moved(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Resumed => {
+                if let Some(child) = &mut self.dialog {
+                    child.dirty = true;
+                }
+                if active {
+                    self.redraw();
+                }
+                // Only the owner sets the logical viewport, even while the
+                // dialog is visible on a monitor with another scale factor.
+                if dialog {
+                    return;
+                }
+                match event {
+                    WindowEvent::Resized(s) => self.size = [s.width, s.height],
+                    WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                        new_inner_size,
+                        ..
+                    } => {
+                        self.scale = *scale_factor as f32;
+                        self.size = [new_inner_size.width, new_inner_size.height];
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::ThemeChanged(_) if !dialog => {}
+            _ if !dialog::accepts_input(event, dialog, active) => return,
+            WindowEvent::CursorMoved { .. } => self.cursor_known = true,
+            WindowEvent::CursorLeft { .. } => self.cursor_known = false,
+            WindowEvent::MouseInput { .. } if !self.cursor_known => {
+                let window = self
+                    .dialog
+                    .as_ref()
+                    .filter(|_| dialog)
+                    .map_or(&self.window, |d| &d.window);
+                if let Some(moved) = dialog::recover_cursor(event, window) {
+                    self.cursor_known = self.input.handle(&moved, self.scale);
+                }
             }
             _ => {}
         }
@@ -186,30 +270,132 @@ impl View {
         }
     }
 
-    fn render(&mut self, custom_caption: bool) -> Result<()> {
+    fn output(&mut self, custom_caption: bool, probe: bool) -> Result<(egui::FullOutput, bool)> {
+        let mut raw = self
+            .input
+            .take(self.size, self.scale, self.start.elapsed().as_secs_f64());
+        if std::mem::take(&mut self.escape) {
+            dialog::send_escape(&mut raw);
+        }
+        let out = if self.dialog_active() || probe {
+            // Draw the same client area, but leave drag, resize and caption
+            // actions to the owner after the popup has fully disappeared.
+            let caption = custom_caption && !self.window.is_fullscreen()?;
+            let maximized = caption && self.window.is_maximized()?;
+            let mut open = true;
+            self.ctx.run(raw, |ctx| {
+                if caption {
+                    let _ = crate::caption::show(ctx, &mut self.ui, maximized);
+                } else {
+                    self.ui.show(ctx);
+                }
+                if probe {
+                    smoke::popup(ctx, &mut open);
+                }
+            })
+        } else {
+            crate::caption::render(&self.window, &self.ctx, raw, &mut self.ui, custom_caption)?
+        };
+        let popup = miuix::take_window_popup(&self.ctx);
+        self.input.output(&out.platform_output);
+        Ok((out, popup))
+    }
+
+    fn render(&mut self, custom_caption: bool, smoke: bool) -> Result<()> {
         self.next = None;
-        if self.size.contains(&0) {
+        // A Tauri close listener may veto the request. An accepted request
+        // drops the runtime's native handle before Tao delivers Destroyed.
+        if std::mem::take(&mut self.close_requested) && self.window.is_visible().is_err() {
+            self.stop();
             return Ok(());
         }
-        let Some(frame) = self.gpu.acquire(self.size)? else {
+        let suspended = self.size.contains(&0) || (!smoke && self.window.is_minimized()?);
+        if !smoke && (std::mem::take(&mut self.focus_dirty) || suspended) {
+            let owner = !suspended && self.window.is_focused()?;
+            let child = !suspended && self.dialog.as_ref().is_some_and(Dialog::focused);
+            if let Some(event) = dialog::focus_event(&mut self.focused, owner, child) {
+                if !self.focused {
+                    self.cursor_known = false;
+                }
+                self.input.handle(&event, self.scale);
+            }
+            if owner
+                && !child
+                && let Some(d) = self.dialog.as_ref().filter(|d| d.shown)
+            {
+                d.window.set_focus()?;
+            }
+        }
+        if suspended {
+            self.focus_dirty = true;
+            if let Some(d) = &mut self.dialog {
+                d.suspend()?;
+            }
+            return Ok(());
+        }
+        let probe = smoke && self.frames == 1;
+        let was_dialog = self.dialog_active();
+        if probe && was_dialog && !self.escape && self.pending.is_none() {
+            // Wait for the native Close message to become an Escape press.
+            return Ok(());
+        }
+        let retry = self.pending.is_some();
+        let (out, requested) = match self.pending.take() {
+            Some(saved) => saved,
+            None => self.output(custom_caption, probe)?,
+        };
+        let popup = self.dialog.is_some() && dialog::use_surface(&self.ctx, was_dialog, requested);
+        if probe && (self.dialog.is_none() || popup == was_dialog) {
+            return Err("Window popup smoke test did not switch presentation targets".into());
+        }
+        let target = if let Some(d) = self.dialog.as_mut().filter(|_| popup) {
+            d.align(&self.window, self.size)?;
+            if probe {
+                smoke::check_popup(&self.window, &d.window, self.size, self.scale)?;
+            }
+            self.gpu.acquire_dialog(self.size)?
+        } else {
+            self.gpu.acquire(self.size)?
+        };
+        let Some(frame) = target else {
+            self.pending = Some((out, requested));
             self.next = Some(Instant::now() + Duration::from_millis(33));
             return Ok(());
         };
-        let raw = self
-            .input
-            .take(self.size, self.scale, self.start.elapsed().as_secs_f64());
-        let out =
-            crate::caption::render(&self.window, &self.ctx, raw, &mut self.ui, custom_caption)?;
-        self.input.output(&out.platform_output);
         let cursor = out.platform_output.cursor_icon;
-        if cursor != self.cursor {
-            self.window.set_cursor_icon(native_cursor(cursor))?;
+        if cursor != self.cursor || popup != was_dialog {
+            let target = self
+                .dialog
+                .as_ref()
+                .filter(|_| popup)
+                .map_or(&self.window, |d| &d.window);
+            target.set_cursor_icon(native_cursor(cursor))?;
             self.cursor = cursor;
         }
         let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         self.gpu.present(frame, self.size, &self.ctx, out);
+        if popup != was_dialog {
+            self.cursor_known = false;
+        }
+        if let Some(d) = &mut self.dialog {
+            d.presented(&self.window, popup, smoke)?;
+            if probe && popup {
+                // Exercise real Wry routing without making either window visible.
+                d.window.close()?;
+                return Ok(());
+            }
+        }
+        if probe {
+            println!(
+                "Tauri native smoke test: {} presented a hidden popup, dismissed it and restored the owner",
+                self.window.label()
+            );
+        }
         self.frames += 1;
-        if delay != Duration::MAX {
+        if retry {
+            // Input may have arrived while waiting for this surface.
+            self.redraw();
+        } else if delay != Duration::MAX {
             self.next = Instant::now().checked_add(delay);
         }
         Ok(())
@@ -261,7 +447,7 @@ impl Host {
             }
             if view.next.is_some_and(|t| t <= Instant::now()) {
                 let before = view.frames;
-                view.render(self.custom_caption)?;
+                view.render(self.custom_caption, self.smoke.is_some())?;
                 if self.smoke.is_some() && view.frames != before {
                     view.next = (view.frames < target).then(Instant::now);
                 }
@@ -305,8 +491,16 @@ impl Host {
     }
 
     fn destroyed(&mut self, slot: usize) {
-        // Drop the surface, egui textures and input before Wry forgets this ID.
-        self.views[slot] = None;
+        // Some platforms destroy owned windows first. On others explicitly
+        // destroy surviving transients so the hidden popup cannot keep Wry alive.
+        if let Some(mut view) = self.views[slot].take() {
+            view.stop();
+            if let Some(d) = view.remove_dialog()
+                && let Err(err) = d.window.destroy()
+            {
+                eprintln!("Failed to release popup window: {err}");
+            }
+        }
         if let Some((test, done)) = &mut self.smoke {
             test.destroyed(slot);
             if test.complete() {
@@ -379,14 +573,34 @@ impl Plugin<AppEvent> for Host {
             )) => Some(*id),
             _ => None,
         };
-        let slot = id.and_then(|id| {
+        let route = id.and_then(|id| {
             let windows = iteration.windows.0.borrow();
             let label = windows.get(&id)?.label();
-            LABELS.iter().position(|l| *l == label)
+            LABELS
+                .iter()
+                .position(|l| *l == label)
+                .map(|slot| (slot, false))
+                .or_else(|| {
+                    dialog::LABELS
+                        .iter()
+                        .position(|l| *l == label)
+                        .map(|slot| (slot, true))
+                })
         });
-        let Some(slot) = slot else { return false };
+        let Some((slot, dialog)) = route else {
+            return false;
+        };
         if let Some(view) = &mut self.views[slot] {
             match event {
+                Event::WindowEvent {
+                    event: WindowEvent::Destroyed,
+                    ..
+                }
+                | Event::UserEvent(Message::Window(_, WindowMessage::Destroy))
+                    if dialog =>
+                {
+                    drop(view.remove_dialog());
+                }
                 Event::WindowEvent {
                     event: WindowEvent::Destroyed,
                     ..
@@ -395,9 +609,20 @@ impl Plugin<AppEvent> for Host {
                     event: WindowEvent::CloseRequested,
                     ..
                 }
-                | Event::UserEvent(_) => view.stop(),
-                Event::WindowEvent { event, .. } => view.handle(event),
-                Event::RedrawRequested(_) => view.redraw(),
+                | Event::UserEvent(Message::Window(_, WindowMessage::Close)) => {
+                    if dialog || view.dialog_active() {
+                        if view.dialog_active() {
+                            view.dismiss();
+                        }
+                        // The retained popup closes logically, not natively.
+                        return true;
+                    }
+                    view.close_requested = true;
+                    view.redraw();
+                }
+                Event::UserEvent(Message::Window(_, WindowMessage::Destroy)) => view.stop(),
+                Event::WindowEvent { event, .. } => view.handle(event, dialog),
+                Event::RedrawRequested(_) if !dialog || view.dialog_active() => view.redraw(),
                 _ => {}
             }
         }

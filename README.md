@@ -39,6 +39,7 @@ cargo run --release --locked -p miuix-desktop
 | `--snapshot wide.png --wide` | 宽屏布局 |
 | `--bar=docked`、`--bar=original`、`--bar=glass` | 窄屏下使用贴底、原版悬浮、玻璃悬浮导航，可加 `--badges` 显示徽标 |
 | `--route="Navigation test"` | 直接体验连续推入、组件展开、手势返回和长文本布局 |
+| `--menu-snapshots menus` | 按实际点击顺序保存 34 张明暗主题普通和级联菜单过程图，[离线浏览方法](docs/PORTING.md#复现) |
 | `--transition-snapshots transitions` | 用指针点击和 Escape 返回，保存浅、深色下 32 张导航过程截图 |
 | `--viewport=720x1563@1.75` | 指定 `--snapshot` 或 `--snapshots` 的物理像素尺寸与缩放倍数 |
 | `--snapshots captures` | 输出七个页面的深浅色冷启动截图 |
@@ -49,6 +50,8 @@ cargo run --release --locked -p miuix-desktop
   <img src="docs/color-picker.png" alt="通道编辑器" width="31%">
   <img src="docs/color-palette.png" alt="可调色板" width="31%">
 </p>
+
+在 Preferences 按 End 跳到图标菜单。点击 Window Cascading Menu 右侧的三点，再点 Sort by，可在独立的 Tauri 弹层窗口中逐级选择或返回。参见[菜单过程图](docs/PORTING.md#偏好选择和级联菜单)和[偏好组件清单](docs/PREFERENCES.md)。
 
 ## 组件库
 

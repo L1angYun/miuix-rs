@@ -29,13 +29,27 @@
 | miuix-core / miuix-squircle | [几何](../src/geometry.rs)、[主题](../src/theme.rs)、[53 个颜色角色及动态配色](../src/theme/scheme.rs)、[动画](../src/motion.rs)、[缓动和弹簧参数](../src/easing.rs) | 部分子控件仍用矩形裁剪。更改圆角的设置只影响部分示例 |
 | miuix-blur / miuix-material | [wgpu 渲染](../desktop/src/gpu.rs)、[背景捕获](../desktop/src/blur.rs)、[WGSL](../desktop/src/blur.wgsl)、[示例参数](../desktop/src/effects.rs) | 半分辨率玻璃模糊与系统渲染器不同。玻璃示例支持六种预设和弹层背景重新采样。前景隔离和设备倾斜光照只覆盖部分效果 |
 | miuix-glass | [底栏](../src/glass.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[顶栏](../src/glass_top_app_bar.rs)、[底部面板](../src/glass_bottom_sheet.rs)、[形变弹窗](../src/glass_popup/transform.rs)、[二级菜单](../src/glass_secondary_popup.rs)、[按压效果](../src/glass_press.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板与普通面板共用手势和动画状态。形变弹窗已分离位置、尺寸、图标与菜单内容的透明度和模糊。锚点回弹和多级菜单转场仍需逐帧对照 |
-| miuix-preference | [偏好行和范围滑块](../src/preferences.rs)、[玻璃下拉偏好行](../src/glass_dropdown_preference.rs)、[下拉菜单和选择器](../src/menus.rs) | 各种多级菜单、独立窗口和覆盖层的组合尚未全面覆盖 |
+| miuix-preference | [偏好行和范围滑块](../src/preferences.rs)、[玻璃下拉偏好行](../src/glass_dropdown_preference.rs)、[下拉菜单和选择器](../src/menus.rs) | 分组选择、图标和两级菜单支持覆盖层与窗口模式，详见[变体清单](PREFERENCES.md) |
 | miuix-nav | [类型化返回栈](../src/nav.rs)、[路由保存与恢复](../src/nav/snapshot.rs)、[分层转场与拖动返回](../src/nav/display.rs)、[路由示例](../desktop/src/routes.rs) | 支持预测返回、[来源形变](../src/nav/renderer.rs)、[AOSP 转场](../src/nav/cross_activity.rs)和退场重入。系统返回回调、页面内部状态持久化和多窗格过渡仍有差异 |
-| miuix-window | [Tauri 双窗口与事件分发](../desktop/src/host.rs)、[标题栏和缩放边缘](../src/window.rs)、[输入适配](../desktop/src/events.rs) | 主窗和 Color 子窗分别维护绘制、输入和缩放。普通弹窗仍使用 egui 图层。输入法支持提交文本，预编辑串和原生窗口材质仍缺失 |
+| miuix-window | [Tauri 双窗口与事件分发](../desktop/src/host.rs)、[标题栏和缩放边缘](../src/window.rs)、[输入适配](../desktop/src/events.rs) | 主窗和 Color 子窗分别维护绘制、输入和缩放。窗口版菜单使用各自的[原生弹层窗口](../desktop/src/host/dialog.rs)，其他弹窗仍有部分使用 egui 图层。输入法支持提交文本，预编辑串和原生窗口材质仍缺失 |
 
 用 `--two-windows --custom-caption` 可同时打开主窗和 Color 子窗，并使用 32 个逻辑像素高的 Miuix 标题栏。两个窗口最小尺寸均为 380 × 600。标题栏独立于页面转场，窗口全屏时隐藏。双窗冒烟测试会在子窗销毁后继续绘制主窗，尚未在多台不同缩放比例的显示器间测试拖动。
 
 Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验证。系统字体、DPI 和显卡后端都会影响像素结果。动态配色用 [material-colors](https://docs.rs/material-colors/0.5.0/material_colors/) 生成色阶，按上游 MonetMapping 映射到各个角色。示例支持 10 种调色板风格，按风格选择可用的颜色规范。无自选种子色时沿用上游桌面回退色 `#6750A4`。Android 壁纸取色和触觉反馈未接入。关于页显示本项目版本、仓库和许可证。
+
+## 偏好选择和级联菜单
+
+在 Home → Preferences 按 End 到底部。点击 Window Cascading Menu 右侧的三点，再点 Sort by 打开子菜单。选择 Newest 会更新排序并关闭菜单，点子菜单标题、点外部空白处或按 Esc 先返回一级。方向键可跳过禁用项，Enter 确认。按 Home 回到首组设置。[偏好组件清单](PREFERENCES.md)列出了各个变体对应的 Rust 入口和差异。
+
+<p>
+  <img src="menu-primary.png" alt="窗口版级联菜单的第一层" width="31%">
+  <img src="menu-morph.png" alt="从排序项展开菜单的中间帧" width="31%">
+  <img src="menu-secondary.png" alt="二级排序菜单" width="31%">
+</p>
+
+[菜单布局和动画](../src/menus/cascade.rs)从实际点击行展开第二层，保留锚点、分组索引和独立的箭头弹簧。菜单关闭后只绘制缓存的形状，下次点击立即传给下方控件。
+
+`--menu-snapshots` 使用 735 × 1470 像素、1.75 倍缩放，按顺序触发图标、子菜单和叶子项。共生成 34 张 Rust GPU 渲染图，覆盖明暗主题、普通与级联菜单以及两种宿主。截图过程断言宿主请求和选择行为。另用 `--smoke-test` 在隐藏的原生窗口中验证绘制与关闭。上游 README 未提供这些中间帧，实机跨屏和可见窗口切换仍待核验。
 
 ## 导航和触摸
 
@@ -89,6 +103,8 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
 git -C ../miuix-upstream checkout 853eaa33cd23378ad3e1857cedb794f1c841fb89
 cargo run --release --locked -p miuix-desktop -- --transition-snapshots target/transitions
+cargo run --release --locked -p miuix-desktop -- --menu-snapshots target/menus
+python tools/menu-gallery.py target/menus --html target/menus.html
 cargo run --release --locked -p miuix-desktop -- --snapshots target/captures
 cargo run --release --locked -p miuix-desktop -- --snapshots target/switched --switch-theme
 python tools/compare-screenshots.py ../miuix-upstream target/captures --switched target/switched --html target/compare.html
@@ -97,6 +113,6 @@ cargo test --workspace --locked
 cargo test --locked -p miuix-desktop gpu::tests -- --ignored
 ```
 
-浏览器打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
+浏览器打开 `target/menus.html` 可查看两种宿主在各阶段的截图。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
 
 更新符号时在仓库根目录执行 `node tools/import-symbols.mjs ../miuix-upstream`。生成结果随仓库提交，运行时不下载图标。

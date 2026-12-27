@@ -150,6 +150,7 @@ fn switch(ui: &mut Ui, label: &str, detail: &str, state: &mut bool) {
 
 impl Gallery {
     pub fn new(ctx: &Context, dark: bool) -> Self {
+        miuix::set_popup_filter(ctx, crate::gpu::nav_filter);
         fonts(ctx);
         let s = Self {
             demo: None,

@@ -18,14 +18,14 @@ pub enum ListPopupAlign {
 }
 
 impl ListPopupAlign {
-    pub(super) fn margins(self) -> Vec2 {
+    pub(crate) fn margins(self) -> Vec2 {
         match self {
             Self::Start | Self::End => vec2(0., 8.),
             _ => Vec2::ZERO,
         }
     }
 
-    pub(super) fn position(
+    pub(crate) fn position(
         self,
         anchor: Rect,
         bounds: Rect,
@@ -63,7 +63,7 @@ impl ListPopupAlign {
 
 /// Use the actually placed edges after clamping. A panel straddling the anchor
 /// opens around its center rather than jumping to the requested corner.
-pub(super) fn pivot(anchor: Rect, area: Rect) -> Pos2 {
+pub(crate) fn pivot(anchor: Rect, area: Rect) -> Pos2 {
     let x = if area.left() < anchor.left() && area.right() > anchor.right() {
         anchor.center().x
     } else if (area.right() - anchor.right()).abs() < (area.left() - anchor.left()).abs() {

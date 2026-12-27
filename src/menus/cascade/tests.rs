@@ -1,0 +1,511 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use crate::{
+    Symbol,
+    menus::{DropdownEntry, DropdownItem, IconCascadingDropdownMenu, take_window_popup},
+};
+use egui::{CentralPanel, Event, Frame, PointerButton, Pos2, RawInput, pos2};
+
+const PARENT: Index = (2, 1);
+const LEAF: Index = (2, 2);
+
+struct Scene {
+    ctx: Context,
+    time: f64,
+    id: Id,
+    collapse: bool,
+    window: bool,
+    enabled: bool,
+    parent_enabled: bool,
+    child_count: usize,
+    back: f32,
+    behind: Option<Rect>,
+    behind_clicks: usize,
+}
+
+impl Scene {
+    fn new() -> Self {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        Self {
+            ctx,
+            time: 0.,
+            id: Id::NULL,
+            collapse: true,
+            window: false,
+            enabled: true,
+            parent_enabled: true,
+            child_count: 3,
+            back: 0.,
+            behind: None,
+            behind_clicks: 0,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> CascadingDropdownResponse {
+        let children = [
+            DropdownItem::new("Disabled").enabled(false),
+            DropdownItem::new("Date").selected(true),
+            DropdownItem::new("Name"),
+        ];
+        let actions = [
+            DropdownItem::new("Unavailable").enabled(false),
+            DropdownItem::new("Sort by")
+                .children(&children[..self.child_count])
+                .enabled(self.parent_enabled)
+                .selected(true),
+            DropdownItem::new("Refresh"),
+        ];
+        let disabled = [DropdownItem::new("Managed")];
+        let entries = [
+            DropdownEntry::new(&[]),
+            DropdownEntry::new(&disabled).enabled(false),
+            DropdownEntry::new(&actions),
+        ];
+        self.time += 1. / 60.;
+        let mut result = None;
+        let mut clicked = false;
+        let _ = self.ctx.run(
+            RawInput {
+                time: Some(self.time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 720.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.add_space(40.);
+                    ui.horizontal(|ui| {
+                        ui.add_space(300.);
+                        result = Some(
+                            IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
+                                .content_description("File actions")
+                                .collapse_on_selection(self.collapse)
+                                .window(self.window)
+                                .enabled(self.enabled)
+                                .back_progress(self.back)
+                                .show(ui),
+                        );
+                    });
+                    if let Some(rect) = self.behind {
+                        let behind = ui.put(
+                            rect,
+                            egui::Button::new("Behind the menu").min_size(rect.size()),
+                        );
+                        assert!(behind.interact_rect.contains(rect.center()));
+                        clicked |= behind.clicked();
+                    }
+                });
+            },
+        );
+        let result = result.unwrap();
+        self.behind_clicks += usize::from(clicked);
+        self.id = Popup::default_response_id(&result.response);
+        result
+    }
+
+    fn click(&mut self, pos: Pos2) -> CascadingDropdownResponse {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let down = self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        assert_eq!(down.activated, None, "a press must wait for release");
+        self.frame(vec![button(false)])
+    }
+
+    fn click_row(&mut self, id: Id) -> CascadingDropdownResponse {
+        let hit = self.ctx.read_response(id).expect("row must be registered");
+        assert!(hit.interact_rect.is_positive());
+        self.click(hit.interact_rect.center())
+    }
+
+    fn child_id(&self, index: usize) -> Id {
+        self.id.with("children").with((0_usize, index))
+    }
+
+    fn key_event(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn fast_key(&mut self, key: Key) -> CascadingDropdownResponse {
+        self.frame(vec![
+            Self::key_event(key, true),
+            Self::key_event(key, false),
+        ])
+    }
+
+    fn key(&mut self, key: Key) -> CascadingDropdownResponse {
+        let down = self.frame(vec![Self::key_event(key, true)]);
+        let up = self.frame(vec![Self::key_event(key, false)]);
+        assert_eq!(up.activated, None, "key release must not fire twice");
+        down
+    }
+
+    fn settle(&mut self) {
+        // The first Area pass measures without accepting pointer input.
+        self.time += 1.;
+        self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    fn open(&mut self) {
+        let trigger = self.frame(vec![]).response.rect.center();
+        let primary = self.click(trigger);
+        assert!(primary.expanded);
+        assert_eq!(primary.submenu, None);
+        self.settle();
+    }
+
+    fn expand(&mut self) {
+        self.open();
+        let expanded = self.click_row(self.id.with(PARENT));
+        assert!(expanded.expanded);
+        assert_eq!(expanded.activated, None);
+        assert_eq!(expanded.submenu, Some(PARENT));
+        self.settle();
+    }
+}
+
+#[test]
+fn choosing_a_child_keeps_original_indices_and_ignores_disabled_options() {
+    let mut s = Scene::new();
+    s.open();
+    for index in [(1_usize, 0_usize), (2, 0)] {
+        let blocked = s.click_row(s.id.with(index));
+        assert!(blocked.expanded && !blocked.response.changed());
+        assert_eq!(blocked.activated, None);
+        assert_eq!(blocked.submenu, None);
+    }
+    assert_eq!(s.click_row(s.id.with(PARENT)).submenu, Some(PARENT));
+    s.settle();
+    let blocked = s.click_row(s.child_id(0));
+    assert_eq!(blocked.submenu, Some(PARENT));
+    assert_eq!(blocked.activated, None);
+    let chosen = s.click_row(s.child_id(2));
+    assert_eq!(chosen.activated, Some((2, 1, Some(2))));
+    assert!(chosen.response.changed());
+    assert!(!chosen.expanded && chosen.submenu.is_none());
+    assert_eq!(s.frame(vec![]).activated, None);
+}
+
+#[test]
+fn header_returns_to_primary_without_firing_an_action() {
+    let mut s = Scene::new();
+    s.expand();
+    let header = s.id.with("children").with("header");
+    let primary = s.click_row(header);
+    assert!(primary.expanded && !primary.response.changed());
+    assert_eq!(primary.submenu, None);
+    assert_eq!(primary.activated, None);
+    s.settle();
+    let leaf = s.click_row(s.id.with(LEAF));
+    assert_eq!(leaf.activated, Some((2, 2, None)));
+    assert!(leaf.response.changed() && !leaf.expanded);
+}
+
+#[test]
+fn outside_taps_and_escape_close_only_the_topmost_panel() {
+    for keyboard in [false, true] {
+        let mut s = Scene::new();
+        s.expand();
+        let dismiss = |s: &mut Scene| {
+            if keyboard {
+                s.key(Key::Escape)
+            } else {
+                s.click(pos2(24., 690.))
+            }
+        };
+        let first = dismiss(&mut s);
+        assert!(first.expanded, "keyboard={keyboard}");
+        assert_eq!(first.submenu, None);
+        assert_eq!(first.activated, None);
+        s.settle();
+        let second = dismiss(&mut s);
+        assert!(!second.expanded);
+        assert_eq!(second.activated, None);
+    }
+}
+
+#[test]
+fn persistent_menu_accepts_multiple_choices_in_either_panel() {
+    let mut s = Scene::new();
+    s.collapse = false;
+    s.expand();
+    for i in [1, 2] {
+        let choice = s.click_row(s.child_id(i));
+        assert!(choice.expanded && choice.response.changed());
+        assert_eq!(choice.activated, Some((2, 1, Some(i))));
+        assert_eq!(choice.submenu, Some(PARENT));
+    }
+    s.click_row(s.id.with("children").with("header"));
+    s.settle();
+    let primary = s.click_row(s.id.with(LEAF));
+    assert!(primary.expanded);
+    assert_eq!(primary.activated, Some((2, 2, None)));
+}
+
+#[test]
+fn removing_children_or_disabling_the_parent_drops_the_submenu() {
+    for disable in [false, true] {
+        let mut s = Scene::new();
+        s.expand();
+        if disable {
+            s.parent_enabled = false;
+        } else {
+            s.child_count = 0;
+        }
+        let refreshed = s.frame(vec![]);
+        assert!(refreshed.expanded);
+        assert_eq!(refreshed.submenu, None);
+        assert_eq!(refreshed.activated, None);
+        s.enabled = false;
+        let closed = s.frame(vec![]);
+        assert!(!closed.expanded && !closed.response.enabled());
+    }
+}
+
+#[test]
+fn window_request_is_per_pass_and_consumed_once() {
+    for window in [false, true] {
+        let mut s = Scene::new();
+        s.window = window;
+        s.expand();
+        assert_eq!(take_window_popup(&s.ctx), window);
+        assert!(!take_window_popup(&s.ctx));
+        s.frame(vec![]);
+        assert_eq!(take_window_popup(&s.ctx), window);
+        assert!(s.key(Key::Escape).expanded);
+        assert_eq!(take_window_popup(&s.ctx), window);
+        assert!(!s.key(Key::Escape).expanded);
+        assert!(!take_window_popup(&s.ctx));
+    }
+}
+
+#[test]
+fn keyboard_can_open_navigate_and_choose_a_child() {
+    let mut s = Scene::new();
+    s.open();
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+    assert_eq!(s.key(Key::ArrowRight).submenu, Some(PARENT));
+    s.settle();
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(1)));
+    s.key(Key::ArrowDown);
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(2)));
+    let chosen = s.key(Key::Enter);
+    assert_eq!(chosen.activated, Some((2, 1, Some(2))));
+    assert!(!chosen.expanded);
+}
+
+#[test]
+fn stale_release_cannot_choose_a_removed_child_or_disabled_parent() {
+    for disable in [true, false] {
+        let mut s = Scene::new();
+        s.expand();
+        let pos = s
+            .ctx
+            .read_response(s.child_id(2))
+            .unwrap()
+            .interact_rect
+            .center();
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        s.frame(vec![Event::PointerMoved(pos), press(true)]);
+        if disable {
+            s.parent_enabled = false;
+        } else {
+            s.child_count = 2;
+        }
+        let release = s.frame(vec![press(false)]);
+        assert_eq!(release.activated, None);
+        assert!(!release.response.changed());
+        assert!(release.expanded);
+        assert_eq!(release.submenu, (!disable).then_some(PARENT));
+        if !disable {
+            s.settle();
+            let selection = s.click_row(s.child_id(1));
+            assert_eq!(selection.activated, Some((2, 1, Some(1))));
+        }
+    }
+}
+
+#[test]
+fn animated_back_preview_can_be_cancelled_before_selection_and_window_fade() {
+    let mut s = Scene::new();
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    s.window = true;
+    s.expand();
+    let child = s.child_id(2);
+    let original = s.ctx.read_response(child).unwrap().interact_rect;
+    assert!(original.is_positive());
+    s.back = 0.8;
+    let preview = s.frame(vec![]);
+    assert!(preview.expanded && preview.activated.is_none());
+    assert_eq!(preview.submenu, Some(PARENT));
+    // egui swaps previous and current passes before Context::run returns.
+    // Read from a second pass at the same preview fraction.
+    s.frame(vec![]);
+    let clipped = s.ctx.read_response(child).unwrap().interact_rect;
+    assert!(!clipped.is_positive() || clipped.height() < original.height());
+    s.back = 0.;
+    s.frame(vec![]);
+    s.settle();
+    let restored = s.ctx.read_response(child).unwrap().interact_rect;
+    assert_eq!(restored, original);
+    let selected = s.click_row(child);
+    assert_eq!(selected.activated, Some((2, 1, Some(2))));
+    assert!(!selected.expanded);
+    assert!(take_window_popup(&s.ctx), "retain the fading window");
+    s.settle();
+    assert!(!take_window_popup(&s.ctx));
+}
+
+#[test]
+fn arrow_left_returns_focus_to_the_trigger_and_down_skips_disabled_children() {
+    let mut s = Scene::new();
+    s.expand();
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(1)));
+    s.key(Key::ArrowUp);
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(2)));
+    s.key(Key::ArrowDown);
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(1)));
+    let parent = s.key(Key::ArrowLeft);
+    assert_eq!(parent.submenu, None);
+    assert!(parent.expanded);
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+}
+
+#[test]
+fn a_closed_menu_reopens_on_the_next_press_without_the_previous_submenu() {
+    let mut s = Scene::new();
+    s.expand();
+    let choice = s.click_row(s.child_id(2));
+    assert_eq!(choice.activated, Some((2, 1, Some(2))));
+    let opened = s.click(choice.response.rect.center());
+    assert!(opened.expanded);
+    assert_eq!(opened.activated, None);
+    assert_eq!(opened.submenu, None);
+    s.settle();
+    let selected = s.click_row(s.id.with(LEAF));
+    assert_eq!(selected.activated, Some((2, 2, None)));
+    assert!(!selected.expanded);
+}
+
+// Each key goes down and up in a single RawInput. Do not insert an idle
+// pass after moving focus: egui changes its focus filter on a later pass.
+fn alternate_arrows(s: &mut Scene, ids: [Id; 2], submenu: Option<Index>) {
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(ids[0]));
+    for (i, key) in [
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::ArrowUp,
+        Key::ArrowDown,
+        Key::ArrowDown,
+        Key::ArrowUp,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hit = s.fast_key(key);
+        assert_eq!(hit.activated, None);
+        assert_eq!(hit.submenu, submenu);
+        assert!(hit.expanded);
+        assert_eq!(
+            s.ctx.memory(|m| m.focused()),
+            Some(ids[(i + 1) % 2]),
+            "frame {i}, {key:?}"
+        );
+    }
+}
+
+#[test]
+fn primary_focus_moves_once_per_frame_when_arrow_direction_reverses() {
+    let mut s = Scene::new();
+    s.open();
+    let ids = [s.id.with(PARENT), s.id.with(LEAF)];
+    alternate_arrows(&mut s, ids, None);
+}
+
+#[test]
+fn submenu_focus_moves_once_per_frame_when_arrow_direction_reverses() {
+    let mut s = Scene::new();
+    s.expand();
+    let ids = [s.child_id(1), s.child_id(2)];
+    alternate_arrows(&mut s, ids, Some(PARENT));
+}
+
+#[test]
+fn escape_releases_the_closing_submenu_to_the_first_primary_click() {
+    let mut s = Scene::new();
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    s.expand();
+    let point = s.ctx.read_response(s.id.with(LEAF)).unwrap().rect.center();
+    let escaped = s.fast_key(Key::Escape);
+    assert!(escaped.expanded && escaped.submenu.is_none());
+    let selected = s.click(point);
+    assert_eq!(selected.activated, Some((2, 2, None)));
+    assert!(!selected.expanded);
+}
+
+#[test]
+fn escape_releases_the_closing_submenu_to_the_first_primary_keystroke() {
+    let mut s = Scene::new();
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    s.expand();
+    let escaped = s.fast_key(Key::Escape);
+    assert!(escaped.expanded && escaped.submenu.is_none());
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+    let moved = s.fast_key(Key::ArrowDown);
+    assert!(moved.expanded && moved.submenu.is_none());
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(LEAF)));
+    let selected = s.fast_key(Key::Enter);
+    assert_eq!(selected.activated, Some((2, 2, None)));
+    assert!(!selected.expanded);
+}
+
+#[test]
+fn the_next_click_reaches_a_button_behind_the_fading_menu() {
+    for (close_by_keyboard, animation_time) in [(true, 0.2), (false, 0.), (false, 0.2)] {
+        let mut s = Scene::new();
+        s.ctx
+            .style_mut(|style| style.animation_time = animation_time);
+        let row = if close_by_keyboard {
+            s.open();
+            s.id.with(LEAF)
+        } else {
+            s.expand();
+            s.child_id(2)
+        };
+        let rect = s.ctx.read_response(row).unwrap().interact_rect;
+        assert!(rect.is_positive());
+        s.behind = Some(rect);
+        s.frame(vec![]);
+        let closed = if close_by_keyboard {
+            s.fast_key(Key::Escape)
+        } else {
+            s.click(rect.center())
+        };
+        assert!(!closed.expanded);
+        assert_eq!(s.behind_clicks, 0);
+        let next = s.click(rect.center());
+        assert!(next.activated.is_none() && !next.expanded);
+        assert_eq!(
+            s.behind_clicks, 1,
+            "close_by_keyboard={close_by_keyboard}, animation_time={animation_time}"
+        );
+    }
+}

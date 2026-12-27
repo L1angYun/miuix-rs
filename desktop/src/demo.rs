@@ -92,7 +92,11 @@ impl Demo {
     ) {
         let s = &mut self.settings;
         let controller = s.controller(s.dark);
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && s.sub != 0 {
+        if ctx.input(|i| i.key_pressed(Key::Escape))
+            && s.sub != 0
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+        {
             s.sub = 0;
         }
         let screen = ctx.available_rect();

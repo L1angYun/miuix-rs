@@ -48,7 +48,7 @@ fn fade(t: f32) -> f32 {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Motion {
+pub(crate) struct Motion {
     pub open: bool,
     last: f64,
     changed: f64,
@@ -56,6 +56,7 @@ pub(super) struct Motion {
     opacity: Vec2,
     reveal: Spring,
     back: Spring,
+    resetting: bool,
 }
 
 impl Motion {
@@ -63,12 +64,17 @@ impl Motion {
         let mut dt = (now - self.last).clamp(0., 1.) as f32;
         self.last = now;
         if self.open != open {
+            if open {
+                self.back = Spring::default();
+                self.resetting = false;
+            }
             self.open = open;
             self.changed = now;
             self.from = self.opacity;
             dt = 0.;
         }
         let goal = f32::from(open);
+        self.resetting = open && back == 0. && animate;
         if !animate {
             self.opacity = Vec2::splat(goal);
             self.reveal = Spring { x: goal, v: 0. };
@@ -98,7 +104,7 @@ impl Motion {
             || self.opacity != Vec2::splat(1.)
             || self.reveal.x != 1.
             || self.reveal.v != 0.
-            || self.back.v != 0.
+            || (self.resetting && (self.back.x != 0. || self.back.v != 0.))
     }
 
     pub fn values(&self) -> (f32, f32, f32) {

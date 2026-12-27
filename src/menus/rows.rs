@@ -1,0 +1,492 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Dropdown.kt, DropdownEntriesContent.kt, CascadingMorphContent.kt
+// and MorphHeaderRow.kt in compose-miuix-ui (Apache-2.0).
+
+use super::{DropdownItem, Row, navigate};
+use crate::{Colors, Symbol, geometry::fill_squircle, typography::TextStyle};
+use egui::{
+    Color32, CursorIcon, Galley, Id, Key, Modifiers, Painter, Rect, Response, Sense, Shape, Stroke,
+    Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
+    emath::{GuiRounding, Rot2},
+    pos2, vec2,
+};
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
+
+type Index = (usize, usize);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Popup,
+    Dialog,
+    Primary,
+    Header,
+    Children,
+}
+
+impl Mode {
+    fn list(dialog: bool) -> Self {
+        if dialog { Self::Dialog } else { Self::Popup }
+    }
+
+    fn chevron(self, item: DropdownItem<'_>) -> bool {
+        self == Self::Header || (self == Self::Primary && !item.children.is_empty())
+    }
+}
+
+const TITLE: TextStyle = TextStyle::new(16.);
+const SUMMARY: TextStyle = TextStyle::new(14.);
+
+fn leading(item: DropdownItem<'_>, ppp: f32) -> f32 {
+    let size = if item.swatch.is_some() {
+        24.0_f32
+    } else if item.icon.is_some() {
+        26.0_f32
+    } else {
+        return 0.;
+    };
+    size.round_to_pixels(ppp) + 12.0_f32.round_to_pixels(ppp)
+}
+
+fn trailing(ppp: f32) -> f32 {
+    12.0_f32.round_to_pixels(ppp) + 16.0_f32.round_to_pixels(ppp)
+}
+
+pub(super) fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
+    let ppp = ui.pixels_per_point();
+    let intrinsic = |style: TextStyle, text: &str| {
+        let galley = style.layout_galley(ui, text, Color32::PLACEHOLDER, f32::INFINITY);
+        (galley.size().x * ppp).ceil() / ppp
+    };
+    let edges = 2. * 20.0_f32.round_to_pixels(ppp) + trailing(ppp);
+    rows.iter()
+        .map(|row| {
+            let item = row.item;
+            let title = intrinsic(TITLE, item.text);
+            let summary = item.summary.map_or(0., |text| intrinsic(SUMMARY, text));
+            let inner = title.max(summary) + leading(item, ppp);
+            edges + inner.min(216.0_f32.round_to_pixels(ppp))
+        })
+        .fold(200.0_f32.round_to_pixels(ppp), f32::max)
+}
+
+pub(super) fn divider_height(ui: &Ui) -> f32 {
+    let ppp = ui.pixels_per_point();
+    2. * 4.0_f32.round_to_pixels(ppp) + 1.5_f32.round_to_pixels(ppp)
+}
+
+pub(super) fn draw_divider(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.y = 0.;
+    let width = ui.available_width().max(0.);
+    let inset = 20.0_f32.round_to_pixels(ui.pixels_per_point());
+    let (_, rect) = ui.allocate_space(vec2(width, divider_height(ui)));
+    if width > 2. * inset && ui.is_rect_visible(rect) {
+        ui.painter().hline(
+            rect.left() + inset..=rect.right() - inset,
+            rect.center().y,
+            Stroke::new(1.5_f32, Colors::of(ui).divider_line),
+        );
+    }
+}
+
+struct Layout {
+    title: Arc<Galley>,
+    summary: Option<Arc<Galley>>,
+    text_height: f32,
+    text_width: f32,
+    pad: f32,
+    top: f32,
+    body: f32,
+    height: f32,
+}
+
+impl Layout {
+    fn measure(
+        ui: &Ui,
+        item: DropdownItem<'_>,
+        width: f32,
+        mode: Mode,
+        first: bool,
+        last: bool,
+    ) -> Self {
+        let ppp = ui.pixels_per_point();
+        let dp = |size: f32| size.round_to_pixels(ppp);
+        // Dialog::show supplies the first 24 points of the 28-point inset.
+        let pad = if mode == Mode::Dialog {
+            dp(28.) - dp(24.)
+        } else {
+            dp(20.)
+        };
+        let mut inner = width - 2. * pad - trailing(ppp);
+        if mode != Mode::Dialog {
+            inner = inner.min(dp(216.));
+        }
+        let text_width = (inner - leading(item, ppp)).max(1. / ppp);
+        let title = TITLE.layout_galley(ui, item.text, Color32::PLACEHOLDER, text_width);
+        let summary = item
+            .summary
+            .map(|text| SUMMARY.layout_galley(ui, text, Color32::PLACEHOLDER, text_width));
+        let text_height = dp(title.size().y) + summary.as_ref().map_or(0., |g| dp(g.size().y));
+        // An unselected leaf reserves the same space as a checked leaf.
+        let mut body = text_height.max(dp(if mode.chevron(item) { 32. } else { 16. }));
+        if item.icon.is_some() || item.swatch.is_some() {
+            body = body.max(dp(26.));
+        }
+        let mut top = dp(if first && !matches!(mode, Mode::Dialog | Mode::Children) {
+            20.
+        } else {
+            12.
+        });
+        let bottom = dp(if last && !matches!(mode, Mode::Dialog | Mode::Header) {
+            20.
+        } else {
+            12.
+        });
+        let mut height = top + body + bottom;
+        if mode == Mode::Dialog {
+            height = height.max(dp(56.));
+            top = dp((height - body) * 0.5);
+        }
+        Self {
+            title,
+            summary,
+            text_height,
+            text_width,
+            pad,
+            top,
+            body,
+            height,
+        }
+    }
+}
+
+fn group_start(rows: &[Row<'_>], i: usize) -> bool {
+    i > 0 && rows[i - 1].index.0 != rows[i].index.0
+}
+
+fn measure_rows(ui: &Ui, rows: &[Row<'_>], width: f32, mode: Mode) -> f32 {
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let separator = if group_start(rows, i) {
+                divider_height(ui)
+            } else {
+                0.
+            };
+            let layout = Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len());
+            separator + layout.height
+        })
+        .sum()
+}
+
+pub(super) fn rows_height(ui: &Ui, rows: &[Row<'_>], width: f32, dialog: bool) -> f32 {
+    measure_rows(ui, rows, width, Mode::list(dialog))
+}
+
+pub(super) fn primary_height(ui: &Ui, rows: &[Row<'_>], width: f32) -> f32 {
+    measure_rows(ui, rows, width, Mode::Primary)
+}
+
+pub(super) fn children_height(ui: &Ui, rows: &[Row<'_>], width: f32) -> f32 {
+    measure_rows(ui, rows, width, Mode::Children)
+}
+
+pub(super) fn header_height(ui: &Ui, row: Row<'_>, width: f32) -> f32 {
+    Layout::measure(ui, row.item, width, Mode::Header, true, false).height
+}
+
+#[derive(Clone, Copy)]
+struct Ink {
+    title: Color32,
+    summary: Color32,
+    background: Color32,
+}
+
+impl Ink {
+    fn new(colors: &Colors, item: DropdownItem<'_>, mode: Mode, enabled: bool) -> Self {
+        // The cloned header is a back button and always uses the regular palette.
+        let selected = item.selected && mode != Mode::Header;
+        let dialog = mode == Mode::Dialog;
+        let title = if !enabled {
+            colors.disabled_on_secondary_variant
+        } else if !selected {
+            colors.on_surface_container
+        } else if dialog {
+            colors.on_tertiary_container
+        } else {
+            colors.primary
+        };
+        Self {
+            title,
+            summary: if selected || !enabled {
+                title
+            } else {
+                colors.on_surface_variant_summary
+            },
+            // Regular popup rows share the surface painted by their rounded host.
+            background: if selected && dialog {
+                colors.tertiary_container
+            } else {
+                Color32::TRANSPARENT
+            },
+        }
+    }
+}
+
+// Keep the actual variable symbol, rotating just its image mesh. The primary
+// trigger stays static while the cloned header turns toward the top edge.
+fn chevron(painter: &Painter, rect: Rect, tint: Color32, rtl: bool, arrow: f32) {
+    let layer = painter.layer_id();
+    let angle = if rtl { 2. + arrow } else { -arrow } * std::f32::consts::FRAC_PI_2;
+    if angle == 0. {
+        Symbol::Next.paint(painter, rect, tint);
+        return;
+    }
+    let index = painter.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    Symbol::Next.paint(painter, rect, tint);
+    painter.ctx().graphics_mut(|g| {
+        g.entry(layer).mutate_shape(index, |command| {
+            if let Shape::Mesh(mesh) = &mut command.shape {
+                Arc::make_mut(mesh).rotate(Rot2::from_angle(angle), rect.center());
+            }
+        });
+    });
+}
+
+impl Layout {
+    fn paint(self, ui: &Ui, rect: Rect, item: DropdownItem<'_>, mode: Mode, ink: Ink, arrow: f32) {
+        let painter = ui.painter_at(rect);
+        let ppp = ui.pixels_per_point();
+        let dp = |size: f32| size.round_to_pixels(ppp);
+        let rtl = super::menu_rtl(ui);
+        let from_start = |dx: f32| {
+            if rtl {
+                rect.right() - dx
+            } else {
+                rect.left() + dx
+            }
+        };
+        let y = rect.top() + self.top + self.body * 0.5;
+        let leading_box = |side: f32| {
+            Rect::from_center_size(
+                pos2(from_start(self.pad + side * 0.5), y),
+                Vec2::splat(side),
+            )
+        };
+        if let Some(color) = item.swatch {
+            fill_squircle(&painter, leading_box(dp(24.)), 6., color);
+        } else if let Some(icon) = item.icon {
+            icon.paint(&painter, leading_box(dp(26.)), ink.title);
+        }
+        let x = from_start(self.pad + leading(item, ppp));
+        let start_y = y - self.text_height * 0.5;
+        let label_rect = Rect::from_min_size(
+            pos2(if rtl { x - self.text_width } else { x }, rect.top()),
+            vec2(self.text_width, rect.height()),
+        );
+        let text = painter.with_clip_rect(label_rect);
+        let draw = |style: TextStyle, galley: Arc<Galley>, y: f32, color| {
+            let origin = pos2(if rtl { x - galley.size().x } else { x }, y);
+            text.galley(origin + style.galley_offset(ui, &galley), galley, color);
+        };
+        let summary_y = start_y + dp(self.title.size().y);
+        draw(TITLE, self.title, start_y, ink.title);
+        if let Some(summary) = self.summary {
+            draw(SUMMARY, summary, summary_y, ink.summary);
+        }
+        let size = dp(16.);
+        let center = pos2(from_start(rect.width() - self.pad - size * 0.5), y);
+        if mode.chevron(item) {
+            let bounds = Rect::from_center_size(center, vec2(size, dp(32.)));
+            chevron(&painter, bounds, ink.summary, rtl, arrow);
+        } else if item.selected {
+            let check = Rect::from_center_size(center, Vec2::splat(size));
+            Symbol::Ok.paint_weighted(&painter, check, ink.title, 700.);
+        }
+    }
+}
+
+// Keyboard navigation receives a highlight. The initial focus used for
+// arrow-key routing should not paint an extra selected row after a tap.
+fn keyboard_focus(ui: &Ui) -> bool {
+    ui.data(|d| d.get_temp::<bool>(Id::new("miuix.menu.keyboard")))
+        .unwrap_or(false)
+}
+
+fn show_row(
+    ui: &mut Ui,
+    id: Id,
+    item: DropdownItem<'_>,
+    mode: Mode,
+    layout: Layout,
+    arrow: f32,
+) -> Response {
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), layout.height));
+    let header = mode == Mode::Header;
+    let response = if header || item.enabled {
+        ui.interact(rect, id, Sense::click())
+    } else {
+        ui.new_child(UiBuilder::new().max_rect(rect).disabled())
+            .interact(rect, id, Sense::click())
+    };
+    response.widget_info(|| {
+        let role = if mode.chevron(item) {
+            WidgetType::Button
+        } else {
+            WidgetType::RadioButton
+        };
+        let mut info =
+            WidgetInfo::selected(role, response.enabled(), header || item.selected, item.text);
+        if let Some(summary) = item.summary {
+            info.label = Some(format!("{}, {summary}", item.text));
+        }
+        info
+    });
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    if ui.is_rect_visible(rect) {
+        let colors = Colors::of(ui);
+        let ink = Ink::new(&colors, item, mode, item.enabled || header);
+        if ink.background != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, 0., ink.background);
+        }
+        if response.enabled()
+            && (response.hovered()
+                || (response.has_focus() && keyboard_focus(ui))
+                || response.is_pointer_button_down_on())
+        {
+            let alpha = if response.is_pointer_button_down_on() {
+                26
+            } else {
+                14
+            };
+            let color = if colors.dark {
+                Color32::from_white_alpha(alpha)
+            } else {
+                Color32::from_black_alpha(alpha)
+            };
+            fill_squircle(ui.painter(), rect.shrink2(vec2(4., 0.)), 12., color);
+        }
+        layout.paint(ui, rect, item, mode, ink, arrow);
+    }
+    if response.enabled() {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn draw_list(ui: &mut Ui, id: Id, rows: &[Row<'_>], mode: Mode) -> Option<Index> {
+    ui.spacing_mut().item_spacing.y = 0.;
+    let width = ui.available_width();
+    let mut activated = None;
+    let modality = ui.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::Key { pressed: true, .. } => Some(true),
+            egui::Event::PointerButton { .. } | egui::Event::PointerMoved(_) => Some(false),
+            _ => None,
+        })
+    });
+    if let Some(keyboard) = modality {
+        ui.data_mut(|d| d.insert_temp(Id::new("miuix.menu.keyboard"), keyboard));
+    }
+    if let Some((pass, target)) =
+        ui.data_mut(|d| d.remove_temp::<(u64, Index)>(id.with("arrow-target")))
+        && pass.wrapping_add(1) == ui.ctx().cumulative_pass_nr()
+        && rows.iter().any(|r| r.item.enabled && r.index == target)
+        && ui.is_enabled()
+    {
+        ui.memory_mut(|m| m.request_focus(id.with(target)));
+    }
+    for (i, row) in rows.iter().enumerate() {
+        if group_start(rows, i) {
+            draw_divider(ui);
+        }
+        let layout = Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len());
+        let hit = show_row(ui, id.with(row.index), row.item, mode, layout, 0.);
+        if !hit.enabled() {
+            continue;
+        }
+        if hit.clicked() {
+            activated = Some(row.index);
+        }
+        if hit.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    hit.id,
+                    egui::EventFilter {
+                        vertical_arrows: true,
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+            navigate(ui, id, rows, i);
+            if mode.chevron(row.item) {
+                let forward = if super::menu_rtl(ui) {
+                    Key::ArrowLeft
+                } else {
+                    Key::ArrowRight
+                };
+                if ui.input_mut(|input| input.consume_key(Modifiers::NONE, forward)) {
+                    activated = Some(row.index);
+                }
+            }
+        }
+    }
+    activated
+}
+
+pub(super) fn draw_rows(ui: &mut Ui, id: Id, rows: &[Row<'_>], dialog: bool) -> Option<Index> {
+    draw_list(ui, id, rows, Mode::list(dialog))
+}
+
+pub(super) fn draw_primary(
+    ui: &mut Ui,
+    id: Id,
+    rows: &[Row<'_>],
+    _open: Option<Index>,
+    _arrow: f32,
+) -> Option<Index> {
+    // DropdownImpl keeps the original chevron static throughout the morph.
+    draw_list(ui, id, rows, Mode::Primary)
+}
+
+pub(super) fn draw_children(ui: &mut Ui, id: Id, rows: &[Row<'_>]) -> Option<Index> {
+    draw_list(ui, id, rows, Mode::Children)
+}
+
+pub(super) fn draw_header(
+    ui: &mut Ui,
+    id: Id,
+    row: Row<'_>,
+    progress: f32,
+    arrow: f32,
+    anchor_height: f32,
+    anchor_padding: f32,
+) -> Response {
+    ui.spacing_mut().item_spacing.y = 0.;
+    let mut layout = Layout::measure(
+        ui,
+        row.item,
+        ui.available_width(),
+        Mode::Header,
+        true,
+        false,
+    );
+    let ppp = ui.pixels_per_point();
+    // MorphHeaderRow interpolates in integer pixels and truncates each frame.
+    let morph = |from: f32, to: f32| {
+        let px = egui::lerp((from * ppp).round()..=(to * ppp).round(), progress);
+        px.trunc().max(0.) / ppp
+    };
+    layout.top = morph(anchor_padding, layout.top);
+    if anchor_height > 0. {
+        layout.height = morph(anchor_height, layout.height);
+    }
+    show_row(ui, id, row.item, Mode::Header, layout, arrow)
+}

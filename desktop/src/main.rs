@@ -54,6 +54,11 @@ impl SnapshotViewport {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--menu-snapshots") {
+        return routes::menu_snapshots::capture(Path::new(
+            args.get(1).ok_or("Missing snapshot directory")?,
+        ));
+    }
     if args.first().is_some_and(|a| a == "--transition-snapshots") {
         return routes::snapshots::capture(Path::new(
             args.get(1).ok_or("Missing snapshot directory")?,

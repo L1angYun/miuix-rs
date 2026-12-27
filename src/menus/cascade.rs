@@ -1,0 +1,556 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from CascadingListPopupLayout.kt and CascadingMorphContent.kt.
+
+use super::{
+    CascadingDropdownResponse, Items, MenuLayout, MenuPlacement, Row, focus_start, morph::Morph,
+    popup_activation, request_window, rows::*,
+};
+use crate::{
+    Colors,
+    list_popup::{Motion, paint_thumb},
+    nav::{NavFilter, NavSourceShape},
+};
+use egui::{
+    Area, Color32, Context, Id, Key, LayerId, Modifiers, Order, Popup, Rect, Response, ScrollArea,
+    Sense, Shape, Ui, UiBuilder, Vec2, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx,
+    scroll_area::ScrollBarVisibility, vec2,
+};
+use std::sync::Arc;
+
+type Index = (usize, usize);
+type Activation = (usize, usize, Option<usize>);
+
+/// Supply the host's offscreen compositor to clip text and backgrounds together.
+pub fn set_popup_filter(ctx: &Context, filter: NavFilter) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("miuix.popup.filter"), filter));
+}
+pub(crate) fn popup_filter(ctx: &Context) -> Option<NavFilter> {
+    ctx.data(|d| d.get_temp(Id::new("miuix.popup.filter")))
+}
+#[derive(Default, Clone)]
+struct State {
+    motion: Motion,
+    morph: Morph,
+    open: Option<Index>,
+    displayed: Option<Index>,
+    focus_pending: bool,
+    anchor: Option<Rect>,
+    back_on_child: Option<bool>,
+    primary: Option<Panel>,
+    child: Option<Panel>,
+    child_geometry: Option<(super::CascadingMenuLayout, bool, bool)>,
+}
+#[derive(Clone)]
+struct Panel {
+    layout: MenuLayout,
+    rect: Rect,
+    radius: [f32; 4],
+    fill: Color32,
+    content: Arc<[ClippedShape]>,
+}
+
+impl Panel {
+    fn capture(
+        ui: &Ui,
+        start: ShapeIdx,
+        layout: MenuLayout,
+        rect: Rect,
+        radius: [f32; 4],
+        fill: Color32,
+    ) -> Self {
+        let content = ui.ctx().graphics_mut(|g| {
+            let list = g.entry(ui.layer_id());
+            let mut commands = Vec::new();
+            for i in start.0..list.next_idx().0 {
+                list.mutate_shape(ShapeIdx(i), |entry| {
+                    let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
+                    if !matches!(shape, Shape::Noop) {
+                        commands.push(ClippedShape {
+                            clip_rect: entry.clip_rect,
+                            shape,
+                        });
+                    }
+                });
+            }
+            commands.into()
+        });
+        Self {
+            layout,
+            rect,
+            radius,
+            fill,
+            content,
+        }
+    }
+
+    fn paint(
+        &self,
+        ctx: &Context,
+        layer: LayerId,
+        progress: f32,
+        alpha: f32,
+        scale: f32,
+        primary_mask: Option<Color32>,
+    ) {
+        if progress <= 0. || alpha <= 0. {
+            return;
+        }
+        let (enter, reveal) = self.layout.reveal(progress);
+        let local = TSTransform::new(self.layout.pivot.to_vec2() * (1. - scale), scale);
+        let transform = enter * local;
+        let rect = (transform * self.rect).intersect(reveal);
+        if !rect.is_positive() {
+            return;
+        }
+        let painter = ctx.layer_painter(layer);
+        let radii = self.radius.map(|v| v * transform.scaling);
+        let path = NavSourceShape::Corners(radii).outline(rect, true);
+        if path.len() < 3 {
+            return;
+        }
+        if primary_mask.is_some() {
+            let px = |v: f32| (v * transform.scaling).round() as u8;
+            painter.add(
+                egui::epaint::Shadow {
+                    blur: px(24.),
+                    offset: [0, px(6.) as i8],
+                    color: Color32::from_black_alpha((46. * alpha) as u8),
+                    ..Default::default()
+                }
+                .as_shape(rect, px(16.)),
+            );
+        }
+        let filter = popup_filter(ctx);
+        let mut painter = painter.with_clip_rect(rect);
+        let start = painter.add(Shape::Noop);
+        if filter.is_none() {
+            painter.set_opacity(alpha);
+        }
+        painter.add(Shape::convex_polygon(
+            path.clone(),
+            self.fill,
+            egui::Stroke::NONE,
+        ));
+        for cmd in self.content.iter() {
+            let clip = rect.intersect(transform * cmd.clip_rect);
+            if !clip.is_positive() {
+                continue;
+            }
+            let mut shape = cmd.shape.clone();
+            if transform != TSTransform::IDENTITY {
+                shape.transform(transform);
+            }
+            painter.with_clip_rect(clip).add(shape);
+        }
+        if let Some(mask) = primary_mask
+            && mask.a() > 0
+        {
+            painter.add(Shape::convex_polygon(
+                path.clone(),
+                mask,
+                egui::Stroke::NONE,
+            ));
+        }
+        if let Some(filter) = filter {
+            filter(&painter, start, &path, alpha);
+        }
+    }
+}
+
+/// A measured list may be taller than the animated viewport. Lay out once at
+/// its final width, then clip the recording instead of reflowing the labels.
+fn panel<R>(
+    root: &mut Ui,
+    id: Id,
+    rect: Rect,
+    clip: Rect,
+    rtl: bool,
+    active: bool,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut panel = root.new_child(
+        UiBuilder::new()
+            .max_rect(rect)
+            .id_salt(id)
+            .ui_stack_info(super::direction_info(rtl)),
+    );
+    panel.set_clip_rect(root.clip_rect().intersect(clip));
+    panel.set_width(rect.width());
+    if !active {
+        // Keep the closing panel visible while releasing pointer and keyboard focus.
+        panel.disable();
+        panel.set_opacity(1.);
+    }
+    panel.spacing_mut().item_spacing = Vec2::ZERO;
+    let scroll = ScrollArea::vertical()
+        .id_salt(id)
+        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        .scroll_source(if active {
+            egui::scroll_area::ScrollSource::ALL
+        } else {
+            egui::scroll_area::ScrollSource::NONE
+        })
+        .min_scrolled_height(0.)
+        .max_height(rect.height())
+        .auto_shrink([false, true])
+        .show(&mut panel, |ui| {
+            ui.set_width(rect.width());
+            ui.shrink_clip_rect(clip);
+            content(ui)
+        });
+    paint_thumb(&panel, &scroll, Colors::of(&panel).on_surface, rtl);
+    scroll.inner
+}
+
+fn start(ui: &Ui) -> ShapeIdx {
+    ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx())
+}
+
+impl State {
+    fn collapse(&mut self, ctx: &Context, id: Id) {
+        if let Some(index) = self.open.take() {
+            ctx.memory_mut(|m| m.request_focus(id.with(index)));
+            ctx.request_repaint();
+        }
+    }
+    fn layout(
+        &mut self,
+        ui: &mut Ui,
+        anchor: &Response,
+        placement: MenuPlacement,
+        rtl: bool,
+        rows: &[Row<'_>],
+    ) -> Option<Activation> {
+        let id = Popup::default_response_id(anchor);
+        let fill = Colors::of(ui).surface_container;
+        let (t, arrow) = self.morph.values();
+        let width = menu_width(ui, rows).min(placement.constraints().max.x);
+        let layout = placement.primary(vec2(width, primary_height(ui, rows, width)));
+        let rect = layout.rect;
+        let mut activated = None;
+        let begin = start(ui);
+        if self.focus_pending && ui.is_enabled() && !ui.is_sizing_pass() {
+            focus_start(ui.ctx(), id, rows);
+            self.focus_pending = false;
+        }
+        let selected = panel(
+            ui,
+            id,
+            rect,
+            rect,
+            rtl,
+            ui.is_enabled() && self.open.is_none(),
+            |ui| draw_primary(ui, id, rows, self.open, arrow),
+        );
+        self.primary = Some(Panel::capture(ui, begin, layout, rect, [16.; 4], fill));
+
+        let sub = id.with("children");
+        if self.open.is_none()
+            && let Some(index) = selected
+            && let Some(row) = rows.iter().find(|r| r.index == index && r.item.enabled)
+        {
+            if row.item.children.is_empty() {
+                activated = Some((index.0, index.1, None));
+            } else {
+                self.anchor = ui.ctx().read_response(id.with(index)).map(|r| r.rect);
+                self.open = Some(index);
+                self.displayed = Some(index);
+                let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
+                if children.iter().any(|child| child.item.enabled) {
+                    focus_start(ui.ctx(), sub, &children);
+                } else {
+                    ui.memory_mut(|m| m.request_focus(sub.with("header")));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        if self.open.is_some() {
+            ui.interact(rect, id.with("mask"), Sense::CLICK | Sense::DRAG);
+        }
+        self.child = None;
+        if let Some(pos) = self.displayed
+            && let Some(i) = rows
+                .iter()
+                .position(|r| r.index == pos && !r.item.children.is_empty())
+            && let Some(anchor) = self.anchor
+        {
+            let row = rows[i];
+            let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
+            let width = menu_width(ui, &children)
+                .max(rect.width())
+                .min(placement.constraints().max.x);
+            let height = header_height(ui, row, width)
+                + divider_height(ui)
+                + children_height(ui, &children, width);
+            let data = placement.secondary(rect, anchor, vec2(width, height));
+            let first = i == 0;
+            let last = i + 1 == rows.len();
+            self.child_geometry = Some((data, first, last));
+            let frame = data.morph(t, first, last);
+            let begin = start(ui);
+            let (header, picked) = panel(
+                ui,
+                sub,
+                frame.content,
+                frame.rect,
+                rtl,
+                self.open.is_some(),
+                |ui| {
+                    let header = draw_header(
+                        ui,
+                        sub.with("header"),
+                        row,
+                        t,
+                        arrow,
+                        data.anchor.height(),
+                        if i == 0 { 20. } else { 12. },
+                    );
+                    draw_divider(ui);
+                    (header, draw_children(ui, sub, &children))
+                },
+            );
+            let radius = [
+                frame.top_radius,
+                frame.top_radius,
+                frame.bottom_radius,
+                frame.bottom_radius,
+            ];
+            let union = MenuLayout {
+                rect: data.union,
+                pivot: data.union.min + data.union.size() * layout.pivot_fraction,
+                ..layout
+            };
+            self.child = Some(Panel::capture(ui, begin, union, frame.rect, radius, fill));
+            if self.open.is_some() {
+                if header.clicked() {
+                    self.collapse(ui.ctx(), id);
+                } else if let Some((_, which)) = picked {
+                    activated = Some((pos.0, pos.1, Some(which)));
+                }
+            }
+        }
+        activated
+    }
+}
+
+pub(super) fn present(anchor: &Response) -> bool {
+    let key = Popup::default_response_id(anchor).with("cascade");
+    anchor.ctx.data(|d| d.get_temp::<State>(key).is_some())
+}
+
+pub(super) fn show(
+    ui: &Ui,
+    mut response: Response,
+    rows: &[Row<'_>],
+    collapse: bool,
+    max_height: f32,
+    window: bool,
+    back: f32,
+) -> CascadingDropdownResponse {
+    let ctx = ui.ctx();
+    let id = Popup::default_response_id(&response);
+    let layer = LayerId::new(Order::Foreground, id);
+    let state_key = id.with("cascade");
+    let mut state = ctx
+        .data_mut(|d| d.remove_temp::<State>(state_key))
+        .unwrap_or_default();
+    let rtl = super::menu_rtl(ui);
+    let now = ctx.input(|i| i.time);
+    let animate = ctx.style().animation_time > 0.;
+    let mut activated = None;
+    let child_back = if back > 0. {
+        *state.back_on_child.get_or_insert(state.open.is_some())
+    } else {
+        state.back_on_child = None;
+        false
+    };
+    let morph_back = if child_back { back } else { 0. };
+    if !response.enabled() || rows.is_empty() {
+        Popup::close_id(ctx, id);
+    } else if response.clicked() {
+        Popup::toggle_id(ctx, id);
+        if Popup::is_id_open(ctx, id) {
+            state.focus_pending = true;
+        }
+    } else if Popup::is_id_open(ctx, id) {
+        let has_child = state.open.is_some();
+        let reverse = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
+        let dismiss = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::Escape)
+                || i.consume_key(Modifiers::NONE, Key::BrowserBack)
+                || (has_child && i.consume_key(Modifiers::NONE, reverse))
+        });
+        let click = ctx.input(|i| {
+            i.pointer
+                .any_click()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        });
+        let top = if has_child {
+            &state.child
+        } else {
+            &state.primary
+        };
+        let outside =
+            click.is_some_and(|p| top.as_ref().is_some_and(|panel| !panel.rect.contains(p)));
+        if dismiss || outside {
+            if has_child {
+                state.collapse(ctx, id);
+            } else {
+                Popup::close_id(ctx, id);
+            }
+        } else if collapse {
+            // Release the live hit targets on this pass, before registering
+            // the fading picture. The next tap must reach the underlying UI.
+            if let Some(parent) = state.open {
+                if let Some(row) = rows.iter().find(|r| r.index == parent && r.item.enabled) {
+                    let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
+                    activated = popup_activation(ctx, id.with("children"), &children)
+                        .map(|(_, i)| (parent.0, parent.1, Some(i)));
+                }
+            } else {
+                activated = popup_activation(ctx, id, rows).and_then(|pos| {
+                    rows.iter()
+                        .any(|r| r.index == pos && r.item.children.is_empty())
+                        .then_some((pos.0, pos.1, None))
+                });
+            }
+            if activated.is_some() {
+                Popup::close_id(ctx, id);
+            }
+        }
+    }
+
+    let mut expanded = Popup::is_id_open(ctx, id);
+    if state.displayed.is_some_and(|key| {
+        !rows
+            .iter()
+            .any(|r| r.index == key && r.item.enabled && !r.item.children.is_empty())
+    }) {
+        state.displayed = None;
+        state.open = None;
+        state.child = None;
+        state.morph = Morph::default();
+    }
+    if !expanded {
+        state.open = None;
+    }
+    state
+        .morph
+        .update(now, state.open.is_some(), morph_back, animate);
+    if state.open.is_none() && state.morph.collapsed() {
+        state.anchor = None;
+        state.displayed = None;
+        state.child = None;
+    }
+    let screen = ctx.screen_rect();
+    if expanded {
+        Popup::open_id(ctx, id);
+        let placement = MenuPlacement::from_response(&response)
+            .cascading(true)
+            .max_height(max_height)
+            .rtl(rtl)
+            .constrain_height_to_viewport(window);
+        let before = state.open;
+        let selected = Area::new(id)
+            .order(Order::Foreground)
+            .movable(false)
+            .fixed_pos(screen.min)
+            .constrain(false)
+            .fade_in(false)
+            .default_size(screen.size())
+            .sense(Sense::click())
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.set_clip_rect(screen);
+                super::block_popup_background(ui, id);
+                state.layout(ui, &response, placement, rtl, rows)
+            })
+            .inner;
+        if before != state.open {
+            state
+                .morph
+                .update(now, state.open.is_some(), morph_back, animate);
+        }
+        if let Some(choice) = selected {
+            activated = Some(choice);
+            if collapse {
+                expanded = false;
+                Popup::close_id(ctx, id);
+            }
+        }
+    }
+    // Exit uses the previous drawing only. Even disabled widgets in an
+    // independent foreground Ui can intercept the next tap on the owner.
+    if !expanded
+        && let (Some(child), Some((data, first, last))) = (&mut state.child, state.child_geometry)
+    {
+        let frame = data.morph(state.morph.values().0, first, last);
+        let delta = frame.rect.min - child.rect.min;
+        child.rect = frame.rect;
+        child.radius = [
+            frame.top_radius,
+            frame.top_radius,
+            frame.bottom_radius,
+            frame.bottom_radius,
+        ];
+        if delta != Vec2::ZERO {
+            for cmd in Arc::make_mut(&mut child.content) {
+                cmd.shape.translate(delta);
+                cmd.clip_rect = cmd.clip_rect.translate(delta);
+            }
+        }
+    }
+    if !expanded && state.motion.open {
+        response.request_focus();
+    }
+    let entering_back = if child_back { 0. } else { back };
+    state.motion.update(now, expanded, entering_back, animate);
+    let submenu = state.open.filter(|_| expanded);
+    if !state.motion.finished() {
+        if window {
+            request_window(ctx);
+        }
+        let colors = Colors::of(ui);
+        let (progress, alpha, dim) = state.motion.values();
+        let (fraction, _) = state.morph.values();
+        ctx.layer_painter(layer)
+            .rect_filled(screen, 0., colors.window_dimming.gamma_multiply(dim));
+        if let Some(panel) = &state.primary {
+            let mask = if submenu.is_some() {
+                colors.window_dimming.gamma_multiply(0.5 * fraction)
+            } else {
+                Color32::TRANSPARENT
+            };
+            panel.paint(
+                ctx,
+                layer,
+                progress,
+                alpha,
+                1. - 0.05 * fraction,
+                Some(mask),
+            );
+        }
+        if let Some(panel) = &state.child {
+            panel.paint(ctx, layer, progress, alpha, 1., None);
+        }
+        if state.motion.moving() || state.morph.moving() {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(state_key, state));
+    }
+    if activated.is_some() {
+        response.mark_changed();
+        ctx.request_repaint();
+    }
+    CascadingDropdownResponse {
+        response,
+        expanded,
+        activated,
+        submenu,
+    }
+}
+
+#[cfg(test)]
+mod tests;

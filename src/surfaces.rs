@@ -54,7 +54,10 @@ fn feedback(ui: &Ui, response: &Response) -> Color32 {
         if response.has_focus() {
             target += if dark { 0.12 } else { 0.08 };
         }
-        if response.is_pointer_button_down_on() || response.clicked() {
+        if response.is_pointer_button_down_on()
+            || response.clicked()
+            || crate::list_popup::present(response)
+        {
             target += if dark { 36.0 / 255.0 } else { 20.0 / 255.0 };
         }
     }
@@ -417,6 +420,7 @@ impl<'a> Preference<'a> {
         };
         let bg = ui.painter().add(Shape::Noop);
         let mut truncated = false;
+        let rtl = ui.layout().prefer_right_to_left();
         let builder = UiBuilder::new()
             .sense(sense)
             .layout(Layout::top_down(Align::Min));
@@ -431,7 +435,9 @@ impl<'a> Preference<'a> {
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(end)
-                    .layout(Layout::right_to_left(Align::Center)),
+                    .layout(Layout::right_to_left(Align::Center))
+                    // Packing controls from the right does not change the reading direction.
+                    .ui_stack_info(crate::menus::direction_info(rtl)),
             );
             child.shrink_clip_rect(end);
             let inner = trailing(&mut child);
@@ -662,6 +668,9 @@ impl<'a> Dialog<'a> {
             .show(ctx, |ui| {
                 let p = Palette::of(ui);
                 ui.set_width(width);
+                // Modal starts with Area's default 400 pt height. Give the scroll
+                // container the full viewport budget, including its frame.
+                ui.set_max_height(max_height + 2. * f32::from(margin));
                 let bg = ui.painter().add(Shape::Noop);
                 let body = Frame::NONE.inner_margin(margin).show(ui, |ui| {
                     egui::ScrollArea::vertical()

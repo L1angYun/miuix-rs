@@ -26,7 +26,8 @@ mod motion;
 mod tests;
 
 pub use layout::ListPopupAlign;
-use motion::Motion;
+pub(crate) use layout::pivot;
+pub(crate) use motion::Motion;
 
 use crate::{
     Colors, Palette,
@@ -45,6 +46,11 @@ use egui::{
 };
 use std::sync::Arc;
 
+pub(crate) fn present(anchor: &Response) -> bool {
+    let key = Popup::default_response_id(anchor).with("miuix.list");
+    anchor.ctx.data(|d| d.get_temp::<State>(key).is_some())
+}
+
 /// The overlay host uses the same implementation as [`ListPopup`].
 pub type OverlayListPopup<'a> = ListPopup<'a>;
 
@@ -58,6 +64,8 @@ pub struct ListPopup<'a> {
     margin: Option<Vec2>,
     bounds: Rect,
     dim: bool,
+    window: bool,
+    measured_size: Option<Vec2>,
     min_width: f32,
     max_height: Option<f32>,
     back: f32,
@@ -75,12 +83,26 @@ impl<'a> ListPopup<'a> {
             margin: None,
             bounds: anchor.ctx.screen_rect(),
             dim: true,
+            window: false,
+            measured_size: None,
             min_width: 200.,
             max_height: None,
             back: 0.,
             dismiss: None,
             finished: None,
         }
+    }
+
+    /// Route the current pass to the native dialog surface of a supporting host.
+    /// The same UI can be rendered in a single viewport for offscreen tests.
+    pub fn window(mut self, enabled: bool) -> Self {
+        self.window = enabled;
+        self
+    }
+
+    pub(crate) fn measured_size(mut self, size: Vec2) -> Self {
+        self.measured_size = Some(size);
+        self
     }
 
     /// Optionally bind visibility to application state. Anchor clicks still toggle it.
@@ -256,6 +278,9 @@ impl<'a> ListPopup<'a> {
             }
             return response;
         }
+        if self.window {
+            crate::menus::request_window(ctx);
+        }
         if let Some(picture) = &state.picture {
             picture.paint(ctx, layer, self.bounds, &state.motion, self.dim);
         }
@@ -285,8 +310,21 @@ impl<'a> ListPopup<'a> {
             .unwrap_or(self.bounds.height() - 2. * margin.y)
             .min(self.bounds.height())
             .max(1.);
-        let expected = popup.get_expected_size().unwrap_or(vec2(min, 50.));
-        let size = vec2(expected.x.clamp(min, max), expected.y.min(height));
+        let height = if self.window {
+            height.min((self.bounds.height() - 2. * margin.y).max(1.))
+        } else {
+            height
+        };
+        let expected = self
+            .measured_size
+            .or_else(|| popup.get_expected_size())
+            .unwrap_or(vec2(min, 50.));
+        let size = vec2(expected.x.clamp(min, max), expected.y.max(50.).min(height));
+        let max = if self.measured_size.is_some() {
+            size.x
+        } else {
+            max
+        };
         let pos = self
             .align
             .position(anchor, self.bounds, size, margin, self.rtl);
@@ -395,7 +433,11 @@ impl Picture {
         visible.min.y = egui::lerp(self.pivot.y..=self.area.top(), t);
         visible.max.y = egui::lerp(self.pivot.y..=self.area.bottom(), t);
         visible = transform.mul_rect(visible);
-        painter.set_opacity(alpha);
+        let filter = crate::menus::popup_filter(ctx);
+        let start = painter.add(Shape::Noop);
+        if filter.is_none() {
+            painter.set_opacity(alpha);
+        }
         fill_squircle(&painter, visible, 16. * scale, self.surface);
         for row in self.rows.iter() {
             let clip = visible.intersect(transform.mul_rect(row.clip_rect));
@@ -407,11 +449,17 @@ impl Picture {
                 painter.with_clip_rect(clip).add(shape);
             }
         }
+        if let Some(filter) = filter {
+            let path = crate::nav::NavSourceShape::Corners([16. * scale; 4]).outline(visible, true);
+            if path.len() >= 3 {
+                filter(&painter, start, &path, alpha);
+            }
+        }
     }
 }
 
 // A non-interactive scrollbar with 12 points of track padding at each end.
-fn paint_thumb<R>(
+pub(crate) fn paint_thumb<R>(
     ui: &Ui,
     scroll: &egui::scroll_area::ScrollAreaOutput<R>,
     ink: Color32,
