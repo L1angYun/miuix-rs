@@ -106,7 +106,7 @@ impl Routes {
                 for name in links.iter().copied().filter(visible) {
                     if ui.add(ArrowPreference::new(name)).clicked()
                         && self.nav.current() == Some(&"Home")
-                        && self.display.driver().phase() == NavPhase::Idle
+                        && !self.display.blocks_input()
                     {
                         self.push(ui.ctx(), name);
                     }
@@ -137,10 +137,9 @@ impl Routes {
     /// The entering or leaving page is drawn above it for the entire transition.
     pub fn show(&mut self, ctx: &Context, p: Palette) -> bool {
         let screen = ctx.screen_rect();
+        let previous = self.display.current_id();
         let inner_owns_back = self.nav.current() == Some(&"Nested Navigation Test")
-            && self
-                .display
-                .current_id()
+            && previous
                 .and_then(|id| self.pages.get(&id))
                 .is_some_and(|page| page.inner.back_stack.len() > 1);
         self.display.swipe_enabled = self.swipe_back;
@@ -148,6 +147,16 @@ impl Routes {
             .update(ctx, &mut self.nav, screen, !inner_owns_back);
         self.pages.retain(|id, _| self.display.contains(*id));
 
+        let blocked = self.display.blocks_input();
+        if blocked || (previous.is_some() && previous != self.display.current_id()) {
+            // Release focus from the old owner once. A newly revealed text
+            // field can then keep focus through the rest of the transition.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         let home = self.display.layers().find(|layer| layer.index == 0);
         let translation = home.as_ref().map_or(0.0, |layer| layer.translation);
         ctx.set_transform_layer(
@@ -159,12 +168,22 @@ impl Routes {
             return false;
         }
         let id = Id::new("component-viewport");
-        let layer_id = if home.is_some() {
-            let overlay = LayerId::new(Order::Middle, id);
+        let overlay = LayerId::new(Order::Middle, id);
+        if home.is_some() {
             ctx.move_to_top(overlay);
+        }
+        // Even disabled widgets on a separate egui layer occlude lower
+        // layers during hit testing. Keep the leaving widgets in Home's
+        // layer, then move just their paint commands above the shell.
+        let background = LayerId::background();
+        let saved = home
+            .as_ref()
+            .filter(|layer| layer.interactive)
+            .map(|_| ctx.graphics_mut(|graphics| std::mem::take(graphics.entry(background))));
+        let layer_id = if home.is_some() && saved.is_none() {
             overlay
         } else {
-            LayerId::background()
+            background
         };
         let mut host = Ui::new(
             ctx.clone(),
@@ -172,7 +191,7 @@ impl Routes {
             UiBuilder::new().layer_id(layer_id).max_rect(screen),
         );
         host.spacing_mut().item_spacing = Vec2::ZERO;
-        if moving {
+        if blocked {
             // Suppress global raw touch handlers (including the Home pager)
             // and wheel scrolling while the navigation gesture owns input.
             ctx.input_mut(|i| {
@@ -184,11 +203,6 @@ impl Routes {
                         egui::Event::Touch { .. } | egui::Event::MouseWheel { .. }
                     )
                 });
-            });
-            ctx.memory_mut(|m| {
-                if let Some(id) = m.focused() {
-                    m.surrender_focus(id);
-                }
             });
         }
         if let Some(home) = &home {
@@ -209,8 +223,15 @@ impl Routes {
                 page.show(ui, p, &layer, &mut self.nav);
             });
         }
-        if moving {
+        if blocked {
             self.display.shield(&mut host, screen);
+        }
+        drop(host);
+        if let Some(saved) = saved {
+            ctx.graphics_mut(|graphics| {
+                let leaving = std::mem::replace(graphics.entry(background), saved);
+                *graphics.entry(overlay) = leaving;
+            });
         }
         home.is_none()
     }
@@ -415,8 +436,14 @@ mod tests {
         }
     }
 
-    fn draw(ctx: &Context, routes: &mut Routes, time: f64, events: Vec<Event>) -> bool {
+    fn draw_with_hit(
+        ctx: &Context,
+        routes: &mut Routes,
+        time: f64,
+        events: Vec<Event>,
+    ) -> (bool, bool) {
         let mut root = false;
+        let mut clicked = false;
         let _ = ctx.run(
             egui::RawInput {
                 time: Some(time),
@@ -429,41 +456,85 @@ mod tests {
                 if root {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let hit = ui.interact(ui.max_rect(), Id::new("root-hit"), Sense::click());
-                        assert!(!hit.clicked(), "a press leaked through the moving page");
+                        clicked |= hit.clicked();
+                        if hit.clicked() {
+                            hit.request_focus();
+                        }
                     });
                 }
             },
         );
+        (root, clicked)
+    }
+
+    fn draw(ctx: &Context, routes: &mut Routes, time: f64, events: Vec<Event>) -> bool {
+        let (root, clicked) = draw_with_hit(ctx, routes, time, events);
+        assert!(!clicked, "a press leaked through the moving page");
         root
     }
 
+    fn click() -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::PointerButton {
+                pos: pos2(210.0, 300.0),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+            .into()
+    }
+
     #[test]
-    fn home_is_drawn_under_transitions_without_accepting_input() {
+    fn home_gets_input_and_keeps_focus_while_the_leaving_page_is_visible() {
         let ctx = Context::default();
         let mut routes = Routes::default();
         assert!(draw(&ctx, &mut routes, 0.0, vec![]));
         routes.open("Navigation test").unwrap();
         draw(&ctx, &mut routes, 0.1, vec![]);
-        assert!(draw(&ctx, &mut routes, 0.2, vec![]));
+        assert!(draw(&ctx, &mut routes, 0.2, click()));
         assert!(!draw(&ctx, &mut routes, 0.7, vec![]));
         let id = routes.display.current_id().unwrap();
         draw(&ctx, &mut routes, 0.8, vec![escape()]);
         assert_eq!(routes.nav.current(), Some(&"Home"));
-        assert!(draw(&ctx, &mut routes, 0.9, vec![]));
+        assert!(draw(&ctx, &mut routes, 0.88, vec![]));
         assert!(routes.pages.contains_key(&id));
-        let click = [true, false].map(|pressed| Event::PointerButton {
-            pos: pos2(60.0, 300.0),
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-        assert!(draw(&ctx, &mut routes, 1.0, click.into()));
+        // The center is still inside both pages. The leaving page must
+        // remain visually in front while Home receives the press.
+        let layer = routes.display.layers().last().unwrap();
+        assert!(layer.removing && layer.translation < 0.5);
+        assert_eq!(
+            draw_with_hit(&ctx, &mut routes, 0.89, click()),
+            (true, true)
+        );
+        assert!(draw(&ctx, &mut routes, 1.0, vec![]));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(Id::new("root-hit")));
         assert!(draw(&ctx, &mut routes, 1.4, vec![]));
         assert!(!routes.pages.contains_key(&id));
         assert!(
             ctx.layer_transform_to_global(LayerId::background())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn revealed_inner_stack_can_handle_back_before_the_outer_pop_finishes() {
+        let ctx = Context::default();
+        let mut routes = Routes::default();
+        routes.open("Nested Navigation Test").unwrap();
+        draw(&ctx, &mut routes, 0.0, vec![]);
+        let page = routes.display.current_id().unwrap();
+        routes.pages.get_mut(&page).unwrap().inner.push(2);
+        draw(&ctx, &mut routes, 0.1, vec![]);
+        draw(&ctx, &mut routes, 0.7, vec![]);
+        routes.open("Navigation test").unwrap();
+        draw(&ctx, &mut routes, 0.8, vec![]);
+        draw(&ctx, &mut routes, 1.4, vec![]);
+        draw(&ctx, &mut routes, 1.5, vec![escape()]);
+        assert_eq!(routes.display.current_id(), Some(page));
+        draw(&ctx, &mut routes, 1.58, vec![escape()]);
+        assert_eq!(routes.display.driver().phase(), NavPhase::Programmatic);
+        assert_eq!(routes.display.current_id(), Some(page));
+        assert_eq!(routes.pages[&page].inner.current(), Some(&1));
     }
 
     #[test]

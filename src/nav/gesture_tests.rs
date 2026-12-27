@@ -44,6 +44,118 @@ fn button(x: f32, pressed: bool) -> Event {
     }
 }
 
+fn assert_cancel_stays_paused(mut h: Host) {
+    assert_eq!(h.display.driver().phase(), NavPhase::Cancel);
+    assert!(h.display.driver().depth() < 0.5);
+    let start = h.ctx.input(|input| input.time);
+    for frame in 0..=60 {
+        if h.display.driver().phase() == NavPhase::Idle {
+            break;
+        }
+        assert!(h.display.blocks_input());
+        assert!(h.display.layers().all(|l| !l.resumed && !l.interactive));
+        h.frame(start + (frame + 1) as f64 / 60.0, vec![]);
+    }
+    assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    let top = h.display.layers().next().unwrap();
+    assert_eq!(*top.key, 2);
+    assert!(top.resumed && top.interactive);
+}
+
+#[test]
+fn reversing_a_swipe_beyond_halfway_never_resumes_the_covered_entry() {
+    let mut h = Host::new();
+    h.frame(0.0, vec![button(10.0, true)]);
+    h.frame(0.20, vec![Event::PointerMoved(pos2(318.0, 200.0))]);
+    assert_eq!(h.display.driver().progress(), 0.75);
+    assert!(h.display.layers().all(|l| !l.resumed));
+    h.frame(0.22, vec![Event::PointerMoved(pos2(278.0, 200.0))]);
+    h.frame(0.23, vec![button(278.0, false)]);
+    assert_cancel_stays_paused(h);
+}
+
+#[test]
+fn cancelled_predictive_back_stays_paused_through_the_return_spring() {
+    let mut h = Host::new();
+    h.frame(0.0, vec![]);
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    for progress in [0.25, 0.75, 0.45, 0.80] {
+        h.display.predict_back(&h.ctx, progress);
+        assert!(h.display.layers().all(|l| !l.resumed));
+    }
+    assert!(
+        !h.display
+            .end_predictive_back(&h.ctx, &mut h.nav, false, 0.0)
+    );
+    assert_cancel_stays_paused(h);
+}
+
+#[test]
+fn commit_hands_input_to_the_top_and_resumes_it_at_the_midpoint() {
+    let mut h = Host::new();
+    h.frame(0.0, vec![]);
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    h.display.predict_back(&h.ctx, 0.5);
+    assert!(h.display.end_predictive_back(&h.ctx, &mut h.nav, true, 0.0));
+    assert!(!h.display.blocks_input());
+    assert!(h.display.layers().next().unwrap().interactive);
+    assert!(h.display.layers().all(|l| !l.resumed));
+    h.frame(0.048, vec![]);
+    assert_eq!(h.display.driver().phase(), NavPhase::Commit);
+    let layers: Vec<_> = h.display.layers().collect();
+    assert_eq!(layers.len(), 2);
+    assert!(layers[0].resumed && layers[0].interactive);
+    assert!(layers[1].removing && !layers[1].resumed && !layers[1].interactive);
+}
+
+#[test]
+fn blank_leaving_layer_passes_clicks_to_the_new_top() {
+    let mut h = Host::new();
+    let mut frame = |time: f64, events, pop: bool| {
+        if pop {
+            assert!(h.nav.pop());
+        }
+        let mut hits = [false; 2];
+        let _ = h.ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        hits[0] |= ui
+                            .interact(ui.max_rect(), ui.id().with("outside"), egui::Sense::click())
+                            .clicked();
+                        h.display
+                            .show(ui, &mut h.nav, egui::Color32::WHITE, |ui, key, _| {
+                                if *key == 1 {
+                                    hits[1] |= ui
+                                        .interact(
+                                            ui.max_rect(),
+                                            ui.id().with("root"),
+                                            egui::Sense::click(),
+                                        )
+                                        .clicked();
+                                }
+                            });
+                    });
+            },
+        );
+        hits
+    };
+    frame(0.0, vec![], false);
+    let click = || vec![button(200.0, true), button(200.0, false)];
+    assert_eq!(frame(0.1, click(), false), [false, false]);
+    frame(0.9, vec![], true);
+    frame(0.98, vec![], false);
+    assert_eq!(frame(0.99, click(), false), [false, true]);
+}
+
 #[test]
 fn swipe_cancel_reveals_live_root_then_returns_to_the_same_entry() {
     let mut h = Host::new();

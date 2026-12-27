@@ -4,7 +4,7 @@
 
 use super::{NAV_DURATION, settle_sample};
 
-const STIFFNESS: f32 = 146.0;
+const STIFFNESS: f32 = 300.0;
 const VISIBILITY_THRESHOLD: f32 = 0.0025;
 const MAX_PROGRESS: f32 = 0.999;
 
@@ -57,6 +57,12 @@ impl NavDriver {
 
     pub fn phase(&self) -> NavPhase {
         self.phase
+    }
+
+    /// A cancelled gesture keeps both pages paused until the spring returns
+    /// to rest. A committed gesture hands control to the new top immediately.
+    pub fn gesture_dragging(&self) -> bool {
+        matches!(self.phase, NavPhase::Gesture | NavPhase::Cancel)
     }
 
     /// Fractional top index, including a leaving page until it clears the viewport.
@@ -130,6 +136,13 @@ impl NavDriver {
             return;
         }
         self.tween = phase == NavPhase::Programmatic && velocity == 0.0 && distance.abs() >= 0.999;
+        // Select the curve using the live velocity first. Reversing a running
+        // transition still uses the spring, but never drifts away from target.
+        let velocity = if phase == NavPhase::Programmatic && velocity * distance > 0.0 {
+            0.0
+        } else {
+            velocity
+        };
         // Bound only a seed that would take the spring through its endpoint.
         let limit = -STIFFNESS.sqrt() * distance;
         self.seed = if distance > 0.0 {
@@ -142,6 +155,11 @@ impl NavDriver {
 
     pub fn animate_to(&mut self, index: usize, now: f64) {
         self.advance(now);
+        // Reconciliation can see the target of a gesture commit that already
+        // owns the spring. Preserve both its release seed and its phase.
+        if self.target == index as f32 && self.phase != NavPhase::Gesture {
+            return;
+        }
         self.settle(now, NavPhase::Programmatic, index as f32, self.velocity);
     }
 
@@ -196,6 +214,57 @@ mod tests {
         assert!(!nav_back_commit_decision(0.98, -1.0));
         assert!(nav_back_commit_decision(0.5, -0.99));
         assert!(!nav_back_commit_decision(0.49, 0.99));
+    }
+
+    #[test]
+    fn reversing_a_running_push_removes_only_opposing_momentum() {
+        let mut driver = NavDriver::new(0);
+        driver.animate_to(1, 0.0);
+        driver.advance(0.12);
+        let position = driver.depth();
+        let velocity = driver.velocity();
+        assert!(velocity > 0.0);
+        let mut forward = driver;
+        forward.animate_to(2, 0.12);
+        assert_eq!(forward.velocity(), velocity);
+        driver.animate_to(0, 0.12);
+        assert_eq!(driver.depth(), position);
+        assert_eq!(driver.velocity(), 0.0);
+        for frame in 1..=36 {
+            let previous = driver.depth();
+            driver.advance(0.12 + frame as f64 * 0.016);
+            assert!((0.0..=previous).contains(&driver.depth()));
+        }
+        assert_eq!(driver.phase(), NavPhase::Idle);
+        assert_eq!(driver.depth(), 0.0);
+    }
+
+    #[test]
+    fn rapid_retargets_finish_on_the_programmatic_timescale() {
+        let mut driver = NavDriver::new(0);
+        for step in 0..5 {
+            driver.animate_to(1 - step % 2, step as f64 * 0.25);
+        }
+        driver.advance(1.400);
+        assert!(1.0 - driver.depth() <= 0.02);
+        driver.advance(1.560);
+        assert_eq!(driver.phase(), NavPhase::Idle);
+        assert_eq!(driver.depth(), 1.0);
+    }
+
+    #[test]
+    fn duplicate_commit_target_keeps_the_release_spring() {
+        let mut driver = NavDriver::new(1);
+        assert!(driver.begin_back(0.0));
+        driver.predict_back(0.55);
+        driver.release_back(0.2, true, 1.7);
+        let mut uninterrupted = driver;
+        driver.animate_to(0, 0.23);
+        assert_eq!(driver.phase(), NavPhase::Commit);
+        driver.advance(0.31);
+        uninterrupted.advance(0.31);
+        assert_eq!(driver.depth(), uninterrupted.depth());
+        assert_eq!(driver.velocity(), uninterrupted.velocity());
     }
 
     #[test]

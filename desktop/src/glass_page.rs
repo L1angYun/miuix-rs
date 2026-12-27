@@ -6,8 +6,8 @@
 use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
 use egui::{
-    Align2, Color32 as C, FontId, Frame, Margin, Popup, PopupCloseBehavior, Rect, Response,
-    ScrollArea, Sense, TextureId, Ui, UiBuilder, Vec2, emath::RectAlign, pos2, vec2,
+    Align2, Color32 as C, FontId, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui,
+    UiBuilder, Vec2, emath::RectAlign, pos2, vec2,
 };
 use miuix::{
     ArrowPreference, BottomSheet, Card, Divider, GlassActionBar, GlassCard, GlassDialog,
@@ -430,35 +430,12 @@ const LOGS: [&str; 5] = ["Verbose", "Debug", "Info", "Warn", "Error"];
 const ORDER: [&str; 3] = ["Updated", "Created", "Title"];
 impl Finish {
     fn popup(self, anchor: &Response, align: RectAlign, content: impl FnOnce(&mut Ui)) {
-        let id = Popup::default_response_id(anchor);
-        if anchor.clicked() {
-            Popup::toggle_id(&anchor.ctx, id);
-        }
-        if !Popup::is_id_open(&anchor.ctx, id) {
-            return;
-        }
-        let available = anchor.ctx.screen_rect().size();
-        let width = (available.x - 24.).clamp(60., 244.);
-        Popup::from_response(anchor)
-            .open_memory(None)
+        miuix::GlassPopup::new(anchor)
             .align(align)
-            .frame(Frame::NONE)
-            .width(width)
-            .gap(2.)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_width(width);
-                self.surface()
-                    .backdrop_texture(OVERLAY_GLASS)
-                    .padding(8)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        ScrollArea::vertical()
-                            .max_height((available.y - 64.).clamp(36., 380.))
-                            .auto_shrink([false, true])
-                            .show(ui, content);
-                    });
-            });
+            .width(244.)
+            .padding(Margin::same(8))
+            .surface(self.surface().backdrop_texture(OVERLAY_GLASS))
+            .show(content);
     }
 
     fn dropdown(

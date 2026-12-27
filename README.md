@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[模块覆盖、上游版本和逐页对比](docs/PORTING.md)。
+以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[基础 UI 和玻璃组件逐项清单](docs/COVERAGE.md)和[模块差异、上游版本与逐页对比](docs/PORTING.md)。
 
 ## 启动
 

@@ -23,7 +23,11 @@ pub struct NavLayer<'a, K> {
     pub translation: f32,
     pub opacity: f32,
     pub scrim: f32,
+    /// True for the visible logical top when no uncommitted gesture owns it.
     pub interactive: bool,
+    /// True in the lifecycle's resumed depth window. Applications can use
+    /// this to pause work without tying it to input or to the spring tail.
+    pub resumed: bool,
     pub removing: bool,
 }
 
@@ -53,6 +57,14 @@ impl<K> NavLayer<'_, K> {
             page.disable();
             // Blocking an entry must not turn its contents into disabled colors.
             page.set_opacity(ui.opacity());
+        } else {
+            // Register before the children so their own targets win. Blank
+            // areas on a leaving page must never mask the new live top.
+            page.interact(
+                rect,
+                self.id.with("opaque"),
+                Sense::click() - Sense::focusable_noninteractive(),
+            );
         }
         page.multiply_opacity(self.opacity);
         page.painter().rect_filled(rect, 0.0, background);
@@ -139,6 +151,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             let entry = self.entries.get(index)?;
             let d = depth - index as f32;
             let covered = d.max(0.0);
+            let removing = index >= self.live;
+            let dragging = self.driver.gesture_dragging();
             Some(NavLayer {
                 key: &entry.key,
                 id: entry.id,
@@ -146,8 +160,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                 translation: if d <= 0.0 { -d } else { -0.25 * covered },
                 opacity: 1.0 - 0.1 * covered,
                 scrim: if index > first { 0.5 * (1.0 + d) } else { 0.0 },
-                interactive: index + 1 == self.live && self.driver.phase() == NavPhase::Idle,
-                removing: index >= self.live,
+                interactive: index + 1 == self.live && !dragging,
+                resumed: !removing && !dragging && (-0.5..0.5).contains(&d),
+                removing,
             })
         })
     }
@@ -363,9 +378,21 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
     }
 
-    /// Catch pointer presses over both a moving entry and any area it reveals.
+    /// Dragging, springing back, or traversing intermediate pages in a
+    /// multi-step change can leave no visible page ready to receive input.
+    pub fn blocks_input(&self) -> bool {
+        self.live > 0 && !self.layers().any(|layer| layer.interactive)
+    }
+
+    /// Catch presses only while the display has no interactive page.
     pub fn shield(&self, ui: &mut Ui, bounds: Rect) {
-        ui.interact(bounds, self.id.with("shield"), Sense::click_and_drag());
+        if self.blocks_input() {
+            ui.interact(
+                bounds,
+                self.id.with("shield"),
+                Sense::click_and_drag() - Sense::focusable_noninteractive(),
+            );
+        }
     }
 
     /// Fill the remaining finite space. Each entry receives a stable identity.
@@ -382,9 +409,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         for layer in self.layers() {
             layer.show(ui, bounds, background, |ui| content(ui, layer.key, nav));
         }
-        if self.driver.phase() != NavPhase::Idle {
-            self.shield(ui, bounds);
-        }
+        self.shield(ui, bounds);
         if nav.back_stack.len() != self.live
             || nav.current()
                 != self

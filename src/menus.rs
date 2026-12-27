@@ -1,7 +1,8 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from Dropdown.kt, OverlayDropdownMenu.kt, OverlaySpinnerPreference.kt
-// and DropdownEntriesContent.kt in compose-miuix-ui/miuix.
+// Adapted from Dropdown.kt, OverlayDropdownMenu.kt, OverlaySpinnerPreference.kt,
+// DropdownEntriesContent.kt, ListPopupLayout.kt and PopupPointerInput.kt
+// in compose-miuix-ui/miuix.
 
 //! Dropdown actions and spinner preferences with caller-owned selections.
 //!
@@ -254,7 +255,18 @@ impl<'a> DropdownMenu<'a> {
             {
                 ctx.memory_mut(|m| m.request_focus(id.with(start.index)));
             }
+            // egui routes each new press using the previous pass's widget rectangles.
+            // Resolve dismissal before registering any popup widgets. Unlike Compose's
+            // fading popup there is no exit layer to paint here, so neither rows nor
+            // the outside-tap target should survive into the next hit test.
             let mut close = false;
+            if self.dialog.is_none() && !response.clicked() {
+                close = popup_dismissed(ctx, id);
+                if !close && self.collapse {
+                    activated = popup_activation(ctx, id, &rows);
+                    close = activated.is_some();
+                }
+            }
             if let Some(cancel) = self.dialog {
                 let modal = Dialog::new(self.title).id(dialog_id).show(ctx, |ui| {
                     activated = draw_rows(ui, id, &rows, true);
@@ -263,7 +275,7 @@ impl<'a> DropdownMenu<'a> {
                         .clicked()
                 });
                 close = modal.inner || modal.should_close();
-            } else {
+            } else if !close {
                 let available = ctx.screen_rect().size() - vec2(24.0, 24.0);
                 let width = menu_width(ui, &rows).min(available.x.max(1.0));
                 let p = Palette::of(ui);
@@ -284,6 +296,7 @@ impl<'a> DropdownMenu<'a> {
                     .width(width)
                     .frame(frame)
                     .show(|ui| {
+                        block_popup_background(ui, id);
                         ui.set_width(width);
                         activated = ScrollArea::vertical()
                             .max_height(self.height.min(available.y).max(1.0))
@@ -320,6 +333,30 @@ impl<'a> DropdownMenu<'a> {
             expanded,
         }
     }
+}
+
+/// Call before `Popup::show` for an already open, single-panel list popup.
+pub(crate) fn popup_dismissed(ctx: &egui::Context, id: Id) -> bool {
+    ctx.input(|i| i.key_pressed(Key::Escape))
+        || ctx.read_response(id).is_some_and(|r| r.clicked_elsewhere())
+}
+
+/// Register behind the rows on the popup layer. The dismissing tap belongs to
+/// this popup and must not also click a control underneath it. No keyboard focus.
+pub(crate) fn block_popup_background(ui: &Ui, id: Id) {
+    ui.interact(ui.ctx().screen_rect(), id.with("dismiss"), Sense::CLICK);
+}
+
+fn popup_activation(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) -> Option<(usize, usize)> {
+    let target = ctx
+        .interaction_snapshot(|i| i.clicked)
+        .or_else(|| ctx.memory(|m| m.focused()))?;
+    if !ctx.read_response(target)?.clicked() {
+        return None;
+    }
+    rows.iter()
+        .find(|row| row.item.enabled && id.with(row.index) == target)
+        .map(|row| row.index)
 }
 
 impl Widget for DropdownMenu<'_> {
@@ -579,6 +616,9 @@ fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
         }
     }
 }
+
+#[cfg(test)]
+mod touch_tests;
 
 #[cfg(test)]
 mod tests {

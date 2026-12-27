@@ -187,7 +187,24 @@ impl GlassSurface {
         if !rect.is_positive() || self.alpha <= 0. || !ui.is_rect_visible(rect) {
             return Shape::Noop;
         }
-        let p = Palette::of(ui);
+        self.painted(ui.painter(), Palette::of(ui), rect, kind, strength)
+    }
+
+    pub(crate) fn popup_face(self, painter: &Painter, colors: Palette, rect: Rect) -> Shape {
+        self.painted(painter, colors, rect, Kind::Popup, 0.)
+    }
+
+    fn painted(
+        self,
+        painter: &Painter,
+        p: Palette,
+        rect: Rect,
+        kind: Kind,
+        strength: f32,
+    ) -> Shape {
+        if !rect.is_positive() || self.alpha <= 0. {
+            return Shape::Noop;
+        }
         let path = squircle_points(rect, self.radius);
         if path.len() < 3 {
             return Shape::Noop;
@@ -196,7 +213,7 @@ impl GlassSurface {
         let fill = self.fill.unwrap_or_else(|| kind.fill(p));
         let texture = self
             .texture
-            .and_then(|id| backdrop(ui.painter(), &path, id, self.alpha));
+            .and_then(|id| backdrop(painter, &path, id, self.alpha));
         let flat = |color: Color32| Shape::convex_polygon(path.clone(), color, Stroke::NONE);
         if let Some(texture) = texture {
             shapes.push(Shape::mesh(texture));
@@ -211,7 +228,7 @@ impl GlassSurface {
         if self.rim || self.shadow {
             shapes.push(Shape::mesh(self.edges(
                 &path,
-                ui.pixels_per_point(),
+                painter.pixels_per_point(),
                 p.dark,
             )));
         }

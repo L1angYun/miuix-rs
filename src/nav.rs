@@ -10,9 +10,12 @@ mod display;
 mod driver;
 #[cfg(test)]
 mod gesture_tests;
+mod snapshot;
 pub use display::{NavDisplay, NavLayer};
 pub use driver::{NavDriver, NavPhase, nav_back_commit_decision};
 
+/// Destinations in root-to-current order. See [`NavController::try_save_state_with`]
+/// and [`NavController::try_restore_state_with`] for persistence.
 pub type NavBackStack<K> = Vec<K>;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]

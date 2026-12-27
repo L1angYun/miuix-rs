@@ -1,6 +1,6 @@
 # 迁移和实测记录
 
-基准为 [compose-miuix-ui/miuix 的 11f6898](https://github.com/compose-miuix-ui/miuix/tree/11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06)。行为参考该提交的 Kotlin 源码，视觉基准使用同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
+基准为 [compose-miuix-ui/miuix 的 73b8e85](https://github.com/compose-miuix-ui/miuix/tree/73b8e854c59cb1d8e45de24fffa39ddd47e10835)。行为参考该提交的 Kotlin 源码，视觉基准使用同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/73b8e854c59cb1d8e45de24fffa39ddd47e10835/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/73b8e854c59cb1d8e45de24fffa39ddd47e10835/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
 
 ## 默认导航
 
@@ -22,16 +22,22 @@
 
 | 上游 | Rust 代码和可操作内容 | 仍有差异 |
 | --- | --- | --- |
-| miuix-ui | [控件](../src/controls.rs)、[输入](../src/input.rs)、[基础组件](../src/surfaces.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
+| miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
 | miuix-icons-symbol | [920 个轮廓](../src/symbols)、[光栅化及字重插值](../src/symbols.rs)。支持 150–700 字重 | 字重主节点做了遍历测试，未对所有中间字重逐像素验证 |
 | miuix-core / miuix-squircle | [几何](../src/geometry.rs)、[主题](../src/theme.rs)、[53 个颜色角色及动态配色](../src/theme/scheme.rs)、[动画](../src/motion.rs)、[缓动和弹簧参数](../src/easing.rs) | 部分子控件仍用矩形裁剪。更改圆角的设置只影响部分示例 |
 | miuix-blur / miuix-material | [wgpu 渲染](../desktop/src/gpu.rs)、[背景捕获](../desktop/src/blur.rs)、[WGSL](../desktop/src/blur.wgsl)、[示例参数](../desktop/src/effects.rs) | 半分辨率玻璃模糊与系统渲染器不同。玻璃示例支持六种预设和弹层背景重新采样。前景隔离和设备倾斜光照只覆盖部分效果 |
-| miuix-glass | [底栏](../src/glass.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板复用 BottomSheet。变形弹窗和多级菜单的独立玻璃 API 仍未全部实现 |
+| miuix-glass | [底栏](../src/glass.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[锚点弹窗](../src/glass_popup.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板复用 BottomSheet。弹窗退场仅重放绘制内容，尚缺逐帧的前景模糊、控件变形弹窗和完整的多级菜单 |
 | miuix-preference | [五类偏好行](../src/preferences.rs)、[下拉菜单和选择器](../src/menus.rs) | 各种多级菜单、独立窗口和覆盖层的组合尚未全面覆盖 |
-| miuix-nav | [类型化返回栈](../src/nav.rs)、[分层转场与拖动返回](../src/nav/display.rs)、[路由示例](../desktop/src/routes.rs) | 支持预测进度、取消、速度衔接和退场前状态保留。系统返回回调、共享元素形变、持久化和多窗格过渡仍有差异 |
+| miuix-nav | [类型化返回栈](../src/nav.rs)、[路由保存与恢复](../src/nav/snapshot.rs)、[分层转场与拖动返回](../src/nav/display.rs)、[路由示例](../desktop/src/routes.rs) | 支持预测进度、取消、速度衔接和退场前状态保留。系统返回回调、共享元素形变、页面内部状态持久化和多窗格过渡仍有差异 |
 | miuix-window | [Tauri 原生单窗口及运行时插件](../desktop/src/host.rs)、[输入适配](../desktop/src/events.rs) | 独立弹窗使用 egui 窗口。输入法支持提交文本，预编辑串和多原生窗口尚未打通 |
 
 Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验证。系统字体、DPI 和显卡后端都会影响像素结果。动态配色用 [material-colors](https://docs.rs/material-colors/0.5.0/material_colors/) 生成色阶，按上游 MonetMapping 映射到各个角色。示例支持 10 种调色板风格，按风格选择可用的颜色规范。无自选种子色时沿用上游桌面回退色 `#6750A4`。Android 壁纸取色和触觉反馈未接入。关于页显示本项目版本、仓库和许可证。
+
+## 导航和触摸
+
+- 对照 [0897f51](https://github.com/compose-miuix-ui/miuix/commit/0897f51)，中断后的导航弹簧刚度改为 300。向原方向继续时保留速度，反向时清除会使页面倒退的初速。取消返回期间暂停交互。提交后新栈顶可以接收输入，过中点后标记为恢复。该标记仅供宿主管理页面生命周期。
+- 对照 [73b8e85](https://github.com/compose-miuix-ui/miuix/commit/73b8e854c59cb1d8e45de24fffa39ddd47e10835)，普通列表弹窗关闭后立即释放触摸。玻璃菜单保留最后一帧内容做退场绘制，停止创建行、滚动条和焦点目标。回归测试覆盖点击空白处关闭和选择行关闭后的连续点击。
+- `NavController::try_save_state_with` 与 `try_restore_state_with` 由应用传入路由编解码函数，保存有序路由列表。解码失败保留原栈，示例不会自动写入用户目录。
 
 ## 截图比较
 
@@ -51,7 +57,7 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 **切换主题的对照实验**
 
-[ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06/example/shared/src/commonMain/kotlin/ColorPage.kt) 按当前颜色对象记住色块列表。[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt) 会原地更新这个对象。翻页时相邻页也保留，切换系统主题后卡片底色即时更新，色块列表在页面卸载后重建。Rust 示例复现此行为。
+[ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/73b8e854c59cb1d8e45de24fffa39ddd47e10835/example/shared/src/commonMain/kotlin/ColorPage.kt) 按当前颜色对象记住色块列表。[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/73b8e854c59cb1d8e45de24fffa39ddd47e10835/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt) 会原地更新这个对象。翻页时相邻页也保留，切换系统主题后卡片底色即时更新，色块列表在页面卸载后重建。Rust 示例复现此行为。
 
 从浅色切至深色时，Color 页对深色参考图的主体和底栏误差为 **3.59 / 6.40**。从深色切至浅色时，对浅色参考图分别为 **48.65 / 46.57**。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
 
@@ -64,7 +70,7 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 ```sh
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout 11f6898ce364ff38a8b5f4bfb0e0c3a66094aa06
+git -C ../miuix-upstream checkout 73b8e854c59cb1d8e45de24fffa39ddd47e10835
 cargo run --release --locked -p miuix-desktop -- --snapshots target/captures
 cargo run --release --locked -p miuix-desktop -- --snapshots target/switched --switch-theme
 python tools/compare-screenshots.py ../miuix-upstream target/captures --switched target/switched --html target/compare.html
