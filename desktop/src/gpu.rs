@@ -7,6 +7,7 @@ use std::{fs::File, io::BufWriter, path::Path, sync::mpsc};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use wgpu::{SurfaceError, TextureFormat};
 
+pub(crate) mod about;
 #[path = "blur.rs"]
 mod blur;
 
@@ -269,6 +270,7 @@ pub struct Gpu {
     queue: wgpu::Queue,
     renderer: Renderer,
     blur: Option<blur::Blur>,
+    about: about::Cache,
 }
 
 impl Gpu {
@@ -319,6 +321,7 @@ impl Gpu {
             queue,
             renderer,
             blur: None,
+            about: about::Cache::default(),
         })
     }
 
@@ -424,6 +427,14 @@ impl Gpu {
             self.renderer
                 .update_texture(&self.device, &self.queue, *id, image);
         }
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.about.prepare(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &mut self.renderer,
+            &mut jobs,
+        );
         let preview = ctx.data_mut(|d| d.remove_temp::<usize>(egui::Id::new("glass-material")));
         let filters = if jobs.iter().any(blur::is_backdrop) {
             let dark = ctx.style().visuals.dark_mode;
@@ -476,7 +487,6 @@ impl Gpu {
             }
             None
         };
-        let mut encoder = self.device.create_command_encoder(&Default::default());
         let mut commands =
             self.renderer
                 .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);

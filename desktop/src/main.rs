@@ -86,10 +86,12 @@ fn main() -> Result<()> {
             args.get(1).ok_or("Missing action snapshot directory")?,
         ));
     }
-    if args.first().is_some_and(|a| a == "--bar-snapshots") {
-        return demo::bar_snapshots::capture(Path::new(
-            args.get(1).ok_or("Missing bar snapshot directory")?,
-        ));
+    if let Some(mode @ ("--bar-snapshots" | "--bar-visibility")) = args.first().map(String::as_str)
+    {
+        return demo::bar_snapshots::capture(
+            Path::new(args.get(1).ok_or("Missing bar snapshot directory")?),
+            mode == "--bar-visibility",
+        );
     }
     if args.first().is_some_and(|a| a == "--dialog-snapshots") {
         return routes::dialog_snapshots::capture(Path::new(

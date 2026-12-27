@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the example AppContent.kt.
 use crate::{home::Home, options::Options, pages::Pages, settings::Settings};
-use egui::{Align2, Color32, Context, FontId, Frame, Key, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
-use miuix::{
-    Badge, FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationBarDisplayMode,
-    NavigationRail, Snackbar, Symbol, navigation::Navigation,
-};
+use egui::{Align2, Color32, Context, FontId, Frame, Key, Rect, Sense, Vec2, pos2, vec2};
+use miuix::{Badge, NavigationRail, Symbol, navigation::Navigation};
 pub(crate) mod bar_snapshots;
+mod bottom;
+mod feedback;
+mod header;
+#[cfg(test)]
+mod nav_tests;
+mod rail;
 const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];
 const ICONS: [Symbol; 5] = [
     Symbol::HomeScreen,
@@ -25,7 +28,8 @@ pub struct Demo {
     settings: Settings,
     options: Options,
     pub routes: crate::routes::Routes,
-    message: Option<Snackbar>,
+    bottom: bottom::State,
+    feedback: feedback::PageFeedback,
     pager: miuix::PagerState,
     fps: f32,
     last_time: f64,
@@ -44,7 +48,8 @@ impl Demo {
             settings,
             options: Options::default(),
             routes: Default::default(),
-            message: None,
+            bottom: Default::default(),
+            feedback: Default::default(),
             pager: miuix::PagerState::new(page.min(4)),
             fps: 0.,
             last_time: 0.,
@@ -68,12 +73,17 @@ impl Demo {
     }
 
     pub fn show(&mut self, ctx: &Context) {
+        miuix::typography::set_platform_metrics(ctx, !self.readme);
         self.settings.sync_system(ctx);
         let s = &mut self.settings;
         let controller = s.controller(s.dark);
         let colors = controller.resolve(ctx);
         let p = colors.apply(ctx);
+        let layout = self.rail_layout(ctx);
+        let s = &mut self.settings;
         let mut routes = std::mem::take(&mut self.routes);
+        routes.start_inset = layout.start;
+        routes.title_obstruction = layout.obstruction;
         routes.show_top_app_bar = s.top;
         routes.glass_top = s.glass_top;
         routes.blur = s.blur;
@@ -86,9 +96,20 @@ impl Demo {
         // A pointer side button is still readable after the outer display
         // has popped. Take the owner before dispatch, not during repaint.
         let home_owns_back = routes.home_active();
-        routes.present(ctx, p, |routes| {
-            self.shell(ctx, routes, colors, p, home_owns_back)
+        let covered = routes.present(ctx, p, |routes| {
+            self.shell(ctx, routes, colors, p, home_owns_back, layout)
         });
+        if covered && layout.start > 0. {
+            // Pushed pages still share the surface under the glass overlay.
+            let mut gutter = layout.screen;
+            gutter.max.x = gutter.min.x + layout.start;
+            egui::Painter::new(ctx.clone(), egui::LayerId::background(), gutter).rect_filled(
+                gutter,
+                0.,
+                p.page_surface,
+            );
+        }
+        self.glass_sidebar(ctx, layout, &mut routes);
         self.routes = routes;
     }
 
@@ -99,94 +120,81 @@ impl Demo {
         colors: miuix::Colors,
         p: miuix::Palette,
         home_owns_back: bool,
+        layout: rail::Layout,
     ) {
         let s = &mut self.settings;
         let controller = s.controller(s.dark);
         if home_owns_back
-            && s.sub != 0
+            && (s.sub != 0 || self.page != 0)
+            && !(self.page == 1 && self.catalog.icon_overlay_active())
             && ctx.current_pass_index() == 0
             && !egui::Popup::is_any_open(ctx)
             && ctx.memory(|m| m.top_modal_layer().is_none())
             && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, Key::Escape)
-                    || i.consume_key(egui::Modifiers::NONE, Key::BrowserBack)
+                let fresh = i.events.iter().any(|e| {
+                    matches!(e,egui::Event::Key {
+                    key: Key::Escape | Key::BrowserBack, pressed:true, repeat:false, modifiers,..
+                } if modifiers.is_none())
+                });
+                (fresh
+                    && (i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                        || i.consume_key(egui::Modifiers::NONE, Key::BrowserBack)))
                     || i.pointer.button_pressed(egui::PointerButton::Extra1)
             })
         {
-            s.back();
-        }
-        let screen = ctx.available_rect();
-        let wide = screen.width() >= 840.
-            || (screen.width() >= 600. && screen.height() < 1.2 * screen.width());
-        let initial_expansion = screen.width() >= 1200.;
-        if self.expand_by_default != Some(initial_expansion) {
-            self.expanded = initial_expansion;
-            self.expand_by_default = Some(initial_expansion);
-        }
-        let before = (self.page, s.sub, controller);
-        s.wide = wide;
-        let glass_rail = wide && s.nav && s.glass_rail;
-        if glass_rail && self.expanded {
-            egui::SidePanel::left("glass-gutter")
-                .frame(Frame::NONE.fill(p.page_surface))
-                .resizable(false)
-                .exact_width(miuix::GlassNavigationRail::width())
-                .show(ctx, |_| {});
-        } else if wide && s.nav {
-            let rail =
-                NavigationRail::new(&mut self.page, &LABELS).expanded_state(&mut self.expanded);
-            if destinations(rail, s.badges)
-                .show_side_panel(ctx, "sidebar")
-                .changed()
-            {
-                s.sub = 0;
+            if s.sub != 0 {
+                s.back();
+            } else {
+                // MainScreenBackHandler returns to Home only at the root.
+                self.page = 0;
+                self.pager.request_page(0);
             }
         }
+        let rail::Layout {
+            screen,
+            wide,
+            glass: glass_rail,
+            progress,
+            obstruction,
+            start,
+        } = layout;
+        let before = (self.page, s.sub, controller);
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(p.page_surface))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                let bounds = ui.max_rect();
-                let bar = s.nav && !wide && s.sub == 0;
-                let inset = if glass_rail && !self.expanded {
-                    58.
-                } else if self.readme {
-                    44.
+                let mut bounds = ui.max_rect();
+                bounds.min.x += start;
+                let inset: f32 = if self.readme {
+                    // The 720x1563 reference has 80 pixels above the app bar.
+                    80. / 1.75
                 } else {
                     0.
+                };
+                let top = s.top || s.sub != 0;
+                let inset = if top && (!wide || glass_rail) {
+                    inset.max(miuix::GlassTopAppBar::MIN_TOP_INSET)
+                } else {
+                    inset
                 };
                 s.set_about_inset(inset);
-                let top = s.top || s.sub != 0;
-                let gap = if self.readme { 50. / 1.75 } else { 21. };
-                let mode = match s.nav_mode {
-                    1 => NavigationBarDisplayMode::IconOnly,
-                    2 => NavigationBarDisplayMode::IconWithSelectedLabel,
-                    _ => NavigationBarDisplayMode::IconAndText,
-                };
-                let height = if !bar {
-                    0.
-                } else if s.floating {
-                    gap + if s.glass {
-                        54.
-                    } else {
-                        FloatingNavigationBar::new(&mut self.page, &LABELS)
-                            .default_window_insets_padding(false)
-                            .height(ui)
-                    }
+                s.set_about_background(glass_rail.then_some(screen));
+                s.set_about_chrome(obstruction);
+                let safe_bottom = if self.readme { 50. / 1.75 } else { 0. };
+                let bar = self.bottom.measure(ui, s, self.page, wide, safe_bottom);
+                let height = if bar.height > 0. {
+                    bar.height
                 } else {
-                    NavigationBar::new(&mut self.page, &LABELS)
-                        .symbols(&ICONS)
-                        .mode(mode)
-                        .height(ui)
+                    safe_bottom
                 };
-                let bottom = bounds.bottom() - height;
-                let gesture = (s.page_scroll && s.sub == 0 && s.nav).then_some(if s.cross_axis {
+                let bottom = (bounds.bottom() - height).max(bounds.top());
+                let gesture = (s.page_scroll && s.sub == 0).then_some(if s.cross_axis {
                     miuix::PagerGesture::CrossAxis
                 } else {
                     miuix::PagerGesture::Horizontal
                 });
                 let viewport = Rect::from_min_max(bounds.min, pos2(bounds.right(), bottom));
-                self.page = self.pager.update(
+                self.page = self.pager.update_selection(
                     ctx,
                     self.page,
                     LABELS.len(),
@@ -212,252 +220,56 @@ impl Demo {
                     );
                     let ui = &mut panel;
                     ui.shrink_clip_rect(bounds.intersect(viewport));
-                    let title = match s.sub {
-                        1 => "Theme Settings",
-                        2 => "About",
-                        3 => "Third Party Licenses",
-                        _ if page == 3 => "Text Style",
-                        _ => LABELS[page],
+                    let head = header::PrimaryHeader {
+                        page,
+                        sub: s.sub,
+                        enabled: top,
+                        wide,
+                        glass: s.glass_top,
+                        blur: s.blur,
+                        primary_title_alpha: progress,
+                        center_obstruction_start: obstruction,
+                        inset,
+                        bottom: height,
                     };
-                    let header = if !top || s.sub == 2 {
-                        0.
-                    } else if page == 4 && s.sub != 3 {
-                        128.6 + inset
-                    } else {
-                        92. + inset
-                    };
-                    if page == 1 {
-                        self.catalog.icon_viewport(bounds, inset, header);
-                    }
-                    let mut scroll = egui::ScrollArea::vertical()
-                        .id_salt(("content", page, s.sub))
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(bounds.width());
-                            let y = ui.cursor().top();
-                            if header > 0. {
-                                ui.add_space(header);
-                                ui.painter().text(
-                                    pos2(bounds.left() + 25.5, y + inset + 72.6),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    FontId::proportional(31.6),
-                                    p.on_background,
-                                );
-                                if page == 4 && s.sub == 0 {
-                                    ui.painter().text(
-                                        pos2(bounds.left() + 26., y + inset + 99.),
-                                        Align2::LEFT_CENTER,
-                                        concat!("v", env!("CARGO_PKG_VERSION")),
-                                        FontId::proportional(14.),
-                                        p.foreground_variant,
-                                    );
-                                }
-                            } else if s.sub != 2 {
-                                ui.add_space(inset + 12.);
-                            }
-                            let message = match page {
+                    let mut message = None;
+                    let back =
+                        head.show(ui, &mut self.catalog, &mut self.options, |ui, catalog| {
+                            message = match page {
                                 0 => self.home.show(ui, routes),
-                                1..=3 => self.catalog.show(ui, page),
+                                1..=3 => catalog.show(ui, page),
                                 _ => s.show(ui),
                             };
-                            if let Some(text) = message {
-                                self.message = Some(Snackbar::new(text));
-                            }
-                            if s.sub != 2 {
-                                ui.add_space(if bar {
-                                    104.
-                                } else if s.sub == 1 {
-                                    12.
-                                } else {
-                                    16.
-                                });
-                            }
                         });
-                    miuix::VerticalScrollBar::new()
-                        .id_salt(("track", page, s.sub))
-                        .track_padding(egui::Margin {
-                            top: if top { 56 } else { 0 },
-                            bottom: if bar { 78 } else { 0 },
-                            ..Default::default()
-                        })
-                        .attach(ui, &mut scroll);
-                    if top {
-                        let y = bounds.top() + inset + 28.;
-                        let collapsed = scroll.state.offset.y > 41. && s.sub != 2;
-                        if collapsed {
-                            let r = Rect::from_min_max(bounds.min, pos2(bounds.right(), y + 28.));
-                            if s.glass_top && s.blur {
-                                let uv = Rect::from_min_max(
-                                    pos2((r.min.x - screen.min.x) / screen.width(), 0.),
-                                    pos2(
-                                        (r.max.x - screen.min.x) / screen.width(),
-                                        (r.max.y - screen.min.y) / screen.height(),
-                                    ),
-                                );
-                                ui.painter().image(BACKDROP, r, uv, Color32::WHITE);
-                            } else {
-                                ui.painter().rect_filled(r, 0., p.page_surface);
-                            }
-                            ui.painter().text(
-                                pos2(bounds.center().x, y),
-                                Align2::CENTER_CENTER,
-                                title,
-                                FontId::proportional(20.),
-                                p.on_background,
-                            );
-                        }
-                        if s.sub != 0 {
-                            if action(
-                                ui,
-                                Symbol::ChevronBackward,
-                                pos2(bounds.left() + 33.5, y),
-                                p.on_background,
-                            )
-                            .clicked()
-                            {
-                                s.back();
-                            }
-                        } else if page == 0 {
-                            for (sym, offset, more) in
-                                [(Symbol::Tune, 87., false), (Symbol::More, 34., true)]
-                            {
-                                let r = action(
-                                    ui,
-                                    sym,
-                                    pos2(bounds.right() - offset, y),
-                                    p.on_background,
-                                );
-                                if r.clicked() {
-                                    self.options.toggle(more, r.rect);
-                                }
-                            }
-                        } else if page == 1
-                            && s.glass_top
-                            && action(
-                                ui,
-                                Symbol::Search,
-                                pos2(bounds.right() - 34., y),
-                                p.on_background,
-                            )
-                            .clicked()
-                        {
-                            self.catalog.toggle_search();
+                    if page == 0 && head.sub == 0 {
+                        for &rect in self.home.horizontal_children() {
+                            self.pager.register_horizontal_child(rect);
                         }
                     }
-                    if page == 1 && !s.glass_top {
-                        self.catalog.icon_search_bar(ui, scroll.state.offset.y);
+                    self.feedback.show(ui, page, head.sub, height, message);
+                    if back {
+                        s.back();
                     }
                 }
+                self.feedback.finish_frame();
                 if moving {
                     // Keep navigation above the shield so it can interrupt travel.
-                    ui.interact(viewport, ui.id().with("paging"), Sense::click_and_drag());
+                    // Absorb both streams without looking like a slider to the pager.
+                    // The topmost drag-only region still yields to a horizontal swipe.
+                    ui.interact(viewport, ui.id().with("paging_click"), Sense::CLICK);
+                    ui.interact(viewport, ui.id().with("paging_drag"), Sense::DRAG);
                 }
-                if bar {
-                    // Anchor to the lower safe edge, even with two lines of text.
-                    let end = bounds.bottom() - if s.floating { gap } else { 0. };
-                    let r =
-                        Rect::from_min_max(pos2(bounds.left(), bottom), pos2(bounds.right(), end));
-                    let mut nav = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt("navigation")
-                            .layout(egui::Layout::bottom_up(egui::Align::Center))
-                            .max_rect(r),
-                    );
-                    if !s.floating {
-                        let mut bar = NavigationBar::new(&mut self.page, &LABELS).mode(mode);
-                        if s.blur {
-                            bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
-                        }
-                        nav.add(destinations(bar, s.badges));
-                    } else if s.glass {
-                        let mut glass = GlassNavigationBar::new(&mut self.page, &LABELS)
-                            .icon_painter(|p, i, r, c, _| ICONS[i].paint(p, r, c))
-                            .default_window_insets_padding(false);
-                        if s.badges {
-                            glass = glass.badge(1, Badge::new("8")).badge(3, Badge::dot());
-                        }
-                        if s.blur {
-                            glass = glass.backdrop_texture(BACKDROP);
-                        }
-                        nav.add(glass);
-                    } else {
-                        let align = match s.floating_position {
-                            1 => egui::Align::Min,
-                            2 => egui::Align::Max,
-                            _ => egui::Align::Center,
-                        };
-                        let mut bar = FloatingNavigationBar::new(&mut self.page, &LABELS)
-                            .horizontal_alignment(align)
-                            .default_window_insets_padding(false);
-                        if s.blur {
-                            bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
-                        }
-                        nav.add(destinations(bar, s.badges));
-                    }
-                }
+                bar.show(ui, &mut self.page, s);
                 if s.sub == 0 {
                     // Floating items paint above both the pager and the navigation
                     // bar. EndOverlay is allowed to overlap the bottom bar.
                     let mut safe = bounds;
                     safe.min.y = (safe.top() + inset).min(safe.bottom());
                     if self.readme {
-                        safe.max.y = (safe.bottom() - gap).max(safe.top());
+                        safe.max.y = (safe.bottom() - safe_bottom).max(safe.top());
                     }
                     s.floating_actions
                         .show(ui, safe, bottom, s.blur.then_some(BACKDROP));
-                }
-                if glass_rail {
-                    let mut layer = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt("glass-sidebar")
-                            .max_rect(screen),
-                    );
-                    layer.set_clip_rect(screen);
-                    let mut selected = self.page;
-                    let labels = [
-                        "Home",
-                        "Icon",
-                        "Color",
-                        "TextStyle",
-                        "Settings",
-                        "Preferences",
-                        "Glass",
-                    ];
-                    let icons = [
-                        ICONS[0],
-                        ICONS[1],
-                        ICONS[2],
-                        ICONS[3],
-                        ICONS[4],
-                        Symbol::Custom,
-                        Symbol::Wallpaper,
-                    ];
-                    let mut rail = miuix::GlassNavigationRail::new(&mut selected, &labels, &icons)
-                        .overlay(true)
-                        .expanded(&mut self.expanded)
-                        .secondary_start(5);
-                    if s.badges {
-                        rail = rail.badge(1, Badge::new("8")).badge(3, Badge::dot());
-                    }
-                    if s.blur {
-                        rail = rail.backdrop_texture(BACKDROP);
-                    }
-                    let response = layer.add(rail);
-                    if selected >= 5 {
-                        routes
-                            .open(if selected == 5 {
-                                "Preferences"
-                            } else {
-                                "Glass Component"
-                            })
-                            .expect("valid secondary route");
-                        ctx.request_repaint();
-                    } else if selected != self.page || response.changed() {
-                        self.page = selected;
-                        s.sub = 0;
-                    }
                 }
                 if s.fps {
                     let t = ui.input(|i| i.time);
@@ -491,29 +303,7 @@ impl Demo {
         }
         self.options.opaque = !s.blur || !s.glass_top;
         self.options.show(ctx);
-        if let Some(message) = &mut self.message
-            && message.show(ctx).finished
-        {
-            self.message = None;
-        }
     }
-}
-fn action(ui: &mut Ui, symbol: Symbol, at: Pos2, color: Color32) -> egui::Response {
-    let r = ui.interact(
-        Rect::from_center_size(at, Vec2::splat(44.)),
-        ui.make_persistent_id(("action", symbol, at.x.to_bits())),
-        Sense::click(),
-    );
-    if r.is_pointer_button_down_on() || r.has_focus() && !r.hovered() {
-        ui.painter()
-            .circle_filled(at, 22., color.gamma_multiply(0.08));
-    }
-    symbol.paint(
-        ui.painter(),
-        Rect::from_center_size(at, Vec2::splat(28.)),
-        color,
-    );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 fn destinations<const V: bool, const F: bool>(
     nav: Navigation<'_, V, F>,
@@ -530,7 +320,7 @@ fn destinations<const V: bool, const F: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Modifiers, PointerButton, RawInput};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
     fn frame(ctx: &Context, app: &mut Demo, events: Vec<Event>) -> egui::FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
@@ -727,6 +517,7 @@ mod tests {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use egui::Pos2;
     #[test]
     fn glass_preserves_bottom_gap_with_wrapped_captions_and_sidebar_replaces_it_on_wide_screens() {
         for (width, height) in [

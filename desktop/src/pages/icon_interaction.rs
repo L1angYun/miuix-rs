@@ -42,7 +42,7 @@ fn label(output: &FullOutput, name: &str) -> Option<Pos2> {
         .max_by(|a, b| a.y.total_cmp(&b.y))
 }
 
-fn click(ctx: &Context, pages: &mut Pages, pos: Pos2) {
+fn click(ctx: &Context, pages: &mut Pages, pos: Pos2) -> FullOutput {
     let event = |pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -53,7 +53,7 @@ fn click(ctx: &Context, pages: &mut Pages, pos: Pos2) {
     // would apply the whole cursor delta as a ScrollArea drag.
     frame(ctx, pages, vec![Event::PointerMoved(pos)]);
     frame(ctx, pages, vec![event(true)]);
-    frame(ctx, pages, vec![event(false)]);
+    frame(ctx, pages, vec![event(false)])
 }
 
 fn settle(ctx: &Context, pages: &mut Pages) -> FullOutput {
@@ -119,6 +119,168 @@ fn selecting_search_hit_jumps_to_full_grid_after_dismissal() {
             .expect("target not scrolled into view");
         assert!(hit.interact_rect.is_positive() && hit.rect.top() >= 56.);
         assert_eq!(pages.icons.len(), Symbol::ALL.len());
+    }
+}
+
+#[test]
+fn search_jump_waits_four_hundred_ms_even_when_motion_is_disabled() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(glass, true);
+        pages.toggle_search();
+        settle(&ctx, &mut pages);
+        frame(&ctx, &mut pages, vec![Event::Text("VerticalSplit".into())]);
+        let results = frame(&ctx, &mut pages, vec![]);
+        click(&ctx, &mut pages, label(&results, "VerticalSplit").unwrap());
+        assert!(!pages.searching);
+        let at = ctx.input(|i| i.time);
+        let cell = Id::new(("icon.cell", Symbol::VerticalSplit));
+        for _ in 0..6 {
+            frame(&ctx, &mut pages, vec![]);
+            assert_eq!(pages.pending_icon, Some(Symbol::VerticalSplit));
+            assert!(ctx.read_response(cell).is_none());
+        }
+        assert!(ctx.input(|i| i.time) < at + 0.4);
+        frame(&ctx, &mut pages, vec![]);
+        assert!(ctx.input(|i| i.time) >= at + 0.4);
+        assert!(pages.pending_icon.is_none());
+        frame(&ctx, &mut pages, vec![]);
+        assert!(ctx.read_response(cell).is_some());
+    }
+}
+
+#[test]
+fn search_jump_snaps_the_title_independently_of_the_grid() {
+    let ctx = Context::default();
+    let mut pages = Pages {
+        pending_icon: Some(Symbol::VerticalSplit),
+        jump_after: 0.4,
+        ..Pages::default()
+    };
+    let mut offset = 0.;
+    let mut draw = |time| {
+        let mut sample = (0., 0., false);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 640.))),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let out =
+                        ScrollArea::vertical()
+                            .vertical_scroll_offset(offset)
+                            .show(ui, |list| {
+                                list.add_space(92.);
+                                pages.show(list, 1);
+                                false
+                            });
+                    let header = pages.icon_jump_header(ui, offset, 36., &out);
+                    offset = out.state.offset.y;
+                    sample = (header, offset, pages.icon_jump.is_some());
+                });
+            },
+        );
+        sample
+    };
+    assert_eq!(draw(0.399), (0., 0., false));
+    assert_eq!(draw(0.4), (0., 0., true));
+    let (early, _, _) = draw(0.42);
+    let (middle, grid, moving) = draw(0.46);
+    assert!(early > 0. && middle > early && middle < 36. && moving);
+    assert!(
+        grid > 36.,
+        "the title is still snapping even after the grid moved {grid} points"
+    );
+    let (header, _, moving) = draw(0.7);
+    assert!(header >= 36. && !moving);
+    draw(0.8);
+    assert!(
+        ctx.read_response(Id::new(("icon.cell", Symbol::VerticalSplit)))
+            .is_some()
+    );
+    assert!(pages.pending_icon.is_none() && pages.icon_jump.is_none());
+}
+
+#[test]
+fn search_jump_recovers_on_a_short_grid_and_never_replays_its_destination() {
+    let ctx = Context::default();
+    let mut pages = Pages {
+        pending_icon: Some(Symbol::VerticalSplit),
+        ..Pages::default()
+    };
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            if ctx.current_pass_index() == 0 {
+                assert_eq!(
+                    pages.take_search_target(ctx, false),
+                    Some(Symbol::VerticalSplit)
+                );
+                let short = ScrollArea::vertical().show(ui, |list| {
+                    list.add_space(20.);
+                    false
+                });
+                assert_eq!(pages.icon_jump_header(ui, 12., 36., &short), 0.);
+                assert!(pages.icon_jump.is_none());
+                ctx.request_discard("Repeat layout after the search closes");
+            }
+            assert_eq!(pages.take_search_target(ctx, false), None);
+        });
+    });
+}
+
+#[test]
+fn glass_search_clears_stale_scroll_material_in_the_same_frame() {
+    for clear in [true, false] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.toggle_search();
+        settle(&ctx, &mut pages);
+        frame(&ctx, &mut pages, vec![Event::Text("S".into())]);
+        frame(
+            &ctx,
+            &mut pages,
+            vec![
+                Event::PointerMoved(Pos2::new(180., 290.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -240.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let scrolled = settle(&ctx, &mut pages);
+        let layers = |out: FullOutput| {
+            let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+            [
+                crate::gpu::OVERLAY_GLASS,
+                egui::TextureId::User(u64::MAX - 3),
+            ]
+            .map(|id| {
+                jobs.iter().any(|job| {
+                    matches!(&job.primitive,
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == id)
+                })
+            })
+        };
+        assert!(pages.search_offset > 8.);
+        assert_eq!(layers(scrolled), [true, true]);
+        let result = if clear {
+            let id = Id::new(("miuix_search", "icon.search")).with("clear");
+            let button = ctx.read_response(id).unwrap().rect.center();
+            click(&ctx, &mut pages, button)
+        } else {
+            frame(&ctx, &mut pages, vec![Event::Text("zzzz".into())])
+        };
+        assert_eq!(pages.query, if clear { "" } else { "Szzzz" });
+        assert!(pages.matches.is_empty());
+        assert_eq!(pages.search_offset, 0.);
+        assert_eq!(label(&result, "Settings").is_some(), clear);
+        assert_eq!(layers(result), [false, false]);
     }
 }
 

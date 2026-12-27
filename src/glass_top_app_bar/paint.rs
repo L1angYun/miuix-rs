@@ -1,9 +1,10 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
+use super::alignment::{Obstruction, Spring};
 use super::*;
-use egui::{Galley, Mesh, Pos2, epaint::Vertex, text::LayoutJob};
-use std::{f32::consts::TAU, sync::Arc};
+use egui::{Galley, Mesh, Pos2, epaint::Vertex};
+use std::sync::Arc;
 
 /// Critically damped Folme spring. Keep velocity on a reversal and advance once
 /// even when egui requests another layout pass in this frame.
@@ -12,34 +13,32 @@ pub(super) fn spring(ui: &Ui, id: Id, visible: bool, response: f32) -> f32 {
     let frame = ui.ctx().cumulative_frame_nr();
     let dt = ui.input(|i| i.stable_dt);
     let animate = ui.style().animation_time > 0.;
-    let (value, speed, _) = ui.data_mut(|d| {
-        let state = d.get_temp_mut_or_insert_with(id, || (target, 0_f32, frame));
+    let motion = ui.data_mut(|d| {
+        let (motion, last) = d.get_temp_mut_or_insert_with(id, || (Spring::at(target), frame));
         if !animate || !dt.is_finite() {
-            *state = (target, 0., frame);
-        } else if state.2 != frame {
-            let w = TAU / response;
-            let delta = state.0 - target;
-            let shift = (state.1 + w * delta) * dt;
-            let decay = (-w * dt).exp();
-            *state = (
-                target + (delta + shift) * decay,
-                (state.1 - w * shift) * decay,
-                frame,
-            );
-            if (state.0 - target).abs() < 0.0005 && state.1.abs() < w * 0.0005 {
-                *state = (target, 0., frame);
-            }
+            *motion = Spring::at(target);
+        } else if *last != frame {
+            motion.step(target, response, dt);
         }
-        *state
+        *last = frame;
+        *motion
     });
-    if value != target || speed != 0. {
+    if motion.active(target) {
         ui.ctx().request_repaint();
     }
-    unit(value)
+    unit(motion.value)
+}
+
+struct TitleLayer {
+    bar: Rect,
+    bounds: Rect,
+    y: f32,
+    align: f32,
+    opacity: f32,
+    blur: f32,
 }
 
 pub(super) struct Titles {
-    large: bool,
     title: Arc<Galley>,
     subtitle: Option<Arc<Galley>>,
 }
@@ -66,23 +65,9 @@ impl GlassTopAppBar<'_> {
     fn layout(&self, ui: &Ui, width: f32, large: bool) -> Titles {
         let p = Palette::of(ui);
         let line = |text: &str, size, color| {
-            let font = FontId::proportional(size);
-            if large {
-                let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
-                if ui.layout().prefer_right_to_left() {
-                    job.halign = Align::Max;
-                }
-                ui.painter().layout_job(job)
-            } else {
-                let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-                job.wrap.max_rows = 1;
-                job.wrap.max_width = width;
-                job.wrap.break_anywhere = true;
-                ui.painter().layout_job(job)
-            }
+            crate::typography::app_bar_line(ui, text, size, color, width, large)
         };
         Titles {
-            large,
             title: if large {
                 line(self.large_title, 32., p.on_surface)
             } else {
@@ -97,7 +82,8 @@ impl GlassTopAppBar<'_> {
         &self,
         ui: &Ui,
         bar: Rect,
-        bounds: Rect,
+        mut bounds: Rect,
+        limit: f32,
         large: Option<Titles>,
         fraction: f32,
     ) {
@@ -109,45 +95,83 @@ impl GlassTopAppBar<'_> {
             visible,
             if visible { 0.3 } else { 0.15 },
         );
-        if bounds.width() > 0. && compact > 0. {
+        let obstruction = Obstruction::measure(ui, bounds.width(), limit);
+        let width = bounds.width().min(obstruction.width());
+        if ui.layout().prefer_right_to_left() {
+            bounds.min.x = bounds.max.x - width;
+        } else {
+            bounds.max.x = bounds.min.x + width;
+        }
+        if bounds.width() > 0. && compact > 0. && (limit > 0. || obstruction.alpha() > 0.001) {
             let group = self.layout(ui, bounds.width(), false);
+            obstruction.remember(ui, group.width(), group.title.elided);
+            let density = ui.pixels_per_point();
+            let px = |n: f32| (n * density).round() as i32;
+            let left = (px(bar.width()) - px(group.width())) / 2;
             let centered = self.obstruction.is_none()
-                && bar.center().x - group.width() * 0.5 >= bounds.left()
-                && bar.center().x + group.width() * 0.5 <= bounds.right();
-            let align = spring(ui, ui.id().with("center"), centered, 0.35);
-            let y = bar.top() + self.top + (ROW - group.height()) * 0.5 + 20. * (1. - compact);
-            self.paint_text(ui, group, bounds, pos2(bar.center().x, y), align, compact);
+                && left >= px(bounds.left() - bar.left())
+                && left + px(group.width()) <= px(bounds.right() - bar.left());
+            let (align, y) = if self.expandable {
+                (
+                    spring(ui, ui.id().with("center"), centered, 0.35),
+                    self.top + (ROW - group.height()) * 0.5,
+                )
+            } else {
+                (
+                    alignment::position(ui, centered),
+                    (px(self.top) + px(ROW) / 2 - px(group.height()) / 2) as f32 / density,
+                )
+            };
+            self.paint_text(
+                ui,
+                group,
+                TitleLayer {
+                    bar,
+                    bounds,
+                    y: bar.top() + y + 20. * (1. - compact),
+                    align,
+                    opacity: compact * obstruction.alpha(),
+                    blur: (1. - compact).max(obstruction.blur()) * 0.5,
+                },
+            );
+        } else {
+            obstruction.remember(ui, 0., false);
         }
         if let Some(group) = large.filter(|_| fade < 1.) {
             let y = bar.top() + self.top + ROW - fraction * group.height();
             self.paint_text(
                 ui,
                 group,
-                bar.shrink2(vec2(TITLE_INSET, 0.)),
-                pos2(bar.center().x, y),
-                0.,
-                1. - fade,
+                TitleLayer {
+                    bar,
+                    bounds: bar.shrink2(vec2(TITLE_INSET, 0.)),
+                    y,
+                    align: 0.,
+                    opacity: 1. - fade,
+                    blur: fade,
+                },
             );
         }
     }
 
-    fn paint_text(
-        &self,
-        ui: &Ui,
-        group: Titles,
-        bounds: Rect,
-        origin: Pos2,
-        align: f32,
-        opacity: f32,
-    ) {
+    fn paint_text(&self, ui: &Ui, group: Titles, layer: TitleLayer) {
+        let TitleLayer {
+            bar,
+            bounds,
+            mut y,
+            align,
+            opacity,
+            blur,
+        } = layer;
         let alpha = self.title_alpha * opacity;
-        if alpha <= 0. || !ui.is_rect_visible(bounds) {
+        let clip = if self.expandable { bounds } else { bar };
+        if alpha <= 0. || !ui.is_rect_visible(clip) {
             return;
         }
-        let radius = self.title_blur * (1. - opacity) * if group.large { 1. } else { 0.5 };
+        let radius = self.title_blur * blur;
         let filter = self.buttons.filter.filter(|_| radius > 0.1);
         let slot = filter.map(|_| ui.painter().add(Shape::Noop));
-        let mut painter = ui.painter_at(bounds);
+        let mut painter = ui.painter_at(clip);
         // The host filter uses radius = 18 * (1 - opacity). Compensate in the
         // isolated layer so the final text follows its independent alpha.
         let factor = (1. - radius / 18.).clamp(alpha, 1.);
@@ -156,15 +180,36 @@ impl GlassTopAppBar<'_> {
         } else {
             painter.multiply_opacity(alpha);
         }
-        let mut y = origin.y;
+        let density = ui.pixels_per_point();
+        let px = |n: f32| (n * density).round() as i32;
+        let group_width = px(group.width());
+        let center = (px(bar.width()) - group_width) / 2;
         for line in std::iter::once(group.title).chain(group.subtitle) {
             let start = if ui.layout().prefer_right_to_left() {
                 bounds.right() - line.size().x
             } else {
                 bounds.left()
             };
-            let x = egui::lerp(start..=origin.x - line.size().x / 2., align);
-            let pos = pos2(x - line.rect.left(), y);
+            let x = if self.expandable {
+                egui::lerp(start..=bar.center().x - line.size().x / 2., align)
+            } else {
+                // Center the group and each line with separate pixel divisions.
+                let stop = center + (group_width - px(line.size().x)) / 2;
+                // Round the logical leading edge. An egui galley can retain
+                // fractional advances even when the measured slot is integral.
+                let offset = if ui.layout().prefer_right_to_left() {
+                    line.size().x
+                } else {
+                    0.
+                };
+                let start = px(start + offset - bar.left()) as f32;
+                let stop = (stop + px(offset)) as f32;
+                bar.left() + egui::lerp(start..=stop, align).round() / density - offset
+            };
+            let pos = pos2(
+                x - line.rect.left(),
+                y + crate::typography::app_bar_baseline(ui, &line),
+            );
             y += line.size().y;
             if filter.is_none() && radius > 0.5 {
                 // A small separable kernel keeps ordinary egui renderers usable
@@ -174,19 +219,23 @@ impl GlassTopAppBar<'_> {
                         let mut tap = painter.clone();
                         let weight = |i| if i == 0 { 0.5 } else { 0.25 };
                         tap.multiply_opacity(weight(dx) * weight(dy));
-                        tap.galley(
-                            pos + vec2(dx as f32, dy as f32) * (0.5 * radius),
-                            line.clone(),
-                            Color32::WHITE,
-                        );
+                        let delta = vec2(dx as f32, dy as f32) * (0.5 * radius);
+                        if !crate::typography::mask::heading(
+                            &tap,
+                            &line,
+                            pos2(x, y - line.size().y) + delta,
+                        ) {
+                            tap.galley(pos + delta, line.clone(), Color32::WHITE);
+                        }
                     }
                 }
-            } else {
+            } else if !crate::typography::mask::heading(&painter, &line, pos2(x, y - line.size().y))
+            {
                 painter.galley(pos, line, Color32::WHITE);
             }
         }
         if let (Some(filter), Some(slot)) = (filter, slot) {
-            filter(ui, slot, bounds, factor);
+            filter(ui, slot, clip, factor);
         }
     }
 

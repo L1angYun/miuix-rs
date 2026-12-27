@@ -39,6 +39,7 @@ impl Editor {
                     let response = ui.add_enabled(
                         self.enabled,
                         TextField::new(&mut self.text)
+                            .done(true)
                             .max_length_reject(self.limit)
                             .read_only(self.read_only),
                     );

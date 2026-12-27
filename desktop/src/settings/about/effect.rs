@@ -128,12 +128,26 @@ impl Field {
         [r, g, b, alpha]
     }
 
-    // Interpolate the shader field on the same mesh on both native renderers.
     pub fn paint(&self, ui: &Ui, bounds: Rect, opacity: f32, surface: Color32) {
         ui.painter().rect_filled(bounds, 0., surface);
-        if opacity <= 0. || !bounds.is_positive() {
+        if opacity <= 0. || !bounds.is_positive() || !ui.is_rect_visible(bounds) {
             return;
         }
+        let background = crate::gpu::about::Background {
+            time: self.time,
+            center: self.center,
+            height: self.height,
+            light: self.preset.light,
+            saturation: self.preset.saturation,
+            points: self
+                .points
+                .map(|(point, radius)| [point.x, point.y, radius, 0.]),
+            colors: self.colors,
+        };
+        if background.paint(ui, bounds, opacity) {
+            return;
+        }
+        // A subpixel or oversized panel does not need a dedicated GPU target.
         let mut mesh = Mesh::default();
         const NX: u32 = 32;
         const NY: u32 = 48;
@@ -264,6 +278,50 @@ fn field_noise(at: Vec2) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os2_and_os3_use_mesh_fallback_outside_local_target_limits() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(180., 240.));
+        for os3 in [false, true] {
+            for (width, opacity, fallback) in [
+                (0.25, 1., true),
+                (200., 1., true),
+                (180., 1., false),
+                (180., 0., false),
+            ] {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let size = vec2(width, 240.);
+                                let field =
+                                    Field::new(os3, false, false, false, size, Phase::default());
+                                field.paint(
+                                    ui,
+                                    Rect::from_min_size(Pos2::ZERO, size),
+                                    opacity,
+                                    Color32::WHITE,
+                                );
+                            });
+                    },
+                );
+                let has_mesh = output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+                    if m.texture_id == egui::TextureId::default() && m.is_valid() && m.vertices.len() > 4));
+                let has_request = output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(s.shape, egui::Shape::Callback(_)));
+                assert_eq!(has_mesh, fallback);
+                assert_eq!(has_request, !fallback && opacity > 0.);
+            }
+        }
+    }
 
     #[test]
     fn palette_cycle_and_field_bounds_follow_all_background_presets() {

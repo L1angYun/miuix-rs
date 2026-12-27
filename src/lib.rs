@@ -90,17 +90,22 @@ pub use icon::Icon;
 pub use symbols::Symbol;
 pub use text::*;
 
-pub use actions::{BreadcrumbBar, ButtonIcon, FloatingActionButton, IconButton};
+pub use actions::{
+    BreadcrumbBar, BreadcrumbBarColors, BreadcrumbBarState, BreadcrumbItem, ButtonIcon,
+    FloatingActionButton, IconButton, join_to_path,
+};
 pub use color::{ColorPalette, ColorPicker};
 pub use color_space::*;
-pub use controls::{Checkbox, ProgressIndicator, RadioButton, Slider, Switch};
+pub use controls::{
+    Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider, Switch,
+};
 pub use dialog::DialogResponse;
 pub use dismiss::*;
 pub use easing::*;
 pub use egui;
 pub use glass_actions::*;
 pub use glass_dialog::*;
-pub use input::{SearchBar, SearchClearButton, TextField};
+pub use input::{SearchBar, SearchBarResponse, SearchClearButton, TextField, TextFieldColors};
 pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup};
 pub use material::*;
 pub use menus::*;

@@ -6,6 +6,19 @@ use crate::{GlassShadow, GlassShape, glass_shadow};
 use egui::{TextureId, emath::GuiRounding};
 use std::cell::OnceCell;
 
+// AppContent.kt applies material.EdgeStrokes to the original toolbar.
+// The glass capsule has its own narrower, vertically lit preset.
+fn floating_stroke(dark: bool) -> crate::EdgeStroke {
+    crate::EdgeStroke {
+        width: 0.8,
+        bevel: if dark { 2. } else { 2.8 },
+        color: Color32::from_white_alpha(if dark { 15 } else { 13 }),
+        primary: crate::EdgeLightSource::new(0.5, 0.5, -0.5, if dark { 0.5 } else { 0.4 }),
+        secondary: crate::EdgeLightSource::new(0.5, 0.8, -0.5, 0.25),
+        peak: crate::EdgePeak::Axial,
+    }
+}
+
 pub(super) struct Options {
     align: Align,
     outside: f32,
@@ -108,40 +121,6 @@ impl<const F: bool> Navigation<'_, false, F> {
     }
 }
 
-// NavigationItemIcon uses a BadgedBox. Its end and top rulers come from
-// the item, independently of any narrower viewport clipping the bar.
-pub(super) fn paint_badge(ui: &Ui, badge: Badge<'_>, icon: Rect, item: Rect, scale: f32) {
-    let ppp = ui.pixels_per_point();
-    let painter = ui.painter_at(item);
-    let colors = crate::Colors::of(ui);
-    let style = TextStyle::new(11. * scale).line_height(16. / 11.);
-    let label = badge.text().map(|text| {
-        let mut job = style.layout_job(ui, text, colors.on_error, f32::INFINITY);
-        job.break_on_newline = false;
-        painter.layout_job(job)
-    });
-    let min = if label.is_some() { 16. } else { 6. };
-    let mut size = Vec2::splat(min).round_to_pixels(ppp);
-    if let Some(label) = &label {
-        let pad = 4.0_f32.round_to_pixels(ppp);
-        let text = label.size().round_to_pixels(ppp);
-        size = size.max(vec2(text.x + 2. * pad, text.y));
-    }
-    let overlap = crate::glass::Badges::overlap(min).round_to_pixels(ppp);
-    let left = if ui.layout().prefer_right_to_left() {
-        (icon.left() + overlap.x - size.x).max(item.left())
-    } else {
-        (icon.right() - overlap.x).min(item.right() - size.x)
-    };
-    let top = (icon.top() + overlap.y - size.y).max(item.top());
-    let rect = Rect::from_min_size(pos2(left, top), size);
-    fill_squircle(&painter, rect, size.y * 0.5, colors.error);
-    if let Some(label) = label {
-        let at = rect.center() - label.rect.center().to_vec2() + style.galley_offset(ui, &label);
-        painter.galley(at, label, colors.on_error);
-    }
-}
-
 #[derive(Debug, PartialEq)]
 struct Padding {
     bottom: f32,
@@ -150,6 +129,18 @@ struct Padding {
 }
 
 impl Insets {
+    /// Share the floating bar's caption tween, safe-area union and screen
+    /// corner minimum with GlassNavigationBar. The latter keeps the cutout
+    /// separate from the navigation inset for its iOS-specific policy.
+    pub(crate) fn floating_bottom_padding(&self, ui: &Ui, caption_id: Id, cutout: f32) -> f32 {
+        Self {
+            bottom: self.bottom.max(cutout),
+            ..*self
+        }
+        .padding(ui, true, caption_id)
+        .bottom
+    }
+
     fn padding(&self, ui: &Ui, floating: bool, caption_id: Id) -> Padding {
         if self.disabled {
             // The caption animation leaves composition with the insets.
@@ -297,7 +288,7 @@ pub(crate) fn centered(space: f32, ppp: f32) -> f32 {
 
 // Row.weight(1f) rounds each share, then gives the first children one
 // extra or one fewer pixel until the sum matches the measured row.
-fn docked_slot(usable: f32, count: f32, index: usize, ppp: f32) -> (f32, f32) {
+pub(crate) fn docked_slot(usable: f32, count: f32, index: usize, ppp: f32) -> (f32, f32) {
     let width = (usable * ppp).round();
     let share = (width / count).round();
     let remainder = width - share * count;
@@ -327,10 +318,16 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             return None;
         }
         let size = if icon { 12. } else { 14. } * self.font_scale;
-        Some(Caption::new(
+        // NavigationBarItem specifies font size and weight but no fixed
+        // leading. Desktop therefore includes the actual face's descent.
+        let mut style = TextStyle::new(size);
+        if !crate::typography::uses_platform_metrics(ui) {
+            style = style.line_height(14. / 12.);
+        }
+        Some(Caption::layout(
             ui,
             self.labels[index],
-            size,
+            style,
             width,
             selected,
             F,
@@ -359,7 +356,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         if hit.is_positive() {
             consume_background(ui, id, hit);
         }
-        if F {
+        if F && self.bar.blur.is_none() {
             if self.divider {
                 fill_squircle(ui.painter(), rect, radius, p.divider);
             }
@@ -383,27 +380,42 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             p.page_surface
         };
-        let mut fill = self.color.unwrap_or(default);
+        let fill = self.color.unwrap_or(default);
         if let Some(texture) = self.bar.blur {
+            // AppContent applies its tint inside textureBlur, then adds the
+            // Middle edge stroke. Drawing the shadow before this texture would
+            // include its solid interior in the captured background.
             crate::GlassSurface::new()
                 .corner_radius(radius)
                 .shadow(false)
-                .stroke(F)
+                .edge_stroke(F.then(|| floating_stroke(p.dark)))
+                .material([crate::GlassColorLayer::SrcOver(fill.gamma_multiply(if F {
+                    0.6
+                } else {
+                    0.8
+                }))])
+                .fill(fill)
                 .backdrop_texture(texture)
                 .paint(ui, inner);
-            fill = fill.gamma_multiply(if F { 0.6 } else { 0.8 });
-        }
-        if F {
+            if F && self.bar.shadow {
+                blur_shadow::paint(ui, inner, radius);
+            }
+            if F && self.divider {
+                let path = GlassShape::new(radius).contour(rect, false);
+                let line = egui::epaint::PathStroke::new(divider, p.divider).inside();
+                ui.painter().add(egui::Shape::closed_line(path, line));
+            }
+        } else if F {
             fill_squircle(ui.painter(), inner, radius, fill);
         } else {
             ui.painter().rect_filled(rect, 0., fill);
-            if self.divider {
-                ui.painter().rect_filled(
-                    Rect::from_min_size(rect.min, vec2(rect.width(), divider)),
-                    0.,
-                    p.divider,
-                );
-            }
+        }
+        if !F && self.divider {
+            ui.painter_at(rect).rect_filled(
+                Rect::from_min_size(rect.min, vec2(rect.width(), divider)),
+                0.,
+                p.divider,
+            );
         }
     }
 
@@ -516,6 +528,11 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             )
         } else {
             rect
+        };
+        let bounds = if crate::typography::uses_platform_metrics(ui) {
+            bounds.round_to_pixels(ppp)
+        } else {
+            bounds
         };
         self.bar_surface(ui, bounds, response.id);
         for cell in &mut cells {

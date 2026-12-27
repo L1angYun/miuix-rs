@@ -44,6 +44,7 @@ pub struct PagerState {
     position: f32,
     velocity: f32,
     target: usize,
+    navigating: bool,
     drag: Option<Drag>,
     wheel: Option<Wheel>,
     viewport: Option<(Rect, f32, usize)>,
@@ -59,6 +60,7 @@ impl PagerState {
             position: page as f32,
             velocity: 0.,
             target: page,
+            navigating: false,
             drag: None,
             wheel: None,
             viewport: None,
@@ -107,6 +109,7 @@ impl PagerState {
     /// a request for the current page. The next update clamps and returns
     /// the request. Ordinary per-frame selection sync has no such effect.
     pub fn request_page(&mut self, page: usize) {
+        self.navigating = true;
         self.drag = None;
         self.wheel = None;
         self.velocity = 0.;
@@ -146,6 +149,7 @@ impl PagerState {
     fn select(&mut self, page: usize) {
         if self.target != page {
             self.target = page;
+            self.navigating = true;
             // springAnimateToPage restarts from the actual offset at rest.
             self.velocity = 0.;
             self.drag = None;
@@ -291,6 +295,7 @@ impl PagerState {
                 return false;
             }
         }
+        self.navigating = false;
         self.velocity = 0.;
         self.position = (self.position + sign * dx / rect.width()).clamp(0., last as f32);
         if phase == TouchPhase::End {
@@ -361,6 +366,7 @@ impl PagerState {
         if duration == 0. {
             self.position = next;
         }
+        self.navigating = false;
         self.velocity = 0.;
         let wheel = self.wheel.get_or_insert_with(|| Wheel {
             last: now,
@@ -509,7 +515,38 @@ impl PagerState {
         }
     }
 
-    /// Follow a selected tab, returning the selected page after a possible swipe.
+    fn highlighted(&self) -> usize {
+        if self.navigating {
+            self.target
+        } else {
+            self.position.round() as usize
+        }
+    }
+
+    /// Keep the highlighted tab in sync with manual scrolling. Feed the returned
+    /// selection back on the next frame, replacing it when a tab is activated.
+    /// Programmatic navigation highlights the destination throughout travel.
+    pub fn update_selection(
+        &mut self,
+        ctx: &Context,
+        selected: usize,
+        count: usize,
+        viewport: Rect,
+        gesture: Option<PagerGesture>,
+        snap: bool,
+    ) -> usize {
+        // Compare with the highlight BEFORE this frame's motion. Echoing the
+        // nearest page back as a new target would cancel the drag or fling.
+        // An explicit request can also navigate back to the old target.
+        if self.requested.is_none() && selected != self.highlighted() {
+            self.request_page(selected);
+        }
+        self.update(ctx, self.target, count, viewport, gesture, snap);
+        self.highlighted()
+    }
+
+    /// Follow a selected tab, returning the destination after a possible swipe.
+    /// Use [`Self::update_selection`] instead for a tab that tracks drag progress.
     /// The viewport excludes fixed navigation controls.
     pub fn update(
         &mut self,
@@ -542,8 +579,12 @@ impl PagerState {
                 }
             }
         }
-        if !self.is_dragging() && (self.position != self.target as f32 || self.velocity != 0.) {
-            ctx.request_repaint();
+        if !self.is_dragging() {
+            if self.position != self.target as f32 || self.velocity != 0. {
+                ctx.request_repaint();
+            } else {
+                self.navigating = false;
+            }
         }
         self.target
     }
@@ -562,6 +603,7 @@ mod tests {
     use egui::{Id, Modifiers, RawInput, Sense, Vec2, pos2, vec2};
 
     mod contracts;
+    mod selection;
 
     struct Scene {
         ctx: Context,

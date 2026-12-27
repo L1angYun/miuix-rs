@@ -13,7 +13,7 @@ use std::time::Duration;
 mod tests;
 
 #[derive(Clone, Copy, Default)]
-struct TitleMotion {
+pub(crate) struct TitleMotion {
     scroll: f32,
     travel: f32,
     scrolling: bool,
@@ -25,7 +25,7 @@ impl TitleMotion {
     // MiuixScrollBehavior settles a partial collapse after 180 ms of wheel
     // inactivity or immediately after a drag or fling. The list and title
     // must use the same offset on every painted frame.
-    fn offset(&mut self, ui: &Ui, travel: f32) -> f32 {
+    pub(crate) fn offset(&mut self, ui: &Ui, travel: f32) -> f32 {
         if self.travel != travel {
             // A pinned small bar retains only contentOffset. On return it
             // expands when the list is at the top (TopAppBar.kt). A title
@@ -78,9 +78,114 @@ impl TitleMotion {
         self.scroll = offset;
         self.scrolling = scrolling;
     }
+
+    pub(crate) fn finish(
+        mut self,
+        ui: &mut Ui,
+        key: Id,
+        out: &mut egui::scroll_area::ScrollAreaOutput<bool>,
+        offset: f32,
+        top: f32,
+        bottom: f32,
+    ) {
+        let wheel = out.inner
+            && out.state.offset.y != offset
+            && ui.input(|i| i.smooth_scroll_delta.y == 0.);
+        // A wrapped title can exceed Margin's signed-byte range. Inset
+        // only the track while retaining the list's full viewport metrics.
+        let mut track = out.inner_rect;
+        track.min.y += top;
+        track.max.y -= bottom;
+        let thumb = VerticalScrollBar::new().attach_adapter(
+            ui,
+            out.id,
+            track,
+            &mut VerticalScrollAdapter::new(
+                &mut out.state.offset.y,
+                out.content_size.y,
+                out.inner_rect.height(),
+            ),
+        );
+        if thumb.as_ref().is_some_and(|r| r.changed()) {
+            out.state.store(ui.ctx(), out.id);
+        }
+        let dragging = ui.ctx().is_being_dragged(out.id.with("area"))
+            || thumb.is_some_and(|r| r.dragged() || r.changed());
+        // A drag-only sense can capture a stationary down immediately.
+        // Wait for actual vertical displacement before taking over a snap.
+        let scrolling = out.state.velocity().y != 0.
+            || (dragging && (self.scrolling || out.state.offset.y != offset));
+        self.record(ui.input(|i| i.time), out.state.offset.y, wheel, scrolling);
+        ui.data_mut(|d| d.insert_temp(key, self));
+    }
+}
+
+/// Visible pinned height and extra title travel, including the host's top
+/// clearance exactly once. The small classic bar has its own pinned layout.
+pub(crate) fn bar_dimensions(
+    ui: &Ui,
+    title: &str,
+    subtitle: &str,
+    inset: f32,
+    glass: bool,
+    wide: bool,
+) -> (f32, f32) {
+    let classic = || TopAppBar::new(title).subtitle(subtitle);
+    if wide && !glass {
+        return (inset + classic().small().expanded_height(ui), 0.);
+    }
+    let glass_bar = || {
+        GlassTopAppBar::new(title)
+            .subtitle(subtitle)
+            .top_inset(inset)
+    };
+    // Expandable Classic and Glass share TopAppBarLayout's fixed row.
+    let fixed = glass_bar().expandable(false).expanded_height(ui);
+    let expanded = if wide {
+        fixed
+    } else if glass {
+        glass_bar().expanded_height(ui)
+    } else {
+        inset + classic().expanded_height(ui)
+    };
+    (fixed, (expanded - fixed).max(0.))
+}
+
+pub(crate) fn glass_material<'a>(
+    ui: &Ui,
+    view: Rect,
+    bar: GlassTopAppBar<'a>,
+    blur: bool,
+    active: bool,
+) -> GlassTopAppBar<'a> {
+    if !blur {
+        return bar;
+    }
+    let texture = TextureId::User(u64::MAX - 3);
+    if active {
+        // ProgressiveTopAppBarBand has its own gradient. Don't inherit
+        // the examples' bottom-up blur or blend tokens.
+        crate::effects::Preview {
+            config: crate::effects::Config {
+                radius: GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS,
+                direction: 0,
+                curve: 0.6,
+                ..Default::default()
+            },
+            blend: 0,
+            texture,
+            dark: ui.visuals().dark_mode,
+        }
+        .begin(ui.painter(), view);
+    }
+    bar.backdrop_texture(TextureId::User(u64::MAX - 1))
+        .progressive_texture(texture)
+        .progressive_blur(true)
+        .foreground_filter(crate::gpu::bar_filter)
 }
 
 pub(super) struct Header {
+    obstruction: Option<f32>,
     enabled: bool,
     glass: bool,
     blur: bool,
@@ -89,6 +194,7 @@ pub(super) struct Header {
 impl Header {
     pub(super) fn new(page: &Destination) -> Self {
         Self {
+            obstruction: page.title_obstruction,
             enabled: page.show_top_app_bar,
             glass: page.glass_top,
             blur: page.blur,
@@ -107,18 +213,17 @@ impl Header {
         let view = ui.available_rect_before_wrap();
         let size = ui.ctx().screen_rect().size();
         let wide = size.x >= 840. || (size.x >= 600. && size.y < 1.2 * size.x);
-        let mut bar = GlassTopAppBar::new(title).expandable(!wide);
-        let travel = if self.enabled && !wide {
-            (bar.expanded_height(ui) - 64.).max(0.)
+        let (fixed, travel) = if self.enabled {
+            bar_dimensions(
+                ui,
+                title,
+                "",
+                GlassTopAppBar::MIN_TOP_INSET,
+                self.glass,
+                wide,
+            )
         } else {
-            0.
-        };
-        let fixed = if !self.enabled {
-            0.
-        } else if wide && !self.glass {
-            60.
-        } else {
-            64.
+            (0., 0.)
         };
         let navigation = matches!(route, NESTED_ROUTE | "Navigation test" | "Expansion detail");
         // These sections supply their own 12-point leading margin. The
@@ -160,38 +265,15 @@ impl Header {
                 // consumes the remaining wheel delta after this closure.
                 ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
             });
-        let wheel = out.inner
-            && out.state.offset.y != offset
-            && ui.input(|i| i.smooth_scroll_delta.y == 0.);
         let height = |offset: f32| fixed + (travel - offset).max(0.);
-        // A wrapped title can exceed Margin's signed-byte range. Inset
-        // only the track while retaining the list's full viewport metrics.
-        let mut track = out.inner_rect;
-        track.min.y += height(offset) + extra;
-        if navigation {
-            track.max.y -= 12.;
-        }
-        let thumb = VerticalScrollBar::new().attach_adapter(
+        motion.finish(
             ui,
-            out.id,
-            track,
-            &mut VerticalScrollAdapter::new(
-                &mut out.state.offset.y,
-                out.content_size.y,
-                out.inner_rect.height(),
-            ),
+            motion_key,
+            &mut out,
+            offset,
+            height(offset) + extra,
+            if navigation { 12. } else { 0. },
         );
-        if thumb.as_ref().is_some_and(|r| r.changed()) {
-            out.state.store(ui.ctx(), out.id);
-        }
-        let dragging = ui.ctx().is_being_dragged(out.id.with("area"))
-            || thumb.is_some_and(|r| r.dragged() || r.changed());
-        // A drag-only sense can capture a stationary down immediately.
-        // Wait for actual vertical displacement before taking over a snap.
-        let scrolling = out.state.velocity().y != 0.
-            || (dragging && (motion.scrolling || out.state.offset.y != offset));
-        motion.record(ui.input(|i| i.time), out.state.offset.y, wheel, scrolling);
-        ui.data_mut(|d| d.insert_temp(motion_key, motion));
         if !self.enabled {
             return false;
         }
@@ -207,30 +289,11 @@ impl Header {
         let colors = Colors::of(&header);
         let mut back = None;
         if self.glass {
-            if self.blur {
-                let texture = TextureId::User(u64::MAX - 3);
-                if offset > 0. {
-                    // ProgressiveTopAppBarBand has its own gradient. Don't
-                    // inherit the examples' bottom-up blur or blend tokens.
-                    crate::effects::Preview {
-                        config: crate::effects::Config {
-                            radius: GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS,
-                            direction: 0,
-                            curve: 0.6,
-                            ..Default::default()
-                        },
-                        blend: 0,
-                        texture,
-                        dark: header.visuals().dark_mode,
-                    }
-                    .begin(header.painter(), view);
-                }
-                bar = bar
-                    .backdrop_texture(TextureId::User(u64::MAX - 1))
-                    .progressive_texture(texture)
-                    .progressive_blur(true)
-                    .foreground_filter(crate::gpu::bar_filter);
+            let mut bar = GlassTopAppBar::new(title).expandable(!wide);
+            if let Some(x) = self.obstruction {
+                bar = bar.center_obstruction_start(x);
             }
+            let bar = glass_material(&header, view, bar, self.blur, offset > 0.);
             // ComponentPage uses canScrollBackward; Navigation uses the
             // scroll behavior's one-point threshold after title collapse.
             bar.scroll_offset(offset)

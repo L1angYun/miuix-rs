@@ -269,7 +269,12 @@ impl Gallery {
                     if !narrow {
                         ui.label(RichText::new("Rust").size(17.).color(p.foreground_variant));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(TabRow::new(&mut self.page, &TABS).width(330.));
+                            // Right-align the group without reversing its reading order.
+                            ui.allocate_ui_with_layout(
+                                vec2(330., 45.),
+                                Layout::left_to_right(Align::Center),
+                                |ui| ui.add(TabRow::new(&mut self.page, &TABS)),
+                            );
                         });
                     }
                 });
@@ -666,6 +671,8 @@ mod tests {
         assert_eq!(app.page, 1);
         frame(&mut app, &ctx, size, click(862., 47.));
         assert_eq!(app.page, 2);
+        frame(&mut app, &ctx, size, click(642., 47.));
+        assert_eq!(app.page, 0);
     }
 
     #[test]

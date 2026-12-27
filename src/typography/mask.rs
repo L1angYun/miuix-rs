@@ -1,0 +1,356 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Single-line heading and navigation masks. egui's atlas rounds each glyph advance to
+//! an integer pixel. At footnote size this can move the last letter of a
+//! short word by several pixels. Accumulate advances in font units and
+//! rasterize just once at the physical scale of the destination viewport.
+
+use ab_glyph::{Font, FontRef, GlyphId, OutlinedGlyph, point};
+use egui::{
+    Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions,
+    epaint::text::{FontData, Galley},
+    pos2,
+};
+use std::sync::{Arc, Weak};
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) const CACHE_SIZE: usize = 32;
+pub(crate) const CACHE_BYTES: usize = 2 * 1024 * 1024;
+// MiSans 4.003 OS/2 sCapHeight is 748 units for a 1000-unit em.
+pub(crate) const CAP_HEIGHT_EM: f32 = 0.748;
+
+#[derive(Clone)]
+pub(crate) struct Mask {
+    face: Weak<FontData>,
+    pub(crate) label: String,
+    em: f32,
+    half: bool,
+    pub(crate) texture: TextureHandle,
+    offset: egui::Vec2,
+}
+
+pub(crate) fn coverage(
+    outlines: Vec<OutlinedGlyph>,
+    bounds: Rect,
+) -> Option<(ColorImage, egui::Vec2)> {
+    if !bounds.is_positive() || bounds.width() > 2048. || bounds.height() > 256. {
+        return None;
+    }
+    let size = [bounds.width() as usize, bounds.height() as usize];
+    let mut image = ColorImage::filled(size, Color32::TRANSPARENT);
+    for outline in outlines {
+        let bb = outline.px_bounds();
+        let left = (bb.min.x - bounds.left()) as usize;
+        let top = (bb.min.y - bounds.top()) as usize;
+        outline.draw(|x, y, coverage| {
+            let pixel = &mut image[(left + x as usize, top + y as usize)];
+            let a = pixel.a() as f32;
+            *pixel =
+                Color32::from_white_alpha((a + (255. - a) * coverage.clamp(0., 1.)).round() as u8);
+        });
+    }
+    Some((image, bounds.min.to_vec2()))
+}
+
+pub(crate) struct Run<'a> {
+    pub face: Arc<FontData>,
+    pub label: &'a str,
+    pub em: f32,
+    pub half: bool,
+    pub origin: Pos2,
+    pub color: Color32,
+    pub cache_id: Id,
+}
+
+impl Run<'_> {
+    pub fn paint(
+        self,
+        painter: &Painter,
+        fits: impl Fn([usize; 2], egui::Vec2) -> bool,
+        build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
+    ) -> bool {
+        let Self {
+            face,
+            label,
+            em,
+            half,
+            origin,
+            color,
+            cache_id: id,
+        } = self;
+        let ctx = painter.ctx();
+        let density = painter.pixels_per_point();
+        let cached = ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<Vec<Mask>>(id);
+            let index = cache.iter().position(|m| {
+                m.em == em
+                    && m.half == half
+                    && m.label == label
+                    && std::ptr::eq(m.face.as_ptr(), Arc::as_ptr(&face))
+            })?;
+            cache[..=index].rotate_right(1);
+            Some((cache[0].texture.clone(), cache[0].offset))
+        });
+        let (texture, offset) = if let Some((texture, offset)) = cached {
+            if !fits(texture.size(), offset) {
+                return false;
+            }
+            (texture, offset)
+        } else {
+            let Some((pixels, offset)) = build(&face) else {
+                return false;
+            };
+            if !fits(pixels.size, offset) {
+                return false;
+            }
+            let texture = ctx.load_texture("miuix::glyph-mask", pixels, TextureOptions::LINEAR);
+            ctx.data_mut(|d| {
+                let cache = d.get_temp_mut_or_default::<Vec<Mask>>(id);
+                cache.insert(
+                    0,
+                    Mask {
+                        face: Arc::downgrade(&face),
+                        label: label.into(),
+                        em,
+                        half,
+                        texture: texture.clone(),
+                        offset,
+                    },
+                );
+                let mut remaining = CACHE_BYTES;
+                let keep = cache
+                    .iter()
+                    .take(CACHE_SIZE)
+                    .take_while(|m| {
+                        let Some(rest) = remaining.checked_sub(m.texture.byte_size()) else {
+                            return false;
+                        };
+                        remaining = rest;
+                        true
+                    })
+                    .count();
+                cache.truncate(keep);
+            });
+            (texture, offset)
+        };
+        let rect = Rect::from_min_size((origin + offset) / density, texture.size_vec2() / density);
+        painter.image(
+            texture.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            color,
+        );
+        true
+    }
+}
+
+// MiSans large titles. Shape before tracking, so kerning and ligatures adjust
+// both the current glyph and the start of every following glyph.
+const TRACKING: f32 = -0.022;
+const TITLE_INK: f32 = 31. / 32.;
+
+fn shaped_ink(
+    face: &FontData,
+    label: &str,
+    em: f32,
+    desktop: bool,
+    center: Option<bool>,
+) -> Option<(ColorImage, egui::Vec2)> {
+    let font = FontRef::try_from_slice_and_index(&face.font, face.index).ok()?;
+    let units = font.units_per_em()?;
+    let shaper = rustybuzz::Face::from_slice(&face.font, face.index)?;
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(label);
+    buffer.guess_segment_properties();
+    let glyphs = rustybuzz::shape(&shaper, &[], buffer);
+    let ink = if desktop { em } else { em * TITLE_INK };
+    let scale = font.height_unscaled() * ink / units;
+    let tracking = if desktop { 0. } else { TRACKING * em };
+    let mut pen = match center {
+        Some(half) => {
+            let width = glyphs
+                .glyph_positions()
+                .iter()
+                .map(|p| p.x_advance as f32)
+                .sum::<f32>()
+                * em
+                / units;
+            (if half { 0.5 } else { 0. }) - 0.5 * width
+        }
+        None => -0.5 * tracking,
+    };
+    let mut outlines = Vec::with_capacity(glyphs.len());
+    let mut bounds = Rect::NOTHING;
+    for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
+        let id = GlyphId(info.glyph_id.try_into().ok()?);
+        if id.0 == 0 {
+            return None;
+        }
+        let x = ((pen + pos.x_offset as f32 * em / units) * 4.).round() * 0.25;
+        let y = (if desktop { 0. } else { 0.25 }) - pos.y_offset as f32 * em / units;
+        pen += pos.x_advance as f32 * em / units + tracking;
+        if id == font.glyph_id(' ') {
+            continue;
+        }
+        let outline = font.outline_glyph(id.with_scale_and_position(scale, point(x, y)))?;
+        let bb = outline.px_bounds();
+        bounds = bounds.union(Rect::from_min_max(
+            pos2(bb.min.x, bb.min.y),
+            pos2(bb.max.x, bb.max.y),
+        ));
+        outlines.push(outline);
+    }
+    coverage(outlines, bounds)
+}
+
+fn plain_run(g: &Galley) -> bool {
+    let Some(first) = g.job.sections.first() else {
+        return false;
+    };
+    let f = &first.format;
+    f.background == Color32::TRANSPARENT
+        && f.extra_letter_spacing == 0.
+        && !f.italics
+        && f.underline.is_empty()
+        && f.strikethrough.is_empty()
+        && g.job.sections.iter().all(|s| s.format == *f)
+}
+
+/// Center one unelided desktop label on its measured baseline. Shaping
+/// advances stay fractional until the final glyph is rasterized.
+pub(crate) fn platform_label(
+    painter: &Painter,
+    galley: &Galley,
+    center_baseline: Pos2,
+    color: Color32,
+) -> bool {
+    let Some(first) = galley.job.sections.first() else {
+        return false;
+    };
+    let font = &first.format.font_id;
+    let label = galley.text();
+    if galley.elided
+        || galley.rows.len() != 1
+        || label.is_empty()
+        || label.len() > 96
+        || !label.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        || !plain_run(galley)
+        || ![
+            super::FontWeight::Normal,
+            super::FontWeight::Medium,
+            super::FontWeight::Semibold,
+            super::FontWeight::Bold,
+        ]
+        .iter()
+        .any(|weight| weight.family() == font.family)
+            && font.family != super::navigation_family()
+    {
+        return false;
+    }
+    let density = painter.pixels_per_point();
+    let em = font.size * density;
+    if !(8.0..=192.0).contains(&em) {
+        return false;
+    }
+    let ctx = painter.ctx();
+    let Some(face) = ctx.fonts(|fonts| {
+        let lock = fonts.lock();
+        let defs = lock.fonts.definitions();
+        let name = defs.families.get(&font.family)?.first()?;
+        defs.font_data.get(name).cloned()
+    }) else {
+        return false;
+    };
+    let max = ctx.input(|i| i.max_texture_side);
+    let cx = (center_baseline.x * density * 2.).round() * 0.5;
+    let half = cx.fract() != 0.;
+    let origin = pos2(cx.floor(), (center_baseline.y * density).round());
+    let fits = |[w, h]: [usize; 2], offset: egui::Vec2| {
+        let radius = 0.5 * galley.job.wrap.max_width * density;
+        let left = cx.floor() + offset.x - center_baseline.x * density;
+        w.max(h) <= max && left >= (-radius).floor() && left + w as f32 <= radius.ceil()
+    };
+    Run {
+        face,
+        label,
+        em,
+        half,
+        origin,
+        color,
+        cache_id: Id::new("miuix::platform::labels"),
+    }
+    .paint(painter, fits, |face| {
+        shaped_ink(face, label, em, true, Some(half))
+    })
+}
+
+/// Unelided one-line display text in the host's opt-in MiSans family.
+/// Keep the original galley for accessibility, layout and fallback rendering.
+pub(crate) fn heading(painter: &Painter, line: &Galley, left_top: Pos2) -> bool {
+    let Some(first) = line.job.sections.first() else {
+        return false;
+    };
+    let format = &first.format;
+    let label = line.text();
+    if format.font_id.size < 28.
+        || format.font_id.family != super::FontWeight::Normal.family()
+        || line.elided
+        || line.rows.len() != 1
+        || label.is_empty()
+        || label.len() > 96
+        || line.job.halign != egui::Align::Min
+        || !plain_run(line)
+        || !label.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        return false;
+    }
+    let density = painter.pixels_per_point();
+    let em = format.font_id.size * density;
+    if !(16.0..=192.0).contains(&em) {
+        return false;
+    }
+    let ctx = painter.ctx();
+    let Some(face) = ctx.fonts(|fonts| {
+        let lock = fonts.lock();
+        let defs = lock.fonts.definitions();
+        let name = defs.families.get(&format.font_id.family)?.first()?;
+        defs.font_data.get(name).cloned()
+    }) else {
+        return false;
+    };
+    let max = ctx.input(|i| i.max_texture_side);
+    let cap = CAP_HEIGHT_EM * TITLE_INK * em;
+    let center = (left_top.y + 0.5 * line.size().y) * density;
+    let desktop = super::platform_enabled(ctx);
+    let baseline = if desktop {
+        let Some(info) = super::face_metrics(ctx, &format.font_id) else {
+            return false;
+        };
+        (center + (info.ascent - info.height * 0.5) * em).round()
+    } else {
+        (center + cap * 0.5 - 0.25).round()
+    };
+    let origin = pos2((left_top.x * density).round(), baseline);
+    let fits = |[w, h]: [usize; 2], offset: egui::Vec2| {
+        let left = origin.x + offset.x - left_top.x * density;
+        // Permit one pixel of antialiasing across the unrounded edge.
+        w.max(h) <= max
+            && left >= -1.
+            && left + w as f32 <= (line.job.wrap.max_width * density).ceil()
+    };
+    Run {
+        face,
+        label,
+        em,
+        half: false,
+        origin,
+        color: format.color,
+        cache_id: Id::new(("miuix::heading::masks", desktop)),
+    }
+    .paint(painter, fits, |face| {
+        shaped_ink(face, label, em, desktop, None)
+    })
+}

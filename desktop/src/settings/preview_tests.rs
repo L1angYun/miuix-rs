@@ -1,0 +1,373 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{CentralPanel, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, ViewportId};
+
+fn frame(
+    ctx: &Context,
+    width: f32,
+    density: f32,
+    events: Vec<Event>,
+    mut body: impl FnMut(&mut Ui),
+) -> FullOutput {
+    let mut raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(width, 1563.) / density,
+        )),
+        events,
+        ..Default::default()
+    };
+    raw.viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(density);
+    ctx.run(raw, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            body(ui);
+        });
+    })
+}
+
+#[test]
+fn separate_preview_margins_weights_and_aspect_ratios_use_pixel_constraints() {
+    let ctx = Context::default();
+    for (width, density, wide) in [
+        (720., 1.75, false),
+        (473., 1.25, false),
+        (909., 1.5, true),
+        (440., 2., true),
+    ] {
+        let px = |v: f32| (v * density).round();
+        frame(&ctx, width, density, vec![], |ui| {
+            let previews = preview_row(ui, wide);
+            let [a, b] = previews.each_ref().map(|p| p.response.rect);
+            let gap = px(4.);
+            let room = width - 2. * px(12.) - gap;
+            assert_eq!(px(a.width()), (room / 2.).floor());
+            assert_eq!(px(b.width()), (room / 2.).ceil());
+            assert_eq!(px(a.left()), px(12.));
+            assert_eq!(px(b.right()), width - px(12.));
+            assert_eq!(px(b.left() - a.right()), gap);
+            for p in previews {
+                let card = p.response.rect;
+                assert_eq!(px(card.top()), px(8.));
+                assert_eq!(px(p.border.top()), px(8.) + px(6.));
+                assert_eq!(px(p.image.top()), px(8.) + 2. * px(6.));
+                assert_eq!(px(p.image.width()), px(card.width()) - 2. * px(6.));
+                assert_eq!(
+                    px(p.image.height()),
+                    (px(p.image.width()) / if wide { 2. } else { 1. }).round()
+                );
+                assert_eq!(px(p.label_top.y - p.border.bottom()), px(8.));
+                assert_eq!(
+                    px(card.bottom() - p.label_top.y),
+                    px(6.) + p.label.rows.len() as f32 * px(PREVIEW_TEXT.line_height_points())
+                );
+            }
+            assert_eq!(px(ui.cursor().top() - a.bottom().max(b.bottom())), px(12.));
+        });
+    }
+}
+
+#[test]
+fn both_inner_margins_are_clickable_and_selection_updates_in_the_release_frame() {
+    let ctx = Context::default();
+    let (width, density) = (720., 1.75);
+    let mut hits = [Rect::NOTHING; 2];
+    frame(&ctx, width, density, vec![], |ui| {
+        hits = preview_row(ui, false).map(|p| p.response.rect)
+    });
+    let mut settings = Settings::new(false);
+    settings.sub = 1;
+    let mut run = |events| {
+        let out = frame(&ctx, width, density, events, |ui| {
+            settings.show(ui);
+        });
+        (settings.dark, settings.follow_system, out)
+    };
+    run(vec![]);
+    for (idx, pos) in [
+        (1, hits[1].center_top() + vec2(0., 1.)),
+        (0, hits[0].center_bottom() - vec2(0., 1.)),
+    ] {
+        for pressed in [true, false] {
+            let (dark, system, out) = run(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            if !pressed {
+                assert_eq!(dark, idx == 1);
+                assert!(!system);
+                let selected: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        let Shape::Path(path) = &s.shape else {
+                            return None;
+                        };
+                        (path.closed && path.stroke.width == 3.)
+                            .then(|| Rect::from_points(&path.points))
+                    })
+                    .collect();
+                assert_eq!(selected.len(), 1);
+                assert!((selected[0].center().x - hits[idx].center().x).abs() < 0.01);
+                assert!((selected[0].width() + 3. - hits[idx].width()).abs() < 0.01);
+            }
+        }
+    }
+}
+
+#[test]
+fn preference_trailing_slot_reserves_its_spacer_before_the_sixty_percent_cap() {
+    let ctx = Context::default();
+    for density in [1.2, 1.5, 1.75, 2.] {
+        frame(&ctx, 509., density, vec![], |ui| {
+            let (row, trailing) = setting_row(ui, "Label", 56.5, |ui| ui.max_rect());
+            let px = |points: f32| (points * density).round() as i32;
+            assert_eq!(px(row.rect.right() - trailing.right()), px(16.));
+            let room = px(row.rect.width()) - 2 * px(16.) - px(8.);
+            assert_eq!(px(trailing.width()), room * 6 / 10);
+        });
+    }
+}
+
+#[test]
+fn settings_group_insets_match_rounded_physical_margins() {
+    let ctx = Context::default();
+    for scale in [1.2, 1.5, 1.75, 2.] {
+        for squircle in [true, false] {
+            frame(&ctx, 720., scale, vec![], |ui| {
+                ui.add_space(dp(ui, 12.));
+                let mut width = 0.;
+                let mut top = 0.;
+                group(ui, squircle, |ui| {
+                    top = ui.cursor().top();
+                    width = ui.available_width();
+                    ui.allocate_space(vec2(width, 40.));
+                });
+                let inset = (12. * scale).round();
+                assert_eq!((width * scale).round(), 720. - 2. * inset);
+                assert_eq!((top * scale).round(), inset);
+                assert_eq!(((ui.cursor().top() - top - 40.) * scale).round(), inset);
+            });
+        }
+    }
+}
+
+fn platform_context() -> Context {
+    use miuix::typography::{FontWeight, set_platform_metrics};
+
+    let ctx = Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let family = fonts.families[&egui::FontFamily::Proportional].clone();
+    for weight in [FontWeight::Normal, FontWeight::Medium, FontWeight::Bold] {
+        fonts.families.insert(weight.family(), family.clone());
+    }
+    ctx.set_fonts(fonts);
+    set_platform_metrics(&ctx, true);
+    ctx
+}
+
+#[test]
+fn preview_edges_fade_over_one_pixel_without_doubling_translucent_fills() {
+    let ctx = Context::default();
+    for density in [1., 1.25, 1.75, 2.] {
+        let fill = C::from_white_alpha(89);
+        let rect = Rect::from_min_size(egui::pos2(22., 40.), vec2(121., 6.));
+        let output = frame(&ctx, 720., density, vec![], |ui| {
+            gradient(ui.painter(), rect, 3., DEFAULT_EXTENSION, fill, fill);
+            gradient(
+                ui.painter(),
+                Rect::NOTHING,
+                3.,
+                DEFAULT_EXTENSION,
+                fill,
+                fill,
+            );
+        });
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mesh.is_valid());
+        assert_eq!(mesh.vertices[0].pos, rect.center());
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.color == fill || v.color == C::TRANSPARENT)
+        );
+        for pair in mesh.vertices[1..].as_chunks::<2>().0 {
+            assert_eq!(pair[0].color, fill);
+            assert_eq!(pair[1].color, C::TRANSPARENT);
+            assert!((pair[0].pos.distance(pair[1].pos) * density - 1.).abs() < 0.001);
+        }
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| mesh.vertices[i as usize].pos);
+            assert!((b - a).rot90().dot(c - a) <= 0.);
+        }
+    }
+}
+
+#[test]
+fn platform_previews_use_the_medium_face_and_measure_every_wrapped_line() {
+    let ctx = platform_context();
+    for (width, density, wide) in [(720., 1.75, false), (178., 1.5, false), (943., 1.25, true)] {
+        let mut wrapped = false;
+        frame(&ctx, width, density, vec![], |ui| {
+            let previews = preview_row(ui, wide);
+            let height = PREVIEW_TEXT.line_height_for(ui);
+            let font = PREVIEW_TEXT.font_id(ui);
+            let mut bottom = 0_f32;
+            for preview in previews {
+                let rows = preview.label.rows.len();
+                wrapped |= rows > 1;
+                let format = &preview.label.job.sections[0].format;
+                assert_eq!(format.font_id, font);
+                assert_eq!(format.extra_letter_spacing, 0.);
+                assert_eq!(format.line_height, Some(height));
+                let end = preview.label_top.y + height * rows as f32 + dp(ui, 6.);
+                assert!((preview.response.rect.bottom() - end).abs() < 0.01);
+                bottom = bottom.max(end);
+            }
+            assert_eq!(
+                ((ui.cursor().top() - bottom) * density).round(),
+                (12. * density).round()
+            );
+        });
+        if width < 200. {
+            assert!(wrapped);
+        }
+    }
+}
+
+#[test]
+fn platform_settings_use_the_switch_height_and_the_component_minimum() {
+    for density in [1., 1.25, 1.75, 2.] {
+        let ctx = platform_context();
+        let mut observed = [0.; 3];
+        let mut expected = [0.; 3];
+        let px = |v: f32| (v * density).round();
+        frame(&ctx, 720., density, vec![], |ui| {
+            let mut checked = false;
+            let mut index = 0;
+            let start = ui.cursor().top();
+            toggle(ui, "Show FPS Monitor", &mut checked);
+            let next = ui.cursor().top();
+            let arrow = arrow(ui, "Theme Settings", "", None);
+            let menu = dropdown(ui, "Style", &mut index, &["Original", "Glass"]);
+            let title = px(TextStyle::new(17.).medium().line_height_for(ui));
+            let row = |slot: f32| px(56.).max(2. * px(16.) + title.max(px(slot)));
+            expected = [row(28.), row(16.), row(16.)];
+            observed = [
+                px(next - start),
+                px(arrow.rect.height()),
+                px(menu.rect.height()),
+            ];
+        });
+        assert_eq!(observed, expected, "density={density}");
+    }
+}
+
+#[test]
+fn global_scale_slider_and_dialog_handle_their_own_clicks() {
+    for native in [false, true] {
+        for on_slider in [true, false] {
+            let ctx = if native {
+                platform_context()
+            } else {
+                Context::default()
+            };
+            let mut settings = Settings::new(false);
+            let mut draw = |events| {
+                let mut target = Pos2::ZERO;
+                frame(&ctx, 720., 1.75, events, |ui| {
+                    settings.scale_preference(ui);
+                    let y = if on_slider {
+                        ui.cursor().top() - dp(ui, 16.) - dp(ui, 28.) * 0.5
+                    } else {
+                        dp(ui, 16.) + 8.
+                    };
+                    target = egui::pos2(ui.max_rect().center().x, y);
+                });
+                target
+            };
+            let pos = draw(vec![]);
+            for pressed in [true, false] {
+                draw(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert_eq!(settings.scale_input.is_some(), !on_slider);
+            assert_eq!(settings.applied_scale, if on_slider { 95. } else { 100. });
+        }
+    }
+}
+
+#[test]
+fn changing_visible_preferences_keeps_the_next_row_stable_and_clickable() {
+    exercise_setting_changes(Context::default());
+    exercise_setting_changes(platform_context());
+}
+
+fn exercise_setting_changes(ctx: Context) {
+    let mut settings = Settings::new(false);
+    let mut render = |events| {
+        let output = frame(&ctx, 720., 1.75, events, |ui| {
+            settings.show(ui);
+        });
+        let label = |text| {
+            output.shapes.iter().find_map(|item| match &item.shape {
+                Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+        };
+        (
+            label("Show TopAppBar"),
+            label("TopAppBar Style"),
+            label("Show NavigationBar"),
+            label("Theme Settings"),
+            settings.sub,
+        )
+    };
+    let start = render(vec![]);
+    let mut click = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(vec![Event::PointerMoved(pos), button(true)]);
+        render(vec![button(false)]);
+        render(vec![])
+    };
+    let hidden = click(start.0.unwrap());
+    assert!(
+        start.1.is_some() && hidden.1.is_none(),
+        "{start:?} → {hidden:?}"
+    );
+    assert!(hidden.2.unwrap().y < start.2.unwrap().y);
+    let restored = click(hidden.0.unwrap());
+    assert_eq!(start, restored);
+    let theme = click(restored.3.unwrap());
+    assert_eq!(theme.4, 1);
+}

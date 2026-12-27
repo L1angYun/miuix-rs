@@ -24,14 +24,15 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Color32, FontId, Frame, InnerResponse, Margin, Rect, Response, Sense, Ui, Vec2, Widget,
-    WidgetInfo, WidgetType,
-    text::{LayoutJob, TextWrapping},
-    vec2,
+    Frame, InnerResponse, Margin, Response, Sense, Ui, Vec2, Widget, WidgetInfo, WidgetType,
 };
+#[cfg(test)]
+use egui::{Rect, vec2};
 
+#[cfg(test)]
+use crate::Palette;
 use crate::{
-    Checkbox, Palette, Preference, RangeSlider, Slider, Switch, Symbol, controls::paint_check,
+    Checkbox, Preference, RangeSlider, Slider, Switch, controls::paint_check,
     surfaces::PreferenceAction,
 };
 
@@ -346,42 +347,7 @@ impl Widget for RadioButtonPreference<'_> {
     }
 }
 
-// Preference lays out the end slot from right to left. Allocate the chevron
-// first to preserve its size even when a value string is very long.
-fn end_actions(ui: &mut Ui, value: Option<&str>, arrow: bool) {
-    let p = Palette::of(ui);
-    let tint = if !crate::nav::paint_enabled(ui) {
-        p.disabled_on_secondary_variant
-    } else if p.dark {
-        Color32::from_white_alpha(102)
-    } else {
-        Color32::from_black_alpha(102)
-    };
-    ui.spacing_mut().item_spacing.x = 8.;
-    if arrow {
-        let (rect, _) = ui.allocate_exact_size(vec2(10., 16.), Sense::hover());
-        Symbol::Next.paint_weighted(
-            ui.painter(),
-            Rect::from_center_size(rect.center(), vec2(12., 32.)),
-            tint,
-            250.,
-        );
-    }
-    if let Some(value) = value {
-        let width = ui.available_width().max(0.);
-        if width > 0. {
-            let mut job =
-                LayoutJob::simple_singleline(value.to_owned(), FontId::proportional(14.), tint);
-            job.wrap = TextWrapping::truncate_at_width(width);
-            let line = ui.painter().layout_job(job);
-            let (rect, response) = ui.allocate_exact_size(line.size(), Sense::hover());
-            if line.elided {
-                response.on_hover_text(value);
-            }
-            ui.painter().galley(rect.min, line, tint);
-        }
-    }
-}
+pub(crate) mod end_actions;
 
 /// An action row with the light Miuix Next symbol and an optional trailing value.
 #[must_use = "add the arrow preference with ui.add(...)"]
@@ -417,11 +383,12 @@ impl<'a> ArrowPreference<'a> {
     /// is independent of the main navigation click.
     pub fn show<R>(self, ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         self.row.show(ui, |ui| {
-            end_actions(ui, self.value, true);
-            if let Some(end) = self.end {
-                end(ui);
-            }
-            actions(ui)
+            end_actions::preference(ui, true, self.value, None, |ui| {
+                if let Some(end) = self.end {
+                    end(ui);
+                }
+                actions(ui)
+            })
         })
     }
 }
@@ -568,11 +535,7 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
             ui.spacing_mut().item_spacing.y = 0.;
             let margin = self.row.margin;
             let header = self.row.above_track().show(ui, |ui| {
-                end_actions(ui, None, self.clickable);
-                if let Some(end) = self.end {
-                    end(ui);
-                }
-                end_actions(ui, self.value, false);
+                end_actions::preference(ui, self.clickable, self.value, self.end, |_| ());
             });
             let side = ((ui.available_width() - 29.) * 0.5).max(0.) as i8;
             let slider = Frame::NONE

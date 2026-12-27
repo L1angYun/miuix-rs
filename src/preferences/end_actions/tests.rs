@@ -1,0 +1,227 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use crate::{
+    ArrowPreference, GlassDropdownPreference, SliderPreference, SpinnerPreference,
+    typography::{FontWeight, set_platform_metrics},
+};
+use egui::{
+    CentralPanel, Context, FontDefinitions, FontFamily, Frame, FullOutput, Layout, Pos2, RawInput,
+    UiBuilder, ViewportId,
+};
+
+fn frame(
+    platform: bool,
+    density: f32,
+    width: f32,
+    rtl: bool,
+    mut show: impl FnMut(&mut Ui),
+) -> FullOutput {
+    let ctx = Context::default();
+    let mut fonts = FontDefinitions::default();
+    let family = fonts.families[&FontFamily::Proportional].clone();
+    for weight in [FontWeight::Normal, FontWeight::Medium] {
+        fonts.families.insert(weight.family(), family.clone());
+    }
+    ctx.set_fonts(fonts);
+    set_platform_metrics(&ctx, platform);
+    let mut raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+        ..Default::default()
+    };
+    raw.viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(density);
+    ctx.run(raw, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let align = if rtl { Align::Max } else { Align::Min };
+            ui.with_layout(Layout::top_down(align), &mut show);
+        });
+    })
+}
+
+fn image(output: &FullOutput) -> &egui::epaint::Mesh {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Mesh(mesh) => Some(mesh.as_ref()),
+            _ => None,
+        })
+        .expect("arrow image")
+}
+
+#[test]
+fn dropdown_anchor_wraps_all_selected_lines_and_centers_the_unbounded_icon() {
+    for scale in [1., 1.25, 1.75, 2.] {
+        let mut anchor = Rect::NOTHING;
+        let output = frame(true, scale, 320., false, |ui| {
+            let bounds = Rect::from_min_size(egui::pos2(0., 40.), vec2(200., 20.));
+            let mut slot = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(bounds)
+                    .layout(Layout::right_to_left(Align::Min)),
+            );
+            anchor = dropdown(&mut slot, "One\nTwo\nThree");
+        });
+        let (text, clip) = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some((text, shape.clip_rect)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(text.galley.rows.len(), 3);
+        assert!(!text.galley.elided);
+        assert_eq!(text.galley.job.halign, Align::Max);
+        let px = |v: f32| (v * scale).round();
+        let arrow = image(&output).calc_bounds();
+        let fit_height = px(32.).min(px(14.) / Symbol::CallOutMenu.width_ratio());
+        assert_eq!(
+            px(arrow.width()),
+            (fit_height * Symbol::CallOutMenu.width_ratio()).round()
+        );
+        assert_eq!(px(arrow.height()), fit_height.round());
+        assert_eq!(px(anchor.right() - clip.right()), px(8.) + px(10.));
+        assert_eq!(px(anchor.height()), px(clip.height()));
+        assert!((arrow.center().y - anchor.center().y).abs() * scale <= 1.01);
+        assert!(arrow.right() > anchor.right());
+    }
+}
+
+#[test]
+fn empty_or_constrained_values_do_not_reserve_a_phantom_gap() {
+    for (value, width) in [("", 200.), ("Long", 7.), ("Narrow", 0.)] {
+        frame(true, 1.75, 340., false, |ui| {
+            let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, 20.));
+            let mut slot = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(bounds)
+                    .layout(Layout::right_to_left(Align::Min)),
+            );
+            let anchor = dropdown(&mut slot, value);
+            assert_eq!(
+                (anchor.width() * 1.75).round(),
+                (width * 1.75).round().min(18.)
+            );
+            assert_eq!((anchor.height() * 1.75).round(), 28.);
+        });
+    }
+}
+
+#[test]
+fn glass_and_classic_spinners_share_value_geometry_in_both_font_modes() {
+    for platform in [false, true] {
+        for width in [166., 400.] {
+            let draw = |glass| {
+                let mut rect = Rect::NOTHING;
+                let output = frame(platform, 1.75, width, false, |ui| {
+                    let mut index = 0;
+                    let labels = ["Automatic contrast adjustment"];
+                    rect = if glass {
+                        ui.add(GlassDropdownPreference::new("Mode", &mut index, &labels))
+                    } else {
+                        ui.add(SpinnerPreference::new("Mode", &mut index, &labels))
+                    }
+                    .rect;
+                });
+                let clip = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Text(text) if text.galley.text().starts_with("Automatic") => {
+                            if platform && width < 200. {
+                                assert!(text.galley.rows.len() > 1);
+                                assert!(!text.galley.elided);
+                            }
+                            Some(shape.clip_rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let icon = image(&output).calc_bounds();
+                assert!(clip.right() < icon.left());
+                assert!(rect.contains_rect(clip));
+                (rect, clip, icon)
+            };
+            assert_eq!(draw(false), draw(true));
+        }
+    }
+}
+
+#[test]
+fn custom_scale_value_centers_the_chevron_and_preserves_the_response() {
+    for rtl in [false, true] {
+        let mut value = Rect::NOTHING;
+        let output = frame(true, 1.75, 400., rtl, |ui| {
+            let row = ArrowPreference::new("Global Scale")
+                .end_actions(|ui| {
+                    value = ui
+                        .add(Text::new("100%").style(TextStyles::default().body2))
+                        .rect;
+                })
+                .show(ui, |_| 37);
+            assert_eq!(row.inner, 37);
+        });
+        let mesh = image(&output);
+        let icon = mesh.calc_bounds();
+        assert!((icon.center().y - value.center().y).abs() * 1.75 <= 1.01);
+        assert_eq!(icon.center().x < value.center().x, rtl);
+        assert_eq!((icon.width() * 1.75).round(), 20.);
+        let left = mesh
+            .vertices
+            .iter()
+            .find(|v| v.pos.x == icon.left())
+            .unwrap();
+        assert_eq!(left.uv.x, f32::from(rtl));
+    }
+}
+
+#[test]
+fn slider_chevron_tracks_the_full_custom_action_even_without_value_text() {
+    let mut custom = Rect::NOTHING;
+    let output = frame(true, 1.75, 400., false, |ui| {
+        ui.add(
+            SliderPreference::new("Contrast", &mut 0.5, 0.0..=1.0)
+                .clickable()
+                .end_actions(|ui| {
+                    custom = ui.allocate_exact_size(vec2(60., 32.), Sense::hover()).0;
+                }),
+        );
+    });
+    let icon = image(&output).calc_bounds();
+    assert!((icon.center().y - custom.center().y).abs() <= 0.01);
+    assert!(custom.right() < icon.left());
+}
+
+#[test]
+fn unbounded_painter_overhang_respects_the_parent_clip_and_disabled_tint() {
+    let viewport = Rect::from_min_max(egui::pos2(0., 21.), egui::pos2(386., 59.));
+    let mut disabled = Color32::TRANSPARENT;
+    let output = frame(true, 1.75, 400., false, |ui| {
+        ui.shrink_clip_rect(viewport);
+        disabled = Colors::of(ui).disabled_on_secondary_variant;
+        ui.add_enabled(false, SpinnerPreference::new("Mode", &mut 0, &["Glass"]));
+    });
+    let arrow = output
+        .shapes
+        .iter()
+        .find(|s| matches!(s.shape, Shape::Mesh(_)))
+        .unwrap();
+    assert_eq!(arrow.clip_rect, viewport);
+    assert!(image(&output).calc_bounds().right() > viewport.right());
+    let (value, clip) = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Glass" => Some((t, s.clip_rect)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(value.galley.job.sections[0].format.color, disabled);
+    assert!(viewport.contains_rect(clip));
+    assert!(clip.right() < image(&output).calc_bounds().left());
+}

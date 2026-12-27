@@ -15,6 +15,71 @@ use egui::{
 };
 use std::hash::Hash;
 
+/// Pairs Escape presses with releases for a single search overlay.
+///
+/// Store one per overlay and reset it when expansion changes. A higher layer
+/// may consume the press and disappear before the release reaches this layer.
+#[derive(Clone, Copy, Default)]
+pub struct SearchEscape {
+    held_frame: Option<u64>,
+}
+
+impl SearchEscape {
+    /// Call each frame with `active` true only for the expanded, topmost
+    /// search without an open popup. An interrupted gesture is discarded.
+    /// System Back is handled independently on press.
+    pub fn released(&mut self, ctx: &Context, active: bool) -> bool {
+        let frame = ctx.cumulative_frame_nr();
+        let mut held = self
+            .held_frame
+            .take()
+            .is_some_and(|last| frame.wrapping_sub(last) <= 1);
+        if !active {
+            return false;
+        }
+        ctx.input_mut(|input| {
+            if !input.focused {
+                return false;
+            }
+            let mut focused = true;
+            let mut released = false;
+            // Only unconsumed events belong to this overlay. Preserve order
+            // even when an old release and a fresh press arrive together.
+            input.events.retain(|event| match *event {
+                Event::WindowFocused(value) => {
+                    focused = value;
+                    held &= focused;
+                    true
+                }
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    repeat,
+                    ..
+                } if focused => {
+                    held |= !repeat;
+                    !held
+                }
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: false,
+                    ..
+                } if held => {
+                    held = false;
+                    released = true;
+                    false
+                }
+                _ => true,
+            });
+            // A different consumer may already have taken the matching release.
+            if held && !released && input.key_down(Key::Escape) {
+                self.held_frame = Some(frame);
+            }
+            released
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Sample {
     progress: f32,
@@ -32,6 +97,7 @@ struct Transition {
     focus_pending: bool,
     composing: bool,
     ime_hidden: bool,
+    escape: SearchEscape,
 }
 
 // One second of the upstream damped oscillator played over 400ms.
@@ -101,6 +167,7 @@ impl Transition {
         self.focus_pending = expanded;
         self.composing = false;
         self.ime_hidden = !expanded;
+        self.escape = SearchEscape::default();
     }
 }
 
@@ -585,27 +652,13 @@ impl<'a> GlassSearchOverlay<'a> {
             .constrain(false)
             .fade_in(false);
         let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == area.layer()));
-        let back = *expanded
-            && topmost
-            && !Popup::is_any_open(ctx)
+        let active = *expanded && topmost && !Popup::is_any_open(ctx);
+        let escape = state.escape.released(ctx, active);
+        let back = active
             && ctx.input_mut(|i| {
-                // Compose's preview handler dismisses only on Escape key-up.
-                let escape = i.key_released(Key::Escape);
-                if escape {
-                    i.events.retain(|e| {
-                        !matches!(
-                            e,
-                            Event::Key {
-                                key: Key::Escape,
-                                pressed: false,
-                                ..
-                            }
-                        )
-                    });
-                }
-                escape
-                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                    || i.pointer.button_pressed(PointerButton::Extra1)
+                i.focused
+                    && (i.consume_key(Modifiers::NONE, Key::BrowserBack)
+                        || i.pointer.button_pressed(PointerButton::Extra1))
             });
         let modal = Modal::new(self.id)
             .area(area)
@@ -704,7 +757,9 @@ impl<'a> GlassSearchOverlay<'a> {
                     progress: sample.progress,
                 }
             });
-        if *expanded && (back || modal.response.should_close() || modal.inner.cancel.clicked()) {
+        if *expanded
+            && (escape || back || modal.response.should_close() || modal.inner.cancel.clicked())
+        {
             *expanded = false;
             query.clear();
             state.switch(false, now, animate);

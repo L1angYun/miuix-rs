@@ -6,30 +6,19 @@
 //! short word by several pixels. Accumulate advances in font units and
 //! rasterize just once at the physical scale of the destination viewport.
 
+#[cfg(test)]
+use crate::typography::mask::{CACHE_BYTES, CACHE_SIZE, Mask};
+use crate::typography::mask::{CAP_HEIGHT_EM, Run, coverage};
 use ab_glyph::{Font, FontRef, point};
 use egui::{
-    Color32, ColorImage, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions,
+    Color32, ColorImage, Id, Painter, Pos2, Rect,
     epaint::text::{FontData, Galley},
     pos2,
 };
-use std::sync::{Arc, Weak};
+#[cfg(test)]
+use std::sync::Arc;
 
-const CACHE_SIZE: usize = 32;
-const CACHE_BYTES: usize = 2 * 1024 * 1024;
-// MiSans 4.003 OS/2 sCapHeight is 748 units for a 1000-unit em.
-const CAP_HEIGHT_EM: f32 = 0.748;
 const INK_INSET_PX: f32 = 0.5;
-
-#[derive(Clone)]
-struct Mask {
-    face: Weak<FontData>,
-    label: String,
-    em: f32,
-    half: bool,
-    texture: TextureHandle,
-    offset: egui::Vec2,
-}
-
 fn rasterize(
     face: &FontData,
     label: &str,
@@ -72,23 +61,7 @@ fn rasterize(
         outlines.push(outline);
     }
 
-    if !bounds.is_positive() || bounds.width() > 2048. || bounds.height() > 256. {
-        return None;
-    }
-    let size = [bounds.width() as usize, bounds.height() as usize];
-    let mut image = ColorImage::filled(size, Color32::TRANSPARENT);
-    for outline in outlines {
-        let bb = outline.px_bounds();
-        let left = (bb.min.x - bounds.left()) as usize;
-        let top = (bb.min.y - bounds.top()) as usize;
-        outline.draw(|x, y, coverage| {
-            let pixel = &mut image[(left + x as usize, top + y as usize)];
-            let a = pixel.a() as f32;
-            *pixel =
-                Color32::from_white_alpha((a + (255. - a) * coverage.clamp(0., 1.)).round() as u8);
-        });
-    }
-    Some((image, bounds.min.to_vec2()))
+    coverage(outlines, bounds)
 }
 
 /// Fall back to the ordinary galley whenever the label needs line breaking,
@@ -138,72 +111,18 @@ pub(super) fn paint(
         let radius = 0.5 * galley.job.wrap.max_width * density;
         w.max(h) <= max_side && left >= (-radius).floor() && left + w as f32 <= radius.ceil()
     };
-    let cached = ctx.data_mut(|d| {
-        let cache = d.get_temp_mut_or_default::<Vec<Mask>>(id);
-        let index = cache.iter().position(|m| {
-            m.em == em
-                && m.half == half
-                && m.label == label
-                && std::ptr::eq(m.face.as_ptr(), Arc::as_ptr(&face))
-        })?;
-        cache[..=index].rotate_right(1);
-        Some((cache[0].texture.clone(), cache[0].offset))
-    });
-    let (texture, offset) = if let Some((texture, offset)) = cached {
-        if !fits(texture.size(), offset) {
-            return false;
-        }
-        (texture, offset)
-    } else {
-        let Some((pixels, offset)) = rasterize(&face, label, em, half) else {
-            return false;
-        };
-        if !fits(pixels.size, offset) {
-            return false;
-        }
-        let texture = ctx.load_texture("miuix::glass::caption", pixels, TextureOptions::LINEAR);
-        ctx.data_mut(|d| {
-            let cache = d.get_temp_mut_or_default::<Vec<Mask>>(id);
-            cache.insert(
-                0,
-                Mask {
-                    face: Arc::downgrade(&face),
-                    label: label.into(),
-                    em,
-                    half,
-                    texture: texture.clone(),
-                    offset,
-                },
-            );
-            let mut remaining = CACHE_BYTES;
-            let keep = cache
-                .iter()
-                .take(CACHE_SIZE)
-                .take_while(|m| {
-                    let Some(rest) = remaining.checked_sub(m.texture.byte_size()) else {
-                        return false;
-                    };
-                    remaining = rest;
-                    true
-                })
-                .count();
-            cache.truncate(keep);
-        });
-        (texture, offset)
-    };
     let cap_height = (em - INK_INSET_PX) * CAP_HEIGHT_EM;
     let baseline = (column_center.y * density + cap_height * 0.5).floor();
-    let rect = Rect::from_min_size(
-        (pos2(cx.floor(), baseline) + offset) / density,
-        texture.size_vec2() / density,
-    );
-    painter.image(
-        texture.id(),
-        rect,
-        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+    Run {
+        face,
+        label,
+        em,
+        half,
+        origin: pos2(cx.floor(), baseline),
         color,
-    );
-    true
+        cache_id: id,
+    }
+    .paint(painter, fits, |face| rasterize(face, label, em, half))
 }
 
 #[cfg(test)]

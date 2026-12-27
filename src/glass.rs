@@ -10,16 +10,18 @@
 
 use crate::{
     Badge, Palette,
-    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points, squircle_points_with_extension},
-    navigation::centered,
+    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
+    navigation::{Insets, centered},
 };
 use egui::{
     Align, Align2, Color32, FontId, Key, Mesh, Painter, Rect, Response, Sense, Shape, Stroke,
     TextureId, TouchPhase, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
-use std::f32::consts::TAU;
+use std::{f32::consts::TAU, sync::Arc};
 
 mod caption;
+mod insets;
+mod layout;
 
 const INSET: f32 = 8.;
 const OVERHANG: f32 = 5.;
@@ -31,6 +33,18 @@ const TRAIL: (f32, f32) = (0.75, 0.5);
 const FOLLOW: (f32, f32) = (1., 0.15);
 
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
+
+pub(crate) fn fill_capsule(painter: &Painter, rect: Rect, color: Color32, squircle: bool) {
+    let radius = rect.height() * 0.5;
+    if squircle {
+        fill_squircle(painter, rect, radius, color);
+    } else if painter.is_visible() && painter.clip_rect().intersects(rect) {
+        let path = squircle_points_with_extension(rect, radius, 1.);
+        if path.len() >= 3 {
+            painter.add(Shape::convex_polygon(path, color, Stroke::NONE));
+        }
+    }
+}
 
 /// Badge changes never replace a destination's drag or selection state.
 #[derive(Default)]
@@ -61,37 +75,8 @@ impl<'a> Badges<'a> {
     // GlassBarItemContent uses BadgedBox without the docked bar's
     // badgeBounds rulers. Anchor the measured badge to the icon itself,
     // independently of the slot and of any clipping by the parent.
-    fn paint(ui: &Ui, badge: Badge<'_>, icon: Rect, scale: f32, opacity: f32) {
-        use egui::emath::GuiRounding;
-        let mut painter = ui.painter().clone();
-        painter.multiply_opacity(opacity);
-        let colors = crate::Colors::of(ui);
-        let ppp = ui.pixels_per_point();
-        let style = crate::typography::TextStyle::new(11. * scale).line_height(16. / 11.);
-        let label = badge.text().map(|text| {
-            let mut job = style.layout_job(ui, text, colors.on_error, f32::INFINITY);
-            job.break_on_newline = false;
-            painter.layout_job(job)
-        });
-        let min = if label.is_some() { 16. } else { 6. };
-        let mut size = Vec2::splat(min).round_to_pixels(ppp);
-        if let Some(galley) = &label {
-            let pad = 4.0_f32.round_to_pixels(ppp);
-            size = size.max(galley.size().round_to_pixels(ppp) + vec2(2. * pad, 0.));
-        }
-        let overlap = Self::overlap(min).round_to_pixels(ppp);
-        let left = if ui.layout().prefer_right_to_left() {
-            icon.left() + overlap.x - size.x
-        } else {
-            icon.right() - overlap.x
-        };
-        let rect = Rect::from_min_size(pos2(left, icon.top() + overlap.y - size.y), size);
-        fill_squircle(&painter, rect, size.y * 0.5, colors.error);
-        if let Some(label) = label {
-            let at =
-                rect.center() - label.rect.center().to_vec2() + style.galley_offset(ui, &label);
-            painter.galley(at, label, colors.on_error);
-        }
+    fn paint(ui: &Ui, badge: Badge<'_>, icon: Rect, scale: f32, opacity: f32, squircle: bool) {
+        badge.overlay(ui, icon, scale, opacity, squircle, None);
     }
 }
 
@@ -101,19 +86,28 @@ impl<'a> Badges<'a> {
 pub struct GlassNavigationBar<'a> {
     selected: &'a mut usize,
     labels: &'a [&'a str],
+    descriptions: Vec<Option<&'a str>>,
     icons: &'a [&'a str],
     paint_icon: Option<Box<IconPainter<'a>>>,
     badges: Badges<'a>,
     margin: f32,
-    gap: f32,
+    insets: Insets,
+    bottom_cutout: f32,
+    caption_motion: std::cell::OnceCell<egui::Id>,
     limit: f32,
+    min_height: f32,
     backdrop: Option<Color32>,
     backdrop_texture: Option<TextureId>,
     radius: Option<f32>,
     extension: f32,
+    squircle: bool,
     surface_alpha: f32,
     stroke_width: f32,
     dynamic: Option<bool>,
+    selected_color: Option<Color32>,
+    unselected_color: Option<Color32>,
+    indicator_color: Option<Color32>,
+    indicator_pressed_color: Option<Color32>,
     font_scale: f32,
     touch_slop: Option<f32>,
     on_select: Option<Box<dyn FnMut(usize) + 'a>>,
@@ -125,19 +119,28 @@ impl<'a> GlassNavigationBar<'a> {
         Self {
             selected,
             labels,
+            descriptions: Vec::new(),
             icons: &[],
             paint_icon: None,
             badges: Badges::default(),
             margin: 24.,
-            gap: 21.,
+            insets: Insets::default(),
+            bottom_cutout: 0.,
+            caption_motion: std::cell::OnceCell::new(),
             limit: f32::INFINITY,
+            min_height: HEIGHT,
             backdrop: None,
             backdrop_texture: None,
             radius: None,
             extension: DEFAULT_EXTENSION,
+            squircle: true,
             surface_alpha: 1.0,
             stroke_width: 0.8,
             dynamic: None,
+            selected_color: None,
+            unselected_color: None,
+            indicator_color: None,
+            indicator_pressed_color: None,
             font_scale: 1.,
             touch_slop: None,
             on_select: None,
@@ -146,6 +149,18 @@ impl<'a> GlassNavigationBar<'a> {
 
     pub fn icons(mut self, icons: &'a [&'a str]) -> Self {
         self.icons = icons;
+        self
+    }
+
+    /// Set the accessible name of a destination without changing its caption.
+    /// By default the caption is announced. Supply a name for icon-only tabs.
+    pub fn content_description(mut self, index: usize, description: &'a str) -> Self {
+        if index < self.labels.len() {
+            if index >= self.descriptions.len() {
+                self.descriptions.resize(index + 1, None);
+            }
+            self.descriptions[index] = Some(description);
+        }
         self
     }
 
@@ -169,14 +184,38 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
+    /// Disable when the parent already handles system insets and the
+    /// floating bottom gap. An explicit horizontal margin still applies.
     pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
-        self.gap = if enabled { 21. } else { 0. };
+        self.insets.disabled = !enabled;
         self
     }
 
     pub fn capsule_max_width(mut self, width: f32) -> Self {
         self.limit = width.max(0.);
         self
+    }
+
+    /// Minimum height of the glass body, in points. Defaults to 54.
+    /// A wrapped caption or an icon may require more room.
+    pub fn min_height(mut self, points: f32) -> Self {
+        if points.is_finite() {
+            self.min_height = points.max(0.);
+        }
+        self
+    }
+
+    /// Measure the bar at the available width, including its bottom gap.
+    /// This does not allocate space, paint icons, or process input.
+    pub fn height(&self, ui: &Ui) -> f32 {
+        use egui::emath::GuiRounding;
+        if self.labels.is_empty() {
+            0.
+        } else {
+            // Match the layout grid used by egui's allocate_exact_size.
+            let layout = self.measure(ui);
+            (layout.height + layout.gap).round_ui()
+        }
     }
 
     /// Optional width limit from GlassNavigationBarDefaults.maxWidth.
@@ -213,6 +252,13 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
+    /// Use the host's squircle setting for the body, indicator and badges.
+    /// When disabled, all corners are circular regardless of corner extension.
+    pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.squircle = enabled;
+        self
+    }
+
     /// Fade the material without changing the selected indicator or labels.
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
         if alpha.is_finite() {
@@ -232,6 +278,30 @@ impl<'a> GlassNavigationBar<'a> {
     /// Override theme-based primary tinting of the indicator and selected destination.
     pub fn dynamic_color(mut self, enabled: bool) -> Self {
         self.dynamic = Some(enabled);
+        self
+    }
+
+    /// Override the selected icon and caption tint, including in dynamic themes.
+    pub fn selected_color(mut self, color: Color32) -> Self {
+        self.selected_color = Some(color);
+        self
+    }
+
+    /// Override the tint of unselected icons and captions.
+    pub fn unselected_color(mut self, color: Color32) -> Self {
+        self.unselected_color = Some(color);
+        self
+    }
+
+    /// Override the resting indicator fill, including its alpha.
+    pub fn indicator_color(mut self, color: Color32) -> Self {
+        self.indicator_color = Some(color);
+        self
+    }
+
+    /// Override the pressed indicator fill, including its alpha.
+    pub fn indicator_pressed_color(mut self, color: Color32) -> Self {
+        self.indicator_pressed_color = Some(color);
         self
     }
 
@@ -397,7 +467,8 @@ fn surface(
     let mut painter = painter.clone();
     painter.multiply_opacity(style.surface_alpha);
     let radius = style.radius.unwrap_or(bar.height() / 2.);
-    let contour = squircle_points_with_extension(bar, radius, style.extension);
+    let extension = if style.squircle { style.extension } else { 1. };
+    let contour = squircle_points_with_extension(bar, radius, extension);
     if contour.len() < 3 {
         return;
     }
@@ -439,11 +510,8 @@ fn surface(
         return;
     }
     // Approximate the middle edge stroke with a contour and two highlights.
-    let rim = squircle_points_with_extension(
-        bar.shrink(style.stroke_width * 0.5),
-        radius,
-        style.extension,
-    );
+    let rim =
+        squircle_points_with_extension(bar.shrink(style.stroke_width * 0.5), radius, extension);
     if rim.len() < 3 {
         return;
     }
@@ -843,13 +911,13 @@ impl Motion {
         }
     }
 
-    fn animate(&mut self, ui: &Ui) {
+    fn animate(&mut self, ui: &Ui, min_height: f32) {
         let frame = ui.ctx().cumulative_frame_nr();
         let held = self.gesture.is_some();
         // The press scale follows the nominal indicator height even if the
         // capsule has grown taller to accommodate a wrapped caption.
         let scale = if held {
-            crate::glass_press_scale(HEIGHT - 2. * EDGE, 1.)
+            crate::glass_press_scale(min_height - 2. * EDGE, 1.)
         } else {
             1.
         };
@@ -893,7 +961,123 @@ impl Widget for GlassNavigationBar<'_> {
     }
 }
 
+struct BarLayout {
+    width: f32,
+    center_shift: f32,
+    gap: f32,
+    capsule_width: f32,
+    slot: f32,
+    height: f32,
+    label_size: f32,
+    platform: bool,
+    measured_icon: f32,
+    items: Vec<(f32, Option<Arc<egui::Galley>>)>,
+}
+
 impl GlassNavigationBar<'_> {
+    fn glyph(&self, index: usize) -> &str {
+        self.icons.get(index).copied().unwrap_or("").trim()
+    }
+
+    fn measure(&self, ui: &Ui) -> BarLayout {
+        let n = self.labels.len();
+        let available = ui.available_width();
+        let (left, right) = self.side_padding(ui);
+        let width = if available.is_finite() {
+            available.max(0.)
+        } else {
+            Self::max_width(n) + 2. * self.margin + left + right
+        };
+        let ppp = ui.pixels_per_point();
+        let pixels = |value: f32| (value * ppp).round() / ppp;
+        let rtl = ui.layout().prefer_right_to_left();
+        let usable = (width - left - right - 2. * self.margin).max(0.);
+        let w = usable.min(pixels(self.limit));
+        // GlassNavigationBarLayout uses placeRelative((width - groupWidth) / 2).
+        // Integer division leaves the odd pixel at the logical end.
+        let spare = usable - w;
+        let bias = ((spare * ppp).round() * 0.5).floor() / ppp - spare * 0.5;
+        let center_shift = (left - right) * 0.5 + if rtl { -bias } else { bias };
+        let slot = (w - 2. * INSET).max(0.) / n as f32;
+        let measured_icon = pixels(ICON);
+        let platform = crate::typography::uses_platform_metrics(ui);
+        let padding = if platform { 2. * pixels(6.) } else { 12. };
+        let mut height = if platform {
+            pixels(self.min_height)
+        } else {
+            self.min_height
+        };
+        let label_size = if self.font_scale >= 1.6 { 16. } else { 11. };
+        let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
+        let bounds = ui.available_rect_before_wrap();
+        let center = if bounds.left().is_finite() {
+            bounds.left() + width * 0.5
+        } else {
+            bounds.right() - width * 0.5
+        };
+        let row_start = center + center_shift - w * 0.5 + INSET;
+        let items = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                let icon_height = if self.paint_icon.is_some() || !self.glyph(i).is_empty() {
+                    measured_icon
+                } else {
+                    0.
+                };
+                if label.is_empty() {
+                    height = height.max(icon_height + padding);
+                    return (icon_height, None);
+                }
+                // Account for the extra pixel assigned to some weighted cells.
+                let column = visual_index(i);
+                let edge = |k: usize| pixels(row_start + k as f32 * slot);
+                let cell_width = if platform {
+                    layout::cell(0., w, i, n, rtl, ppp).1
+                } else {
+                    edge(column + 1) - edge(column)
+                };
+                let text_width = (cell_width - 2. * pixels(OVERHANG)).max(1.);
+                let mut job = if platform {
+                    crate::typography::TextStyle::new(label_size).layout_job(
+                        ui,
+                        label,
+                        Color32::PLACEHOLDER,
+                        text_width,
+                    )
+                } else {
+                    let mut job = egui::text::LayoutJob::simple(
+                        (*label).to_owned(),
+                        FontId::proportional(label_size),
+                        Color32::PLACEHOLDER,
+                        text_width,
+                    );
+                    // The compact mobile caption uses a tracked mask.
+                    job.sections[0].format.extra_letter_spacing = -0.4;
+                    job
+                };
+                job.halign = Align::Center;
+                job.wrap.max_rows = 2;
+                let galley = ui.painter().layout_job(job);
+                height = height.max(galley.size().y + icon_height + padding);
+                (icon_height, Some(galley))
+            })
+            .collect();
+        BarLayout {
+            width,
+            center_shift,
+            gap: self.bottom_padding(ui),
+            platform,
+            capsule_width: w,
+            slot,
+            height,
+            label_size,
+            measured_icon,
+            items,
+        }
+    }
+
     pub(crate) fn render(mut self, ui: &mut Ui, action: Option<&mut Option<usize>>) -> Response {
         let mut action = action;
         if let Some(fired) = action.as_deref_mut() {
@@ -904,61 +1088,31 @@ impl GlassNavigationBar<'_> {
         if n == 0 {
             return ui.allocate_response(Vec2::ZERO, Sense::hover());
         }
-        let available = ui.available_width();
-        let width = if available.is_finite() {
-            available.max(0.)
-        } else {
-            Self::max_width(n) + 2. * self.margin
-        };
-        let w = (width - 2. * self.margin).max(0.).min(self.limit);
-        let slot = (w - 2. * INSET).max(0.) / n as f32;
-        let ppp = ui.pixels_per_point();
-        let pixels = |value: f32| (value * ppp).round() / ppp;
-        let measured_icon = pixels(ICON);
-        let mut height = HEIGHT;
-        let label_size = if self.font_scale >= 1.6 { 16. } else { 11. };
-        let glyph = |i: usize| self.icons.get(i).copied().unwrap_or("").trim();
-        let icon_height = |i: usize| {
-            if self.paint_icon.is_some() || !glyph(i).is_empty() {
-                measured_icon
-            } else {
-                0.
-            }
-        };
+        let BarLayout {
+            width,
+            center_shift,
+            gap,
+            capsule_width: w,
+            slot,
+            height,
+            label_size,
+            measured_icon,
+            items: captions,
+            platform,
+        } = self.measure(ui);
         let rtl = ui.layout().prefer_right_to_left();
         let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
-        let row_start = ui.available_rect_before_wrap().center().x - w * 0.5 + INSET;
-        let captions: Vec<_> = self
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                if label.is_empty() {
-                    return None;
-                }
-                // Account for the extra pixel assigned to some weighted cells.
-                let column = visual_index(i);
-                let edge = |k: usize| pixels(row_start + k as f32 * slot);
-                let text_width = (edge(column + 1) - edge(column) - 2. * pixels(OVERHANG)).max(1.);
-                let mut job = egui::text::LayoutJob::simple(
-                    (*label).to_owned(),
-                    FontId::proportional(label_size),
-                    Color32::PLACEHOLDER,
-                    text_width,
-                );
-                job.halign = Align::Center;
-                // Compensate for egui's rounded glyph advances at footnote size.
-                job.sections[0].format.extra_letter_spacing = -0.4;
-                job.wrap.max_rows = 2;
-                let galley = ui.painter().layout_job(job);
-                height = height.max(galley.size().y + icon_height(i) + 12.);
-                Some(galley)
-            })
-            .collect();
+        let ppp = ui.pixels_per_point();
+        let pixels = |value: f32| (value * ppp).round() / ppp;
         let (rect, mut response) =
-            ui.allocate_exact_size(vec2(width, height + self.gap), Sense::hover());
+            ui.allocate_exact_size(vec2(width, height + gap), Sense::hover());
+        let top = if platform {
+            pixels(rect.top())
+        } else {
+            rect.top()
+        };
         let bar = Rect::from_center_size(
-            pos2(rect.center().x, rect.top() + height / 2.),
+            pos2(rect.center().x + center_shift, top + height / 2.),
             vec2(w, height),
         );
         let id = response.id.with(("glass", n, actions, rtl));
@@ -993,10 +1147,12 @@ impl GlassNavigationBar<'_> {
         let mut activations = Vec::new();
         for i in 0..n {
             let column = visual_index(i);
-            let mut cell = Rect::from_min_size(
-                bar.min + vec2(INSET + column as f32 * slot, 0.),
-                vec2(slot, height),
-            );
+            let (start, cell_width) = if platform {
+                layout::cell(bar.left(), w, i, n, rtl, ppp)
+            } else {
+                (bar.left() + INSET + column as f32 * slot, slot)
+            };
+            let mut cell = Rect::from_min_size(pos2(start, bar.top()), vec2(cell_width, height));
             if !actions && column == 0 {
                 cell.min.x = bar.left();
             }
@@ -1155,7 +1311,7 @@ impl GlassNavigationBar<'_> {
         if state.gesture.is_none() {
             state.aim(at_slot(active, slot), false, None);
         }
-        state.animate(ui);
+        state.animate(ui, self.min_height);
         ui.data_mut(|data| data.insert_temp(id, state));
 
         let p = Palette::of(ui);
@@ -1186,19 +1342,30 @@ impl GlassNavigationBar<'_> {
         };
         let alpha = if p.dark { 0.12..=0.26 } else { 0.06..=0.16 };
         if !actions {
-            fill_squircle(
-                ui.painter(),
-                chip,
-                chip.height() / 2.,
-                tint.gamma_multiply(egui::lerp(alpha.clone(), state.fill.value)),
-            );
+            let fill = if self.indicator_color.is_none() && self.indicator_pressed_color.is_none() {
+                // Preserve the original continuous alpha until the last quantization.
+                tint.gamma_multiply(egui::lerp(alpha.clone(), state.fill.value))
+            } else {
+                crate::nav::mix_oklab(
+                    self.indicator_color
+                        .unwrap_or_else(|| tint.gamma_multiply(*alpha.start())),
+                    self.indicator_pressed_color
+                        .unwrap_or_else(|| tint.gamma_multiply(*alpha.end())),
+                    state.fill.value,
+                )
+            };
+            fill_capsule(ui.painter(), chip, fill, self.squircle);
         }
+        let unselected_color = self.unselected_color.unwrap_or(p.on_background);
+        let selected_color =
+            self.selected_color
+                .unwrap_or(if dynamic { p.primary } else { p.on_background });
         let duration = if ui.style().animation_time > 0. {
             0.15
         } else {
             0.
         };
-        for (i, (mut item, caption)) in items.into_iter().zip(captions).enumerate() {
+        for (i, (mut item, (icon_height, caption))) in items.into_iter().zip(captions).enumerate() {
             use egui::response::Flags;
             // Match the public response and accessibility events to the
             // actual activation, including a drag or a cancelled tap.
@@ -1210,14 +1377,20 @@ impl GlassNavigationBar<'_> {
             }
             let selected = !actions && i == active;
             item.widget_info(|| {
+                let description = self
+                    .descriptions
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(self.labels[i]);
                 if actions {
-                    return WidgetInfo::labeled(WidgetType::Button, item.enabled(), self.labels[i]);
+                    return WidgetInfo::labeled(WidgetType::Button, item.enabled(), description);
                 }
                 WidgetInfo::selected(
                     WidgetType::RadioButton,
                     item.enabled(),
                     selected,
-                    self.labels[i],
+                    description,
                 )
             });
             let held = if actions {
@@ -1229,11 +1402,11 @@ impl GlassNavigationBar<'_> {
                 ui.ctx()
                     .animate_bool_with_time_and_easing(id, on, duration, nav_content)
             };
-            let mut color = p.on_background;
-            if dynamic {
+            let mut color = unselected_color;
+            if dynamic || unselected_color != selected_color {
                 color = crate::nav::mix_oklab(
                     color,
-                    p.primary,
+                    selected_color,
                     animate(item.id.with("tint"), selected),
                 );
             }
@@ -1254,8 +1427,11 @@ impl GlassNavigationBar<'_> {
             // rounds each child's center within those measured slot edges.
             let edge = |n: usize| pixels(bar.left() + INSET + n as f32 * slot);
             let index = visual_index(i);
-            let start = edge(index);
-            let width = edge(index + 1) - start;
+            let (start, width) = if platform {
+                layout::cell(bar.left(), w, i, n, rtl, ppp)
+            } else {
+                (edge(index), edge(index + 1) - edge(index))
+            };
             // Box centers the column, which in turn centers the icon. A row
             // and label of opposite parity may each contribute a half pixel.
             // Text layout can snap every glyph advance independently. Measure
@@ -1263,6 +1439,9 @@ impl GlassNavigationBar<'_> {
             let column_width = caption
                 .as_ref()
                 .map_or(0., |g| {
+                    if platform {
+                        return crate::navigation::column_width(ui, g);
+                    }
                     let font = FontId::proportional(label_size);
                     let line_width = ui.fonts(|fonts| {
                         let em = fonts.glyph_width(&font, '\u{3000}');
@@ -1279,39 +1458,50 @@ impl GlassNavigationBar<'_> {
                     });
                     pixels(line_width)
                 })
-                .max(icon_height(i))
+                .max(icon_height)
                 .min(width);
             let column = start + centered(width - column_width, ppp);
             let x = column + centered(column_width - measured_icon, ppp) + measured_icon * 0.5;
             let text_h = caption
                 .as_ref()
                 .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
-            let center = pos2(x, bar.center().y - text_h / 2.);
+            let center = if platform {
+                let top = layout::icon_top(ui, bar, icon_height, caption.as_deref());
+                pos2(x, top + icon_height / 2.)
+            } else {
+                pos2(x, bar.center().y - text_h / 2.)
+            };
             let icon = Rect::from_center_size(center, Vec2::splat(measured_icon));
             if let Some(draw) = &self.paint_icon {
                 draw(&painter, i, icon, color, selected);
-            } else if !glyph(i).is_empty() {
+            } else if !self.glyph(i).is_empty() {
                 painter.text(
                     center,
                     Align2::CENTER_CENTER,
-                    glyph(i),
+                    self.glyph(i),
                     FontId::proportional(ICON),
                     color,
                 );
             }
-            if icon_height(i) > 0.
+            if icon_height > 0.
                 && let Some(badge) = self.badges.get(i)
             {
                 // BadgedBox is inside the pressed graphics layer. Its own
                 // error color is independent of the animated icon tint.
-                Badges::paint(ui, badge, icon, self.font_scale, press_alpha);
+                Badges::paint(ui, badge, icon, self.font_scale, press_alpha, self.squircle);
             }
-            if let Some(g) = caption {
+            if platform && let Some(g) = caption.as_ref() {
+                let bounds = Rect::from_min_size(
+                    pos2(column, center.y + icon_height * 0.5),
+                    vec2(column_width, g.size().y),
+                );
+                layout::label(ui, &painter, g, label_size, bounds, color);
+            } else if let Some(g) = caption {
                 let center = pos2(
                     // Snap within the same measured column as the icon.
                     // The column and the weighted slot can have opposite parity.
                     column + centered(column_width, ppp),
-                    bar.center().y + icon_height(i) / 2.,
+                    bar.center().y + icon_height / 2.,
                 );
                 let optical_center = pos2(column + column_width * 0.5, center.y);
                 if !caption::paint(&painter, &g, optical_center, label_size, color) {
@@ -1321,7 +1511,11 @@ impl GlassNavigationBar<'_> {
             if item.has_focus() && !item.hovered() {
                 let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(slot, height - 10.));
                 painter.add(Shape::closed_line(
-                    squircle_points(r, height / 2.),
+                    squircle_points_with_extension(
+                        r,
+                        height / 2.,
+                        if self.squircle { DEFAULT_EXTENSION } else { 1. },
+                    ),
                     Stroke::new(1_f32, p.primary),
                 ));
             }
@@ -1333,6 +1527,9 @@ impl GlassNavigationBar<'_> {
 
 #[cfg(test)]
 mod interaction_tests;
+
+#[cfg(test)]
+mod options_tests;
 
 #[cfg(test)]
 mod tests {

@@ -14,7 +14,12 @@ use egui::{
 };
 
 mod bars;
-pub(crate) use bars::centered;
+mod blur_shadow;
+#[cfg(test)]
+mod desktop_tests;
+mod measure;
+pub(crate) use bars::{centered, docked_slot as weighted_slot};
+pub(crate) use measure::column_width;
 mod rail;
 #[cfg(test)]
 mod regression;
@@ -51,17 +56,17 @@ struct Item<'a> {
 }
 
 #[derive(Default)]
-struct Insets {
-    start: f32,
-    end: f32,
+pub(crate) struct Insets {
+    pub(crate) start: f32,
+    pub(crate) end: f32,
     top: f32,
-    bottom: f32,
-    caption: f32,
-    screen_radius: f32,
-    disabled: bool,
+    pub(crate) bottom: f32,
+    pub(crate) caption: f32,
+    pub(crate) screen_radius: f32,
+    pub(crate) disabled: bool,
 }
 
-fn points(value: f32) -> f32 {
+pub(crate) fn points(value: f32) -> f32 {
     if value.is_finite() { value.max(0.) } else { 0. }
 }
 
@@ -236,13 +241,7 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
             }
         }
         if let Some(badge) = self.item(tab.index).badge {
-            if V {
-                let mut layer = ui.new_child(UiBuilder::new().max_rect(tab.hit.rect));
-                layer.shrink_clip_rect(tab.hit.rect);
-                badge.paint_on(&layer, bounds);
-            } else {
-                bars::paint_badge(ui, badge, bounds, tab.hit.rect, self.font_scale);
-            }
+            badge.overlay(ui, bounds, self.font_scale, 1., true, Some(tab.hit.rect));
         }
     }
 
@@ -482,11 +481,31 @@ struct Caption {
     galley: std::sync::Arc<egui::Galley>,
     offset: Vec2,
     synthesize_bold: bool,
+    platform: bool,
 }
 
 impl Caption {
     fn new(ui: &Ui, label: &str, size: f32, width: f32, bold: bool, single: bool) -> Self {
-        let mut style = TextStyle::new(size).line_height(14. / 12.);
+        Self::layout(
+            ui,
+            label,
+            TextStyle::new(size).line_height(14. / 12.),
+            width,
+            bold,
+            single,
+        )
+    }
+
+    fn layout(
+        ui: &Ui,
+        label: &str,
+        mut style: TextStyle,
+        width: f32,
+        bold: bool,
+        single: bool,
+    ) -> Self {
+        let platform =
+            style.line_height_em.is_none() && crate::typography::uses_platform_metrics(ui);
         if bold {
             style = style.bold();
         }
@@ -505,10 +524,18 @@ impl Caption {
                 .sections
                 .first()
                 .is_some_and(|s| s.format.font_id.family == egui::FontFamily::Proportional);
+        let mut offset = style.galley_offset(ui, &galley);
+        if platform && !galley.elided && galley.rows.len() == 1 {
+            // Column positions the whole Text composable at an integer
+            // pixel before TextAlign.Center centers its fractional ink.
+            let extra = (width - column_width(ui, &galley)).max(0.);
+            offset.x += centered(extra, ui.pixels_per_point()) - extra * 0.5;
+        }
         Self {
-            offset: style.galley_offset(ui, &galley),
+            offset,
             galley,
             synthesize_bold,
+            platform,
         }
     }
 
@@ -518,6 +545,18 @@ impl Caption {
 
     fn paint(&self, painter: &Painter, center: egui::Pos2, color: Color32) {
         let at = center - self.galley.rect.center().to_vec2() + self.offset;
+        if self.platform
+            && let Some(row) = self.galley.rows.first()
+            && let Some(first) = row.glyphs.first()
+            && crate::typography::mask::platform_label(
+                painter,
+                &self.galley,
+                pos2(center.x + self.offset.x, at.y + row.pos.y + first.pos.y),
+                color,
+            )
+        {
+            return;
+        }
         if self.synthesize_bold && color.a() > 0 {
             // Preserve effective alpha when the host has no bold face.
             let alpha = color.a() as f32 / 255.;
@@ -553,23 +592,7 @@ fn content_color(base: Color32, selected: bool, pressed: bool) -> Color32 {
     })
 }
 
-// Compose tween's default cubic-bezier(0.4, 0, 0.2, 1).
-fn fast_out_slow_in(x: f32) -> f32 {
-    if x <= 0. || x >= 1. {
-        return x;
-    }
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..12 {
-        let t = (lo + hi) * 0.5;
-        if ((1.6 * t - 1.8) * t + 1.2) * t < x {
-            lo = t;
-        } else {
-            hi = t;
-        }
-    }
-    let t = (lo + hi) * 0.5;
-    t * t * (3. - 2. * t)
-}
+use crate::fast_out_slow_in;
 
 #[cfg(test)]
 mod tests {

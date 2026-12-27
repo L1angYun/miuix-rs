@@ -21,6 +21,7 @@
 //! # }
 //! ```
 
+mod alignment;
 mod paint;
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,7 @@ mod tests;
 use crate::{
     GlassBarFilter, GlassIcon, GlassPress, GlassSurface, Palette, remember_visibility_press_guard,
 };
+use egui::emath::GuiRounding;
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Id, Layout, Rect, Response, Sense, Shape, Stroke,
     TextureId, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
@@ -283,7 +285,7 @@ impl<'a> GlassTopAppBar<'a> {
     /// Height reserved in an unscrolled list, excluding any bottom content.
     pub fn expanded_height(&self, ui: &Ui) -> f32 {
         let large = self.large(ui);
-        self.fixed_height() + large.as_ref().map_or(0., paint::Titles::height)
+        (self.fixed_height() + large.as_ref().map_or(0., paint::Titles::height)).round_ui()
     }
 
     fn fixed_height(&self) -> f32 {
@@ -335,7 +337,7 @@ impl<'a> GlassTopAppBar<'a> {
                 .fraction
                 .unwrap_or_else(|| unit(self.offset.unwrap_or(0.) / expansion.max(1.)));
             let height = self.fixed_height() + expansion * (1. - fraction);
-            let rect = Rect::from_min_size(start, vec2(width, height));
+            let rect = Rect::from_min_size(start, vec2(width, height)).round_ui();
             let floating = self.floating();
             let animate = ui.style().animation_time > 0.;
             let fade = |name, time| {
@@ -353,7 +355,9 @@ impl<'a> GlassTopAppBar<'a> {
             let background = ui.painter().add(Shape::Noop);
             let mut buttons = self.buttons;
             buttons.alpha *= material;
-            let padding = Self::HORIZONTAL_PADDING.min(width / 6.);
+            let density = ui.pixels_per_point();
+            let px = |points: f32| (points * density).round() / density;
+            let padding = px(Self::HORIZONTAL_PADDING).min(width / 6.);
             let row = Rect::from_min_size(start + vec2(0., self.top), vec2(width, ROW));
             // Measure in logical start/end coordinates, then place each slot
             // relative to the header (which may be inset from the viewport).
@@ -384,23 +388,18 @@ impl<'a> GlassTopAppBar<'a> {
                 self.alternate_actions.take(),
                 actions,
             );
-            let inset = |w: f32| {
-                if w > 0. {
-                    padding + w + GAP
-                } else {
-                    TITLE_INSET
-                }
-            };
+            // TopAppBarLayout measures the padding on the slot's Box even
+            // when its content is empty. The title gap is additional.
+            let gap = px(GAP);
+            let inset = |w: f32| padding + px(w) + gap;
             let mut bounds = rect;
             bounds.min.x += inset(nav);
             bounds.max.x -= inset(end);
-            if let Some(x) = self.obstruction {
-                bounds.max.x = bounds.right().min(rect.left() + x - GAP);
-                if bounds.width() < 48. {
-                    bounds.max.x = bounds.left();
-                }
-            }
-            self.titles(ui, rect, place(bounds), large, fraction);
+            let limit = self.obstruction.map_or(f32::INFINITY, |x| {
+                let available = px(x) - gap - inset(nav);
+                if available < px(48.) { 0. } else { available }
+            });
+            self.titles(ui, rect, place(bounds), limit, large, fraction);
             let mut bottom_ui = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
                 Rect::from_min_max(
                     rect.left_bottom(),
@@ -409,7 +408,7 @@ impl<'a> GlassTopAppBar<'a> {
             ));
             bottom(&mut bottom_ui);
             let extra = bottom_ui.min_size().y;
-            let total = Rect::from_min_size(start, vec2(width, height + extra));
+            let total = Rect::from_min_size(start, vec2(width, height + extra)).round_ui();
             ui.expand_to_include_rect(total);
             if band_alpha > 0.001 && ui.is_rect_visible(total.expand(self.overhang)) {
                 let covered = if collapsible {

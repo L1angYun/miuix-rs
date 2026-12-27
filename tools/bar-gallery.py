@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""将 Rust 桌面版的 42 张底栏截图打包为可离线查看的单页 HTML。"""
+"""将 Rust 桌面版的底栏截图打包为可离线查看的单页 HTML。"""
 import argparse
 import base64
 import itertools
@@ -19,6 +19,20 @@ STAGES = {
     "middle": ("中段", "松开后 12/60 秒"),
     "settled": ("稳定", "松开后 60/60 秒，停留在 Icon"),
     "restored": ("返回", "回到 Home 后 60/60 秒"),
+}
+
+
+VISIBILITY = {
+    "idle": ("初始", "Home 已选中，三种底栏均已展开"),
+    "closing": ("收起", "隐藏后 50 毫秒，底部边缘保持固定"),
+    "fading": ("渐隐", "隐藏后 100 毫秒，比较底栏剩余高度和透明度"),
+    "hidden": ("隐藏", "隐藏后 600 毫秒，检查底栏是否残留"),
+    "opening": ("展开", "显示后 100 毫秒，从底边向上展开"),
+    "shown": ("显示", "显示后 600 毫秒，恢复初始高度"),
+    "changing": ("换样式", "切换后 100 毫秒，普通栏从顶部展开或收起"),
+    "changed": ("新样式", "两种悬浮栏已切到普通栏，普通栏已切到玻璃悬浮"),
+    "returning": ("切回", "切回后 100 毫秒，检查两种样式重叠处"),
+    "restored": ("复原", "切回后 600 毫秒，比较初始画面"),
 }
 
 
@@ -47,8 +61,8 @@ def check_png(data, path):
     raise ValueError(f"PNG 数据不完整：{path}")
 
 
-def collect(folder):
-    names = ["-".join(key) for key in itertools.product(THEMES, BARS, STAGES)]
+def collect(folder, stages=STAGES):
+    names = ["-".join(key) for key in itertools.product(THEMES, BARS, stages)]
     expected = {name + ".png" for name in names}
     found = {p.name for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".png"}
     if found != expected:
@@ -73,7 +87,7 @@ PAGE = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
-<title>Miuix · 底栏交互对照</title>
+<title>Miuix · __TITLE__</title>
 <style>
 :root {
   color-scheme:light; --bg:#f4f5f7; --paper:#fff; --ink:#171a20; --sub:#5c6675;
@@ -152,6 +166,7 @@ dialog .row {border-top:1px solid var(--line)}
   nav {width:100%;gap:6px;flex-wrap:wrap;justify-content:space-between}
   .group button {min-height:36px;padding:7px 9px}
   #stages {gap:0}
+  #stages[data-type=visibility] {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));row-gap:3px}
   #stages button {padding:7px 0;font-size:13px}
   .readout {gap:8px}
   #grid {grid-template-columns:1fr;margin-top:18px;gap:18px}
@@ -177,8 +192,8 @@ dialog .row {border-top:1px solid var(--line)}
 <main>
   <header>
     <div>
-      <h1>Miuix · 底栏交互对照</h1>
-      <p>从 Home 点按第二项 Icon，再回到 Home。</p>
+      <h1>Miuix · __TITLE__</h1>
+      <p>__DESCRIPTION__</p>
     </div>
     <nav aria-label="预览设置">
       <div class="group" id="theme" role="group" aria-label="明暗主题">
@@ -190,7 +205,7 @@ dialog .row {border-top:1px solid var(--line)}
       </div>
     </nav>
   </header>
-  <div id="stages" class="group" role="group" aria-label="交互阶段"></div>
+  <div id="stages" data-type="__MODE__" class="group" role="group" aria-label="交互阶段"></div>
   <div class="row">
     <div class="readout" role="status"><span class="index"></span><span id="note"></span></div>
     <div class="steps">
@@ -200,7 +215,7 @@ dialog .row {border-top:1px solid var(--line)}
   </div>
   <section id="grid" aria-label="三种底栏同步对照"></section>
   <footer>
-    <span>Rust 桌面版离屏渲染 · 42 张 PNG · 720 × 1563 像素<br>按交互阶段取样，时间间隔不同。</span>
+    <span>Rust 桌面版离屏渲染 · __COUNT__ 张 PNG · 720 × 1563 像素<br>按交互阶段取样，时间间隔不同。</span>
     <span class="desktop"><kbd>←</kbd> <kbd>→</kbd> 切换阶段　<kbd>1</kbd> 至 <kbd>3</kbd> 查看原图</span>
   </footer>
 </main>
@@ -328,11 +343,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("renders", type=Path, help="由 miuix-desktop --bar-snapshots 生成的截图目录")
     parser.add_argument("--html", type=Path, required=True, help="输出 HTML 文件")
+    parser.add_argument("--visibility", action="store_true", help="使用 --bar-visibility 采集的底栏显隐与样式切换图")
     args = parser.parse_args()
     try:
-        images = collect(args.renders)
+        stages = VISIBILITY if args.visibility else STAGES
+        images = collect(args.renders, stages)
         page = PAGE.replace("__BARS__", json.dumps(BARS, ensure_ascii=False))
-        page = page.replace("__STAGES__", json.dumps(STAGES, ensure_ascii=False))
+        page = page.replace("__STAGES__", json.dumps(stages, ensure_ascii=False))
+        page = page.replace("__COUNT__", str(len(images)))
+        page = page.replace("__MODE__", "visibility" if args.visibility else "paging")
+        page = page.replace("__TITLE__", "底栏显隐与样式切换" if args.visibility else "底栏交互对照")
+        page = page.replace("__DESCRIPTION__", (
+            "依次隐藏、显示、切换再复原。每列标题按初始样式标注。"
+            if args.visibility else "从 Home 点按第二项 Icon，再回到 Home。"
+        ))
         args.html.parent.mkdir(parents=True, exist_ok=True)
         args.html.write_text(page.replace("__IMAGES__", json.dumps(images)), encoding="utf-8")
     except (OSError, ValueError) as error:

@@ -7,6 +7,15 @@ use egui::{Context, ScrollArea, TextEdit, TextureId, Ui};
 use miuix::{Card, GlassSearchOverlay, Icon, Palette, Preference, Symbol};
 
 const SUGGESTIONS: [&str; 3] = ["Alarm", "Search", "Settings"];
+const MATERIAL_THRESHOLD: f32 = GlassSearchOverlay::VERTICAL_PADDING + 4.;
+const RESULTS_ID: &str = "icon.results";
+
+/// The app-bar spring runs alongside the grid's scroll-to-item animation.
+#[derive(Clone, Copy)]
+pub(super) struct HeaderJump {
+    start: f64,
+    from: Option<f32>,
+}
 
 impl Pages {
     pub(super) fn reset_query(&mut self) {
@@ -17,24 +26,81 @@ impl Pages {
     }
 
     pub(super) fn take_search_target(&mut self, ctx: &Context, overlay: bool) -> Option<Symbol> {
+        if self.searching {
+            self.icon_jump = None;
+        }
         if overlay || self.pending_icon.is_none() {
             return None;
         }
-        let wait = self.jump_after - ctx.input(|i| i.time);
-        if wait > 0. && ctx.style().animation_time > 0. {
+        let now = ctx.input(|i| i.time);
+        let wait = self.jump_after - now;
+        // IconPage uses a coroutine delay independent of the animation scale.
+        if wait > 0. {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             return None;
         }
+        self.icon_jump = Some(HeaderJump {
+            start: now,
+            from: None,
+        });
         self.pending_icon.take()
     }
 
+    /// Keep the title's short snap independent of a long animated grid jump.
+    /// The owner still feeds the actual scroll offset back to its ScrollArea.
+    pub(crate) fn icon_jump_header(
+        &mut self,
+        ui: &Ui,
+        offset: f32,
+        travel: f32,
+        grid: &egui::scroll_area::ScrollAreaOutput<bool>,
+    ) -> f32 {
+        let Some(jump) = &mut self.icon_jump else {
+            return offset;
+        };
+        if travel <= 0. || grid.inner || grid.state.velocity().y != 0. {
+            self.icon_jump = None;
+            return offset;
+        }
+        // PrimaryHeader also reserves space for the title on a short list.
+        // That extra travel alone does not make the grid scrollable.
+        if grid.content_size.y <= grid.inner_rect.height() + travel {
+            self.icon_jump = None;
+            return 0.;
+        }
+        let from = *jump.from.get_or_insert((offset / travel).clamp(0., 1.));
+        // MiuixScrollBehavior.snapAnimationSpec is critically damped, k=2500.
+        let t = 50. * (ui.input(|i| i.time) - jump.start).max(0.) as f32;
+        let remaining = travel * (1. - from) * (1. + t) * (-t).exp();
+        if ui.style().animation_time <= 0. || remaining * ui.pixels_per_point() < 0.01 {
+            // ScrollArea may apply the request a frame after the header snaps.
+            if t == 0. && grid.state.offset.y <= 0. {
+                ui.ctx().request_repaint();
+                return travel;
+            }
+            self.icon_jump = None;
+            if grid.state.offset.y <= 0. {
+                return 0.;
+            }
+            return offset.max(travel);
+        }
+        ui.ctx().request_repaint();
+        travel - remaining
+    }
+
     pub(super) fn search_page_alpha(&self, ctx: &Context) -> f32 {
+        self.icon_header_transition(ctx).0
+    }
+
+    // Sample the same transition as the grid after the search layer has
+    // processed this frame's input, including an interrupted dismissal.
+    pub(crate) fn icon_header_transition(&self, ctx: &Context) -> (f32, f32, f32) {
         if self.glass_top {
             GlassSearchOverlay::new("icon.search")
+                .blur_enabled(self.blur_icons)
                 .page_transition(ctx)
-                .0
         } else {
-            1.
+            (1., 1., 0.)
         }
     }
 
@@ -54,6 +120,7 @@ impl Pages {
     fn glass_search(&mut self, ctx: &Context) -> bool {
         let screen = ctx.screen_rect();
         let (bounds, inset) = self.search_pager.area(screen);
+        let previous_offset = self.search_offset;
         let overlay = GlassSearchOverlay::new("icon.search")
             .label("Search icons")
             .top_inset(inset)
@@ -61,8 +128,8 @@ impl Pages {
                 bounds.left() - screen.left(),
                 screen.right() - bounds.right(),
             )
-            .scroll_offset(self.search_offset)
-            .scroll_material_threshold(GlassSearchOverlay::VERTICAL_PADDING + 4.)
+            .scroll_offset(previous_offset)
+            .scroll_material_threshold(MATERIAL_THRESHOLD)
             .backdrop_texture(crate::gpu::OVERLAY_GLASS)
             .progressive_texture(TextureId::User(u64::MAX - 3))
             .foreground_filter(crate::gpu::popup_filter)
@@ -84,6 +151,20 @@ impl Pages {
         let Some(response) = result else {
             return false;
         };
+        // TextEdit and ScrollArea resolve the live offset after the header.
+        // Repaint this pass only when one of the header's two targets changes.
+        let material = |offset: f32| {
+            (
+                offset * ctx.pixels_per_point() > 0.5,
+                self.blur_icons && offset > MATERIAL_THRESHOLD,
+            )
+        };
+        if open && material(previous_offset) != material(self.search_offset) {
+            ctx.request_discard("Apply the current icon result offset to the search header");
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
+        }
         if let Some(word) = response.inner
             && self.searching
         {
@@ -110,19 +191,24 @@ impl Pages {
         query: &str,
         top: f32,
     ) -> Option<&'static str> {
-        let mut scroll = ScrollArea::vertical()
-            .id_salt("icon.results")
-            .auto_shrink([false, false]);
         if query != self.last_query {
-            self.last_query = query.to_owned();
+            query.clone_into(&mut self.last_query);
             self.matches = icon_catalog::search(query);
-            scroll = scroll.vertical_scroll_offset(0.);
+            // Replacing the search list cancels a previous fling or scroll
+            // animation as well as returning to the first result.
+            let id = ui.make_persistent_id(egui::Id::new(RESULTS_ID));
+            egui::scroll_area::State::default().store(ui.ctx(), id);
         }
+        let suggestions = self.glass_top && query.trim().is_empty();
+        let empty = !suggestions && self.matches.is_empty();
+        let scroll = ScrollArea::vertical()
+            .id_salt(RESULTS_ID)
+            .auto_shrink([false, false]);
         let result = scroll.show(ui, |ui| {
             let mut suggestion = None;
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add_space(top);
-            if self.glass_top && query.trim().is_empty() {
+            if suggestions {
                 for title in SUGGESTIONS {
                     if row(ui, title, None, self.weight) {
                         suggestion = Some(title);
@@ -141,7 +227,8 @@ impl Pages {
             ui.add_space(100.);
             suggestion
         });
-        self.search_offset = result.state.offset.y;
+        // Header and bottom insets alone may exceed a very short viewport.
+        self.search_offset = if empty { 0. } else { result.state.offset.y };
         result.inner
     }
 }

@@ -33,12 +33,37 @@ fn line(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32, anchor: A
         return true;
     }
     let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.sections[0].format.extra_letter_spacing = -0.16;
+    if !crate::typography::uses_platform_metrics(ui) {
+        job.sections[0].format.extra_letter_spacing = -0.16;
+    }
     job.wrap = TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
     let pos = anchor.align_size_within_rect(galley.size(), rect).min;
     ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+    elided
+}
+
+// The Compose Box centers the measured IntSize of the text. Round each
+// axis independently before applying the font baseline.
+fn measured_label(ui: &Ui, rect: Rect, label: &str, style: TextStyle, color: Color32) -> bool {
+    let mut job = style.layout_job(ui, label, color, rect.width().max(0.));
+    job.wrap = TextWrapping::truncate_at_width(rect.width().max(0.));
+    let g = ui.painter().layout_job(job);
+    let elided = g.elided;
+    let d = ui.pixels_per_point();
+    let width = if g.elided {
+        None
+    } else {
+        style.single_line_width(ui, label)
+    }
+    .unwrap_or_else(|| (g.size().x * d - 0.001).ceil() / d);
+    let offset = vec2(
+        ((rect.width() - width) * d * 0.5 + 0.001).round() / d,
+        ((rect.height() - g.size().y) * d * 0.5 + 0.001).round() / d,
+    );
+    let pos = rect.min + offset + style.galley_offset(ui, &g);
+    ui.painter_at(rect).galley(pos, g, color);
     elided
 }
 
@@ -114,13 +139,13 @@ impl<'a> Button<'a> {
             label,
             primary: false,
             width: None,
-            min_height: 46.5,
+            min_height: 40.,
         }
     }
 
     pub fn min_height(mut self, height: f32) -> Self {
         if height.is_finite() {
-            self.min_height = height.max(46.5);
+            self.min_height = height.max(40.);
         }
         self
     }
@@ -156,9 +181,15 @@ impl Widget for Button<'_> {
         );
         let natural_width = (galley.size().x + 32.0).max(58.0);
         let width = width_or(self.width, natural_width).min(ui.available_width().max(1.0));
-        // Use the 20.5-point text line and two 13-point insets across host fonts.
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(width, self.min_height), Sense::click());
+        let desktop = crate::typography::uses_platform_metrics(ui);
+        let scale = ui.pixels_per_point();
+        let px = |value: f32| (value * scale).round() / scale;
+        let height = if desktop {
+            px(self.min_height).max(TextStyle::new(17.).line_height_for(ui) + 2. * px(13.))
+        } else {
+            self.min_height.max(46.5)
+        };
+        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
@@ -166,7 +197,17 @@ impl Widget for Button<'_> {
             fill_squircle(ui.painter(), rect, 16.0, bg);
             paint_feedback(ui, &response, rect, 16.0);
             focus_ring(ui, &response, rect, 16.0);
-            if galley.size().x <= width - 8.0 {
+            if desktop {
+                if measured_label(
+                    ui,
+                    rect.shrink2(vec2(4., 0.)),
+                    self.label,
+                    TextStyle::new(17.),
+                    fg,
+                ) {
+                    response = response.on_hover_text(self.label);
+                }
+            } else if galley.size().x <= width - 8.0 {
                 let pos = rect.center() - galley.size() * 0.5;
                 ui.painter().galley(pos, galley, fg);
             } else if line(
@@ -290,6 +331,29 @@ impl Widget for SmallTitle<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let p = Palette::of(ui);
         let inset = self.1.min(ui.available_width() * 0.25);
+        if crate::typography::uses_platform_metrics(ui) {
+            let density = ui.pixels_per_point();
+            let px = |value: f32| (value * density).round() / density;
+            let inset = px(inset);
+            let available = ui.available_width();
+            let max_width = (available - 2. * inset).max(1.);
+            let style = TextStyle::new(14.).bold();
+            let g = style.layout_galley(ui, self.0, p.on_background_variant, max_width);
+            let height = g.size().y.max(style.line_height_for(ui)) + 2. * px(8.);
+            let (rect, response) = ui.allocate_exact_size(vec2(available, height), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let left = if ui.layout().prefer_right_to_left() {
+                    rect.right() - inset - g.size().x
+                } else {
+                    rect.left() + inset
+                };
+                let pos = egui::pos2(left, rect.top() + px(8.)) + style.galley_offset(ui, &g);
+                ui.painter()
+                    .with_clip_rect(rect)
+                    .galley(pos, g, p.on_background_variant);
+            }
+            return response;
+        }
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 33.2), Sense::hover());
         if !ui.is_rect_visible(rect) {
@@ -313,81 +377,10 @@ impl Widget for SmallTitle<'_> {
     }
 }
 
-/// Notification dot or short text badge. Place it inline with `ui.add()`
-/// or overlay a widget without changing its layout using [`Self::paint_on`].
-#[derive(Clone, Copy)]
-pub struct Badge<'a>(Option<&'a str>);
-
-impl<'a> Badge<'a> {
-    pub fn dot() -> Self {
-        Self(None)
-    }
-
-    pub fn new(text: &'a str) -> Self {
-        Self(Some(text))
-    }
-
-    pub(crate) fn text(self) -> Option<&'a str> {
-        self.0
-    }
-
-    pub(crate) fn size(self, ui: &Ui) -> egui::Vec2 {
-        match self.0 {
-            None => egui::Vec2::splat(6.0),
-            Some(text) => {
-                let galley = ui.painter().layout_no_wrap(
-                    text.to_owned(),
-                    FontId::proportional(11.0),
-                    Color32::WHITE,
-                );
-                vec2((galley.size().x + 8.0).max(16.0), 16.0)
-            }
-        }
-    }
-
-    pub(crate) fn paint(self, ui: &Ui, rect: Rect) {
-        let color = if ui.visuals().dark_mode {
-            Color32::from_rgb(0xf1, 0x25, 0x22)
-        } else {
-            Color32::from_rgb(0xe9, 0x46, 0x34)
-        };
-        fill_squircle(ui.painter(), rect, rect.height() * 0.5, color);
-        if let Some(text) = self.0 {
-            line(
-                ui,
-                rect,
-                text,
-                FontId::proportional(11.),
-                Color32::WHITE,
-                Align2::CENTER_CENTER,
-            );
-        }
-    }
-
-    /// Paint a badge on the upper-right corner of `anchor` without capturing any clicks.
-    pub fn paint_on(self, ui: &Ui, anchor: Rect) -> Rect {
-        let size = self.size(ui);
-        let offset = if self.0.is_some() {
-            vec2(12.0, 14.0)
-        } else {
-            vec2(6.0, 6.0)
-        };
-        let mut origin = anchor.right_top() - vec2(offset.x, size.y - offset.y);
-        origin.x = origin.x.min(ui.clip_rect().right() - size.x);
-        origin.y = origin.y.max(ui.clip_rect().top());
-        let rect = Rect::from_min_size(origin, size);
-        self.paint(ui, rect);
-        rect
-    }
-}
-
-impl Widget for Badge<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let (rect, response) = ui.allocate_exact_size(self.size(ui), Sense::hover());
-        self.paint(ui, rect);
-        response
-    }
-}
+mod badge;
+mod measured;
+pub use badge::Badge;
+pub(crate) use badge::BadgeStyle;
 
 pub(crate) type PreferenceAction<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 
@@ -482,7 +475,7 @@ impl<'a> Preference<'a> {
     }
 
     pub(crate) fn show_slots<R>(
-        self,
+        mut self,
         ui: &mut Ui,
         start: Option<impl FnOnce(&mut Ui)>,
         trailing: impl FnOnce(&mut Ui) -> R,
@@ -520,6 +513,9 @@ impl<'a> Preference<'a> {
             .sense(sense)
             .layout(Layout::top_down(Align::Min));
         let mut result = ui.scope_builder(builder, |ui| {
+            if crate::typography::uses_platform_metrics(ui) {
+                return self.measured_slots(ui, start, trailing, (title_color, summary_color), rtl);
+            }
             let top = self.margin.top as f32;
             let bottom_pad = self.margin.bottom as f32;
             let header = if self.summary.is_some() { 44.0 } else { 24.0 };
@@ -594,7 +590,7 @@ impl<'a> Preference<'a> {
                 title_color,
                 Align2::LEFT_CENTER,
             );
-            if let Some(bottom) = self.bottom {
+            if let Some(bottom) = self.bottom.take() {
                 let mut area = full;
                 area.min.y = full.top() + top + header + 8.;
                 area.max.y = ui.max_rect().bottom().max(area.min.y);
@@ -636,151 +632,8 @@ impl<'a> Preference<'a> {
     }
 }
 
-/// Equal-width segmented tabs with a moving selection indicator.
-#[must_use = "add these tabs with ui.add(...)"]
-pub struct TabRow<'a> {
-    selected: &'a mut usize,
-    labels: &'a [&'a str],
-    width: Option<f32>,
-    contour: bool,
-}
-
-impl<'a> TabRow<'a> {
-    pub fn new(selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
-        Self {
-            selected,
-            labels,
-            width: None,
-            contour: true,
-        }
-    }
-
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self
-    }
-
-    /// Uses the larger, unframed tab style.
-    pub fn plain(mut self) -> Self {
-        self.contour = false;
-        self
-    }
-}
-
-fn tab_key(ui: &Ui, tab: &Response, index: usize, count: usize) -> Option<usize> {
-    if !tab.enabled() || !tab.has_focus() {
-        return None;
-    }
-    ui.memory_mut(|m| {
-        m.set_focus_lock_filter(
-            tab.id,
-            EventFilter {
-                horizontal_arrows: true,
-                ..Default::default()
-            },
-        )
-    });
-    ui.input_mut(|i| {
-        if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
-            Some((index + count - 1) % count)
-        } else if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
-            Some((index + 1) % count)
-        } else if i.consume_key(Modifiers::NONE, Key::Home) {
-            Some(0)
-        } else if i.consume_key(Modifiers::NONE, Key::End) {
-            Some(count - 1)
-        } else {
-            None
-        }
-    })
-}
-
-impl Widget for TabRow<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let count = self.labels.len();
-        if count == 0 {
-            return ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
-        }
-        let p = Palette::of(ui);
-        let width = width_or(self.width, ui.available_width())
-            .min(ui.available_width())
-            .max(1.0);
-        let (height, inset, gap, radius, font) = if self.contour {
-            (45.0, 5.0_f32.min(width * 0.1), 5.0_f32, 8.0, 14.0)
-        } else {
-            (42.0, 0.0, 9.0_f32, 12.0, 16.0)
-        };
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let id = response.id;
-        let inner = rect.shrink(inset);
-        let gap = gap.min(inner.width() / (2.0 * count as f32));
-        let stride = (inner.width() + gap) / count as f32;
-        let segment = |idx: f32| {
-            Rect::from_min_size(
-                inner.min + vec2(stride * idx, 0.0),
-                vec2(stride - gap, inner.height()),
-            )
-        };
-        let mut tabs = Vec::with_capacity(count);
-        let previous = *self.selected;
-        for index in 0..count {
-            let tab = ui.interact(segment(index as f32), id.with(index), Sense::click());
-            if tab.clicked() {
-                *self.selected = index;
-            } else if let Some(next) = tab_key(ui, &tab, index, count) {
-                *self.selected = next;
-                ui.memory_mut(|m| m.request_focus(id.with(next)));
-            }
-            tabs.push(tab);
-        }
-        if previous != *self.selected {
-            response.mark_changed();
-        }
-        if self.contour {
-            fill_squircle(ui.painter(), rect, radius + inset, p.secondary_variant);
-        }
-        if *self.selected < count {
-            let position = spring(ui, id.with("selection"), *self.selected as f32)
-                .clamp(0.0, (count - 1) as f32);
-            fill_squircle(ui.painter(), segment(position), radius, p.surface);
-        }
-        for (index, (mut tab, &label)) in tabs.into_iter().zip(self.labels).enumerate() {
-            let selected = index == *self.selected;
-            tab.widget_info(|| {
-                WidgetInfo::selected(WidgetType::SelectableLabel, tab.enabled(), selected, label)
-            });
-            let color = if !tab.enabled() {
-                p.disabled_text
-            } else if selected {
-                p.on_surface
-            } else {
-                p.foreground_variant
-            };
-            if !self.contour && !selected {
-                outline(
-                    ui,
-                    tab.rect.shrink(0.5),
-                    radius,
-                    Stroke::new(1.0_f32, p.outline),
-                );
-            }
-            paint_feedback(ui, &tab, tab.rect, radius);
-            focus_ring(ui, &tab, tab.rect, radius);
-            if line(
-                ui,
-                tab.rect.shrink2(vec2(3.0, 0.0)),
-                label,
-                FontId::proportional(font),
-                color,
-                Align2::CENTER_CENTER,
-            ) {
-                tab = tab.on_hover_text(label);
-            }
-            response |= tab.on_hover_cursor(CursorIcon::PointingHand);
-        }
-        response
-    }
-}
+mod tabs;
+pub use tabs::TabRow;
 
 pub use crate::dialog::Dialog;
 

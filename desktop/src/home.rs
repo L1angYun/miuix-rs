@@ -4,32 +4,38 @@
 
 use egui::{Align2, Color32, FontId, Frame, Margin, Sense, Ui, vec2};
 use miuix::{
-    Badge, BreadcrumbBar, Button, Card, Checkbox, Palette, ProgressIndicator, SearchBar, Switch,
-    Symbol, TabRow, TextField,
+    Badge, BreadcrumbBar, BreadcrumbItem, Button, Card, Checkbox, Palette, ProgressIndicator,
+    Switch, Symbol, TabRow, TextField,
 };
 
+mod search;
+mod tab_pages;
 #[cfg(test)]
 mod tests;
 mod tooltip;
 
 const GAP: f32 = 12.0;
 const TABS: [&str; 6] = ["Tab 1", "Tab 2", "Tab 3", "Tab 4", "Tab 5", "Tab 6"];
-const PATH: [&str; 5] = [
-    "Internal storage",
-    "DataBackup",
-    "apps",
-    "com.tencent.mobileqq",
-    "user_0",
+const PATH: [BreadcrumbItem<'static>; 5] = [
+    BreadcrumbItem::new("/storage/emulated/0").text("Internal storage"),
+    BreadcrumbItem::new("DataBackup"),
+    BreadcrumbItem::new("apps"),
+    BreadcrumbItem::new("com.tencent.mobileqq"),
+    BreadcrumbItem::new("user_0"),
 ];
 
 pub struct Home {
-    query: String,
+    search: search::Search,
+    highlight: usize,
     switches: [bool; 4],
     checks: [bool; 6],
     mixed: bool,
     clicks: [u32; 2],
     tab: usize,
     page: usize,
+    pager: miuix::PagerState,
+    paths: [miuix::BreadcrumbBarState; 2],
+    horizontal_children: Vec<egui::Rect>,
     fields: [String; 4],
     long_dialog: bool,
 }
@@ -37,13 +43,17 @@ pub struct Home {
 impl Default for Home {
     fn default() -> Self {
         Self {
-            query: String::new(),
+            search: Default::default(),
+            highlight: PATH.len() - 1,
             switches: [false, true, false, true],
             checks: [false, true, false, false, true, false],
             mixed: true,
             clicks: [0; 2],
             tab: 0,
             page: 0,
+            pager: miuix::PagerState::new(0),
+            paths: Default::default(),
+            horizontal_children: Vec::new(),
             fields: Default::default(),
             long_dialog: false,
         }
@@ -51,24 +61,28 @@ impl Default for Home {
 }
 
 impl Home {
+    pub(crate) fn horizontal_children(&self) -> &[egui::Rect] {
+        &self.horizontal_children
+    }
+
     pub fn show(&mut self, ui: &mut Ui, routes: &mut crate::routes::Routes) -> Option<String> {
-        let mut notice = None;
+        self.catalog(ui, routes, None)
+    }
+
+    fn catalog(
+        &mut self,
+        ui: &mut Ui,
+        routes: &mut crate::routes::Routes,
+        section: Option<&str>,
+    ) -> Option<String> {
         Frame::NONE
             .inner_margin(Margin::symmetric(12, 0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
-                ui.add_space(3.4);
                 caption(ui, "SearchBar");
                 ui.style_mut().override_font_id = Some(FontId::proportional(17.0));
-                let search = ui.add(SearchBar::new(&mut self.query).hint("Search"));
-                if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.query.clear();
-                }
-                let mut sections = Sections {
-                    ui,
-                    query: self.query.trim().to_lowercase(),
-                    empty: true,
-                };
+                self.search.show(ui);
+                let mut sections = Sections { ui, section };
                 sections.add("Basic Component", |ui| {
                     Card::new().show(ui, |ui| {
                         basic_row(ui, true);
@@ -77,16 +91,17 @@ impl Home {
                 });
                 sections.add("Switch", |ui| {
                     Card::new().padding(16).show(ui, |ui| {
-                        spaced_row(ui, 4, 49.0, |ui| {
+                        spaced_row(ui, 4, 49.0, 6.0, |ui| {
+                            let rtl = ui.layout().prefer_right_to_left();
                             for (i, value) in self.switches.iter_mut().enumerate() {
-                                ui.add_enabled(i < 2, Switch::new(value));
+                                ui.add_enabled(i < 2, Switch::new(value).reverse_direction(rtl));
                             }
                         });
                     });
                 });
                 sections.add("Checkbox", |ui| {
                     Card::new().padding(16).show(ui, |ui| {
-                        spaced_row(ui, 6, 26.0, |ui| {
+                        spaced_row(ui, 6, 26.0, 8.0, |ui| {
                             for (i, value) in self.checks.iter_mut().enumerate() {
                                 let mixed = (i == 2 && self.mixed) || i == 5;
                                 let checked = *value;
@@ -95,6 +110,7 @@ impl Home {
                                     // Off -> indeterminate -> on -> off.
                                     self.mixed = !checked && !mixed;
                                     *value = mixed;
+                                    ui.ctx().request_repaint();
                                 }
                             }
                         });
@@ -126,34 +142,42 @@ impl Home {
                         ui.add_enabled(false, Button::new("Disabled").width(width).primary());
                     });
                 });
-                sections.add("TabRow", |ui| {
-                    ui.add(TabRow::new(&mut self.tab, &TABS[..3]).plain());
-                    ui.add_space(GAP);
-                    Card::new().padding(16).show(ui, |ui| {
-                        ui.add(TabRow::new(&mut self.page, &TABS));
-                        ui.add_space(GAP);
-                        ui.label(format!("Content of {}", TABS[self.page]));
-                    });
-                });
+                self.horizontal_children.clear();
+                sections.add("TabRow", |ui| self.tabs(ui));
                 sections.add("BreadcrumbBar", |ui| {
                     let mut chosen = None;
-                    ui.add(BreadcrumbBar::new(&PATH, &mut chosen));
+                    let path = ui.add(
+                        BreadcrumbBar::from_items(&PATH, &mut chosen)
+                            .highlight_index(self.highlight)
+                            .list_state(&mut self.paths[0]),
+                    );
+                    if self.paths[0].max_offset() > 0. && path.interact_rect.is_positive() {
+                        self.horizontal_children.push(path.interact_rect);
+                    }
                     if let Some(index) = chosen {
-                        notice = Some(PATH[..=index].join(" / "));
+                        self.highlight = index;
+                        ui.ctx().request_repaint();
                     }
                     ui.add_space(GAP);
-                    ui.add_enabled(false, BreadcrumbBar::new(&PATH, &mut None));
+                    let path = ui.add(
+                        BreadcrumbBar::from_items(&PATH, &mut None)
+                            .enabled(false)
+                            .list_state(&mut self.paths[1]),
+                    );
+                    if self.paths[1].max_offset() > 0. && path.interact_rect.is_positive() {
+                        self.horizontal_children.push(path.interact_rect);
+                    }
                 });
                 sections.add("TextField", |ui| {
                     for (i, field) in self.fields.iter_mut().enumerate() {
                         if i != 0 {
                             ui.add_space(GAP);
                         }
-                        let input = TextField::new(field);
+                        let input = TextField::new(field).done(true);
                         ui.add(match i {
                             1 => input.label("With title"),
                             2 => input.label("State-based (max 20)").max_length_reject(20),
-                            3 => input.hint("Placeholder & SingleLine"),
+                            3 => input.hint("Placeholder & SingleLine").single_line(true),
                             _ => input,
                         });
                     }
@@ -162,27 +186,28 @@ impl Home {
                 sections.add("Card", |ui| cards(ui, &mut self.long_dialog));
                 sections.add("Tooltip", tooltip::show);
                 sections.add("Badge", |ui| {
-                    Card::new().padding(16).show(ui, |ui| {
-                        let ink = Palette::of(ui).on_surface;
-                        spaced_row(ui, 4, 28.0, |ui| {
-                            for (icon, badge) in [
-                                (Symbol::Contacts, Badge::dot()),
-                                (Symbol::Photos, Badge::new("8")),
-                                (Symbol::Settings, Badge::new("99+")),
-                                (Symbol::Book, Badge::new("5")),
-                            ] {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                                if ui.is_rect_visible(rect) {
-                                    icon.paint(ui.painter(), rect, ink);
-                                    badge.paint_on(ui, rect);
-                                }
+                    Card::new().padding(12).show(ui, |ui| {
+                        let items = [
+                            (Symbol::Messages, Badge::dot()),
+                            (Symbol::Email, Badge::new("8")),
+                            (Symbol::Settings, Badge::new("99+")),
+                            (Symbol::Favorites, Badge::new("5")),
+                        ];
+                        examples_row(ui, &[28.; 4], 16., |ui, i| {
+                            let (symbol, badge) = items[i];
+                            let icon = ui.add(
+                                miuix::Icon::new(symbol)
+                                    .content_description(symbol.name())
+                                    .size(28.),
+                            );
+                            if ui.is_rect_visible(icon.rect) {
+                                badge.paint_on(ui, icon.rect);
                             }
                         });
                     });
                 });
-                if !routes.links(sections.ui, &sections.query) && sections.empty {
-                    caption(sections.ui, "No matching components");
+                if section.is_none() {
+                    routes.links(sections.ui, "");
                 }
                 ui.add_space(GAP);
             });
@@ -203,20 +228,18 @@ impl Home {
                     }
                 });
             });
-        notice
+        None
     }
 }
 
 struct Sections<'a> {
     ui: &'a mut Ui,
-    query: String,
-    empty: bool,
+    section: Option<&'a str>,
 }
 
 impl Sections<'_> {
     fn add(&mut self, name: &str, show: impl FnOnce(&mut Ui)) {
-        if self.query.is_empty() || name.to_lowercase().contains(&self.query) {
-            self.empty = false;
+        if self.section.is_none_or(|filter| filter == name) {
             self.ui.push_id(name, |ui| {
                 ui.add_space(GAP);
                 caption(ui, name);
@@ -226,7 +249,7 @@ impl Sections<'_> {
     }
 }
 
-// Keep the subtitle line box independent of the platform font metrics.
+// Parent and subtitle insets sum to the source's 28dp.
 fn caption(ui: &mut Ui, name: &str) {
     ui.add(miuix::SmallTitle::new(name).inset(16.));
 }
@@ -234,6 +257,34 @@ fn caption(ui: &mut Ui, name: &str) {
 // BasicComponent has leading and trailing slots as well as a two-line title.
 fn basic_row(ui: &mut Ui, enabled: bool) {
     let p = Palette::of(ui);
+    if miuix::typography::uses_platform_metrics(ui) {
+        use miuix::{Colors, Preference, Text};
+        let c = Colors::of(ui);
+        let lead = if enabled {
+            c.on_background
+        } else {
+            c.disabled_on_secondary_variant
+        };
+        let end = if enabled {
+            c.on_surface_variant_actions
+        } else {
+            c.disabled_on_secondary_variant
+        };
+        ui.add_enabled_ui(enabled, |ui| {
+            Preference::new("Title")
+                .summary("Summary")
+                .start_action(|ui| {
+                    ui.add(Text::new("Start").color(lead));
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    for label in ["End2", "End1"] {
+                        ui.add(Text::new(label).font_size(14.).color(end));
+                    }
+                });
+        });
+        return;
+    }
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 69.3));
     let rect = rect.shrink2(vec2(16.0, 0.0));
     let painter = ui.painter().with_clip_rect(rect);
@@ -293,28 +344,101 @@ fn basic_row(ui: &mut Ui, enabled: bool) {
     );
 }
 
-fn spaced_row(ui: &mut Ui, count: usize, side: f32, content: impl FnOnce(&mut Ui)) {
+fn spaced_row(ui: &mut Ui, count: usize, side: f32, min_gap: f32, content: impl FnOnce(&mut Ui)) {
+    let side = miuix::typography::platform_dp(ui, side);
     let gap = (ui.available_width() - count as f32 * side) / (count - 1) as f32;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap.max(0.0);
+        // SpaceBetween distributes only the room remaining after start padding.
+        ui.spacing_mut().item_spacing.x = gap.max(min_gap);
         content(ui);
     });
 }
 
-fn progress(ui: &mut Ui) {
-    let values = [0.0, 0.25, 0.5, 0.75, 1.0];
-    for fraction in values {
-        ui.add(ProgressIndicator::new(fraction));
-        ui.add_space(GAP);
-    }
-    ui.add(ProgressIndicator::indeterminate());
-    ui.add_space(GAP);
-    spaced_row(ui, 6, 30.0, |ui| {
-        for fraction in values {
-            ui.add(ProgressIndicator::new(fraction).circular());
+// FlexBox with Wrap and SpaceEvenly. Distribute space anew on each line.
+fn examples_row(ui: &mut Ui, widths: &[f32], row_gap: f32, mut draw: impl FnMut(&mut Ui, usize)) {
+    let width = ui.available_width().max(0.);
+    let rtl = ui.layout().prefer_right_to_left();
+    let mut i = 0;
+    while i < widths.len() {
+        let mut used = widths[i];
+        let mut end = i + 1;
+        while end < widths.len() && used + widths[end] <= width {
+            used += widths[end];
+            end += 1;
         }
-        ui.add(ProgressIndicator::indeterminate().circular());
-    });
+        if i > 0 {
+            ui.add_space(row_gap);
+        }
+        let height = widths[i..end].iter().copied().fold(0., f32::max);
+        let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let gap = ((width - used) / (end - i + 1) as f32).max(0.);
+        let mut start = gap;
+        for (index, &side) in widths.iter().enumerate().take(end).skip(i) {
+            let x = if rtl {
+                row.right() - start - side
+            } else {
+                row.left() + start
+            };
+            let r = egui::Rect::from_center_size(
+                egui::pos2(x + side * 0.5, row.center().y),
+                egui::Vec2::splat(side),
+            );
+            let mut cell = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("example", index))
+                    .max_rect(r),
+            );
+            draw(&mut cell, index);
+            start += side + gap;
+        }
+        i = end;
+    }
+}
+
+fn progress(ui: &mut Ui) {
+    let now = ui.input(|i| i.time);
+    let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(ui.id().with("cycle"), || now));
+    let phase = (now - start).rem_euclid(2.);
+    let forward = if phase > 1. { 2. - phase } else { phase };
+    let demo = if ui.style().animation_time > 0. {
+        if ui.is_rect_visible(egui::Rect::from_min_size(
+            ui.next_widget_position(),
+            vec2(ui.available_width(), 180.),
+        )) {
+            ui.ctx().request_repaint();
+        }
+        miuix::fast_out_slow_in(forward as f32)
+    } else {
+        0.
+    };
+    let values = [demo, 0.0, 0.25, 0.5, 0.75, 1.0];
+    let fraction = |i: usize| {
+        values
+            .get(i)
+            .map_or_else(ProgressIndicator::indeterminate, |&v| {
+                ProgressIndicator::new(v)
+            })
+    };
+    Frame::NONE
+        .inner_margin(Margin::symmetric(3, 0))
+        .show(ui, |ui| {
+            for i in 0..=values.len() {
+                ui.add(fraction(i));
+                ui.add_space(GAP);
+            }
+        });
+    examples_row(
+        ui,
+        &[30., 30., 30., 30., 30., 30., 30., 20.],
+        0.,
+        |ui, i| {
+            if i <= values.len() {
+                ui.add(fraction(i).circular());
+            } else {
+                ui.add(miuix::InfiniteProgressIndicator::new());
+            }
+        },
+    );
 }
 
 fn cards(ui: &mut Ui, long_dialog: &mut bool) {

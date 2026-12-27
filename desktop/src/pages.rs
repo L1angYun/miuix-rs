@@ -5,7 +5,7 @@
 
 use egui::{
     Align, Color32 as C, CursorIcon, Frame, Key, Margin, Rect, Sense, Shape, Stroke, Ui, Vec2,
-    WidgetInfo, WidgetType, text::TextWrapping, vec2,
+    WidgetInfo, WidgetType, emath::GuiRounding, text::TextWrapping, vec2,
 };
 use miuix::{
     Card, Divider, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
@@ -33,6 +33,7 @@ pub struct Pages {
     search_pager: icon_search_pager::SearchPager,
     pending_icon: Option<Symbol>,
     jump_after: f64,
+    icon_jump: Option<icon_search::HeaderJump>,
 }
 
 impl Default for Pages {
@@ -56,6 +57,7 @@ impl Default for Pages {
             search_pager: Default::default(),
             pending_icon: None,
             jump_after: 0.,
+            icon_jump: None,
         }
     }
 }
@@ -83,6 +85,10 @@ impl Pages {
         }
     }
 
+    pub(crate) fn icon_overlay_active(&self) -> bool {
+        self.searching || self.preview.is_some()
+    }
+
     pub fn toggle_search(&mut self) {
         if self.preview.is_some() {
             return;
@@ -97,7 +103,6 @@ impl Pages {
     pub fn show(&mut self, ui: &mut Ui, page: usize) -> Option<String> {
         ui.push_id(("catalog", page), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(if page == 1 { 4.0 } else { 3.4 });
             let mut copied = None;
             match page {
                 1 => {
@@ -127,6 +132,7 @@ impl Pages {
         let p = Palette::of(ui);
         let styles = miuix::typography::TextStyles::default();
         let density = ui.pixels_per_point();
+        let native = miuix::typography::uses_platform_metrics(ui);
         let snap = |dp: f32| (dp * density).round() / density;
         let muted = miuix::Colors::of(ui).on_surface_variant_actions;
         ui.add_space(12.0);
@@ -159,7 +165,7 @@ impl Pages {
                     p.on_surface,
                     (width - value_width - 8.).max(1.),
                 );
-                let height = snap(style.line_height_points()) * caption.rows.len().max(1) as f32;
+                let height = snap(style.line_height_for(ui)) * caption.rows.len().max(1) as f32;
                 let (line, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
                 ui.add_space(snap(8.0));
                 ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
@@ -192,11 +198,7 @@ impl Pages {
             ui.add(SmallTitle::new(&icon_initial(section[0]).to_string()));
             inset(ui, |ui| {
                 Card::new().show(ui, |ui| {
-                    let layout = IconGrid::new(
-                        ui.available_width(),
-                        density,
-                        label_style.line_height_points(),
-                    );
+                    let layout = IconGrid::measure(ui, label_style);
                     let (grid, _) = ui.allocate_exact_size(
                         vec2(ui.available_width(), layout.height(section.len())),
                         Sense::hover(),
@@ -218,17 +220,32 @@ impl Pages {
                         }
                         let width = (cell.width() - 2. * snap(4.)).max(1.);
                         let side = snap(28.).min(width);
-                        let center = cell.center_top() + vec2(0., snap(10.) + snap(14.));
+                        let bounds = if native {
+                            // Compose centers a measured square using an integer offset,
+                            // leaving an odd-pixel glyph on a half-pixel center.
+                            let remaining =
+                                (cell.width() * density).round() - (side * density).round();
+                            let left = (remaining * 0.5).round() / density;
+                            Rect::from_min_size(cell.min + vec2(left, snap(10.)), Vec2::splat(side))
+                        } else {
+                            let center = cell.center_top() + vec2(0., snap(10.) + snap(14.));
+                            Rect::from_center_size(center, Vec2::splat(side))
+                        };
                         paint_grid_symbol(
                             ui,
                             *icon,
-                            Rect::from_center_size(center, Vec2::splat(side)),
+                            bounds,
                             icon.default_color().unwrap_or(p.on_background),
                             self.weight,
                         );
                         let name = icon.name();
                         let mut job = label_style.layout_job(ui, name, muted, width);
                         job.wrap = TextWrapping::truncate_at_width(width);
+                        if native {
+                            // The cell is already pixel-aligned. egui's half-point
+                            // wrapping allowance can put a glyph into the 4dp inset.
+                            job.round_output_to_gui = false;
+                        }
                         job.halign = Align::Center;
                         let label = ui.painter().layout_job(job);
                         let pos = cell.center_top()
@@ -237,20 +254,22 @@ impl Pages {
                         ui.painter_at(cell).galley(pos, label, muted);
                         let response =
                             icon_action(ui, cell, egui::Id::new(("icon.cell", icon)), name);
-                        // egui reports a long touch as a secondary click.
                         if overlay || self.preview.is_some() {
                             continue;
                         }
-                        if response.secondary_clicked() {
+                        let held = mouse_hold(&response);
+                        if response.secondary_clicked() || held == Hold::Triggered {
                             copy_icon(ui.ctx(), *icon, copied);
-                        } else if response.clicked() {
+                        } else if response.clicked() && held != Hold::Consumed {
                             self.preview = Some(IconPreview {
                                 icon: *icon,
                                 weight: self.weight,
                                 open: true,
                             });
                         }
-                        response.on_hover_text(format!("{name} · Right-click to copy"));
+                        if !response.is_pointer_button_down_on() {
+                            response.on_hover_text(format!("{name} · Right-click to copy"));
+                        }
                     }
                 });
             });
@@ -275,20 +294,36 @@ struct IconGrid {
     inset: Vec2,
     cell_height: f32,
     gap: f32,
+    native: bool,
 }
 
 impl IconGrid {
+    fn measure(ui: &Ui, label: miuix::typography::TextStyle) -> Self {
+        let density = ui.pixels_per_point();
+        let height = label.line_height_for(ui);
+        let mut grid = Self::new(ui.available_width(), density, height);
+        if miuix::typography::uses_platform_metrics(ui) {
+            grid.native = true;
+            // IconPage's Column measures the two padding edges, symbol and
+            // spacer independently. The caption uses the native face metrics.
+            let snap = |dp: f32| (dp * density).round() / density;
+            grid.cell_height = 2. * snap(10.) + snap(28.) + snap(6.) + snap(height);
+        }
+        grid
+    }
+
     fn new(width: f32, density: f32, label_height: f32) -> Self {
         let snap = |dp: f32| (dp * density).round() / density;
         Self {
             columns: ((width / 80.) as usize).clamp(3, 8),
             density,
             inset: vec2(snap(6.), snap(8.)),
-            // The caption uses the desktop em box, including fractional
+            // The mobile caption uses the em box, including fractional
             // leading. Round the entire column once. Summing five rounded
             // terms drifts by two physical pixels per row at 175%.
             cell_height: snap(2. * 10. + 28. + 6. + label_height),
             gap: 2. * snap(2.),
+            native: false,
         }
     }
 
@@ -302,8 +337,19 @@ impl IconGrid {
     fn cell(&self, grid: Rect, index: usize) -> Rect {
         let left = grid.left() + self.inset.x;
         let width = (grid.width() - 2. * self.inset.x).max(0.) / self.columns as f32;
-        let edge =
-            |column: usize| left + (column as f32 * width * self.density).round() / self.density;
+        let edge = |column: usize| {
+            if !self.native {
+                return left + (column as f32 * width * self.density).round() / self.density;
+            }
+            // Row.weight rounds each share, then distributes spare or
+            // missing pixels to the first columns, including empty slots.
+            let pixels = (width * self.columns as f32 * self.density).round();
+            let unit = (pixels / self.columns as f32).round();
+            let remainder = pixels - unit * self.columns as f32;
+            let edge =
+                unit * column as f32 + remainder.signum() * remainder.abs().min(column as f32);
+            left + edge / self.density
+        };
         let column = index % self.columns;
         let y = grid.top()
             + self.inset.y
@@ -319,6 +365,10 @@ fn paint_grid_symbol(ui: &Ui, icon: Symbol, bounds: Rect, tint: C, weight: f32) 
     use egui::emath::{GuiRounding, TSTransform};
 
     if !ui.is_rect_visible(bounds) {
+        return;
+    }
+    if miuix::typography::uses_platform_metrics(ui) {
+        icon.paint_weighted(ui.painter(), bounds, tint, weight);
         return;
     }
     let density = ui.pixels_per_point();
@@ -414,11 +464,12 @@ impl IconPreview {
             }
             copy.on_hover_text(format!("Copy {name}"));
             ui.add_space(6.0);
-            let (_, caption) = ui.allocate_space(vec2(width, footnote.line_height_points()));
+            let caption_height = footnote.line_height_for(ui);
+            let (_, caption) = ui.allocate_space(vec2(width, caption_height));
             ui.add_space(8.0);
             ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
             ui.add_space(12.0);
-            let (_, strip) = ui.allocate_space(vec2(width, 40. + footnote.line_height_points()));
+            let (_, strip) = ui.allocate_space(vec2(width, 40. + caption_height));
             let cell_width = width / PRESETS.len() as f32;
             for (i, (label, weight)) in PRESETS.into_iter().enumerate() {
                 let cell = Rect::from_min_size(
@@ -482,6 +533,70 @@ impl IconPreview {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum Hold {
+    Idle,
+    Triggered,
+    Consumed,
+}
+
+// egui reports long touches as secondary clicks. Mouse holds need their
+// own timer, and their primary release can still land in egui's click window.
+fn mouse_hold(hit: &egui::Response) -> Hold {
+    use egui::PointerButton::Primary;
+    let pressed = hit.is_pointer_button_down_on();
+    if !pressed && !hit.clicked_by(Primary) {
+        return Hold::Idle;
+    }
+    let ctx = &hit.ctx;
+    let key = hit.id.with("held");
+    if ctx.input(|i| {
+        !i.focused
+            || i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::WindowFocused(false)
+                        | egui::Event::Touch {
+                            phase: egui::TouchPhase::Cancel,
+                            ..
+                        }
+                )
+            })
+    }) {
+        ctx.data_mut(|d| d.insert_temp(key, true));
+        return Hold::Consumed;
+    }
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+    } else if ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false) {
+        return Hold::Consumed;
+    }
+    let Some(elapsed) = ctx.input(|i| {
+        if !pressed
+            || !i.focused
+            || i.any_touches()
+            || !i.pointer.primary_down()
+            || !i.pointer.could_any_button_be_click()
+        {
+            return None;
+        }
+        Some(i.time - i.pointer.press_start_time()?)
+    }) else {
+        return Hold::Idle;
+    };
+    if !hit.contains_pointer() {
+        return Hold::Idle;
+    }
+    const HOLD_SECONDS: f64 = 0.5;
+    let remaining = HOLD_SECONDS - elapsed;
+    if remaining > 0. {
+        ctx.request_repaint_after_secs(remaining as f32);
+        return Hold::Idle;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, true));
+    Hold::Triggered
+}
+
 fn copy_icon(ctx: &egui::Context, icon: Symbol, copied: &mut Option<String>) {
     ctx.copy_text(icon.name().to_owned());
     *copied = Some(format!("Copied \"{}\"", icon.name()));
@@ -536,9 +651,8 @@ fn color(value: u32) -> C {
     C::from_rgba_unmultiplied(r, g, b, a)
 }
 
-// Keep the desktop stroke centered around a 100 dp interior. This uses
-// one more logical point per row than the Kotlin layout modifier alone.
-// Snap the row stride once to keep every swatch the same physical height.
+// The README phone capture has a centered stroke around a 100dp interior.
+// On desktop ColorBlock measures a 100dp box, including its border.
 #[derive(Clone, Copy)]
 struct SwatchGrid {
     padding: f32,
@@ -547,6 +661,15 @@ struct SwatchGrid {
 }
 
 impl SwatchGrid {
+    fn measure(ui: &Ui) -> Self {
+        let density = ui.pixels_per_point();
+        let mut grid = Self::new(density);
+        if miuix::typography::uses_platform_metrics(ui) {
+            grid.block = (100. * density).round() / density;
+        }
+        grid
+    }
+
     fn new(density: f32) -> Self {
         let px = |dp: f32| (dp * density).round() / density;
         Self {
@@ -583,9 +706,37 @@ impl SwatchGrid {
     }
 }
 
+fn swatch_text(
+    ui: &Ui,
+    style: miuix::typography::TextStyle,
+    label: &str,
+    fg: C,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = style.layout_job(ui, label, fg, width);
+    job.halign = Align::Center;
+    // egui checks for overflow before recording the current space as a
+    // possible break. Skia excludes trailing whitespace from the fit test.
+    // Try that break only if all visible words still fit the actual width.
+    if miuix::typography::uses_platform_metrics(ui) && label.contains(' ') {
+        let font = style.font_id(ui);
+        let space = ui.fonts(|f| f.glyph_width(&font, ' '));
+        let density = ui.pixels_per_point();
+        job.wrap.max_width = width + (space * density).ceil() / density;
+        let candidate = ui.painter().layout_job(job.clone());
+        if candidate.rows.iter().all(|r| r.size.x <= width + 0.001) {
+            return candidate;
+        }
+        job.wrap.max_width = width;
+    }
+    ui.painter().layout_job(job)
+}
+
 fn colors(ui: &mut Ui, retained: miuix::Colors) {
     use miuix::Colors;
     let current = Colors::of(ui);
+    let native = miuix::typography::uses_platform_metrics(ui);
+    let density = ui.pixels_per_point();
     for (section, (title, scheme)) in [
         ("Current Theme Colors", retained),
         ("Light Theme Colors", Colors::fixed(false)),
@@ -598,10 +749,15 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
     {
         catalog_title(ui, title);
         let roles = &scheme.swatches()[..52];
-        let grid = SwatchGrid::new(ui.pixels_per_point());
+        let grid = SwatchGrid::measure(ui);
         let height = grid.height(roles.len());
         let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let card = card.shrink2(vec2(12.0, 0.0));
+        let card = if native {
+            card.round_to_pixels(density)
+                .shrink2(vec2(12_f32.round_to_pixels(density), 0.))
+        } else {
+            card.shrink2(vec2(12.0, 0.0))
+        };
         let fill = if section == 0 {
             current.surface_container
         } else {
@@ -614,7 +770,11 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
                 continue;
             }
             catalog_label(ui, ui.id().with((title, index)), rect, label);
-            let label_rect = rect.shrink(12.);
+            let label_rect = rect.shrink(if native {
+                12_f32.round_to_pixels(density)
+            } else {
+                12.
+            });
             let bg = color(value);
             let fg = match partner {
                 Some(idx) => color(roles[idx].1),
@@ -638,10 +798,15 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
                 continue;
             }
             let style = miuix::typography::TextStyles::default().main;
-            let mut job = style.layout_job(ui, label, fg, label_rect.width().max(1.));
-            job.halign = Align::Center;
-            let text = ui.painter().layout_job(job);
-            let pos = rect.center() - text.rect.center().to_vec2() + style.galley_offset(ui, &text);
+            let text = swatch_text(ui, style, label, fg, label_rect.width().max(1.));
+            let mut pos = rect.center() - text.rect.center().to_vec2();
+            if native {
+                // Center the measured text block, not each line separately.
+                let height = (style.line_height_for(ui) * density).round() * text.rows.len() as f32;
+                let spare = (rect.height() * density).round() - height;
+                pos.y = rect.top() + (spare * 0.5).round() / density;
+            }
+            let pos = pos + style.galley_offset(ui, &text);
             ui.painter_at(label_rect).galley(pos, text, fg);
         }
         ui.add_space(12.0);
@@ -658,8 +823,11 @@ fn typography(ui: &mut Ui) {
     let density = ui.pixels_per_point();
     let physical = |dp: f32| (dp * density).round() / density;
     let gap = physical(2.);
-    let line_box = |style: TextStyle, galley: &egui::Galley| {
-        style.line_height_points() * galley.rows.len() as f32
+    let native = miuix::typography::uses_platform_metrics(ui);
+    let spacing = |dp: f32| if native { physical(dp) } else { dp };
+    let row_padding = spacing(10.);
+    let line_box = |ui: &Ui, style: TextStyle, galley: &egui::Galley| {
+        style.line_height_for(ui) * galley.rows.len() as f32
     };
     for (title, styles) in [
         ("Title Styles", &entries[..4]),
@@ -701,9 +869,12 @@ fn typography(ui: &mut Ui) {
                                 p.on_surface,
                                 (width - info.size().x).max(1.),
                             );
-                            let heading = line_box(scale.footnote1, &label)
-                                .max(line_box(scale.footnote2, &info));
-                            let before_samples = 10. + heading + 8.;
+                            let heading = line_box(ui, scale.footnote1, &label).max(line_box(
+                                ui,
+                                scale.footnote2,
+                                &info,
+                            ));
+                            let before_samples = row_padding + heading + spacing(8.);
                             let samples = [
                                 ("天地玄黄 宇宙洪荒", p.on_surface),
                                 ("The Quick Brown Fox Jumps", p.on_surface),
@@ -714,8 +885,11 @@ fn typography(ui: &mut Ui) {
                             // lines, before snapping individual glyph baselines.
                             let height = before_samples
                                 + (samples.len() - 1) as f32 * gap
-                                + 10.0
-                                + samples.iter().map(|(g, _)| line_box(style, g)).sum::<f32>();
+                                + row_padding
+                                + samples
+                                    .iter()
+                                    .map(|(g, _)| line_box(ui, style, g))
+                                    .sum::<f32>();
                             let (rect, _) =
                                 ui.allocate_exact_size(vec2(width, height), Sense::hover());
                             if !ui.is_rect_visible(rect) {
@@ -723,7 +897,7 @@ fn typography(ui: &mut Ui) {
                             }
                             let painter = ui.painter().with_clip_rect(rect);
                             let id = ui.id().with((title, name));
-                            let start = rect.min + vec2(0., 10.);
+                            let start = rect.min + vec2(0., row_padding);
                             let name_width = (width - info.size().x).max(0.);
                             let name_box = Rect::from_min_size(start, vec2(name_width, heading));
                             let detail_box = Rect::from_min_size(
@@ -733,7 +907,9 @@ fn typography(ui: &mut Ui) {
                             catalog_label(ui, id.with("name"), name_box, name);
                             catalog_label(ui, id.with("description"), detail_box, &detail);
                             let heading_offset = |s: TextStyle, g: &egui::Galley| {
-                                10. + (heading - line_box(s, g)) * 0.5 + s.galley_offset(ui, g).y
+                                row_padding
+                                    + spacing((heading - line_box(ui, s, g)) * 0.5)
+                                    + s.galley_offset(ui, g).y
                             };
                             painter.galley(
                                 rect.left_top() + vec2(0., heading_offset(scale.footnote1, &label)),
@@ -748,7 +924,7 @@ fn typography(ui: &mut Ui) {
                             );
                             let mut pos = rect.min + vec2(0., before_samples);
                             for (i, (sample, color)) in samples.into_iter().enumerate() {
-                                let height = line_box(style, &sample);
+                                let height = line_box(ui, style, &sample);
                                 catalog_label(
                                     ui,
                                     id.with(i),

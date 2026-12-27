@@ -3,7 +3,7 @@
 // Rust adaptation of ComponentDemo.kt and the component destinations.
 pub(crate) mod dialog_snapshots;
 mod expansion;
-mod header;
+pub(crate) mod header;
 mod load_more;
 pub(crate) mod menu_snapshots;
 mod multi;
@@ -71,6 +71,8 @@ pub struct Routes {
     pub squircle: bool,
     pub block_input: bool,
     pub(crate) show_top_app_bar: bool,
+    pub(crate) start_inset: f32,
+    pub(crate) title_obstruction: Option<f32>,
     pub(crate) glass_top: bool,
     pub(crate) blur: bool,
     pending: Option<NavTransitionSource>,
@@ -82,6 +84,8 @@ impl Default for Routes {
     fn default() -> Self {
         Self {
             nav: NavController::new("Home"),
+            start_inset: 0.,
+            title_obstruction: None,
             display: NavDisplay::new("component-routes"),
             pages: HashMap::new(),
             swipe_back: true,
@@ -104,6 +108,7 @@ impl Default for Routes {
 // scroll position, controls, or an inner navigation stack.
 struct Destination {
     examples: Examples,
+    title_obstruction: Option<f32>,
     message: Option<Snackbar>,
     glass: crate::glass_page::GlassPage,
     effects: crate::effects::Effects,
@@ -124,6 +129,7 @@ impl Destination {
     fn new(id: Id) -> Self {
         Self {
             examples: Examples::default(),
+            title_obstruction: None,
             message: None,
             glass: Default::default(),
             effects: Default::default(),
@@ -187,6 +193,15 @@ impl Routes {
         self.nav.current() == Some(&"Home")
     }
 
+    pub(crate) fn current_route(&self) -> &'static str {
+        self.nav.current().copied().unwrap_or("Home")
+    }
+
+    pub(crate) fn return_to_main(&mut self) {
+        self.pending = None;
+        self.nav.pop_until(|route| *route == "Home");
+    }
+
     pub fn open(&mut self, name: &str) -> Result<(), String> {
         let Some(&route) = GROUPS
             .iter()
@@ -212,7 +227,8 @@ impl Routes {
     /// Lay out the shell before the entry above it, so a returning expansion
     /// sees the live placement after scrolling, resizing or filtering.
     pub fn present(&mut self, ctx: &Context, p: Palette, shell: impl FnOnce(&mut Self)) -> bool {
-        let screen = ctx.available_rect();
+        let mut screen = ctx.available_rect();
+        screen.min.x += self.start_inset.max(0.).min(screen.width());
         let previous = self.display.current_id();
         let inner_owns_back = self.nav.current() == Some(&NESTED_ROUTE)
             && previous
@@ -343,6 +359,7 @@ impl Routes {
             page.inner_owns_back = inner_owns_back && layer.interactive;
             page.inner_display.swipe_enabled = self.swipe_back && !shield;
             page.show_top_app_bar = self.show_top_app_bar;
+            page.title_obstruction = self.title_obstruction;
             page.glass_top = self.glass_top;
             page.blur = self.blur;
             page.expand_rows = self.style == 2;

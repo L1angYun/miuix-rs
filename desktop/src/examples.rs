@@ -835,7 +835,10 @@ impl Preferences {
             let modal = Dialog::new("Adjust Volume").show(ui.ctx(), |ui| {
                 ui.label("Enter 0-100");
                 ui.add_space(16.);
-                if ui.add(TextField::new(value)).changed() {
+                if ui
+                    .add(TextField::new(value).single_line(true).done(true))
+                    .changed()
+                {
                     let digits: String =
                         value.chars().filter(char::is_ascii_digit).take(3).collect();
                     *value = digits

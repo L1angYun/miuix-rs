@@ -166,9 +166,9 @@ fn about_tall_window_uses_measured_spacer_and_fixed_staggered_logo() {
         page.range,
         page.center("View Source")
     );
-    // From the shared back-button center there is half the 52 dp collapsed
-    // bar, the 4 dp bottom padding and half the preference row.
-    let first_center = 44. + 28. + 52. * 0.5 + 4. + 56. * 0.5;
+    // AdaptiveTopAppBar(expandable = false) places actions halfway through
+    // the 52 dp row. Its 4 dp bottom padding sits entirely below that row.
+    let first_center = 44. + 52. + 4. + 56. * 0.5;
     assert!((page.center("View Source").y - first_center).abs() < 1.);
     assert!((first.y - page.center("View Source").y - range).abs() < 1.);
     page.offset = 0.;
@@ -200,7 +200,7 @@ fn about_inset_scroll_view_follows_its_own_offset_at_fractional_density() {
     page.offset = range;
     page.settle();
     let bar = page.center("About");
-    assert!((bar.y - (page.viewport_top + 44. + 28.)).abs() < 2.);
+    assert!((bar.y - (page.viewport_top + 44. + 26.)).abs() < 2.);
     assert!(page.logo().is_none());
     assert!(page.center("View Source").y > bar.y + 52.);
 }

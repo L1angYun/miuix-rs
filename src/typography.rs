@@ -21,6 +21,69 @@ use egui::{
     vec2,
 };
 use std::sync::Arc;
+mod advances;
+pub(crate) mod mask;
+
+/// Use the host font's own ascender, descender and advances for desktop
+/// text. Mobile layouts default to the more compact Miuix line boxes.
+/// Explicit line heights (for example, badge labels) keep their own metrics.
+pub fn set_platform_metrics(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("miuix::platform_font_metrics"), enabled));
+}
+
+/// Whether this host uses the font's original vertical metrics.
+pub fn uses_platform_metrics(ui: &Ui) -> bool {
+    platform_enabled(ui.ctx())
+}
+
+/// Round each independent dp constraint as Compose Desktop does.
+pub fn platform_dp(ui: &Ui, dp: f32) -> f32 {
+    if uses_platform_metrics(ui) {
+        let scale = ui.pixels_per_point();
+        (dp * scale).round() / scale
+    } else {
+        dp
+    }
+}
+
+fn platform_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new("miuix::platform_font_metrics"))
+            .unwrap_or(false)
+    }) && ctx.fonts(|fonts| fonts.families().contains(&FontWeight::Normal.family()))
+}
+
+#[derive(Clone)]
+struct FaceMetrics {
+    data: std::sync::Weak<egui::epaint::text::FontData>,
+    ascent: f32,
+    height: f32,
+}
+
+fn face_metrics(ctx: &egui::Context, font: &FontId) -> Option<FaceMetrics> {
+    use ab_glyph::{Font, FontRef};
+    let data = ctx.fonts(|fonts| {
+        let lock = fonts.lock();
+        let defs = lock.fonts.definitions();
+        let name = defs.families.get(&font.family)?.first()?;
+        defs.font_data.get(name).cloned()
+    })?;
+    let key = egui::Id::new(("miuix::face-metrics", &font.family));
+    if let Some(info) = ctx.data(|d| d.get_temp::<FaceMetrics>(key))
+        && std::ptr::eq(info.data.as_ptr(), Arc::as_ptr(&data))
+    {
+        return Some(info);
+    }
+    let face = FontRef::try_from_slice_and_index(&data.font, data.index).ok()?;
+    let units = face.units_per_em()?;
+    let metrics = FaceMetrics {
+        data: Arc::downgrade(&data),
+        ascent: face.ascent_unscaled() / units,
+        height: face.height_unscaled() / units,
+    };
+    ctx.data_mut(|d| d.insert_temp(key, metrics.clone()));
+    Some(metrics)
+}
 
 /// Faces used by the upstream text scale. Register the corresponding families
 /// in the host's font definitions to supply real regular and bold outlines.
@@ -116,9 +179,24 @@ impl TextStyle {
         FontId::new(self.font_size, family)
     }
 
+    /// Intrinsic single-line width in points, rounded up in physical pixels.
+    /// Uses the same font and shaped advances as [Self::layout_job]. Returns
+    /// `None` outside platform mode or for empty, multiline and unsupported
+    /// runs. Callers should then measure their fallback galley.
+    pub fn single_line_width(self, ui: &Ui, text: &str) -> Option<f32> {
+        if !uses_platform_metrics(ui) {
+            return None;
+        }
+        let font = self.font_id(ui);
+        if font.family != self.font_weight.family() {
+            return None;
+        }
+        advances::single_line_width(ui, &font, text)
+    }
+
     /// Resolve control labels and captions. Explicit weights keep their own face.
     pub fn control_font_id(self, ui: &Ui) -> FontId {
-        if self.font_weight == FontWeight::Normal {
+        if self.font_weight == FontWeight::Normal && !uses_platform_metrics(ui) {
             let family = control_family();
             if ui.fonts(|fonts| fonts.families().contains(&family)) {
                 return FontId::new(self.font_size, family);
@@ -132,11 +210,24 @@ impl TextStyle {
         self.font_size * self.line_height_em.unwrap_or(1.17)
     }
 
+    /// Height of a line at this display's physical scale. The unmodified
+    /// face metrics are available to desktop hosts via [set_platform_metrics].
+    pub fn line_height_for(self, ui: &Ui) -> f32 {
+        if self.line_height_em.is_none()
+            && uses_platform_metrics(ui)
+            && let Some(info) = face_metrics(ui.ctx(), &self.font_id(ui))
+        {
+            let scale = ui.pixels_per_point();
+            return (info.height * self.font_size * scale).round() / scale;
+        }
+        self.line_height_points()
+    }
+
     /// Offset from a line box's top edge to an egui galley's origin.
     /// egui keeps the font's own ascent when line height is overridden.
     pub fn top_offset(self, ui: &Ui) -> f32 {
         let id = self.font_id(ui);
-        (self.line_height_points() - ui.fonts(|fonts| fonts.row_height(&id))) * 0.5
+        (self.line_height_for(ui) - ui.fonts(|fonts| fonts.row_height(&id))) * 0.5
     }
 
     /// Position a laid-out sample inside an unrounded line box. Apply this
@@ -160,6 +251,16 @@ impl TextStyle {
             .any(|section| section.format.font_id.family == family)
         {
             return vec2(0., self.top_offset(ui));
+        }
+        if uses_platform_metrics(ui)
+            && let Some(info) = face_metrics(ui.ctx(), &self.font_id(ui))
+        {
+            let scale = ui.pixels_per_point();
+            let leading = self
+                .line_height_em
+                .map_or(0., |v| (v - info.height) * self.font_size);
+            let baseline = ((info.ascent * self.font_size + leading * 0.5) * scale).round() / scale;
+            return vec2(0., baseline - first.pos.y);
         }
         // Use a common baseline for the whole run, including mixed scripts.
         // Full-width glyphs have an optical center above the Latin cap center.
@@ -188,6 +289,9 @@ impl TextStyle {
     pub fn layout_galley(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> Arc<Galley> {
         let job = self.layout_job(ui, text, color, max_width);
         let mut galley = ui.painter().layout_job(job);
+        if uses_platform_metrics(ui) {
+            return galley;
+        }
         for i in 1..galley.rows.len() {
             if galley.rows[i - 1].ends_with_newline {
                 continue;
@@ -220,15 +324,73 @@ impl TextStyle {
     pub fn layout_job(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> LayoutJob {
         let font = self.font_id(ui);
         let mut format = TextFormat::simple(font, color);
-        format.line_height = Some(self.line_height_points());
+        format.line_height = Some(self.line_height_for(ui));
         let mut job = LayoutJob::default();
         job.wrap.max_width = max_width;
         if format.font_id.family == self.font_weight.family() && !text.is_empty() {
-            layout_misans(ui, text, &format, &mut job);
+            if uses_platform_metrics(ui) {
+                advances::append(ui, text, &format, &mut job);
+            } else {
+                layout_misans(ui, text, &format, &mut job);
+            }
         } else {
             job.append(text, 0., format);
         }
         job
+    }
+}
+
+/// Measure and draw both top bars with the same line boxes. The Windows
+/// MiSans face includes desktop padding in hhea, which would also become
+/// part of the collapse distance if it were used as mobile line height.
+pub(crate) fn app_bar_line(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+    large: bool,
+) -> Arc<Galley> {
+    let style = TextStyle::new(size);
+    let font = style.font_id(ui);
+    let mut job =
+        if font.family == FontWeight::Normal.family() && (large || !text.contains(['\n', '\r'])) {
+            let mut job = style.layout_job(ui, text, color, width);
+            let scale = ui.pixels_per_point();
+            let line = (style.line_height_for(ui) * scale).round() / scale;
+            for section in &mut job.sections {
+                section.format.line_height = Some(line);
+            }
+            job
+        } else if large {
+            LayoutJob::simple(text.to_owned(), font, color, width)
+        } else {
+            LayoutJob::simple_singleline(text.to_owned(), font, color)
+        };
+    if large {
+        if ui.layout().prefer_right_to_left() {
+            job.halign = egui::Align::Max;
+        }
+    } else {
+        job.wrap.max_rows = 1;
+        job.wrap.max_width = width;
+        job.wrap.break_anywhere = true;
+        job.break_on_newline = false;
+    }
+    ui.painter().layout_job(job)
+}
+
+/// Offset only the ink. The measured line box drives the collapse distance.
+pub(crate) fn app_bar_baseline(ui: &Ui, line: &Galley) -> f32 {
+    let Some(section) = line.job.sections.first() else {
+        return 0.;
+    };
+    if section.format.font_id.family == FontWeight::Normal.family() {
+        TextStyle::new(section.format.font_id.size)
+            .galley_offset(ui, line)
+            .y
+    } else {
+        0.
     }
 }
 

@@ -104,6 +104,140 @@ fn absent_viewport_defers_the_timer_but_not_explicit_completions() {
 }
 
 #[test]
+fn a_translated_host_keeps_its_full_width_and_only_clips_the_visible_part() {
+    let mut s = Scene::default();
+    let id = s.host.enqueue(
+        Snackbar::new("This entire line keeps its layout")
+            .action("Undo")
+            .indefinite(),
+    );
+    s.ready();
+    let screen = s.ctx.screen_rect();
+    let first = s.row(id);
+    for x in [-220., 205., 0.] {
+        let shift = vec2(x, 0.);
+        let bounds = screen.translate(shift);
+        for _ in 0..2 {
+            s.step_in(0.02, vec![], bounds);
+        }
+        assert_eq!(s.row(id), first.translate(shift));
+        let hit = s.ctx.read_response(id.with("message")).unwrap();
+        assert_eq!(hit.interact_rect, hit.rect.intersect(screen));
+        assert!(s.output.shapes.iter().any(|shape| matches!(
+            &shape.shape, Shape::Text(t) if t.galley.text() == "This entire line keeps its layout"
+                && t.galley.rows.len() == 1 && shape.clip_rect == bounds.intersect(screen)
+        )));
+    }
+}
+
+#[test]
+fn a_short_drag_on_a_half_visible_host_uses_the_full_swipe_distance() {
+    let mut s = Scene::default();
+    let id = s.host.enqueue(Snackbar::new("Swipe").indefinite());
+    let bounds = Rect::from_min_size(egui::pos2(-200., 0.), vec2(400., 600.));
+    for dt in [0., 0.4, 0.02] {
+        s.step_in(dt, vec![], bounds);
+    }
+    let start = egui::pos2(20., s.row(id).center().y);
+    let end = start + vec2(125., 0.);
+    s.step_in(
+        0.02,
+        vec![Event::PointerMoved(start), button(start, true)],
+        bounds,
+    );
+    s.step_in(0.03, vec![Event::PointerMoved(end)], bounds);
+    s.step_in(0.25, vec![Event::PointerMoved(end)], bounds);
+    s.step_in(0.02, vec![button(end, false)], bounds);
+    assert!(s.step_in(0.3, vec![], bounds).is_empty());
+    assert_eq!(s.host.newest(), Some(id));
+}
+
+#[test]
+fn embedded_rows_respect_the_ancestor_clip_for_paint_and_touch() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut host = SnackbarHostState::new();
+    let id = host.enqueue(Snackbar::new("Action").action("Undo").indefinite());
+    let view = Rect::from_min_size(Pos2::ZERO, vec2(400., 600.));
+    let clip = Rect::from_min_max(egui::pos2(40., 0.), egui::pos2(290., 600.));
+    let mut frame = |x, events| {
+        let mut result = Vec::new();
+        let mut action = Rect::NOTHING;
+        let mut behind = false;
+        let output = ctx.run(
+            RawInput {
+                events,
+                screen_rect: Some(view),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        behind = ui
+                            .interact(view, Id::new("behind"), Sense::click())
+                            .clicked();
+                        let bounds = view.translate(vec2(x, 0.));
+                        let mut panel = ui.new_child(UiBuilder::new().max_rect(bounds));
+                        panel.shrink_clip_rect(clip);
+                        result.extend(host.show_in_ui(&mut panel, bounds));
+                        if let Some(hit) = ctx.read_response(id.with("action")) {
+                            action = hit.rect;
+                            if hit.interact_rect.is_positive() {
+                                assert!(clip.contains_rect(hit.interact_rect));
+                            }
+                        }
+                    });
+            },
+        );
+        for shape in &output.shapes {
+            if matches!(&shape.shape, Shape::Text(t) if t.galley.text() == "Undo") {
+                // A wholly hidden button has an empty (negative) clip rect.
+                assert_eq!(shape.clip_rect, action.intersect(clip));
+            }
+        }
+        (action, behind, result)
+    };
+    let touch = |pos, down| {
+        vec![
+            Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: if down {
+                    egui::TouchPhase::Start
+                } else {
+                    egui::TouchPhase::End
+                },
+                pos,
+                force: None,
+            },
+            Event::PointerMoved(pos),
+            button(pos, down),
+        ]
+    };
+    let (button, _, _) = frame(0., vec![]);
+    let p = button.center();
+    assert!(!clip.contains(p));
+    frame(0., touch(p, true));
+    let (_, clicked, events) = frame(0., touch(p, false));
+    assert!(clicked && events.is_empty());
+    let (moved, _, _) = frame(-125., vec![]);
+    assert_eq!(moved, button.translate(vec2(-125., 0.)));
+    let p = moved.center();
+    assert!(clip.contains(p));
+    frame(-125., touch(p, true));
+    let (_, clicked, events) = frame(-125., touch(p, false));
+    assert!(!clicked);
+    assert_eq!(
+        events,
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::ActionPerformed
+        }]
+    );
+}
+
+#[test]
 fn covered_rows_have_a_full_timeout_when_they_first_appear() {
     for animate in [false, true] {
         let mut s = Scene::default();

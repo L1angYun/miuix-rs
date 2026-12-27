@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Compare actual upstream Compose Desktop scenes with the Rust desktop demo (Windows x64)."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+TARGET = ROOT / "target"
+REVISION = "853eaa33cd23378ad3e1857cedb794f1c841fb89"
+BUILD = TARGET / ("kotlin-" + REVISION[:8])
+
+
+CASES = ("-glass", "-original", "-docked", "1", "2", "3", "4", "5", "6")
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record(dest, size, frame, engine, revision, draw):
+    """Write the manifest only after every expected image has been produced."""
+    dest.mkdir(parents=True, exist_ok=True)
+    manifest = dest / "manifest.json"
+    manifest.unlink(missing_ok=True)
+    draw()
+    names = [mode + key + ".png" for mode in ("light", "dark") for key in CASES]
+    info = dict(engine=engine, revision=revision, width=size[0], height=size[1],
+                density=size[2], frame=frame, sha256={n: digest(dest / n) for n in names})
+    manifest.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+
+
+def run(*command, cwd=None, env=None):
+    subprocess.run([str(x) for x in command], cwd=cwd, env=env, check=True,
+                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def prepare(source, build):
+    """Only modify files in a new, dedicated clone. Never edit a caller's checkout."""
+    revision = subprocess.check_output(
+        ["git", "-C", source, "rev-parse", "HEAD"], text=True
+    ).strip()
+    if revision != REVISION:
+        raise ValueError(f"Expected upstream {REVISION}, got {revision}. Review the harness first.")
+    if build.exists():
+        raise FileExistsError(f"{build} already exists. Use --reuse for this prepared tree.")
+    build.parent.mkdir(parents=True, exist_ok=True)
+    run("git", "-c", "core.longpaths=true", "clone", "--no-hardlinks", "--quiet",
+        "--", source, build)
+    run("git", "checkout", "--quiet", "--detach", REVISION, cwd=build)
+    app = build / "example/shared"
+    for name, text in overlays(build).items():
+        (app / name).write_text(text, encoding="utf-8")
+
+
+def overlays(build):
+    def original(name):
+        return subprocess.check_output(
+            ["git", "show", f"{REVISION}:example/shared/{name}"], cwd=build,
+            text=True, encoding="utf-8"
+        )
+
+    source = "src/commonMain/kotlin/AppContent.kt"
+    code = original(source)
+    # Only seed page state. No composables, drawing code or timings are replaced.
+    for before, after in [
+        ("rememberPagerState(pageCount = { UIConstants.PAGE_COUNT })",
+         "rememberPagerState(initialPage = referenceInitialPage.coerceIn(0, 4), "
+         "pageCount = { UIConstants.PAGE_COUNT })"),
+        ("rememberNavBackStack<Route>(Route.Main)",
+         "rememberNavBackStack<Route>(*when (referenceInitialPage) { "
+         "5 -> arrayOf(Route.Main, Route.ThemeSettings); "
+         "6 -> arrayOf(Route.Main, Route.About); else -> arrayOf(Route.Main) })"),
+    ]:
+        if code.count(before) != 1:
+            raise ValueError(f"Upstream page initializer changed: {before}")
+        code = code.replace(before, after)
+    return {
+        source: code + "\ninternal var referenceInitialPage: Int = 0\n",
+        "build.gradle.kts": original("build.gradle.kts") + "\n" +
+            (HERE / "runtime.gradle.kts").read_text(encoding="utf-8-sig"),
+        **{"src/desktopMain/kotlin/" + name: (HERE / name).read_text(encoding="utf-8-sig")
+           for name in ("DesktopReference.kt", "ReferenceClock.kt")},
+    }
+
+
+def check_prepared(build):
+    """A reused directory must still match the pinned source and current harness."""
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=build, text=True).strip()
+    if head != REVISION:
+        raise ValueError(f"Wrong upstream revision in {build}.")
+    app = build / "example/shared"
+    expected = overlays(build)
+    for name, text in expected.items():
+        if (app / name).read_text(encoding="utf-8-sig") != text:
+            raise ValueError(f"Stale overlay {name}. Prepare a fresh clone with --source.")
+    exclusions = [f":(exclude)example/shared/{name}" for name in expected]
+    run("git", "diff", "--quiet", "HEAD", "--", ".", *exclusions, cwd=build)
+
+
+def compile_reference(build, gradle, offline):
+    options = ["--offline"] if offline else []
+    env = dict(os.environ, CI="true", JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8")
+    run(gradle or build / "gradlew.bat", "--no-daemon", "--max-workers=2",
+        "--no-build-cache", "--no-configuration-cache", "--no-parallel",
+        "--configure-on-demand", "-Dorg.gradle.jvmargs=-Xmx2800m",
+        "-Pkotlin.compiler.execution.strategy=in-process", *options,
+        ":example:shared:referenceRuntime", cwd=build, env=env)
+
+
+def capture_reference(build, dest, size, frame):
+    app = build / "example/shared"
+    java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe" if "JAVA_HOME" in os.environ else "java"
+    dest.mkdir(parents=True, exist_ok=True)
+    run(java, "@reference.args", dest.resolve(), *size, frame, cwd=app)
+
+
+def capture_rust(binary, dest, size, frame):
+    dest.mkdir(parents=True, exist_ok=True)
+    viewport = f"--viewport={size[0]}x{size[1]}@{size[2]}"
+    for mode in ("light", "dark"):
+        for suffix in CASES:
+            case = "--bar=" + suffix[1:] if suffix.startswith("-") else "--page=" + suffix
+            flags = ["--dark"] if mode == "dark" else []
+            run(binary, "--snapshot", dest / f"{mode}{suffix}.png", viewport,
+                f"--snapshot-time={frame / 60}", case, *flags)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, help="checkout at the pinned upstream revision")
+    parser.add_argument("--gradle", type=Path, help="use a local Gradle 9.9.4 instead of the wrapper")
+    parser.add_argument("--offline", action="store_true", help="use cached Gradle dependencies")
+    parser.add_argument("--reuse", action="store_true", help="reuse the prepared Kotlin clone")
+    parser.add_argument("--rust", type=Path, help="path to the Rust desktop executable")
+    parser.add_argument("--frame", type=int, default=5, help="60 Hz frame number, starting at zero")
+    parser.add_argument("--size", nargs=3, metavar=("WIDTH", "HEIGHT", "DENSITY"),
+                        default=["720", "1563", "1.75"])
+    parser.add_argument("--output", type=Path, default=TARGET / "comparison")
+    args = parser.parse_args()
+    if not args.source and not args.reuse and not args.rust:
+        parser.error("Specify --source, --reuse or --rust.")
+    width, height, density = int(args.size[0]), int(args.size[1]), float(args.size[2])
+    if not (1 <= width <= 8192 and 1 <= height <= 8192 and width * height <= 16_777_216
+            and 0.5 <= density <= 8):
+        parser.error("Invalid window size or density.")
+    if not 0 <= args.frame <= 3600:
+        parser.error("Frame must be in 0..3600.")
+    size = (width, height, density)
+    if args.source and not args.reuse:
+        prepare(args.source.resolve(), BUILD)
+    if args.source or args.reuse:
+        shared = BUILD / "example/shared"
+        if not (shared / "src/desktopMain/kotlin/DesktopReference.kt").is_file():
+            parser.error("Missing prepared clone. First run with --source.")
+        check_prepared(BUILD)
+        if not args.reuse or not (shared / "reference.args").is_file():
+            compile_reference(BUILD, args.gradle.resolve() if args.gradle else None, args.offline)
+        dest = args.output / "compose"
+        record(dest, size, args.frame, "compose", REVISION,
+               lambda: capture_reference(BUILD, dest, size, args.frame))
+    if args.rust:
+        dest = args.output / "rust"
+        binary = args.rust.resolve()
+        record(dest, size, args.frame, "rust", digest(binary),
+               lambda: capture_rust(binary, dest, size, args.frame))
+
+
+if __name__ == "__main__":
+    main()

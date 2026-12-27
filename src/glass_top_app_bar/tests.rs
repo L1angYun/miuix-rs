@@ -22,6 +22,122 @@ fn frame(ctx: &Context, events: Vec<Event>, mut draw: impl FnMut(&mut Ui)) -> eg
     )
 }
 
+fn pinned_frame(
+    ctx: &Context,
+    t: f64,
+    obstruction: Option<f32>,
+    back: bool,
+) -> Option<(Rect, bool)> {
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(31., 20.), vec2(673., 350.))),
+        time: Some(t),
+        ..Default::default()
+    };
+    let out = ctx.run(raw, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            let mut bar = GlassTopAppBar::new("Measured title")
+                .expandable(false)
+                .scroll_offset(0.)
+                .title_blur_radius(0.);
+            if let Some(start) = obstruction {
+                bar = bar.center_obstruction_start(start);
+            }
+            bar.show(
+                ui,
+                |slot| {
+                    if back {
+                        slot.icon_button(Symbol::ChevronBackward, "Back");
+                    }
+                },
+                |_| {},
+            );
+        });
+    });
+    out.shapes.iter().find_map(|command| match &command.shape {
+        Shape::Text(text) => Some((
+            text.galley.rect.translate(text.pos.to_vec2()),
+            text.galley.elided,
+        )),
+        _ => None,
+    })
+}
+
+#[test]
+fn pinned_measurement_effect_and_frame_clock_follow_the_center_spring() {
+    for back in [false, true] {
+        let ctx = Context::default();
+        let sample = |frame: u32| {
+            pinned_frame(&ctx, frame as f64 / 60., None, back)
+                .unwrap()
+                .0
+        };
+        let first = sample(0);
+        let start = 31. + 2. * 12. + if back { 44. } else { 0. };
+        let centered = 31. + ((673. - first.width().round()) / 2.).floor();
+        assert_eq!(first.left(), centered);
+        assert_eq!(sample(1).left(), start);
+        assert_eq!(sample(2).left(), start);
+        for frame in [3, 5, 60] {
+            let elapsed = (frame as f32 - 2.) / 60.;
+            let t = std::f32::consts::TAU * elapsed / 0.35;
+            let progress = 1. - (1. + t) * (-t).exp();
+            let left = egui::lerp(start..=centered, progress).round();
+            assert_eq!(sample(frame).left(), left);
+        }
+    }
+}
+
+#[test]
+fn resize_after_idle_starts_the_alignment_clock_when_the_target_changes() {
+    let ctx = Context::default();
+    let sample = |t, obstruction| pinned_frame(&ctx, t, obstruction, false).unwrap().0.left();
+    let first = sample(0., None);
+    sample(0.01, None);
+    sample(0.02, None);
+    assert_eq!(sample(1., None), first);
+    let narrow = Some(254.);
+    assert_eq!(sample(12., narrow), first);
+    sample(12.01, narrow);
+    sample(12.02, narrow);
+    let moving = sample(12.07, narrow);
+    assert!(moving > 31. + 24. && moving < first);
+    assert_eq!(sample(13., narrow), 31. + 24.);
+}
+
+#[test]
+fn pinned_obstruction_limits_elides_and_restores_the_last_visible_layout() {
+    let ctx = Context::default();
+    let sample = |t, obstruction| pinned_frame(&ctx, t, obstruction, true);
+    let (first, elided) = sample(0., None).unwrap();
+    assert!(!elided);
+    let edge = 68. + 12. + 48.;
+    let (narrow, elided) = sample(0.01, Some(edge)).unwrap();
+    assert!(elided);
+    assert_eq!(narrow.left(), 31. + 68.);
+    assert!(narrow.width() < first.width());
+    let hidden = Some(edge - 1.);
+    assert_eq!(sample(0.02, hidden).unwrap().0, narrow);
+    sample(0.03, hidden);
+    sample(0.04, hidden);
+    assert!(sample(1., hidden).is_none());
+    sample(1.01, None);
+    sample(1.02, None);
+    sample(1.03, None);
+    assert_eq!(sample(2., None).unwrap().0, first);
+}
+
+#[test]
+fn reduced_motion_keeps_the_pinned_title_at_its_measured_destination() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let sample = |t, obstruction| pinned_frame(&ctx, t, obstruction, false);
+    let (centered, _) = sample(0., None).unwrap();
+    assert_eq!(sample(0.01, None).unwrap().0, centered);
+    assert_eq!(sample(0.02, Some(253.)).unwrap().0.left(), 31. + 24.);
+    assert!(sample(0.03, Some(69.)).is_none());
+    assert_eq!(sample(0.04, None).unwrap().0, centered);
+}
+
 #[test]
 fn rtl_mirrors_control_hits_and_reserves_the_logical_start_for_titles() {
     let ctx = Context::default();

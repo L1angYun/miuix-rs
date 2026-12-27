@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Miuix · 桌面实测</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#151619;--sub:#5b626c;--canvas:#f5f6f8;--panel:#fff;--tap:#e8ebf0;--active:#1856c1}
+body{margin:0;background:var(--canvas);color:var(--ink);font:15px/1.6 MiSans,system-ui,"Microsoft YaHei",sans-serif}
+body.dark{color-scheme:dark;--ink:#fafafa;--sub:#b4bbc4;--canvas:#0b0c0d;--panel:#1c1d20;--tap:#2d3035;--active:#204d9d}
+main{max-width:1140px;margin:auto;padding:32px clamp(14px,4vw,52px) 64px}
+header,nav,fieldset,.toolbar,.scores{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.toolbar{justify-content:space-between}
+h1{margin:0;letter-spacing:-.04em;font-size:clamp(25px,4vw,34px);font-weight:650}
+p{margin:6px 0;color:var(--sub);font-size:14px}
+a{color:inherit;text-underline-offset:4px}
+button,select{font:inherit;color:inherit;border:0;padding:8px 15px;min-height:42px;border-radius:16px;background:var(--tap);cursor:pointer;white-space:nowrap}
+button[aria-pressed=true]{background:var(--active);color:white}
+button:focus-visible,select:focus-visible{outline:3px solid #5596ff;outline-offset:2px}
+button:disabled{opacity:.42;cursor:default}
+button:not(:disabled):hover{filter:brightness(.94)}
+nav{margin:22px 0 12px;border-bottom:1px solid var(--tap);padding-bottom:16px}
+fieldset{margin:0;border:0;padding:0;min-width:0}
+.scores{margin:10px 0 16px;gap:8px 22px;font-variant-numeric:tabular-nums;color:var(--sub);font-size:14px}
+b{font-size:18px;font-weight:600;color:var(--ink);margin-inline-start:6px}
+#views{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:14px}
+#views.single{grid-template-columns:minmax(0,1fr)}
+#views.bars{grid-template-columns:minmax(0,1fr)}
+figure{margin:0;background:var(--panel);padding:10px;border-radius:20px;text-align:center}
+figure[hidden], [hidden]{display:none!important}
+figcaption{margin:2px 0 10px;font-weight:550}
+canvas{display:block;width:100%;height:auto;margin:auto;max-width:720px;touch-action:pan-x pan-y}
+.bars canvas,.wide canvas{max-width:none}
+.wipe canvas{cursor:ew-resize;touch-action:pan-y}
+details{margin-top:22px}summary{cursor:pointer}code{font:13px ui-monospace,monospace}
+@media(max-width:580px){main{padding-top:18px}figure{padding:4px;border-radius:12px}#views{gap:6px}figcaption{font-size:13px}button,select{padding:7px 10px;font-size:14px}.scores{gap:6px 12px}}
+</style>
+<main>
+<header>
+<h1>Miuix 桌面实测</h1>
+<fieldset aria-label="主题"><button id="light">浅色</button><button id="dark">深色</button></fieldset>
+</header>
+<p id="revs"></p>
+<nav id="cases" aria-label="选择页面和底栏"></nav>
+<div class="toolbar">
+<fieldset aria-label="查看方式"><button id="pair">并排</button><button id="wipe">滑动对比</button><button id="diff">差异 ×4</button></fieldset>
+<fieldset id="bounds" aria-label="画面范围"><button id="full">全页</button><button id="bar">只看底栏</button></fieldset>
+</div>
+<div aria-live="polite" class="scores" id="scores"></div>
+<p id="help" hidden><label>左侧为上游，右侧为 Rust　<input id="cut" type="range" value="50" aria-label="分界线" min="0" max="100"></label></p>
+<div id="views">
+<figure><figcaption id="label">Kotlin · Compose Desktop</figcaption><canvas id="a"></canvas></figure>
+<figure id="rust"><figcaption>Rust · Tauri</figcaption><canvas id="b"></canvas></figure>
+</div>
+<p id="note"></p>
+<details><summary>测量方法</summary>
+<p>每个页面单独冷启动。两端使用同一窗口尺寸、主题、初始页和本机 MiSans 字体，在第 <span id="frame"></span> 帧采集，从第 0 帧起按 60 Hz 推进。原始 PNG 内嵌在此文件中。整页统计保留全部像素和真实项目名称、版本及许可证。</p>
+<p>平均误差为每个 RGB 通道绝对差的平均值，范围 0 到 255。偏差大于 16 的比例按任一通道超过 16 的像素计。只看底栏时包含矩形四角。差异图将逐通道绝对差放大四倍，数值统计始终使用原图。</p>
+<p>本页对照 Compose Desktop 和 Rust 离屏渲染。手机截图、动态手势和系统输入法需另行验证。</p>
+</details>
+</main>
+<script>
+const payload=__DATA__;
+const $=id=>document.getElementById(id);
+let mode="light",key="-glass",view="pair",bar=false,generation=0,active;
+const set=(id,on)=>$(id).setAttribute("aria-pressed",String(on));
+function button(id,fn){$(id).onclick=()=>{fn();refresh()}}
+$("frame").textContent=payload.frame+"（"+(payload.frame*1000/60).toFixed(2)+" ms）";
+$("bounds").hidden=payload.items.every(e=>!e.bounds);
+for(const entry of payload.items.filter(e=>e.mode==="light")){
+  if(payload.wide&&(entry.key==="-docked"||entry.key==="-original"))continue;
+  const el=document.createElement("button");
+  el.id="case"+entry.key;
+  el.textContent=payload.wide&&entry.key==="-glass"?"首页":entry.label;
+  $("cases").append(el);
+  button(el.id,()=>{key=entry.key});
+}
+for(const id of ["light","dark"])button(id,()=>{mode=id});
+for(const id of ["pair","wipe","diff"])button(id,()=>{view=id});
+button("bar",()=>{bar=true});
+button("full",()=>{bar=false});
+const load=async src=>{const i=new Image();i.src=src;await i.decode();return i};
+async function refresh(){
+  const serial=++generation;
+  const item=payload.items.find(e=>e.key===key&&e.mode===mode);
+  document.body.classList.toggle("dark",mode==="dark");
+  $("bar").disabled=!item.bounds;
+  if(!item.bounds)bar=false;
+  for(const id of ["light","dark","full","bar","pair","wipe","diff"]){
+    set(id,[mode,view,bar?"bar":"full"].includes(id));
+  }
+  for(const child of $("cases").children)set(child.id,child.id==="case"+key);
+  $("views").className=[view!=="pair"?"single":"",bar?"bars":"",payload.wide?"wide":"",view].join(" ");
+  $("rust").hidden=view!=="pair";
+  $("help").hidden=view!=="wipe";
+  $("label").textContent={pair:"Kotlin · Compose Desktop",wipe:"Kotlin　／　Rust",diff:"通道绝对差 ×4"}[view];
+  $("scores").innerHTML="<span>整页平均误差<b>"+item.mae.toFixed(3)+"</b></span>"+
+    (item.nav==null?"":"<span>底栏平均误差<b>"+item.nav.toFixed(3)+"</b></span>")+
+    "<span>整页偏差大于 16<b>"+item.percent.toFixed(2)+"%</b></span>";
+  $("revs").textContent="上游 "+payload.upstream.slice(0,8)+"　·　Rust 程序 SHA-256 "+payload.rust.slice(0,12)+
+    "　·　"+item.size.join(" × ")+" px　·　"+payload.density+"×　·　"+(payload.frame*1000/60).toFixed(2)+" ms";
+  const [x,y,right,bottom]=bar?item.bounds:[0,0,...item.size];
+  $("note").textContent=(bar?"原图区域　x "+x+"–"+(right-1)+"，y "+y+"–"+(bottom-1):
+    "原图按比例显示，误差使用实际像素计算。")+
+    (key==="6"?"　关于页保留各自真实的项目名、版本号和许可证。":"");
+  const [up,local]=await Promise.all([load(item.a),load(item.b)]);
+  if(serial!==generation)return;
+  active={up,local,x,y,w:right-x,h:bottom-y};
+  paint();
+}
+function paint(){
+  if(!active)return;
+  const {up,local,x,y,w,h}=active;
+  function draw(id,img){
+    const c=$(id);
+    c.width=w;
+    c.height=h;
+    const g=c.getContext("2d",{willReadFrequently:true});
+    g.drawImage(img,x,y,w,h,0,0,w,h);
+    return g;
+  }
+  const a=draw("a",up);
+  if(view==="wipe"){
+    const cut=Math.round(w*Number($("cut").value)/100);
+    if(cut<w)a.drawImage(local,x+cut,y,w-cut,h,cut,0,w-cut,h);
+    if(cut>0&&cut<w){a.fillStyle="#3878f6";a.fillRect(cut-1,0,2,h)}
+  }else{
+    const b=draw("b",local);
+    if(view==="diff"){
+      const u=a.getImageData(0,0,w,h);
+      const v=b.getImageData(0,0,w,h);
+      for(let i=0;i<u.data.length;i+=4){
+        for(let k=i;k<i+3;k++)u.data[k]=Math.abs(u.data[k]-v.data[k])*4;
+        u.data[i+3]=255;
+      }
+      a.putImageData(u,0,0);
+    }
+  }
+}
+$("cut").oninput=paint;
+$("a").onpointerdown=e=>{
+  if(view==="wipe"){
+    $("a").setPointerCapture(e.pointerId);
+    $("a").onpointermove(e);
+  }
+};
+$("a").onpointermove=e=>{
+  if(e.buttons===1&&view==="wipe"){
+    const rect=$("a").getBoundingClientRect();
+    $("cut").value=Math.max(0,Math.min(100,100*(e.clientX-rect.left)/rect.width));
+    paint();
+  }
+};
+refresh();
+</script>
+</html>

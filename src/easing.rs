@@ -182,6 +182,24 @@ pub fn folme_spring<T>(
     }
 }
 
+/// Compose tween's default cubic-bezier(0.4, 0, 0.2, 1).
+pub fn fast_out_slow_in(x: f32) -> f32 {
+    if x <= 0. || x >= 1. {
+        return x;
+    }
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..12 {
+        let t = (lo + hi) * 0.5;
+        if ((1.6 * t - 1.8) * t + 1.2) * t < x {
+            lo = t;
+        } else {
+            hi = t;
+        }
+    }
+    let t = (lo + hi) * 0.5;
+    t * t * (3. - 2. * t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

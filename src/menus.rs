@@ -23,7 +23,7 @@ mod icon;
 mod morph;
 use crate::{Button, Colors, Dialog, ListPopup, ListPopupAlign, Preference, Symbol};
 use egui::{
-    Color32, FontId, Id, Key, Modifiers, Popup, Rect, Response, ScrollArea, Sense, Ui, Widget, vec2,
+    Color32, Id, Key, Modifiers, Popup, Rect, Response, ScrollArea, Sense, Ui, Widget, vec2,
 };
 pub use icon::{CascadingDropdownResponse, IconCascadingDropdownMenu, IconDropdownMenu};
 pub use placement::*;
@@ -472,32 +472,7 @@ impl Widget for SpinnerPreference<'_> {
 }
 
 fn end_action(ui: &mut Ui, value: &str) {
-    let colors = Colors::of(ui);
-    ui.spacing_mut().item_spacing.x = 0.0;
-    let color = if !crate::nav::paint_enabled(ui) {
-        colors.disabled_on_secondary_variant
-    } else {
-        colors.on_surface_variant_actions
-    };
-    let (arrow, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
-    Symbol::CallOutMenu.paint_weighted(
-        ui.painter(),
-        Rect::from_center_size(arrow.center(), vec2(14.0, 32.0)),
-        color,
-        250.0,
-    );
-    if !value.is_empty() {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(value.into(), FontId::proportional(14.0), color);
-        let width = (galley.size().x + 8.0).min(ui.available_width().max(0.0));
-        let (rect, _) = ui.allocate_exact_size(vec2(width, galley.size().y), Sense::hover());
-        ui.painter_at(rect).galley(
-            arrow.left_center() - vec2(8.0 + galley.size().x, galley.size().y * 0.5),
-            galley,
-            color,
-        );
-    }
+    crate::preferences::end_actions::dropdown(ui, value);
 }
 
 fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {

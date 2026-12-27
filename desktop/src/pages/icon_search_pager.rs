@@ -4,8 +4,8 @@
 
 use super::{Pages, icon_action, keyboard_back};
 use egui::{
-    Align, Align2, Color32, Context, Frame, Id, Key, Layout, Margin, Modal, PointerButton, Rect,
-    Sense, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, Context, Frame, Id, Layout, Margin, Modal, PointerButton, Rect, Sense,
+    TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use miuix::{Colors, SearchClearButton, Symbol, geometry::fill_squircle, typography::TextStyle};
 
@@ -42,6 +42,7 @@ struct Motion {
     start: f64,
     expanding: bool,
     focus_pending: bool,
+    escape: miuix::SearchEscape,
     from: Sample,
 }
 
@@ -92,6 +93,7 @@ impl Motion {
             self.from = self.sample(now, animate);
             self.expanding = expanded;
             self.focus_pending = expanded;
+            self.escape = Default::default();
             self.start = now;
         }
     }
@@ -121,19 +123,25 @@ impl Pages {
         });
     }
 
-    /// Draw the regular top bar's bottom content after the scrolling page.
-    pub fn icon_search_bar(&mut self, ui: &mut Ui, scroll_y: f32) {
-        let Some(v) = self.search_pager.viewport else {
-            return;
-        };
+    /// Measured pinned search slot shared by the launcher and scrollbar.
+    pub(crate) fn icon_search_rect(&self, scroll_y: f32) -> Option<Rect> {
+        let v = self.search_pager.viewport?;
         if v.header <= 0. || self.glass_top {
-            return;
+            return None;
         }
         let travel = (v.header - v.inset - COLLAPSED_TITLE).max(0.);
         let offset = scroll_y.clamp(0., travel);
         let fraction = if travel > 0. { offset / travel } else { 1. };
         let origin = v.bounds.min + vec2(0., v.header - offset);
-        self.search_launcher(ui, origin, v.bounds.width(), MARGIN * (1. - fraction));
+        let height = MARGIN * (1. - fraction) + HEIGHT + 2. * BOTTOM;
+        Some(Rect::from_min_size(origin, vec2(v.bounds.width(), height)))
+    }
+
+    /// Draw the regular top bar's bottom content after the scrolling page.
+    pub fn icon_search_bar(&mut self, ui: &mut Ui, scroll_y: f32) {
+        if let Some(rect) = self.icon_search_rect(scroll_y) {
+            self.search_launcher(ui, rect);
+        }
     }
 
     pub(super) fn reserve_icon_search_bar(&mut self, ui: &mut Ui) {
@@ -146,18 +154,18 @@ impl Pages {
             // A standalone catalog has no host app bar.
             let (rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-            self.search_launcher(ui, rect.min, rect.width(), MARGIN);
+            self.search_launcher(ui, rect);
         }
     }
 
-    fn search_launcher(&mut self, ui: &mut Ui, origin: egui::Pos2, width: f32, padding: f32) {
+    fn search_launcher(&mut self, ui: &mut Ui, outer: Rect) {
         if self.searching || self.search_pager.motion.is_some() {
             return;
         }
-        let outer = Rect::from_min_size(origin, vec2(width, padding + HEIGHT + 2. * BOTTOM));
+        let padding = (outer.height() - HEIGHT - 2. * BOTTOM).clamp(0., MARGIN);
         let rect = Rect::from_min_size(
-            origin + vec2(MARGIN, padding),
-            vec2((width - 2. * MARGIN).max(1.), HEIGHT),
+            outer.min + vec2(MARGIN, padding),
+            vec2((outer.width() - 2. * MARGIN).max(1.), HEIGHT),
         );
         self.search_pager.inline_top = Some(rect.top());
         self.search_pager.padding = padding;
@@ -222,7 +230,7 @@ impl Pages {
             .constrain(false);
         let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|l| l == area.layer()))
             && !egui::Popup::is_any_open(ctx);
-        let escape = topmost && ctx.input(|i| i.key_released(Key::Escape));
+        let escape = motion.escape.released(ctx, self.searching && topmost);
         let modal = Modal::new(id)
             .area(area)
             .frame(Frame::NONE)
@@ -238,7 +246,9 @@ impl Pages {
                     ui.disable();
                     ui.set_opacity(opacity);
                 }
-                let back = topmost
+                let back = self.searching
+                    && topmost
+                    && ui.input(|i| i.focused)
                     && (keyboard_back(ui)
                         || ui.input(|i| i.pointer.button_pressed(PointerButton::Extra1)));
                 let cancel = TextStyle::new(17.).bold().layout_galley(
@@ -409,6 +419,55 @@ fn editor(ui: &mut Ui, rect: Rect, id: Id, query: &mut String, colors: Colors, a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Key, Modifiers, Popup, RawInput};
+
+    fn escape(pressed: bool) -> Event {
+        Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn plain_search_ignores_a_popups_escape_and_a_press_from_a_detached_page() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        let frame = |pages: &mut Pages, events, popup: bool| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 820.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if popup && ctx.current_pass_index() == 0 {
+                        let menu = Id::new("filter");
+                        Popup::open_id(ctx, menu);
+                        assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)));
+                        Popup::close_id(ctx, menu);
+                    }
+                    pages.show_icon_search(ctx);
+                },
+            );
+        };
+        frame(&mut pages, vec![], false);
+        frame(&mut pages, vec![Event::Text("Alarm".into())], false);
+        frame(&mut pages, vec![escape(true)], true);
+        frame(&mut pages, vec![escape(false)], false);
+        assert!(pages.searching && pages.query == "Alarm");
+        frame(&mut pages, vec![escape(true)], false);
+        let _ = ctx.run(Default::default(), |_| {});
+        frame(&mut pages, vec![escape(false)], false);
+        assert!(pages.searching && pages.query == "Alarm");
+        frame(&mut pages, vec![escape(true), escape(false)], false);
+        assert!(!pages.searching);
+    }
 
     #[test]
     fn the_surface_finishes_before_the_field_and_a_reversal_keeps_both_values() {

@@ -14,9 +14,8 @@
 //! ```
 
 use crate::{
-    Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface,
-    Palette, Preference, Symbol, Text, TextOverflow, glass_popup::MenuOptions,
-    typography::TextStyles,
+    DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface, Palette,
+    Preference, Symbol, glass_popup::MenuOptions,
 };
 use egui::{
     Align, CursorIcon, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui, Widget,
@@ -469,37 +468,7 @@ fn value_alpha(ui: &Ui, id: egui::Id) -> f32 {
 }
 
 fn end_action(ui: &mut Ui, value: &str) -> Rect {
-    let p = Colors::of(ui);
-    let tint = if !crate::nav::paint_enabled(ui) {
-        p.disabled_on_secondary_variant
-    } else {
-        p.on_surface_variant_actions
-    };
-    ui.spacing_mut().item_spacing.x = 8.;
-    let (arrow, _) = ui.allocate_exact_size(vec2(10., 16.), Sense::hover());
-    Symbol::CallOutMenu.paint_weighted(
-        ui.painter(),
-        Rect::from_center_size(arrow.center(), vec2(14., 32.)),
-        tint,
-        250.,
-    );
-    let width = ui.available_width().max(0.);
-    if value.is_empty() || width == 0. {
-        return arrow;
-    }
-    let text = Text::new(value)
-        .style(TextStyles::default().body2)
-        .color(tint)
-        .text_align(Align::Max)
-        .overflow(TextOverflow::Ellipsis);
-    let layout = text.layout(ui, ui.available_size());
-    let (rect, response) = ui.allocate_exact_size(layout.size, Sense::hover());
-    if layout.has_visual_overflow() {
-        response.on_hover_text(value);
-    }
-    ui.painter_at(rect)
-        .galley(rect.min + layout.offset, layout.galley, tint);
-    arrow.union(rect)
+    crate::preferences::end_actions::dropdown(ui, value)
 }
 
 #[cfg(test)]

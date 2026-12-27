@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[基础 UI 和玻璃组件逐项清单](docs/COVERAGE.md)、[模块差异与逐页对比](docs/PORTING.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[基础 UI 和玻璃组件逐项清单](docs/COVERAGE.md)、[模块差异与逐页对比](docs/PORTING.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -41,6 +41,7 @@ cargo run --release --locked -p miuix-desktop
 | `--route="Navigation test"` | 直接体验连续推入、组件展开、手势返回和长文本布局 |
 | `--route=Dialog` | 体验普通、宽版、居中和玻璃对话框，支持窗口内叠层及独立窗口 |
 | `--bar-snapshots bar-frames` | 实际点按三种底栏，保存从 Home 切至 Icon 再返回的 42 张明暗过程图。[离线查看](docs/PORTING.md#复现) |
+| `--bar-visibility visibility` | 保存隐藏、重新显示和切换底栏样式时的 60 张过程图。[离线查看](docs/PORTING.md#复现) |
 | `--action-snapshots action-frames` | [悬浮底栏尾部按钮](docs/PORTING.md#悬浮底栏尾部按钮)随标签选择收起、恢复并进入搜索的 32 张过程图 |
 | `--dialog-snapshots dialogs` | 采集手机、横屏和宽屏下 72 张[对话框过程图](docs/PORTING.md#对话框) |
 | `--menu-snapshots menus` | 按实际点击顺序保存 34 张明暗主题普通和级联菜单过程图，[离线浏览方法](docs/PORTING.md#复现) |

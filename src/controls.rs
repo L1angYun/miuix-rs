@@ -4,7 +4,7 @@
 
 //! Selection and value controls. Wrap them in `ui.add_enabled(false, …)` to disable.
 
-use std::{f32::consts::TAU, ops::RangeInclusive};
+use std::ops::RangeInclusive;
 
 use egui::{
     Color32, CursorIcon, EventFilter, Key, Painter, PointerButton, Pos2, Rect, Response, Sense,
@@ -37,14 +37,7 @@ fn focus(ui: &Ui, response: &Response, color: Color32) {
     }
 }
 
-fn thumb_scale(ui: &Ui, response: &Response, hovered: bool) -> f32 {
-    let active = response.enabled() && (hovered || response.is_pointer_button_down_on());
-    spring(
-        ui,
-        response.id.with("thumb_scale"),
-        if active { 1.127 } else { 1.0 },
-    )
-}
+mod selection;
 
 fn selection_fill(colors: &Palette, enabled: bool, tint: f32) -> Color32 {
     if enabled {
@@ -78,64 +71,7 @@ impl<'a> Switch<'a> {
 
 impl Widget for Switch<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        const TRAVEL: f32 = 21.0;
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(49.0, 28.0), Sense::click_and_drag());
-        let colors = Palette::of(ui);
-        let id = response.id.with("switch_position");
-        let grab = response.id.with("switch_grab");
-        let old = *self.checked;
-        let from = if old { 1.0 } else { 0.0 };
-        let direction = if self.reverse { -1.0 } else { 1.0 };
-        let mut preview = None;
-        let dragging = response.dragged_by(PointerButton::Primary);
-        let released = response.drag_stopped_by(PointerButton::Primary);
-        if response.clicked() {
-            *self.checked = !old;
-        } else if (dragging || released)
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            if response.drag_started() {
-                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                let origin = ui
-                    .ctx()
-                    .layer_transform_from_global(response.layer_id)
-                    .map_or(origin, |transform| transform * origin);
-                ui.data_mut(|data| data.insert_temp(grab, origin.x));
-            }
-            if let Some(x) = ui.data(|data| data.get_temp::<f32>(grab)) {
-                let fraction = unit(from + direction * (pos.x - x) / TRAVEL);
-                snap(ui, id, fraction);
-                if released {
-                    *self.checked = fraction >= 0.5;
-                } else {
-                    preview = Some(fraction);
-                }
-            }
-        }
-        if old != *self.checked {
-            response.mark_changed();
-        }
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::Checkbox, response.enabled(), *self.checked, "")
-        });
-        let target = if *self.checked { 1.0 } else { 0.0 };
-        let position = preview.unwrap_or_else(|| spring(ui, id, target));
-        let tint = unit(spring(ui, response.id.with("switch_tint"), target));
-        let scale = thumb_scale(ui, &response, response.hovered());
-        let track = selection_fill(&colors, response.enabled(), tint);
-        let thumb = if response.enabled() {
-            colors.on_secondary.lerp_to_gamma(colors.on_primary, tint)
-        } else {
-            colors
-                .disabled_on_secondary
-                .lerp_to_gamma(colors.disabled_on_primary, tint)
-        };
-        let center = rect.center() + vec2(direction * (position - 0.5) * TRAVEL, 0.0);
-        fill_squircle(ui.painter(), rect, 14.0, track);
-        ui.painter().circle_filled(center, 10.0 * scale, thumb);
-        focus(ui, &response, colors.primary);
-        response.on_hover_cursor(CursorIcon::PointingHand)
+        selection::show_switch(ui, self.checked, self.reverse)
     }
 }
 
@@ -163,7 +99,11 @@ impl<'a> Checkbox<'a> {
 
 impl Widget for Checkbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let (_, mut response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+        let (_, mut response) = ui.allocate_exact_size(
+            Vec2::splat(crate::typography::platform_dp(ui, 26.0)),
+            Sense::click(),
+        );
+        selection::cancel_press(ui, &mut response);
         if response.clicked() {
             *self.checked = !*self.checked;
             response.mark_changed();
@@ -195,7 +135,11 @@ impl RadioButton {
 
 impl Widget for RadioButton {
     fn ui(self, ui: &mut Ui) -> Response {
-        let (_, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+        let (_, mut response) = ui.allocate_exact_size(
+            Vec2::splat(crate::typography::platform_dp(ui, 26.0)),
+            Sense::click(),
+        );
+        selection::cancel_press(ui, &mut response);
         response.widget_info(|| {
             WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), self.0, "")
         });
@@ -208,18 +152,8 @@ pub(crate) fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, r
     let colors = Palette::of(ui);
     let id = response.id;
     let center = response.rect.center();
-    let pressed = response.enabled() && response.is_pointer_button_down_on();
-    let size = 26.0 * spring(ui, id.with("sink"), if pressed { 0.85 } else { 1.0 });
-    let tween = |name, target: bool, duration| {
-        if ui.style().animation_time <= 0.0 {
-            if target { 1.0 } else { 0.0 }
-        } else {
-            ui.ctx()
-                .animate_bool_with_time(id.with(name), target, duration)
-        }
-    };
-    let trim = tween("trim", on, 0.30);
-    let opacity = tween("alpha", on, if on { 0.01 } else { 0.15 });
+    let size = selection::sink_size(ui, response);
+    let opacity = selection::opacity(ui, id, on);
     focus(ui, response, colors.primary);
     let (points, stroke, start, end) = if radio {
         let color = if response.enabled() {
@@ -232,22 +166,15 @@ pub(crate) fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, r
             [point(10.9, 29.0), point(23.1, 40.8), point(44.0, 16.0)],
             Stroke::new(size / 8.0, color.gamma_multiply(opacity)),
             0.0,
-            trim,
+            selection::radio_trim(ui, id, on),
         )
     } else {
-        let bg = selection_fill(&colors, response.enabled(), trim);
-        let tick = if response.enabled() {
-            colors.on_primary
-        } else {
-            colors.disabled_on_primary
-        };
+        let (bg, tick) = selection::check_colors(ui, response, &colors, on);
         ui.painter().circle_filled(center, size / 2.0, bg);
-        let t = tween("mixed", mixed, 0.2);
+        let t = selection::gravitation(ui, id, mixed);
         let point =
             |x: f32, y: f32| center + vec2(x - 11.5, (y - 11.5) * (1.0 - t)) * (size / 23.0);
-        // The tick extends slightly beyond its final length at 200 ms.
-        let extend = unit(trim * 1.5);
-        let settle = unit(trim * 3.0 - 2.0);
+        let (start, end) = selection::check_trim(ui, id, on);
         (
             [
                 point(5.0, 9.4),
@@ -255,8 +182,8 @@ pub(crate) fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, r
                 point(17.9, 5.1),
             ],
             Stroke::new(size * 0.09, tick.gamma_multiply(opacity)),
-            0.1 + 0.086 * extend,
-            0.1 + 0.75 * extend - 0.047 * settle,
+            start,
+            end,
         )
     };
     if opacity > 0.0 && end > start {
@@ -353,6 +280,19 @@ pub(crate) struct SliderPointer {
     pub released: bool,
 }
 
+fn pointer_cancelled(input: &egui::InputState) -> bool {
+    !input.focused
+        || input.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    ..
+                } | egui::Event::WindowFocused(false)
+            )
+        })
+}
+
 // egui detects movement by distance alone. Slider.kt waits until one axis
 // reaches touch slop, then commits to that direction for the entire press.
 pub(crate) fn slider_pointer(
@@ -373,16 +313,7 @@ pub(crate) fn slider_pointer(
         .data(|d| d.get_temp::<SliderPress>(id))
         .filter(|p| frame.saturating_sub(p.frame) <= 1);
     let (cancel, origin) = ui.input(|input| {
-        let cancel = !input.focused
-            || input.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Touch {
-                        phase: egui::TouchPhase::Cancel,
-                        ..
-                    } | egui::Event::WindowFocused(false)
-                )
-            });
+        let cancel = pointer_cancelled(input);
         let origin = input
             .events
             .iter()
@@ -834,119 +765,14 @@ pub(crate) fn paint_slider_track(
     (fill, thumb, selected, unselected)
 }
 
-/// A 6-point linear bar or a 30-point ring, with optional indeterminate motion.
-#[must_use = "add the progress indicator to a Ui"]
-pub struct ProgressIndicator {
-    fraction: Option<f32>,
-    width: Option<f32>,
-    circular: bool,
-}
+mod progress;
+pub use progress::{InfiniteProgressIndicator, ProgressIndicator};
 
-impl ProgressIndicator {
-    /// Values outside 0..=1 are clamped. Like Miuix, zero is a single dot.
-    pub fn new(fraction: f32) -> Self {
-        Self {
-            fraction: Some(unit(fraction)),
-            width: None,
-            circular: false,
-        }
-    }
+#[cfg(test)]
+mod progress_tests;
 
-    /// A repeating 1.25-second sweep, or a rotating arc in circular mode.
-    pub fn indeterminate() -> Self {
-        Self {
-            fraction: None,
-            width: None,
-            circular: false,
-        }
-    }
-
-    /// Width of a linear bar, or diameter of a ring.
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self
-    }
-
-    pub fn circular(mut self) -> Self {
-        self.circular = true;
-        self
-    }
-
-    fn paint_ring(&self, ui: &Ui, rect: Rect, colors: &Palette, time: f64) {
-        let radius = (rect.width() - 4.0) * 0.5;
-        let center = rect.center();
-        ui.painter()
-            .circle_stroke(center, radius, Stroke::new(4.0_f32, colors.track));
-        let (start, sweep) = if let Some(fraction) = self.fraction {
-            (-TAU * 0.25, (TAU * fraction).max(0.1_f32.to_radians()))
-        } else {
-            let t = (time / 1.6).fract() as f32;
-            let wave = 1.0 - (2.0 * t - 1.0).abs();
-            (TAU * time.fract() as f32, (30.0 + wave * 90.0).to_radians())
-        };
-        let segments = (sweep * radius / 2.0).ceil().clamp(2.0, 256.0) as usize;
-        let points = (0..=segments)
-            .map(|i| center + Vec2::angled(start + sweep * i as f32 / segments as f32) * radius)
-            .collect();
-        rounded_line(ui.painter(), points, Stroke::new(4.0_f32, colors.primary));
-    }
-
-    fn paint_bar(&self, ui: &Ui, rect: Rect, colors: &Palette, time: f64) {
-        fill_squircle(ui.painter(), rect, 3.0, colors.track);
-        let segment = |start: f32, width: f32| {
-            let min = pos2(rect.left() + start, rect.top());
-            fill_squircle(
-                ui.painter(),
-                Rect::from_min_size(min, vec2(width, 6.0)),
-                3.0,
-                colors.primary,
-            );
-        };
-        if let Some(fraction) = self.fraction {
-            segment(0.0, 6.0 + (rect.width() - 6.0) * fraction);
-        } else {
-            let start = rect.width() * (time / 1.25).fract() as f32;
-            let width = rect.width() * 0.45;
-            let remaining = rect.width() - start;
-            segment(start, width.min(remaining));
-            if width > remaining {
-                segment(0.0, width - remaining);
-            }
-        }
-    }
-}
-
-impl Widget for ProgressIndicator {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let width = self.width.filter(|n| n.is_finite());
-        let size = if self.circular {
-            Vec2::splat(width.unwrap_or(30.0).max(8.0))
-        } else {
-            vec2(width.unwrap_or(ui.available_width()).max(6.0), 6.0)
-        };
-        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-        response.widget_info(|| {
-            let mut info = WidgetInfo::new(WidgetType::ProgressIndicator);
-            info.value = self.fraction.map(|v| f64::from(v) * 100.0);
-            info
-        });
-        if ui.is_rect_visible(rect) {
-            let time = if self.fraction.is_none() && ui.style().animation_time > 0.0 {
-                ui.ctx().request_repaint();
-                ui.input(|i| i.time)
-            } else {
-                0.0
-            };
-            let colors = Palette::of(ui);
-            if self.circular {
-                self.paint_ring(ui, rect, &colors, time);
-            } else {
-                self.paint_bar(ui, rect, &colors, time);
-            }
-        }
-        response
-    }
-}
+#[cfg(test)]
+mod selection_tests;
 
 #[cfg(test)]
 mod slider_tests;

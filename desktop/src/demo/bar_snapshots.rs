@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Exercise the demo bars, pager and GPU path at a fixed 60 Hz.
-//! Only the initial page is set directly. All changes come from pointer events.
+//! Paging uses pointer events. Visibility tests change the same settings
+//! as the switches and selectors on the Settings page.
 
 use super::Demo;
 use crate::{
@@ -130,20 +131,66 @@ impl Scene {
     }
 }
 
-pub(crate) fn capture(folder: &Path) -> Result<()> {
+impl Scene {
+    /// Capture actual Settings changes through the same scaffold used for
+    /// clicks. Every column returns to its initial style and selection.
+    fn visibility(
+        &mut self,
+        kind: &str,
+        mut save: impl FnMut(&mut Self, &str) -> Result<()>,
+    ) -> Result<()> {
+        let mut advance = |scene: &mut Scene, frames: usize, stage: &str| -> Result<()> {
+            for _ in 0..frames {
+                scene.advance(vec![]);
+            }
+            scene.at(0, true)?;
+            save(scene, stage)
+        };
+        advance(self, 4, "idle")?;
+        self.gallery.demo.as_mut().unwrap().settings.nav = false;
+        advance(self, 4, "closing")?;
+        advance(self, 3, "fading")?;
+        advance(self, 30, "hidden")?;
+        self.gallery.demo.as_mut().unwrap().settings.nav = true;
+        advance(self, 7, "opening")?;
+        advance(self, 30, "shown")?;
+        let other = if kind == "docked" { "glass" } else { "docked" };
+        self.gallery
+            .demo
+            .as_mut()
+            .unwrap()
+            .navigation(other, false)?;
+        advance(self, 7, "changing")?;
+        advance(self, 30, "changed")?;
+        self.gallery
+            .demo
+            .as_mut()
+            .unwrap()
+            .navigation(kind, false)?;
+        advance(self, 7, "returning")?;
+        advance(self, 30, "restored")
+    }
+}
+
+pub(crate) fn capture(folder: &Path, visibility: bool) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     for (theme, dark) in [("light", false), ("dark", true)] {
         for kind in ["glass", "original", "docked"] {
             let mut scene = Scene::new(dark, kind)?;
-            scene.run(|scene, stage| {
+            let save = |scene: &mut Scene, stage: &str| {
                 gpu.snapshot(
                     &folder.join(format!("{theme}-{kind}-{stage}.png")),
                     SnapshotViewport::README.size,
                     &scene.ctx,
                     std::mem::take(&mut scene.output),
                 )
-            })?;
+            };
+            if visibility {
+                scene.visibility(kind, save)?;
+            } else {
+                scene.run(save)?;
+            }
         }
     }
     Ok(())

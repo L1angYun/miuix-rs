@@ -4,8 +4,8 @@
 
 use crate::theme::Palette;
 use egui::{
-    Align, Color32, FontId, Galley, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, WidgetInfo,
-    WidgetType, pos2, text::LayoutJob, vec2,
+    Align, Color32, Galley, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, WidgetInfo,
+    WidgetType, pos2, vec2,
 };
 use std::{f32::consts::TAU, sync::Arc};
 
@@ -72,6 +72,32 @@ impl<'a> TopAppBar<'a> {
         self
     }
 
+    /// Full unscrolled height at the available width, excluding host insets.
+    /// Measures the same wrapped title as [Self::show], without running slots.
+    pub fn expanded_height(&self, ui: &Ui) -> f32 {
+        let width = ui.available_width() - 2. * TITLE_PADDING;
+        let expansion = if self.small || width <= 0. {
+            0.
+        } else {
+            self.layout(ui, Palette::of(ui), width, true).height()
+        };
+        self.measured_height(ui, expansion)
+    }
+
+    fn measured_height(&self, ui: &Ui, expansion: f32) -> f32 {
+        let subtitle = !self.subtitle.is_empty();
+        if self.small && subtitle {
+            let lines = self
+                .layout(ui, Palette::of(ui), ui.available_width().max(1.), false)
+                .height();
+            ROW.max(25. + lines * 0.5 + 8.)
+        } else if self.small {
+            ROW
+        } else {
+            ROW + expansion + if subtitle { 8. } else { 4. }
+        }
+    }
+
     /// Each slot runs once. Actions are added from the right edge inward.
     /// Pass `|_| {}` for an empty slot.
     pub fn show(
@@ -82,23 +108,12 @@ impl<'a> TopAppBar<'a> {
     ) -> Response {
         let palette = Palette::of(ui);
         let width = ui.available_width().max(0.0);
-        let has_subtitle = !self.subtitle.is_empty();
         let center_y = if self.small { 25.0 } else { ROW / 2.0 };
         let large_width = width - 2.0 * TITLE_PADDING;
         let large = (!self.small && self.fraction < 1.0 && large_width > 0.0)
             .then(|| self.layout(ui, palette, large_width, true));
         let expansion = large.as_ref().map_or(0.0, |g| g.height()) * (1.0 - self.fraction);
-        let height = if self.small && has_subtitle {
-            let lines = ui.fonts(|f| {
-                f.row_height(&FontId::proportional(20.0))
-                    + f.row_height(&FontId::proportional(14.0))
-            });
-            ROW.max(center_y + lines / 2.0 + 8.0)
-        } else if self.small {
-            ROW
-        } else {
-            ROW + expansion + if has_subtitle { 8.0 } else { 4.0 }
-        };
+        let height = self.measured_height(ui, expansion);
         let (bar, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), self.title));
@@ -174,16 +189,7 @@ impl<'a> TopAppBar<'a> {
 
     fn layout(&self, ui: &Ui, palette: Palette, width: f32, large: bool) -> Titles {
         let text = |s: &str, size, color| {
-            let font = FontId::proportional(size);
-            if large {
-                ui.painter().layout(s.to_owned(), font, color, width)
-            } else {
-                let mut job = LayoutJob::simple_singleline(s.to_owned(), font, color);
-                job.wrap.max_width = width;
-                job.wrap.max_rows = 1;
-                job.wrap.break_anywhere = true;
-                ui.painter().layout_job(job)
-            }
+            crate::typography::app_bar_line(ui, s, size, color, width, large)
         };
         let summary = if palette.dark {
             Color32::from_white_alpha(128)
@@ -238,10 +244,20 @@ impl Titles {
         let mut painter = ui.painter_at(bounds);
         painter.multiply_opacity(alpha);
         for line in std::iter::once(self.title).chain(self.subtitle) {
-            let x = egui::lerp(bounds.left()..=center - line.size().x / 2.0, alignment);
-            let pos = pos2(x, y);
+            let start = if ui.layout().prefer_right_to_left() {
+                bounds.right() - line.size().x
+            } else {
+                bounds.left()
+            };
+            let x = egui::lerp(start..=center - line.size().x / 2.0, alignment);
+            let pos = pos2(
+                x - line.rect.left(),
+                y + crate::typography::app_bar_baseline(ui, &line),
+            );
             y += line.size().y;
-            painter.galley(pos, line, Color32::WHITE);
+            if !crate::typography::mask::heading(&painter, &line, pos2(x, y - line.size().y)) {
+                painter.galley(pos, line, Color32::WHITE);
+            }
         }
     }
 }
@@ -278,6 +294,53 @@ fn transition(ui: &Ui, id: Id, visible: bool, response: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_wrapped_and_subtitle_heights_match_their_rendered_bounds() {
+        for density in [1., 1.25, 1.75, 2.] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.families.insert(
+                crate::typography::FontWeight::Normal.family(),
+                fonts.families[&egui::FontFamily::Proportional].clone(),
+            );
+            ctx.set_fonts(fonts);
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.set_width(296.);
+                        for subtitle in ["", "Version 1"] {
+                            for small in [false, true] {
+                                let bar = TopAppBar::new("Wrapped title in a narrow window")
+                                    .subtitle(subtitle);
+                                let bar = if small { bar.small() } else { bar };
+                                let measured = bar.expanded_height(ui);
+                                let response = bar.show(ui, |_| {}, |_| {});
+                                assert!((response.rect.height() - measured).abs() < 0.02);
+                            }
+                            let glass = crate::GlassTopAppBar::new("Home")
+                                .top_inset(80. / 1.75)
+                                .subtitle(subtitle);
+                            let expected = glass.expanded_height(ui);
+                            let response = glass.show(ui, |_| {}, |_| {});
+                            assert!((response.rect.height() - expected).abs() < 0.02);
+                        }
+                    });
+            });
+            assert!(
+                !out.shapes.iter().any(
+                    |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Unaligned")
+                )
+            );
+        }
+    }
 
     #[test]
     fn center_only_when_both_edges_clear_the_controls() {

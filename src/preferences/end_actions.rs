@@ -1,0 +1,197 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Apache-2.0 ArrowPreference, SliderPreference,
+// DropdownArrowEndAction and GlassDropdownPreference.
+
+use crate::{
+    Colors, Symbol, Text, TextOverflow,
+    surfaces::PreferenceAction,
+    typography::{TextStyles, uses_platform_metrics},
+};
+use egui::{Align, Color32, Direction, Rect, Sense, Shape, Ui, Vec2, vec2};
+
+/// The glass popup follows the entire selected value, including the gap
+/// and the arrow's layout box. The larger unbounded artwork is not an anchor.
+pub(crate) fn dropdown(ui: &mut Ui, value: &str) -> Rect {
+    group(ui, Some(Symbol::CallOutMenu), value, None, |_| ()).0
+}
+
+pub(super) fn preference<R>(
+    ui: &mut Ui,
+    arrow: bool,
+    value: Option<&str>,
+    before_value: Option<PreferenceAction<'_>>,
+    after_value: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    group(
+        ui,
+        arrow.then_some(Symbol::Next),
+        value.unwrap_or(""),
+        before_value,
+        after_value,
+    )
+    .1
+}
+
+// End slots are packed from the outer edge towards the title. Reserve the
+// fixed icon first. The value and custom actions may be taller than its slot,
+// so paint the two built-in elements after measuring the whole row.
+fn group<R>(
+    ui: &mut Ui,
+    icon: Option<Symbol>,
+    value: &str,
+    before_value: Option<PreferenceAction<'_>>,
+    after_value: impl FnOnce(&mut Ui) -> R,
+) -> (Rect, R) {
+    let colors = Colors::of(ui);
+    let tint = if crate::nav::paint_enabled(ui) {
+        colors.on_surface_variant_actions
+    } else {
+        colors.disabled_on_secondary_variant
+    };
+    let platform = uses_platform_metrics(ui);
+    let density = ui.pixels_per_point();
+    let dp = |v: f32| {
+        if platform {
+            (v * density).round() / density
+        } else {
+            v
+        }
+    };
+    let rtl = ui
+        .stack()
+        .iter()
+        .find_map(|s| s.tags().get_downcast::<bool>("miuix.reading.rtl").copied())
+        .unwrap_or(ui.layout().main_dir == Direction::LeftToRight);
+    let dropdown = icon == Some(Symbol::CallOutMenu);
+    ui.spacing_mut().item_spacing.x = dp(8.);
+    let arrow = icon.map(|symbol| {
+        let size = vec2(dp(10.).min(ui.available_width()), dp(16.));
+        let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
+        (symbol, slot)
+    });
+    if let Some(before) = before_value {
+        // SliderPreference puts the value and custom actions in a separate
+        // Row. Only the gap from that group to the chevron is eight dp.
+        ui.spacing_mut().item_spacing.x = 0.;
+        before(ui);
+    }
+    let width = ui.available_width();
+    let text = (!value.is_empty() && width > 0.).then(|| {
+        let align = if dropdown != rtl {
+            Align::Max
+        } else {
+            Align::Min
+        };
+        let mut text = Text::new(value)
+            .style(TextStyles::default().body2)
+            .color(tint)
+            .text_align(align)
+            .overflow(TextOverflow::Ellipsis);
+        if !platform && !dropdown {
+            text = text.max_lines(1);
+        }
+        // A desktop end slot starts with one title line of available height.
+        // All selected values participate in the actual row measurement.
+        let height = if platform {
+            f32::INFINITY
+        } else {
+            ui.available_height()
+        };
+        let layout = text.layout(ui, vec2(width, height));
+        let size = vec2(dp(layout.size.x).min(width), dp(layout.size.y));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        if layout.has_visual_overflow() {
+            response.on_hover_text(value);
+        }
+        (rect, layout)
+    });
+    let result = after_value(ui);
+    let row = ui.min_rect();
+    let center = |mut slot: Rect| {
+        if platform && ui.layout().vertical_align() == Align::Min {
+            // RowScope.align(CenterVertically) rounds half-pixel ties up.
+            let slack = ((row.height() - slot.height()) * density).round();
+            let top = row.top() + (0.5 * slack).round() / density;
+            slot = slot.translate(vec2(0., top - slot.top()));
+        }
+        slot
+    };
+    let mut anchor = Rect::NOTHING;
+    if let Some((symbol, slot)) = arrow {
+        let slot = center(slot);
+        anchor = slot;
+        if slot.is_positive() {
+            let mirror = rtl && !dropdown;
+            let frame = vec2(if dropdown { 14. } else { 12. }, 32.);
+            let rect = if platform {
+                fitted_image(slot, frame, symbol.width_ratio(), density, mirror)
+            } else {
+                Rect::from_center_size(slot.center(), frame)
+            };
+            paint(ui, symbol, rect, tint, mirror);
+        }
+    }
+    if let Some((rect, layout)) = text {
+        let rect = center(rect);
+        anchor = anchor.union(rect);
+        ui.painter_at(rect)
+            .galley(rect.min + layout.offset, layout.galley, tint);
+    }
+    (anchor, result)
+}
+
+// Compose centers the unbounded Image inside its smaller layout slot, then
+// ContentScale.Fit centers the painter using its regular intrinsic ratio.
+// These are separate integer offsets. Kotlin rounds half ties toward +∞
+// even when the first offset is negative.
+fn fitted_image(slot: Rect, frame: Vec2, ratio: f32, scale: f32, mirror: bool) -> Rect {
+    let centered = |slack: Vec2| {
+        let half = |v: f32| ((v + 1.) * 0.5).floor();
+        vec2(half(slack.x), half(slack.y))
+    };
+    let frame = (frame * scale).round();
+    let origin = centered((slot.size() * scale).round() - frame);
+    let h = frame.y.min(frame.x / ratio);
+    let size = vec2(h * ratio, h).round();
+    let mut inset = centered(frame - size);
+    if mirror {
+        inset.x = frame.x - size.x - inset.x;
+    }
+    Rect::from_min_size(slot.min + (origin + inset) / scale, size / scale)
+}
+
+fn paint(ui: &Ui, symbol: Symbol, rect: Rect, tint: Color32, mirror: bool) {
+    let layer = ui.layer_id();
+    let start = mirror.then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
+    // The Image is allowed to overhang the action's bounds, but never the
+    // viewport of the containing preference (including any scrolling clip).
+    let mut painter = ui.painter().clone();
+    if let Some(viewport) = ui
+        .stack()
+        .tags()
+        .get_downcast::<Rect>("miuix.preference.clip")
+    {
+        painter.set_clip_rect(*viewport);
+    }
+    symbol.paint_weighted(&painter, rect, tint, 250.);
+    if let Some(index) = start {
+        // Mirror just the Next image. Keep the original texture and its
+        // native side bearings, as in the Kotlin graphicsLayer transform.
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            if index.0 < list.next_idx().0 {
+                list.mutate_shape(index, |command| {
+                    if let Shape::Mesh(mesh) = &mut command.shape {
+                        for vertex in &mut std::sync::Arc::make_mut(mesh).vertices {
+                            vertex.uv.x = 1. - vertex.uv.x;
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

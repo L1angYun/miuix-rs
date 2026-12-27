@@ -4,9 +4,50 @@
 //! rejected edit as changed, neither of which implements maxLengthReject.
 
 use egui::{
-    Color32, Event, FontSelection, Id, ImeEvent, Key, TextBuffer, TextEdit, Ui,
+    Color32, Event, FontId, FontSelection, Id, ImeEvent, Key, TextBuffer, TextEdit, Ui,
     text::{CCursor, CCursorRange, LayoutJob},
 };
+
+/// Simulate same-batch selection changes against the same visual rows as
+/// the editor. Its child Ui already excludes the measured icon slots.
+#[derive(Clone)]
+pub(super) struct WrappedLayout {
+    pub font: Option<FontId>,
+    pub margin: f32,
+    pub leading: bool,
+    pub trailing: bool,
+}
+
+impl Default for WrappedLayout {
+    fn default() -> Self {
+        Self {
+            font: None,
+            margin: 16.,
+            leading: false,
+            trailing: false,
+        }
+    }
+}
+
+impl WrappedLayout {
+    pub fn during<R>(self, ui: &mut Ui, id: Id, draw: impl FnOnce(&mut Ui) -> R) -> R {
+        let key = id.with("wrapped_input_validation");
+        ui.data_mut(|d| d.insert_temp(key, self));
+        let result = draw(ui);
+        ui.data_mut(|d| d.remove::<Self>(key));
+        result
+    }
+
+    fn job(self, ui: &Ui, text: &str) -> LayoutJob {
+        let font = self
+            .font
+            .unwrap_or_else(|| crate::typography::TextStyle::new(17.).font_id(ui));
+        let sides = f32::from(!self.leading) + f32::from(!self.trailing);
+        // egui TextEdit has a 24-point minimum wrap width.
+        let width = (ui.available_width() - self.margin * sides).max(24.);
+        LayoutJob::simple(text.to_owned(), font, Color32::WHITE, width)
+    }
+}
 
 fn mutates(event: &Event) -> bool {
     match event {
@@ -142,14 +183,15 @@ fn advance(ui: &Ui, id: Id, text: &mut String, cursor: &mut CCursorRange, event:
     {
         return;
     }
-    let font = FontSelection::default().resolve(ui.style());
-    let galley = ui.fonts(|f| {
-        f.layout_job(LayoutJob::simple_singleline(
-            text.clone(),
-            font,
-            Color32::WHITE,
-        ))
-    });
+    let job = if let Some(layout) =
+        ui.data(|d| d.get_temp::<WrappedLayout>(id.with("wrapped_input_validation")))
+    {
+        layout.job(ui, text)
+    } else {
+        let font = FontSelection::default().resolve(ui.style());
+        LayoutJob::simple_singleline(text.clone(), font, Color32::WHITE)
+    };
+    let galley = ui.fonts(|f| f.layout_job(job));
     if cursor.on_event(ui.ctx().os(), event, &galley, id) {
         return;
     }

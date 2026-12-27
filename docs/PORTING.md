@@ -1,8 +1,8 @@
 # 迁移和实测记录
 
-基准为 [compose-miuix-ui/miuix 的 853eaa3](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89)。行为参考该提交的 Kotlin 源码，视觉基准使用同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
+基准为 [compose-miuix-ui/miuix 的 853eaa3](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89)。行为参考该提交的 Kotlin 源码，视觉基准采用[从源码构建的 Compose Desktop 同帧截图](DESKTOP.md)，并另测同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
 
-[逐项记录](ITERATIONS.md)包含 64 组复现、修正和回归检查。最近一批覆盖底栏字形、尾部按钮收放、嵌套图层、滚动条、搜索输入和分页手势。
+[逐项记录](ITERATIONS.md)包含 90 组复现、修正和回归检查。最近一批覆盖三种导航栏、宽屏侧栏和标题、文字排版、搜索、输入、控件交互及同帧对照。
 
 ## 默认导航
 
@@ -18,7 +18,7 @@
   <img src="glass-bar.png" alt="玻璃悬浮" width="31%">
 </p>
 
-下图为从 Home 点按 Icon 后的第 5 帧，以每秒 60 帧输入。三种底栏共 42 张过程图，覆盖按下、松开、两次动画采样、到达 Icon 和回到 Home。三种样式的明暗两套共六组，返回帧和初始帧的 PNG 散列分别相同。过程图只能验证 Rust 自身的状态恢复。
+下图为从 Home 点按 Icon 后的第 5 帧，以每秒 60 帧输入。三种底栏共 42 张过程图，覆盖按下、松开、两次动画采样、到达 Icon 和回到 Home。三种样式的明暗两套共六组，返回帧和初始帧的 PNG 散列分别相同。过程图可验证 Rust 自身的状态恢复。另有 60 张显隐过程图，覆盖隐藏、显示、切换贴底和悬浮样式、切回初始样式。六组在重新显示和恢复原样式后都与各自的起始帧像素相同。
 
 <p>
   <img src="docked-early.png" alt="贴底栏切换中" width="31%">
@@ -120,25 +120,27 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 ## 截图比较
 
-实测环境为 Windows x64，系统已安装 MiSans Regular、Medium、Demibold 和 Bold。见[字重与测量方法](FONTS.md)。截图来自发布版 wgpu 离屏渲染，窗口也使用同一绘制路径。每张图 720 × 1563，缩放为 1.75。预留手机顶部和底部安全区，不绘制系统时钟、电池、信号或手势条。
+本节比较上游 README 收录的手机截图。复核当前代码请同时看[桌面原版对照](DESKTOP.md)，两种基准的设备边距和时间不同。[参考图更新](https://github.com/compose-miuix-ui/miuix/commit/302bd32e811edee44f91095d6d8b87d26f68294b)后，上游先调整了[高层容器颜色](https://github.com/compose-miuix-ui/miuix/commit/801c18a53e2039c50bf4b17c658635aaa763113a)，又将[主题设置顶距](https://github.com/compose-miuix-ui/miuix/commit/2e2ca71445b5114385e08d4f8f104937ca8c361f)从 12 dp 改成 8 dp。在 1.75 倍下后者让预览上移 7 个像素，增加了与旧图的误差。Rust 采用当前源码的颜色和间距。
+
+实测环境为 Windows x64，系统已安装 MiSans Regular、Medium、Demibold、Semibold 和 Bold。见[字重与测量方法](FONTS.md)。截图来自发布版 wgpu 离屏渲染，窗口也使用同一绘制路径。每张图 720 × 1563，缩放为 1.75。预留手机顶部和底部安全区，不绘制系统时钟、电池、信号或手势条。
 
 下表为每页独立冷启动时的 8 位 RGB 通道平均绝对误差，越小越接近参考，零才表示比较区域内像素完全相同。主体区域取整张图的第 80 至 1529 行，包含底栏。底栏另外统计矩形区域 x ∈ [42,678)，y ∈ [1418,1513)。比较不做平移、缩放、重新着色或内容遮罩。
 
 | 页面 | 浅色主体 | 深色主体 | 浅色底栏 | 深色底栏 |
 | --- | ---: | ---: | ---: | ---: |
-| Home | 1.31 | 1.58 | 3.22 | 3.37 |
-| Icon | 7.82 | 6.69 | 4.77 | 4.40 |
-| Color | 3.49 | 49.31 | 4.52 | 50.69 |
-| TextStyle | 5.95 | 5.38 | 3.83 | 3.59 |
-| Settings | 4.89 | 4.37 | 3.01 | 3.01 |
-| Theme Settings | 3.53 | 3.46 | — | — |
-| About | 11.93 | 10.49 | — | — |
+| Home | 1.71 | 1.81 | 3.28 | 3.29 |
+| Icon | 8.15 | 7.06 | 4.78 | 4.42 |
+| Color | 3.65 | 49.39 | 4.52 | 50.69 |
+| TextStyle | 5.17 | 4.61 | 3.83 | 3.59 |
+| Settings | 4.86 | 4.38 | 2.99 | 3.00 |
+| Theme Settings | 9.69 | 10.69 | — | — |
+| About | 12.21 | 11.03 | — | — |
 
 ### 关于页的采样时刻
 
 旧版在浅色和深色模式下分别偏移动画起点，且固定配色。现在 [About](../desktop/src/settings/about.rs) 从零时刻开始，按动画时间和滚动位置更新背景。主表统一记录启动 0.05 秒后的画面。旧版的 3.41 和 3.15 不能直接代表同一时刻的效果。关于页还保留本项目的名称、版本、仓库和许可。
 
-为分辨时间的影响，另用 `--snapshot-time=2.55` 截取浅色、`--snapshot-time=0.9333333333333333` 截取深色。两张图的主体误差为 6.43 和 3.48。上游未提供拍摄时刻，无法证明相位一致。所有页面均可指定采样时间，不针对截图单独修改动画。
+为分辨时间的影响，另用 `--snapshot-time=2.55` 截取浅色、`--snapshot-time=0.9333333333333333` 截取深色。两张图的主体误差为 7.10 和 5.08。上游未提供拍摄时刻，无法证明相位一致。所有页面均可指定采样时间，不针对截图单独修改动画。
 
 ### 切换主题的对照实验
 
@@ -158,6 +160,8 @@ git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
 git -C ../miuix-upstream checkout 853eaa33cd23378ad3e1857cedb794f1c841fb89
 cargo run --release --locked -p miuix-desktop -- --bar-snapshots target/bar-frames
 python tools/bar-gallery.py target/bar-frames --html target/bars.html
+cargo run --release --locked -p miuix-desktop -- --bar-visibility target/visibility
+python tools/bar-gallery.py target/visibility --visibility --html target/visibility.html
 cargo run --release --locked -p miuix-desktop -- --action-snapshots target/action-frames
 python tools/action-gallery.py target/action-frames --html target/actions.html
 cargo run --release --locked -p miuix-desktop -- --transition-snapshots target/transitions
@@ -174,6 +178,6 @@ cargo test --workspace --locked
 cargo test --locked -p miuix-desktop gpu:: -- --ignored --test-threads=1
 ```
 
-打开 `target/actions.html` 可以逐帧查看搜索按钮如何收放。打开 `target/bars.html` 可以同时查看三种底栏，放大局部，或查看 720 × 1563 的原图。打开 `target/dialogs.html` 可按尺寸、主题和列表切换对话框阶段，`target/menus.html` 可查看两种宿主的菜单过程。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
+打开 `target/visibility.html` 可以回放底栏的显隐和样式切换。打开 `target/actions.html` 可以逐帧查看搜索按钮如何收放。打开 `target/bars.html` 可以同时查看三种底栏，放大局部，或查看 720 × 1563 的原图。打开 `target/dialogs.html` 可按尺寸、主题和列表切换对话框阶段，`target/menus.html` 可查看两种宿主的菜单过程。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
 
 更新符号时在仓库根目录执行 `node tools/import-symbols.mjs ../miuix-upstream`。生成结果随仓库提交，运行时不下载图标。

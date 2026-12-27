@@ -68,6 +68,7 @@ impl Page {
                 let route = "Texture Blur";
                 let scroll = child.make_persistent_id(Id::new(route));
                 self.back = Header {
+                    obstruction: None,
                     enabled: true,
                     glass: self.glass,
                     blur: true,

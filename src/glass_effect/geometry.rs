@@ -138,6 +138,16 @@ impl GlassShadow {
     }
 
     pub(crate) fn mesh(self, points: &[Pos2], density: f32, alpha: f32) -> Mesh {
+        self.build_mesh(points, density, alpha, true)
+    }
+
+    /// Outside rings only. For a zero-offset shadow this can be painted
+    /// after the backdrop has been sampled without darkening its interior.
+    pub(crate) fn hollow_mesh(self, points: &[Pos2], density: f32, alpha: f32) -> Mesh {
+        self.build_mesh(points, density, alpha, false)
+    }
+
+    fn build_mesh(self, points: &[Pos2], density: f32, alpha: f32, fill: bool) -> Mesh {
         let mut mesh = Mesh::default();
         if points.len() < 3
             || !self.offset.is_finite()
@@ -179,7 +189,7 @@ impl GlassShadow {
                 }
             }
         }
-        connect_rings(&mut mesh, STEPS + 1, true);
+        connect_rings(&mut mesh, STEPS + 1, fill);
         mesh
     }
 }

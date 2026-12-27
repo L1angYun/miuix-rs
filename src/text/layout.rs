@@ -55,7 +55,7 @@ impl Text<'_> {
                 None => self.style.line_height_em,
             },
         };
-        let line_height = style.line_height_points();
+        let line_height = style.line_height_for(ui);
         assert!(size.is_finite() && size > 0. && line_height.is_finite() && line_height > 0.);
         let ellipsis = self.overflow == TextOverflow::Ellipsis;
         let single = self.max_lines == 1 || !self.soft_wrap;
@@ -173,7 +173,7 @@ impl Text<'_> {
                 let advance = ui.fonts(|f| f.glyph_width(&id, 'M'));
                 id.size = (id.size * size.x / advance.max(1.)).max(1.);
                 let mut format = TextFormat::simple(id, Color32::TRANSPARENT);
-                format.line_height = Some(size.y.max(style.line_height_points()));
+                format.line_height = Some(size.y.max(style.line_height_for(ui)));
                 job.append("M", 0., format);
                 continue;
             }
@@ -191,7 +191,7 @@ impl Text<'_> {
             let tint = if link { Palette::of(ui).primary } else { color };
             let mut part = if self.family.is_some() {
                 let mut format = TextFormat::simple(font.clone(), tint);
-                format.line_height = Some(style.line_height_points());
+                format.line_height = Some(style.line_height_for(ui));
                 LayoutJob::single_section(run.text.to_string(), format)
             } else {
                 style.layout_job(ui, &run.text, tint, f32::INFINITY)

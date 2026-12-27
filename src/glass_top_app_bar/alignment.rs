@@ -1,0 +1,193 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//! Compact title placement and obstruction transitions from TopAppBar.kt.
+
+use super::*;
+use std::f32::consts::TAU;
+
+#[derive(Clone, Copy)]
+pub(super) struct Spring {
+    pub value: f32,
+    speed: f32,
+}
+
+impl Spring {
+    pub fn at(value: f32) -> Self {
+        Self { value, speed: 0. }
+    }
+
+    pub fn active(self, target: f32) -> bool {
+        self.value != target || self.speed != 0.
+    }
+
+    pub fn step(&mut self, target: f32, response: f32, dt: f32) {
+        let w = TAU / response;
+        let delta = self.value - target;
+        let shift = (self.speed + w * delta) * dt;
+        let decay = (-w * dt).exp();
+        self.value = target + (delta + shift) * decay;
+        self.speed = (self.speed - w * shift) * decay;
+        if (self.value - target).abs() < 0.0005 && self.speed.abs() < w * 0.0005 {
+            *self = Self::at(target);
+        }
+    }
+}
+
+/// Measurement publishes canCenter. On the next composition LaunchedEffect
+/// starts animateTo, whose first frame-clock sample establishes play time zero.
+/// A second egui layout pass at the same time must not advance either phase.
+#[derive(Clone, Copy)]
+enum Clock {
+    Measured(u64),
+    Launched(u64),
+    Playing(f64),
+}
+
+impl Clock {
+    fn advance(&mut self, frame: u64, now: f64) -> f32 {
+        match *self {
+            Self::Measured(first) if first != frame => *self = Self::Launched(frame),
+            Self::Launched(start) if start != frame => *self = Self::Playing(now),
+            Self::Playing(last) => {
+                *self = Self::Playing(now);
+                return (now - last).max(0.) as f32;
+            }
+            _ => {}
+        }
+        0.
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Alignment {
+    initial_frame: u64,
+    clock: Clock,
+    motion: Spring,
+    centered: bool,
+}
+
+pub(super) fn position(ui: &Ui, centered: bool) -> f32 {
+    let id = ui.id().with("pinned-title");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let animate = ui.style().animation_time > 0.;
+    let target = f32::from(centered);
+    let (fraction, active) = ui.data_mut(|data| {
+        let state = data.get_temp_mut_or_insert_with(id, || Alignment {
+            initial_frame: frame,
+            clock: Clock::Measured(frame),
+            motion: Spring::at(0.),
+            centered,
+        });
+        if state.centered != centered {
+            // The next animation starts on its own frame clock. Waiting for
+            // window input before a resize must not consume the transition.
+            state.clock = Clock::Measured(frame);
+            state.centered = centered;
+        }
+        if animate {
+            let dt = state.clock.advance(frame, now);
+            state.motion.step(target, 0.35, dt);
+        } else {
+            state.motion = Spring::at(target);
+            state.clock = Clock::Playing(now);
+        }
+        let fraction = if state.initial_frame == frame {
+            target
+        } else {
+            unit(state.motion.value)
+        };
+        (fraction, state.motion.active(target))
+    });
+    if active {
+        ui.ctx().request_repaint();
+    }
+    fraction
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Obstruction {
+    limit: f32,
+    last_visible: f32,
+    content_width: f32,
+    elided: bool,
+    clock: Clock,
+    alpha: Spring,
+    blur: Spring,
+    response: f32,
+}
+
+impl Obstruction {
+    fn new(limit: f32, frame: u64) -> Self {
+        Self {
+            limit,
+            last_visible: if limit > 0. { limit } else { f32::INFINITY },
+            content_width: 0.,
+            elided: false,
+            clock: Clock::Measured(frame),
+            alpha: Spring::at(f32::from(limit > 0.)),
+            blur: Spring::at(0.),
+            response: 0.35,
+        }
+    }
+
+    pub fn measure(ui: &Ui, normal_width: f32, limit: f32) -> Self {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let now = ui.input(|i| i.time);
+        let id = ui.id().with("title-obstruction");
+        let mut this = ui
+            .data(|data| data.get_temp::<Self>(id))
+            .unwrap_or_else(|| Self::new(limit, frame));
+        if ui.style().animation_time <= 0. {
+            return Self::new(limit, frame);
+        }
+        if limit != this.limit {
+            this.clock = Clock::Measured(frame);
+            if limit == 0. {
+                // Keep painting the previous layout until the hide finishes.
+                this.response = 0.15;
+            } else if this.limit == 0. {
+                this.response = 0.3;
+            } else if this.elided || this.content_width > limit.min(normal_width) {
+                // A line has to be re-elided. Mask the change at its new width.
+                this.alpha = Spring::at(0.25);
+                this.blur = Spring::at(1.);
+                this.response = 0.35;
+            } else {
+                this.alpha = Spring::at(1.);
+                this.blur = Spring::at(0.);
+            }
+            this.limit = limit;
+            if limit > 0. {
+                this.last_visible = limit;
+            }
+        }
+        let visible = f32::from(limit > 0.);
+        let dt = this.clock.advance(frame, now);
+        this.alpha.step(visible, this.response, dt);
+        this.blur.step(1. - visible, this.response, dt);
+        if this.alpha.active(visible) || this.blur.active(1. - visible) {
+            ui.ctx().request_repaint();
+        }
+        this
+    }
+
+    pub fn width(self) -> f32 {
+        self.last_visible
+    }
+
+    pub fn alpha(self) -> f32 {
+        unit(self.alpha.value)
+    }
+
+    pub fn blur(self) -> f32 {
+        unit(self.blur.value)
+    }
+
+    pub fn remember(mut self, ui: &Ui, width: f32, elided: bool) {
+        self.content_width = width;
+        self.elided = elided;
+        let id = ui.id().with("title-obstruction");
+        ui.data_mut(|data| data.insert_temp(id, self));
+    }
+}

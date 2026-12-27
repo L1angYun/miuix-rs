@@ -8,16 +8,19 @@ use egui::{
     Shape, Stroke, Ui, WidgetInfo, WidgetType, vec2,
 };
 use miuix::{
-    Card, ColorSchemeMode, GlassCard, GlassDropdownPreference, PALETTE_STYLES, Palette, Preference,
-    Slider, SmallTitle, Switch, SwitchPreference, ThemeColorSpec, ThemeController,
-    geometry::{fill_squircle, squircle_points, squircle_shape},
-    typography::TextStyle,
+    ArrowPreference, Card, ColorSchemeMode, GlassCard, GlassDropdownPreference, PALETTE_STYLES,
+    Palette, Preference, Slider, SmallTitle, Switch, SwitchPreference, ThemeColorSpec,
+    ThemeController,
+    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
+    typography::{TextStyle, uses_platform_metrics},
 };
 
 mod about;
 mod brand;
 mod floating;
 mod licenses;
+#[cfg(test)]
+mod preview_tests;
 mod scale;
 #[cfg(test)]
 mod tests;
@@ -206,6 +209,8 @@ impl Settings {
     }
 
     fn main_page(&mut self, ui: &mut Ui) {
+        // The first grouped card has its own 12-point outer top padding.
+        ui.add_space(dp(ui, 12.));
         group(ui, self.squircle, |ui| {
             toggle(ui, "Show FPS Monitor", &mut self.fps);
             if arrow(ui, "Theme Settings", "", None).clicked() {
@@ -282,55 +287,17 @@ impl Settings {
 
     fn theme(&mut self, ui: &mut Ui) -> Option<String> {
         let mut message = None;
-        let width = ((ui.available_width() - 28.) * 0.5).max(1.);
-        let height = if self.wide {
-            (width - 12.) * 0.5 + 12.
-        } else {
-            width
-        };
-        // The top bar reserves an extra subtitle line on the root Settings page.
-        ui.add_space(-14.8);
-        let (area, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height + 43.), Sense::hover());
-        // Resolve both hits before drawing either preview. A click on the
-        // second card must not leave two selected outlines in the same frame.
-        let previews = [(0, "Light Mode"), (1, "Dark Mode")].map(|(idx, name)| {
-            let dark = idx == 1;
-            let rect = Rect::from_min_size(
-                area.min + vec2(12. + (width + 4.) * idx as f32, 0.),
-                vec2(width, height),
-            );
-            let mut target = rect;
-            target.max.y += 32.;
-            let response = ui
-                .interact(target, ui.auto_id_with(name), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-
-            if response.clicked() {
-                self.dark = dark;
+        let previews = preview_row(ui, self.wide);
+        // Resolve both hits before painting the selected outline.
+        for preview in &previews {
+            if preview.response.clicked() {
+                self.dark = preview.dark;
                 self.follow_system = false;
                 ui.ctx().request_repaint();
             }
-            (rect, name, dark, response)
-        });
-        for (rect, name, dark, response) in previews {
-            response.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::RadioButton,
-                    response.enabled(),
-                    self.dark == dark,
-                    name,
-                )
-            });
-            self.preview(ui, rect, dark, name);
-            if response.has_focus() && !response.hovered() {
-                ui.painter().rect_stroke(
-                    rect.expand(2.),
-                    26.,
-                    (1., Palette::of(ui).primary),
-                    egui::StrokeKind::Outside,
-                );
-            }
+        }
+        for preview in &previews {
+            self.preview(ui, preview);
         }
         group(ui, self.squircle, |ui| {
             if toggle(ui, "Follow System", &mut self.follow_system) {
@@ -396,43 +363,7 @@ impl Settings {
                     &mut self.cross_axis,
                 );
             }
-            if arrow(
-                ui,
-                "Global Scale",
-                &format!("{:.0}%", self.scale.round()),
-                None,
-            )
-            .clicked()
-            {
-                self.scale_input = Some(scale::ScaleDialog::new(self.scale));
-            }
-            Frame::NONE
-                .inner_margin(Margin {
-                    left: 16,
-                    right: 16,
-                    top: 0,
-                    bottom: 16,
-                })
-                .show(ui, |ui| {
-                    let slider = ui.add(
-                        Slider::new(&mut self.scale, 80.0..=110.0)
-                            .key_points(scale::POINTS)
-                            .show_key_points(true)
-                            .magnet_threshold(0.01),
-                    );
-                    if !slider.dragged() && !slider.is_pointer_button_down_on() {
-                        self.scale = self.scale.round().clamp(80., 110.);
-                    }
-                    if !slider.dragged()
-                        && !slider.is_pointer_button_down_on()
-                        && self.scale != self.applied_scale
-                    {
-                        let ctx = ui.ctx();
-                        ctx.set_zoom_factor(ctx.zoom_factor() * self.scale / self.applied_scale);
-                        self.applied_scale = self.scale;
-                        message = Some(format!("Global scale {:.0}%", self.scale));
-                    }
-                });
+            message = self.scale_preference(ui);
         });
         ui.add(SmallTitle::new("Navigation"));
         group(ui, self.squircle, |ui| {
@@ -461,6 +392,8 @@ impl Settings {
                     .summary("Swipe a pushed page to pop it; direction follows layout"),
             );
         });
+        // ThemeSettingsPage places a final spacer after the navigation group.
+        ui.add_space(dp(ui, 12.));
         if let Some(dialog) = &mut self.scale_input
             && dialog.show(ui.ctx(), &mut self.scale, self.blur)
         {
@@ -470,25 +403,100 @@ impl Settings {
         message
     }
 
-    fn preview(&self, ui: &Ui, rect: Rect, dark: bool, name: &str) {
+    fn scale_preference(&mut self, ui: &mut Ui) -> Option<String> {
+        let value = format!("{:.0}%", self.scale.round());
+        let mut released = false;
+        let mut track = |ui: &mut Ui| {
+            let slider = ui.add(
+                Slider::new(&mut self.scale, 80.0..=110.0)
+                    .key_points(scale::POINTS)
+                    .show_key_points(true)
+                    .magnet_threshold(0.01),
+            );
+            released = !slider.dragged() && !slider.is_pointer_button_down_on();
+        };
+        let action = if uses_platform_metrics(ui) {
+            // The slider is the bottom action of this preference. Its gap is
+            // measured from the actual title, inside the same padded row.
+            ui.add(
+                ArrowPreference::new("Global Scale")
+                    .hold_down_state(self.scale_input.is_some())
+                    .end_actions(|ui| {
+                        ui.add(
+                            miuix::Text::new(&value)
+                                .style(TextStyle::new(14.))
+                                .color(miuix::Colors::of(ui).on_surface_variant_actions),
+                        );
+                    })
+                    .bottom_action(track),
+            )
+        } else {
+            let header = arrow(ui, "Global Scale", &value, None);
+            Frame::NONE
+                .inner_margin(Margin {
+                    left: 16,
+                    right: 16,
+                    top: 0,
+                    bottom: 16,
+                })
+                .show(ui, &mut track);
+            header
+        };
+        if action.clicked() {
+            self.scale_input = Some(scale::ScaleDialog::new(self.scale));
+        }
+        if !released {
+            return None;
+        }
+        self.scale = self.scale.round().clamp(80., 110.);
+        if self.scale == self.applied_scale {
+            return None;
+        }
+        let ctx = ui.ctx();
+        ctx.set_zoom_factor(ctx.zoom_factor() * self.scale / self.applied_scale);
+        self.applied_scale = self.scale;
+        Some(format!("Global scale {:.0}%", self.scale))
+    }
+
+    fn preview(&self, ui: &Ui, preview: &Preview) {
+        let dark = preview.dark;
+        let rect = preview.border;
         let p = Palette::of(ui);
         let selected = self.dark == dark;
         let painter = ui.painter();
-        let corners = |radius| if self.squircle { radius } else { 0. };
-        if selected {
+        let response = &preview.response;
+        response.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::RadioButton,
+                response.enabled(),
+                selected,
+                preview.name,
+            )
+        });
+        if response.has_focus() && !response.hovered() {
+            painter.rect_stroke(
+                rect.expand(2.),
+                26.,
+                (1., p.primary),
+                egui::StrokeKind::Outside,
+            );
+        }
+        // The non-squircle variant keeps each corner radius.
+        let extension = if self.squircle { DEFAULT_EXTENSION } else { 1. };
+        if selected && rect.size().min_elem() > 3. {
             painter.add(Shape::closed_line(
-                squircle_points(rect.shrink(1.5), corners(24.5)),
+                squircle_points_with_extension(rect.shrink(1.5), 26. - 1.5, extension),
                 Stroke::new(3_f32, p.primary),
             ));
         }
-        let area = rect.shrink(6.);
+        let area = preview.image;
         let monet = self.monet.then(|| self.controller(dark).resolve(ui.ctx()));
         let (top, bottom) = if let Some(colors) = monet {
             (colors.background, colors.background)
         } else {
             (rgb(0x406eff), rgb(0x55b9fa))
         };
-        gradient(painter, area, corners(20.), top, bottom);
+        gradient(painter, area, 20., extension, top, bottom);
         let panel = if dark {
             C::from_black_alpha(51)
         } else {
@@ -511,7 +519,7 @@ impl Settings {
                 area.min + vec2(inset, 0.) + vec2(x, y) * unit,
                 vec2(w, h) * unit,
             );
-            fill_squircle(painter, bounds, corners(r * unit.min_elem()), c);
+            gradient(painter, bounds, r * unit.min_elem(), extension, c, c);
         };
         for (i, y) in [148., 356.].into_iter().enumerate() {
             let (panel, line) = if let Some(colors) = monet {
@@ -535,12 +543,11 @@ impl Settings {
         } else {
             miuix::Colors::of(ui).on_surface_secondary
         };
-        let label = settings_text(ui, name, 14., color, width);
-        painter.galley(
-            rect.center_bottom() + vec2(0., 16.) - label.size() * 0.5,
-            label,
-            color,
-        );
+        let mut position = preview.label_top;
+        if uses_platform_metrics(ui) {
+            position += PREVIEW_TEXT.galley_offset(ui, &preview.label);
+        }
+        painter.galley(position, preview.label.clone(), color);
     }
 
     pub(crate) fn set_about_inset(&mut self, inset: f32) {
@@ -562,28 +569,105 @@ const fn rgb(c: u32) -> C {
     C::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
-fn group(ui: &mut Ui, rounded: bool, rows: impl FnOnce(&mut Ui)) {
-    if rounded {
-        Frame::NONE
-            .inner_margin(Margin::symmetric(12, 0))
-            .show(ui, |ui| {
-                Card::new().show(ui, rows);
-            });
-        ui.add_space(12.);
-    } else {
-        panel(ui, Palette::of(ui).surface_container, 0., rows);
-    }
+fn dp(ui: &Ui, value: f32) -> f32 {
+    let density = ui.pixels_per_point();
+    (value * density).round() / density
 }
 
-fn panel(ui: &mut Ui, color: C, radius: f32, rows: impl FnOnce(&mut Ui)) {
-    Frame::NONE
-        .inner_margin(Margin::symmetric(12, 0))
-        .show(ui, |ui| {
-            let bg = ui.painter().add(Shape::Noop);
+const PREVIEW_TEXT: TextStyle = TextStyle::new(14.).medium();
+
+struct Preview {
+    response: Response,
+    dark: bool,
+    name: &'static str,
+    border: Rect,
+    image: Rect,
+    label_top: egui::Pos2,
+    label: std::sync::Arc<egui::Galley>,
+}
+
+// Allocate the two equal weights in whole pixels. Compose corrects any
+// rounding excess on the first child so the final edge stays within the row.
+fn preview_row(ui: &mut Ui, wide: bool) -> [Preview; 2] {
+    let density = ui.pixels_per_point();
+    let px = |v: f32| (v * density).round();
+    let total = px(ui.available_width());
+    let side = px(12.).min((total * 0.5).floor());
+    let gap = px(4.).min(total - side * 2.);
+    let available = total - side * 2. - gap;
+    let top = px(8.);
+    let inner = px(6.);
+    let label_gap = px(8.);
+    let mut height = 0_f32;
+    let rtl = ui.layout().prefer_right_to_left();
+    let children = [(false, "Light Mode"), (true, "Dark Mode")].map(|(dark, name)| {
+        let w = if dark {
+            (available * 0.5).ceil()
+        } else {
+            (available * 0.5).floor()
+        };
+        let x = if dark != rtl { total - side - w } else { side };
+        let pad = inner.min(w * 0.5);
+        let image_h = ((w - 2. * pad) / if wide { 2. } else { 1. }).round();
+        let border_h = image_h + inner * 2.;
+        let mut job = if uses_platform_metrics(ui) {
+            PREVIEW_TEXT.layout_job(ui, name, C::PLACEHOLDER, w / density)
+        } else {
+            settings_job(ui, name, PREVIEW_TEXT.font_size, C::PLACEHOLDER)
+        };
+        job.halign = egui::Align::Center;
+        job.wrap.max_width = (w / density).max(1.);
+        let line_height = px(PREVIEW_TEXT.line_height_for(ui));
+        for section in &mut job.sections {
+            section.format.line_height = Some(line_height / density);
+        }
+        let label = ui.painter().layout_job(job);
+        let card_h = inner + border_h + label_gap + label.rows.len() as f32 * line_height + inner;
+        height = height.max(card_h);
+        (dark, name, x, w, card_h, pad, border_h, label)
+    });
+    let (row, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), (top + height + px(12.)) / density),
+        Sense::hover(),
+    );
+    children.map(|(dark, name, x, w, card_h, pad, border_h, label)| {
+        let card = Rect::from_min_size(row.min + vec2(x, top) / density, vec2(w, card_h) / density);
+        let border = Rect::from_min_size(
+            card.min + vec2(0., inner / density),
+            vec2(w, border_h) / density,
+        );
+        let image = border.shrink2(vec2(pad, inner) / density);
+        let label_top = border.center_bottom() + vec2(0., label_gap / density);
+        let response = ui
+            .interact(card, ui.auto_id_with(name), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        Preview {
+            response,
+            dark,
+            name,
+            border,
+            image,
+            label_top,
+            label,
+        }
+    })
+}
+
+fn group(ui: &mut Ui, squircle: bool, rows: impl FnOnce(&mut Ui)) {
+    let inset = dp(ui, 12.).min(ui.available_width() * 0.5);
+    let bounds = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+        if squircle {
+            Card::new().show(ui, rows);
+        } else {
+            let background = ui.painter().add(Shape::Noop);
+            let color = miuix::Colors::of(ui).surface_container;
             let rect = ui.scope(rows).response.rect;
-            ui.painter().set(bg, squircle_shape(rect, radius, color));
-        });
-    ui.add_space(12.);
+            ui.painter()
+                .set(background, Shape::rect_filled(rect, 16., color));
+        }
+    });
+    ui.add_space(dp(ui, 12.));
 }
 
 fn glass_group(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
@@ -595,13 +679,7 @@ fn glass_group(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
     ui.add_space(12.);
 }
 
-fn settings_text(
-    ui: &Ui,
-    text: &str,
-    size: f32,
-    ink: C,
-    width: f32,
-) -> std::sync::Arc<egui::Galley> {
+fn settings_job(ui: &Ui, text: &str, size: f32, ink: C) -> egui::text::LayoutJob {
     let family = egui::FontFamily::Name("Miuix Subtitle".into());
     let demi = ui.fonts(|fonts| fonts.families().contains(&family));
     let font = if demi {
@@ -611,12 +689,11 @@ fn settings_text(
     };
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
     job.sections[0].format.extra_letter_spacing = if demi { -0.023 * size } else { -0.16 };
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
-    ui.painter().layout_job(job)
+    job
 }
 
-// Settings uses a medium-weight title and a taller hit area for switch rows.
-// Lay out the trailing control first so long titles can elide without touching it.
+// The compact mobile typography has a separate subtitle face and tracking.
+// On desktop the shared preferences measure the actual title and trailing slot.
 fn setting_row<R>(
     ui: &mut Ui,
     title: &str,
@@ -630,7 +707,7 @@ fn setting_row<R>(
     let p = Palette::of(ui);
     let active = response.enabled();
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, title));
-    let row = rect.shrink2(vec2(16.5_f32.min(rect.width() * 0.2), 0.));
+    let row = rect.shrink2(vec2(dp(ui, 16.).min(rect.width() * 0.2), 0.));
     if active && (response.hovered() || response.has_focus()) {
         let strength = if response.is_pointer_button_down_on() {
             0.14
@@ -644,8 +721,12 @@ fn setting_row<R>(
             p.on_surface.gamma_multiply(strength),
         );
     }
+    // BasicComponent limits the trailing slot to 60% after reserving
+    // the gap. The integer division is done in physical pixels.
+    let spacing = dp(ui, 8.);
+    let max_end = ((row.width() - spacing).max(0.) * scale).round() as i32 * 6 / 10;
     let mut end = row;
-    end.min.x += row.width() * 0.4;
+    end.min.x = row.right() - max_end as f32 / scale;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(end)
@@ -658,16 +739,19 @@ fn setting_row<R>(
     } else {
         p.disabled_text
     };
-    let text = settings_text(
-        ui,
-        title,
-        17.,
-        color,
-        child.min_rect().left() - row.left() - 8.,
+    let mut job = settings_job(ui, title, 17., color);
+    let gap = if child.min_rect().width() > 0. {
+        spacing
+    } else {
+        0.
+    };
+    job.wrap = egui::text::TextWrapping::truncate_at_width(
+        (child.min_rect().left() - row.left() - gap).max(1.),
     );
+    let text = ui.painter().layout_job(job);
     let truncated = text.elided;
     ui.painter().galley(
-        row.left_center() - vec2(0.5, text.size().y * 0.5 + 0.85),
+        row.left_center() - vec2(0., text.size().y * 0.5),
         text,
         color,
     );
@@ -679,6 +763,9 @@ fn setting_row<R>(
 }
 
 fn toggle(ui: &mut Ui, title: &str, state: &mut bool) -> bool {
+    if uses_platform_metrics(ui) {
+        return ui.add(SwitchPreference::new(title, state)).changed();
+    }
     let old = *state;
     let (row, control) = setting_row(ui, title, 60.5, |ui| ui.add(Switch::new(state)));
     if row.clicked() && !control.changed() {
@@ -691,6 +778,16 @@ fn toggle(ui: &mut Ui, title: &str, state: &mut bool) -> bool {
 }
 
 fn arrow(ui: &mut Ui, title: &str, value: &str, summary: Option<&str>) -> Response {
+    if uses_platform_metrics(ui) {
+        let mut row = ArrowPreference::new(title);
+        if let Some(summary) = summary {
+            row = row.summary(summary);
+        }
+        if !value.is_empty() {
+            row = row.value_text(value);
+        }
+        return ui.add(row);
+    }
     if let Some(text) = summary {
         Preference::new(title)
             .summary(text)
@@ -751,11 +848,12 @@ fn trailing(ui: &mut Ui, value: &str, dropdown: bool) {
 
 fn dropdown(ui: &mut Ui, title: &str, selected: &mut usize, labels: &[&str]) -> Response {
     ui.push_id(("settings.dropdown", title), |ui| {
-        ui.add(
-            GlassDropdownPreference::new(title, selected, labels)
-                .row(|ui, end| setting_row(ui, title, 56.5, end).0)
-                .backdrop_texture(crate::gpu::OVERLAY_GLASS),
-        )
+        let mut preference = GlassDropdownPreference::new(title, selected, labels)
+            .backdrop_texture(crate::gpu::OVERLAY_GLASS);
+        if !uses_platform_metrics(ui) {
+            preference = preference.row(|ui, end| setting_row(ui, title, 56.5, end).0);
+        }
+        ui.add(preference)
     })
     .inner
 }
@@ -768,17 +866,39 @@ fn choice(ui: &mut Ui, title: &str, labels: [&str; 2], selected: &mut bool) {
     }
 }
 
-fn gradient(painter: &Painter, rect: Rect, radius: f32, top: C, bottom: C) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.center(), top.lerp_to_gamma(bottom, 0.5));
-    let points = squircle_points(rect, radius);
-    let count = points.len() as u32;
-    for point in points {
-        let t = (point.y - rect.top()) / rect.height();
-        mesh.colored_vertex(point, top.lerp_to_gamma(bottom, t));
+fn gradient(painter: &Painter, rect: Rect, radius: f32, extension: f32, top: C, bottom: C) {
+    if !painter.is_visible() || !painter.clip_rect().intersects(rect) {
+        return;
     }
-    for i in 0..count {
-        mesh.add_triangle(0, i + 1, (i + 1) % count + 1);
+    let points = squircle_points_with_extension(rect, radius, extension);
+    let count = points.len();
+    if count < 3 {
+        return;
+    }
+    // The illustrations are clipped by an antialiased squircle. Triangulate
+    // from the center so the long translucent bars don't form almost flat
+    // triangles at their tangents, which can blend a pixel more than once.
+    let mut mesh = Mesh::default();
+    mesh.reserve_vertices(2 * count + 1);
+    mesh.reserve_triangles(3 * count);
+    mesh.colored_vertex(rect.center(), top.lerp_to_gamma(bottom, 0.5));
+    let half_pixel = (0.5 / painter.pixels_per_point()).min(rect.size().min_elem() * 0.5);
+    for (i, &point) in points.iter().enumerate() {
+        let previous = points[(i + count - 1) % count];
+        let next = points[(i + 1) % count];
+        let normal = ((point - previous).normalized() + (next - point).normalized())
+            .rot90()
+            .normalized();
+        let edge = normal * half_pixel;
+        let inner = point - edge;
+        let t = ((inner.y - rect.top()) / rect.height()).clamp(0., 1.);
+        mesh.colored_vertex(inner, top.lerp_to_gamma(bottom, t));
+        mesh.colored_vertex(point + edge, C::TRANSPARENT);
+        let a = 1 + 2 * i as u32;
+        let b = 1 + 2 * ((i + 1) % count) as u32;
+        mesh.add_triangle(0, a, b);
+        mesh.add_triangle(a, a + 1, b + 1);
+        mesh.add_triangle(a, b + 1, b);
     }
     painter.add(mesh);
 }

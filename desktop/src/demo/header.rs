@@ -1,0 +1,325 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from PageUtils.kt, MainPage.kt and IconPage.kt (Apache-2.0).
+
+use super::{LABELS, Options, Pages};
+use crate::routes::header::{TitleMotion, bar_dimensions, glass_material};
+use egui::{Rect, Response, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
+use miuix::{Colors, GlassTopAppBar, IconButton, Symbol, TopAppBar};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Copy)]
+pub(super) struct PrimaryHeader {
+    pub(super) page: usize,
+    pub(super) sub: usize,
+    pub(super) enabled: bool,
+    pub(super) wide: bool,
+    pub(super) glass: bool,
+    pub(super) blur: bool,
+    /// Primary chrome fades out while the sidebar becomes a centered capsule.
+    pub(super) primary_title_alpha: f32,
+    /// Logical starting edge of the capsule on a pushed page.
+    pub(super) center_obstruction_start: Option<f32>,
+    /// Remaining safe space above the action row, in logical points.
+    pub(super) inset: f32,
+    /// Actual lower navigation clearance, including its safe gap.
+    pub(super) bottom: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    fixed: f32,
+    travel: f32,
+}
+
+impl Layout {
+    fn height(self, offset: f32) -> f32 {
+        self.fixed + (self.travel - offset).max(0.)
+    }
+}
+
+impl PrimaryHeader {
+    fn title(&self) -> &'static str {
+        match self.sub {
+            1 => "Theme Settings",
+            2 => "About",
+            3 => "Third Party Licenses",
+            _ if self.page == 3 => "Text Style",
+            _ => LABELS[self.page],
+        }
+    }
+
+    fn subtitle(&self) -> &'static str {
+        if self.page == 4 && self.sub == 0 {
+            concat!("v", env!("CARGO_PKG_VERSION"))
+        } else {
+            ""
+        }
+    }
+
+    fn glass_bar(&self) -> GlassTopAppBar<'static> {
+        let mut bar = GlassTopAppBar::new(self.title())
+            // Pinned bars must not resume a compact title's unfinished fade.
+            .id_salt((self.page, self.sub, self.wide))
+            .subtitle(self.subtitle())
+            .top_inset(self.inset)
+            .expandable(!self.wide);
+        // AppContent overrides the title alpha and clears the obstruction
+        // for Route.Main only. Pushed pages retain a visible leading title.
+        if self.sub == 0 {
+            bar = bar.title_alpha(self.primary_title_alpha);
+        } else if let Some(start) = self.center_obstruction_start {
+            bar = bar.center_obstruction_start(start);
+        }
+        bar
+    }
+
+    fn layout(&self, ui: &Ui) -> Layout {
+        if self.sub == 2 {
+            // About measures and paints its own pinned title and scrolling logo.
+            return Layout {
+                fixed: crate::settings::Settings::about_bar_height(ui, self.inset),
+                travel: 0.,
+            };
+        }
+        if !self.enabled {
+            return Layout {
+                fixed: self.inset,
+                travel: 0.,
+            };
+        }
+        let (fixed, travel) = bar_dimensions(
+            ui,
+            self.title(),
+            self.subtitle(),
+            self.inset,
+            self.glass,
+            self.wide,
+        );
+        Layout { fixed, travel }
+    }
+
+    pub(super) fn show(
+        self,
+        ui: &mut Ui,
+        catalog: &mut Pages,
+        options: &mut Options,
+        content: impl FnOnce(&mut Ui, &mut Pages),
+    ) -> bool {
+        let view = ui.max_rect();
+        let layout = self.layout(ui);
+        let key = ui.make_persistent_id(("primary-title", self.page, self.sub));
+        let mut motion = ui
+            .data(|d| d.get_temp::<TitleMotion>(key))
+            .unwrap_or_default();
+        let offset = motion.offset(ui, layout.travel);
+        let icons = self.page == 1 && self.sub == 0;
+        if icons {
+            catalog.icon_viewport(
+                view,
+                self.inset,
+                if self.enabled { layout.height(0.) } else { 0. },
+            );
+        }
+        let mut out = ScrollArea::vertical()
+            .animated(!icons || ui.style().animation_time > 0.)
+            .id_salt(("content", self.page, self.sub))
+            .vertical_scroll_offset(offset)
+            .min_scrolled_height(0.)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, false])
+            .show(ui, |list| {
+                list.set_width(view.width());
+                if self.sub != 2 {
+                    list.add_space(layout.height(0.));
+                }
+                content(list, catalog);
+                if self.sub != 2 {
+                    list.add_space(self.bottom + 12.);
+                    list.set_min_height(view.height() + layout.travel);
+                }
+                list.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+            });
+
+        let list_offset = offset;
+        let offset = if icons {
+            catalog.icon_jump_header(ui, list_offset, layout.travel, &out)
+        } else {
+            list_offset
+        };
+        let visible = layout.height(offset);
+        let (opacity, scale, blur) = if icons {
+            catalog.icon_header_transition(ui.ctx())
+        } else {
+            (1., 1., 0.)
+        };
+        let search_slot = icons.then(|| catalog.icon_search_rect(offset)).flatten();
+        let track_top = search_slot.map_or(visible, |slot| slot.bottom() - view.top());
+        let mut chrome = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("primary-header", self.page, self.sub))
+                .max_rect(view),
+        );
+        chrome.spacing_mut().item_spacing = Vec2::ZERO;
+        if opacity < 1. || scale < 1. {
+            chrome.disable();
+            chrome.set_opacity(ui.opacity());
+        }
+        chrome.multiply_opacity(opacity);
+        motion.finish(
+            &mut chrome,
+            key,
+            &mut out,
+            list_offset,
+            track_top,
+            self.bottom,
+        );
+        if !self.enabled || opacity <= 0. {
+            return false;
+        }
+
+        let rect = Rect::from_min_size(view.min, vec2(view.width(), visible));
+        chrome.interact(
+            Rect::from_min_size(view.min, vec2(view.width(), track_top)),
+            key.with("shield"),
+            Sense::click_and_drag() - Sense::focusable_noninteractive(),
+        );
+        let back = if self.sub == 2 {
+            // About paints the band and title from its measured logo spacer.
+            // BackNavigationIcon stays above that layer, in the 52 dp row.
+            let center = pos2(
+                view.left() + if self.glass { 34. } else { 36. },
+                view.top() + self.inset + 26.,
+            );
+            if self.glass {
+                let alpha = chrome.ctx().animate_bool_with_time(
+                    key.with("about.material"),
+                    list_offset > 0.,
+                    if chrome.style().animation_time > 0. {
+                        0.35
+                    } else {
+                        0.
+                    },
+                );
+                let mut button = miuix::GlassIconButton::new(Symbol::ChevronBackward, "Back")
+                    .icon_size(28.)
+                    .content_color(Colors::of(&chrome).on_surface)
+                    .surface_alpha(alpha);
+                if self.blur {
+                    button = button.backdrop_texture(egui::TextureId::User(u64::MAX - 1));
+                }
+                chrome
+                    .put(Rect::from_center_size(center, Vec2::splat(44.)), button)
+                    .clicked()
+            } else {
+                let button = IconButton::symbol(Symbol::Back, "Back")
+                    .content_color(Colors::of(&chrome).on_background);
+                chrome
+                    .put(Rect::from_center_size(center, Vec2::splat(40.)), button)
+                    .clicked()
+            }
+        } else if self.glass {
+            let under = list_offset > layout.travel + if self.page < 2 { 0. } else { 1. };
+            let bar = glass_material(&chrome, rect, self.glass_bar(), self.blur, list_offset > 0.)
+                .scroll_offset(offset)
+                .is_content_scrolled(under);
+            let mut back = false;
+            let layer = (opacity < 1. || scale < 1. || blur > 0.).then(|| {
+                chrome.set_opacity(ui.opacity());
+                chrome.painter().add(egui::Shape::Noop)
+            });
+            bar.show(
+                &mut chrome,
+                |nav| {
+                    if self.sub != 0 {
+                        back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked();
+                    }
+                },
+                |slot| {
+                    if self.sub == 0 && self.page == 0 {
+                        // Both trailing slots allocate from the right edge inward.
+                        menu(options, true, slot.icon_button(Symbol::More, "More"));
+                        menu(options, false, slot.icon_button(Symbol::Tune, "Tune"));
+                    } else if icons && slot.icon_button(Symbol::Search, "Search icons").clicked() {
+                        catalog.toggle_search();
+                        slot.ctx().request_repaint();
+                    }
+                },
+            );
+            if let Some(slot) = layer {
+                // Keep the title's animation ID and the launcher hit target
+                // stable throughout entry, cancellation and dismissal.
+                let transform = egui::emath::TSTransform {
+                    scaling: scale,
+                    translation: rect.center().to_vec2() * (1. - scale),
+                };
+                chrome.ctx().graphics_mut(|g| {
+                    let list = g.entry(chrome.layer_id());
+                    list.transform_range(slot, list.next_idx(), transform);
+                });
+                // GlassSearchOverlay.kt uses a physical 50px blur independent
+                // of the whole-page fade. Apply opacity once to the group.
+                crate::gpu::popup_filter(chrome.painter(), slot, rect, opacity, 50. * blur);
+            }
+            back
+        } else {
+            let colors = Colors::of(&chrome);
+            let mut bar = TopAppBar::new(self.title()).subtitle(self.subtitle());
+            bar = if self.wide {
+                bar.small()
+            } else {
+                bar.collapsed_fraction(offset / layout.travel.max(1.))
+            };
+            if self.blur {
+                bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
+            }
+            let (inset, _) =
+                chrome.allocate_exact_size(vec2(view.width(), self.inset), Sense::hover());
+            chrome.painter().rect_filled(inset, 0., colors.surface);
+            let mut back = false;
+            bar.show(
+                &mut chrome,
+                |nav| {
+                    if self.sub != 0 {
+                        back = nav
+                            .add(
+                                IconButton::symbol(Symbol::Back, "Back")
+                                    .content_color(colors.on_background),
+                            )
+                            .clicked();
+                    }
+                },
+                |actions| {
+                    if self.page == 0 && self.sub == 0 {
+                        actions.spacing_mut().item_spacing.x = 8.;
+                        menu(
+                            options,
+                            true,
+                            actions.add(IconButton::symbol(Symbol::More, "More")),
+                        );
+                        menu(
+                            options,
+                            false,
+                            actions.add(IconButton::symbol(Symbol::Tune, "Tune")),
+                        );
+                    }
+                },
+            );
+            back
+        };
+        if search_slot.is_some() {
+            catalog.icon_search_bar(&mut chrome, offset);
+        }
+        back
+    }
+}
+
+fn menu(options: &mut Options, more: bool, hit: Response) {
+    let hit = hit.on_hover_text(if more { "More" } else { "Options" });
+    if hit.clicked() {
+        options.toggle(more, hit.rect);
+        hit.ctx.request_repaint();
+    }
+}

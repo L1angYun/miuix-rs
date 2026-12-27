@@ -12,6 +12,7 @@ use egui::{
 struct Scene {
     ctx: Context,
     home: Home,
+    section: Option<String>,
     routes: Routes,
     time: f64,
     output: FullOutput,
@@ -19,8 +20,10 @@ struct Scene {
 
 impl Scene {
     fn section(name: &str) -> Self {
-        let mut scene = Self::default();
-        scene.home.query = name.into();
+        let mut scene = Self {
+            section: (!name.is_empty()).then(|| name.into()),
+            ..Self::default()
+        };
         miuix::Palette::LIGHT.apply(&scene.ctx);
         scene.ctx.style_mut(|style| style.animation_time = 0.);
         scene.settle();
@@ -37,7 +40,9 @@ impl Scene {
         };
         self.output = self.ctx.run(raw, |ctx| {
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                let notice = self.home.show(ui, &mut self.routes);
+                let notice = self
+                    .home
+                    .catalog(ui, &mut self.routes, self.section.as_deref());
                 assert_eq!(notice, None, "unexpected snackbar");
             });
         });
@@ -271,7 +276,7 @@ fn touch_tap_and_hold_are_distinct_for_rich_tooltip_and_card() {
     scene.touch(scene.label("Got it"), 0.);
     assert!(scene.labels("Got it").is_empty());
 
-    scene.home.query = "Card".into();
+    scene.section = Some("Card".into());
     scene.settle();
     let pos = scene.label("Long press to show dialog");
     scene.touch(pos, 0.);
@@ -281,3 +286,56 @@ fn touch_tap_and_hold_are_distinct_for_rich_tooltip_and_card() {
     scene.touch(scene.label("Cancel"), 0.);
     assert!(!scene.home.long_dialog);
 }
+
+#[test]
+fn search_shows_four_suggestions_and_leaves_the_component_list_in_place() {
+    let mut scene = Scene::section("");
+    let activate = scene.label("Search");
+    scene.click(activate);
+    assert!(scene.home.search.expanded);
+    scene.frame(vec![Event::Text("nonsense".into())]);
+    assert_eq!(scene.home.search.query, "nonsense");
+    for n in 0..4 {
+        scene.label(&format!("Suggestion {n}"));
+    }
+    scene.label("Basic Component");
+    let cancel = scene
+        .labels("Cancel")
+        .into_iter()
+        .find(|pos| pos.y < 100.)
+        .expect("SearchBar outside action");
+    scene.click(cancel);
+    assert!(!scene.home.search.expanded);
+    assert!(scene.home.search.query.is_empty());
+    assert!(scene.labels("Suggestion 0").is_empty());
+    scene.click(activate);
+    let hit = scene.label("Suggestion 2");
+    scene.pointer(hit, true);
+    scene.pointer(hit, false);
+    assert_eq!(scene.home.search.query, "Suggestion 2");
+    assert!(!scene.home.search.expanded);
+}
+
+#[test]
+fn search_can_submit_or_go_back_without_activating_a_component() {
+    for key in [egui::Key::Enter, egui::Key::Escape, egui::Key::BrowserBack] {
+        let mut scene = Scene::section("");
+        scene.click(scene.label("Search"));
+        scene.frame(vec![Event::Text("volume".into())]);
+        for pressed in [true, false] {
+            scene.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+        }
+        scene.settle();
+        assert!(!scene.home.search.expanded, "{key:?}");
+        assert!(scene.labels("Suggestion 0").is_empty());
+        assert_eq!(scene.home.clicks, [0, 0]);
+    }
+}
+
+mod components;

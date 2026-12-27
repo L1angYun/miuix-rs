@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use egui::{CentralPanel, Context, Frame, RawInput, epaint::ClippedShape};
+
+fn frame<W>(ctx: &Context, time: f64, widget: impl Fn() -> W) -> (Rect, Vec<ClippedShape>)
+where
+    W: Widget,
+{
+    let mut rect = Rect::NOTHING;
+    let out = ctx.run(
+        RawInput {
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 160.))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| rect = ui.add(widget()).rect);
+        },
+    );
+    (rect, out.shapes)
+}
+
+#[test]
+fn orbit_starts_on_mount_then_rotates_in_eight_hundred_ms() {
+    let ctx = Context::default();
+    for (i, dir) in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y, Vec2::X]
+        .into_iter()
+        .enumerate()
+    {
+        let (rect, shapes) = frame(&ctx, 5. + i as f64 * 0.2, InfiniteProgressIndicator::new);
+        assert_eq!(rect.size(), Vec2::splat(20.));
+        let dot = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Circle(c) if c.radius == 2. => Some(c),
+                _ => None,
+            })
+            .unwrap();
+        assert!(dot.center.distance(rect.center() + dir * 5.) < 0.001);
+        assert_eq!(dot.fill, Color32::from_gray(0x88));
+    }
+    let (_, shapes) = frame(&ctx, 6., || {
+        InfiniteProgressIndicator::new()
+            .size(40.)
+            .orbiting_dot_size(4.)
+            .stroke_width(3.)
+            .color(Color32::GREEN)
+    });
+    assert!(shapes.iter().any(|s|matches!(&s.shape, Shape::Circle(c) if c.stroke.width==3. && c.stroke.color==Color32::GREEN)));
+}
+
+#[test]
+fn halfway_arc_includes_half_the_minimum_sweep_and_custom_stroke() {
+    let ctx = Context::default();
+    let (r, shapes) = frame(&ctx, 0., || {
+        ProgressIndicator::new(0.5)
+            .circular()
+            .stroke_width(6.)
+            .width(60.)
+    });
+    let arc = shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Path(p) => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(arc.stroke.width, 6.);
+    let expected = r.center() + Vec2::angled(90.05_f32.to_radians()) * 27.;
+    assert!(arc.points.last().unwrap().distance(expected) < 0.001);
+}
+
+#[test]
+fn a_second_indicator_starts_at_zero_while_its_neighbor_keeps_rotating() {
+    let ctx = Context::default();
+    for (time, n) in [(8., 1), (8.2, 2), (8.4, 2)] {
+        let mut centers = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    centers.clear();
+                    for _ in 0..n {
+                        centers.push(ui.add(InfiniteProgressIndicator::new()).rect.center());
+                    }
+                });
+            },
+        );
+        let dots = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Circle(c) if c.radius == 2. => Some(c.center),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(dots.len(), n);
+        for (i, at) in dots.into_iter().enumerate() {
+            let turn = ((time - 8.) / 0.8) as f32 - i as f32 * 0.25;
+            let expected = centers[i] + Vec2::angled(std::f32::consts::TAU * turn) * 5.;
+            assert!(at.distance(expected) < 0.001);
+        }
+    }
+}
+
+#[test]
+fn indeterminate_ring_rotation_and_sweep_have_separate_periods() {
+    let ctx = Context::default();
+    for (elapsed, sweep) in [(0., 30_f32), (0.8, 120.), (1., 97.5), (1.6, 30.)] {
+        let (rect, shapes) = frame(&ctx, 2.25 + elapsed, || {
+            ProgressIndicator::indeterminate().circular()
+        });
+        let arc = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Path(p) => Some(p),
+                _ => None,
+            })
+            .unwrap();
+        let start = elapsed as f32 * std::f32::consts::TAU;
+        let at = |angle| rect.center() + Vec2::angled(angle) * 13.;
+        assert!(arc.points[0].distance(at(start)) < 0.001);
+        assert!(
+            arc.points
+                .last()
+                .unwrap()
+                .distance(at(start + sweep.to_radians()))
+                < 0.001
+        );
+    }
+}
+
+#[test]
+fn linear_clock_resets_and_both_wrapped_segments_keep_three_passes() {
+    let ctx = Context::default();
+    let fg = Color32::from_white_alpha(92);
+    let bar = || {
+        ProgressIndicator::indeterminate()
+            .width(200.)
+            .height(9.)
+            .foreground_color(fg)
+            .squircle_enabled(false)
+    };
+    let spans = |shapes: Vec<ClippedShape>| {
+        shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                Shape::Path(p) if p.fill == fg => {
+                    let r = Rect::from_points(&p.points);
+                    Some((r.left().round() as i32, r.right().round() as i32))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (r, initial) = frame(&ctx, 1., bar);
+    assert_eq!(r.size(), vec2(200., 9.));
+    assert_eq!(spans(initial), vec![(0, 90); 3]);
+    assert_eq!(
+        spans(frame(&ctx, 2., bar).1),
+        [
+            (160, 200),
+            (160, 200),
+            (160, 200),
+            (0, 50),
+            (0, 50),
+            (0, 50)
+        ]
+    );
+    frame(&ctx, 2.1, || ProgressIndicator::new(1.));
+    assert_eq!(spans(frame(&ctx, 2.3, bar).1), vec![(0, 90); 3]);
+    let _ = ctx.run(Default::default(), |_| {});
+    assert_eq!(spans(frame(&ctx, 3., bar).1), vec![(0, 90); 3]);
+}
+
+#[test]
+fn linear_track_uses_the_scheme_container_and_clips_near_the_caps() {
+    let ctx = Context::default();
+    let mut theme = Colors::fixed(false);
+    theme.secondary_container = Color32::RED;
+    theme.secondary_variant = Color32::BLUE;
+    theme.apply(&ctx);
+    let (_, shape) = frame(&ctx, 0., || {
+        ProgressIndicator::new(1.)
+            .width(200.)
+            .foreground_color(Color32::GREEN)
+    });
+    let paths = shape
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Path(p) => Some(p),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        [paths[0].fill, paths[1].fill],
+        [Color32::RED, Color32::GREEN]
+    );
+    assert_eq!(paths[0].points, paths[1].points);
+    let (_, shape) = frame(&ctx, 0.1, || ProgressIndicator::new(0.).width(200.));
+    let mesh = shape
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Vec(parts) => parts.iter().find_map(|p| match p {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .unwrap();
+    assert!(mesh.is_valid() && !mesh.vertices.is_empty());
+    let track = &paths[0].points;
+    for v in &mesh.vertices {
+        for (&a, &b) in track.iter().zip(track.iter().cycle().skip(1)) {
+            assert!((v.pos - a).dot((b - a).rot90()) < 0.001);
+        }
+    }
+}

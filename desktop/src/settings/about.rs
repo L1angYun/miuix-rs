@@ -4,26 +4,23 @@
 
 mod effect;
 mod presets;
+#[cfg(test)]
+mod tests;
 
 use super::{REPOSITORY, Settings, brand, glass_group};
 use egui::{
-    Align, Align2, Color32, CursorIcon, Galley, Key, Modifiers, PointerButton, Pos2, Rect,
-    Response, Sense, Shape, Ui, Vec2, WidgetInfo, WidgetType, emath::TSTransform, pos2, vec2,
+    Align, Color32, CursorIcon, Galley, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense,
+    Shape, Ui, Vec2, WidgetInfo, WidgetType, emath::TSTransform, pos2, vec2,
 };
 use miuix::{
     ArrowPreference, Button, Colors, Dialog, GlassBottomSheet, GlassDropdownPreference,
-    SwitchPreference, Text, typography::TextStyle,
+    GlassTopAppBar, SwitchPreference, Text,
+    typography::{self, TextStyle},
 };
 use std::sync::Arc;
 
 const NAME: &str = "Miuix for Rust";
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-// The host places the back button at the midpoint of its 56 dp header.
-// TopAppBarLayout centers the title within the 52 dp collapsed bar, then
-// adds 4 dp of bottom padding below the group.
-const ACTION_CENTER: f32 = 28.;
-const COLLAPSED_HEIGHT: f32 = 52.;
-const BOTTOM_PADDING: f32 = 4.;
 const TILE: f32 = 88.;
 
 pub(super) struct About {
@@ -31,6 +28,8 @@ pub(super) struct About {
     pub(super) variant: usize,
     pub(super) dynamic: bool,
     pub(super) full: bool,
+    background: Option<Rect>,
+    obstruction: Option<f32>,
     clock: effect::Clock,
 }
 
@@ -41,6 +40,8 @@ impl Default for About {
             variant: 1,
             dynamic: true,
             full: true,
+            background: None,
+            obstruction: None,
             clock: effect::Clock::default(),
         }
     }
@@ -48,8 +49,9 @@ impl Default for About {
 
 struct Header {
     bounds: Rect,
+    background: Rect,
     bar: Rect,
-    bar_center: Pos2,
+    inset: f32,
     logo: Pos2,
     title: Arc<Galley>,
     title_center: Pos2,
@@ -59,7 +61,7 @@ struct Header {
 }
 
 impl Header {
-    fn measure(ui: &Ui, inset: f32, colors: Colors) -> Self {
+    fn measure(ui: &Ui, inset: f32, colors: Colors, background: Option<Rect>) -> Self {
         // Use the scroll host, not the window, for a nested or inset page.
         // The scroll content's own max_rect moves with the list.
         let host = ui
@@ -70,35 +72,49 @@ impl Header {
             .map_or(ui.ctx().available_rect(), |p| p.max_rect);
         let bounds = Rect::from_x_y_ranges(ui.max_rect().x_range(), host.y_range());
         let ppp = ui.pixels_per_point();
+        // BgEffectBackground fills the host behind an overlay rail. Only the
+        // foreground content consumes pageContentPadding. Keep the original
+        // clip for a partially visible page during horizontal navigation.
+        let visible = bounds.shrink(0.5 / ppp);
+        let background = background
+            .filter(|area| area.contains_rect(visible) && ui.clip_rect().contains_rect(visible))
+            .unwrap_or(bounds);
         let dp = |v: f32| (v * ppp).round() / ppp;
+        let inset = dp(inset);
         let mut bar = bounds;
-        let bar_center = pos2(bounds.center().x, bounds.top() + dp(inset + ACTION_CENTER));
-        let collapsed = dp(COLLAPSED_HEIGHT);
-        bar.max.y = bar_center.y + (collapsed * ppp * 0.5).ceil() / ppp + dp(BOTTOM_PADDING);
+        bar.max.y = bar.top() + Settings::about_bar_height(ui, inset);
 
         // Android measures ascent and descent in whole physical pixels.
         // Keep the label's baseline and wrapped line count together, instead
         // of including the extra font padding of the desktop MiSans files.
         let label = |name: &str, style: TextStyle, color: Color32, top: f32| {
-            let line = style.line_height_points();
+            let line = style.line_height_for(ui);
             let baseline = line * 0.5 + style.font_size * 0.365;
             let ascent = (baseline * ppp).ceil() / ppp;
             let descent = ((line - baseline) * ppp).ceil() / ppp;
             let mut job = style.layout_job(ui, name, color, bounds.width().max(1.));
             job.halign = Align::Center;
-            for section in &mut job.sections {
-                section.format.line_height = Some(ascent + descent);
+            let desktop = typography::uses_platform_metrics(ui);
+            if !desktop {
+                for section in &mut job.sections {
+                    section.format.line_height = Some(ascent + descent);
+                }
             }
             let text = ui.painter().layout_job(job);
-            let offset = text
-                .rows
-                .first()
-                .and_then(|row| row.glyphs.first())
-                .map_or(0., |g| ascent - g.pos.y);
+            let offset = if desktop {
+                style.galley_offset(ui, &text).y
+            } else {
+                text.rows
+                    .first()
+                    .and_then(|row| row.glyphs.first())
+                    .map_or(0., |g| ascent - g.pos.y)
+            };
             let center = pos2(bounds.center().x, top + text.size().y * 0.5 + offset);
             (text, center)
         };
-        let logo = bar.center_bottom() + vec2(0., dp(40.) + dp(52.) + dp(TILE) * 0.5);
+        // AboutContent adds both offsets to the same PaddingValues. Compose
+        // rounds the combined padding only once, even at fractional density.
+        let logo = bar.center_bottom() + vec2(0., dp(40. + 52.) + dp(TILE) * 0.5);
         let title_top = logo.y + dp(TILE) * 0.5 + dp(12.);
         let (title, title_center) =
             label(NAME, TextStyle::new(35.).bold(), Color32::WHITE, title_top);
@@ -112,8 +128,9 @@ impl Header {
         let spacer = version_top + version.size().y - bar.bottom() + dp(126.);
         Self {
             bounds,
+            background,
             bar,
-            bar_center,
+            inset,
             logo,
             title_center,
             version_center,
@@ -121,6 +138,13 @@ impl Header {
             version,
             spacer,
         }
+    }
+
+    fn progress(&self, ui: &Ui) -> f32 {
+        // LazyList's visible-item offset and size are both in physical pixels.
+        let ppp = ui.pixels_per_point();
+        let offset = ((self.bounds.top() - ui.cursor().top()) * ppp).round();
+        (offset / (self.spacer * ppp).round().max(1.)).clamp(0., 1.)
     }
 
     fn paint(&self, ui: &Ui, field: &effect::Field, colors: Colors, blur: bool, progress: f32) {
@@ -160,7 +184,7 @@ impl Header {
                         field
                             .ink(
                                 offset + vertex.pos.to_vec2(),
-                                self.bounds,
+                                self.background,
                                 ui.pixels_per_point(),
                                 colors.surface,
                                 1. - progress,
@@ -176,16 +200,55 @@ impl Header {
         draw(self.version.clone(), self.version_center, stage(0.05));
     }
 
-    fn top_bar(&self, ui: &Ui, progress: f32, colors: Colors, blur: bool) {
+    fn top_bar(
+        &self,
+        ui: &mut Ui,
+        progress: f32,
+        colors: Colors,
+        glass: bool,
+        blur: bool,
+        obstruction: Option<f32>,
+    ) {
         let show = progress >= 0.45;
         let alpha = if ui.style().animation_time > 0. {
-            ui.ctx()
-                .animate_bool_with_time(ui.id().with("about.title"), show, 0.2)
+            ui.ctx().animate_bool_with_time_and_easing(
+                ui.id().with("about.title"),
+                show,
+                0.2,
+                miuix::fast_out_slow_in,
+            )
         } else if show {
             1.
         } else {
             0.
         };
+        // AdaptiveTopAppBar uses the glass band's scroll mask immediately.
+        // The classic BlurredBar waits until the spacer has left the viewport.
+        if glass {
+            let mut chrome = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("about.pinned")
+                    .max_rect(self.bar),
+            );
+            let mut bar = GlassTopAppBar::new("About")
+                .top_inset(self.inset)
+                .expandable(false)
+                .is_content_scrolled(progress > 0.)
+                .title_alpha(alpha);
+            if let Some(start) = obstruction {
+                bar = bar.center_obstruction_start(start);
+            }
+            let bar =
+                crate::routes::header::glass_material(&chrome, self.bar, bar, blur, progress > 0.);
+            // PrimaryHeader owns the real button above the scroll view. Its
+            // slot still contributes to alignment beside a collapsed rail.
+            bar.show(
+                &mut chrome,
+                |nav| nav.set_min_width(GlassTopAppBar::BUTTON_SIZE),
+                |_| {},
+            );
+            return;
+        }
         if progress >= 1. {
             if blur {
                 let screen = ui.ctx().screen_rect();
@@ -193,33 +256,64 @@ impl Header {
                     ((self.bar.min - screen.min) / screen.size()).to_pos2(),
                     ((self.bar.max - screen.min) / screen.size()).to_pos2(),
                 );
-                ui.painter().image(
-                    egui::TextureId::User(u64::MAX - 1),
-                    self.bar,
-                    uv,
-                    Color32::WHITE,
-                );
+                ui.painter()
+                    .image(crate::gpu::NAV_BLUR, self.bar, uv, Color32::WHITE);
+                ui.painter()
+                    .rect_filled(self.bar, 0., colors.surface.gamma_multiply(0.8));
             } else {
                 ui.painter().rect_filled(self.bar, 0., colors.surface);
             }
         }
         if alpha > 0. {
-            ui.painter().text(
-                self.bar_center,
-                Align2::CENTER_CENTER,
+            let style = TextStyle::new(20.).medium();
+            // TopAppBarLayout reserves the back button and 12 dp on each
+            // occupied edge. If the capsule leaves <48 dp it hides the title.
+            let leading = 16. + 40. + 12.;
+            let limit = obstruction.map_or(self.bar.width() - 26., |start| start - 12.);
+            if limit - leading < 48. {
+                return;
+            }
+            let mut job = style.layout_job(
+                ui,
                 "About",
-                TextStyle::new(20.).medium().font_id(ui),
                 colors.on_surface.gamma_multiply(alpha),
+                limit - leading,
             );
+            job.wrap.max_rows = 1;
+            let title = ui.painter().layout_job(job);
+            let mut center = self.bar.center_top() + vec2(0., self.inset + 26.);
+            if obstruction.is_some() || center.x - title.size().x * 0.5 < self.bar.left() + leading
+            {
+                center.x = self.bar.left() + leading + title.size().x * 0.5;
+            }
+            let origin = center - title.rect.center().to_vec2() + style.galley_offset(ui, &title);
+            ui.painter().galley(origin, title, colors.on_surface);
         }
     }
 }
 
 impl Settings {
+    /// Supply the usable viewport before applying the glass rail's gutter.
+    /// A regular side panel owns its area and uses the default content bounds.
+    pub(crate) fn set_about_background(&mut self, bounds: Option<Rect>) {
+        self.about_state.background = bounds;
+    }
+
+    pub(crate) fn set_about_chrome(&mut self, obstruction: Option<f32>) {
+        self.about_state.obstruction = obstruction;
+    }
+
+    pub(crate) fn about_bar_height(ui: &Ui, inset: f32) -> f32 {
+        let ppp = ui.pixels_per_point();
+        let dp = |v: f32| (v * ppp).round() / ppp;
+        // Both bar styles use TopAppBarLayout's 52 dp row plus 4 dp below.
+        dp(inset) + dp(52.) + dp(4.)
+    }
+
     pub(super) fn about(&mut self, ui: &mut Ui) -> Option<String> {
         let colors = Colors::of(ui);
-        let header = Header::measure(ui, self.about_inset, colors);
-        let progress = ((header.bounds.top() - ui.cursor().top()) / header.spacer).clamp(0., 1.);
+        let header = Header::measure(ui, self.about_inset, colors, self.about_state.background);
+        let progress = header.progress(ui);
         let state = &mut self.about_state;
         let phase = state.clock.sample(ui, state.dynamic, progress < 1.);
         let field = effect::Field::new(
@@ -227,10 +321,17 @@ impl Settings {
             self.wide,
             colors.dark,
             state.full,
-            header.bounds.size(),
+            header.background.size(),
             phase,
         );
-        field.paint(ui, header.bounds, 1. - progress, colors.surface);
+        // Paint one field before the logo, preferences and sidebar, so the
+        // glass samples the same frame and coordinate space as the title.
+        let clip = ui.clip_rect();
+        if header.background != header.bounds {
+            ui.set_clip_rect(header.background);
+        }
+        field.paint(ui, header.background, 1. - progress, colors.surface);
+        ui.set_clip_rect(clip);
         header.paint(ui, &field, colors, self.blur, progress);
 
         ui.add_space(header.bar.height());
@@ -278,7 +379,14 @@ impl Settings {
                 });
             });
         });
-        header.top_bar(ui, progress, colors, self.blur);
+        header.top_bar(
+            ui,
+            progress,
+            colors,
+            self.glass_top,
+            self.blur,
+            state.obstruction,
+        );
         state.overlays(ui, self.blur, &mut self.license);
         None
     }

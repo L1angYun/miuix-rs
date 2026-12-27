@@ -44,8 +44,17 @@ impl Scene {
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Option<GlassSearchResponse<String>> {
+        self.with_input(raw(events), |_| {})
+    }
+
+    fn with_input(
+        &mut self,
+        input: RawInput,
+        mut before: impl FnMut(&Context),
+    ) -> Option<GlassSearchResponse<String>> {
         let mut result = None;
-        let out = self.ctx.run(raw(events), |ctx| {
+        let out = self.ctx.run(input, |ctx| {
+            before(ctx);
             result = GlassSearchOverlay::new("test").show(
                 ctx,
                 &mut self.open,
@@ -69,6 +78,157 @@ impl Scene {
                 },
             ]);
         }
+    }
+}
+
+fn escape_up() -> Event {
+    let mut up = key(Key::Escape);
+    if let Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    up
+}
+
+#[test]
+fn escape_owned_by_a_popup_or_route_never_dismisses_the_revealed_search() {
+    for popup in [true, false] {
+        let mut s = Scene::new();
+        s.frame(vec![Event::Text("keep".into())]);
+        let menu = Id::new("outer");
+        if popup {
+            Popup::open_id(&s.ctx, menu);
+        }
+        s.with_input(raw(vec![key(Key::Escape)]), |ctx| {
+            if ctx.current_pass_index() == 0 {
+                assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)));
+                Popup::close_id(ctx, menu);
+            }
+        });
+        // Repeats from the already-held key must not arm a newly exposed layer.
+        s.frame(vec![key(Key::Escape)]);
+        s.frame(vec![escape_up()]);
+        assert!(s.open && s.query == "keep");
+        s.frame(vec![key(Key::Escape), escape_up()]);
+        assert!(!s.open && s.query.is_empty());
+    }
+}
+
+#[test]
+fn escape_press_is_cancelled_by_popup_focus_loss_or_an_intercepted_release() {
+    for interrupt in 0..5 {
+        let mut s = Scene::new();
+        s.frame(vec![key(Key::Escape)]);
+        match interrupt {
+            0 => {
+                let popup = Id::new("menu");
+                s.with_input(raw(vec![]), |ctx| Popup::open_id(ctx, popup));
+                Popup::close_id(&s.ctx, popup);
+            }
+            1 => {
+                s.with_input(
+                    RawInput {
+                        focused: false,
+                        ..raw(vec![])
+                    },
+                    |_| {},
+                );
+            }
+            2 => {
+                s.frame(vec![
+                    Event::WindowFocused(false),
+                    Event::WindowFocused(true),
+                ]);
+            }
+            3 => {
+                s.with_input(raw(vec![escape_up()]), |ctx| {
+                    ctx.input_mut(|i| i.events.clear());
+                });
+            }
+            _ => {
+                s.open = false;
+                s.frame(vec![]);
+                s.open = true;
+                s.frame(vec![]);
+            }
+        }
+        s.frame(vec![escape_up()]);
+        assert!(s.open, "interruption {interrupt}");
+    }
+}
+
+#[test]
+fn escape_press_does_not_cross_instances_or_a_missing_frame() {
+    for same_id in [false, true] {
+        let mut s = Scene::new();
+        s.frame(vec![key(Key::Escape)]);
+        if same_id {
+            let _ = s.ctx.run(raw(vec![]), |_| {});
+        }
+        let id = if same_id { "test" } else { "different" };
+        for events in [vec![], vec![], vec![escape_up()]] {
+            let _ = s.ctx.run(raw(events), |ctx| {
+                GlassSearchOverlay::new(id).show(ctx, &mut s.open, &mut s.query, |_, _| ());
+            });
+        }
+        assert!(s.open);
+    }
+}
+
+#[test]
+fn only_the_top_search_can_own_escape_even_when_the_other_search_stays_mounted() {
+    let mut scene = Scene::new();
+    let mut upper = true;
+    let mut query = String::new();
+    let layer = Modal::default_area(GlassSearchOverlay::new("upper").id).layer();
+    let mut draw = |events| {
+        let _ = scene.ctx.run(raw(events), |ctx| {
+            GlassSearchOverlay::new("test").show(ctx, &mut scene.open, &mut scene.query, |_, _| ());
+            GlassSearchOverlay::new("upper").show(ctx, &mut upper, &mut query, |_, _| ());
+        });
+        (scene.open, upper)
+    };
+    draw(vec![]);
+    draw(vec![]);
+    assert_eq!(scene.ctx.memory(|m| m.top_modal_layer()), Some(layer));
+    assert_eq!(draw(vec![key(Key::Escape)]), (true, true));
+    for _ in 0..4 {
+        assert_eq!(draw(vec![key(Key::Escape)]), (true, true));
+    }
+    assert_eq!(draw(vec![escape_up()]), (true, false));
+    draw(vec![]);
+    assert_eq!(draw(vec![escape_up()]), (true, false));
+    assert_eq!(draw(vec![key(Key::Escape), escape_up()]), (false, false));
+}
+
+#[test]
+fn ordered_escape_events_and_system_back_respect_popups() {
+    let mut s = Scene::new();
+    s.frame(vec![escape_up(), key(Key::Escape)]);
+    assert!(s.open);
+    s.frame(vec![escape_up()]);
+    assert!(!s.open);
+    for back in [
+        key(Key::BrowserBack),
+        Event::PointerButton {
+            button: PointerButton::Extra1,
+            pressed: true,
+            pos: pos2(20., 20.),
+            modifiers: Modifiers::NONE,
+        },
+    ] {
+        let mut s = Scene::new();
+        let id = Id::new("menu");
+        s.with_input(raw(vec![back.clone()]), |ctx| Popup::open_id(ctx, id));
+        assert!(s.open);
+        Popup::close_id(&s.ctx, id);
+        let mut release = back.clone();
+        if let Event::Key { pressed, .. } | Event::PointerButton { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        s.frame(vec![release]);
+        assert!(s.open);
+        s.frame(vec![back]);
+        assert!(!s.open);
     }
 }
 
@@ -101,11 +261,7 @@ fn keyboard_and_ime_commit_do_not_accidentally_close_search() {
     assert!(scene.open);
     scene.frame(vec![key(Key::Escape)]);
     assert!(scene.open);
-    let mut release = key(Key::Escape);
-    if let Event::Key { pressed, .. } = &mut release {
-        *pressed = false;
-    }
-    scene.frame(vec![release]);
+    scene.frame(vec![escape_up()]);
     assert!(!scene.open && scene.query.is_empty());
     assert!(scene.frame(vec![]).is_none());
 }

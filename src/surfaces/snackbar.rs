@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use egui::{Align2, Area, Context, Id, Order, Rect, Sense, vec2};
+use egui::{Align2, Area, Context, Id, Order, Rect, Sense, Ui, UiBuilder, vec2};
 
 mod paint;
 use paint::{Layout, Swipe};
@@ -141,6 +141,7 @@ impl Snackbar {
         let mut result = SnackbarResponse::default();
         draw(
             ctx,
+            None,
             screen,
             self.id,
             std::slice::from_mut(self),
@@ -270,6 +271,11 @@ impl SnackbarHostState {
         self.entries.iter().rfind(|b| b.active()).map(|b| b.id)
     }
 
+    /// True when no messages remain, including those animating out.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Dismiss a live message. The next [`Self::show`] yields its result.
     pub fn dismiss(&mut self, id: Id) -> bool {
         self.resolve(id, SnackbarResult::Dismissed)
@@ -294,10 +300,29 @@ impl SnackbarHostState {
     }
 
     /// Place the stack inside a scaffold's available region, in screen points.
+    /// Supply the full region even when it is partially outside the window.
     pub fn show_in(&mut self, ctx: &Context, bounds: Rect) -> Vec<SnackbarEvent> {
+        self.show_in_region(ctx, None, bounds)
+    }
+
+    /// Draw above an individual page's contents on its own layer. The stack
+    /// follows the page's full bounds, inherited clipping and enabled state,
+    /// so it can slide underneath adjacent pages, rails and modal overlays.
+    /// Call after laying out the page. No additional space is allocated.
+    pub fn show_in_ui(&mut self, ui: &mut Ui, bounds: Rect) -> Vec<SnackbarEvent> {
+        self.show_in_region(&ui.ctx().clone(), Some(ui), bounds)
+    }
+
+    fn show_in_region(
+        &mut self,
+        ctx: &Context,
+        parent: Option<&mut Ui>,
+        bounds: Rect,
+    ) -> Vec<SnackbarEvent> {
         let mut events = Vec::new();
         draw(
             ctx,
+            parent,
             bounds,
             self.id,
             &mut self.entries,
@@ -313,6 +338,7 @@ impl SnackbarHostState {
 
 fn draw(
     ctx: &Context,
+    parent: Option<&mut Ui>,
     bounds: Rect,
     id: Id,
     entries: &mut [Snackbar],
@@ -321,7 +347,18 @@ fn draw(
 ) {
     let now = ctx.input(|i| i.time);
     let animate = ctx.style().animation_time > 0.;
-    let bounds = bounds.intersect(ctx.screen_rect());
+    // The clip changes during a page transition. It must not change line
+    // wrapping, the anchors or the threshold for swiping a message away.
+    let screen = ctx.screen_rect();
+    let bounds = if bounds.is_finite() {
+        bounds
+    } else {
+        bounds.intersect(screen)
+    };
+    let clip = parent
+        .as_ref()
+        .map_or(screen, |ui| ui.clip_rect())
+        .intersect(bounds);
     let newest = entries.len().saturating_sub(1);
     let mut next_timeout = f64::INFINITY;
     for bar in entries.iter_mut() {
@@ -352,108 +389,120 @@ fn draw(
         *scroll = 0.;
         return;
     }
-    if !bounds.is_positive() || bounds.height() <= 12. {
+    if !clip.is_positive() || bounds.height() <= 12. {
         return;
     }
     let side = 12_f32.min(bounds.width() * 0.1);
     let width = bounds.width() - 2. * side;
     let bottom = bounds.bottom() - 12.;
-    Area::new(id)
-        .order(Order::Foreground)
-        .pivot(Align2::LEFT_BOTTOM)
-        .fixed_pos(egui::pos2(bounds.left() + side, bottom))
-        .constrain(false)
-        .movable(false)
-        .fade_in(false)
-        .sense(Sense::hover())
-        .show(ctx, |ui| {
-            ui.shrink_clip_rect(bounds);
-            let mut total = 0.;
-            let mut target = 0.;
-            let mut rows = Vec::with_capacity(entries.len());
-            for bar in entries.iter_mut().rev() {
-                let layout = Layout::measure(ui, bar, width);
-                bar.entered.get_or_insert(now);
-                let fraction = bar.height(now, animate);
-                if fraction > 0. && fraction < 1. || (fraction == 0. && bar.exit.is_none()) {
-                    ctx.request_repaint();
-                }
-                total += (layout.height + 8.) * fraction;
-                // A new row starts at zero height. Use the space it is about
-                // to occupy for the first composition, otherwise an entire
-                // off-screen queue would start timing out at the same point.
-                target += (layout.height + 8.) * if bar.active() { 1. } else { fraction };
-                rows.push((layout, fraction, total, target));
+    let mut paint = |ui: &mut Ui| {
+        ui.shrink_clip_rect(clip);
+        let mut total = 0.;
+        let mut target = 0.;
+        let mut rows = Vec::with_capacity(entries.len());
+        for bar in entries.iter_mut().rev() {
+            let layout = Layout::measure(ui, bar, width);
+            bar.entered.get_or_insert(now);
+            let fraction = bar.height(now, animate);
+            if fraction > 0. && fraction < 1. || (fraction == 0. && bar.exit.is_none()) {
+                ctx.request_repaint();
             }
-            let visible = total.min((bottom - bounds.top()).max(0.));
-            ui.set_min_size(vec2(width, visible));
-            let max_scroll = total - visible;
-            if max_scroll > 0. && ui.rect_contains_pointer(ui.min_rect()) {
-                *scroll += ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            total += (layout.height + 8.) * fraction;
+            // A new row starts at zero height. Use the space it is about
+            // to occupy for the first composition, otherwise an entire
+            // off-screen queue would start timing out at the same point.
+            target += (layout.height + 8.) * if bar.active() { 1. } else { fraction };
+            rows.push((layout, fraction, total, target));
+        }
+        let visible = total.min((bottom - bounds.top()).max(0.));
+        ui.set_min_size(vec2(width, visible));
+        let max_scroll = total - visible;
+        let stack = Rect::from_min_size(
+            egui::pos2(bounds.left() + side, bottom - visible),
+            vec2(width, visible),
+        );
+        if max_scroll > 0. && ui.rect_contains_pointer(stack) {
+            *scroll += ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+        }
+        *scroll = scroll.clamp(0., max_scroll);
+        // Paint the newest last. An older exit can still overlap it
+        // while its slot shrinks.
+        let edge = bottom + *scroll;
+        for (index, (bar, (layout, fraction, offset, target))) in
+            entries.iter_mut().zip(rows.into_iter().rev()).enumerate()
+        {
+            if bar.exit.is_some_and(|e| e.swiped) {
+                continue;
             }
-            *scroll = scroll.clamp(0., max_scroll);
-            // Paint the newest last. An older exit can still overlap it
-            // while its slot shrinks.
-            let edge = bottom + *scroll;
-            for (index, (bar, (layout, fraction, offset, target))) in
-                entries.iter_mut().zip(rows.into_iter().rev()).enumerate()
+            // The latest item can change during an exit. Only the item
+            // currently nearest the bottom gets slideOutVertically.
+            let slide = bar.exit.is_none() || index == newest;
+            let y = edge - offset + 8. + if slide { 12. * (1. - fraction) } else { 0. };
+            let slot_y = if fraction == 0. {
+                edge - target + 8.
+            } else {
+                y
+            };
+            if bar.active()
+                && bar.start.is_none()
+                && slot_y < clip.bottom()
+                && slot_y + layout.height > clip.top()
+                && bounds.left() + side < clip.right()
+                && bounds.right() - side > clip.left()
             {
-                if bar.exit.is_some_and(|e| e.swiped) {
-                    continue;
-                }
-                // The latest item can change during an exit. Only the item
-                // currently nearest the bottom gets slideOutVertically.
-                let slide = bar.exit.is_none() || index == newest;
-                let y = edge - offset + 8. + if slide { 12. * (1. - fraction) } else { 0. };
-                let slot_y = if fraction == 0. {
-                    edge - target + 8.
-                } else {
-                    y
-                };
-                if bar.active()
-                    && bar.start.is_none()
-                    && slot_y < bounds.bottom()
-                    && slot_y + layout.height > bounds.top()
-                {
-                    bar.start = Some(now);
-                    if let Some(delay) = bar.duration {
-                        ctx.request_repaint_after(delay);
-                    }
-                }
-                if fraction <= 0. {
-                    continue;
-                }
-                let origin = egui::pos2(bounds.left() + side, y);
-                let rect = Rect::from_min_size(origin, vec2(width, layout.height));
-                if !rect.intersects(bounds) {
-                    continue;
-                }
-                let mut result = SnackbarResponse::default();
-                let swiped = bar.interact(ui, rect, bounds.width(), scroll, max_scroll);
-                if !swiped {
-                    let opacity = bar
-                        .exit
-                        .filter(|_| !slide)
-                        .map_or(1., |e| remaining(now - e.start, 1500.));
-                    let moved = rect.translate(vec2(bar.horizontal_offset(bounds.width()), 0.));
-                    result = layout.paint(ui, bar, moved, opacity);
-                }
-                if swiped || result.action_clicked || result.close_clicked {
-                    let outcome = if result.action_clicked {
-                        SnackbarResult::ActionPerformed
-                    } else {
-                        SnackbarResult::Dismissed
-                    };
-                    bar.finish(now, animate, bounds.width(), swiped);
-                    emit(
-                        SnackbarEvent {
-                            id: bar.id,
-                            result: outcome,
-                        },
-                        result,
-                    );
-                    ctx.request_repaint();
+                bar.start = Some(now);
+                if let Some(delay) = bar.duration {
+                    ctx.request_repaint_after(delay);
                 }
             }
-        });
+            if fraction <= 0. {
+                continue;
+            }
+            let origin = egui::pos2(bounds.left() + side, y);
+            let rect = Rect::from_min_size(origin, vec2(width, layout.height));
+            if !rect.intersects(clip) {
+                continue;
+            }
+            let mut result = SnackbarResponse::default();
+            let swiped = bar.interact(ui, rect, bounds.width(), scroll, max_scroll);
+            if !swiped {
+                let opacity = bar
+                    .exit
+                    .filter(|_| !slide)
+                    .map_or(1., |e| remaining(now - e.start, 1500.));
+                let moved = rect.translate(vec2(bar.horizontal_offset(bounds.width()), 0.));
+                result = layout.paint(ui, bar, moved, opacity);
+            }
+            if swiped || result.action_clicked || result.close_clicked {
+                let outcome = if result.action_clicked {
+                    SnackbarResult::ActionPerformed
+                } else {
+                    SnackbarResult::Dismissed
+                };
+                bar.finish(now, animate, bounds.width(), swiped);
+                emit(
+                    SnackbarEvent {
+                        id: bar.id,
+                        result: outcome,
+                    },
+                    result,
+                );
+                ctx.request_repaint();
+            }
+        }
+    };
+    if let Some(ui) = parent {
+        let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(bounds));
+        paint(&mut child);
+    } else {
+        Area::new(id)
+            .order(Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(bounds.left() + side, bottom))
+            .constrain(false)
+            .movable(false)
+            .fade_in(false)
+            .sense(Sense::hover())
+            .show(ctx, paint);
+    }
 }
