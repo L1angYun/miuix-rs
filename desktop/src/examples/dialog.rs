@@ -1,0 +1,267 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the Apache-2.0 DialogSection.kt and GlassDialogDemo.kt.
+
+use super::group;
+use crate::gpu::{OVERLAY_GLASS, dialog_capture};
+use egui::{Align, Stroke, Ui, Vec2};
+use miuix::{
+    ArrowPreference, Button, Colors, Dialog, GlassDialog, GlassDialogButton, GlassTextField,
+    typography::TextStyles,
+};
+
+#[cfg(test)]
+#[path = "dialog_tests.rs"]
+mod tests;
+
+const WIDE_MESSAGE: &str = "Rotate to landscape to see the effect.";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Standard,
+    Glass,
+    Wide,
+    Centered,
+}
+
+impl Kind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Standard => "Dialog",
+            Self::Glass => "GlassDialog",
+            Self::Wide => "Wide Dialog",
+            Self::Centered => "Centered Dialog",
+        }
+    }
+
+    fn description(self, window: bool) -> &'static str {
+        match self {
+            Self::Standard if window => "Standard dialog in a separate window",
+            Self::Standard => "Standard overlay dialog",
+            Self::Glass => "Dialog with a glass backdrop",
+            Self::Wide => "Two-column layout in landscape",
+            Self::Centered => "Centered layout on any screen size",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DialogPage {
+    // Keep the selected example mounted until its exit animation finishes.
+    active: Option<(Kind, bool)>,
+    pending: Option<(Kind, bool)>,
+    open: bool,
+    nested: bool,
+    text: String,
+}
+
+impl DialogPage {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        for window in [false, true] {
+            group(ui, if window { "Window" } else { "Overlay" }, 0, |ui| {
+                for kind in [Kind::Standard, Kind::Glass, Kind::Wide, Kind::Centered] {
+                    if window && kind == Kind::Glass {
+                        continue;
+                    }
+                    let example = (kind, window);
+                    let row = ArrowPreference::new(kind.title())
+                        .summary(kind.description(window))
+                        .hold_down_state(self.open && self.active == Some(example));
+                    if ui.add(row).clicked() {
+                        // Exiting panels release input before their final frame.
+                        // Reopening the same panel reverses its animation.
+                        if self.active.is_some_and(|active| active != example) {
+                            self.pending = Some(example);
+                            self.open = false;
+                        } else {
+                            self.pending = None;
+                            self.active = Some(example);
+                            self.open = true;
+                        }
+                    }
+                }
+            });
+        }
+        let Some((kind, window)) = self.active else {
+            return;
+        };
+        let finished = if kind == Kind::Glass {
+            glass_dialogs(ui, &mut self.open, &mut self.nested, &mut self.text, true)
+        } else {
+            let screen = ui.ctx().screen_rect();
+            let columns = kind == Kind::Wide && screen.width() > screen.height();
+            let title = if columns { "" } else { kind.title() };
+            let dialog = Dialog::new(title)
+                .id(ui.id().with(("dialog-example", kind, window)))
+                .window(window)
+                .allow_dismiss(true);
+            let dialog = match kind {
+                Kind::Standard => dialog.summary(if window {
+                    "A window-level dialog, no MiuixPopupHost required."
+                } else {
+                    "A dialog component inside MiuixPopupHost."
+                }),
+                Kind::Wide if columns => dialog.max_width(560.),
+                Kind::Wide => dialog.summary(WIDE_MESSAGE),
+                Kind::Centered => dialog.large_screen(true).summary(if window {
+                    "Centered layout on any screen size."
+                } else {
+                    "largeScreen = true forces the centered presentation on any window size."
+                }),
+                Kind::Glass => unreachable!(),
+            };
+            dialog
+                .show_open(ui.ctx(), &mut self.open, |ui| {
+                    if columns {
+                        wide_columns(ui);
+                    } else if kind == Kind::Wide {
+                        wide_actions(ui);
+                    } else {
+                        action_pair(ui, false);
+                    }
+                })
+                .finished
+        };
+        if finished {
+            self.active = self.pending.take();
+            self.open = self.active.is_some();
+            if self.open {
+                ui.ctx()
+                    .request_discard("Present the next dialog after dismissal");
+                if !ui.ctx().will_discard() {
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+}
+
+fn action_pair(ui: &mut Ui, glass: bool) {
+    ui.spacing_mut().item_spacing.x = if glass { 12. } else { 20. };
+    ui.horizontal(|ui| {
+        let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).max(1.);
+        let (cancel, confirm) = if glass {
+            (
+                ui.add(GlassDialogButton::new("Cancel").width(width)),
+                ui.add(GlassDialogButton::new("Confirm").primary().width(width)),
+            )
+        } else {
+            (
+                ui.add(Button::new("Cancel").width(width)),
+                ui.add(Button::new("Confirm").primary().width(width)),
+            )
+        };
+        if cancel.clicked() || confirm.clicked() {
+            ui.close();
+        }
+    });
+}
+
+fn wide_actions(ui: &mut Ui) {
+    ui.spacing_mut().item_spacing.y = 12.;
+    for (i, label) in ["Allow Once", "Always Allow", "Deny"]
+        .into_iter()
+        .enumerate()
+    {
+        let button = Button::new(label).width(ui.available_width());
+        if ui
+            .add(if i == 0 { button.primary() } else { button })
+            .clicked()
+        {
+            ui.close();
+        }
+    }
+}
+
+fn wide_columns(ui: &mut Ui) {
+    const DIVIDER: f32 = 0.75;
+    let styles = TextStyles::default();
+    let colors = Colors::of(ui);
+    ui.spacing_mut().item_spacing.x = 2. * 20. + DIVIDER;
+    ui.columns(2, |columns| {
+        let [left, right] = columns else { return };
+        wide_actions(right);
+        let mut title = styles.title4.layout_job(
+            left,
+            Kind::Wide.title(),
+            colors.on_background,
+            left.available_width(),
+        );
+        let mut summary = styles.body1.layout_job(
+            left,
+            WIDE_MESSAGE,
+            colors.on_surface_secondary,
+            left.available_width(),
+        );
+        title.halign = Align::Center;
+        summary.halign = Align::Center;
+        let title = left.painter().layout_job(title);
+        let summary = left.painter().layout_job(summary);
+        let height = title.size().y + 8. + summary.size().y;
+        left.spacing_mut().item_spacing.y = 0.;
+        left.add_space(((right.min_rect().height() - height) / 2.).max(0.));
+        left.vertical_centered(|ui| {
+            ui.label(title);
+            ui.add_space(8.);
+            ui.label(summary);
+        });
+        let x = (left.max_rect().right() + right.max_rect().left()) / 2.;
+        let range = left.min_rect().union(right.min_rect()).y_range();
+        left.painter()
+            .vline(x, range, Stroke::new(DIVIDER, colors.divider_line));
+    });
+}
+
+/// Shared by the component page and the glass gallery. Each modal captures
+/// its own backdrop before painting its scrim, including the panel below it.
+pub(crate) fn glass_dialogs(
+    ui: &Ui,
+    open: &mut bool,
+    nested: &mut bool,
+    text: &mut String,
+    stroke: bool,
+) -> bool {
+    let dialog = |title| {
+        GlassDialog::new(title)
+            .backdrop_texture(OVERLAY_GLASS)
+            .before_scrim(dialog_capture)
+            .stroke(stroke)
+    };
+    let outer = dialog("Glass Dialog")
+        .id(ui.id().with("glass-dialog"))
+        .summary("Blurred background with the dialog's own three-layer material.")
+        .allow_dismiss(!*nested)
+        .show(ui.ctx(), open, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(12.);
+            ui.add(GlassTextField::new(text).hint("Input something..."));
+            if ui
+                .add(GlassDialogButton::new("Show Another Dialog").width(ui.available_width()))
+                .clicked()
+            {
+                *nested = true;
+            }
+            action_pair(ui, true);
+        });
+    if !*open {
+        *nested = false;
+    }
+    dialog("Another Glass Dialog")
+        .id(ui.id().with("glass-dialog-child"))
+        .summary("Stacked over the first dialog.")
+        .show(ui.ctx(), nested, |ui| {
+            if ui
+                .add(
+                    GlassDialogButton::new("Close")
+                        .primary()
+                        .width(ui.available_width()),
+                )
+                .clicked()
+            {
+                ui.close();
+            }
+        });
+    if outer.finished {
+        text.clear();
+    }
+    outer.finished
+}

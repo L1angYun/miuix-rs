@@ -272,34 +272,59 @@ impl<'a> DropdownMenu<'a> {
             let dialog_id = id.with("dialog");
             let was_open = ctx.data(|d| d.get_temp::<bool>(dialog_id)).unwrap_or(false);
             let mut live = has_items && response.enabled() && (was_open != response.clicked());
-            if live {
-                if self.window {
-                    request_window(ctx);
-                }
-                if !was_open {
-                    focus_start(ctx, id, &rows);
-                }
-                let modal = Dialog::new(self.dialog_title.unwrap_or(self.title))
-                    .id(dialog_id)
-                    .show(ctx, |ui| {
-                        let limit = self
-                            .height
-                            .min((ui.ctx().screen_rect().height() - 172.).max(50.));
-                        activated = ScrollArea::vertical()
-                            .id_salt(dialog_id.with("choices"))
-                            .max_height(limit)
-                            .min_scrolled_height(0.)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| draw_rows(ui, id, &rows, true))
-                            .inner;
-                        ui.add_space(12.);
-                        ui.add(Button::new(cancel).width(ui.available_width()))
+            if live && !was_open {
+                ctx.data_mut(|d| d.insert_temp(dialog_id.with("initial-focus"), true));
+            }
+            let result = Dialog::new(self.dialog_title.unwrap_or(self.title))
+                .id(dialog_id)
+                .window(self.window)
+                .inside_margin(vec2(0., 24.))
+                .scrollable(false)
+                .min_body_height(62. + 48.)
+                .show_open(ctx, &mut live, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    if !ui.is_sizing_pass()
+                        && ui
+                            .data_mut(|d| d.remove_temp::<bool>(dialog_id.with("initial-focus")))
+                            .is_some()
+                    {
+                        focus_start(ctx, id, &rows);
+                    }
+                    // In a very short window the parent scrolls the entire panel.
+                    // Keep one row reachable above the 12 + 50 point footer.
+                    let limit = self.height.min((ui.available_height() - 62.).max(48.));
+                    let list = ScrollArea::vertical()
+                        .id_salt(dialog_id.with("choices"))
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .max_height(limit)
+                        .min_scrolled_height(0.)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| draw_rows(ui, id, &rows, true));
+                    crate::list_popup::paint_thumb(
+                        ui,
+                        &list,
+                        Colors::of(ui).on_surface,
+                        menu_rtl(ui),
+                    );
+                    activated = list.inner;
+                    ui.add_space(12.);
+                    let pressed = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(24, 0))
+                        .show(ui, |ui| {
+                            ui.add(
+                                Button::new(cancel)
+                                    .width(ui.available_width())
+                                    .min_height(50.),
+                            )
                             .clicked()
-                    });
-                if modal.inner || modal.should_close() || self.collapse && activated.is_some() {
-                    live = false;
-                    response.request_focus();
-                }
+                        })
+                        .inner;
+                    if pressed || (self.collapse && activated.is_some()) {
+                        ui.close();
+                    }
+                });
+            if result.dismiss_requested {
+                response.request_focus();
             }
             ctx.data_mut(|d| d.insert_temp(dialog_id, live));
             expanded = live;
@@ -681,7 +706,9 @@ mod tests {
             let row = frame(&ctx, &mut index, dialog, vec![]).response;
             let id = Popup::default_response_id(&row);
             assert!(click(&ctx, &mut index, dialog, row.rect.center()).expanded);
-            for _ in 0..2 {
+            // The compact dialog slides up from below the bottom edge.
+            // Probe a row only after it has reached its final hit rectangle.
+            for _ in 0..if dialog { 36 } else { 2 } {
                 frame(&ctx, &mut index, dialog, vec![]);
             }
             let center = |i: usize| {

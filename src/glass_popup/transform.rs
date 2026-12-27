@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from the Apache-2.0 GlassTransformPopup.kt and GlassMotion.kt.
 
-use super::{GlassPopup, Picture, spring};
+use super::{GlassPopup, MenuOptions, Picture, spring};
 use crate::GlassSurface;
 use egui::{
     Color32, Context, InnerResponse, LayerId, Margin, Rect, Response, Ui,
@@ -141,9 +141,17 @@ impl<'a> GlassTransformPopup<'a> {
         self.options.secondary_back = progress.clamp(0., 1.);
         self
     }
-    pub fn show<R>(mut self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
+    pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
+        self.show_with(MenuOptions::default(), content)
+    }
+
+    pub(crate) fn show_with<R>(
+        mut self,
+        options: MenuOptions<'_>,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<InnerResponse<R>> {
         self.menu.transform = Some(self.options);
-        self.menu.show(content)
+        self.menu.show_with(options, content)
     }
 }
 
@@ -200,10 +208,7 @@ impl TransformMotion {
         self.content = fade(self.start.1, open);
     }
     pub(super) fn collapsed(&self) -> bool {
-        self.size.abs() < 0.0015
-            && self.center.abs() < 0.0015
-            && self.icon <= 0.
-            && self.content <= 0.
+        self.size <= 0.0015 && self.center <= 0.0015
     }
     pub(super) fn settled(&self) -> bool {
         self.size == 1.
@@ -285,13 +290,14 @@ impl Options<'_> {
         layer: LayerId,
         popup: &GlassPopup<'_>,
         motion: &TransformMotion,
+        preview: f32,
     ) {
         let start = self.origin(popup.anchor);
         let end = picture.area;
         if !start.is_positive() || !end.is_positive() {
             return;
         }
-        let progress = 1. - self.back;
+        let progress = 1. - self.back.max(preview).clamp(0., 1.);
         let push = (motion.push * (1. - self.secondary_back)).clamp(0., 1.);
         let size = motion.size * progress;
         let radius = egui::lerp(self.radius..=popup.radius, size);

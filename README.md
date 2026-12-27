@@ -22,7 +22,7 @@ cargo run --release --locked -p miuix-desktop
 
 默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏，窗口宽度达到 1200 个逻辑像素时默认展开。
 
-主题设置支持动态配色，可选择种子色和调色板风格。首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先使用本机 MiSans，未安装时使用系统字体。环境变量 `MIUIX_FONT` 可指定 TTF 或 TTC 文件。仓库不分发字体。
+主题设置支持动态配色，可选择种子色和调色板风格。首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先使用本机 MiSans，未安装时使用系统字体。环境变量 `MIUIX_FONT` 可指定 TTF 或 TTC 文件。仓库不分发字体。[MiSans 对照实验](docs/FONTS.md)分别测量控件、底栏标签和图标区域。
 
 | 示例参数 | 用途 |
 | --- | --- |
@@ -39,6 +39,8 @@ cargo run --release --locked -p miuix-desktop
 | `--snapshot wide.png --wide` | 宽屏布局 |
 | `--bar=docked`、`--bar=original`、`--bar=glass` | 窄屏下使用贴底、原版悬浮、玻璃悬浮导航，可加 `--badges` 显示徽标 |
 | `--route="Navigation test"` | 直接体验连续推入、组件展开、手势返回和长文本布局 |
+| `--route=Dialog` | 体验普通、宽版、居中和玻璃对话框，支持窗口内叠层及独立窗口 |
+| `--dialog-snapshots dialogs` | 采集手机、横屏和宽屏下 72 张[对话框过程图](docs/PORTING.md#对话框) |
 | `--menu-snapshots menus` | 按实际点击顺序保存 34 张明暗主题普通和级联菜单过程图，[离线浏览方法](docs/PORTING.md#复现) |
 | `--transition-snapshots transitions` | 用指针点击和 Escape 返回，保存浅、深色下 32 张导航过程截图 |
 | `--viewport=720x1563@1.75` | 指定 `--snapshot` 或 `--snapshots` 的物理像素尺寸与缩放倍数 |

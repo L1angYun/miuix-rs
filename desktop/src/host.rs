@@ -141,6 +141,7 @@ struct View {
     next: Option<Instant>,
     close_requested: bool,
     closing: bool,
+    probe: smoke::Probe,
     frames: u64,
 }
 
@@ -171,6 +172,7 @@ impl View {
             next: Some(start),
             close_requested: false,
             closing: false,
+            probe: smoke::Probe::new(),
             frames: 0,
         }))
     }
@@ -282,7 +284,9 @@ impl View {
             // actions to the owner after the popup has fully disappeared.
             let caption = custom_caption && !self.window.is_fullscreen()?;
             let maximized = caption && self.window.is_maximized()?;
-            let mut open = true;
+            if probe {
+                self.probe.begin(&mut raw);
+            }
             self.ctx.run(raw, |ctx| {
                 if caption {
                     let _ = crate::caption::show(ctx, &mut self.ui, maximized);
@@ -290,7 +294,7 @@ impl View {
                     self.ui.show(ctx);
                 }
                 if probe {
-                    smoke::popup(ctx, &mut open);
+                    self.probe.show(ctx);
                 }
             })
         } else {
@@ -333,9 +337,12 @@ impl View {
             }
             return Ok(());
         }
-        let probe = smoke && self.frames == 1;
+        // The three counted frames belong to the owner: initial, after the
+        // instant menu, and after the animated dialog. Popup presentations
+        // never advance the owner or trigger early destruction of its peer.
+        let probe = smoke && matches!(self.frames, 1 | 2);
         let was_dialog = self.dialog_active();
-        if probe && was_dialog && !self.escape && self.pending.is_none() {
+        if probe && self.probe.waiting_for_close() && !self.escape && self.pending.is_none() {
             // Wait for the native Close message to become an Escape press.
             return Ok(());
         }
@@ -345,8 +352,8 @@ impl View {
             None => self.output(custom_caption, probe)?,
         };
         let popup = self.dialog.is_some() && dialog::use_surface(&self.ctx, was_dialog, requested);
-        if probe && (self.dialog.is_none() || popup == was_dialog) {
-            return Err("Window popup smoke test did not switch presentation targets".into());
+        if probe && (self.dialog.is_none() || requested != popup) {
+            return Err("Window popup request and native presentation target disagree".into());
         }
         let target = if let Some(d) = self.dialog.as_mut().filter(|_| popup) {
             d.align(&self.window, self.size)?;
@@ -379,17 +386,31 @@ impl View {
         }
         if let Some(d) = &mut self.dialog {
             d.presented(&self.window, popup, smoke)?;
-            if probe && popup {
-                // Exercise real Wry routing without making either window visible.
-                d.window.close()?;
-                return Ok(());
-            }
         }
         if probe {
-            println!(
-                "Tauri native smoke test: {} presented a hidden popup, dismissed it and restored the owner",
-                self.window.label()
-            );
+            let d = self.dialog.as_ref().ok_or("Missing smoke popup window")?;
+            match self.probe.presented(&self.ctx, d.active)? {
+                smoke::Action::Close => {
+                    // Exercise real Wry routing without exposing the window.
+                    d.window.close()?;
+                    return Ok(());
+                }
+                smoke::Action::Animate => {
+                    self.next = Some(Instant::now() + Duration::from_millis(16));
+                    return Ok(());
+                }
+                smoke::Action::Restored => {
+                    let kind = if self.frames == 1 {
+                        "menu"
+                    } else {
+                        "animated dialog"
+                    };
+                    println!(
+                        "Tauri native smoke test: {} dismissed its hidden {kind} and restored the owner",
+                        self.window.label()
+                    );
+                }
+            }
         }
         self.frames += 1;
         if retry {

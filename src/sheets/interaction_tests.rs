@@ -1,0 +1,167 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{Event, PointerButton, Pos2, RawInput, pos2};
+
+struct Scene {
+    ctx: Context,
+    open: bool,
+    body: f32,
+    keyboard: f32,
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Default::default(),
+    }
+}
+
+impl Scene {
+    fn new(body: f32) -> Self {
+        let mut scene = Self {
+            ctx: Context::default(),
+            open: true,
+            body,
+            keyboard: 0.,
+        };
+        scene.ctx.style_mut(|s| s.animation_time = 0.);
+        scene.frame(vec![]);
+        scene.frame(vec![]);
+        scene
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> BottomSheetResponse<()> {
+        let mut result = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 800.))),
+            events,
+            ..Default::default()
+        };
+        let _ = self.ctx.run(input, |ctx| {
+            result = Some(
+                BottomSheet::new("probe")
+                    .outside_margin(vec2(12., 20.))
+                    .window_insets(40., self.keyboard)
+                    .show(ctx, &mut self.open, |ui| ui.add_space(self.body)),
+            );
+        });
+        result.unwrap()
+    }
+
+    fn state(&self) -> State {
+        let key = BottomSheet::new("probe").id.with("motion");
+        self.ctx.data(|d| d.get_temp(key)).unwrap()
+    }
+}
+
+#[test]
+fn keyboard_and_safe_area_bound_height_independently_and_keep_natural_size() {
+    let mut s = Scene::new(1200.);
+    for (keyboard, height) in [(0., 760.), (300., 500.), (10., 760.), (0., 760.)] {
+        s.keyboard = keyboard;
+        s.frame(vec![]);
+        let panel = s.frame(vec![]).rect.unwrap();
+        assert_eq!(panel.size(), vec2(396., height));
+        assert_eq!(panel.bottom(), 800. - keyboard);
+        assert_eq!(s.state().height(), 760.);
+    }
+}
+
+#[test]
+fn first_layout_above_the_keyboard_uses_measured_height_without_caching_it() {
+    let mut s = Scene {
+        ctx: Context::default(),
+        open: true,
+        body: 216.,
+        keyboard: 300.,
+    };
+    s.ctx.style_mut(|style| style.animation_time = 0.);
+    s.frame(vec![]);
+    let height = s.frame(vec![]).rect.unwrap().height();
+    assert_eq!(s.state().natural_height, None);
+    assert_eq!(s.state().height(), height);
+    s.keyboard = 0.;
+    s.frame(vec![]);
+    assert_eq!(s.state().natural_height, Some(height));
+}
+
+#[test]
+fn fling_notifies_once_after_leaving_the_screen() {
+    let mut s = Scene::new(216.);
+    let panel = s.frame(vec![]).rect.unwrap();
+    let start = panel.center_top() + vec2(0., 12.);
+    let end = start + vec2(0., 160.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    s.frame(vec![Event::PointerMoved(end)]);
+    for _ in 0..12 {
+        s.frame(vec![]);
+    }
+    assert_eq!(s.state().y, 160.);
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    let released = s.frame(vec![button(end, false)]);
+    assert!(!released.dismiss_requested && !released.finished && s.open);
+    assert_eq!(s.state().phase, Phase::Fling);
+    for _ in 0..60 {
+        let r = s.frame(vec![]);
+        if r.finished {
+            assert!(r.dismiss_requested && !s.open && r.rect.is_none());
+            let hidden = s.frame(vec![]);
+            assert!(!hidden.dismiss_requested && !hidden.finished);
+            return;
+        }
+        assert!(s.open && !r.dismiss_requested);
+        assert!(r.rect.unwrap().top() < 800.);
+    }
+    panic!("The fling never finished");
+}
+
+#[test]
+fn a_scrim_click_requests_dismissal_before_the_exit_animation() {
+    let mut s = Scene::new(216.);
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    let outside = pos2(20., 20.);
+    s.frame(vec![Event::PointerMoved(outside), button(outside, true)]);
+    let r = s.frame(vec![button(outside, false)]);
+    assert!(r.dismiss_requested && !r.finished && !s.open);
+}
+
+#[test]
+fn upward_body_drag_restores_an_interrupted_sheet_before_scrolling_the_remainder() {
+    let mut s = Scene::new(1200.);
+    let start = pos2(160., 350.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let mut state = s.state();
+    state.phase = Phase::Settling;
+    state.y = 40.;
+    let key = BottomSheet::new("probe").id.with("motion");
+    s.ctx.data_mut(|d| d.insert_temp(key, state));
+    s.frame(vec![Event::PointerMoved(start - vec2(0., 10.))]);
+    assert_eq!(s.state().y, 30.);
+    assert_eq!(s.state().scroll_y, 0.);
+    s.frame(vec![Event::PointerMoved(start - vec2(0., 70.))]);
+    assert_eq!(s.state().y, 0.);
+    assert_eq!(s.state().scroll_y, 30.);
+}
+
+#[test]
+fn first_post_scroll_locks_eligibility_using_a_half_physical_pixel() {
+    let drag = || Drag {
+        last: 0.,
+        body: true,
+        pending: true,
+        can_pull: None,
+    };
+    let mut at_top = drag();
+    assert_eq!(at_top.nested_delta(10., 0., 0.125, 2.), 9.875);
+    assert_eq!(at_top.nested_delta(10., 0., 3., 2.), 7.);
+    let mut in_list = drag();
+    assert_eq!(in_list.nested_delta(10., 0., 0.25, 2.), 0.);
+    assert_eq!(in_list.nested_delta(20., 0., 0., 2.), 0.);
+    let mut upward = drag();
+    assert_eq!(upward.nested_delta(-10., 0., 0., 1.), 0.);
+    assert_eq!(upward.nested_delta(40., 0., 0., 1.), 0.);
+}

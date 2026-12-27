@@ -28,6 +28,7 @@ use std::sync::Arc;
 pub enum FontWeight {
     #[default]
     Normal,
+    Medium,
     Bold,
 }
 
@@ -38,11 +39,18 @@ impl FontWeight {
         FontFamily::Name(
             match self {
                 Self::Normal => "Miuix Text",
+                Self::Medium => "Miuix Medium",
                 Self::Bold => "Miuix Bold",
             }
             .into(),
         )
     }
+}
+
+/// Optional regular face for small controls. The host can tune it separately
+/// from the main text scale, for example with static MiSans weights.
+pub fn control_family() -> FontFamily {
+    FontFamily::Name("Miuix Control".into())
 }
 
 /// A scalable style. Only the paragraph has an explicit line-height override.
@@ -60,6 +68,11 @@ impl TextStyle {
             font_weight: FontWeight::Normal,
             line_height_em: None,
         }
+    }
+
+    pub const fn medium(mut self) -> Self {
+        self.font_weight = FontWeight::Medium;
+        self
     }
 
     pub const fn bold(mut self) -> Self {
@@ -87,6 +100,17 @@ impl TextStyle {
             FontFamily::Proportional
         });
         FontId::new(self.font_size, family)
+    }
+
+    /// Resolve control labels and captions. Explicit weights keep their own face.
+    pub fn control_font_id(self, ui: &Ui) -> FontId {
+        if self.font_weight == FontWeight::Normal {
+            let family = control_family();
+            if ui.fonts(|fonts| fonts.families().contains(&family)) {
+                return FontId::new(self.font_size, family);
+            }
+        }
+        self.font_id(ui)
     }
 
     /// Native Miuix single-line metrics, independent of desktop font padding.
@@ -431,11 +455,50 @@ mod tests {
     }
 
     #[test]
+    fn control_family_is_optional_and_preserves_explicit_weights() {
+        for install_control in [false, true] {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let stack = fonts.families[&FontFamily::Proportional].clone();
+            fonts
+                .families
+                .insert(FontWeight::Normal.family(), stack.clone());
+            fonts
+                .families
+                .insert(FontWeight::Medium.family(), stack.clone());
+            if install_control {
+                fonts.families.insert(control_family(), stack);
+            }
+            ctx.set_fonts(fonts);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let regular = TextStyle::new(17.);
+                    let expected = if install_control {
+                        control_family()
+                    } else {
+                        FontWeight::Normal.family()
+                    };
+                    assert_eq!(regular.control_font_id(ui), FontId::new(17., expected));
+                    assert_eq!(regular.font_id(ui).family, FontWeight::Normal.family());
+                    assert_eq!(
+                        regular.medium().control_font_id(ui).family,
+                        FontWeight::Medium.family()
+                    );
+                    assert_eq!(
+                        regular.bold().control_font_id(ui),
+                        regular.bold().font_id(ui)
+                    );
+                });
+            });
+        }
+    }
+
+    #[test]
     fn registered_faces_preserve_utf8_and_allow_word_wrapping() {
         let ctx = egui::Context::default();
         let mut fonts = egui::FontDefinitions::default();
         let stack = fonts.families[&FontFamily::Proportional].clone();
-        for face in [FontWeight::Normal, FontWeight::Bold] {
+        for face in [FontWeight::Normal, FontWeight::Medium, FontWeight::Bold] {
             fonts.families.insert(face.family(), stack.clone());
         }
         ctx.set_fonts(fonts);

@@ -20,21 +20,25 @@
 //! ```
 
 use crate::{
-    Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassIcon, GlassIconButton, GlassPopup,
-    GlassSurface, glass_popup::dropdown_row,
+    Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassIcon, GlassIconButton,
+    GlassPopupAnchor, GlassSurface, GlassTransformPopup,
+    glass_popup::{MenuOptions, dropdown_row},
+    menus::popup_dismissed,
 };
 use egui::{
     Id, Key, LayerId, Modifiers, Order, Popup, Rect, Response, Shape, Stroke, TextureId, Ui,
-    Widget, WidgetInfo, WidgetType, emath::RectAlign, epaint::ClippedShape, pos2, vec2,
+    Widget, WidgetInfo, WidgetType, emath::RectAlign, epaint::ClippedShape, vec2,
 };
 use std::sync::Arc;
 
 type Index = (usize, usize);
+type ChildClick<'a> = Box<dyn FnOnce((usize, usize, usize)) + 'a>;
 const SUBMENU: &str = "miuix.glass.icon.submenu";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Kind {
     Item,
+    Child(usize),
     Submenu,
     Back,
 }
@@ -56,7 +60,7 @@ struct Cascade {
 }
 
 /// An icon-triggered glass menu. Call [`Self::show`] every frame, including
-/// while closed, so [`GlassPopup`] can finish its dismissal animation.
+/// while closed, so [`GlassTransformPopup`] can finish its dismissal animation.
 ///
 /// Activations retain the original `(group, item)` indices. By default,
 /// selection comes from each [`DropdownItem`]'s `selected` flag.
@@ -71,6 +75,8 @@ pub struct GlassIconDropdownMenu<'a> {
     secondary: Option<GlassSurface>,
     align: RectAlign,
     width: f32,
+    options: MenuOptions<'a>,
+    child_click: Option<ChildClick<'a>>,
 }
 
 impl<'a> GlassIconDropdownMenu<'a> {
@@ -104,7 +110,19 @@ impl<'a> GlassIconDropdownMenu<'a> {
             secondary: None,
             align: RectAlign::BOTTOM_END,
             width: 200.,
+            options: MenuOptions::default(),
+            child_click: None,
         }
+    }
+
+    crate::glass_popup::menu_options!();
+
+    /// Handle an inline `DropdownItem::children` leaf as (group, parent, child).
+    /// Its selection comes from the child flags. The two-index `activated`
+    /// field remains reserved for regular entries and `submenu` group links.
+    pub fn on_child_click(mut self, callback: impl FnOnce((usize, usize, usize)) + 'a) -> Self {
+        self.child_click = Some(Box::new(callback));
+        self
     }
 
     /// Bind an exclusive selection, overriding individual selection flags.
@@ -184,11 +202,21 @@ impl<'a> GlassIconDropdownMenu<'a> {
         })
     }
 
+    fn has_children(&self, index: Index) -> bool {
+        self.child(index).is_some()
+            || self
+                .entries
+                .get(index.0)
+                .and_then(|g| g.items.get(index.1))
+                .is_some_and(|item| !item.children.is_empty())
+    }
+
     fn rows(&self, parent: Option<Index>) -> Vec<Row<'a>> {
         let mut rows = Vec::new();
         let mut inherited = true;
-        let nested = parent.and_then(|index| self.child(index).map(|child| (index, child)));
-        if let Some(((g, i), _)) = nested {
+        let parent = parent.filter(|&index| self.has_children(index));
+        let nested = parent.and_then(|index| self.child(index));
+        if let Some((g, i)) = parent {
             let entry = self.entries[g];
             let item = entry.items[i];
             inherited = entry.enabled && item.enabled;
@@ -197,11 +225,19 @@ impl<'a> GlassIconDropdownMenu<'a> {
                 item: item.enabled(true),
                 kind: Kind::Back,
             });
+            if nested.is_none() {
+                rows.extend(item.children.iter().enumerate().map(|(child, item)| Row {
+                    index: (g, i),
+                    item: item.enabled(inherited && item.enabled),
+                    kind: Kind::Child(child),
+                }));
+                return rows;
+            }
         }
 
         for (g, entry) in self.entries.iter().enumerate() {
             let visible = match nested {
-                Some((_, child)) => g == child,
+                Some(child) => g == child,
                 None => !self.submenus.iter().any(|&(_, child)| child == g),
             };
             if !visible {
@@ -213,7 +249,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
                 if let Some(&selected) = self.selected.as_deref() {
                     item.selected = selected == index;
                 }
-                let kind = if self.child(index).is_some() {
+                let kind = if nested.is_none() && self.has_children(index) {
                     Kind::Submenu
                 } else {
                     Kind::Item
@@ -228,8 +264,13 @@ impl<'a> GlassIconDropdownMenu<'a> {
     /// and item indices, including a click on the current selection.
     pub fn show(self, ui: &mut Ui) -> DropdownResponse {
         let has_items = self.entries.iter().any(|e| !e.items.is_empty());
-        let anchor = ui.add_enabled(has_items, self.button);
-        self.show_at(&anchor)
+        let anchor = GlassPopupAnchor::show(ui, |ui| ui.add_enabled(has_items, self.button));
+        self.show_anchored(&anchor)
+    }
+
+    /// Transfer the captured button drawing to the icon-to-menu transition.
+    pub fn show_anchored(self, anchor: &GlassPopupAnchor) -> DropdownResponse {
+        self.render(&anchor.response, GlassTransformPopup::anchored(anchor))
     }
 
     /// Return to the parent menu and restore focus to the originating row.
@@ -261,33 +302,41 @@ impl<'a> GlassIconDropdownMenu<'a> {
 
     /// Use an already drawn icon button. Call every frame to finish dismissal.
     pub fn show_at(self, trigger: &Response) -> DropdownResponse {
+        self.render(trigger, GlassTransformPopup::new(trigger))
+    }
+
+    fn render(mut self, trigger: &Response, menu: GlassTransformPopup<'_>) -> DropdownResponse {
         let mut response = trigger.clone();
         let ctx = &trigger.ctx;
         let id = Popup::default_response_id(trigger);
         let path_id = id.with(SUBMENU);
         let was_open = Popup::is_id_open(ctx, id);
         let enabled = trigger.enabled() && self.entries.iter().any(|e| !e.items.is_empty());
+        let mut options = std::mem::take(&mut self.options);
         if !enabled {
-            Popup::close_id(ctx, id);
+            options.open = Some(false);
         }
         let mut cascade = ctx
             .data_mut(|data| data.remove_temp::<Option<Cascade>>(path_id))
             .flatten()
-            .filter(|s| was_open && enabled && self.child(s.parent).is_some());
+            .filter(|s| options.open.unwrap_or(was_open) && self.has_children(s.parent));
         let mut restore = ctx.data_mut(|data| data.remove_temp::<Index>(id.with("restore")));
         if cascade.is_some()
-            && ctx.input_mut(|i| {
+            && !trigger.clicked()
+            && (ctx.input_mut(|i| {
                 i.consume_key(Modifiers::NONE, Key::Escape)
+                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
                     || i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-            })
+            }) || popup_dismissed(ctx, id))
         {
+            // Outside and Back dismiss only the secondary. The primary must
+            // neither request dismissal nor finish a spurious exit.
             restore = cascade.take().map(|s| s.parent);
+            options.returned_from_child = true;
         }
 
         let layer = LayerId::new(Order::Foreground, id);
-        let mut anchor = trigger.clone();
         let mut surface = self.surface;
-        let mut align = self.align;
         let mut width = self.width;
         if let Some(state) = &cascade {
             let mut painter = ctx.layer_painter(layer);
@@ -298,41 +347,48 @@ impl<'a> GlassIconDropdownMenu<'a> {
                     .add(item.shape.clone());
             }
             surface = self.secondary.unwrap_or(surface);
-            align = RectAlign::BOTTOM_START;
             width = state.source.width();
-            // Popup uses interact_rect for placement and the trigger's rect
-            // for its closing transform. Keep those two roles independent.
-            let row = state.source;
-            let top = row.top() - 2.;
-            anchor.interact_rect =
-                Rect::from_min_max(pos2(row.left(), top), pos2(row.right(), top));
-            if let Some(transform) = ctx.layer_transform_to_global(anchor.layer_id) {
-                anchor.interact_rect = transform.inverse() * anchor.interact_rect;
-            }
+            options.child_origin = Some(state.source);
         }
 
-        let hit = if enabled || !anchor.clicked() {
-            GlassPopup::new(&anchor)
-                .surface(surface)
-                .width(width)
-                .align(align)
-                .show(|ui| {
-                    let rows = self.rows(cascade.as_ref().map(|s| s.parent));
-                    let hit = panel(ui, id, &rows, restore);
-                    if self.collapses() && hit.is_some_and(|(row, _)| row.kind == Kind::Item) {
+        let item_click = options.item.take();
+        let child_click = self.child_click.take();
+        let collapse = self.collapses();
+        let hit = menu
+            .surface(surface)
+            .width(width)
+            .align(self.align)
+            .show_with(options, |ui| {
+                let rows = self.rows(cascade.as_ref().map(|s| s.parent));
+                let hit = panel(ui, id, &rows, restore);
+                if let Some((row, _)) = hit {
+                    match row.kind {
+                        Kind::Item => {
+                            if let Some(click) = item_click {
+                                click(row.index);
+                            }
+                        }
+                        Kind::Child(i) => {
+                            if let Some(click) = child_click {
+                                click((row.index.0, row.index.1, i));
+                            }
+                        }
+                        Kind::Submenu | Kind::Back => return hit,
+                    }
+                    if collapse {
                         ui.close();
                     }
-                    hit
-                })
-                .and_then(|result| result.inner)
-        } else {
-            None
-        };
+                }
+                hit
+            })
+            .and_then(|result| result.inner);
 
         let mut activated = None;
+        let mut child_activated = false;
         if let Some((row, rect)) = hit {
             match row.kind {
                 Kind::Item => activated = Some(row.index),
+                Kind::Child(_) => child_activated = true,
                 Kind::Submenu => {
                     let primary = ctx.graphics(|graphics| {
                         graphics
@@ -360,18 +416,16 @@ impl<'a> GlassIconDropdownMenu<'a> {
             }
         }
 
-        let mut expanded = Popup::is_id_open(ctx, id);
-        if !expanded
-            && activated.is_none()
-            && !trigger.clicked()
+        let expanded = Popup::is_id_open(ctx, id);
+        if expanded
+            && collapse
+            && (activated.is_some() || child_activated)
             && let Some(state) = cascade.take()
         {
-            // Dismissing a child returns to the parent. A leaf that requests
-            // collapse, or a disabled trigger, dismisses the whole cascade.
-            Popup::open_id(ctx, id);
+            // A controlled owner can ignore dismissal. The selected child
+            // still returns to its primary row.
             ctx.data_mut(|d| d.insert_temp(id.with("restore"), state.parent));
             ctx.request_discard("Dismiss the secondary menu");
-            expanded = true;
         }
         if expanded && let Some(state) = cascade {
             ctx.data_mut(|d| d.insert_temp(path_id, Some(state)));
@@ -379,11 +433,14 @@ impl<'a> GlassIconDropdownMenu<'a> {
         if was_open
             && !expanded
             && enabled
-            && (activated.is_some() || ctx.input(|i| i.key_pressed(Key::Escape)))
+            && (activated.is_some() || child_activated || ctx.input(|i| i.key_pressed(Key::Escape)))
         {
             response.request_focus();
         }
-        if let Some(index) = activated {
+        if child_activated {
+            response.mark_changed();
+            ctx.request_repaint();
+        } else if let Some(index) = activated {
             let changed = match self.selected {
                 Some(selected) => std::mem::replace(selected, index) != index,
                 None => true,
@@ -417,7 +474,7 @@ fn panel<'a>(
     let mut hits = Vec::with_capacity(rows.len());
     let mut result = None;
     for (i, &row) in rows.iter().enumerate() {
-        if i > 0 && rows[i - 1].index.0 != row.index.0 {
+        if i > 0 && (rows[i - 1].kind == Kind::Back || rows[i - 1].index.0 != row.index.0) {
             let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 16.));
             let thickness = 0.5f32.max(1. / ui.pixels_per_point());
             ui.painter().rect_filled(
@@ -430,16 +487,16 @@ fn panel<'a>(
             );
         }
         let mut item = row.item;
-        if row.kind != Kind::Item {
+        if matches!(row.kind, Kind::Submenu | Kind::Back) {
             item.selected = false;
         }
         let hit = ui
-            .push_id((id, row.index, row.kind == Kind::Back), |ui| {
+            .push_id((id, row.index, row.kind), |ui| {
                 ui.add_enabled_ui(item.enabled, |ui| dropdown_row(ui, item, &p))
                     .inner
             })
             .inner;
-        if row.kind != Kind::Item {
+        if matches!(row.kind, Kind::Submenu | Kind::Back) {
             hit.widget_info(|| {
                 let name = if row.kind == Kind::Back {
                     format!("Back from {}", item.text)
@@ -468,7 +525,7 @@ fn panel<'a>(
         if hit.gained_focus() {
             hit.scroll_to_me(None);
         }
-        if hit.clicked() {
+        if hit.enabled() && hit.clicked() {
             result = Some((row, hit.rect));
         }
         hits.push(hit);
@@ -490,7 +547,7 @@ fn panel<'a>(
                 })
                 .find(|&next| hits[next].enabled())
         } else {
-            if rows[i].kind == Kind::Submenu && key(Key::ArrowRight) {
+            if hits[i].enabled() && rows[i].kind == Kind::Submenu && key(Key::ArrowRight) {
                 result = Some((rows[i], hits[i].rect));
             }
             None

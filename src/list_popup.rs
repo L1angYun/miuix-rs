@@ -27,7 +27,7 @@ mod tests;
 
 pub use layout::ListPopupAlign;
 pub(crate) use layout::pivot;
-pub(crate) use motion::Motion;
+pub(crate) use motion::{Motion, fade};
 
 use crate::{
     Colors, Palette,

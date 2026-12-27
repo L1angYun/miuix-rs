@@ -120,7 +120,24 @@ fn fonts(ctx: &Context) {
         if path.ends_with("MiSans-Medium.ttf") {
             fonts
                 .families
+                .insert(FontWeight::Medium.family(), text.clone());
+            fonts
+                .families
                 .insert(FontWeight::Normal.family(), text.clone());
+            // A single explicit font also overrides the control face. Keep
+            // the text scale and navigation captions on the system stack.
+            if std::env::var_os("MIUIX_FONT").is_none()
+                && let Ok(bytes) = std::fs::read(path.with_file_name("MiSans-Regular.ttf"))
+            {
+                fonts
+                    .font_data
+                    .insert("MiSans-Regular".into(), FontData::from_owned(bytes).into());
+                let mut regular = text.clone();
+                regular.insert(0, "MiSans-Regular".into());
+                fonts
+                    .families
+                    .insert(miuix::typography::control_family(), regular);
+            }
         }
         if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Bold.ttf") {
             fonts

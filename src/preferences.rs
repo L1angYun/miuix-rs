@@ -1,7 +1,7 @@
-// Copyright 2025, compose-miuix-ui contributors
+// Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from the Apache-2.0 SwitchPreference, CheckboxPreference,
-// RadioButtonPreference, SliderPreference and ArrowPreference Kotlin sources.
+// RadioButtonPreference, SliderPreference, ArrowPreference and StartActionSlot.
 
 //! Settings rows for [`crate::Card`]. Use `ui.add_enabled(false, row)` to disable
 //! both the label and the embedded control.
@@ -24,22 +24,56 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Frame, InnerResponse, Layout, Margin, Rect,
-    Response, Sense, Shape, Stroke, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType,
+    Color32, FontId, Frame, InnerResponse, Margin, Rect, Response, Sense, Ui, Vec2, Widget,
+    WidgetInfo, WidgetType,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
 
 use crate::{
-    Checkbox, Palette, Preference, RadioButton, RangeSlider, Slider, Switch, Symbol,
-    geometry::{fill_squircle, squircle_points},
-    motion::spring,
+    Checkbox, Palette, Preference, RangeSlider, Slider, Switch, Symbol, controls::paint_check,
+    surfaces::PreferenceAction,
 };
+
+// Each convenience widget forwards the same header options to BasicComponent.
+macro_rules! row_options {
+    () => {
+        pub fn summary(mut self, summary: &'a str) -> Self {
+            self.row = self.row.summary(summary);
+            self
+        }
+
+        /// Leading content is measured once before allocating space for the text.
+        pub fn start_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+            self.row = self.row.start_action(content);
+            self
+        }
+
+        /// Additional controls before the trailing indicator or arrow.
+        pub fn end_actions(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+            self.end = Some(Box::new(content));
+            self
+        }
+
+        /// Full-width content under the labels and above any slider track.
+        pub fn bottom_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+            self.row = self.row.bottom_action(content);
+            self
+        }
+
+        /// Keep the press indication visible without generating a click.
+        pub fn hold_down_state(mut self, held: bool) -> Self {
+            self.row = self.row.hold_down_state(held);
+            self
+        }
+    };
+}
 
 /// A whole-row toggle with a draggable switch at the end.
 #[must_use = "add the switch preference with ui.add(...)"]
 pub struct SwitchPreference<'a> {
     row: Preference<'a>,
+    end: Option<PreferenceAction<'a>>,
     checked: &'a mut bool,
     reverse: bool,
 }
@@ -48,15 +82,13 @@ impl<'a> SwitchPreference<'a> {
     pub fn new(title: &'a str, checked: &'a mut bool) -> Self {
         Self {
             row: Preference::new(title).clickable(),
+            end: None,
             checked,
             reverse: false,
         }
     }
 
-    pub fn summary(mut self, summary: &'a str) -> Self {
-        self.row = self.row.summary(summary);
-        self
-    }
+    row_options!();
 
     /// Put the checked thumb on the left.
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
@@ -67,10 +99,25 @@ impl<'a> SwitchPreference<'a> {
 
 impl Widget for SwitchPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        let title = self.row.title;
         let row = self.row.show(ui, |ui| {
-            ui.add(Switch::new(&mut *self.checked).reverse_direction(self.reverse))
+            ui.spacing_mut().item_spacing.x = 8.;
+            let control = ui.add(Switch::new(&mut *self.checked).reverse_direction(self.reverse));
+            if let Some(end) = self.end {
+                end(ui);
+            }
+            control
         });
-        toggle_response(row, self.checked)
+        let response = toggle_response(row, self.checked);
+        response.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::Checkbox,
+                response.enabled(),
+                *self.checked,
+                title,
+            )
+        });
+        response
     }
 }
 
@@ -97,149 +144,108 @@ pub enum ChoiceLocation {
 pub use ChoiceLocation as CheckboxLocation;
 pub use ChoiceLocation as RadioButtonLocation;
 
-struct ChoiceRow<'a> {
-    title: &'a str,
-    summary: Option<&'a str>,
+// StartActionSlot.kt reserves five points after a nonempty action only.
+// The outer Preference supplies a separate eight-point gap before the label.
+fn choice_row(
+    mut row: Preference<'_>,
+    ui: &mut Ui,
     location: ChoiceLocation,
-}
-
-impl<'a> ChoiceRow<'a> {
-    fn new(title: &'a str) -> Self {
-        Self {
-            title,
-            summary: None,
-            location: ChoiceLocation::Start,
+    end: Option<PreferenceAction<'_>>,
+    control: impl FnOnce(&mut Ui) -> Response,
+) -> InnerResponse<Response> {
+    let start = row.start.take();
+    let leading = |ui: &mut Ui| {
+        if let Some(start) = start {
+            // A zero-width widget after the checkbox must not consume the
+            // next cursor's spacing. Measure it in its own loose constraints.
+            let mut action = ui.new_child(egui::UiBuilder::new());
+            start(&mut action);
+            if action.min_size().x > 0. {
+                ui.expand_to_include_x(action.min_rect().right());
+            }
         }
-    }
-
-    // Preference has a trailing slot only. The selectable rows need matching
-    // start and end slots and a selected radio row also tints both text lines.
-    fn show(self, ui: &mut Ui, accent: bool, control: impl Widget) -> InnerResponse<Response> {
-        let p = Palette::of(ui);
-        let height = if self.summary.is_some() { 76. } else { 56. };
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-        let mut bounds = rect.shrink2(vec2(16.0_f32.min(rect.width() * 0.2), 0.));
-        let slot_center = match self.location {
-            ChoiceLocation::Start => {
-                let center = bounds.left_center() + vec2(13., 0.);
-                bounds.min.x += 31.;
-                center
+        if ui.min_size().x > 0. {
+            ui.expand_to_include_x((ui.min_rect().right() + 5.).min(ui.max_rect().right()));
+        }
+    };
+    let trailing = |ui: &mut Ui| {
+        if let Some(end) = end {
+            if location == ChoiceLocation::Start {
+                ui.add_space(8.);
             }
-            ChoiceLocation::End => {
-                let center = bounds.right_center() - vec2(13., 0.);
-                bounds.max.x -= 34.;
-                center
-            }
-        };
-        if ui.is_rect_visible(rect) {
-            let target = if !response.enabled() {
-                0.
-            } else if response.is_pointer_button_down_on() {
-                0.14
-            } else if response.hovered() || response.has_focus() {
-                0.08
-            } else {
-                0.
+            end(ui);
+        }
+    };
+    match location {
+        ChoiceLocation::Start => {
+            let mut indicator = None;
+            let before = |ui: &mut Ui| {
+                ui.spacing_mut().item_spacing.x = 5.;
+                indicator = Some(control(ui));
+                leading(ui);
             };
-            let alpha = (255. * spring(ui, response.id.with("feedback"), target)).round() as u8;
-            if alpha > 0 {
-                let tint = if p.dark {
-                    Color32::from_white_alpha(alpha)
-                } else {
-                    Color32::from_black_alpha(alpha)
-                };
-                fill_squircle(ui.painter(), rect, 16., tint);
-            }
-            if response.has_focus() && response.enabled() {
-                ui.painter().add(Shape::closed_line(
-                    squircle_points(rect.shrink(4.), 12.),
-                    Stroke::new(1.5_f32, p.primary),
-                ));
-            }
-            let color = |normal| {
-                if !response.enabled() {
-                    p.disabled_text
-                } else if accent {
-                    p.primary
-                } else {
-                    normal
-                }
-            };
-            let mut title = bounds;
-            let mut elided = false;
-            if let Some(summary) = self.summary {
-                let mut subtitle = bounds;
-                subtitle.min.y = rect.center().y + 2.;
-                subtitle.max.y = subtitle.min.y + 20.;
-                title.max.y = subtitle.top();
-                title.min.y = title.max.y - 24.;
-                elided = text_line(ui, subtitle, summary, 14., color(p.foreground_variant));
-            }
-            if text_line(ui, title, self.title, 17., color(p.on_surface)) || elided {
-                response = response.on_hover_ui(|ui| {
-                    ui.label(self.title);
-                    if let Some(summary) = self.summary {
-                        ui.label(summary);
-                    }
-                });
+            let result = row.show_slots(ui, Some(before), trailing);
+            InnerResponse {
+                response: result.response,
+                inner: indicator.expect("a leading action is always measured"),
             }
         }
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .max_rect(Rect::from_center_size(slot_center, Vec2::splat(26.)))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        child.shrink_clip_rect(rect);
-        let inner = child.add(control);
-        InnerResponse {
-            response: response.on_hover_cursor(CursorIcon::PointingHand),
-            inner,
-        }
+        ChoiceLocation::End => row.show_slots(ui, Some(leading), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            let indicator = control(ui);
+            trailing(ui);
+            indicator
+        }),
     }
 }
 
-fn text_line(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32) -> bool {
-    if rect.width() <= 0. {
-        return true;
-    }
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
-    job.wrap = TextWrapping::truncate_at_width(rect.width());
-    let line = ui.painter().layout_job(job);
-    let elided = line.elided;
-    let origin = Align2::LEFT_CENTER
-        .align_size_within_rect(line.size(), rect)
-        .min;
-    ui.painter()
-        .with_clip_rect(rect)
-        .galley(origin, line, color);
-    elided
+// A passive indicator is still painted with the row's enabled colors. It has no
+// click or keyboard target of its own, so the enclosing radio row owns input.
+fn indicator(ui: &mut Ui, checked: bool, mixed: bool, radio: bool) -> Response {
+    let (_, response) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
+    paint_check(ui, &response, checked || mixed, mixed, radio);
+    response
+}
+
+enum Checked<'a> {
+    Bound(&'a mut bool),
+    ReadOnly(bool),
 }
 
 /// A toggle with a circular checkbox. The default location is the start of the row.
 #[must_use = "add the checkbox preference with ui.add(...)"]
 pub struct CheckboxPreference<'a> {
-    row: ChoiceRow<'a>,
-    checked: &'a mut bool,
+    row: Preference<'a>,
+    end: Option<PreferenceAction<'a>>,
+    location: CheckboxLocation,
+    checked: Checked<'a>,
     mixed: bool,
 }
 
 impl<'a> CheckboxPreference<'a> {
     pub fn new(title: &'a str, checked: &'a mut bool) -> Self {
+        Self::build(title, Checked::Bound(checked))
+    }
+
+    /// Display an enabled checkbox without installing a toggle action.
+    pub fn read_only(title: &'a str, checked: bool) -> Self {
+        Self::build(title, Checked::ReadOnly(checked))
+    }
+
+    fn build(title: &'a str, checked: Checked<'a>) -> Self {
         Self {
-            row: ChoiceRow::new(title),
+            row: Preference::new(title).interactive(matches!(checked, Checked::Bound(_))),
+            end: None,
+            location: ChoiceLocation::Start,
             checked,
             mixed: false,
         }
     }
 
-    pub fn summary(mut self, summary: &'a str) -> Self {
-        self.row.summary = Some(summary);
-        self
-    }
+    row_options!();
 
     pub fn location(mut self, location: CheckboxLocation) -> Self {
-        self.row.location = location;
+        self.location = location;
         self
     }
 
@@ -253,19 +259,23 @@ impl<'a> CheckboxPreference<'a> {
 impl Widget for CheckboxPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
-        let row = self.row.show(
-            ui,
-            false,
-            Checkbox::new(&mut *self.checked).indeterminate(self.mixed),
-        );
-        let response = toggle_response(row, self.checked);
+        let (response, checked) = match self.checked {
+            Checked::Bound(checked) => {
+                let result = choice_row(self.row, ui, self.location, self.end, |ui| {
+                    ui.add(Checkbox::new(&mut *checked).indeterminate(self.mixed))
+                });
+                (toggle_response(result, checked), *checked)
+            }
+            Checked::ReadOnly(checked) => {
+                let result = choice_row(self.row, ui, self.location, self.end, |ui| {
+                    indicator(ui, checked, self.mixed, false)
+                });
+                (result.response, checked)
+            }
+        };
         response.widget_info(|| {
-            let mut info = WidgetInfo::selected(
-                WidgetType::Checkbox,
-                response.enabled(),
-                *self.checked,
-                title,
-            );
+            let mut info =
+                WidgetInfo::selected(WidgetType::Checkbox, response.enabled(), checked, title);
             if self.mixed && !response.changed() {
                 info.selected = None;
             }
@@ -276,28 +286,37 @@ impl Widget for CheckboxPreference<'_> {
 }
 
 /// A choice whose title and summary use the primary color when selected.
-/// As with [`RadioButton`], update the caller's selection on `clicked()`.
+/// As with [`crate::RadioButton`], update the caller's selection on `clicked()`.
 #[must_use = "add the radio preference with ui.add(...)"]
 pub struct RadioButtonPreference<'a> {
-    row: ChoiceRow<'a>,
+    row: Preference<'a>,
+    end: Option<PreferenceAction<'a>>,
+    location: RadioButtonLocation,
     selected: bool,
 }
 
 impl<'a> RadioButtonPreference<'a> {
     pub fn new(title: &'a str, selected: bool) -> Self {
+        let mut row = Preference::new(title).clickable();
+        row.accent = selected;
         Self {
-            row: ChoiceRow::new(title),
+            row,
+            end: None,
+            location: ChoiceLocation::Start,
             selected,
         }
     }
 
-    pub fn summary(mut self, summary: &'a str) -> Self {
-        self.row.summary = Some(summary);
+    row_options!();
+
+    /// An unclickable row keeps the current selection's colors.
+    pub fn clickable(mut self, clickable: bool) -> Self {
+        self.row = self.row.interactive(clickable);
         self
     }
 
     pub fn location(mut self, location: RadioButtonLocation) -> Self {
-        self.row.location = location;
+        self.location = location;
         self
     }
 }
@@ -305,10 +324,10 @@ impl<'a> RadioButtonPreference<'a> {
 impl Widget for RadioButtonPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
-        let row = self
-            .row
-            .show(ui, self.selected, RadioButton::new(self.selected));
-        let response = row.response | row.inner;
+        let result = choice_row(self.row, ui, self.location, self.end, |ui| {
+            indicator(ui, self.selected, false, true)
+        });
+        let response = result.response;
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::RadioButton,
@@ -362,6 +381,7 @@ fn end_actions(ui: &mut Ui, value: Option<&str>, arrow: bool) {
 #[must_use = "add the arrow preference with ui.add(...)"]
 pub struct ArrowPreference<'a> {
     row: Preference<'a>,
+    end: Option<PreferenceAction<'a>>,
     value: Option<&'a str>,
 }
 
@@ -369,12 +389,16 @@ impl<'a> ArrowPreference<'a> {
     pub fn new(title: &'a str) -> Self {
         Self {
             row: Preference::new(title).clickable(),
+            end: None,
             value: None,
         }
     }
 
-    pub fn summary(mut self, summary: &'a str) -> Self {
-        self.row = self.row.summary(summary);
+    row_options!();
+
+    /// Keep the chevron and enabled colors but allow a passive row.
+    pub fn clickable(mut self, clickable: bool) -> Self {
+        self.row = self.row.interactive(clickable);
         self
     }
 
@@ -388,6 +412,9 @@ impl<'a> ArrowPreference<'a> {
     pub fn show<R>(self, ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         self.row.show(ui, |ui| {
             end_actions(ui, self.value, true);
+            if let Some(end) = self.end {
+                end(ui);
+            }
             actions(ui)
         })
     }
@@ -403,6 +430,7 @@ impl Widget for ArrowPreference<'_> {
 #[must_use = "add the slider preference with ui.add(...)"]
 pub struct SliderSetting<'a, S> {
     row: Preference<'a>,
+    end: Option<PreferenceAction<'a>>,
     slider: S,
     value: Option<&'a str>,
     clickable: bool,
@@ -437,6 +465,7 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
     pub fn new(title: &'a str, value: &'a mut f32, range: RangeInclusive<f32>) -> Self {
         Self {
             row: Preference::new(title),
+            end: None,
             slider: Slider::new(value, range),
             value: None,
             clickable: false,
@@ -463,6 +492,7 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     pub fn new(title: &'a str, value: &'a mut [f32; 2], range: RangeInclusive<f32>) -> Self {
         Self {
             row: Preference::new(title),
+            end: None,
             slider: RangeSlider::new(value, range),
             value: None,
             clickable: false,
@@ -481,10 +511,7 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     }
 }
 impl<'a, S: Widget> SliderSetting<'a, S> {
-    pub fn summary(mut self, summary: &'a str) -> Self {
-        self.row = self.row.summary(summary);
-        self
-    }
+    row_options!();
 
     pub fn value_text(mut self, value: &'a str) -> Self {
         self.value = Some(value);
@@ -503,9 +530,13 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
     pub fn show(self, ui: &mut Ui) -> InnerResponse<Response> {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            let header = self
-                .row
-                .show(ui, |ui| end_actions(ui, self.value, self.clickable));
+            let header = self.row.show(ui, |ui| {
+                end_actions(ui, None, self.clickable);
+                if let Some(end) = self.end {
+                    end(ui);
+                }
+                end_actions(ui, self.value, false);
+            });
             let side = ((ui.available_width() - 29.) * 0.5).clamp(0., 16.) as i8;
             let slider = Frame::NONE
                 .inner_margin(Margin {
@@ -532,6 +563,9 @@ impl<S: Widget> Widget for SliderSetting<'_, S> {
         row.inner | row.response
     }
 }
+
+#[cfg(test)]
+mod interaction_tests;
 
 #[cfg(test)]
 mod range_tests {

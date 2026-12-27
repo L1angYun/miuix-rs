@@ -252,7 +252,7 @@ fn basic_row(ui: &mut Ui, enabled: bool) {
     } else {
         Color32::from_black_alpha(102)
     });
-    let font = FontId::proportional;
+    let font = |size| miuix::typography::TextStyle::new(size).control_font_id(ui);
     let start = painter.text(
         rect.left_center(),
         Align2::LEFT_CENTER,
@@ -282,7 +282,7 @@ fn basic_row(ui: &mut Ui, enabled: bool) {
         origin - vec2(0.0, 8.5),
         Align2::LEFT_CENTER,
         "Title",
-        font(17.0),
+        miuix::typography::TextStyle::new(17.).medium().font_id(ui),
         color(p.on_surface),
     );
     painter.text(

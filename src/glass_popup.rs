@@ -31,10 +31,70 @@ use std::{f32::consts::TAU, sync::Arc};
 mod back;
 pub use back::*;
 mod dropdown;
+#[cfg(test)]
+mod lifecycle_tests;
 mod transform;
 pub use dropdown::GlassDropdownPopup;
 pub(crate) use dropdown::row as dropdown_row;
 pub use transform::{GlassPopupAnchor, GlassPopupFilter, GlassTransformPopup};
+
+type ItemClick<'a> = Box<dyn FnOnce((usize, usize)) + 'a>;
+
+/// Only the current frame owns callbacks. The stored animation never captures
+/// application state or an earlier frame's completion handler.
+#[derive(Default)]
+pub(crate) struct MenuOptions<'a> {
+    pub open: Option<bool>,
+    pub item: Option<ItemClick<'a>>,
+    pub request: Option<Box<dyn FnOnce() + 'a>>,
+    pub finished: Option<Box<dyn FnOnce() + 'a>>,
+    pub back: f32,
+    pub returned_from_child: bool,
+    pub child_origin: Option<Rect>,
+}
+
+// Keep the same controlled and automatic menu contract on all three builders.
+macro_rules! menu_options {
+    () => {
+        /// Let the caller own visibility. Ignoring a dismissal request keeps
+        /// the menu interactive. Without this option the trigger toggles it.
+        pub fn open(mut self, open: bool) -> Self {
+            self.options.open = Some(open);
+            self
+        }
+
+        /// Called before dismissal with the original (group, item) indices,
+        /// including when the current selection is activated again.
+        pub fn on_item_click(mut self, callback: impl FnOnce((usize, usize)) + 'a) -> Self {
+            self.options.item = Some(Box::new(callback));
+            self
+        }
+
+        /// Called for an outside click, Back or a collapsing selection.
+        /// Setting `open(false)` programmatically does not request dismissal.
+        pub fn on_dismiss_request(mut self, callback: impl FnOnce() + 'a) -> Self {
+            self.options.request = Some(Box::new(callback));
+            self
+        }
+
+        /// Invoked once after an opened menu finishes closing. Keep calling
+        /// the builder through exit. Reopening cancels pending completion.
+        pub fn on_dismiss_finished(mut self, callback: impl FnOnce() + 'a) -> Self {
+            self.options.finished = Some(Box::new(callback));
+            self
+        }
+
+        /// Preview predictive back without changing visibility. Reset to zero
+        /// to cancel, or close the menu to commit from its current fraction.
+        pub fn back_progress(mut self, progress: f32) -> Self {
+            if progress.is_finite() {
+                self.options.back = progress.clamp(0., 1.);
+            }
+            self
+        }
+    };
+}
+pub(crate) use menu_options;
 
 #[derive(Clone)]
 struct Picture {
@@ -57,13 +117,32 @@ struct Reveal {
     changed: f64,
     transform: Option<transform::TransformMotion>,
     open: bool,
+    has_opened: bool,
+    request_frame: Option<u64>,
+    restore_focus: bool,
+    back: GlassPopupBackProgress,
+}
+
+// A callback can change the caller-owned visibility after it was sampled.
+// If egui has already used this frame's passes, wake the otherwise idle host.
+fn refresh_visibility(ctx: &Context) {
+    ctx.request_discard("Read the caller's updated glass menu visibility");
+    if !ctx.will_discard() {
+        ctx.request_repaint();
+    }
 }
 
 impl Reveal {
     // Solve the response 0.33, damping 0.82 spring analytically. A reversal
     // inherits the current velocity. Opacity uses its own linear clock.
     fn update(&mut self, now: f64, open: bool, animate: bool) {
-        let dt = (now - self.last.replace(now).unwrap_or(now)).clamp(0., 1.) as f32;
+        let mut dt = (now - self.last.replace(now).unwrap_or(now)).clamp(0., 1.) as f32;
+        self.has_opened |= open;
+        if self.open != open {
+            // Idle time before a toggle does not belong to the new target.
+            dt = 0.;
+        }
+        self.back.advance(dt);
         if let Some(motion) = &mut self.transform {
             motion.advance(now, dt, self.open != open, open, animate);
             self.open = open;
@@ -94,6 +173,18 @@ impl Reveal {
         };
         let t = ((now - self.changed) as f32 / duration).clamp(0., 1.);
         self.alpha = egui::lerp(self.from..=goal, t);
+    }
+
+    fn collapsed(&self) -> bool {
+        if self.dropdown {
+            // GlassDropdownPopup's lifetime is tied to raw arc bounds,
+            // independent of the position, opacity and predictive back.
+            self.progress <= 0.0001
+        } else {
+            self.transform
+                .as_ref()
+                .map_or(self.alpha <= 0., |m| m.collapsed())
+        }
     }
 }
 
@@ -145,13 +236,14 @@ fn direction_frame(anchor: Rect, area: Rect, align: Align, t: f32) -> Rect {
 impl Picture {
     fn paint(&self, ctx: &Context, layer: LayerId, popup: &GlassPopup<'_>, motion: &Reveal) {
         if let (Some(options), Some(m)) = (&popup.transform, &motion.transform) {
-            options.paint(self, ctx, layer, popup, m);
+            options.paint(self, ctx, layer, popup, m, motion.back.progress());
             return;
         }
-        if motion.alpha <= 0. {
+        let alpha = motion.back.popup_fraction(motion.alpha);
+        if alpha <= 0. {
             return;
         }
-        let t = motion.progress.max(0.);
+        let t = motion.back.popup_fraction(motion.progress).max(0.);
         let rect = if popup.dropdown {
             if motion.open && t <= 0.1 {
                 return;
@@ -161,13 +253,13 @@ impl Picture {
                 self.area,
                 popup.align.child.x() == Align::Min,
                 t,
-                motion.position,
+                motion.back.popup_fraction(motion.position),
             )
         } else {
             direction_frame(popup.anchor.rect, self.area, popup.align.child.x(), t)
         };
         let mut paint = ctx.layer_painter(layer);
-        paint.set_opacity(motion.alpha);
+        paint.set_opacity(alpha);
         let glass = popup
             .surface
             .corner_radius(egui::lerp(4.0..=popup.radius, t));
@@ -250,6 +342,14 @@ impl<'a> GlassPopup<'a> {
     /// Call `ui.close()` in a row to dismiss. During exit we retain the
     /// clipped drawing and skip the content closure, including scrollbars.
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
+        self.show_with(MenuOptions::default(), content)
+    }
+
+    pub(crate) fn show_with<R>(
+        self,
+        mut options: MenuOptions<'_>,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<InnerResponse<R>> {
         let ctx = &self.anchor.ctx;
         let id = Popup::default_response_id(self.anchor);
         let layer = LayerId::new(Order::Foreground, id);
@@ -258,21 +358,47 @@ impl<'a> GlassPopup<'a> {
             .data_mut(|d| d.remove_temp::<Reveal>(memory))
             .unwrap_or_default();
         let stacked = self.transform.as_ref().is_some_and(|t| t.stacked);
-        if stacked && Popup::is_id_open(ctx, id) {
+        let was_open = Popup::is_id_open(ctx, id);
+        let interactive =
+            options.open.unwrap_or(was_open) && !stacked && !options.returned_from_child;
+        let back = interactive
+            && ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)
+            });
+        let dismiss = back
+            || (interactive && was_open && (self.anchor.clicked() || popup_dismissed(ctx, id)));
+        if let Some(open) = options.open {
+            if open {
+                Popup::open_id(ctx, id);
+            } else {
+                Popup::close_id(ctx, id);
+            }
+        } else if stacked && was_open {
             // Only the secondary layer owns dismissal and input targets.
             Popup::open_id(ctx, id);
-        } else if self.anchor.clicked() {
-            Popup::toggle_id(ctx, id);
-        } else if Popup::is_id_open(ctx, id) && popup_dismissed(ctx, id) {
+        } else if dismiss {
             Popup::close_id(ctx, id);
+        } else if self.anchor.clicked() && !was_open {
+            Popup::open_id(ctx, id);
         }
         let open = Popup::is_id_open(ctx, id);
-        if !open && state.picture.is_none() {
+        if !open && !state.has_opened {
             return None;
         }
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
         state.dropdown = self.dropdown;
+        state.back.sync(open, true, open, true);
+        if open && options.back > 0. {
+            state.back.start(options.back);
+        } else if open && animate {
+            let response = if self.dropdown { 0.35 } else { 0.4 };
+            state.back = state.back.with_reset_spring(0.8, response);
+            state.back.cancel();
+        } else if !animate {
+            state.back.reset();
+        }
         if let Some(options) = &self.transform {
             state.transform.get_or_insert_default().stacked = options.stacked;
         } else {
@@ -291,14 +417,26 @@ impl<'a> GlassPopup<'a> {
                 // Match placeGlassPopup before laying out content. Hit regions,
                 // clipping and painting must share the same settled origin.
                 let expected = panel.get_expected_size().map_or(0., |s| s.y);
-                let source = t.origin(self.anchor).translate(vec2(0., t.gap));
-                let bounds = transform::place(
-                    source,
-                    ctx.screen_rect(),
-                    vec2(width, expected),
-                    self.align.child.x(),
-                    t.rtl,
-                );
+                let size = vec2(width, expected);
+                let bounds = if let Some(row) = options.child_origin {
+                    // Keep the original icon as the collapse target while the
+                    // secondary header is placed at the clicked primary row.
+                    crate::glass_secondary_popup::place_glass_secondary_popup(
+                        row,
+                        size,
+                        12.,
+                        ctx.screen_rect(),
+                        t.rtl,
+                    )
+                } else {
+                    transform::place(
+                        t.origin(self.anchor).translate(vec2(0., t.gap)),
+                        ctx.screen_rect(),
+                        size,
+                        self.align.child.x(),
+                        t.rtl,
+                    )
+                };
                 panel = panel
                     .anchor(bounds.min)
                     .align(RectAlign::BOTTOM_START)
@@ -307,11 +445,17 @@ impl<'a> GlassPopup<'a> {
             } else if let Some(bounds) = self.value_anchor {
                 panel = panel.anchor(bounds);
             }
+            panel = if options.open.is_some() {
+                // The response still reports ui.close(), but egui
+                // must not change the caller's chosen visibility.
+                panel.open(true)
+            } else {
+                panel.open_memory(None)
+            };
             response = panel
-                .open_memory(None)
                 .frame(Frame::NONE)
                 .width(width)
-                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                .close_behavior(PopupCloseBehavior::IgnoreClicks)
                 .show(|ui| {
                     block_popup_background(ui, id);
                     colors = Some(Palette::of(ui));
@@ -349,7 +493,20 @@ impl<'a> GlassPopup<'a> {
                 });
             }
         }
-        let live = Popup::is_id_open(ctx, id);
+        let requested = dismiss || response.as_ref().is_some_and(|r| r.response.should_close());
+        if requested
+            && let Some(request) = options.request.take()
+            && state.request_frame != Some(ctx.cumulative_frame_nr())
+        {
+            // Custom content can still call ui.close() when a controlled
+            // owner declines dismissal and egui repeats this layout pass.
+            state.request_frame = Some(ctx.cumulative_frame_nr());
+            request();
+            if options.open.is_some() {
+                refresh_visibility(ctx);
+            }
+        }
+        let live = options.open.unwrap_or_else(|| Popup::is_id_open(ctx, id));
         if !live {
             if open {
                 // A custom row can dismiss during layout, after its entire
@@ -365,23 +522,34 @@ impl<'a> GlassPopup<'a> {
             {
                 ctx.memory_mut(|m| m.surrender_focus(focused));
             }
+            if (back || state.restore_focus) && self.anchor.enabled() && !Popup::is_any_open(ctx) {
+                self.anchor.request_focus();
+            }
         }
-        if !live
-            && state
-                .transform
-                .as_ref()
-                .map_or(state.alpha <= 0., |m| m.collapsed())
-        {
+        // Controlled dismissal may only become visible on the next pass.
+        state.restore_focus = live && back;
+        if !live && state.collapsed() {
+            // State was removed before layout. Do not reinsert the latch,
+            // even if the completion callback requests another layout pass.
+            if state.has_opened
+                && let Some(finished) = options.finished
+            {
+                finished();
+                if options.open.is_some() && !Popup::is_id_open(ctx, id) {
+                    refresh_visibility(ctx);
+                }
+            }
             return response;
         }
         if let Some(picture) = &state.picture {
             picture.paint(ctx, layer, &self, &state);
         }
         if let Some(motion) = &state.transform {
-            if !live || !motion.settled() {
+            if !live || !motion.settled() || state.back.is_recovering() {
                 ctx.request_repaint();
             }
         } else if !live
+            || state.back.is_recovering()
             || state.alpha < 1.
             || state.progress != 1.
             || state.speed != 0.

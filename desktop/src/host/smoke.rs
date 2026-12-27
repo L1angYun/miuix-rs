@@ -14,7 +14,7 @@ pub(super) fn check_popup(
 ) -> crate::Result<()> {
     let actual: [u32; 2] = popup.inner_size()?.into();
     let dpi = popup.scale_factor()? as f32;
-    if popup.is_visible()? || actual != size || dpi != scale {
+    if owner.is_visible()? || popup.is_visible()? || actual != size || dpi != scale {
         return Err(format!(
             "Expected hidden popup at {size:?} scale {scale}, got {actual:?} scale {dpi}"
         )
@@ -26,10 +26,8 @@ pub(super) fn check_popup(
     Ok(())
 }
 
-/// Probe the actual window request marker between the first two owner
-/// presentations. No animation, so the next Escape immediately returns to
-/// the owner and the test does not depend on how quickly the GPU runs.
-pub(super) fn popup(ctx: &egui::Context, open: &mut bool) {
+/// The original menu probe still requires immediate restoration on Escape.
+fn popup(ctx: &egui::Context, open: &mut bool) {
     let saved = ctx.style();
     ctx.style_mut(|style| style.animation_time = 0.);
     let id = egui::Id::new("miuix-native-popup-smoke");
@@ -46,6 +44,146 @@ pub(super) fn popup(ctx: &egui::Context, open: &mut bool) {
             ui.label("Native popup");
         });
     ctx.set_style(saved);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Menu,
+    CloseMenu,
+    Enter,
+    CloseDialog,
+    Exit,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    /// Request a real Wry Close and wait for its corresponding Escape.
+    Close,
+    /// Present another animation sample without advancing the owner's counter.
+    Animate,
+    /// An owner frame was successfully presented after dismissal.
+    Restored,
+}
+
+/// Each native owner has its own probe. A pending swapchain retry reuses the
+/// observations from the original egui pass until presentation succeeds.
+pub(super) struct Probe {
+    stage: Stage,
+    open: bool,
+    started: Option<f64>,
+    previous_rect: Option<egui::Rect>,
+    previous_time: Option<f64>,
+    rect: Option<egui::Rect>,
+    live: bool,
+    dismissed: bool,
+    finished: bool,
+    exiting: bool,
+}
+
+impl Probe {
+    pub fn new() -> Self {
+        Self {
+            stage: Stage::Menu,
+            open: true,
+            started: None,
+            previous_rect: None,
+            previous_time: None,
+            rect: None,
+            live: false,
+            dismissed: false,
+            finished: false,
+            exiting: false,
+        }
+    }
+
+    pub fn waiting_for_close(&self) -> bool {
+        matches!(self.stage, Stage::CloseMenu | Stage::CloseDialog)
+    }
+
+    pub fn begin(&mut self, raw: &mut egui::RawInput) {
+        // A slow adapter can block longer than the entire exit duration.
+        // Limit simulation steps so at least one retained frame is inspected.
+        if let Some(now) = raw.time {
+            let t = self.previous_time.map_or(now, |prev| now.min(prev + 0.06));
+            raw.time = Some(t);
+            self.previous_time = Some(t);
+        }
+        self.dismissed = false;
+        self.finished = false;
+        self.live = false;
+        self.rect = None;
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if matches!(self.stage, Stage::Menu | Stage::CloseMenu) {
+            popup(ctx, &mut self.open);
+            return;
+        }
+        let result = miuix::Dialog::new("Window dialog")
+            .id(egui::Id::new("miuix-native-dialog-smoke"))
+            .window(true)
+            .show_open(ctx, &mut self.open, |ui| {
+                ui.label("Animated dismissal");
+            });
+        // A second layout pass can follow the pass consuming Escape or the
+        // final animation tick, so preserve one-shot events across the run.
+        self.rect = result.rect;
+        self.live |= result.inner.is_some();
+        self.dismissed |= result.dismiss_requested;
+        self.finished |= result.finished;
+    }
+
+    pub fn presented(&mut self, ctx: &egui::Context, popup: bool) -> crate::Result<Action> {
+        let now = ctx.input(|i| i.time);
+        match self.stage {
+            Stage::Menu if self.open && popup => {
+                self.stage = Stage::CloseMenu;
+                Ok(Action::Close)
+            }
+            Stage::CloseMenu if !self.open && !popup => {
+                self.stage = Stage::Enter;
+                self.open = true;
+                Ok(Action::Restored)
+            }
+            Stage::Enter if self.open && popup && self.live && !self.finished => {
+                let rect = self.rect.ok_or("Missing opening window dialog")?;
+                let elapsed = now - *self.started.get_or_insert(now);
+                let stable = self.previous_rect.replace(rect).is_some_and(|last| {
+                    last.min.distance(rect.min) < 0.5 && last.max.distance(rect.max) < 0.5
+                });
+                if elapsed >= 0.5
+                    && stable
+                    && rect.is_positive()
+                    && ctx.screen_rect().contains_rect(rect)
+                {
+                    self.stage = Stage::CloseDialog;
+                    Ok(Action::Close)
+                } else {
+                    Ok(Action::Animate)
+                }
+            }
+            Stage::CloseDialog if self.dismissed && !self.open && popup && !self.finished => {
+                self.stage = Stage::Exit;
+                Ok(Action::Animate)
+            }
+            Stage::Exit if !self.open && !self.live && !self.dismissed => {
+                if !self.finished && popup && self.rect.is_some() {
+                    self.exiting = true;
+                    return Ok(Action::Animate);
+                }
+                if self.exiting && self.finished && !popup && self.rect.is_none() {
+                    self.stage = Stage::Complete;
+                    return Ok(Action::Restored);
+                }
+                Err("Window dialog lost its retained exit or failed to restore its owner".into())
+            }
+            _ => Err(format!(
+                "Unexpected native popup state in {:?}: open={}, window={popup}, live={}, dismissed={}, finished={}",
+                self.stage, self.open, self.live, self.dismissed, self.finished
+            ).into()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +253,64 @@ impl Smoke {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_frames_retain_the_dialog_until_the_exit_finishes() {
+        for size in [egui::vec2(420., 840.), egui::vec2(1024., 720.)] {
+            let ctx = egui::Context::default();
+            let mut probe = Probe::new();
+            let mut restored = 0;
+            let mut retained = 0;
+            for i in 0..40 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    // Longer than the entire dialog exit, as on a stalled GPU.
+                    time: Some(f64::from(i) * 0.4),
+                    ..Default::default()
+                };
+                let waiting = probe.waiting_for_close();
+                if waiting {
+                    super::super::dialog::send_escape(&mut input);
+                }
+                probe.begin(&mut input);
+                let before = probe.stage;
+                let first_pass = ctx.cumulative_pass_nr();
+                let _ = ctx.run(input, |ctx| {
+                    probe.show(ctx);
+                    if matches!(before, Stage::CloseDialog | Stage::Exit)
+                        && ctx.cumulative_pass_nr() == first_pass
+                    {
+                        ctx.request_discard("verify one-shot dialog events across layout passes");
+                    }
+                });
+                let popup = miuix::take_window_popup(&ctx);
+                assert!(!ctx.input(|i| i.key_down(egui::Key::Escape)));
+                let action = probe.presented(&ctx, popup).unwrap();
+                if before == Stage::CloseDialog {
+                    assert_eq!(action, Action::Animate);
+                    assert!(popup && !probe.open && probe.dismissed);
+                }
+                if before == Stage::Exit && popup {
+                    assert!(!probe.live && probe.rect.is_some());
+                    retained += 1;
+                }
+                match action {
+                    Action::Restored => {
+                        restored += 1;
+                        assert!(!popup);
+                    }
+                    Action::Close => assert!(popup && probe.waiting_for_close()),
+                    Action::Animate => assert!(popup && !probe.waiting_for_close()),
+                }
+                if probe.stage == Stage::Complete {
+                    break;
+                }
+            }
+            assert!(retained > 0);
+            assert_eq!(restored, 2);
+            assert_eq!(probe.stage, Stage::Complete);
+        }
+    }
 
     #[test]
     fn popup_request_is_consumed_once_and_native_close_releases_escape() {

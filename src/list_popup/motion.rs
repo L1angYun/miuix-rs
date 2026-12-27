@@ -31,7 +31,7 @@ impl Spring {
 }
 
 // Compose's default tween uses cubic-bezier(0.4, 0, 0.2, 1).
-fn fade(t: f32) -> f32 {
+pub(crate) fn fade(t: f32) -> f32 {
     if t == 0. || t == 1. {
         return t;
     }

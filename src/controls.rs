@@ -204,7 +204,7 @@ impl Widget for RadioButton {
     }
 }
 
-fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, radio: bool) {
+pub(crate) fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, radio: bool) {
     let colors = Palette::of(ui);
     let id = response.id;
     let center = response.rect.center();

@@ -51,6 +51,21 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 `--menu-snapshots` 使用 735 × 1470 像素、1.75 倍缩放，按顺序触发图标、子菜单和叶子项。共生成 34 张 Rust GPU 渲染图，覆盖明暗主题、普通与级联菜单以及两种宿主。截图过程断言宿主请求和选择行为。另用 `--smoke-test` 在隐藏的原生窗口中验证绘制与关闭。上游 README 未提供这些中间帧，实机跨屏和可见窗口切换仍待核验。
 
+## 对话框
+
+进入 Home → Dialog，试用[示例](../desktop/src/examples/dialog.rs)中的普通、宽版、居中和玻璃对话框。进入 Home → Preferences → WindowDropdownDialog 可测试分组选择。列表滚动时，底部操作按钮保持可见。当标题换行后空间不够时，整个面板可滚动。
+
+<p>
+  <img src="dialog-grouped.png" alt="横屏分组选择" width="48%">
+  <img src="dialog-long.png" alt="深色长列表滚到最后一个选项" width="48%">
+</p>
+
+[经典对话框](../src/dialog.rs)在窗口宽度达到 840 且高度达到 480 个逻辑点时默认居中，最大宽度 420，高度上限为窗口高度的三分之二。窄屏下默认居下，外边距为 12。宿主可传入系统栏和键盘占用的空间。[动画](../src/dialog/motion.rs)支持预测返回、取消、反向打开和减少动态效果。退场时仅绘制捕获的内容。
+
+`--dialog-snapshots` 在 735 × 1470、840 × 480 和 1024 × 720 三种尺寸运行明暗两套主题。分组选项来自 Preferences，24 项长列表来自独立测试页面。每种组合记录进入、中间、展开、选中、退出和恢复六帧。72 张图均为离屏 GPU 渲染。测试会检查选中末项后的位置、Done 按钮以及弹层窗口请求。上游 README 没有这些中间帧。
+
+独立的 `--smoke-test` 通过隐藏的原生 Tauri 窗口验证菜单、经典对话框、关闭请求、退场和父窗恢复，覆盖单窗、双窗、自定义标题栏和大屏居中。可见窗口的焦点与遮挡行为尚待验证。
+
 ## 导航和触摸
 
 在 Settings → Theme Settings → Navigation 切换 Miuix、AOSP 和 Expansion。普通页面使用全局选项。进入 Home → Navigation test，点击 Component expansion 下的整行、圆角卡片、圆形或五角星，均从点击的控件展开。按 Esc 或点击左上角返回。开启 Enable Swipe Back 后，可向右拖动，松手提交或取消。Block Input During Transition 开启后，非整数深度的页面会拦截点击。
@@ -72,17 +87,17 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 ## 截图比较
 
-实测环境为 Windows x64，系统已安装 MiSans Medium、Demibold 和 Bold。截图来自发布版 wgpu 离屏渲染，窗口也使用同一绘制路径。每张图 720 × 1563，缩放为 1.75。预留手机顶部和底部安全区，不绘制系统时钟、电池、信号或手势条。
+实测环境为 Windows x64，系统已安装 MiSans Regular、Medium、Demibold 和 Bold。见[字重与测量方法](FONTS.md)。截图来自发布版 wgpu 离屏渲染，窗口也使用同一绘制路径。每张图 720 × 1563，缩放为 1.75。预留手机顶部和底部安全区，不绘制系统时钟、电池、信号或手势条。
 
 下表为每页独立冷启动时的 8 位 RGB 通道平均绝对误差，越小越接近参考，零才表示比较区域内像素完全相同。主体区域取整张图的第 80 至 1529 行，包含底栏。底栏另外统计矩形区域 x ∈ [42,678)，y ∈ [1418,1513)。比较不做平移、缩放、重新着色或内容遮罩。
 
 | 页面 | 浅色主体 | 深色主体 | 浅色底栏 | 深色底栏 |
 | --- | ---: | ---: | ---: | ---: |
-| Home | 1.60 | 1.84 | 4.12 | 4.10 |
-| Icon | 7.87 | 6.74 | 5.67 | 5.16 |
-| Color | 3.50 | 49.24 | 5.40 | 50.35 |
-| TextStyle | 6.00 | 5.42 | 4.72 | 4.31 |
-| Settings | 4.95 | 4.42 | 3.91 | 3.74 |
+| Home | 1.37 | 1.62 | 4.13 | 4.12 |
+| Icon | 7.87 | 6.74 | 5.68 | 5.18 |
+| Color | 3.50 | 49.24 | 5.40 | 50.28 |
+| TextStyle | 6.00 | 5.42 | 4.73 | 4.32 |
+| Settings | 4.95 | 4.42 | 3.91 | 3.76 |
 | Theme Settings | 4.01 | 3.96 | — | — |
 | About | 3.43 | 3.16 | — | — |
 
@@ -90,7 +105,7 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 [ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/example/shared/src/commonMain/kotlin/ColorPage.kt) 按当前颜色对象记住色块列表。[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt) 会原地更新这个对象。翻页时相邻页也保留，切换系统主题后卡片底色即时更新，色块列表在页面卸载后重建。Rust 示例复现此行为。
 
-从浅色切至深色时，Color 页对深色参考图的主体和底栏误差为 **3.58 / 6.11**。从深色切至浅色时，对浅色参考图分别为 **48.63 / 46.20**。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
+从浅色切至深色时，Color 页对深色参考图的主体和底栏误差为 **3.58 / 6.08**。从深色切至浅色时，对浅色参考图分别为 **48.63 / 46.24**。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
 
 - Icon 页按当前符号名排序，包含 README 参考图首屏未展示的 Abstract 和 Ac。TextStyle 页的行高、字距和换行与 Compose 有差异。
 - 上表覆盖静止画面。自动化测试另行检查快速短划、取消、旋转、弹窗和滑块的输入优先级，以及动画结束帧的连续点按。触控板已用合成事件验证，尚未在实体设备上逐帧对照。
@@ -105,6 +120,8 @@ git -C ../miuix-upstream checkout 853eaa33cd23378ad3e1857cedb794f1c841fb89
 cargo run --release --locked -p miuix-desktop -- --transition-snapshots target/transitions
 cargo run --release --locked -p miuix-desktop -- --menu-snapshots target/menus
 python tools/menu-gallery.py target/menus --html target/menus.html
+cargo run --release --locked -p miuix-desktop -- --dialog-snapshots target/dialogs
+python tools/dialog-gallery.py target/dialogs --html target/dialogs.html
 cargo run --release --locked -p miuix-desktop -- --snapshots target/captures
 cargo run --release --locked -p miuix-desktop -- --snapshots target/switched --switch-theme
 python tools/compare-screenshots.py ../miuix-upstream target/captures --switched target/switched --html target/compare.html
@@ -113,6 +130,6 @@ cargo test --workspace --locked
 cargo test --locked -p miuix-desktop gpu::tests -- --ignored
 ```
 
-浏览器打开 `target/menus.html` 可查看两种宿主在各阶段的截图。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
+打开 `target/dialogs.html` 可按尺寸、主题和列表切换对话框阶段，`target/menus.html` 可查看两种宿主的菜单过程。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。
 
 更新符号时在仓库根目录执行 `node tools/import-symbols.mjs ../miuix-upstream`。生成结果随仓库提交，运行时不下载图标。

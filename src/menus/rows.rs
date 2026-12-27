@@ -37,7 +37,7 @@ impl Mode {
     }
 }
 
-const TITLE: TextStyle = TextStyle::new(16.);
+const TITLE: TextStyle = TextStyle::new(16.).medium();
 const SUMMARY: TextStyle = TextStyle::new(14.);
 
 fn leading(item: DropdownItem<'_>, ppp: f32) -> f32 {
@@ -114,9 +114,9 @@ impl Layout {
     ) -> Self {
         let ppp = ui.pixels_per_point();
         let dp = |size: f32| size.round_to_pixels(ppp);
-        // Dialog::show supplies the first 24 points of the 28-point inset.
+        // The dropdown dialog is full-bleed. Only the action has a separate inset.
         let pad = if mode == Mode::Dialog {
-            dp(28.) - dp(24.)
+            dp(28.)
         } else {
             dp(20.)
         };

@@ -15,7 +15,7 @@ use crate::{
 };
 use egui::{
     Align, Align2, Color32, FontId, Key, Mesh, Painter, Rect, Response, Sense, Shape, Stroke,
-    TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
+    TextureId, TouchPhase, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
 use std::f32::consts::TAU;
 
@@ -458,8 +458,57 @@ impl Spring {
     }
 }
 
+type Contact = (egui::TouchDeviceId, egui::TouchId);
+
+// egui hosts report the first touch both as a Touch and as a pointer button.
+// Keep egui's pointer hit-testing for down, then follow only that contact.
+// Touch and pointer events can be reported in either order in the same frame.
+fn navigation_events(input: &egui::InputState) -> Vec<(egui::Pos2, TouchPhase, Option<Contact>)> {
+    use egui::{Event, PointerButton};
+    input
+        .events
+        .iter()
+        .filter_map(|event| match *event {
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            } => {
+                let contact = input.events.iter().find_map(|start| match *start {
+                    Event::Touch {
+                        device_id,
+                        id,
+                        pos: down,
+                        phase: TouchPhase::Start,
+                        ..
+                    } if down == pos => Some((device_id, id)),
+                    _ => None,
+                });
+                Some((pos, TouchPhase::Start, contact))
+            }
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } => Some((pos, TouchPhase::End, None)),
+            Event::PointerMoved(pos) => Some((pos, TouchPhase::Move, None)),
+            Event::Touch {
+                device_id,
+                id,
+                pos,
+                phase,
+                ..
+            } if phase != TouchPhase::Start => Some((pos, phase, Some((device_id, id)))),
+            _ => None,
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 struct Gesture {
+    contact: Option<Contact>,
     origin: f32,
     down: f32,
     last: f32,
@@ -488,6 +537,39 @@ fn index_at(x: f32, slot: f32, count: usize) -> usize {
 fn at_slot(i: usize, slot: f32) -> [f32; 2] {
     let left = EDGE + i as f32 * slot;
     [left, left + slot + 2. * OVERHANG]
+}
+
+/// Compose measures the indicator in whole pixels, then mirrors its placement
+/// and scales the layer. Rounding the width instead would move its far edge.
+fn indicator_rect(
+    bar: Rect,
+    edges: [f32; 2],
+    selected: [f32; 2],
+    rtl: bool,
+    density: f32,
+    scale: f32,
+) -> Rect {
+    let [left, right] = if edges[1] <= edges[0] {
+        selected
+    } else {
+        edges
+    };
+    let width = (bar.width() * density).round();
+    let inset = (EDGE * density).min(width * 0.5);
+    let start = (left * density).clamp(inset, width - inset);
+    let end = (right * density).clamp(start, width - inset);
+    let (start, end) = if rtl {
+        (width - end.round(), width - start.round())
+    } else {
+        (start.round(), end.round())
+    };
+    let top = (EDGE * density).round();
+    let bottom = (bar.height() * density).round() - top;
+    let chip = Rect::from_min_max(
+        bar.min + vec2(start, top) / density,
+        bar.min + vec2(end, bottom) / density,
+    );
+    Rect::from_center_size(chip.center(), chip.size() * scale)
 }
 
 fn drag_target(
@@ -557,12 +639,13 @@ impl Motion {
         };
     }
 
-    fn press(&mut self, x: f32, layout: DragLayout) {
+    fn press(&mut self, x: f32, layout: DragLayout, contact: Option<Contact>) {
         let local = layout.sign * (x - layout.edge);
         let current = index_at(local, layout.slot, layout.count);
         let target = at_slot(current, layout.slot);
         self.aim(target, false, None);
         self.gesture = Some(Gesture {
+            contact,
             origin: layout.edge,
             down: x,
             last: x,
@@ -610,7 +693,13 @@ impl Motion {
     fn animate(&mut self, ui: &Ui) {
         let frame = ui.ctx().cumulative_frame_nr();
         let held = self.gesture.is_some();
-        let scale = if held { 0.9 } else { 1. };
+        // The press scale follows the nominal indicator height even if the
+        // capsule has grown taller to accommodate a wrapped caption.
+        let scale = if held {
+            crate::glass_press_scale(HEIGHT - 2. * EDGE, 1.)
+        } else {
+            1.
+        };
         let fill = if held { 1. } else { 0. };
         if ui.style().animation_time <= 0. {
             self.edges = self.target.map(Spring::at);
@@ -683,6 +772,9 @@ impl GlassNavigationBar<'_> {
                 0.
             }
         };
+        let rtl = ui.layout().prefer_right_to_left();
+        let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
+        let row_start = ui.available_rect_before_wrap().center().x - w * 0.5 + INSET;
         let captions: Vec<_> = self
             .labels
             .iter()
@@ -691,11 +783,15 @@ impl GlassNavigationBar<'_> {
                 if label.is_empty() {
                     return None;
                 }
+                // Account for the extra pixel assigned to some weighted cells.
+                let column = visual_index(i);
+                let edge = |k: usize| pixels(row_start + k as f32 * slot);
+                let text_width = (edge(column + 1) - edge(column) - 2. * pixels(OVERHANG)).max(1.);
                 let mut job = egui::text::LayoutJob::simple(
                     (*label).to_owned(),
                     FontId::proportional(label_size),
                     Color32::PLACEHOLDER,
-                    (slot - 2. * OVERHANG).max(1.),
+                    text_width,
                 );
                 job.halign = Align::Center;
                 // Compensate for egui's rounded glyph advances at footnote size.
@@ -715,28 +811,21 @@ impl GlassNavigationBar<'_> {
             pos2(rect.center().x, rect.top() + height / 2.),
             vec2(w, height),
         );
-        let rtl = ui.layout().prefer_right_to_left();
         let id = response.id.with(("glass", n, actions, rtl));
         let mut active = (*self.selected).min(n - 1);
+        let frame = ui.ctx().cumulative_frame_nr();
         let mut state = ui
             .data(|data| data.get_temp::<Motion>(id))
+            // A missing or empty bar disposes the pointer handler. An extra
+            // layout pass in the same frame still belongs to the same gesture.
+            .filter(|motion| frame.wrapping_sub(motion.frame) <= 1)
             .unwrap_or_else(|| Motion::new(at_slot(active, slot)));
         let (release, cancel, key_down, key_up) = ui.input(|i| {
             (
                 i.pointer.primary_released(),
                 !i.focused
                     || i.key_pressed(Key::Escape)
-                    || i.multi_touch().is_some()
-                    || (i.pointer.primary_down() && !i.pointer.has_pointer())
-                    || i.events.iter().any(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Touch {
-                                phase: egui::TouchPhase::Cancel,
-                                ..
-                            }
-                        )
-                    }),
+                    || (i.pointer.primary_down() && !i.pointer.has_pointer()),
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
                 i.key_released(Key::Enter) || i.key_released(Key::Space),
             )
@@ -744,7 +833,6 @@ impl GlassNavigationBar<'_> {
         let mut items = Vec::with_capacity(n);
         let mut capture = false;
         let mut select = None;
-        let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
         for i in 0..n {
             let column = visual_index(i);
             let mut cell = Rect::from_min_size(
@@ -789,7 +877,7 @@ impl GlassNavigationBar<'_> {
             || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
         {
             state.gesture = None;
-        } else if state.frame != ui.ctx().cumulative_frame_nr() {
+        } else if state.frame != frame {
             let layout = DragLayout {
                 edge: if rtl { bar.right() } else { bar.left() },
                 sign: if rtl { -1. } else { 1. },
@@ -808,37 +896,27 @@ impl GlassNavigationBar<'_> {
             // egui drops capture if a complete drag arrives in one frame.
             // Preserve its event order, and recheck the actual down position
             // against the clip and the frontmost layer in that case.
-            let events = ui.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            ..
-                        } => Some((*pos, Some(*pressed))),
-                        egui::Event::PointerMoved(pos) => Some((*pos, None)),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            });
-            for (global, button) in events {
+            for (global, phase, contact) in ui.input(navigation_events) {
                 let pos = to_local * global;
-                match button {
-                    Some(true) => {
+                match phase {
+                    TouchPhase::Start => {
                         let coalesced = release
                             && ui.ctx().layer_id_at(global) == Some(ui.layer_id())
                             && ui.ctx().interaction_snapshot(|s| {
                                 s.clicked
                                     .is_none_or(|id| items.iter().any(|item| item.id == id))
                             });
-                        if (capture || coalesced) && bar.intersect(ui.clip_rect()).contains(pos) {
-                            state.press(pos.x, layout);
+                        if state.gesture.is_none()
+                            && (capture || coalesced)
+                            && bar.intersect(ui.clip_rect()).contains(pos)
+                        {
+                            state.press(pos.x, layout, contact);
                         }
                     }
-                    None => state.move_to(pos.x, layout),
-                    Some(false) => {
+                    _ if state.gesture.is_none_or(|drag| drag.contact != contact) => continue,
+                    TouchPhase::Move => state.move_to(pos.x, layout),
+                    TouchPhase::Cancel => state.gesture = None,
+                    TouchPhase::End => {
                         if let Some(index) = state.release(pos.x, layout) {
                             select = Some(index);
                         }
@@ -847,7 +925,7 @@ impl GlassNavigationBar<'_> {
             }
         }
         if let Some(index) = select
-            && state.frame != ui.ctx().cumulative_frame_nr()
+            && state.frame != frame
         {
             active = index;
             if *self.selected != active {
@@ -869,18 +947,14 @@ impl GlassNavigationBar<'_> {
             .backdrop
             .map_or(p.surface_container, |c| material(c, p.dark));
         surface(ui.painter(), bar, body, p.dark, &self);
-        let left = state.edges[0].value.clamp(EDGE, w - EDGE);
-        let right = state.edges[1].value.clamp(left, w - EDGE);
-        let (left, right) = if rtl {
-            (w - right, w - left)
-        } else {
-            (left, right)
-        };
-        let chip = Rect::from_min_max(
-            bar.min + vec2(left, EDGE),
-            bar.min + vec2(right, height - EDGE),
+        let chip = indicator_rect(
+            bar,
+            state.edges.map(|edge| edge.value),
+            at_slot(active, slot),
+            rtl,
+            ppp,
+            state.scale.value,
         );
-        let chip = Rect::from_center_size(chip.center(), chip.size() * state.scale.value);
         let tint = if self.dynamic {
             p.primary
         } else if p.dark {
@@ -1027,6 +1101,9 @@ impl GlassNavigationBar<'_> {
         response.with_new_rect(rect)
     }
 }
+
+#[cfg(test)]
+mod interaction_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1338,7 +1415,7 @@ mod tests {
     fn crossing_before_slop_only_changes_press_feedback() {
         let layout = drag_layout();
         let mut motion = Motion::new(at_slot(0, layout.slot));
-        motion.press(87., layout);
+        motion.press(87., layout, None);
         motion.move_to(89., layout);
         let drag = motion.gesture.unwrap();
         assert_eq!((drag.current, drag.pressed), (0, 1));
@@ -1356,7 +1433,7 @@ mod tests {
             ..drag_layout()
         };
         let mut motion = Motion::new(at_slot(1, layout.slot));
-        motion.press(100., layout);
+        motion.press(100., layout, None);
         motion.move_to(110., layout);
         assert_eq!(motion.target, [83., 173.]);
         motion.move_to(112., layout);
@@ -1383,7 +1460,7 @@ mod tests {
             ..drag_layout()
         };
         let mut motion = Motion::new(at_slot(0, layout.slot));
-        motion.press(169., layout);
+        motion.press(169., layout, None);
         motion.move_to(167., layout);
         motion.move_to(159., layout);
         assert_eq!(motion.target, [13., 103.]);

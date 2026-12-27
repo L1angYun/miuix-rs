@@ -4,6 +4,7 @@
 // ComponentPage.kt and corresponding component/*Section.kt demos.
 
 mod colors;
+pub(crate) mod dialog;
 use colors::Colors;
 
 use egui::{Color32 as C, FontId, Frame, Id, Margin, RichText, Ui, vec2};
@@ -22,7 +23,7 @@ const GLASS: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
 #[derive(Default)]
 pub struct Examples {
     refresh: RefreshDemo,
-    dialog: Option<(usize, bool)>,
+    dialog: dialog::DialogPage,
     sheet: SheetDemo,
     snacks: SnackDemo,
     sliders: Sliders,
@@ -48,7 +49,7 @@ impl Examples {
                 ui.set_width(ui.available_width());
                 let mut feedback = None;
                 match route {
-                    "Dialog" => feedback = dialogs(ui, &mut self.dialog),
+                    "Dialog" => self.dialog.show(ui),
                     "BottomSheet" => self.sheet.show(ui),
                     "Snackbar" => self.snacks.show(ui),
                     "Slider" => self.sliders.show(ui),
@@ -178,126 +179,6 @@ fn buttons(ui: &mut Ui, valid: bool) -> Option<bool> {
         }
     })
     .inner
-}
-
-fn dialogs(ui: &mut Ui, active: &mut Option<(usize, bool)>) -> Option<String> {
-    let titles = ["Dialog", "Wide Dialog", "Centered Dialog"];
-    for window in [false, true] {
-        group(ui, if window { "Window" } else { "Overlay" }, 0, |ui| {
-            let descriptions = [
-                if window {
-                    "Movable window"
-                } else {
-                    "Standard overlay dialog"
-                },
-                "Two-column layout in landscape",
-                "Centered layout on any screen size",
-            ];
-            for (i, title) in titles.iter().enumerate() {
-                if ui
-                    .add(ArrowPreference::new(title).summary(descriptions[i]))
-                    .clicked()
-                {
-                    *active = Some((i, window));
-                }
-                if !window
-                    && i == 0
-                    && ui
-                        .add(
-                            ArrowPreference::new("GlassDialog")
-                                .summary("Dialog with a glass backdrop"),
-                        )
-                        .clicked()
-                {
-                    *active = Some((3, false));
-                }
-            }
-        });
-    }
-    let (which, window) = (*active)?;
-    let screen = ui.ctx().screen_rect();
-    let mut chosen = None;
-    let mut content = |ui: &mut Ui| {
-        ui.spacing_mut().item_spacing = vec2(12., 8.);
-        if which == 1 {
-            let message = "Rotate to landscape to see the effect.";
-            let mut actions = |ui: &mut Ui| {
-                for (i, title) in ["Allow Once", "Always Allow", "Deny"]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let b = Button::new(title).width(ui.available_width());
-                    if ui.add(if i == 0 { b.primary() } else { b }).clicked() {
-                        chosen = Some(title);
-                    }
-                }
-            };
-            if screen.width() > screen.height() {
-                ui.columns(2, |cols| {
-                    cols[0].label(message);
-                    actions(&mut cols[1]);
-                });
-            } else {
-                ui.label(message);
-                ui.add_space(12.);
-                actions(ui);
-            }
-        } else {
-            let text = match (which, window) {
-                (2, _) => "Centered presentation on any window size.",
-                (_, true) => "A dialog component inside a movable window.",
-                _ => "A dialog component inside the application.",
-            };
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(text).size(16.));
-            });
-            if let Some(ok) = buttons(ui, true) {
-                chosen = Some(if ok { "Confirm" } else { "Cancel" });
-            }
-        }
-    };
-    let close = if window {
-        let mut open = true;
-        egui::Window::new(titles[which])
-            .id(Id::new(("demo_dialog", which)))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_pos(screen.center() - vec2(165., 95.))
-            .show(ui.ctx(), |ui| {
-                ui.set_width((screen.width() - 64.).clamp(1., 330.));
-                content(ui);
-            });
-        !open
-    } else if which == 3 {
-        egui::Modal::new(Id::new("glass_dialog"))
-            .backdrop_color(C::from_black_alpha(77))
-            .frame(Frame::NONE)
-            .show(ui.ctx(), |ui| {
-                ui.set_width((screen.width() - 24.).clamp(1., 420.));
-                GlassCard::new()
-                    .backdrop_texture(GLASS)
-                    .corner_radius(32.)
-                    .padding(24)
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("GlassDialog").size(18.).strong());
-                        });
-                        ui.add_space(12.);
-                        content(ui);
-                    });
-            })
-            .should_close()
-    } else {
-        Dialog::new(titles[which])
-            .show(ui.ctx(), content)
-            .should_close()
-    };
-    if close || chosen.is_some() {
-        *active = None;
-        ui.ctx().request_repaint();
-    }
-    chosen.filter(|&v| v != "Cancel").map(str::to_owned)
 }
 
 struct SheetDemo {

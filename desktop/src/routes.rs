@@ -1,6 +1,7 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of ComponentDemo.kt and the component destinations.
+pub(crate) mod dialog_snapshots;
 mod expansion;
 pub(crate) mod menu_snapshots;
 mod navigation;

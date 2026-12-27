@@ -32,7 +32,8 @@ pub struct BottomSheetResponse<R> {
     pub inner: Option<R>,
     /// The surface bounds before clipping to the viewport.
     pub rect: Option<Rect>,
-    /// A gesture, click, Escape or `ui.close()` changed the caller's flag.
+    /// A drag requests dismissal when the panel clears the viewport. Clicks,
+    /// Escape and `ui.close()` change the caller's flag immediately.
     pub dismiss_requested: bool,
     /// True once, when the sheet leaves the screen. Reopening cancels this event.
     pub finished: bool,
@@ -203,7 +204,8 @@ impl<'a> BottomSheet<'a> {
         self
     }
 
-    /// Horizontal gutter on each side, and safe space above a full-height sheet.
+    /// Horizontal gutter on each side. Like Compose, ignore the vertical
+    /// component and use `window_insets` for the top safe area.
     pub fn outside_margin(mut self, margin: Vec2) -> Self {
         self.outside = margin.max(Vec2::ZERO);
         self
@@ -264,9 +266,9 @@ impl<'a> BottomSheet<'a> {
             None if *open => State::new(window_h),
             None => return result,
         };
-        if *open && state.phase.closing() {
+        if *open && state.phase == Phase::Closing {
             state.begin(Phase::Opening);
-        } else if !*open && !state.phase.closing() {
+        } else if !*open && state.phase != Phase::Closing {
             state.begin(Phase::Closing);
         }
         let handle_id = self.id.with("handle");
@@ -274,32 +276,39 @@ impl<'a> BottomSheet<'a> {
         let frame = ctx.cumulative_frame_nr();
         if state.frame != frame {
             state.frame = frame;
-            if *open && self.back > 0. {
+            state.body_offset = None;
+            if *open && state.phase != Phase::Fling && self.back > 0. {
                 if state.phase != Phase::Back {
                     state.begin(Phase::Back);
                 }
-                state.y = self.back * state.height * if self.dismissible { 1. } else { 0.1 };
+                state.y = self.back * state.height() * if self.dismissible { 1. } else { 0.1 };
                 state.velocity = 0.;
                 state.back_from = state.y;
             } else if state.phase == Phase::Back {
                 state.begin(Phase::BackCancel);
-            } else if *open && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested)
+            } else if *open
+                && state.phase != Phase::Fling
+                && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested)
             {
-                result.dismiss_requested = true;
-                *open = false;
                 state.begin(Phase::Fling);
             }
             let dt = ctx.input(|i| i.stable_dt);
-            state.advance(dt, window_h, self.motion, animate);
+            // Travel to the full viewport, even when IME padding temporarily
+            // makes the visible body shorter than its natural height.
+            state.advance(dt, screen.height().max(1.), self.motion, animate);
         }
-        if state.phase.closing() && (!animate || state.y >= state.height) {
+        if state.phase.closing() && (!animate || state.y >= state.height().min(screen.height())) {
+            if state.phase == Phase::Fling {
+                result.dismiss_requested = true;
+                *open = false;
+            }
             ctx.data_mut(|d| d.remove::<State>(key));
             result.finished = true;
             return result;
         }
         let width = (screen.width().min(self.max_width) - 2. * self.outside.x).max(1.);
-        let max_h = (window_h - self.outside.y - self.insets.x).max(1.);
-        let offset = state.y.max(state.height - window_h);
+        let max_h = window_h.min(screen.height() - self.insets.x).max(1.);
+        let offset = state.y.max(state.measured.min(max_h) - window_h);
         let area = Modal::default_area(self.id)
             .anchor(Align2::CENTER_BOTTOM, vec2(0., offset - keyboard))
             .constrain(false)
@@ -349,18 +358,31 @@ impl<'a> BottomSheet<'a> {
                     // Register first so the body's own controls have priority.
                     column.interact(available, body_id, Sense::drag());
                 }
-                let scroll = ScrollArea::vertical()
+                let mut area = ScrollArea::vertical()
                     .id_salt("content")
                     .max_height(height)
                     .min_scrolled_height(1.)
-                    .auto_shrink([false, true])
-                    .show(&mut column, |ui| {
-                        if overlay.is_some() {
-                            // The header inset scrolls away with the first item.
-                            ui.add_space(state.header_h);
-                        }
-                        content(ui)
-                    });
+                    .auto_shrink([false, true]);
+                if let Some(offset) = state.body_offset {
+                    // The sheet consumed part of this pointer delta. Forward
+                    // only the remainder and avoid a second drag or fling.
+                    if let Some(id) = state.scroll_drag {
+                        column.interact(available, id, Sense::drag());
+                    }
+                    area = area.vertical_scroll_offset(offset).scroll_source(
+                        egui::scroll_area::ScrollSource {
+                            drag: false,
+                            ..egui::scroll_area::ScrollSource::ALL
+                        },
+                    );
+                }
+                let scroll = area.show(&mut column, |ui| {
+                    if overlay.is_some() {
+                        // The header inset scrolls away with the first item.
+                        ui.add_space(state.header_h);
+                    }
+                    content(ui)
+                });
                 state.scroll_y = scroll.state.offset.y;
                 state.scroll_drag = Some(scroll.id.with("area"));
                 let mut h = (column.min_rect().height() + bottom).min(max_h);
@@ -408,15 +430,20 @@ impl<'a> BottomSheet<'a> {
                 scroll.inner
             });
         let rect = modal.response.rect;
-        if (rect.height() - state.height).abs() > 0.5 {
+        if (rect.height() - state.measured).abs() > 0.5 {
             if state.phase == Phase::Opening && self.motion == SheetMotion::Glass {
-                let ratio = rect.height() / state.height;
+                let ratio = rect.height() / state.measured;
                 state.y *= ratio;
                 state.velocity *= ratio;
             }
             ctx.request_repaint();
         }
-        state.height = rect.height().max(1.);
+        state.measured = rect.height().max(1.);
+        // Changing the IME inset or stretching past the top does not redefine
+        // the distance used for predictive back, dimming and drag dismissal.
+        if keyboard == 0. && state.y >= 0. {
+            state.natural_height = Some(state.measured);
+        }
         if *open && (modal.response.should_close() || (self.dismissible && modal.should_close())) {
             *open = false;
             result.dismiss_requested = true;
@@ -546,6 +573,23 @@ struct Drag {
     last: f32,
     body: bool,
     pending: bool,
+    can_pull: Option<bool>,
+}
+
+impl Drag {
+    /// Return the sheet's part of a user delta. An upward pre-scroll restores
+    /// the sheet before the list moves. On the first post-scroll, only an
+    /// unconsumed downward pull may take the sheet along for the gesture.
+    fn nested_delta(&mut self, delta: f32, y: f32, scroll_y: f32, density: f32) -> f32 {
+        let pre = delta.min(0.).max(-y.max(0.));
+        let remaining = delta - pre;
+        let consumed = remaining.max(0.).min(scroll_y.max(0.));
+        let available = remaining - consumed;
+        let can_pull = self
+            .can_pull
+            .get_or_insert(available > 0. && consumed * density < 0.5);
+        pre + if *can_pull { available.max(0.) } else { 0. }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -554,10 +598,13 @@ struct State {
     frame: u64,
     y: f32,
     velocity: f32,
-    height: f32,
+    /// Last natural height, independent of IME and overscroll.
+    natural_height: Option<f32>,
+    measured: f32,
     header_h: f32,
     back_from: f32,
     scroll_y: f32,
+    body_offset: Option<f32>,
     scroll_drag: Option<Id>,
     drag: Option<Drag>,
     dim_start: f32,
@@ -572,16 +619,23 @@ impl State {
             frame: u64::MAX,
             y: height,
             velocity: 0.,
-            height,
+            natural_height: None,
+            measured: height,
             header_h: 24.,
             back_from: 0.,
             scroll_y: 0.,
+            body_offset: None,
             scroll_drag: None,
             drag: None,
             dim_start: 0.,
             dim: 0.,
             elapsed: 0.,
         }
+    }
+
+    // A sheet opened over an existing keyboard has no unrestricted measurement yet.
+    fn height(&self) -> f32 {
+        self.natural_height.unwrap_or(self.measured)
     }
 
     fn begin(&mut self, phase: Phase) {
@@ -603,7 +657,7 @@ impl State {
                 Phase::Settling | Phase::Fling | Phase::Back | Phase::BackCancel
             )
         {
-            self.dim * (1. - self.y / self.height).clamp(0., 1.)
+            self.dim * (1. - self.y / self.height()).clamp(0., 1.)
         } else {
             self.dim
         }
@@ -646,14 +700,13 @@ impl State {
         if let (Some(id), Some(start)) = (ctx.drag_started_id(), origin)
             && down
         {
-            // Decide eligibility once, before any scroll delta is applied.
-            // A pull that started mid-list remains a list gesture to the end.
             let from_body = id == body || Some(id) == self.scroll_drag;
-            if id == handle || (from_body && allow && nested && self.scroll_y < 0.5) {
+            if id == handle || (from_body && allow && nested) {
                 self.drag = Some(Drag {
                     last: start.y,
                     body: from_body,
                     pending: from_body,
+                    can_pull: None,
                 });
             }
         }
@@ -664,16 +717,24 @@ impl State {
             return false;
         }
         if let Some(pos) = position {
-            let delta = pos.y - drag.last;
-            if drag.pending && delta < 0. {
-                return false;
+            let mut delta = pos.y - drag.last;
+            drag.last = pos.y;
+            if drag.body && delta != 0. {
+                let sheet = drag.nested_delta(delta, self.y, self.scroll_y, ctx.pixels_per_point());
+                if sheet != 0. {
+                    self.body_offset = Some((self.scroll_y - (delta - sheet)).max(0.));
+                } else if drag.pending {
+                    // A drag that started by scrolling the list stays there
+                    // even if a later motion reaches its upper boundary.
+                    return false;
+                }
+                delta = sheet;
             }
             if delta != 0. {
                 if self.phase != Phase::Settling {
                     self.begin(Phase::Settling);
                 }
                 drag.pending = false;
-                drag.last = pos.y;
                 self.velocity = 0.;
                 self.y = drag_offset(self.y, delta, allow);
                 if drag.body {
@@ -683,7 +744,10 @@ impl State {
         }
         if down {
             self.drag = Some(drag);
-        } else if !drag.pending && released {
+        } else if !drag.pending && released && (!drag.body || self.y > 0.) {
+            if drag.body {
+                self.body_offset.get_or_insert(self.scroll_y);
+            }
             self.velocity = if allow { velocity } else { velocity.min(0.) };
             return should_dismiss(self.y, velocity, allow);
         }
@@ -726,7 +790,7 @@ impl State {
             return;
         }
         let target = match self.phase {
-            Phase::Closing if glass => self.height,
+            Phase::Closing if glass => self.height(),
             Phase::Closing | Phase::Fling => viewport,
             _ => 0.,
         };
@@ -773,6 +837,9 @@ fn drag_offset(offset: f32, delta: f32, allow: bool) -> f32 {
 fn should_dismiss(offset: f32, velocity: f32, allow: bool) -> bool {
     allow && (velocity > 800. || (offset > 150. && velocity > -800.))
 }
+
+#[cfg(test)]
+mod interaction_tests;
 
 #[cfg(test)]
 mod tests {

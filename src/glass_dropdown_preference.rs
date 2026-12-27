@@ -15,7 +15,8 @@
 
 use crate::{
     Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface,
-    Palette, Preference, Symbol, Text, TextOverflow, typography::TextStyles,
+    Palette, Preference, Symbol, Text, TextOverflow, glass_popup::MenuOptions,
+    typography::TextStyles,
 };
 use egui::{
     Align, CursorIcon, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui, Widget,
@@ -107,6 +108,7 @@ pub struct GlassDropdownPreference<'a> {
     start: Option<(f32, Slot<'a>)>,
     bottom: Option<Slot<'a>>,
     on_expanded_change: Option<Box<dyn FnOnce(bool) + 'a>>,
+    options: MenuOptions<'a>,
 }
 
 impl<'a> GlassDropdownPreference<'a> {
@@ -153,8 +155,11 @@ impl<'a> GlassDropdownPreference<'a> {
             start: None,
             bottom: None,
             on_expanded_change: None,
+            options: MenuOptions::default(),
         }
     }
+
+    crate::glass_popup::menu_options!();
 
     pub fn summary(mut self, summary: &'a str) -> Self {
         self.summary = Some(summary);
@@ -244,9 +249,18 @@ impl<'a> GlassDropdownPreference<'a> {
                         }),
                     ..Default::default()
                 };
-                let frame = Frame::NONE
-                    .inner_margin(margin)
-                    .show(ui, |ui| preference.show(ui, |ui| end_action(ui, &value)));
+                let frame = Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                    preference.show(ui, |ui| {
+                        let start = ui
+                            .ctx()
+                            .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
+                        let rect = end_action(ui, &value);
+                        let end = ui
+                            .ctx()
+                            .graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
+                        (rect, start..end)
+                    })
+                });
                 let mut row = frame.inner;
                 if let Some((_, start)) = self.start {
                     let mut slot = frame.response.rect;
@@ -290,26 +304,53 @@ impl<'a> GlassDropdownPreference<'a> {
         let id = Popup::default_response_id(&response);
         let was_open = Popup::is_id_open(ctx, id);
         let enabled = enabled && response.enabled();
-        if !enabled {
-            Popup::close_id(ctx, id);
-        }
+        let (value_rect, commands) = row.inner;
         let bounds = ctx
             .layer_transform_to_global(response.layer_id)
-            .map_or(row.inner, |transform| transform * row.inner);
+            .map_or(value_rect, |transform| transform * value_rect);
         let mut popup = GlassDropdownPopup::new(&response)
             .surface(self.surface)
             .value_anchor(bounds)
             .collapse_on_selection(self.collapse);
+        popup.options = self.options;
+        if !enabled {
+            popup = popup.open(false);
+        }
         if let Some(width) = self.width {
             popup = popup.width(width);
         }
-        let activated = if enabled && (was_open || response.clicked()) {
+        let activated = if popup.options.open.unwrap_or(was_open || response.clicked()) {
             self.choices.popup(selected, popup)
         } else {
             // Continue replaying the non-interactive exit animation.
             popup.show(&[])
         };
         let expanded = enabled && Popup::is_id_open(ctx, id);
+        let alpha = value_alpha(ui, id);
+        if alpha < 1. {
+            // Only the trailing value and chevron belong to the dropdown
+            // anchor. The title and independent actions stay fully visible.
+            ctx.graphics_mut(|graphics| {
+                let list = graphics.entry(response.layer_id);
+                for idx in commands {
+                    let idx = egui::layers::ShapeIdx(idx);
+                    if alpha <= 0. {
+                        list.reset_shape(idx);
+                    } else {
+                        list.mutate_shape(idx, |item| {
+                            egui::epaint::shape_transform::adjust_colors(
+                                &mut item.shape,
+                                move |color| {
+                                    if *color != egui::Color32::PLACEHOLDER {
+                                        *color = color.gamma_multiply(alpha);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                }
+            });
+        }
         if was_open
             && !expanded
             && enabled
@@ -352,6 +393,56 @@ impl Widget for GlassDropdownPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         self.show(ui).response
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ValueFade {
+    alpha: f32,
+    velocity: f32,
+    preview: f32,
+    frame: u64,
+}
+
+fn value_alpha(ui: &Ui, id: egui::Id) -> f32 {
+    let preview = GlassDropdownPopup::anchor_progress(ui.ctx(), id);
+    let target = f32::from(preview.is_none());
+    let key = id.with("miuix.glass.value");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let previous = ui.data_mut(|d| d.remove_temp::<ValueFade>(key));
+    if previous.is_none() && preview.is_none() {
+        return 1.;
+    }
+    let mut fade = previous.unwrap_or(ValueFade {
+        alpha: 1.,
+        velocity: 0.,
+        preview: 0.,
+        frame,
+    });
+    if let Some(progress) = preview {
+        fade.preview = progress;
+    }
+    if ui.style().animation_time <= 0. {
+        fade.alpha = target;
+        fade.velocity = 0.;
+    } else if frame != fade.frame {
+        fade.frame = frame;
+        crate::glass_popup::spring(
+            &mut fade.alpha,
+            &mut fade.velocity,
+            ui.input(|i| i.stable_dt),
+            target,
+            0.95,
+            0.35,
+        );
+    }
+    let moving = fade.alpha != target || fade.velocity != 0.;
+    if moving {
+        ui.ctx().request_repaint();
+    }
+    if moving || preview.is_some() {
+        ui.data_mut(|d| d.insert_temp(key, fade));
+    }
+    fade.alpha.max(fade.preview).clamp(0., 1.)
 }
 
 fn end_action(ui: &mut Ui, value: &str) -> Rect {

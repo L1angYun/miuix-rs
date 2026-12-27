@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::{GlassDropdownPopup, Reveal};
+use crate::{DropdownEntry, DropdownItem, GlassDropdownPreference, GlassIconDropdownMenu};
+use egui::{
+    CentralPanel, Context, Event, Id, Key, Modifiers, PointerButton, Popup, Pos2, RawInput, Rect,
+    Sense, Ui, pos2, vec2,
+};
+use std::cell::{Cell, RefCell};
+
+fn run(ctx: &Context, time: f64, events: Vec<Event>, mut render: impl FnMut(&mut Ui)) {
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 680.))),
+        time: Some(time),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |ctx| {
+        CentralPanel::default().show(ctx, &mut render);
+    });
+}
+
+fn mouse(pos: Pos2, pressed: bool) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos),
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]
+}
+
+fn key(key: Key) -> Vec<Event> {
+    [true, false]
+        .into_iter()
+        .map(|pressed| Event::Key {
+            key,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+            physical_key: None,
+        })
+        .collect()
+}
+
+#[test]
+fn ignored_request_stays_live_then_accepting_releases_rows_in_the_same_frame() {
+    let ctx = Context::default();
+    let open = Cell::new(true);
+    let accept = Cell::new(false);
+    let log = RefCell::new(Vec::new());
+    let items = [
+        DropdownItem::new("Disabled").enabled(false),
+        DropdownItem::new("Choose"),
+    ];
+    let frame = |time, events| {
+        let mut id = Id::NULL;
+        run(&ctx, time, events, |ui| {
+            let anchor = ui.button("Options");
+            id = Popup::default_response_id(&anchor);
+            if ui
+                .allocate_response(ui.available_size(), Sense::click())
+                .clicked()
+            {
+                log.borrow_mut().push("page");
+            }
+            let result = GlassDropdownPopup::new(&anchor)
+                .on_item_click(|index| {
+                    assert_eq!(index, (0, 1));
+                    log.borrow_mut().push("item");
+                })
+                .on_dismiss_request(|| {
+                    log.borrow_mut().push("request");
+                    if accept.get() {
+                        open.set(false);
+                    }
+                })
+                .on_dismiss_finished(|| log.borrow_mut().push("finished"))
+                .show_controlled(open.get(), &[DropdownEntry::new(&items)]);
+            if let Some(index) = result {
+                assert_eq!(index, (0, 1));
+            }
+        });
+        id
+    };
+    frame(0., vec![]);
+    frame(0.03, vec![]);
+    let id = frame(0.6, vec![]);
+    let first = ctx.read_response(id).unwrap().rect.center_top() + vec2(0., 30.);
+    let second = first + vec2(0., 44.);
+    frame(0.61, mouse(first, true));
+    frame(0.62, mouse(first, false));
+    assert!(log.borrow().is_empty());
+    frame(0.63, mouse(second, true));
+    frame(0.64, mouse(second, false));
+    assert_eq!(*log.borrow(), ["item", "request"]);
+    assert!(Popup::is_id_open(&ctx, id));
+    log.borrow_mut().clear();
+    accept.set(true);
+    frame(0.65, mouse(second, true));
+    frame(0.66, mouse(second, false));
+    assert!(!Popup::is_id_open(&ctx, id));
+    frame(0.67, mouse(second, true));
+    frame(0.68, mouse(second, false));
+    assert_eq!(*log.borrow(), ["item", "request", "page"]);
+    frame(1., vec![]);
+    frame(2., vec![]);
+    assert_eq!(*log.borrow(), ["item", "request", "page", "finished"]);
+}
+
+#[test]
+fn repeated_custom_row_close_in_one_frame_requests_only_once() {
+    let ctx = Context::default();
+    let mut requests = 0;
+    run(&ctx, 0., vec![], |ui| {
+        let trigger = ui.button("Menu");
+        GlassDropdownPopup::new(&trigger)
+            .open(true)
+            .on_dismiss_request(|| requests += 1)
+            .show_content(|ui| {
+                ui.label("Unavailable");
+                ui.close();
+            });
+    });
+    assert!(ctx.cumulative_pass_nr() > 1);
+    assert_eq!(requests, 1);
+}
+
+#[test]
+fn completion_can_reopen_the_same_controlled_menu_before_the_next_click() {
+    for animate in [false, true] {
+        let ctx = Context::default();
+        if !animate {
+            ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let visible = Cell::new(true);
+        let finished = Cell::new(0);
+        let selected = Cell::new(0);
+        let frame = |time, events| {
+            let mut id = Id::NULL;
+            run(&ctx, time, events, |ui| {
+                let anchor = ui.button("Menu");
+                id = Popup::default_response_id(&anchor);
+                GlassDropdownPopup::new(&anchor)
+                    .open(visible.get())
+                    .on_item_click(|_| selected.set(selected.get() + 1))
+                    .on_dismiss_request(|| visible.set(false))
+                    .on_dismiss_finished(|| {
+                        finished.set(finished.get() + 1);
+                        if finished.get() == 1 {
+                            visible.set(true);
+                        }
+                    })
+                    .show(&[DropdownEntry::new(&[DropdownItem::new("Again")])]);
+            });
+            id
+        };
+        frame(0., vec![]);
+        let id = frame(0.8, vec![]);
+        visible.set(false);
+        frame(0.9, vec![]);
+        if animate {
+            frame(1.1, vec![]);
+        }
+        assert_eq!(finished.get(), 1);
+        assert!(visible.get() && Popup::is_id_open(&ctx, id));
+        let row = ctx.read_response(id).unwrap().rect.center_top() + vec2(0., 30.);
+        frame(1.7, mouse(row, true));
+        frame(1.72, mouse(row, false));
+        assert_eq!(selected.get(), 1);
+        assert!(!visible.get());
+        frame(2., vec![]);
+        frame(3., vec![]);
+        assert_eq!(finished.get(), 2);
+        assert!(!Popup::is_id_open(&ctx, id));
+    }
+}
+
+#[test]
+fn completing_menu_does_not_clear_a_reentrant_show_with_the_same_id() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut id = Id::NULL;
+    let mut finished = 0;
+    for (time, open) in [(0., true), (0.1, false)] {
+        run(&ctx, time, vec![], |ui| {
+            let anchor = ui.button("Menu");
+            id = Popup::default_response_id(&anchor);
+            GlassDropdownPopup::new(&anchor)
+                .open(open)
+                .on_dismiss_finished(|| {
+                    finished += 1;
+                    GlassDropdownPopup::new(&anchor)
+                        .open(true)
+                        .show_content(|ui| ui.label("Replacement"));
+                })
+                .show_content(|ui| ui.label("Original"));
+        });
+    }
+    assert_eq!(finished, 1);
+    assert!(Popup::is_id_open(&ctx, id));
+    let state = ctx
+        .data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+        .unwrap();
+    assert!(state.open && state.has_opened && state.picture.is_some());
+}
+
+#[test]
+fn outside_click_is_owned_by_the_menu_until_its_request_is_accepted() {
+    let ctx = Context::default();
+    let shown = Cell::new(true);
+    let accept = Cell::new(false);
+    let requests = Cell::new(0);
+    let page = Cell::new(0);
+    let frame = |time, events| {
+        run(&ctx, time, events, |ui| {
+            let anchor = ui.button("Menu");
+            if ui
+                .allocate_response(ui.available_size(), Sense::click())
+                .clicked()
+            {
+                page.set(page.get() + 1);
+            }
+            GlassDropdownPopup::new(&anchor)
+                .open(shown.get())
+                .on_dismiss_request(|| {
+                    requests.set(requests.get() + 1);
+                    if accept.get() {
+                        shown.set(false);
+                    }
+                })
+                .show_content(|ui| {
+                    ui.label("Choose");
+                });
+        });
+    };
+    frame(0., vec![]);
+    frame(0.8, vec![]);
+    let outside = pos2(380., 610.);
+    frame(1., mouse(outside, true));
+    frame(1.01, mouse(outside, false));
+    assert_eq!((requests.get(), page.get(), shown.get()), (1, 0, true));
+    accept.set(true);
+    frame(1.02, mouse(outside, true));
+    frame(1.03, mouse(outside, false));
+    assert_eq!((requests.get(), page.get(), shown.get()), (2, 0, false));
+    frame(1.04, mouse(outside, true));
+    frame(1.05, mouse(outside, false));
+    assert_eq!((requests.get(), page.get()), (2, 1));
+}
+
+#[test]
+fn back_keys_are_consumed_while_live_and_propagate_during_exit() {
+    for back in [Key::BrowserBack, Key::Escape] {
+        let ctx = Context::default();
+        let shown = Cell::new(true);
+        let requests = Cell::new(0);
+        let page = Cell::new(0);
+        let trigger = Cell::new(Id::NULL);
+        let frame = |time, events| {
+            run(&ctx, time, events, |ui| {
+                let anchor = ui.button("Menu");
+                trigger.set(anchor.id);
+                GlassDropdownPopup::new(&anchor)
+                    .open(shown.get())
+                    .on_dismiss_request(|| {
+                        requests.set(requests.get() + 1);
+                        if requests.get() == 2 {
+                            shown.set(false);
+                        }
+                    })
+                    .show_content(|ui| {
+                        ui.label("Choose");
+                    });
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, back)) {
+                    page.set(page.get() + 1);
+                }
+            });
+        };
+        frame(0., vec![]);
+        frame(0.8, vec![]);
+        frame(1., key(back));
+        assert_eq!(
+            (requests.get(), page.get(), shown.get()),
+            (1, 0, true),
+            "{back:?}"
+        );
+        frame(1.01, key(back));
+        assert_eq!(
+            (requests.get(), page.get(), shown.get()),
+            (2, 0, false),
+            "{back:?}"
+        );
+        assert!(ctx.memory(|m| m.has_focus(trigger.get())));
+        frame(1.02, key(back));
+        assert_eq!((requests.get(), page.get()), (2, 1), "{back:?}");
+    }
+}
+
+#[test]
+fn interrupted_exit_uses_raw_bounds_and_latest_completion_once() {
+    let ctx = Context::default();
+    let finished = RefCell::new(Vec::new());
+    let frame = |time, open, back, generation| {
+        let mut id = Id::NULL;
+        run(&ctx, time, vec![], |ui| {
+            let anchor = ui.button("Options");
+            id = Popup::default_response_id(&anchor);
+            GlassDropdownPopup::new(&anchor)
+                .open(open)
+                .back_progress(back)
+                .on_dismiss_request(|| panic!("programmatic close"))
+                .on_dismiss_finished(|| {
+                    finished.borrow_mut().push(generation);
+                    ctx.request_discard("settled popup removed");
+                })
+                .show_content(|ui| {
+                    assert!(open);
+                    ui.label("Retained contents");
+                });
+        });
+        ctx.data(|data| data.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+    };
+    assert!(frame(0., false, 0., 0).is_none());
+    frame(0.1, true, 0., 1);
+    let preview = frame(0.8, true, 1., 1).unwrap();
+    assert_eq!(preview.back.popup_fraction(preview.progress), 0.);
+    assert_eq!(preview.progress, 1.);
+    frame(0.81, false, 0., 2);
+    let partial = frame(0.86, false, 0., 2).unwrap();
+    assert!(partial.progress > 0. && partial.progress < 1.);
+    assert_eq!(partial.back.progress(), 1.);
+    let reversed = frame(0.87, true, 0., 3).unwrap();
+    assert_eq!(partial.progress, reversed.progress);
+    assert_eq!(partial.speed, reversed.speed);
+    assert_eq!(reversed.back.progress(), 0.);
+    frame(1.6, true, 0., 3);
+    frame(1.61, false, 0., 4);
+    assert!(finished.borrow().is_empty());
+    // The arc spring has crossed zero while the 200ms fade still runs.
+    assert!(frame(1.77, false, 0., 5).is_none());
+    frame(2., false, 0., 6);
+    assert_eq!(*finished.borrow(), [5]);
+}
+
+#[test]
+fn immediate_exit_and_never_opened_sibling_finish_independently() {
+    for animate in [true, false] {
+        let ctx = Context::default();
+        if !animate {
+            ctx.style_mut(|s| s.animation_time = 0.);
+        }
+        let mut finished = Vec::new();
+        for (frame, shown) in [None, Some(0), None, None, Some(1), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            run(&ctx, frame as f64 * 0.016, vec![], |ui| {
+                for n in 0..2 {
+                    let anchor = ui.button("Menu");
+                    GlassDropdownPopup::new(&anchor)
+                        .on_dismiss_finished(|| finished.push(n))
+                        .show_controlled(
+                            shown == Some(n),
+                            &[DropdownEntry::new(&[DropdownItem::new("Choose")])],
+                        );
+                }
+            });
+        }
+        assert_eq!(finished, [0, 1]);
+    }
+}
+
+#[test]
+fn preference_outside_and_back_request_dismissal_without_mutating_visibility() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let requests = Cell::new(0);
+    let finishes = Cell::new(0);
+    let mut index = 0;
+    let mut frame = |time, events, open| {
+        run(&ctx, time, events, |ui| {
+            let result = GlassDropdownPreference::new("Quality", &mut index, &["Normal", "High"])
+                .open(open)
+                .on_dismiss_request(|| requests.set(requests.get() + 1))
+                .on_dismiss_finished(|| finishes.set(finishes.get() + 1))
+                .show(ui);
+            assert_eq!(result.expanded, open);
+        });
+    };
+    frame(0., vec![], true);
+    frame(0.1, vec![], true);
+    let outside = pos2(370., 510.);
+    frame(0.2, mouse(outside, true), true);
+    frame(0.3, mouse(outside, false), true);
+    frame(0.4, key(Key::Escape), true);
+    frame(0.5, key(Key::BrowserBack), true);
+    assert_eq!((requests.get(), finishes.get()), (3, 0));
+    frame(0.6, vec![], false);
+    frame(0.7, vec![], false);
+    assert_eq!((requests.get(), finishes.get()), (3, 1));
+}
+
+#[test]
+fn preference_only_hides_the_trailing_value_and_preview_can_restore_it() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut index = 1;
+    let mut frame = |time, open, back| {
+        let mut labels = Vec::new();
+        run(&ctx, time, vec![], |ui| {
+            GlassDropdownPreference::new("Quality", &mut index, &["Normal", "High"])
+                .open(open)
+                .back_progress(back)
+                .show(ui);
+            labels = ctx.graphics(|g| {
+                g.get(ui.layer_id())
+                    .unwrap()
+                    .all_entries()
+                    .filter_map(|entry| {
+                        if let egui::Shape::Text(text) = &entry.shape {
+                            Some(text.galley.text().to_owned())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            });
+        });
+        assert!(labels.iter().any(|text| text == "Quality"));
+        labels.iter().any(|text| text == "High")
+    };
+    assert!(frame(0., false, 0.));
+    assert!(!frame(0.1, true, 0.));
+    assert!(frame(0.2, true, 1.));
+    assert!(!frame(0.3, true, 0.));
+    assert!(frame(0.4, false, 0.));
+}
+
+#[test]
+fn icon_click_keeps_empty_source_group_indices_and_current_selection() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let clicks = RefCell::new(Vec::new());
+    let items = [DropdownItem::new("Name").selected(true)];
+    let groups = [DropdownEntry::new(&[]), DropdownEntry::new(&items)];
+    let frame = |time, events| {
+        run(&ctx, time, events, |ui| {
+            let result = GlassIconDropdownMenu::new("…", "Sort", &groups)
+                .open(true)
+                .on_item_click(|index| clicks.borrow_mut().push(index))
+                .on_dismiss_request(|| panic!("two groups must not collapse by default"))
+                .show(ui);
+            assert!(result.expanded);
+        });
+    };
+    frame(0., vec![]);
+    frame(0.1, vec![]);
+    frame(0.2, key(Key::Enter));
+    frame(0.3, key(Key::Space));
+    assert_eq!(*clicks.borrow(), [(1, 0), (1, 0)]);
+}
+
+#[test]
+fn inline_child_back_returns_to_primary_and_only_a_leaf_requests_dismissal() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let log = RefCell::new(Vec::new());
+    let children = [
+        DropdownItem::new("Disabled").enabled(false),
+        DropdownItem::new("Name"),
+    ];
+    let items = [DropdownItem::new("Sort").children(&children)];
+    let frame = |time, events, open| {
+        run(&ctx, time, events, |ui| {
+            let trigger = ui.button("Menu");
+            let result =
+                GlassIconDropdownMenu::from_entry("…", "Options", &DropdownEntry::new(&items))
+                    .open(open)
+                    .on_item_click(|_| panic!("submenu trigger is not a leaf"))
+                    .on_child_click(|index| {
+                        assert_eq!(index, (0, 0, 1));
+                        log.borrow_mut().push("child");
+                    })
+                    .on_dismiss_request(|| log.borrow_mut().push("request"))
+                    .on_dismiss_finished(|| log.borrow_mut().push("finished"))
+                    .show_at(&trigger);
+            assert_eq!(result.expanded, open);
+        });
+    };
+    frame(0., vec![], true);
+    frame(0.1, vec![], true);
+    frame(0.2, key(Key::ArrowRight), true);
+    frame(0.3, key(Key::BrowserBack), true);
+    assert!(log.borrow().is_empty());
+    frame(0.4, key(Key::ArrowRight), true);
+    frame(0.5, vec![], true);
+    frame(0.6, key(Key::Enter), true);
+    assert_eq!(*log.borrow(), ["child", "request"]);
+    frame(0.7, vec![], false);
+    assert_eq!(*log.borrow(), ["child", "request", "finished"]);
+}

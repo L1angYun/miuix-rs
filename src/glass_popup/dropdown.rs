@@ -3,7 +3,7 @@
 // Adapted from the Apache-2.0 GlassDropdownPopup.kt, GlassDropdownEntries.kt
 // and GlassMotion.kt in compose-miuix-ui/miuix.
 
-use super::GlassPopup;
+use super::{GlassPopup, MenuOptions};
 use crate::{Colors, DropdownEntry, DropdownItem, GlassSurface, Symbol, typography::TextStyles};
 use egui::{
     Align2, CursorIcon, Pos2, Rect, Response, Sense, Ui, Vec2, WidgetInfo, WidgetType,
@@ -29,17 +29,27 @@ use egui::{
 pub struct GlassDropdownPopup<'a> {
     menu: GlassPopup<'a>,
     collapse: Option<bool>,
+    pub(crate) options: MenuOptions<'a>,
 }
 
 impl<'a> GlassDropdownPopup<'a> {
+    /// While mounted, the anchor value follows the predictive-back fraction.
+    pub(crate) fn anchor_progress(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+        ctx.data(|d| d.get_temp::<super::Reveal>(id.with("miuix.glass.reveal")))
+            .map(|s| s.back.progress().clamp(0., 1.))
+    }
+
     pub fn new(anchor: &'a Response) -> Self {
         let mut menu = GlassPopup::new(anchor);
         menu.dropdown = true;
         Self {
             menu,
             collapse: None,
+            options: MenuOptions::default(),
         }
     }
+    super::menu_options!();
+
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.menu = self.menu.surface(surface);
         self
@@ -67,12 +77,34 @@ impl<'a> GlassDropdownPopup<'a> {
         self
     }
 
+    /// Controlled equivalent of `open(show).show(entries)`. The caller decides
+    /// whether to accept each dismissal via `on_dismiss_request`.
+    pub fn show_controlled(
+        self,
+        show: bool,
+        entries: &[DropdownEntry<'_>],
+    ) -> Option<(usize, usize)> {
+        self.open(show).show(entries)
+    }
+
+    /// Supply custom rows. A row can request dismissal with `ui.close()`.
+    /// No content runs during collapse. Custom rows handle their own actions.
+    pub fn show_content<R>(
+        self,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<egui::InnerResponse<R>> {
+        self.menu.show_with(self.options, content)
+    }
+
     /// Return the activated group/item pair. A disabled group never reports
     /// activations. By default a multi-group selection keeps the menu open.
-    pub fn show(self, entries: &[DropdownEntry<'_>]) -> Option<(usize, usize)> {
+    /// Use [Self::on_item_click] to update state before the dismissal handler
+    /// runs. The returned pair is available after both callbacks.
+    pub fn show(mut self, entries: &[DropdownEntry<'_>]) -> Option<(usize, usize)> {
         let collapse = self.collapse.unwrap_or(entries.len() <= 1);
         let mut selected = None;
-        self.menu.show(|ui| {
+        let mut item_click = self.options.item.take();
+        self.show_content(|ui| {
             let palette = Colors::of(ui);
             let mut divider = false;
             for (group, entry) in entries
@@ -103,8 +135,11 @@ impl<'a> GlassDropdownPopup<'a> {
                             .inner
                         })
                         .inner;
-                    if response.clicked() {
+                    if selected.is_none() && response.enabled() && response.clicked() {
                         selected = Some((group, i));
+                        if let Some(click) = item_click.take() {
+                            click((group, i));
+                        }
                         if collapse {
                             ui.close();
                         }

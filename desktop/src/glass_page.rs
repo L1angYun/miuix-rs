@@ -11,7 +11,7 @@ use egui::{
 };
 use miuix::{
     ArrowPreference, Card, Divider, DropdownEntry, DropdownItem, GlassActionBar, GlassBottomSheet,
-    GlassCard, GlassDialog, GlassDialogButton, GlassFloatingActionButton, GlassIconButton,
+    GlassCard, GlassDialogButton, GlassFloatingActionButton, GlassIconButton,
     GlassIconDropdownMenu, GlassNavigationBar, GlassSearchOverlay, GlassSurface, GlassTabRow,
     GlassTextField, Palette, Preference, SliderPreference, SmallTitle, SwitchPreference, Symbol,
     VerticalScrollBar,
@@ -721,49 +721,13 @@ impl GlassPage {
 impl GlassPage {
     fn overlays(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx();
-        GlassDialog::new("Glass Dialog")
-            .id(ui.id().with("glass-dialog"))
-            .summary("Blurred background with the dialog's own three-layer material.")
-            .backdrop_texture(OVERLAY_GLASS)
-            .before_scrim(crate::gpu::dialog_capture)
-            .stroke(self.finish.stroke != 0)
-            .allow_dismiss(!self.nested)
-            .show(ctx, &mut self.dialog, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::splat(12.);
-                ui.add(GlassTextField::new(&mut self.dialog_text).hint("Input something..."));
-                if ui
-                    .add(GlassDialogButton::new("Show Another Dialog").width(ui.available_width()))
-                    .clicked()
-                {
-                    self.nested = true;
-                }
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 12.).max(2.) * 0.5;
-                    let cancel = ui.add(GlassDialogButton::new("Cancel").width(width));
-                    let confirm = ui.add(GlassDialogButton::new("Confirm").primary().width(width));
-                    if cancel.clicked() || confirm.clicked() {
-                        ui.close();
-                    }
-                });
-            });
-        GlassDialog::new("Another Glass Dialog")
-            .id(ui.id().with("glass-dialog-child"))
-            .summary("Stacked over the first dialog.")
-            .backdrop_texture(OVERLAY_GLASS)
-            .before_scrim(crate::gpu::dialog_capture)
-            .stroke(self.finish.stroke != 0)
-            .show(ctx, &mut self.nested, |ui| {
-                if ui
-                    .add(
-                        GlassDialogButton::new("Close")
-                            .primary()
-                            .width(ui.available_width()),
-                    )
-                    .clicked()
-                {
-                    ui.close();
-                }
-            });
+        crate::examples::dialog::glass_dialogs(
+            ui,
+            &mut self.dialog,
+            &mut self.nested,
+            &mut self.dialog_text,
+            self.finish.stroke != 0,
+        );
         for (half, open) in [(false, &mut self.sheet), (true, &mut self.half)] {
             let finish = self.finish;
             GlassBottomSheet::new(ui.id().with(("glass-sheet", half)))
