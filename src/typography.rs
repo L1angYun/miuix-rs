@@ -16,9 +16,11 @@
 //! ```
 
 use egui::{
-    Color32, FontFamily, FontId, Ui,
-    text::{LayoutJob, TextFormat},
+    Color32, FontFamily, FontId, Ui, Vec2,
+    text::{Galley, LayoutJob, TextFormat},
+    vec2,
 };
+use std::sync::Arc;
 
 /// Faces used by the upstream text scale. Register the corresponding families
 /// in the host's font definitions to supply real regular and bold outlines.
@@ -99,6 +101,80 @@ impl TextStyle {
         (self.line_height_points() - ui.fonts(|fonts| fonts.row_height(&id))) * 0.5
     }
 
+    /// Position a laid-out sample inside an unrounded line box. Apply this
+    /// once to the galley origin, including for text with wrapped lines.
+    ///
+    /// MiSans desktop faces include more ascent than the mobile font. Use
+    /// the actual rasterized baseline so rounding the em size cannot move
+    /// Latin text and ideographs by different amounts at fractional scales.
+    pub fn galley_offset(self, ui: &Ui, galley: &Galley) -> Vec2 {
+        let Some(row) = galley.rows.first() else {
+            return Vec2::ZERO;
+        };
+        let Some(first) = row.glyphs.first() else {
+            return Vec2::ZERO;
+        };
+        let family = self.font_weight.family();
+        if !galley
+            .job
+            .sections
+            .iter()
+            .any(|section| section.format.font_id.family == family)
+        {
+            return vec2(0., self.top_offset(ui));
+        }
+        // Use a common baseline for the whole run, including mixed scripts.
+        // Full-width glyphs have an optical center above the Latin cap center.
+        let ideographic = row.glyphs.iter().any(|g| is_cjk(g.chr));
+        let center = if ideographic { 0.39 } else { 0.365 };
+        let baseline = 0.5 * self.line_height_points() + center * self.font_size;
+        // Keep a small optical inset proportional to the first glyph's side
+        // bearings. Wide ideographs have more surrounding white space.
+        let inset = if galley.job.halign != egui::Align::LEFT {
+            0.
+        } else if ideographic {
+            0.03 * self.font_size
+        } else {
+            let bearings = first.advance_width - first.uv_rect.size.x;
+            (bearings * 0.25).max(0.).min(self.font_size * 0.025)
+        };
+        vec2(inset, baseline - first.pos.y)
+    }
+
+    /// Lay out text for painting with [Self::galley_offset]. On soft wraps,
+    /// align the first visible stem by balancing the leading glyph's side
+    /// bearings. Explicit paragraph indents and the wrap limit stay intact.
+    pub fn layout_galley(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> Arc<Galley> {
+        let job = self.layout_job(ui, text, color, max_width);
+        let mut galley = ui.painter().layout_job(job);
+        for i in 1..galley.rows.len() {
+            if galley.rows[i - 1].ends_with_newline {
+                continue;
+            }
+            let row = &galley.rows[i];
+            let Some(first) = row.glyphs.first() else {
+                continue;
+            };
+            if !first.chr.is_alphabetic() || first.uv_rect.is_nothing() {
+                continue;
+            }
+            let left = first.uv_rect.offset.x;
+            let right = first.advance_width - left - first.uv_rect.size.x;
+            let delta = (right - left).min(self.font_size / 16.);
+            let px = ui.pixels_per_point();
+            let offset = (delta * px).round() / px;
+            if offset <= 0. || row.rect().right() + offset > max_width {
+                continue;
+            }
+            let galley = Arc::make_mut(&mut galley);
+            let row = &mut galley.rows[i];
+            row.pos.x += offset;
+            galley.rect.max.x = galley.rect.max.x.max(row.rect().right());
+            galley.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        }
+        galley
+    }
+
     /// Build a wrappable egui text job with the selected font and line height.
     pub fn layout_job(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> LayoutJob {
         let font = self.font_id(ui);
@@ -106,13 +182,19 @@ impl TextStyle {
         format.line_height = Some(self.line_height_points());
         let mut job = LayoutJob::default();
         job.wrap.max_width = max_width;
-        if format.font_id.family == FontWeight::Normal.family() && !text.is_empty() {
+        if format.font_id.family == self.font_weight.family() && !text.is_empty() {
             layout_misans(ui, text, &format, &mut job);
         } else {
             job.append(text, 0., format);
         }
         job
     }
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32,
+        0x2E80..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x20000..=0x323AF)
 }
 
 // Android accumulates fractional advances. egui 0.32 rounds after each glyph,
@@ -123,8 +205,10 @@ fn layout_misans(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) 
     let font = &format.font_id;
     let scale = ui.pixels_per_point();
     ui.fonts(|fonts| {
-        let em = fonts.glyph_width(font, '天');
-        if !fonts.has_glyph(font, '天') || em <= 0. {
+        // An ideographic space supplies the actual em after the font has
+        // been rounded to an integer number of physical pixels by egui.
+        let em = fonts.glyph_width(font, '\u{3000}');
+        if !fonts.has_glyph(font, '\u{3000}') || em <= 0. {
             job.append(text, 0., format.clone());
             return;
         }
@@ -133,6 +217,7 @@ fn layout_misans(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) 
         let mut start = 0;
         let mut leading = 0.;
         let mut prev = '\0';
+        let mut previous_width = 0.;
         for (offset, ch) in text.char_indices() {
             if ch == '\n' {
                 ideal = 0.;
@@ -140,12 +225,20 @@ fn layout_misans(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) 
                 prev = ch;
                 continue;
             }
+            let advance = fonts.glyph_width(font, ch);
+            let width = advance / em;
+            // The desktop MiSans cut has wider side bearings around narrow
+            // Latin letters. Track those pairs more tightly than round forms.
             let tracking = if prev.is_ascii_alphabetic() && ch.is_ascii_alphabetic() {
-                -0.015
+                if width.min(previous_width) < 0.4 {
+                    -0.038
+                } else {
+                    -0.016
+                }
             } else if prev.is_ascii_punctuation() && ch.is_ascii_punctuation() {
                 0.022
             } else if prev.is_ascii_digit() && ch.is_ascii_digit() {
-                0.003
+                -0.003
             } else {
                 0.
             };
@@ -157,14 +250,14 @@ fn layout_misans(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) 
                 leading = adjust / scale;
                 actual += adjust;
             }
-            let advance = fonts.glyph_width(font, ch);
             let width_em = match ch {
-                ' ' if prev.is_ascii_alphanumeric() => 0.20,
-                ' ' => 0.25,
-                _ => advance / em,
+                ' ' if is_cjk(prev) => 0.225,
+                ' ' => 0.22,
+                _ => width,
             };
             ideal += width_em * font.size * scale;
             actual += (advance * scale).round();
+            previous_width = width;
             prev = ch;
         }
         job.append(&text[start..], leading, format.clone());
@@ -262,6 +355,76 @@ mod tests {
                     let format = &job.sections[0].format;
                     assert_eq!(format.font_id, FontId::proportional(style.font_size));
                     assert_eq!(format.line_height, Some(style.line_height_points()));
+                    let galley = ui.painter().layout_job(job);
+                    assert_eq!(
+                        style.galley_offset(ui, &galley),
+                        vec2(0., style.top_offset(ui))
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn ideographic_script_detection_handles_mixed_and_supplementary_text() {
+        assert!("中文かなカナ한글\u{20000}".chars().all(is_cjk));
+        assert!(!"0123 ABC àéø".chars().any(is_cjk));
+    }
+
+    #[test]
+    fn centered_baseline_tracks_script_and_extra_leading() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let baseline = |s: TextStyle, text: &str| {
+                    let job = s.layout_job(ui, text, Color32::WHITE, 200.);
+                    let galley = ui.painter().layout_job(job);
+                    galley.rows[0].glyphs[0].pos.y + s.galley_offset(ui, &galley).y
+                };
+                let style = TextStyle::new(20.);
+                let latin = baseline(style, "Sample");
+                let mixed = baseline(style, "Sample 中文");
+                assert!(mixed > latin);
+                let spaced = style.line_height(1.5);
+                let leading = spaced.line_height_points() - style.line_height_points();
+                assert!((baseline(spaced, "Sample") - latin - leading * 0.5).abs() < 0.001);
+                let empty = ui
+                    .painter()
+                    .layout_job(style.layout_job(ui, "", Color32::WHITE, 1.));
+                assert_eq!(style.galley_offset(ui, &empty), Vec2::ZERO);
+                let mut centered = style.layout_job(ui, "Center", Color32::WHITE, 100.);
+                centered.halign = egui::Align::Center;
+                let centered = ui.painter().layout_job(centered);
+                assert_eq!(style.galley_offset(ui, &centered).x, 0.);
+            });
+        });
+    }
+
+    #[test]
+    fn wrapped_lines_preserve_breaks_indents_and_cached_layout() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = TextStyle::new(17.);
+                let text = "First second third fourth\n  New paragraph";
+                let width = 92.;
+                let original =
+                    ui.painter()
+                        .layout_job(style.layout_job(ui, text, Color32::WHITE, width));
+                let aligned = style.layout_galley(ui, text, Color32::WHITE, width);
+                assert_eq!(aligned.text(), text);
+                assert_eq!(original.rows.len(), aligned.rows.len());
+                assert!(aligned.rows.len() >= 3);
+                for (index, (a, b)) in original.rows.iter().zip(&aligned.rows).enumerate() {
+                    assert_eq!(a.text(), b.text());
+                    assert!(b.rect().right() <= width.max(a.rect().right()));
+                    if index == 0 || original.rows[index - 1].ends_with_newline {
+                        assert_eq!(a.pos, b.pos);
+                    }
                 }
             });
         });

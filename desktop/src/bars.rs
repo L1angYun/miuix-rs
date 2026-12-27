@@ -2,40 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Rust counterpart of docs/demo/src/commonMain/kotlin/NavigationBarDemo.kt.
 //! The 632×300 viewport is also usable as a standalone visual regression fixture.
-use egui::{
-    Align2, Color32, FontId, Layout, Mesh, Painter, Rect, Sense, Ui, UiBuilder, pos2, vec2,
+use egui::{Align, Color32, Layout, Mesh, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use miuix::{
+    Badge, FloatingNavigationBar, NavigationBar, Palette, Symbol, geometry::fill_squircle,
+    typography::TextStyle,
 };
-use miuix::{FloatingNavigationBar, NavigationBar, Palette, Symbol, geometry::fill_squircle};
 
 const LABELS: [&str; 3] = ["Home", "Profile", "Settings"];
 const SYMBOLS: [Symbol; 3] = [Symbol::VerticalSplit, Symbol::Contacts, Symbol::Settings];
-
-fn paint_item(p: &Painter, index: usize, rect: Rect, tint: Color32, _: bool) {
-    SYMBOLS[index].paint(p, rect, tint);
-    let badge = if p.ctx().style().visuals.dark_mode {
-        Color32::from_rgb(241, 37, 34)
-    } else {
-        Color32::from_rgb(233, 70, 52)
-    };
-    let center = rect.right_top();
-    match index {
-        1 => {
-            let at = center + vec2(-4., 6.);
-            p.circle_filled(at, 8., badge);
-            p.text(
-                at,
-                Align2::CENTER_CENTER,
-                "8",
-                FontId::proportional(11.),
-                Color32::WHITE,
-            );
-        }
-        2 => {
-            p.circle_filled(center + vec2(-3., 3.), 3., badge);
-        }
-        _ => {}
-    }
-}
 
 /// Two independently selectable examples, just as in the upstream docs.
 #[derive(Default)]
@@ -47,12 +21,7 @@ pub struct Bars {
 impl Bars {
     pub fn show(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
-        let stacked = width < 560.;
-        let h = if stacked { 192. } else { 268. };
-        let (r, _) = ui.allocate_exact_size(
-            vec2(width, if stacked { h * 2. + 48. } else { h + 32. }),
-            Sense::hover(),
-        );
+        let (r, _) = ui.allocate_exact_size(vec2(width, 300.), Sense::hover());
         let palette = Palette::of(ui);
         let (a, b) = if palette.dark {
             (Color32::from_rgb(46, 33, 24), Color32::from_rgb(42, 30, 30))
@@ -75,55 +44,53 @@ impl Bars {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         ui.painter().add(mesh);
-        let w = if stacked {
-            (width - 32.).max(1.)
-        } else {
-            ((width - 48.) * 0.5).min(292.)
-        };
-        let left = r.center().x - if stacked { w / 2. } else { w + 8. };
+        let w = ((width - 48.) * 0.5).clamp(1., 292.);
+        let left = r.center().x - w - 8.;
         for (i, index) in [&mut self.docked, &mut self.floating]
             .into_iter()
             .enumerate()
         {
-            let offset = if stacked {
-                vec2(0., h + 16.)
-            } else {
-                vec2(w + 16., 0.)
-            };
-            let panel =
-                Rect::from_min_size(pos2(left, r.top() + 16.) + offset * i as f32, vec2(w, h));
+            let origin = pos2(left + (w + 16.) * i as f32, r.top() + 16.);
+            let panel = Rect::from_min_size(origin, vec2(w, r.height() - 32.));
             fill_squircle(ui.painter(), panel, 16., palette.page_surface);
-            // The documentation viewport reserves 24 points below both bars.
-            let bottom = panel.bottom() - 24.;
-            let top = bottom - if i == 0 { 57. } else { 52. };
-            let bounds = Rect::from_min_max(pos2(panel.left(), top), pos2(panel.right(), bottom));
             let mut bar = ui.new_child(
                 UiBuilder::new()
                     .id_salt(("bars", i))
-                    .layout(Layout::top_down(egui::Align::Min))
-                    .max_rect(bounds),
+                    .layout(Layout::bottom_up(Align::Center))
+                    .max_rect(panel),
             );
-            if i == 0 {
+            bar.shrink_clip_rect(panel);
+            let response = if i == 0 {
+                // The scaffold already supplies the surface behind the bar,
+                // including the card's continuous lower corners.
                 bar.add(
                     NavigationBar::new(index, &LABELS)
-                        .icon_painter(paint_item)
-                        .default_window_insets_padding(false),
-                );
+                        .symbols(&SYMBOLS)
+                        .color(Color32::TRANSPARENT)
+                        .badge(1, Badge::new("8"))
+                        .badge(2, Badge::dot()),
+                )
             } else {
                 bar.add(
                     FloatingNavigationBar::new(index, &LABELS)
-                        .icon_painter(paint_item)
-                        .default_window_insets_padding(false),
-                );
-            }
-            let center = pos2(panel.center().x, (panel.top() + top) * 0.5);
-            ui.painter_at(panel).text(
-                center,
-                Align2::CENTER_CENTER,
-                format!("Current: {}", LABELS[*index]),
-                FontId::proportional(32.0_f32.min(w / 8.3)),
+                        .symbols(&SYMBOLS)
+                        .badge(1, Badge::new("8"))
+                        .badge(2, Badge::dot()),
+                )
+            };
+            let center = pos2(panel.center().x, (panel.top() + response.rect.top()) * 0.5);
+            let title = TextStyle::new(32.);
+            let mut job = title.layout_job(
+                ui,
+                &format!("Current: {}", LABELS[*index]),
                 palette.on_background,
+                panel.width(),
             );
+            job.halign = Align::Center;
+            let painter = ui.painter_at(panel);
+            let caption = painter.layout_job(job);
+            let at = center - caption.rect.center().to_vec2() + title.galley_offset(ui, &caption);
+            painter.galley(at, caption, palette.on_background);
         }
     }
 }

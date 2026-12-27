@@ -14,7 +14,7 @@ use egui::{
 use crate::{
     geometry::fill_squircle,
     motion::{snap, spring},
-    theme::Palette,
+    theme::{Colors, Palette},
 };
 
 fn unit(value: f32) -> f32 {
@@ -510,6 +510,7 @@ impl Widget for Slider<'_> {
         }
         response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*self.value), ""));
         let colors = Palette::of(ui);
+        let scheme = Colors::installed(ui);
         let id = response.id.with("slider_fraction");
         let target = if valid { self.fraction() } else { 0.0 };
         let dragging = response.dragged_by(PointerButton::Primary);
@@ -525,7 +526,13 @@ impl Widget for Slider<'_> {
             .is_some_and(|pos| track.near(pos, fraction));
         let scale = thumb_scale(ui, &response, over_thumb);
         let (background, fill, thumb) = if enabled {
-            (colors.track, colors.primary, colors.on_primary)
+            (
+                scheme
+                    .as_ref()
+                    .map_or(colors.track, |c| c.slider_background),
+                colors.primary,
+                colors.on_primary,
+            )
         } else {
             (
                 colors.disabled,
@@ -535,8 +542,19 @@ impl Widget for Slider<'_> {
         };
         let painter = ui.painter();
         fill_squircle(painter, rect, 14.0, background);
-        if dragging {
-            fill_squircle(painter, rect, 14.0, Color32::from_black_alpha(11));
+        // Miuix adds a 4.4% black overlay behind the selection while dragging.
+        let drag_alpha = if scheme.is_some() && ui.style().animation_time > 0. {
+            let progress = ui.ctx().animate_bool_with_time(
+                response.id.with("slider_track_alpha"),
+                dragging,
+                0.15,
+            );
+            (progress * 0.044 * 255.).round() as u8
+        } else {
+            11 * u8::from(dragging)
+        };
+        if drag_alpha > 0 {
+            fill_squircle(painter, rect, 14.0, Color32::from_black_alpha(drag_alpha));
         }
         fill_squircle(
             painter,
@@ -546,15 +564,19 @@ impl Widget for Slider<'_> {
         );
         let intervals = u32::from(self.steps) + 1;
         if self.show_points && self.steps > 0 && (length - 28.0) / intervals as f32 > 8.0 {
+            let (selected, unselected) = if !enabled {
+                (thumb.gamma_multiply(0.6), thumb.gamma_multiply(0.3))
+            } else if let Some(c) = scheme {
+                (c.slider_key_point_foreground, c.slider_key_point)
+            } else {
+                (
+                    colors.on_primary.gamma_multiply(0.48),
+                    colors.foreground_variant.gamma_multiply(0.48),
+                )
+            };
             for index in 0..=intervals {
                 let t = index as f32 / intervals as f32;
-                let color = if !enabled {
-                    thumb.gamma_multiply(if t <= fraction { 0.6 } else { 0.3 })
-                } else if t <= fraction {
-                    colors.on_primary.gamma_multiply(0.48)
-                } else {
-                    colors.foreground_variant.gamma_multiply(0.48)
-                };
+                let color = if t <= fraction { selected } else { unselected };
                 painter.circle_filled(track.point(t), 28.0 / 7.5, color);
             }
         }
@@ -802,6 +824,80 @@ mod tests {
         let radio = |events| frame(&ctx, events, |ui| ui.add(RadioButton::new(false)));
         radio(vec![]).request_focus();
         assert!(radio(key(Key::Enter)).clicked());
+    }
+
+    #[test]
+    fn slider_paints_scheme_roles_and_honors_legacy_tracks() {
+        let ctx = Context::default();
+        let paint = |enabled: bool, vertical: bool| {
+            let mut drawn = Vec::new();
+            frame(&ctx, vec![], |ui| {
+                let layer = ui.layer_id();
+                let first = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                let mut value = 0.25;
+                let slider = Slider::new(&mut value, 0.0..=1.0)
+                    .width(180.)
+                    .steps(1)
+                    .show_key_points(true);
+                let response =
+                    ui.add_enabled(enabled, if vertical { slider.vertical() } else { slider });
+                drawn = ctx.graphics(|g| {
+                    g.get(layer)
+                        .unwrap()
+                        .all_entries()
+                        .skip(first.0)
+                        .filter_map(|item| match &item.shape {
+                            Shape::Path(path) => Some(path.fill),
+                            Shape::Circle(circle) => Some(circle.fill),
+                            _ => None,
+                        })
+                        .collect()
+                });
+                response
+            });
+            drawn
+        };
+
+        let mut scheme = Colors::fixed(false);
+        scheme.slider_background = Color32::from_black_alpha(37);
+        scheme.slider_key_point = Color32::RED;
+        scheme.slider_key_point_foreground = Color32::GREEN;
+        scheme.apply(&ctx);
+        for vertical in [false, true] {
+            assert_eq!(
+                paint(true, vertical),
+                [
+                    scheme.slider_background,
+                    scheme.primary,
+                    scheme.slider_key_point_foreground,
+                    scheme.slider_key_point,
+                    scheme.slider_key_point,
+                    scheme.on_primary,
+                ]
+            );
+            let thumb = scheme.disabled_on_primary;
+            assert_eq!(
+                paint(false, vertical),
+                [
+                    scheme.disabled_secondary,
+                    scheme.disabled_primary_slider,
+                    thumb.gamma_multiply(0.6),
+                    thumb.gamma_multiply(0.3),
+                    thumb.gamma_multiply(0.3),
+                    thumb,
+                ]
+            );
+        }
+        let custom = Palette {
+            track: Color32::BLUE,
+            foreground_variant: Color32::GREEN,
+            ..Palette::DARK
+        };
+        custom.apply(&ctx);
+        let legacy = paint(true, false);
+        assert_eq!(legacy[0], custom.track);
+        assert_eq!(legacy[2], custom.on_primary.gamma_multiply(0.48));
+        assert_eq!(legacy[3], custom.foreground_variant.gamma_multiply(0.48));
     }
 
     #[test]

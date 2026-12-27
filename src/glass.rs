@@ -9,7 +9,7 @@
 //! backdrop. Without either, the bar uses the theme surface container.
 
 use crate::{
-    Palette,
+    Badge, Palette,
     geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points, squircle_points_with_extension},
 };
 use egui::{
@@ -29,6 +29,33 @@ const FOLLOW: (f32, f32) = (1., 0.15);
 
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
 
+/// Badge changes never replace a destination's drag or selection state.
+#[derive(Default)]
+pub(crate) struct Badges<'a>(Vec<Option<Badge<'a>>>);
+
+impl<'a> Badges<'a> {
+    pub(crate) fn set(&mut self, index: usize, count: usize, badge: Badge<'a>) {
+        if index < count {
+            if index >= self.0.len() {
+                self.0.resize(index + 1, None);
+            }
+            self.0[index] = Some(badge);
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Badge<'a>> {
+        self.0.get(index).copied().flatten()
+    }
+
+    pub(crate) fn overlap(width: f32) -> Vec2 {
+        if width > 6. {
+            vec2(12., 14.)
+        } else {
+            Vec2::splat(6.)
+        }
+    }
+}
+
 /// Equal-width destinations with an animated indicator. Dragging previews the
 /// hovered destination and commits only on release. Empty captions omit text.
 #[must_use = "Add this widget to a Ui with ui.add(...)"]
@@ -37,6 +64,7 @@ pub struct GlassNavigationBar<'a> {
     labels: &'a [&'a str],
     icons: &'a [&'a str],
     paint_icon: Option<Box<IconPainter<'a>>>,
+    badges: Badges<'a>,
     margin: f32,
     gap: f32,
     limit: f32,
@@ -58,6 +86,7 @@ impl<'a> GlassNavigationBar<'a> {
             labels,
             icons: &[],
             paint_icon: None,
+            badges: Badges::default(),
             margin: 24.,
             gap: 21.,
             limit: f32::INFINITY,
@@ -74,6 +103,12 @@ impl<'a> GlassNavigationBar<'a> {
 
     pub fn icons(mut self, icons: &'a [&'a str]) -> Self {
         self.icons = icons;
+        self
+    }
+
+    /// Overlay a dot or short count on an icon without widening its slot.
+    pub fn badge(mut self, index: usize, badge: Badge<'a>) -> Self {
+        self.badges.set(index, self.labels.len(), badge);
         self
     }
 
@@ -519,7 +554,7 @@ impl Motion {
     }
 }
 
-fn nav_content(x: f32) -> f32 {
+pub(crate) fn nav_content(x: f32) -> f32 {
     // Cubic-bezier(0.33,0,0.67,1).
     let mut t = x;
     for _ in 0..3 {
@@ -620,15 +655,20 @@ impl GlassNavigationBar<'_> {
         });
         let mut items = Vec::with_capacity(n);
         let mut capture = false;
+        let rtl = ui.layout().prefer_right_to_left();
+        let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
+        let start_edge = if rtl { bar.right() } else { bar.left() };
+        let sign = if rtl { -1. } else { 1. };
         for i in 0..n {
+            let column = visual_index(i);
             let mut cell = Rect::from_min_size(
-                bar.min + vec2(INSET + i as f32 * slot, 0.),
+                bar.min + vec2(INSET + column as f32 * slot, 0.),
                 vec2(slot, height),
             );
-            if !actions && i == 0 {
+            if !actions && column == 0 {
                 cell.min.x = bar.left();
             }
-            if !actions && i + 1 == n {
+            if !actions && column + 1 == n {
                 cell.max.x = bar.right();
             }
             let item = ui.interact(
@@ -665,12 +705,12 @@ impl GlassNavigationBar<'_> {
                 && capture
                 && let Some(start) = origin
             {
-                let x = start.x - bar.left();
+                let x = sign * (start.x - start_edge);
                 let i = index_at(x, slot, n);
                 let target = at_slot(i, slot);
                 state.aim(target, false, None);
                 state.gesture = Some(Gesture {
-                    origin: bar.left(),
+                    origin: start_edge,
                     last: start.x,
                     slot,
                     grab: x - target[0],
@@ -679,17 +719,17 @@ impl GlassNavigationBar<'_> {
                 });
             }
             if let Some(mut gesture) = state.gesture {
-                let next = index_at(pos.x - gesture.origin, gesture.slot, n);
+                let next = index_at(sign * (pos.x - gesture.origin), gesture.slot, n);
                 if release {
                     active = next;
                     state.gesture = None;
                 } else if down {
-                    let delta = pos.x - gesture.last;
+                    let delta = sign * (pos.x - gesture.last);
                     let moved = origin.is_some_and(|start| (pos.x - start.x).abs() >= 8.);
                     if (gesture.following || moved) && delta != 0. {
                         let changed = gesture.current != next;
                         let target = drag_target(
-                            pos.x - bar.left() - gesture.grab,
+                            sign * (pos.x - start_edge) - gesture.grab,
                             slot + 2. * OVERHANG,
                             w,
                             delta,
@@ -724,6 +764,11 @@ impl GlassNavigationBar<'_> {
         surface(ui.painter(), bar, body, p.dark, &self);
         let left = state.edges[0].value.clamp(EDGE, w - EDGE);
         let right = state.edges[1].value.clamp(left, w - EDGE);
+        let (left, right) = if rtl {
+            (w - right, w - left)
+        } else {
+            (left, right)
+        };
         let chip = Rect::from_min_max(
             bar.min + vec2(left, EDGE),
             bar.min + vec2(right, height - EDGE),
@@ -786,25 +831,22 @@ impl GlassNavigationBar<'_> {
                     tint.gamma_multiply(*alpha.end() * strength),
                 );
             }
-            color = color.gamma_multiply(1. - 0.4 * strength);
+            let press_alpha = 1. - 0.4 * strength;
+            color = color.gamma_multiply(press_alpha);
             let painter = ui.painter_at(item.rect);
             // Compose measures the weighted row in physical pixels, then
             // rounds each child's center within those measured slot edges.
             let ppp = ui.pixels_per_point();
             let edge = |n: usize| ((bar.left() + INSET + n as f32 * slot) * ppp).round();
-            let x = ((edge(i) + edge(i + 1)) * 0.5).ceil() / ppp;
+            let column = visual_index(i);
+            let x = ((edge(column) + edge(column + 1)) * 0.5).ceil() / ppp;
             let text_h = caption
                 .as_ref()
                 .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
             let center = pos2(x, bar.center().y - text_h / 2.);
+            let icon = Rect::from_center_size(center, Vec2::splat(ICON));
             if let Some(draw) = &self.paint_icon {
-                draw(
-                    &painter,
-                    i,
-                    Rect::from_center_size(center, Vec2::splat(ICON)),
-                    color,
-                    selected,
-                );
+                draw(&painter, i, icon, color, selected);
             } else if !glyph(i).is_empty() {
                 painter.text(
                     center,
@@ -813,6 +855,22 @@ impl GlassNavigationBar<'_> {
                     FontId::proportional(ICON),
                     color,
                 );
+            }
+            if icon_height(i) > 0.
+                && let Some(badge) = self.badges.get(i)
+            {
+                // BadgedBox is inside the pressed graphics layer. Its own
+                // error color is independent of the animated icon tint.
+                let opacity = ui.opacity();
+                ui.multiply_opacity(press_alpha);
+                if rtl {
+                    let size = badge.size(ui);
+                    let origin = icon.left_top() + Badges::overlap(size.x) - size;
+                    badge.paint(ui, Rect::from_min_size(origin, size));
+                } else {
+                    badge.paint_on(ui, icon);
+                }
+                ui.set_opacity(opacity);
             }
             if let Some(g) = caption {
                 let center = pos2(x, bar.center().y + icon_height(i) / 2.);
@@ -834,6 +892,80 @@ impl GlassNavigationBar<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badges_share_the_icon_anchor_and_do_not_move_the_five_destinations() {
+        let labels = ["Home", "Icon", "Color", "TextStyle", "Settings"];
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 120.));
+        for (palette, badge_color) in [
+            (Palette::LIGHT, Color32::from_rgb(0xe9, 0x46, 0x34)),
+            (Palette::DARK, Color32::from_rgb(0xf1, 0x25, 0x22)),
+        ] {
+            let ctx = egui::Context::default();
+            palette.apply(&ctx);
+            let render = |badges| {
+                let mut selected = 0;
+                let mut bounds = Rect::NOTHING;
+                let icons = std::cell::RefCell::new([Rect::NOTHING; 5]);
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                let mut bar = GlassNavigationBar::new(&mut selected, &labels)
+                                    .icon_painter(|_, i, rect, _, _| icons.borrow_mut()[i] = rect);
+                                if badges {
+                                    bar = bar
+                                        .badge(1, Badge::new("8"))
+                                        .badge(3, Badge::dot())
+                                        .badge(usize::MAX, Badge::dot());
+                                }
+                                bounds = ui.add(bar).rect;
+                                assert_eq!(ui.opacity(), 1.);
+                            });
+                    },
+                );
+                let shapes = output
+                    .shapes
+                    .iter()
+                    .filter_map(|entry| {
+                        if let Shape::Path(path) = &entry.shape
+                            && path.fill == badge_color
+                        {
+                            return Some(Rect::from_points(&path.points));
+                        }
+                        None
+                    })
+                    .collect::<Vec<_>>();
+                (bounds, icons.into_inner(), shapes)
+            };
+            let (plain, icons, empty) = render(false);
+            let (bar, anchors, badges) = render(true);
+            assert_eq!(bar, plain);
+            assert_eq!(anchors, icons);
+            assert!(empty.is_empty());
+            assert_eq!(badges.len(), 2);
+            assert!(badges[0].width() >= 16.);
+            assert!((badges[0].height() - 16.).abs() < 0.001);
+            assert!(
+                badges[0]
+                    .min
+                    .distance(anchors[1].right_top() - vec2(12., 2.))
+                    < 0.001
+            );
+            assert!((badges[1].size() - Vec2::splat(6.)).length() < 0.001);
+            assert!(
+                badges[1]
+                    .min
+                    .distance(anchors[3].right_top() - vec2(6., 0.))
+                    < 0.001
+            );
+        }
+    }
 
     #[test]
     fn glass_uses_screen_uvs_and_the_same_icon_tint_in_each_slot() {

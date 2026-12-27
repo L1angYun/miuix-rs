@@ -1,15 +1,22 @@
-// Copyright 2025, compose-miuix-ui contributors
-// Copyright 2026, compose-miuix-ui contributors
+// Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Native adaptation of basic/NavigationBar.kt, basic/NavigationRail.kt and
 //! internal/NavigationBarInsets.kt. Sizes are in egui logical points.
+//!
+//! The returned response changes when the selected index changes. The rail's
+//! optional expansion toggle updates its own state independently of selection.
 
-use crate::{geometry::fill_squircle, theme::Palette};
+use crate::{Badge, Palette, Symbol, geometry::fill_squircle, typography::TextStyle};
 use egui::{
-    Align2, Color32, FontId, Painter, Rect, Response, Sense, Ui, Vec2, Widget, WidgetInfo,
-    WidgetType, pos2, vec2,
+    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Painter, Rect, Response, Sense, Ui,
+    UiBuilder, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
+
+mod bars;
+mod rail;
+#[cfg(test)]
+mod regression;
 
 const DIVIDER: f32 = 0.75;
 const RAIL_PADDING: f32 = 24.;
@@ -35,6 +42,28 @@ pub enum NavigationBarDisplayMode {
 
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
 
+#[derive(Clone, Copy, Default)]
+struct Item<'a> {
+    disabled: bool,
+    badge: Option<Badge<'a>>,
+    colors: Option<[Color32; 2]>,
+}
+
+#[derive(Default)]
+struct Insets {
+    start: f32,
+    end: f32,
+    top: f32,
+    bottom: f32,
+    caption: f32,
+    screen_radius: f32,
+    disabled: bool,
+}
+
+fn points(value: f32) -> f32 {
+    if value.is_finite() { value.max(0.) } else { 0. }
+}
+
 /// Shared implementation of the navigation widgets.
 #[must_use = "Add this widget to a Ui with ui.add(...)"]
 pub struct Navigation<'a, const VERTICAL: bool, const FLOATING: bool = false> {
@@ -42,43 +71,15 @@ pub struct Navigation<'a, const VERTICAL: bool, const FLOATING: bool = false> {
     labels: &'a [&'a str],
     icons: &'a [&'a str],
     paint_icon: Option<Box<IconPainter<'a>>>,
+    options: Vec<Item<'a>>,
     width: Option<f32>,
     divider: bool,
     mode: NavigationBarDisplayMode,
-    expanded: bool,
-    bottom_inset: Option<f32>,
-}
-
-impl Navigation<'_, false> {
-    /// Defaults to showing both the icon and label.
-    pub fn mode(mut self, mode: NavigationBarDisplayMode) -> Self {
-        self.mode = mode;
-        self
-    }
-}
-
-impl Navigation<'_, true> {
-    /// Switch between stacked items and the 240-point rail with inline labels.
-    pub fn expanded(mut self, expanded: bool) -> Self {
-        self.expanded = expanded;
-        self
-    }
-}
-
-impl<const F: bool> Navigation<'_, false, F> {
-    /// Turn off when an enclosing container already handles bottom padding.
-    pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
-        self.bottom_inset = enabled.then_some(self.bottom_inset.unwrap_or(0.));
-        self
-    }
-
-    /// Supply a host system inset. Desktop defaults to zero.
-    pub fn bottom_inset(mut self, points: f32) -> Self {
-        if points.is_finite() {
-            self.bottom_inset = Some(points.max(0.));
-        }
-        self
-    }
+    color: Option<Color32>,
+    font_scale: f32,
+    insets: Insets,
+    bar: bars::Options,
+    rail: rail::Options<'a>,
 }
 
 impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
@@ -89,15 +90,19 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
             labels,
             icons: &[],
             paint_icon: None,
+            options: Vec::new(),
             width: None,
             divider: !F,
             mode: NavigationBarDisplayMode::default(),
-            expanded: false,
-            bottom_inset: Some(0.),
+            color: None,
+            font_scale: 1.,
+            insets: Insets::default(),
+            bar: bars::Options::default(),
+            rail: rail::Options::default(),
         }
     }
 
-    /// Set the total width. Invalid values restore the default.
+    /// Set the total width, including any divider. Invalid values restore the default.
     pub fn width(mut self, width: f32) -> Self {
         self.width = (width.is_finite() && width > 0.).then_some(width);
         self
@@ -119,150 +124,392 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         self
     }
 
+    /// Paint Miuix symbols at their native navigation sizes.
+    pub fn symbols(self, symbols: &'a [Symbol]) -> Self {
+        self.icon_painter(move |painter, index, rect, tint, _| {
+            if let Some(icon) = symbols.get(index) {
+                icon.paint(painter, rect, tint);
+            }
+        })
+    }
+
     /// Toggle the top divider, trailing rail divider or floating outline.
     pub fn show_divider(mut self, show: bool) -> Self {
         self.divider = show;
         self
     }
 
-    fn items(&mut self, ui: &Ui, response: &mut Response, first: Rect, step: Vec2) {
+    /// Override the theme surface.
+    pub fn color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Scale caption text independently of icons and hit targets.
+    pub fn font_scale(mut self, scale: f32) -> Self {
+        if scale.is_finite() && scale > 0. {
+            self.font_scale = scale;
+        }
+        self
+    }
+
+    /// Turn off when an enclosing container already handles system padding.
+    pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
+        self.insets.disabled = !enabled;
+        self
+    }
+
+    /// Supply the union of the navigation bar and display cutout insets.
+    /// The rail uses only the start edge.
+    pub fn horizontal_insets(mut self, start: f32, end: f32) -> Self {
+        self.insets.start = points(start);
+        self.insets.end = points(end);
+        self
+    }
+
+    /// Supply a host system inset. Desktop defaults to zero.
+    pub fn bottom_inset(mut self, value: f32) -> Self {
+        if value.is_finite() {
+            self.insets.bottom = points(value);
+        }
+        self
+    }
+
+    fn options_mut(&mut self, index: usize) -> Option<&mut Item<'a>> {
+        if index >= self.labels.len() {
+            return None;
+        }
+        if self.options.len() <= index {
+            self.options.resize(index + 1, Item::default());
+        }
+        self.options.get_mut(index)
+    }
+
+    /// Disabled destinations retain their selection and normal resting colors.
+    pub fn item_enabled(mut self, index: usize, enabled: bool) -> Self {
+        if let Some(item) = self.options_mut(index) {
+            item.disabled = !enabled;
+        }
+        self
+    }
+
+    /// Anchor a badge to the icon without affecting tab size or hit testing.
+    pub fn badge(mut self, index: usize, badge: Badge<'a>) -> Self {
+        if let Some(item) = self.options_mut(index) {
+            item.badge = Some(badge);
+        }
+        self
+    }
+
+    fn item(&self, index: usize) -> Item<'a> {
+        self.options.get(index).copied().unwrap_or_default()
+    }
+
+    fn glyph(&self, index: usize) -> &str {
+        self.icons.get(index).copied().unwrap_or("").trim()
+    }
+
+    fn has_icon(&self, index: usize) -> bool {
+        self.paint_icon.is_some() || !self.glyph(index).is_empty()
+    }
+
+    fn divider_size(&self) -> f32 {
+        if self.divider { DIVIDER } else { 0. }
+    }
+
+    fn paint_icon(&self, ui: &mut Ui, tab: &Tab, bounds: Rect, tint: Color32) {
+        let painter = ui.painter_at(tab.hit.rect);
+        if let Some(draw) = &self.paint_icon {
+            draw(&painter, tab.index, bounds, tint, tab.selected);
+        } else {
+            painter.text(
+                bounds.center(),
+                Align2::CENTER_CENTER,
+                self.glyph(tab.index),
+                FontId::proportional(bounds.height()),
+                tint,
+            );
+        }
+        if let Some(badge) = self.item(tab.index).badge {
+            let mut layer = ui.new_child(UiBuilder::new().max_rect(tab.hit.rect));
+            layer.shrink_clip_rect(tab.hit.rect);
+            badge.paint_on(&layer, bounds);
+        }
+    }
+
+    // Register the entire group before painting to avoid one-frame double
+    // selection. egui maps its mutually exclusive choice roles to AccessKit.
+    fn tabs(&mut self, ui: &mut Ui, response: &mut Response, rects: &[Rect]) -> Vec<Tab> {
         let mut active = (*self.selected).min(self.labels.len() - 1);
-        let mut items = Vec::with_capacity(self.labels.len());
-        // Resolve input before painting so a click updates both tabs at once.
-        for index in 0..self.labels.len() {
-            let cell = first.translate(step * index as f32);
-            let item = ui.interact(cell, response.id.with(index), Sense::click());
-            if item.enabled() && item.clicked() {
+        let mut tabs = Vec::with_capacity(rects.len());
+        response.widget_info(|| WidgetInfo::new(WidgetType::RadioGroup));
+        for (index, &rect) in rects.iter().enumerate() {
+            let id = response.id.with(index);
+            let mut hit = if self.item(index).disabled {
+                ui.new_child(UiBuilder::new().disabled().max_rect(rect))
+                    .interact(rect, id, Sense::click())
+            } else {
+                ui.interact(rect, id, Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+            };
+            let (pressed, activated) = activation(ui, &mut hit);
+            if activated {
                 active = index;
-                item.request_focus();
             }
-            items.push(item);
+            tabs.push(Tab {
+                index,
+                hit,
+                pressed,
+                selected: false,
+            });
         }
         if ui.is_enabled() && *self.selected != active {
             *self.selected = active;
             response.mark_changed();
+            ui.ctx().request_repaint();
         }
-
-        let palette = Palette::of(ui);
-        for (index, item) in items.into_iter().enumerate() {
-            let selected = index == active;
-            let label = self.labels[index];
-            item.widget_info(|| {
-                WidgetInfo::selected(WidgetType::RadioButton, item.enabled(), selected, label)
+        move_focus(ui, &tabs, V);
+        for tab in &mut tabs {
+            tab.selected = tab.index == active;
+            tab.hit.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::RadioButton,
+                    tab.hit.enabled(),
+                    tab.selected,
+                    self.labels[tab.index],
+                )
             });
-            let cell = item.rect;
-            let painter = ui.painter_at(cell);
-            let pressed = item.enabled() && item.is_pointer_button_down_on();
-            let glyph = self.icons.get(index).copied().unwrap_or("").trim();
-            let has_icon = self.paint_icon.is_some() || !glyph.is_empty();
-            let tint = if V {
-                palette.on_surface_container
-            } else {
-                content_color(palette.on_surface_container, selected, pressed)
-            };
+            *response |= tab.hit.clone();
+        }
+        tabs
+    }
+}
 
-            let mut icon_center = cell.center();
-            let mut text = cell;
-            let mut alpha = 1.;
-            if V {
-                let indicator = if self.expanded {
-                    icon_center.x = cell.left() + 40.;
-                    if has_icon {
-                        text.min.x = cell.left() + 70.;
-                        text.max.x = cell.right() - 26.;
+struct Tab {
+    index: usize,
+    hit: Response,
+    pressed: bool,
+    selected: bool,
+}
+
+impl Tab {
+    fn focus(&self, ui: &Ui, rect: Rect) {
+        if self.hit.enabled() && self.hit.has_focus() {
+            ui.painter_at(self.hit.rect).rect_stroke(
+                rect.shrink(2.),
+                12.,
+                (1.5, Palette::of(ui).primary),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+/// Capture padding, separators and disabled destinations without making the
+/// background a separate keyboard stop or reporting it as a tab click.
+fn consume_background(ui: &Ui, id: Id, rect: Rect) {
+    let _ = ui.interact(
+        rect,
+        id.with("surface"),
+        Sense::click() - Sense::focusable_noninteractive(),
+    );
+}
+
+fn activation(ui: &Ui, hit: &mut Response) -> (bool, bool) {
+    use egui::response::Flags;
+    let id = hit.id.with("key");
+    let pointer_id = hit.id.with("press-origin");
+    let focused = hit.has_focus();
+    let cancelled = ui.input(|input| {
+        !input.focused
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
                     }
-                    cell.shrink2(vec2(12., 0.))
-                } else if has_icon {
-                    icon_center.y = cell.top() + 30.;
-                    text.min.y = cell.top() + 52.;
-                    text.max.y = cell.bottom() - 12.;
-                    Rect::from_center_size(icon_center, vec2(56., 36.))
-                } else {
-                    cell.shrink(12.)
-                };
-                if selected {
-                    fill_squircle(&painter, indicator, 16., palette.surface_container_high);
-                }
-                if pressed {
-                    let overlay = tint.gamma_multiply(0.1);
-                    if self.expanded {
-                        fill_squircle(&painter, indicator, 16., overlay);
-                    } else {
-                        painter.rect_filled(cell, 0., overlay);
-                    }
-                }
-            } else if has_icon {
-                alpha = match self.mode {
-                    _ if F => 0.,
-                    NavigationBarDisplayMode::IconOnly => 0.,
-                    NavigationBarDisplayMode::IconAndText => 1.,
-                    NavigationBarDisplayMode::IconWithSelectedLabel => {
-                        let duration = if ui.style().animation_time > 0. {
-                            0.3
-                        } else {
-                            0.
-                        };
-                        ui.ctx().animate_bool_with_time_and_easing(
-                            item.id.with("label"),
-                            selected,
-                            duration,
-                            fast_out_slow_in,
-                        )
-                    }
-                };
-                icon_center.y = egui::lerp(cell.center().y..=cell.top() + 21., alpha);
-                text.min.y = cell.top() + 34.;
-                text.max.y = text.min.y + 14.4;
-            }
-            if has_icon {
-                let size = if V || F { 28. } else { 26. };
-                if let Some(draw) = &self.paint_icon {
-                    draw(
-                        &painter,
-                        index,
-                        Rect::from_center_size(icon_center, Vec2::splat(size)),
-                        tint,
-                        selected,
-                    );
-                } else {
-                    painter.text(
-                        icon_center,
-                        Align2::CENTER_CENTER,
-                        glyph,
-                        FontId::proportional(size),
-                        tint,
-                    );
-                }
-            }
-            if alpha > 0. && text.is_positive() {
-                let font = if self.expanded {
-                    16.
-                } else if has_icon {
-                    12.
-                } else {
-                    14.
-                };
-                let color = tint.gamma_multiply(alpha);
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    label.to_owned(),
-                    FontId::proportional(font),
-                    color,
-                );
-                job.wrap.max_width = text.width();
-                job.wrap.max_rows = 1;
-                job.wrap.break_anywhere = true;
-                let galley = painter.layout_job(job);
-                let mut pos = text.center() - galley.size() * 0.5;
-                if self.expanded && has_icon {
-                    pos.x = text.left();
-                }
-                // egui's default proportional family has no bold face.
-                if selected && !V && !pressed && alpha == 1. {
-                    painter.galley(pos + vec2(0.5, 0.), galley.clone(), color);
-                }
-                painter.galley(pos, galley, color);
-            }
-            *response |= item;
+                )
+            })
+    });
+    if !hit.enabled() || cancelled {
+        hit.flags
+            .remove(Flags::FAKE_PRIMARY_CLICKED | Flags::CLICKED);
+        ui.data_mut(|data| {
+            data.remove::<Key>(id);
+            data.remove::<egui::Pos2>(pointer_id);
+        });
+        return (false, false);
+    }
+    let (press, release, pointer_down, pointer_press, pointer_up, pointer) = ui.input(|input| {
+        let keys = [Key::Enter, Key::Space];
+        (
+            keys.into_iter().find(|&key| input.key_pressed(key)),
+            keys.into_iter().find(|&key| input.key_released(key)),
+            input.pointer.primary_down(),
+            input.pointer.primary_pressed(),
+            input.pointer.primary_released(),
+            input.pointer.interact_pos(),
+        )
+    });
+    let held = ui.data_mut(|data| {
+        if !focused {
+            data.remove::<Key>(id);
+            return None;
+        }
+        if let Some(key) = press {
+            data.insert_temp(id, key);
+        }
+        let held = data.get_temp::<Key>(id);
+        if release.is_some() && release == held {
+            data.remove::<Key>(id);
+        }
+        held
+    });
+    let key_up = held.is_some() && release == held;
+    // egui times out a stationary click. Retain the initial target until
+    // release unless scrolling, movement or leaving the tab cancels it.
+    let stationary = ui.data_mut(|data| {
+        if pointer_press
+            && hit.is_pointer_button_down_on()
+            && let Some(at) = pointer
+        {
+            data.insert_temp(pointer_id, at);
+        }
+        let stationary = hit.contains_pointer()
+            && data
+                .get_temp::<egui::Pos2>(pointer_id)
+                .zip(pointer)
+                .is_some_and(|(origin, at)| origin.distance(at) <= 6.);
+        if !stationary || !pointer_down {
+            data.remove::<egui::Pos2>(pointer_id);
+        }
+        stationary
+    });
+    let pressed = (held.is_some() && !key_up) || (pointer_down && stationary);
+    // egui synthesizes a click on key down. Compose commits on matching
+    // key up. Allow synthetic accessibility clicks that have no pointer.
+    if focused && press.is_some() {
+        hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
+    }
+    if key_up || (pointer_up && stationary && !hit.clicked() && ui.ctx().dragged_id().is_none()) {
+        hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+    }
+    if hit
+        .interact_pointer_pos()
+        .is_some_and(|at| !hit.interact_rect.contains(at))
+    {
+        hit.flags.remove(Flags::CLICKED);
+    }
+    (pressed, hit.clicked())
+}
+
+fn move_focus(ui: &Ui, tabs: &[Tab], vertical: bool) {
+    let Some(current) = tabs.iter().find(|t| t.hit.enabled() && t.hit.has_focus()) else {
+        return;
+    };
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            current.hit.id,
+            egui::EventFilter {
+                horizontal_arrows: !vertical,
+                vertical_arrows: vertical,
+                ..Default::default()
+            },
+        )
+    });
+    let (prev, next) = if vertical {
+        (Key::ArrowUp, Key::ArrowDown)
+    } else if ui.layout().prefer_right_to_left() {
+        (Key::ArrowRight, Key::ArrowLeft)
+    } else {
+        (Key::ArrowLeft, Key::ArrowRight)
+    };
+    let target = ui.input(|input| {
+        if input.key_pressed(Key::Home) {
+            tabs.iter().find(|t| t.hit.enabled())
+        } else if input.key_pressed(Key::End) {
+            tabs.iter().rev().find(|t| t.hit.enabled())
+        } else if input.key_pressed(prev) {
+            tabs[..current.index].iter().rev().find(|t| t.hit.enabled())
+        } else if input.key_pressed(next) {
+            tabs[current.index + 1..].iter().find(|t| t.hit.enabled())
+        } else {
+            None
+        }
+    });
+    if let Some(target) = target {
+        target.hit.request_focus();
+        if vertical {
+            target.hit.scroll_to_me(None);
+        }
+    }
+}
+
+// Keep the actual shaped rows for both measurement and painting. Centered
+// galleys can have a negative x origin, especially for wrapped CJK captions.
+struct Caption {
+    galley: std::sync::Arc<egui::Galley>,
+    offset: Vec2,
+    synthesize_bold: bool,
+}
+
+impl Caption {
+    fn new(ui: &Ui, label: &str, size: f32, width: f32, bold: bool, single: bool) -> Self {
+        let mut style = TextStyle::new(size).line_height(14. / 12.);
+        if bold {
+            style = style.bold();
+        }
+        let mut job = style.layout_job(ui, label, Color32::PLACEHOLDER, width.max(1.));
+        if single {
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.break_on_newline = false;
+        } else {
+            job.halign = Align::Center;
+        }
+        let galley = ui.painter().layout_job(job);
+        let synthesize_bold = bold
+            && galley
+                .job
+                .sections
+                .first()
+                .is_some_and(|s| s.format.font_id.family == egui::FontFamily::Proportional);
+        Self {
+            offset: style.galley_offset(ui, &galley),
+            galley,
+            synthesize_bold,
+        }
+    }
+
+    fn size(&self) -> Vec2 {
+        self.galley.size()
+    }
+
+    fn paint(&self, painter: &Painter, center: egui::Pos2, color: Color32) {
+        let at = center - self.galley.rect.center().to_vec2() + self.offset;
+        if self.synthesize_bold && color.a() > 0 {
+            // Preserve effective alpha when the host has no bold face.
+            let alpha = color.a() as f32 / 255.;
+            let ink = color.gamma_multiply(1. / (1. + (1. - alpha).sqrt()));
+            let delta = vec2(0.25, 0.);
+            painter.galley_with_override_text_color(at - delta, self.galley.clone(), ink);
+            painter.galley_with_override_text_color(at + delta, self.galley.clone(), ink);
+            return;
+        }
+        painter.galley_with_override_text_color(at, self.galley.clone(), color);
+    }
+}
+
+impl<const V: bool, const F: bool> Widget for Navigation<'_, V, F> {
+    fn ui(mut self, ui: &mut Ui) -> Response {
+        if self.labels.is_empty() {
+            return ui.allocate_response(Vec2::ZERO, Sense::hover());
+        }
+        if V {
+            self.show_rail(ui)
+        } else {
+            self.show_bar(ui)
         }
     }
 }
@@ -292,118 +539,6 @@ fn fast_out_slow_in(x: f32) -> f32 {
     }
     let t = (lo + hi) * 0.5;
     t * t * (3. - 2. * t)
-}
-
-impl<const V: bool, const F: bool> Widget for Navigation<'_, V, F> {
-    fn ui(mut self, ui: &mut Ui) -> Response {
-        let count = self.labels.len() as f32;
-        if count == 0. {
-            return ui.allocate_response(Vec2::ZERO, Sense::hover());
-        }
-        let palette = Palette::of(ui);
-        let divider = if self.divider { DIVIDER } else { 0. };
-        let available = ui.available_width();
-        let fallback = if available.is_finite() && available > 0. {
-            available
-        } else {
-            72. * count
-        };
-        if V {
-            let width = self
-                .width
-                .unwrap_or(if self.expanded { 240. } else { 80. } + divider);
-            let item_height = if self.expanded { 56. } else { 64. + 14.4 };
-            let natural = 2. * RAIL_PADDING + count * item_height;
-            let height = ui.available_height();
-            let height = if height.is_finite() && height > 0. {
-                height
-            } else {
-                natural
-            };
-            let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-            ui.painter().rect_filled(rect, 0., palette.page_surface);
-            let mut column = rect;
-            column.max.x -= divider.min(width);
-            if self.divider {
-                ui.painter().rect_filled(
-                    Rect::from_min_max(column.right_top(), rect.max),
-                    0.,
-                    palette.divider,
-                );
-            }
-            let mut child = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(column)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            egui::ScrollArea::vertical()
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(&mut child, |ui| {
-                    let (content, _) =
-                        ui.allocate_exact_size(vec2(column.width(), natural), Sense::hover());
-                    let first = Rect::from_min_size(
-                        content.min + vec2(0., RAIL_PADDING),
-                        vec2(column.width(), item_height),
-                    );
-                    self.items(ui, &mut response, first, vec2(0., item_height));
-                });
-            return response.with_new_rect(rect);
-        }
-
-        let width = self.width.unwrap_or(fallback);
-        if F {
-            let gap = self.bottom_inset.map_or(0., |inset| inset.max(21.));
-            let (rect, mut response) =
-                ui.allocate_exact_size(vec2(width, FLOATING_HEIGHT + gap), Sense::hover());
-            // Scale horizontal spacing together with hit areas in narrow windows.
-            let natural = 60. * count + 12.;
-            let scale = ((width - 2. * divider) / natural).clamp(0., 1.);
-            let bounds = Rect::from_center_size(
-                pos2(rect.center().x, rect.top() + 26.),
-                vec2(natural * scale + 2. * divider, FLOATING_HEIGHT),
-            );
-            let shadow = egui::epaint::Shadow {
-                blur: 10,
-                color: Color32::from_black_alpha(51),
-                ..Default::default()
-            };
-            ui.painter().add(shadow.as_shape(bounds, 26));
-            if self.divider {
-                fill_squircle(ui.painter(), bounds, 50., palette.divider);
-            }
-            fill_squircle(
-                ui.painter(),
-                bounds.shrink(divider),
-                50.,
-                palette.surface_container,
-            );
-            let first = Rect::from_center_size(
-                pos2(bounds.left() + divider + 36. * scale, bounds.center().y),
-                vec2(48. * scale, 48.),
-            );
-            self.items(ui, &mut response, first, vec2(60. * scale, 0.));
-            return response;
-        }
-
-        let inset = self.bottom_inset.unwrap_or(0.);
-        let item_height = 56. - (inset - 21.).clamp(0., 8.);
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(width, item_height + inset + divider), Sense::hover());
-        ui.painter().rect_filled(rect, 0., palette.page_surface);
-        if self.divider {
-            ui.painter().rect_filled(
-                Rect::from_min_size(rect.min, vec2(width, divider)),
-                0.,
-                palette.divider,
-            );
-        }
-        let first = Rect::from_min_size(
-            rect.min + vec2(0., divider),
-            vec2(width / count, item_height),
-        );
-        self.items(ui, &mut response, first, vec2(width / count, 0.));
-        response
-    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Apache-2.0 GlassActionBar.kt and GlassFloatingToolbar.kt.
 
-//! A stateless row of glass actions and a content-sized glass toolbar.
+//! A contextual row of glass actions and a content-sized glass toolbar.
 //!
 //! ```
 //! use miuix::{GlassActionBar, GlassFloatingToolbar, Symbol};
@@ -17,7 +17,205 @@
 //! ```
 
 use crate::{GlassNavigationBar, GlassSurface, Symbol};
-use egui::{Frame, InnerResponse, Margin, Sense, TextureId, Ui};
+use egui::{
+    Frame, Id, InnerResponse, Margin, Rect, Sense, Shape, TextureId, Ui, UiBuilder, Vec2,
+    emath::TSTransform, layers::ShapeIdx, vec2,
+};
+
+/// Host hook for rendering a fading bar as an isolated foreground layer.
+/// Arguments are the parent UI, a reserved shape before the group's draws,
+/// the visible bounds, and opacity. Use a blur radius of 18 × (1 − opacity).
+pub type GlassBarFilter = fn(&Ui, ShapeIdx, Rect, f32);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bar {
+    Navigation,
+    Actions,
+}
+
+#[derive(Clone, Copy)]
+struct Motion {
+    visible: bool,
+    session: u64,
+    start: f64,
+    previous: f64,
+    position: f32,
+    velocity: f32,
+    from: f32,
+    opacity: f32,
+}
+
+impl Motion {
+    fn new(visible: bool, now: f64) -> Self {
+        let value = f32::from(visible);
+        Self {
+            visible,
+            session: 0,
+            start: now,
+            previous: now,
+            position: value,
+            velocity: 0.,
+            from: value,
+            opacity: value,
+        }
+    }
+
+    fn advance(&mut self, now: f64, bar: Bar) {
+        let dt = (now - self.previous.max(self.start)).max(0.) as f32;
+        self.previous = now;
+        if dt == 0. {
+            return;
+        }
+        // Exact unit-mass solution. Navigation is critically damped and
+        // actions have the slightly underdamped 0.82 spring from GlassMotion.
+        let target = f32::from(self.visible);
+        let omega = std::f32::consts::TAU / 0.3;
+        let decay = if bar == Bar::Actions {
+            0.82 * omega
+        } else {
+            omega
+        };
+        let (s, c) = if bar == Bar::Navigation {
+            (dt, 1.)
+        } else {
+            let frequency = (omega * omega - decay * decay).sqrt();
+            let (s, c) = (frequency * dt).sin_cos();
+            (s / frequency, c)
+        };
+        let x = self.position - target;
+        let v = self.velocity;
+        let envelope = (-decay * dt).exp();
+        self.position = target + envelope * (x * c + (v + decay * x) * s);
+        self.velocity = envelope * (v * c - (omega * omega * x + decay * v) * s);
+        if (self.position - target).abs() < 0.001 && self.velocity.abs() < 0.02 {
+            self.position = target;
+            self.velocity = 0.;
+        }
+        self.opacity = match bar {
+            Bar::Actions => egui::lerp(
+                self.from..=target,
+                ((now - self.start) / 0.15).clamp(0., 1.) as f32,
+            ),
+            Bar::Navigation => self.position.clamp(0., 1.),
+        };
+    }
+
+    fn sample(ui: &Ui, id: Id, bar: Bar, visible: bool, delay: f64) -> Self {
+        let now = ui.input(|i| i.time);
+        let animate = ui.style().animation_time > 0.;
+        let state = ui.data_mut(|data| {
+            let state =
+                data.get_temp_mut_or_insert_with(id, || Self::new(visible && delay == 0., now));
+            state.advance(now, bar);
+            if state.visible != visible {
+                // Changing the child ID cancels even a press that sees no
+                // intervening move between hiding and reappearing.
+                state.session = state.session.wrapping_add(1);
+                state.visible = visible;
+                state.from = state.opacity;
+                state.start = now
+                    + if visible && state.opacity == 0. && state.position == 0. {
+                        delay
+                    } else {
+                        0.
+                    };
+            }
+            if !animate {
+                *state = Self {
+                    session: state.session,
+                    ..Self::new(visible, now)
+                };
+            }
+            *state
+        });
+        if state.start > now {
+            ui.ctx()
+                .request_repaint_after_secs((state.start - now) as f32);
+        } else if state.position != f32::from(visible)
+            || state.opacity != f32::from(visible)
+            || state.velocity != 0.
+        {
+            ui.ctx().request_repaint();
+        }
+        state
+    }
+
+    fn child(
+        self,
+        ui: &mut Ui,
+        id: Id,
+        rect: Rect,
+        filter: Option<GlassBarFilter>,
+    ) -> (Ui, Option<ShapeIdx>) {
+        let mut child = ui.new_child(UiBuilder::new().id_salt((id, self.session)).max_rect(rect));
+        if !self.visible {
+            child.disable();
+        }
+        let slot = (filter.is_some() && self.opacity < 1. && ui.opacity() > 0. && ui.is_visible())
+            .then(|| ui.painter().add(Shape::Noop));
+        child.set_opacity(if slot.is_some() {
+            1.
+        } else {
+            ui.opacity() * self.opacity
+        });
+        (child, slot)
+    }
+}
+
+/// Animate the navigation capsule and its optional trailing action as one
+/// group when replacing it with an action bar. Call this every frame, with
+/// the same rectangle and ID for both directions of the transition.
+pub fn glass_navigation_transition(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    visible: bool,
+    texture: Option<TextureId>,
+    filter: Option<GlassBarFilter>,
+    content: impl FnOnce(&mut Ui),
+) {
+    let key = id.with("glass_navigation_transition");
+    // An initially visible navigation bar must not wait for the re-entry delay.
+    let delay = if ui.data(|d| d.get_temp::<Motion>(key).is_some()) {
+        0.1
+    } else {
+        0.
+    };
+    let state = Motion::sample(ui, key, Bar::Navigation, visible, delay);
+    if state.opacity <= 0. {
+        ui.skip_ahead_auto_ids(1);
+        return;
+    }
+    if !visible {
+        ui.interact(rect, key.with("exit"), Sense::click_and_drag());
+    }
+    let (mut child, slot) = state.child(ui, key, rect, filter);
+    let layer = ui.layer_id();
+    let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    content(&mut child);
+    let scale = 0.6 + 0.4 * state.opacity;
+    if scale < 1. {
+        let transform = TSTransform::new(rect.center().to_vec2() * (1. - scale), scale);
+        let screen = ui.ctx().screen_rect();
+        ui.ctx().graphics_mut(|g| {
+            let list = g.entry(layer);
+            let end = list.next_idx();
+            list.transform_range(start, end, transform);
+            if let Some(texture) = texture
+                && screen.is_positive()
+            {
+                for n in start.0..end.0 {
+                    list.mutate_shape(ShapeIdx(n), |s| {
+                        crate::glass_dialog::align_backdrop(&mut s.shape, texture, screen)
+                    });
+                }
+            }
+        });
+        if let (Some(filter), Some(slot)) = (filter, slot) {
+            filter(ui, slot, transform.mul_rect(rect), state.opacity);
+        }
+    }
+}
 
 /// Each item is a button. It has no selected state and sliding from one
 /// pressed button onto another cannot trigger the second action.
@@ -29,6 +227,10 @@ pub struct GlassActionBar<'a> {
     alpha: f32,
     scale: f32,
     margin: f32,
+    visible: bool,
+    delay: u64,
+    stroke: f32,
+    filter: Option<GlassBarFilter>,
 }
 
 impl<'a> GlassActionBar<'a> {
@@ -41,6 +243,10 @@ impl<'a> GlassActionBar<'a> {
             alpha: 1.,
             scale: 1.,
             margin: 24.,
+            visible: true,
+            delay: 0,
+            stroke: 0.8,
+            filter: None,
         }
     }
 
@@ -68,14 +274,55 @@ impl<'a> GlassActionBar<'a> {
         self.scale = scale;
         self
     }
+    /// Keep calling show during dismissal to animate the bar out.
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visible = visible;
+        self
+    }
+    /// Delay entry from a fully hidden state. Use 100 when replacing navigation.
+    pub fn enter_delay_millis(mut self, delay: u64) -> Self {
+        self.delay = delay;
+        self
+    }
+    pub fn stroke_width(mut self, width: f32) -> Self {
+        self.stroke = width;
+        self
+    }
+    pub fn foreground_filter(mut self, filter: GlassBarFilter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
 
     /// Returns the index that was activated during this frame.
     pub fn show(self, ui: &mut Ui) -> InnerResponse<Option<usize>> {
+        let key = ui.next_auto_id().with("glass_actions");
+        let state = Motion::sample(
+            ui,
+            key,
+            Bar::Actions,
+            self.visible,
+            self.delay as f64 / 1000.,
+        );
+        if state.opacity <= 0. || self.labels.is_empty() {
+            ui.skip_ahead_auto_ids(2);
+            return InnerResponse {
+                inner: None,
+                response: ui.interact(
+                    Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
+                    key,
+                    Sense::hover(),
+                ),
+            };
+        }
+        let offset = vec2(0., 15. * (1. - state.position));
+        let rect = ui.available_rect_before_wrap().translate(offset);
+        let (mut child, slot) = state.child(ui, key, rect, self.filter);
         let mut placeholder = 0;
         let mut bar = GlassNavigationBar::new(&mut placeholder, self.labels)
             .default_window_insets_padding(self.padding)
             .surface_alpha(self.alpha)
             .font_scale(self.scale)
+            .stroke_width(self.stroke)
             .horizontal_margin(self.margin);
         if let Some(texture) = self.texture {
             bar = bar.backdrop_texture(texture);
@@ -88,7 +335,14 @@ impl<'a> GlassActionBar<'a> {
             });
         }
         let mut inner = None;
-        let response = bar.render(ui, Some(&mut inner));
+        let response = bar.render(&mut child, Some(&mut inner));
+        if !self.visible {
+            ui.interact(response.rect, key.with("exit"), Sense::click_and_drag());
+        }
+        ui.advance_cursor_after_rect(response.rect.translate(-offset));
+        if let (Some(filter), Some(slot)) = (self.filter, slot) {
+            filter(ui, slot, response.rect, state.opacity);
+        }
         InnerResponse { inner, response }
     }
 }
@@ -142,6 +396,95 @@ impl GlassFloatingToolbar {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    #[test]
+    fn delayed_entry_keeps_the_spring_and_linear_fade_independent() {
+        let ctx = Context::default();
+        let sample = |time, visible| {
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        result = Some(Motion::sample(
+                            ui,
+                            Id::new("actions"),
+                            Bar::Actions,
+                            visible,
+                            0.1,
+                        ));
+                    });
+                },
+            );
+            result.unwrap()
+        };
+        assert_eq!(sample(0., true).opacity, 0.);
+        assert_eq!(sample(0.09, true).position, 0.);
+        let entering = sample(0.175, true);
+        assert!((entering.opacity - 0.5).abs() < 1e-5);
+        assert!(entering.position > 0. && entering.position < 1.);
+        let exit = sample(0.175, false);
+        assert_eq!(exit.position, entering.position);
+        assert_eq!(exit.velocity, entering.velocity);
+        let halfway = sample(0.25, false);
+        assert!((halfway.opacity - 0.25).abs() < 1e-5);
+        let reversed = sample(0.25, true);
+        assert_eq!(reversed.start, 0.25);
+        assert_eq!(reversed.position, halfway.position);
+        assert_eq!(reversed.velocity, halfway.velocity);
+        assert_eq!(sample(1., true).position, 1.);
+    }
+
+    #[test]
+    fn visibility_changes_cancel_a_press_even_without_a_move() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |visible, pressed: Option<bool>| {
+            let pos = pos2(100., 24.);
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 160.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let before = ui.next_widget_position();
+                            let bar = GlassActionBar::new(&["Share", "Move"])
+                                .visible(visible)
+                                .show(ui);
+                            if !visible {
+                                assert_eq!(before, ui.next_widget_position());
+                            }
+                            result = bar.inner;
+                        });
+                },
+            );
+            result
+        };
+        draw(true, None);
+        draw(true, Some(true));
+        draw(false, None);
+        draw(true, None);
+        assert_eq!(draw(true, Some(false)), None);
+        draw(true, Some(true));
+        assert_eq!(draw(true, Some(false)), Some(0));
+    }
 
     #[test]
     fn repeated_activation_and_canceled_drag_do_not_select_a_tab() {

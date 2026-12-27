@@ -10,6 +10,7 @@ exclude = ["/docs", "/desktop"]
 [dependencies]
 egui = "0.32.3"
 ab_glyph_rasterizer = "0.1.10"
+material-colors = "0.5.0"
 
 [workspace]
 members = ["desktop"]

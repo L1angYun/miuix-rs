@@ -15,6 +15,23 @@ const PROGRESSIVE: TextureId = TextureId::User(u64::MAX - 3);
 const FOREGROUND: TextureId = TextureId::User(u64::MAX - 4);
 // A menu or modal must also see glass and content painted since the first capture.
 pub(super) const OVERLAY: TextureId = TextureId::User(u64::MAX - 5);
+pub(super) const BAR: TextureId = TextureId::User(u64::MAX - 6);
+pub(super) const NAV: TextureId = TextureId::User(u64::MAX - 7);
+
+/// Draw-list boundaries, consumed before issuing any egui render commands.
+#[derive(Clone, Copy)]
+pub(super) enum Boundary {
+    BeforeScrim,
+    Bar { radius: f32 },
+}
+
+fn boundary(job: &ClippedPrimitive) -> Option<Boundary> {
+    if let Primitive::Callback(cb) = &job.primitive {
+        cb.callback.downcast_ref::<Boundary>().copied()
+    } else {
+        None
+    }
+}
 // GlassMaterials.kt radius and BlurEffect.kt BLUR_RADIUS_TO_SIGMA.
 const RADIUS_TO_SIGMA: f32 = 0.45;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +72,8 @@ impl GlassMaterial {
 type Params = [f32; 16];
 
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
-    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY))
+    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV))
+        || boundary(job).is_some()
 }
 
 // egui batches consecutive images with the same texture and clipping rectangle.
@@ -107,6 +125,7 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
 
 pub(super) struct Capture {
     pub index: usize,
+    pub isolated_from: Option<usize>,
     layer: Option<(usize, u32)>,
 }
 
@@ -276,24 +295,70 @@ impl Blur {
         let mut captures = Vec::new();
         let mut glass = false;
         let mut count = 0;
-        for (index, job) in jobs.iter_mut().enumerate() {
+        let mut page_end = None;
+        let mut before_scrim = None;
+        let mut bar = None;
+        let mut cursor = 0;
+        while cursor < jobs.len() {
+            let index = cursor;
+            if let Some(marker) = boundary(&jobs[index]) {
+                jobs.remove(index);
+                match marker {
+                    // Both levels in GlassDialogDemo.kt share pageBackdrop.
+                    // Keep the first boundary for nested dialogs, but leave
+                    // unrelated popup captures at their own draw positions.
+                    Boundary::BeforeScrim => before_scrim = Some(*page_end.get_or_insert(index)),
+                    Boundary::Bar { radius } => bar = Some((index, radius)),
+                }
+                continue;
+            }
+            cursor += 1;
+            let job = &mut jobs[index];
             let Primitive::Mesh(mesh) = &mut job.primitive else {
                 continue;
             };
             let mode = match mesh.texture_id {
                 BACKDROP if !glass => {
-                    captures.push(Capture { index, layer: None });
+                    captures.push(Capture {
+                        index,
+                        isolated_from: None,
+                        layer: None,
+                    });
                     glass = true;
                     continue;
                 }
-                TEXTURE => 2.0,
+                TEXTURE | BAR | NAV => 2.0,
                 PROGRESSIVE => 3.0,
                 FOREGROUND => 4.0,
                 OVERLAY => 5.0 + f32::from(overlay_dark),
                 _ => continue,
             };
             let popup = mesh.texture_id == OVERLAY;
-            let sigma = if popup {
+            let source_end = if popup {
+                before_scrim.take().unwrap_or(index)
+            } else {
+                index
+            };
+            let isolated = if mesh.texture_id == BAR {
+                bar.take()
+            } else {
+                None
+            };
+            // Navigation always samples an untinted 25-point backdrop.
+            // The blur demo's user-adjustable controls must not affect it.
+            let config = if mesh.texture_id == NAV {
+                Config {
+                    radius: 25.,
+                    ..Default::default()
+                }
+            } else if isolated.is_some() {
+                Config::default()
+            } else {
+                config
+            };
+            let sigma = if let Some((_, radius)) = isolated {
+                radius * RADIUS_TO_SIGMA
+            } else if popup {
                 overlay.sigma()
             } else {
                 config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
@@ -379,7 +444,8 @@ impl Blur {
             }
             mesh.texture_id = layer.id;
             captures.push(Capture {
-                index,
+                index: source_end,
+                isolated_from: isolated.map(|(start, _)| start),
                 layer: Some((count, padding)),
             });
             count += 1;

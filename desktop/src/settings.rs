@@ -8,8 +8,8 @@ use egui::{
     RectAlign, Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use miuix::{
-    Button, Card, ColorPalette, Dialog, GlassCard, Palette, Preference, Slider, SmallTitle, Switch,
-    TextField,
+    Button, Card, ColorSchemeMode, Dialog, GlassCard, PALETTE_STYLES, Palette, Preference, Slider,
+    SmallTitle, SpinnerPreference, Switch, TextField, ThemeColorSpec, ThemeController,
     geometry::{fill_squircle, squircle_points, squircle_shape},
     typography::TextStyle,
 };
@@ -20,6 +20,8 @@ pub struct Settings {
     pub top: bool,
     pub nav: bool,
     pub badges: bool,
+    pub nav_mode: usize,
+    pub floating_position: usize,
     pub floating: bool,
     pub glass: bool,
     pub toolbar: bool,
@@ -29,13 +31,15 @@ pub struct Settings {
     pub wide: bool,
     pub sub: usize,
     pub follow_system: bool,
-    pub accent: Option<C>,
+    monet: bool,
+    style: usize,
+    spec: usize,
     pub blur: bool,
     pub page_scroll: bool,
     pub cross_axis: bool,
     initial_dark: bool,
     squircle: bool,
-    seed: C,
+    seed: usize,
     scale: f32,
     applied_scale: f32,
     scale_input: Option<String>,
@@ -52,6 +56,8 @@ impl Settings {
             fps: false,
             top: true,
             nav: true,
+            nav_mode: 0,
+            floating_position: 0,
             badges: false,
             floating: true,
             glass: true,
@@ -62,13 +68,15 @@ impl Settings {
             wide: false,
             sub: 0,
             follow_system: true,
-            accent: None,
+            monet: false,
+            style: 0,
+            spec: 0,
             blur: true,
             page_scroll: true,
             cross_axis: true,
             initial_dark: dark,
             squircle: true,
-            seed: SEEDS[0],
+            seed: 0,
             scale: 100.,
             applied_scale: 100.,
             scale_input: None,
@@ -76,6 +84,26 @@ impl Settings {
             swipe_back: false,
             swipe_origin: None,
             about_started: None,
+        }
+    }
+
+    pub fn controller(&self, dark: bool) -> ThemeController {
+        use ColorSchemeMode::*;
+        ThemeController {
+            mode: match (self.monet, dark) {
+                (true, true) => MonetDark,
+                (true, false) => MonetLight,
+                (false, true) => Dark,
+                (false, false) => Light,
+            },
+            key_color: self.seed.checked_sub(1).and_then(|i| SEEDS.get(i).copied()),
+            palette_style: PALETTE_STYLES[self.style],
+            color_spec: if self.spec == 1 {
+                ThemeColorSpec::Spec2025
+            } else {
+                ThemeColorSpec::Spec2021
+            },
+            ..Default::default()
         }
     }
 
@@ -175,6 +203,13 @@ impl Settings {
                     );
                 } else {
                     toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
+                    if !self.floating {
+                        ui.add(SpinnerPreference::new(
+                            "NavigationBar Mode",
+                            &mut self.nav_mode,
+                            &["IconAndText", "IconOnly", "IconWithSelectedLabel"],
+                        ));
+                    }
                 }
                 if self.floating && !self.wide {
                     choice(
@@ -183,6 +218,13 @@ impl Settings {
                         ["Original", "Glass"],
                         &mut self.glass,
                     );
+                    if !self.glass {
+                        ui.add(SpinnerPreference::new(
+                            "FloatingNavigationBar Position",
+                            &mut self.floating_position,
+                            &["Center", "Start", "End"],
+                        ));
+                    }
                 }
             }
             toggle(ui, "Show FloatingToolbar", &mut self.toolbar);
@@ -247,21 +289,49 @@ impl Settings {
         });
         ui.add(SmallTitle::new("Dynamic Color"));
         group(ui, self.squircle, |ui| {
-            let mut enabled = self.accent.is_some();
-            toggle(ui, "Dynamic Accent Color", &mut enabled);
-            if enabled {
-                Frame::NONE
-                    .inner_margin(Margin {
-                        left: 16,
-                        right: 16,
-                        top: 0,
-                        bottom: 16,
-                    })
-                    .show(ui, |ui| {
-                        ui.add(ColorPalette::new(&mut self.seed, &SEEDS));
-                    });
+            toggle(ui, "Monet Dynamic Color", &mut self.monet);
+            if self.monet {
+                ui.add(SpinnerPreference::new(
+                    "Key Color",
+                    &mut self.seed,
+                    &[
+                        "Default", "Blue", "Green", "Purple", "Yellow", "Orange", "Pink", "Teal",
+                    ],
+                ));
+                if self.seed > 0 {
+                    ui.add(SpinnerPreference::new(
+                        "Palette Style",
+                        &mut self.style,
+                        &[
+                            "TonalSpot",
+                            "Neutral",
+                            "Vibrant",
+                            "Expressive",
+                            "Rainbow",
+                            "FruitSalad",
+                            "Monochrome",
+                            "Fidelity",
+                            "Content",
+                            "Cmf",
+                        ],
+                    ));
+                    let year = ThemeColorSpec::Spec2025.effective_year(PALETTE_STYLES[self.style]);
+                    if year == 2025 {
+                        ui.add(SpinnerPreference::new(
+                            "Color Spec",
+                            &mut self.spec,
+                            &["Spec2021", "Spec2025"],
+                        ));
+                    } else {
+                        let mut fixed = 0;
+                        let label = if year == 2026 { "Spec2026" } else { "Spec2021" };
+                        ui.add_enabled(
+                            false,
+                            SpinnerPreference::new("Color Spec", &mut fixed, &[label]),
+                        );
+                    }
+                }
             }
-            self.accent = enabled.then_some(self.seed);
         });
         ui.add(SmallTitle::new("Appearance & Interaction"));
         group(ui, self.squircle, |ui| {
@@ -358,12 +428,9 @@ impl Settings {
             ));
         }
         let area = rect.shrink(6.);
-        let (top, bottom) = if let Some(accent) = self.accent {
-            let base = if dark { C::BLACK } else { C::WHITE };
-            (
-                accent.lerp_to_gamma(base, 0.62),
-                accent.lerp_to_gamma(base, 0.85),
-            )
+        let monet = self.monet.then(|| self.controller(dark).resolve(ui.ctx()));
+        let (top, bottom) = if let Some(colors) = monet {
+            (colors.background, colors.background)
         } else {
             (rgb(0x406eff), rgb(0x55b9fa))
         };
@@ -393,13 +460,15 @@ impl Settings {
             fill_squircle(painter, bounds, corners(r * unit.min_elem()), c);
         };
         for (i, y) in [148., 356.].into_iter().enumerate() {
-            let (panel, line) = if let Some(accent) = self.accent {
-                let scheme = if dark { Palette::DARK } else { Palette::LIGHT };
-                let tint = if i == 0 { 0.32 } else { 0.06 };
-                (
-                    scheme.surface.lerp_to_gamma(accent, tint),
-                    scheme.on_surface.gamma_multiply(0.75),
-                )
+            let (panel, line) = if let Some(colors) = monet {
+                if i == 0 {
+                    (
+                        colors.secondary_container_variant,
+                        colors.on_secondary_container_variant,
+                    )
+                } else {
+                    (colors.surface_container, colors.on_surface_container)
+                }
             } else {
                 (panel, line)
             };
@@ -533,15 +602,14 @@ impl Settings {
     }
 }
 
-const SEEDS: [C; 8] = [
-    rgb(0x685fee),
+const SEEDS: [C; 7] = [
     rgb(0x3482ff),
-    rgb(0x10a3b3),
-    rgb(0x1fb16f),
-    rgb(0xe69818),
-    rgb(0xef6736),
-    rgb(0xea4a82),
-    rgb(0xaa57de),
+    rgb(0x36d167),
+    rgb(0x7c4dff),
+    rgb(0xffb21d),
+    rgb(0xff5722),
+    rgb(0xe91e63),
+    rgb(0x00bcd4),
 ];
 
 const fn rgb(c: u32) -> C {

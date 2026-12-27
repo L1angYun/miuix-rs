@@ -5,9 +5,7 @@
 
 use egui::{
     Align, Align2, Color32 as C, CursorIcon, FontId, Frame, Key, Margin, Rect, Sense, Shape,
-    Stroke, Ui, Vec2, WidgetInfo, WidgetType,
-    text::{LayoutJob, TextWrapping},
-    vec2,
+    Stroke, Ui, Vec2, WidgetInfo, WidgetType, text::TextWrapping, vec2,
 };
 use miuix::{
     Button, Card, Dialog, Divider, Palette, SearchBar, Slider, SmallTitle, Symbol,
@@ -16,6 +14,7 @@ use miuix::{
 
 pub struct Pages {
     weight: f32,
+    retained_colors: Option<miuix::Colors>,
     preview: Option<IconPreview>,
     icons: Vec<(Symbol, String)>,
     searching: bool,
@@ -27,13 +26,14 @@ impl Default for Pages {
     fn default() -> Self {
         Self {
             weight: 330.0,
+            retained_colors: None,
             preview: None,
             icons: {
                 let mut sorted: Vec<_> = Symbol::ALL
                     .iter()
                     .map(|&s| (s, s.name().to_ascii_lowercase()))
                     .collect();
-                sorted.sort_by_key(|(s, _)| s.name());
+                sorted.sort_by_key(|(s, _)| (icon_initial(*s), s.name()));
                 sorted
             },
             searching: false,
@@ -44,6 +44,17 @@ impl Default for Pages {
 }
 
 impl Pages {
+    // AppPager keeps one neighboring page composed. ColorPage remembers
+    // its swatches by the identity of the mutable Colors object. The card
+    // fill, however, is read afresh when a system theme change occurs.
+    pub fn retain_color_page(&mut self, position: f32, colors: miuix::Colors) {
+        if (position - 2.).abs() < 2. {
+            self.retained_colors.get_or_insert(colors);
+        } else {
+            self.retained_colors = None;
+        }
+    }
+
     pub fn toggle_search(&mut self) {
         self.searching = !self.searching;
         self.focus_search = self.searching;
@@ -65,7 +76,12 @@ impl Pages {
                         ui.ctx().request_repaint();
                     }
                 }
-                2 => colors(ui, &mut copied),
+                2 => colors(
+                    ui,
+                    self.retained_colors
+                        .unwrap_or_else(|| miuix::Colors::of(ui)),
+                    &mut copied,
+                ),
                 3 => typography(ui, &mut copied),
                 _ => {}
             }
@@ -76,6 +92,9 @@ impl Pages {
 
     fn icons(&mut self, ui: &mut Ui, copied: &mut Option<String>) {
         let p = Palette::of(ui);
+        let styles = miuix::typography::TextStyles::default();
+        let density = ui.pixels_per_point();
+        let snap = |dp: f32| (dp * density).round() / density;
         let muted = if p.dark {
             C::from_white_alpha(102)
         } else {
@@ -95,22 +114,40 @@ impl Pages {
                 ui.add_space(12.0);
             }
             Card::new().padding(16).show(ui, |ui| {
-                let (line, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
-                ui.add_space(8.0);
-                ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
-                ui.painter().text(
-                    line.left_center(),
-                    Align2::LEFT_CENTER,
+                let style = styles.body2;
+                let width = ui.available_width();
+                // Reserve space for three digits so dragging never reflows
+                // the caption or moves the track underneath the pointer.
+                let font = style.font_id(ui);
+                let value_width = ui.fonts(|fonts| {
+                    3. * ('0'..='9')
+                        .map(|c| fonts.glyph_width(&font, c))
+                        .fold(0., f32::max)
+                });
+                let caption = style.layout_galley(
+                    ui,
                     "Variable Weight (wght)",
-                    FontId::proportional(14.0),
+                    p.on_surface,
+                    (width - value_width - 8.).max(1.),
+                );
+                let height = snap(style.line_height_points()) * caption.rows.len().max(1) as f32;
+                let (line, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                ui.add_space(snap(8.0));
+                ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
+                let value =
+                    style.layout_galley(ui, &format!("{:.0}", self.weight), muted, f32::INFINITY);
+                ui.painter_at(line).galley(
+                    line.min + style.galley_offset(ui, &caption),
+                    caption,
                     p.on_surface,
                 );
-                ui.painter().text(
-                    line.right_center(),
-                    Align2::RIGHT_CENTER,
-                    format!("{:.0}", self.weight),
-                    FontId::proportional(14.0),
+                ui.painter_at(line).galley(
+                    line.right_center()
+                        + vec2(
+                            -value.size().x,
+                            style.galley_offset(ui, &value).y - value.size().y * 0.5,
+                        ),
+                    value,
                     muted,
                 );
             });
@@ -131,53 +168,47 @@ impl Pages {
             });
             return;
         }
-        let initial = |icon: &Symbol| {
-            icon.name()
-                .chars()
-                .next()
-                .unwrap_or('#')
-                .to_ascii_uppercase()
-        };
-        for section in matches.chunk_by(|a, b| initial(a) == initial(b)) {
-            ui.add(SmallTitle::new(&initial(&section[0]).to_string()));
+        let label_style = styles.footnote2;
+        for section in matches.chunk_by(|a, b| icon_initial(*a) == icon_initial(*b)) {
+            ui.add(SmallTitle::new(&icon_initial(section[0]).to_string()));
             inset(ui, |ui| {
                 Card::new().show(ui, |ui| {
-                    let columns = ((ui.available_width() / 80.0) as usize).clamp(1, 8);
-                    let height = section.len().div_ceil(columns) as f32 * 71.4 + 12.0;
-                    let (grid, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+                    let layout = IconGrid::new(
+                        ui.available_width(),
+                        density,
+                        label_style.line_height_points(),
+                    );
+                    let (grid, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), layout.height(section.len())),
+                        Sense::hover(),
+                    );
                     if !ui.is_rect_visible(grid) {
                         return;
                     }
-                    let width = ((grid.width() - 12.) / columns as f32).max(1.);
                     for (i, icon) in section.iter().enumerate() {
-                        let pos = grid.min
-                            + vec2(
-                                6. + (i % columns) as f32 * width,
-                                8. + (i / columns) as f32 * 71.4,
-                            );
-                        let cell = Rect::from_min_size(pos, vec2(width, 67.4));
+                        let cell = layout.cell(grid, i);
                         if !ui.is_rect_visible(cell) {
                             continue;
                         }
-                        let center = cell.center_top() + vec2(0., 24.);
-                        icon.paint_weighted(
-                            ui.painter(),
-                            Rect::from_center_size(center, Vec2::splat(28.)),
+                        let width = (cell.width() - 2. * snap(4.)).max(1.);
+                        let side = snap(28.).min(width);
+                        let center = cell.center_top() + vec2(0., snap(10.) + snap(14.));
+                        paint_grid_symbol(
+                            ui,
+                            *icon,
+                            Rect::from_center_size(center, Vec2::splat(side)),
                             icon.default_color().unwrap_or(p.on_background),
                             self.weight,
                         );
                         let name = icon.name();
-                        let mut job = LayoutJob::simple_singleline(
-                            name.to_owned(),
-                            FontId::proportional(11.),
-                            muted,
-                        );
-                        job.wrap = TextWrapping::truncate_at_width((width - 8.).max(1.));
+                        let mut job = label_style.layout_job(ui, name, muted, width);
+                        job.wrap = TextWrapping::truncate_at_width(width);
+                        job.halign = Align::Center;
                         let label = ui.painter().layout_job(job);
-                        let pos = cell.center_bottom()
-                            - vec2(label.size().x * 0.5, 16.5 + label.size().y * 0.5);
-                        ui.painter().galley(pos, label, muted);
+                        let pos = cell.center_top()
+                            + vec2(0., snap(10.) + snap(28.) + snap(6.))
+                            + label_style.galley_offset(ui, &label);
+                        ui.painter_at(cell).galley(pos, label, muted);
                         let response =
                             icon_action(ui, cell, egui::Id::new(("icon.cell", icon)), name);
                         // egui reports a long touch as a secondary click.
@@ -196,6 +227,95 @@ impl Pages {
             ui.add_space(12.0);
         }
     }
+}
+
+fn icon_initial(icon: Symbol) -> char {
+    icon.name()
+        .chars()
+        .next()
+        .unwrap_or('#')
+        .to_ascii_uppercase()
+}
+
+/// The card already excludes both 12dp page margins. Match IconPage's
+/// equally weighted columns and retain empty slots in the final row.
+struct IconGrid {
+    columns: usize,
+    density: f32,
+    inset: Vec2,
+    cell_height: f32,
+    gap: f32,
+}
+
+impl IconGrid {
+    fn new(width: f32, density: f32, label_height: f32) -> Self {
+        let snap = |dp: f32| (dp * density).round() / density;
+        Self {
+            columns: ((width / 80.) as usize).clamp(3, 8),
+            density,
+            inset: vec2(snap(6.), snap(8.)),
+            cell_height: snap(2. * 10. + 28. + 6. + label_height),
+            gap: 2. * snap(2.),
+        }
+    }
+
+    fn height(&self, count: usize) -> f32 {
+        let rows = count.div_ceil(self.columns);
+        2. * self.inset.y
+            + rows as f32 * self.cell_height
+            + rows.saturating_sub(1) as f32 * self.gap
+    }
+
+    fn cell(&self, grid: Rect, index: usize) -> Rect {
+        let left = grid.left() + self.inset.x;
+        let width = (grid.width() - 2. * self.inset.x).max(0.) / self.columns as f32;
+        let edge =
+            |column: usize| left + (column as f32 * width * self.density).round() / self.density;
+        let column = index % self.columns;
+        let y = grid.top()
+            + self.inset.y
+            + (index / self.columns) as f32 * (self.cell_height + self.gap);
+        Rect::from_min_max(
+            egui::pos2(edge(column), y),
+            egui::pos2(edge(column + 1), y + self.cell_height),
+        )
+    }
+}
+
+fn paint_grid_symbol(ui: &Ui, icon: Symbol, bounds: Rect, tint: C, weight: f32) {
+    use egui::emath::{GuiRounding, TSTransform};
+
+    if !ui.is_rect_visible(bounds) {
+        return;
+    }
+    let density = ui.pixels_per_point();
+    let center = bounds.center().round_to_pixels(density);
+    let side = (bounds.width() * density).round().max(1.);
+    if (side as u32).is_multiple_of(2) {
+        icon.paint_weighted(
+            ui.painter(),
+            Rect::from_center_size(center, Vec2::splat(side / density)),
+            tint,
+            weight,
+        );
+        return;
+    }
+    // An odd-pixel mask cannot sit on a whole-pixel center without moving
+    // half a pixel. Sample the outline at 2x and let the linear filter average
+    // each 2x2 footprint. Only the image geometry changes, never its clip.
+    let layer = ui.layer_id();
+    let first = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    icon.paint_weighted(
+        ui.painter(),
+        Rect::from_center_size(center, Vec2::splat(2. * side / density)),
+        tint,
+        weight,
+    );
+    let transform = TSTransform::new(center.to_vec2() * 0.5, 0.5);
+    ui.ctx().graphics_mut(|g| {
+        g.entry(layer)
+            .mutate_shape(first, |entry| entry.shape.transform(transform));
+    });
 }
 
 const PRESETS: [(&str, f32); 5] = [
@@ -356,185 +476,51 @@ fn copy_cell(ui: &mut Ui, rect: Rect, index: usize, value: &str, copied: &mut Op
     response.on_hover_text(format!("Copy {value}"));
 }
 
-// Keep unpremultiplied ARGB for exact copying, including translucent roles.
-fn argb(c: C) -> u32 {
-    let [r, g, b, a] = c.to_srgba_unmultiplied();
-    u32::from_be_bytes([a, r, g, b])
-}
-
 fn color(value: u32) -> C {
     let [a, r, g, b] = value.to_be_bytes();
     C::from_rgba_unmultiplied(r, g, b, a)
 }
 
-// Order and partner indices follow ColorPage.kt. Supplement the Rust Palette's
-// public roles with the original light/dark defaults from theme/Colors.kt.
-fn roles(p: Palette) -> [(&'static str, u32, Option<usize>); 52] {
-    let pick = |light, dark| if p.dark { dark } else { light };
-    [
-        ("Primary", argb(p.primary), Some(1)),
-        ("On Primary", argb(p.on_primary), Some(0)),
-        ("Primary Variant", pick(0xff3482ff, 0xff0073dd), Some(3)),
-        ("On Primary Variant", pick(0xffaecdff, 0xff99c7f1), Some(2)),
-        ("Error", pick(0xffe94634, 0xfff12522), Some(5)),
-        ("On Error", 0xffffffff, Some(4)),
-        ("Error Container", pick(0xfffdf6f4, 0xff2e0603), Some(7)),
-        ("On Error Container", pick(0xff410002, 0xffffdad6), Some(6)),
-        ("Disabled Primary", pick(0xffc2d9ff, 0xff253e64), None),
-        ("Disabled On Primary", pick(0xfff3f8ff, 0xff677993), None),
-        (
-            "Disabled Primary Button",
-            pick(0xffc2d9ff, 0xff253e64),
-            None,
-        ),
-        (
-            "Disabled On Primary Button",
-            pick(0xffffffff, 0xff677893),
-            None,
-        ),
-        (
-            "Disabled Primary Slider",
-            pick(0xffb8cff5, 0xff44587c),
-            None,
-        ),
-        ("Primary Container", pick(0xff5d9bff, 0xff338fe4), Some(14)),
-        ("On Primary Container", 0xffffffff, Some(13)),
-        ("Secondary", argb(p.secondary), Some(16)),
-        ("On Secondary", argb(p.on_secondary), Some(15)),
-        ("Secondary Variant", argb(p.secondary_variant), Some(18)),
-        (
-            "On Secondary Variant",
-            pick(0xff303030, 0xffd9d9d9),
-            Some(17),
-        ),
-        ("Disabled Secondary", pick(0xfff0f0f0, 0xff3f3f3f), None),
-        ("Disabled On Secondary", pick(0xfffcfcfc, 0xff797979), None),
-        (
-            "Disabled Secondary Variant",
-            pick(0xfff2f2f2, 0xff404040),
-            None,
-        ),
-        (
-            "Disabled On Secondary Variant",
-            pick(0xffb2b2b2, 0xff707170),
-            None,
-        ),
-        (
-            "Secondary Container",
-            pick(0xfff0f0f0, 0xff434343),
-            Some(24),
-        ),
-        (
-            "On Secondary Container",
-            pick(0xffa9a9a9, 0xff7c7c7c),
-            Some(23),
-        ),
-        (
-            "Secondary Container Variant",
-            pick(0xfff0f0f0, 0xff4f4f4f),
-            Some(26),
-        ),
-        (
-            "On Secondary Container Variant",
-            pick(0xffa8a8a8, 0xff959595),
-            Some(25),
-        ),
-        ("Tertiary Container", pick(0xffeaf2ff, 0xff2b3b54), Some(28)),
-        (
-            "On Tertiary Container",
-            pick(0xff3482ff, 0xff4788ff),
-            Some(27),
-        ),
-        (
-            "Tertiary Container Variant",
-            pick(0xffeaf2ff, 0xff505050),
-            None,
-        ),
-        ("Background", pick(0xffffffff, 0xff242424), Some(31)),
-        ("On Background", argb(p.on_background), Some(30)),
-        ("On Background Variant", pick(0xff8c93b0, 0xff787e96), None),
-        ("Surface", argb(p.page_surface), Some(34)),
-        ("On Surface", argb(p.on_surface), Some(33)),
-        ("Surface Variant", argb(p.surface), None),
-        ("On Surface Secondary", pick(0xcc000000, 0xccffffff), None),
-        (
-            "On Surface Variant Summary",
-            pick(0x99000000, 0x80ffffff),
-            None,
-        ),
-        (
-            "On Surface Variant Actions",
-            pick(0x66000000, 0x66ffffff),
-            None,
-        ),
-        ("Disabled On Surface", pick(0xffb2b2b2, 0xff666666), None),
-        ("Surface Container", argb(p.surface_container), Some(41)),
-        (
-            "On Surface Container",
-            argb(p.on_surface_container),
-            Some(40),
-        ),
-        (
-            "On Surface Container Variant",
-            pick(0xff959595, 0xff737373),
-            None,
-        ),
-        (
-            "Surface Container High",
-            argb(p.surface_container_high),
-            Some(44),
-        ),
-        (
-            "On Surface Container High",
-            pick(0xffa2a2a2, 0xff666666),
-            Some(43),
-        ),
-        (
-            "Surface Container Highest",
-            pick(0xffe8e8e8, 0xff2d2d2d),
-            Some(46),
-        ),
-        (
-            "On Surface Container Highest",
-            pick(0xff000000, 0xffe9e9e9),
-            Some(45),
-        ),
-        ("Outline", argb(p.outline), None),
-        ("Divider Line", argb(p.divider), None),
-        ("Window Dimming", pick(0x4d000000, 0x99000000), None),
-        ("Slider Key Point", pick(0x4da3b3cd, 0x4d7a8aa6), None),
-        (
-            "Slider Key Point Foreground",
-            pick(0xff6eb5ff, 0xff5daaff),
-            None,
-        ),
+fn colors(ui: &mut Ui, retained: miuix::Colors, copied: &mut Option<String>) {
+    use miuix::Colors;
+    let current = Colors::of(ui);
+    for (section, (title, scheme)) in [
+        ("Current Theme Colors", retained),
+        ("Light Theme Colors", Colors::fixed(false)),
+        ("Dynamic Light Colors", Colors::platform_dynamic(false)),
+        ("Dark Theme Colors", Colors::fixed(true)),
+        ("Dynamic Dark Colors", Colors::platform_dynamic(true)),
     ]
-}
-
-fn colors(ui: &mut Ui, copied: &mut Option<String>) {
-    for (title, p) in [
-        ("Current Theme Colors", Palette::of(ui)),
-        ("Light Theme Colors", Palette::LIGHT),
-        ("Dark Theme Colors", Palette::DARK),
-    ] {
+    .into_iter()
+    .enumerate()
+    {
         ui.add(SmallTitle::new(title));
-        let roles = roles(p);
-        let columns = if ui.available_width() < 320.0 { 1 } else { 2 };
-        let height = 16.0 + roles.len().div_ceil(columns) as f32 * 116.0;
+        let roles = &scheme.swatches()[..52];
+        let columns = 2;
+        // Reserve the centered outline around the 100dp swatch. Compose
+        // measures the repeated row in whole physical pixels.
+        let density = ui.pixels_per_point();
+        let row_stride = (117.0 * density).round() / density;
+        let height = 16.0 + roles.len().div_ceil(columns) as f32 * row_stride;
         let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let card = card.shrink2(vec2(12.0, 0.0));
-        fill_squircle(ui.painter(), card, 16.0, p.surface_container);
+        let fill = if section == 0 {
+            current.surface_container
+        } else {
+            scheme.surface_container
+        };
+        fill_squircle(ui.painter(), card, 16.0, fill);
         let step = ((card.width() - 32.0) / columns as f32).max(1.0);
         for (index, &(label, value, partner)) in roles.iter().enumerate() {
             let col = index % columns;
             let row = index / columns;
-            let origin = card.min + vec2(16.0 + col as f32 * step, 16.0 + row as f32 * 116.0);
+            let origin = card.min + vec2(16.0 + col as f32 * step, 16.0 + row as f32 * row_stride);
             let width = if col + 1 == columns {
                 step
             } else {
                 step - 16.0
             };
-            let rect = Rect::from_min_size(origin, vec2(width, 100.0));
+            let rect = Rect::from_min_size(origin, vec2(width.max(1.), row_stride - 16.0));
             if !ui.is_rect_visible(rect) {
                 continue;
             }
@@ -543,7 +529,8 @@ fn colors(ui: &mut Ui, copied: &mut Option<String>) {
                 Some(idx) => color(roles[idx].1),
                 None => {
                     let [_, r, g, b] = value.to_be_bytes();
-                    let lum = egui::Rgba::from(C::from_rgb(r, g, b)).intensity();
+                    let [r, g, b, _] = egui::Rgba::from(C::from_rgb(r, g, b)).to_array();
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                     if lum > 0.5 { C::BLACK } else { C::WHITE }
                 }
             };
@@ -552,25 +539,26 @@ fn colors(ui: &mut Ui, copied: &mut Option<String>) {
                 bg,
                 Stroke::new(1.0_f32, fg),
             ));
-            let mut job = LayoutJob::simple(
-                label.to_owned(),
-                FontId::proportional(17.0),
-                fg,
-                (width - 24.0).max(1.0),
-            );
+            let style = miuix::typography::TextStyles::default().main;
+            let mut job = style.layout_job(ui, label, fg, (width - 24.).max(1.));
             job.halign = Align::Center;
-            job.sections[0].format.line_height = Some(20.0);
             let text = ui.painter().layout_job(job);
-            let pos = rect.center() - text.rect.center().to_vec2();
-            ui.painter().with_clip_rect(rect).galley(pos, text, fg);
-            copy_cell(ui, rect, index, &format!("#{value:08X}"), copied);
+            let pos = rect.center() - text.rect.center().to_vec2() + style.galley_offset(ui, &text);
+            ui.painter_at(rect).galley(pos, text, fg);
+            copy_cell(
+                ui,
+                rect,
+                section * roles.len() + index,
+                &format!("#{value:08X}"),
+                copied,
+            );
         }
         ui.add_space(12.0);
     }
 }
 
 fn typography(ui: &mut Ui, copied: &mut Option<String>) {
-    use miuix::typography::{FontWeight, TextStyles};
+    use miuix::typography::{FontWeight, TextStyle, TextStyles};
 
     let scale = TextStyles::default();
     let entries = scale.entries();
@@ -580,12 +568,12 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
     } else {
         C::from_black_alpha(153)
     };
-    const SAMPLE_GAP: f32 = 2.0;
     let density = ui.pixels_per_point();
-    let gap = (SAMPLE_GAP * density).round() / density;
-    let heading = scale.footnote1.line_height_points();
-    let before_samples = 10.0 + heading + 8.0;
-    let heading_center = 10.0 + heading * 0.5;
+    let physical = |dp: f32| (dp * density).round() / density;
+    let gap = physical(2.);
+    let line_box = |style: TextStyle, galley: &egui::Galley| {
+        style.line_height_points() * galley.rows.len() as f32
+    };
     for (title, styles) in [
         ("Title Styles", &entries[..4]),
         ("Headline Styles", &entries[4..6]),
@@ -603,30 +591,10 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                             if index > 0 {
                                 ui.add_space(gap);
                                 ui.add(Divider);
-                                ui.add_space(gap);
+                                // Compose rounds each divider independently.
+                                ui.add_space(gap + physical(0.75) - 0.75);
                             }
                             let width = ui.available_width().max(1.0);
-                            let samples = [
-                                ("天地玄黄 宇宙洪荒", p.on_surface),
-                                ("The Quick Brown Fox Jumps", p.on_surface),
-                                ("0123456789 !@#$%&", summary),
-                            ]
-                            .map(|(text, fg)| {
-                                ui.painter()
-                                    .layout_job(style.layout_job(ui, text, fg, width))
-                            });
-                            // Keep the card extent in dp. The text and thin dividers
-                            // inside the card use physical-pixel-aligned spacing.
-                            let height = before_samples
-                                + (samples.len() - 1) as f32 * SAMPLE_GAP
-                                + 10.0
-                                + samples.iter().map(|g| g.size().y).sum::<f32>();
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(width, height), Sense::hover());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            let painter = ui.painter().with_clip_rect(rect);
                             let mut detail = format!("{}sp", style.font_size);
                             if style.font_weight == FontWeight::Bold {
                                 detail.push_str(" / Bold");
@@ -634,36 +602,60 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
                             if let Some(em) = style.line_height_em {
                                 detail.push_str(&format!(" / lineHeight {em}em"));
                             }
-                            let label = painter.layout_job(scale.footnote1.layout_job(
-                                ui,
+                            let layout = |s: TextStyle, text: &str, fg, max_width| {
+                                ui.painter()
+                                    .layout_job(s.layout_job(ui, text, fg, max_width))
+                            };
+                            let info = layout(scale.footnote2, &detail, summary, width * 0.65);
+                            let label = layout(
+                                scale.footnote1,
                                 name,
                                 p.on_surface,
-                                f32::INFINITY,
-                            ));
-                            let info = painter.layout_job(scale.footnote2.layout_job(
-                                ui,
-                                &detail,
-                                summary,
-                                f32::INFINITY,
-                            ));
-                            let text_y = |s: miuix::typography::TextStyle| {
-                                heading_center - 0.5 * s.line_height_points() + s.top_offset(ui)
+                                (width - info.size().x).max(1.),
+                            );
+                            let heading = line_box(scale.footnote1, &label)
+                                .max(line_box(scale.footnote2, &info));
+                            let before_samples = 10. + heading + 8.;
+                            let samples = [
+                                ("天地玄黄 宇宙洪荒", p.on_surface),
+                                ("The Quick Brown Fox Jumps", p.on_surface),
+                                ("0123456789 !@#$%&", summary),
+                            ]
+                            .map(|(text, fg)| style.layout_galley(ui, text, fg, width));
+                            // Accumulate nominal line boxes, including wrapped
+                            // lines, before snapping individual glyph baselines.
+                            let height = before_samples
+                                + (samples.len() - 1) as f32 * gap
+                                + 10.0
+                                + samples.iter().map(|g| line_box(style, g)).sum::<f32>();
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
+                            let painter = ui.painter().with_clip_rect(rect);
+                            let heading_offset = |s: TextStyle, g: &egui::Galley| {
+                                10. + (heading - line_box(s, g)) * 0.5 + s.galley_offset(ui, g).y
                             };
                             painter.galley(
-                                rect.left_top() + vec2(0., text_y(scale.footnote1)),
+                                rect.left_top() + vec2(0., heading_offset(scale.footnote1, &label)),
                                 label,
                                 p.on_surface,
                             );
                             painter.galley(
-                                rect.right_top() + vec2(-info.size().x, text_y(scale.footnote2)),
+                                rect.right_top()
+                                    + vec2(-info.size().x, heading_offset(scale.footnote2, &info)),
                                 info,
                                 summary,
                             );
-                            let mut pos =
-                                rect.min + vec2(0., before_samples + style.top_offset(ui));
+                            let mut pos = rect.min + vec2(0., before_samples);
                             for sample in samples {
-                                let advance = sample.size().y + gap;
-                                painter.galley(pos, sample, p.on_surface);
+                                let advance = line_box(style, &sample) + gap;
+                                painter.galley(
+                                    pos + style.galley_offset(ui, &sample),
+                                    sample,
+                                    p.on_surface,
+                                );
                                 pos.y += advance;
                             }
                             copy_cell(ui, rect, index, name, copied);
@@ -679,6 +671,64 @@ fn typography(ui: &mut Ui, copied: &mut Option<String>) {
 mod icon_tests {
     use super::*;
     use egui::{CentralPanel, Context, Event, Id, Modifiers, PointerButton, Pos2, RawInput};
+
+    #[test]
+    fn catalog_keeps_every_symbol_in_source_section_order() {
+        let pages = Pages::default();
+        let mut expected = Symbol::ALL.to_vec();
+        expected.sort_by_key(|&icon| (icon_initial(icon), icon.name()));
+        assert!(pages.icons.iter().map(|(icon, _)| *icon).eq(expected));
+        for (symbol, key) in pages.icons {
+            assert_eq!(key, symbol.name().to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn grid_rounds_shared_edges_and_keeps_partial_rows_left_aligned() {
+        let line = miuix::typography::TextStyles::default()
+            .footnote2
+            .line_height_points();
+        for density in [1., 1.25, 1.75, 2.] {
+            for (width, columns) in [(210., 3), (321., 4), (440., 5), (1100., 8)] {
+                let layout = IconGrid::new(width, density, line);
+                assert_eq!(layout.columns, columns);
+                let grid = Rect::from_min_size(Pos2::ZERO, vec2(width, layout.height(columns + 1)));
+                let first = layout.cell(grid, 0);
+                let last = layout.cell(grid, columns);
+                assert_eq!(first.left(), last.left());
+                assert_eq!(first.right(), last.right());
+                assert!((last.bottom() + layout.inset.y - grid.bottom()).abs() < 0.001);
+                for i in 1..columns {
+                    assert_eq!(
+                        layout.cell(grid, i - 1).right(),
+                        layout.cell(grid, i).left()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn odd_and_even_masks_keep_the_requested_size_and_clip() {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let layer = ui.layer_id();
+                let clip = ui.clip_rect();
+                let center = Pos2::new(80., 90.);
+                for size in [27., 28.] {
+                    let bounds = Rect::from_center_size(center, Vec2::splat(size));
+                    let index = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                    paint_grid_symbol(ui, Symbol::Search, bounds, C::BLACK, 330.);
+                    ctx.graphics(|g| {
+                        let item = g.get(layer).unwrap().all_entries().nth(index.0).unwrap();
+                        assert_eq!(item.clip_rect, clip);
+                        assert_eq!(item.shape.visual_bounding_rect(), bounds);
+                    });
+                }
+            });
+        });
+    }
 
     fn frame(ctx: &Context, pages: &mut Pages, events: Vec<Event>) -> Option<String> {
         let mut notice = None;
@@ -751,5 +801,30 @@ mod icon_tests {
         assert_eq!(pages.weight, 412.0);
         assert!(pages.searching);
         assert_eq!(pages.query, icon.name());
+    }
+}
+
+#[cfg(test)]
+mod color_page_tests {
+    use super::Pages;
+    use miuix::Colors;
+
+    #[test]
+    fn swatches_are_remembered_for_the_lifetime_of_the_composed_page() {
+        let mut pages = Pages::default();
+        for (home, neighbor, other) in [(0., 1., 4.), (4., 3., 0.)] {
+            let first = Colors::fixed(home > 2.);
+            let next = Colors::fixed(!first.dark);
+            pages.retain_color_page(home, first);
+            assert_eq!(pages.retained_colors, None);
+            pages.retain_color_page(neighbor, first);
+            pages.retain_color_page(2., next);
+            pages.retain_color_page(4. - neighbor, next);
+            assert_eq!(pages.retained_colors, Some(first));
+            pages.retain_color_page(other, next);
+            assert_eq!(pages.retained_colors, None);
+            pages.retain_color_page(2., next);
+            assert_eq!(pages.retained_colors, Some(next));
+        }
     }
 }

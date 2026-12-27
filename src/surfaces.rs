@@ -18,7 +18,7 @@ use crate::{
     geometry::{fill_squircle, squircle_points, squircle_shape},
     motion::spring,
     press_feedback::PressFeedbackType,
-    theme::Palette,
+    theme::{Colors, Palette},
     toolbar::Surface,
 };
 
@@ -204,13 +204,23 @@ impl Card {
     }
 
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+        // A basic card supplies content color to its children. Preserve the
+        // inherited text color for applications using the legacy palette.
+        let (background, foreground) = match Colors::installed(ui) {
+            Some(c) => (c.surface_container, Some(c.on_surface_container)),
+            None => (Palette::of(ui).surface, None),
+        };
         let body = |ui: &mut Ui| {
+            if let Some(color) = foreground {
+                ui.visuals_mut().override_text_color = Some(color);
+            }
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             content(ui)
         };
         if self.feedback != PressFeedbackType::None || self.indication {
             return Surface::new()
+                .color(background)
                 .corner_radius(16.)
                 .padding(egui::Vec2::splat(f32::from(self.padding)))
                 .clickable(self.indication)
@@ -220,10 +230,8 @@ impl Card {
         }
         let bg = ui.painter().add(Shape::Noop);
         let result = Frame::NONE.inner_margin(self.padding).show(ui, body);
-        ui.painter().set(
-            bg,
-            squircle_shape(result.response.rect, 16.0, Palette::of(ui).surface),
-        );
+        ui.painter()
+            .set(bg, squircle_shape(result.response.rect, 16.0, background));
         result
     }
 }
@@ -300,7 +308,11 @@ impl<'a> Badge<'a> {
         Self(Some(text))
     }
 
-    fn size(self, ui: &Ui) -> egui::Vec2 {
+    pub(crate) fn text(self) -> Option<&'a str> {
+        self.0
+    }
+
+    pub(crate) fn size(self, ui: &Ui) -> egui::Vec2 {
         match self.0 {
             None => egui::Vec2::splat(6.0),
             Some(text) => {
@@ -314,7 +326,7 @@ impl<'a> Badge<'a> {
         }
     }
 
-    fn paint(self, ui: &Ui, rect: Rect) {
+    pub(crate) fn paint(self, ui: &Ui, rect: Rect) {
         let color = if ui.visuals().dark_mode {
             Color32::from_rgb(0xf1, 0x25, 0x22)
         } else {
@@ -386,7 +398,21 @@ impl<'a> Preference<'a> {
         } else {
             Sense::hover()
         };
-        let p = Palette::of(ui);
+        let (title_color, summary_color) = match Colors::installed(ui) {
+            Some(c) if ui.is_enabled() => (c.on_background, c.on_surface_variant_summary),
+            Some(c) => (
+                c.disabled_on_secondary_variant,
+                c.disabled_on_secondary_variant,
+            ),
+            None => {
+                let p = Palette::of(ui);
+                if ui.is_enabled() {
+                    (p.on_surface, p.foreground_variant)
+                } else {
+                    (p.disabled_text, p.disabled_text)
+                }
+            }
+        };
         let bg = ui.painter().add(Shape::Noop);
         let mut truncated = false;
         let builder = UiBuilder::new()
@@ -411,23 +437,20 @@ impl<'a> Preference<'a> {
             if child.min_rect().width() > 0.0 {
                 text.max.x = child.min_rect().left().max(end.left()) - 8.0;
             }
-            let title_color = if ui.is_enabled() {
-                p.on_surface
-            } else {
-                p.disabled_text
-            };
             if let Some(summary) = self.summary {
                 let mut subtitle = text;
                 subtitle.min.y = row.center().y + 2.0;
                 subtitle.max.y = subtitle.min.y + 20.0;
                 text.max.y = subtitle.top();
                 text.min.y = text.max.y - 24.0;
-                let muted = if ui.is_enabled() {
-                    p.foreground_variant
-                } else {
-                    p.disabled_text
-                };
-                truncated |= line(ui, subtitle, summary, 14.0, muted, Align2::LEFT_CENTER);
+                truncated |= line(
+                    ui,
+                    subtitle,
+                    summary,
+                    14.0,
+                    summary_color,
+                    Align2::LEFT_CENTER,
+                );
             }
             truncated |= line(ui, text, self.title, 17.0, title_color, Align2::LEFT_CENTER);
             inner
@@ -899,6 +922,98 @@ mod tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }]
+    }
+
+    #[test]
+    fn static_and_clickable_cards_scope_container_colors_to_the_body() {
+        let ctx = Context::default();
+        let check = |fill: Color32, text: Color32| {
+            frame(&ctx, vec![], |ui| {
+                for interactive in [false, true] {
+                    let previous = ui.visuals().override_text_color;
+                    let layer = ui.layer_id();
+                    let index = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                    Card::new().show_indication(interactive).show(ui, |ui| {
+                        assert_eq!(ui.visuals().override_text_color, Some(text));
+                        ui.label("Content");
+                    });
+                    assert_eq!(ui.visuals().override_text_color, previous);
+                    ctx.graphics(|g| {
+                        let entry = g.get(layer).unwrap().all_entries().nth(index.0).unwrap();
+                        let shape = match &entry.shape {
+                            Shape::Vec(shapes) => &shapes[0],
+                            shape => shape,
+                        };
+                        assert!(matches!(shape, Shape::Path(path) if path.fill == fill));
+                    });
+                }
+            });
+        };
+        let mut colors = Colors::fixed(true);
+        colors.surface_container = Color32::BLUE;
+        colors.on_surface_container = Color32::GREEN;
+        colors.apply(&ctx);
+        check(colors.surface_container, colors.on_surface_container);
+        let custom = Palette {
+            surface: Color32::RED,
+            on_surface: Color32::BLACK,
+            ..Palette::LIGHT
+        };
+        custom.apply(&ctx);
+        check(custom.surface, custom.on_surface);
+    }
+
+    #[test]
+    fn component_title_and_summary_follow_enabled_and_disabled_roles() {
+        let ctx = Context::default();
+        let check = |enabled: bool, title: Color32, summary: Color32| {
+            frame(&ctx, vec![], |ui| {
+                let layer = ui.layer_id();
+                let first = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                ui.add_enabled_ui(enabled, |ui| {
+                    Preference::new("Title").summary("Summary").show(ui, |_| ());
+                });
+                ctx.graphics(|g| {
+                    let labels = g
+                        .get(layer)
+                        .unwrap()
+                        .all_entries()
+                        .skip(first.0)
+                        .filter_map(|entry| match &entry.shape {
+                            Shape::Text(s) => {
+                                Some((s.galley.text(), s.galley.job.sections[0].format.color))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(labels.contains(&("Title", title)));
+                    assert!(labels.contains(&("Summary", summary)));
+                });
+            });
+        };
+        let mut colors = Colors::fixed(true);
+        colors.on_background = Color32::RED;
+        colors.on_surface_variant_summary = Color32::from_white_alpha(166);
+        colors.disabled_on_secondary_variant = Color32::BLUE;
+        colors.apply(&ctx);
+        check(
+            true,
+            colors.on_background,
+            colors.on_surface_variant_summary,
+        );
+        check(
+            false,
+            colors.disabled_on_secondary_variant,
+            colors.disabled_on_secondary_variant,
+        );
+        let custom = Palette {
+            foreground_variant: Color32::GREEN,
+            disabled_text: Color32::BLUE,
+            ..Palette::LIGHT
+        };
+        custom.apply(&ctx);
+        check(true, custom.on_surface, custom.foreground_variant);
+        check(false, custom.disabled_text, custom.disabled_text);
     }
 
     #[test]

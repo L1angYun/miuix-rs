@@ -3,7 +3,8 @@
 // Rust adaptation of the Apache-2.0 utils/PressFeedback.kt.
 
 //! Press effects for a surface and its contents. The widget's layout and
-//! hit target stay fixed while its graphics move.
+//! hit target stay fixed while its graphics move. Focused surfaces respond to
+//! Enter and Space, with a keyboard press anchored at the surface center.
 //!
 //! ```
 //! # fn example(ui: &mut egui::Ui) {
@@ -15,8 +16,8 @@
 //! ```
 
 use egui::{
-    Pos2, Rect, Response, Shape, Ui, Vec2, emath::TSTransform, epaint::Primitive, layers::ShapeIdx,
-    pos2, vec2,
+    Event, Key, PointerButton, Pos2, Rect, Response, Shape, Ui, Vec2, emath::TSTransform,
+    epaint::Primitive, layers::ShapeIdx, pos2, vec2,
 };
 
 /// Visual feedback on press. The default leaves the paint layer unchanged.
@@ -46,9 +47,105 @@ fn direction(rect: Rect, press: Pos2) -> Vec2 {
     )
 }
 
+#[derive(Default)]
+struct PressInput {
+    pointer_start: Option<Pos2>,
+    pointer_down: bool,
+    key_start: [bool; 2],
+    key_down: [bool; 2],
+    tap: bool,
+}
+
+impl PressInput {
+    fn read(response: &Response) -> Self {
+        let ctx = &response.ctx;
+        let focused = response.has_focus();
+        let captured = response.is_pointer_button_down_on();
+        let clicked = response.clicked_by(PointerButton::Primary);
+        let synthetic = response.clicked() && !clicked;
+        let transform = ctx.layer_transform_from_global(response.layer_id);
+        ctx.input(|input| {
+            if !input.focused
+                || input.key_pressed(Key::Escape)
+                || input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+            {
+                return Self::default();
+            }
+            let keys = [Key::Enter, Key::Space];
+            let key_start = keys.map(|key| {
+                focused
+                    && input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::Key { key: pressed, pressed: true, repeat: false, .. }
+                                if *pressed == key
+                        )
+                    })
+            });
+            let key_down = keys.map(|key| focused && input.key_down(key));
+            let mut press = Self {
+                key_start,
+                key_down,
+                tap: (0..2).any(|i| key_start[i] && !key_down[i])
+                    || (synthetic && !keys.iter().any(|&k| input.key_pressed(k))),
+                ..Default::default()
+            };
+            let pointer = &input.pointer;
+            if input.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
+                    }
+                )
+            }) || (pointer.latest_pos().is_none() && !pointer.primary_released())
+            {
+                return press;
+            }
+            // A completed tap has already cleared press_origin(). Recover its
+            // original quadrant, even if the finger crossed the center line.
+            if pointer.primary_pressed() && (captured || clicked) {
+                let origin = pointer.press_origin().or_else(|| {
+                    input.events.iter().rev().find_map(|event| {
+                        if let Event::PointerButton {
+                            pos,
+                            pressed: true,
+                            button: PointerButton::Primary,
+                            ..
+                        } = event
+                        {
+                            Some(*pos)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                press.pointer_start = origin.map(|p| transform.map_or(p, |t| t * p));
+                press.tap |= clicked && pointer.primary_released();
+            }
+            // egui drops a click candidate after its long-click timeout. A
+            // stationary finger should keep the surface depressed until lift.
+            let stationary = !pointer.primary_pressed()
+                && response.contains_pointer()
+                && pointer
+                    .press_origin()
+                    .zip(pointer.interact_pos())
+                    .is_some_and(|(a, b)| a.distance(b) <= 6.);
+            press.pointer_down = pointer.primary_down() && (captured || stationary);
+            press
+        })
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Motion {
-    pressed: bool,
+    pointer: bool,
+    keys: [bool; 2],
+    tap_frame: Option<u64>,
     direction: Vec2,
     position: Vec2,
     velocity: Vec2,
@@ -56,6 +153,24 @@ struct Motion {
 }
 
 impl Motion {
+    // Latch ownership at the start of the press. A key held while tabbing
+    // between controls or regaining focus must not depress the new target.
+    fn pressed(&mut self, input: PressInput, rect: Rect, frame: u64) -> bool {
+        self.pointer = input.pointer_down && (self.pointer || input.pointer_start.is_some());
+        for (index, down) in self.keys.iter_mut().enumerate() {
+            *down = input.key_down[index] && (*down || input.key_start[index]);
+        }
+        if input.tap {
+            self.tap_frame = Some(frame);
+        }
+        if let Some(origin) = input.pointer_start {
+            self.direction = direction(rect, origin);
+        } else if !self.pointer && (input.tap || input.key_start.contains(&true)) {
+            self.direction = direction(rect, rect.center());
+        }
+        self.pointer || self.keys.contains(&true) || self.tap_frame == Some(frame)
+    }
+
     // Exact unit-mass underdamped spring. Retain both axis velocities when
     // releasing early or pressing again during the return stroke.
     fn advance(&mut self, target: Vec2, dt: f32, damping: f32, stiffness: f32) {
@@ -94,42 +209,20 @@ impl PressFeedbackType {
             return;
         }
         let frame = ui.ctx().cumulative_frame_nr();
-        let (dt, origin, still_down) = ui.input(|i| {
-            let pointer = &i.pointer;
-            let origin = pointer.press_origin();
-            // egui drops a click candidate after its long-click timeout. A
-            // stationary finger should keep the surface depressed until lift.
-            let still_down = pointer.any_down()
-                && !pointer.any_pressed()
-                && origin
-                    .zip(pointer.interact_pos())
-                    .is_some_and(|(a, b)| a.distance(b) <= 6.);
-            (i.stable_dt, origin, still_down)
-        });
-        let down = response.is_pointer_button_down_on();
-        let retain = still_down && response.contains_pointer();
-        let origin = origin
-            .map(|p| {
-                ui.ctx()
-                    .layer_transform_from_global(response.layer_id)
-                    .map_or(p, |t| t * p)
-            })
-            .or_else(|| response.interact_pointer_pos());
+        let dt = ui.input(|i| i.stable_dt);
+        let input = PressInput::read(response);
         let animate = ui.style().animation_time > 0.;
         let (state, target) = ui.data_mut(|data| {
             let state = data.get_temp_mut_or_default::<Motion>(id);
-            if down
-                && !state.pressed
-                && let Some(press) = origin
-            {
-                state.direction = direction(rect, press);
-            }
-            state.pressed = down || (state.pressed && retain);
-            let target = if !state.pressed && !held {
+            let pressed = state.pressed(input, rect, frame);
+            let target = if !pressed && !held {
                 Vec2::ZERO
             } else if self == Self::Sink {
                 Vec2::X
             } else {
+                if state.direction == Vec2::ZERO {
+                    state.direction = direction(rect, rect.center());
+                }
                 state.direction
             };
             if !animate {
@@ -141,7 +234,11 @@ impl PressFeedbackType {
             state.frame = Some(frame);
             (*state, target)
         });
-        if state.position != target || state.velocity != Vec2::ZERO {
+        // Even with reduced motion, a one-frame tap needs a repaint to reset.
+        if state.tap_frame == Some(frame)
+            || state.position != target
+            || state.velocity != Vec2::ZERO
+        {
             ui.ctx().request_repaint();
         }
         if state.position == Vec2::ZERO {
@@ -268,11 +365,153 @@ impl Tilt {
 mod tests {
     use super::*;
     use crate::{Card, Surface};
-    use egui::{
-        CentralPanel, Color32, Context, Event, Modifiers, PaintCallback, PointerButton, RawInput,
-        TextureId,
-    };
+    use egui::{CentralPanel, Color32, Context, Modifiers, PaintCallback, RawInput, TextureId};
     use std::sync::Arc;
+
+    fn sample(
+        ctx: &Context,
+        feedback: PressFeedbackType,
+        events: Vec<Event>,
+    ) -> (Response, Motion) {
+        let mut rendered = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 160.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let response = Card::new()
+                    .press_feedback(feedback)
+                    .show(ui, |ui| {
+                        ui.allocate_space(vec2(120., 80.));
+                    })
+                    .response;
+                let id = response.id.with(("press_feedback", feedback));
+                let state = ui.data(|data| data.get_temp::<Motion>(id)).unwrap();
+                rendered = Some((response, state));
+            });
+        });
+        rendered.unwrap()
+    }
+
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn pointer(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn focused_enter_and_space_hold_then_release_without_moving_hit_bounds() {
+        for (kind, target) in [
+            (PressFeedbackType::Sink, Vec2::X),
+            (PressFeedbackType::Tilt, vec2(-1., 1.)),
+        ] {
+            for button in [Key::Enter, Key::Space] {
+                let ctx = Context::default();
+                ctx.style_mut(|style| style.animation_time = 0.);
+                let (initial, _) = sample(&ctx, kind, vec![]);
+                initial.request_focus();
+                let (response, down) = sample(&ctx, kind, vec![key(button, true)]);
+                assert_eq!(response.rect, initial.rect);
+                assert!(response.clicked());
+                assert_eq!(down.position, target);
+                assert_eq!(sample(&ctx, kind, vec![]).1.position, target);
+                let (response, up) = sample(&ctx, kind, vec![key(button, false)]);
+                assert!(!response.clicked());
+                assert_eq!(up.position, Vec2::ZERO);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tap_with_both_events_in_one_frame_still_has_a_release_frame() {
+        for kind in [PressFeedbackType::Sink, PressFeedbackType::Tilt] {
+            let ctx = Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let (initial, _) = sample(&ctx, kind, vec![]);
+            let start = initial.rect.center() - Vec2::splat(1.);
+            let end = initial.rect.center() + Vec2::splat(1.);
+            let (response, tap) = sample(
+                &ctx,
+                kind,
+                vec![
+                    Event::PointerMoved(start),
+                    pointer(start, true),
+                    pointer(end, false),
+                    Event::PointerGone,
+                ],
+            );
+            assert!(response.clicked());
+            assert_eq!(tap.direction, vec2(1., -1.));
+            assert_ne!(tap.position, Vec2::ZERO);
+            assert_eq!(sample(&ctx, kind, vec![]).1.position, Vec2::ZERO);
+            response.request_focus();
+            let (_, tap) = sample(
+                &ctx,
+                kind,
+                vec![key(Key::Space, true), key(Key::Space, false)],
+            );
+            assert_eq!(tap.direction, vec2(-1., 1.));
+            assert_ne!(tap.position, Vec2::ZERO);
+            assert_eq!(sample(&ctx, kind, vec![]).1.position, Vec2::ZERO);
+        }
+    }
+
+    #[test]
+    fn losing_focus_cancels_keyboard_ownership_until_a_new_press() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let run = |events| sample(&ctx, PressFeedbackType::Sink, events);
+        let (response, _) = run(vec![]);
+        response.request_focus();
+        assert_eq!(run(vec![key(Key::Space, true)]).1.position, Vec2::X);
+        response.surrender_focus();
+        assert_eq!(run(vec![]).1.position, Vec2::ZERO);
+        response.request_focus();
+        assert_eq!(run(vec![key(Key::Space, true)]).1.position, Vec2::ZERO);
+        run(vec![key(Key::Space, false)]);
+        assert_eq!(run(vec![key(Key::Space, true)]).1.position, Vec2::X);
+        assert_eq!(
+            run(vec![Event::WindowFocused(false)]).1.position,
+            Vec2::ZERO
+        );
+    }
+
+    #[test]
+    fn pointer_cancel_cannot_restart_while_the_button_stays_down() {
+        for kind in [PressFeedbackType::Sink, PressFeedbackType::Tilt] {
+            let ctx = Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let run = |events| sample(&ctx, kind, events);
+            let pos = run(vec![]).0.rect.center();
+            let (_, down) = run(vec![Event::PointerMoved(pos), pointer(pos, true)]);
+            assert_ne!(down.position, Vec2::ZERO);
+            let cancel = Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel,
+                pos,
+                force: None,
+            };
+            assert_eq!(run(vec![cancel]).1.position, Vec2::ZERO);
+            assert_eq!(run(vec![]).1.position, Vec2::ZERO);
+            assert_eq!(run(vec![pointer(pos, false)]).1.position, Vec2::ZERO);
+        }
+    }
 
     #[test]
     fn strength_uses_the_longest_side_in_logical_points() {

@@ -11,6 +11,43 @@ use wgpu::{SurfaceError, TextureFormat};
 mod blur;
 
 pub const OVERLAY_GLASS: egui::TextureId = blur::OVERLAY;
+pub const NAV_BLUR: egui::TextureId = blur::NAV;
+
+fn marker(rect: egui::Rect, boundary: blur::Boundary) -> egui::Shape {
+    egui::Shape::Callback(egui::epaint::PaintCallback {
+        rect,
+        callback: std::sync::Arc::new(boundary),
+    })
+}
+
+pub fn dialog_capture(ui: &egui::Ui) {
+    ui.painter()
+        .add(marker(ui.ctx().screen_rect(), blur::Boundary::BeforeScrim));
+}
+
+/// Render just this bar into a transparent layer. The surrounding page must
+/// remain sharp through the transparent corners and beyond the moving shadow.
+pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, opacity: f32) {
+    let screen = ui.ctx().screen_rect();
+    let radius = (1. - opacity) * 18.;
+    let rect = bar.expand(24. + 1.35 * radius).intersect(screen);
+    if !rect.is_positive() || !screen.is_positive() || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let uv = egui::emath::RectTransform::from_to(
+        screen,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+    )
+    .transform_rect(rect);
+    ui.painter()
+        .set(slot, marker(rect, blur::Boundary::Bar { radius }));
+    ui.painter().image(
+        blur::BAR,
+        rect,
+        uv,
+        egui::Color32::WHITE.gamma_multiply(opacity),
+    );
+}
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -180,7 +217,8 @@ impl Gpu {
         let draw = |encoder: &mut wgpu::CommandEncoder,
                     renderer: &Renderer,
                     view: &wgpu::TextureView,
-                    jobs: &[egui::ClippedPrimitive]| {
+                    jobs: &[egui::ClippedPrimitive],
+                    clear: wgpu::Color| {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Miuix"),
@@ -188,7 +226,7 @@ impl Gpu {
                         view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            load: wgpu::LoadOp::Clear(clear),
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -200,12 +238,48 @@ impl Gpu {
         if let Some((scene, captures)) = filters {
             let blur = self.blur.as_ref().expect("prepared blur");
             for capture in captures {
-                draw(&mut encoder, &self.renderer, &scene, &jobs[..capture.index]);
+                if let Some(start) = capture.isolated_from {
+                    // egui-wgpu indexes its shared buffers from the first mesh.
+                    // Empty scissors preserve these indices without replaying
+                    // the page into the bar's transparent render target.
+                    let clips: Vec<_> = jobs[..start]
+                        .iter_mut()
+                        .map(|job| std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO))
+                        .collect();
+                    draw(
+                        &mut encoder,
+                        &self.renderer,
+                        &scene,
+                        &jobs[..capture.index],
+                        wgpu::Color::TRANSPARENT,
+                    );
+                    for (job, clip) in jobs.iter_mut().zip(clips) {
+                        job.clip_rect = clip;
+                    }
+                    // Later captures and the final render see only the filtered quad.
+                    for job in &mut jobs[start..capture.index] {
+                        job.clip_rect = egui::Rect::ZERO;
+                    }
+                } else {
+                    draw(
+                        &mut encoder,
+                        &self.renderer,
+                        &scene,
+                        &jobs[..capture.index],
+                        wgpu::Color::WHITE,
+                    );
+                }
                 blur.apply(&mut encoder, &mut jobs, capture);
             }
         }
         let view = texture.create_view(&Default::default());
-        draw(&mut encoder, &self.renderer, &view, &jobs);
+        draw(
+            &mut encoder,
+            &self.renderer,
+            &view,
+            &jobs,
+            wgpu::Color::WHITE,
+        );
         commands.push(encoder.finish());
         self.queue.submit(commands);
         for id in output.textures_delta.free {
@@ -306,6 +380,134 @@ impl Gpu {
 mod tests {
     use super::*;
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn dialog_glass_captures_the_page_before_its_own_scrim() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.));
+        let mut open = true;
+        let mut render = |dim, mut nested| -> Result<Vec<u8>> {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                        screen,
+                        0.,
+                        Color32::from_rgb(80, 147, 212),
+                    );
+                    miuix::GlassDialog::new("")
+                        .id(egui::Id::new("parent"))
+                        .large_screen(true)
+                        .max_width(160.)
+                        .surface_alpha(1.)
+                        .stroke(false)
+                        .enable_window_dim(dim)
+                        .dim_color(Color32::from_black_alpha(180))
+                        .backdrop_texture(OVERLAY_GLASS)
+                        .before_scrim(dialog_capture)
+                        .show(ctx, &mut open, |ui| {
+                            ui.allocate_space(vec2(100., 56.));
+                        });
+                    miuix::GlassDialog::new("")
+                        .id(egui::Id::new("nested"))
+                        .large_screen(true)
+                        .max_width(140.)
+                        .surface_alpha(1.)
+                        .stroke(false)
+                        .backdrop_texture(OVERLAY_GLASS)
+                        .before_scrim(dialog_capture)
+                        .show(ctx, &mut nested, |ui| {
+                            ui.allocate_space(vec2(80., 40.));
+                        });
+                },
+            );
+            gpu.readback([320, 240], &ctx, output)
+        };
+        // The first pass sizes the modal.
+        render(false, false)?;
+        let clear = render(false, false)?;
+        let dim = render(true, false)?;
+        render(true, true)?;
+        let nested = render(true, true)?;
+        let center = (120 * 320 + 160) * 4;
+        assert!(dim[0] < clear[0] / 2, "the page must be dimmed");
+        assert_ne!(clear[center], clear[0], "the panel must sample glass");
+        assert_eq!(&clear[center..center + 4], &dim[center..center + 4]);
+        assert_eq!(&clear[center..center + 4], &nested[center..center + 4]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn fading_bar_isolated_from_page_and_nav_ignores_demo_adjustments() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200., 160.));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("blur-configuration"),
+                        crate::effects::Config {
+                            radius: 0.,
+                            brightness: 1.,
+                            ..Default::default()
+                        },
+                    )
+                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let p = ui.painter();
+                        p.rect_filled(
+                            Rect::from_min_size(Pos2::ZERO, vec2(100., 160.)),
+                            0.,
+                            Color32::BLACK,
+                        );
+                        let slot = p.add(egui::Shape::Noop);
+                        let bar = Rect::from_min_max(pos2(120., 20.), pos2(180., 80.));
+                        p.rect_filled(bar, 0., Color32::RED);
+                        bar_filter(ui, slot, bar, 0.5);
+                        let nav = Rect::from_min_max(pos2(100., 125.), pos2(170., 145.));
+                        let uv = egui::emath::RectTransform::from_to(
+                            screen,
+                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        )
+                        .transform_rect(nav);
+                        p.image(NAV_BLUR, nav, uv, Color32::WHITE);
+                    });
+            },
+        );
+        let bytes = gpu.readback([200, 160], &ctx, output)?;
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 200 + x) * 4;
+            &bytes[i..i + 4]
+        };
+        // The high-contrast background edge is inside the bar's blur halo.
+        assert_eq!(pixel(99, 50), Color32::BLACK.to_array());
+        assert_eq!(pixel(100, 50), Color32::WHITE.to_array());
+        let red = pixel(150, 50);
+        assert_eq!(red[0], 255);
+        assert!((126..=129).contains(&red[1]));
+        assert!(pixel(117, 50)[1] < 250, "expected a blurred red edge");
+        // At the left edge of the navigation blur, the black pixels beyond
+        // its bounds still contribute. The demo's white tint must not apply.
+        let gray = pixel(100, 135);
+        assert!((125..=140).contains(&gray[0]));
+        assert_eq!(&gray[..3], &[gray[0]; 3]);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

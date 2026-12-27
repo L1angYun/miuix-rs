@@ -4,6 +4,8 @@
 //! The page uses the upstream surface color, cards use surfaceVariant.
 
 use egui::{Color32, Context, Id, Ui, Visuals};
+mod scheme;
+pub use scheme::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -128,6 +130,10 @@ impl Palette {
 
     /// Install once on startup and again when the theme changes.
     pub fn apply(self, ctx: &Context) {
+        self.install(ctx);
+        ctx.data_mut(|d| d.remove::<Colors>(Id::new("miuix.colors")));
+    }
+    fn install(self, ctx: &Context) {
         let mut v = if self.dark {
             Visuals::dark()
         } else {

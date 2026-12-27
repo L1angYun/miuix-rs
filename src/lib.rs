@@ -33,6 +33,7 @@ pub mod glass_actions;
 pub mod glass_controls;
 pub mod glass_dialog;
 pub mod glass_rail;
+pub mod glass_search;
 pub mod input;
 pub mod material;
 pub mod menus;
@@ -56,6 +57,7 @@ pub use appbar::TopAppBar;
 pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
 pub use glass_rail::GlassNavigationRail;
+pub use glass_search::*;
 pub use symbols::Symbol;
 
 pub use actions::{BreadcrumbBar, FloatingActionButton, IconButton};
@@ -85,5 +87,5 @@ pub use surfaces::{
     Badge, Button, Card, Dialog, Divider, Preference, SmallTitle, Snackbar, SnackbarResponse,
     TabRow,
 };
-pub use theme::Palette;
+pub use theme::*;
 pub use toolbar::*;

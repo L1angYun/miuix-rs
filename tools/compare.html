@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="UTF-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1"
+  /><title>Miuix · 截图对比</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f4f5f7;
+      color: #17191e;
+      font:
+        15px MiSans,
+        "Microsoft Yahei UI",
+        sans-serif;
+    }
+    main {
+      margin: 0 auto;
+      max-width: 1170px;
+      padding: 28px;
+    }
+    header,
+    nav,
+    .key,
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    header,
+    .key {
+      justify-content: space-between;
+    }
+    h1 {
+      font-size: 28px;
+      margin: 0;
+    }
+    small,
+    p {
+      color: #606575;
+      line-height: 1.7;
+    }
+    nav {
+      margin: 20px 0;
+      gap: 5px;
+    }
+    button {
+      border: 0;
+      background: transparent;
+      border-radius: 30px;
+      font: inherit;
+      font-weight: 500;
+      color: inherit;
+      cursor: pointer;
+      padding: 10px 16px;
+    }
+    button:hover {
+      background: #e7eaf2;
+    }
+    button[aria-pressed="true"] {
+      background: #1766d9;
+      color: white;
+    }
+    #mode {
+      background: #fff;
+      color: #17191e;
+    }
+    #mode:before {
+      content: "◐ ";
+      font-size: 17px;
+    }
+    section {
+      display: grid;
+      grid-template-columns: minmax(260px, 355px) 1fr;
+      gap: 38px;
+      align-items: start;
+    }
+    .scene {
+      position: relative;
+      aspect-ratio: 720/1563;
+      overflow: hidden;
+      user-select: none;
+      touch-action: none;
+      cursor: ew-resize;
+      border-radius: 18px;
+      box-shadow: 0 1px 8px #0001;
+      background: white;
+    }
+    .scene img {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      pointer-events: none;
+    }
+    .scene img:nth-child(2) {
+      clip-path: inset(0 0 0 var(--cut));
+    }
+    .scene i {
+      pointer-events: none;
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: var(--cut);
+      width: 1.5px;
+      background: #3283fa;
+      box-shadow: 0 0 2px white;
+    }
+    #bar {
+      aspect-ratio: 720/155;
+      margin: 14px 0;
+      border-radius: 12px;
+    }
+    #bar img {
+      top: -899.35484%;
+    }
+    .key {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    aside {
+      position: sticky;
+      top: 24px;
+    }
+    input {
+      width: 100%;
+      margin: 18px 0;
+      accent-color: #1766d9;
+    }
+    article {
+      padding: 22px;
+      background: white;
+      border-radius: 20px;
+      margin: 16px 0;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 20px;
+    }
+    strong {
+      font-size: 30px;
+      font-variant-numeric: tabular-nums;
+    }
+    p {
+      margin: 10px 0 0;
+    }
+    .row {
+      gap: 32px;
+      align-items: start;
+    }
+    a {
+      color: #1766d9;
+    }
+    #pic {
+      max-height: 77vh;
+      justify-self: center;
+      width: min(100%, 35.47vh);
+    }
+    @media (max-width: 760px) {
+      main {
+        padding: 16px;
+      }
+      section {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      aside {
+        position: static;
+        width: 100%;
+      }
+      #pic {
+        align-self: center;
+      }
+      nav {
+        margin: 12px 0;
+      }
+      button {
+        padding: 8px 10px;
+      }
+      h1 {
+        font-size: 22px;
+      }
+    }
+  </style>
+  <main style="--cut: 50%">
+    <header>
+      <h1>Miuix · 截图对比</h1>
+      <div class="row">
+        <button
+          id="history"
+          title="切换冷启动与切换主题后的实测图"
+          aria-pressed="false"
+        >
+          冷启动</button
+        ><button id="mode">切换深色</button>
+      </div>
+    </header>
+    <nav aria-label="页面"></nav>
+    <section>
+      <div id="pic" class="scene">
+        <img alt="上游 README" /><img alt="Rust 实测" /><i></i>
+      </div>
+      <aside>
+        <div class="key">
+          <span>左侧 · 上游 README</span><span>右侧 · Rust 实测</span>
+        </div>
+        <input
+          id="cut"
+          aria-label="分界线位置"
+          type="range"
+          min="0"
+          max="100"
+          value="50"
+          step=".1"
+        />
+        <small
+          >拖动图片或滑杆。拉到最左查看完整 Rust 版，拉到最右查看上游。</small
+        >
+        <div id="zoom">
+          <h2 style="margin-top: 28px">底部导航栏</h2>
+          <div id="bar" class="scene">
+            <img alt="上游底栏" /><img alt="Rust 底栏" /><i></i>
+          </div>
+        </div>
+        <article>
+          <h2 id="title"></h2>
+          <div class="row">
+            <div>主体误差<br /><strong id="body"></strong></div>
+            <div id="metric">底栏误差<br /><strong id="nav"></strong></div>
+          </div>
+          <p id="note"></p>
+          <small id="hint"
+            >点击右上角的启动方式，查看先以另一种主题打开、再切换后的渲染结果。</small
+          >
+        </article>
+        <small
+          >RGB 通道平均绝对误差以 255 为满量程，越小越接近。主体比较不含 Android
+          系统栏。底栏按 636 × 95 像素矩形单独统计。<br />参考图与实测图均为 720
+          × 1563 像素。桌面端没有模拟手机系统图标。<br />__REVISIONS__</small
+        >
+      </aside>
+    </section>
+  </main>
+  <script>
+    const data = __DATA__;
+    const names = [
+        "Home",
+        "Icon",
+        "Color",
+        "TextStyle",
+        "Settings",
+        "Theme Settings",
+        "About",
+      ],
+      notes = [
+        "主要差异集中在文字边缘、图标位置和玻璃混色。",
+        "当前源码的完整目录包含 Abstract 和 Ac，网格与参考截图的排列不同。",
+        "配色页保留初次打开时的色块。切换主题会改变卡片底色，离开并卸载页面后才会重建色块。上游截图前的操作没有记录。",
+        "行高、字重和换行与 Compose 存在差异。",
+        "版本号取自 Rust 示例。",
+        "桌面动态配色使用种子色。系统取色与 Android 触觉反馈仍有差异。",
+        "本页展示 Rust 项目的版本、许可和仓库。",
+      ];
+    const el = (id) => document.getElementById(id);
+    let index = 0,
+      dark = false,
+      switched = false;
+    const buttons = names.map((name, i) => {
+      const b = document.createElement("button");
+      b.innerText = name;
+      b.onclick = () => {
+        index = i;
+        draw();
+      };
+      document.querySelector("nav").appendChild(b);
+      return b;
+    });
+    function draw() {
+      buttons.forEach((b, i) =>
+        b.setAttribute("aria-pressed", String(i === index)),
+      );
+      const d = data[index + (dark ? 7 : 0)];
+      const shot = switched ? d.switched : d.cold;
+      for (const s of document.querySelectorAll(".scene")) {
+        s.children[0].src = d.up;
+        s.children[1].src = shot.local;
+      }
+      el("hint").hidden = el("history").hidden = !d.switched;
+      el("history").setAttribute("aria-pressed", String(switched));
+      el("history").textContent = switched
+        ? dark
+          ? "浅色 → 深色"
+          : "深色 → 浅色"
+        : "冷启动";
+      el("mode").textContent = dark ? "切换浅色" : "切换深色";
+      el("zoom").hidden = el("metric").hidden = index >= 5;
+      el("body").textContent = shot.body;
+      el("nav").textContent = shot.nav;
+      el("title").textContent = names[index] + (dark ? " · 深色" : " · 浅色");
+      el("note").textContent = notes[index];
+    }
+    el("history").onclick = () => {
+      switched = !switched;
+      draw();
+    };
+    el("mode").onclick = () => {
+      dark = !dark;
+      draw();
+    };
+    const cut = el("cut");
+    cut.oninput = () =>
+      document
+        .querySelector("main")
+        .style.setProperty("--cut", cut.value + "%");
+    for (const s of document.querySelectorAll(".scene")) {
+      const drag = (e) => {
+        const r = s.getBoundingClientRect();
+        cut.value = (100 * (e.clientX - r.left)) / r.width;
+        cut.oninput();
+      };
+      s.onpointerdown = (e) => {
+        s.setPointerCapture(e.pointerId);
+        drag(e);
+      };
+      s.onpointermove = (e) => {
+        if (s.hasPointerCapture(e.pointerId)) drag(e);
+      };
+    }
+    draw();
+  </script>
+</html>

@@ -478,6 +478,7 @@ pub struct GlassDialog<'a> {
     outside: Vec2,
     centered: Option<bool>,
     dim_color: Color32,
+    before_scrim: Option<fn(&Ui)>,
     dim: bool,
     dismissible: bool,
     back: f32,
@@ -506,6 +507,7 @@ impl<'a> GlassDialog<'a> {
             outside: D::OUTSIDE_MARGIN,
             centered: None,
             dim_color: D::SCRIM_COLOR,
+            before_scrim: None,
             dim: true,
             dismissible: true,
             back: 0.,
@@ -580,6 +582,12 @@ impl<'a> GlassDialog<'a> {
     }
     pub fn dim_color(mut self, color: Color32) -> Self {
         self.dim_color = color;
+        self
+    }
+    /// Mark the end of the backdrop in a renderer which samples the current
+    /// draw list. A precomputed backdrop already excludes this dialog's scrim.
+    pub fn before_scrim(mut self, capture: fn(&Ui)) -> Self {
+        self.before_scrim = Some(capture);
         self
     }
     /// Outside taps and Escape are ignored when disabled. Content can still use `ui.close()`.
@@ -680,8 +688,19 @@ impl<'a> GlassDialog<'a> {
         let modal = Modal::new(self.id)
             .area(area)
             .frame(Frame::NONE)
-            .backdrop_color(scrim)
+            .backdrop_color(Color32::TRANSPARENT)
             .show(ctx, |ui| {
+                // Record on this modal's own layer, after the page and any
+                // lower dialogs, but before dimming the area behind the panel.
+                if let Some(capture) = self.before_scrim
+                    && self.surface.backdrop.is_some()
+                    && self.surface.alpha > 0.
+                    && !ui.is_sizing_pass()
+                    && (!centered || motion.position > 0.)
+                {
+                    capture(ui);
+                }
+                ui.painter().rect_filled(screen, 0., scrim);
                 if !*open {
                     ui.disable();
                 }
@@ -791,7 +810,7 @@ impl<'a> GlassDialog<'a> {
     }
 }
 
-fn align_backdrop(shape: &mut Shape, texture: TextureId, screen: Rect) {
+pub(crate) fn align_backdrop(shape: &mut Shape, texture: TextureId, screen: Rect) {
     match shape {
         Shape::Mesh(mesh) if mesh.texture_id == texture => {
             for v in &mut std::sync::Arc::make_mut(mesh).vertices {

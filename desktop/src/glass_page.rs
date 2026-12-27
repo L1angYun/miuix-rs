@@ -6,18 +6,19 @@
 use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
 use egui::{
-    Align2, Color32 as C, FontId, Frame, Margin, Modal, Popup, PopupCloseBehavior, Rect, Response,
+    Align2, Color32 as C, FontId, Frame, Margin, Popup, PopupCloseBehavior, Rect, Response,
     ScrollArea, Sense, TextureId, Ui, UiBuilder, Vec2, emath::RectAlign, pos2, vec2,
 };
 use miuix::{
     ArrowPreference, BottomSheet, Card, Divider, GlassActionBar, GlassCard, GlassDialog,
     GlassDialogButton, GlassFloatingActionButton, GlassIconButton, GlassNavigationBar,
-    GlassSurface, GlassTabRow, GlassTextField, Palette, Preference, SheetMotion, SliderPreference,
-    SmallTitle, SwitchPreference, Symbol, VerticalScrollBar,
+    GlassSearchOverlay, GlassSurface, GlassTabRow, GlassTextField, Palette, Preference,
+    SheetMotion, SliderPreference, SmallTitle, SwitchPreference, Symbol, VerticalScrollBar,
 };
 
 const GLASS: TextureId = TextureId::User(u64::MAX - 1);
 const PROGRESSIVE: TextureId = TextureId::User(u64::MAX - 3);
+const FOREGROUND: TextureId = TextureId::User(u64::MAX - 4);
 const TABS: [&[&str]; 4] = [
     &["Sound", "Haptics"],
     &["Home", "Widget", "Theme", "Paper"],
@@ -134,6 +135,32 @@ impl Default for GlassPage {
 
 impl GlassPage {
     pub fn show(&mut self, ui: &mut Ui, effects: &mut Effects) -> bool {
+        let search = GlassSearchOverlay::new(ui.id().with("search"))
+            .scroll_material_threshold(0.)
+            .backdrop_texture(OVERLAY_GLASS)
+            .progressive_texture(PROGRESSIVE)
+            .foreground_texture(FOREGROUND);
+        let (opacity, scale, blur) = search.page_transition(ui.ctx());
+        let mut page = ui.new_child(
+            UiBuilder::new()
+                .id_salt("glass-page")
+                .max_rect(ui.max_rect()),
+        );
+        if self.search || scale < 1. {
+            page.disable();
+        }
+        page.set_opacity(ui.opacity() * opacity);
+        let back = self.content(&mut page, effects, scale, blur);
+        if ui.is_enabled() {
+            self.overlays(ui);
+            // GlassPage.kt leaves the results slot empty. Applications with
+            // searchable content can provide their own scrolling results.
+            search.show(ui.ctx(), &mut self.search, &mut self.query, |_, _| {});
+        }
+        back
+    }
+
+    fn content(&mut self, ui: &mut Ui, effects: &mut Effects, scale: f32, blur: f32) -> bool {
         let screen = ui.max_rect();
         crate::gpu::glass_preview(ui.ctx(), self.material);
         if self.wallpaper {
@@ -176,12 +203,35 @@ impl GlassPage {
             ui.ctx().request_repaint();
         }
         let extra = if expanded { (56. - offset).max(0.) } else { 0. };
+        let layer = ui.layer_id();
+        let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
         let back = self.top_bar(ui, screen, top, extra, offset > 0.);
-        self.bottom_bar(ui, screen);
-        if ui.is_enabled() {
-            self.overlays(ui);
+        if scale < 1. && ui.opacity() > 0. {
+            let band = Rect::from_min_size(screen.min, vec2(screen.width(), top + extra));
+            let transform =
+                egui::emath::TSTransform::new(band.center().to_vec2() * (1. - scale), scale);
+            ui.ctx().graphics_mut(|graphics| {
+                let shapes = graphics.entry(layer);
+                shapes.transform_range(start, shapes.next_idx(), transform);
+            });
+            if blur > 0. {
+                let viewport = ui.ctx().screen_rect();
+                let uv = Rect::from_min_max(
+                    ((band.min - viewport.min) / viewport.size()).to_pos2(),
+                    ((band.max - viewport.min) / viewport.size()).to_pos2(),
+                );
+                ui.painter()
+                    .image(FOREGROUND, band, uv, C::WHITE.gamma_multiply(blur));
+            }
         }
+        self.bottom_bar(ui, screen);
         back
+    }
+
+    fn open_search(&mut self, ctx: &egui::Context) {
+        Popup::close_all(ctx);
+        self.submenu = false;
+        self.search = true;
     }
 
     fn tab_rows(&mut self, ui: &mut Ui, count: usize, active: bool) {
@@ -245,8 +295,9 @@ impl GlassPage {
             }
         } else {
             back = button(screen.left() + 12., Symbol::ChevronBackward, "Back").clicked();
-            if button(screen.right() - 108., Symbol::Search, "Search").clicked() {
-                self.search = true;
+            let search = button(screen.right() - 108., Symbol::Search, "Search");
+            if search.clicked() {
+                self.open_search(&search.ctx);
             }
             self.sort_menu(button(screen.right() - 56., Symbol::Settings, "Sort"));
         }
@@ -292,41 +343,57 @@ impl GlassPage {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui, screen: Rect) {
-        let p = Palette::of(ui);
-        let search = self.search_button && !self.actions;
+        let search = self.search_button;
         let trailing = if search { 66. } else { 0. };
         let width = (screen.width() - 48.).clamp(1., GlassNavigationBar::max_width(4) + trailing);
         let rect = Rect::from_center_size(screen.center_bottom() - vec2(0., 48.), vec2(width, 54.));
-        let mut bar = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
-            Rect::from_min_size(rect.min, vec2((width - trailing).max(1.), 54.)),
-        ));
-        if self.actions {
-            let action = GlassActionBar::new(&["Share", "Move", "Delete", "More"])
-                .icons(&ACTIONS)
-                .horizontal_margin(0.)
-                .default_window_insets_padding(false)
-                .surface_alpha(self.finish.alpha)
-                .backdrop_texture(GLASS)
-                .show(&mut bar);
-            if action.inner.is_some() {
-                self.actions = false;
-            }
-        } else {
-            let nav = GlassNavigationBar::new(
-                &mut self.navigation,
-                &["Home", "Add", "Image", "Settings"],
-            )
+        let nav_id = ui.id().with("bottom-navigation");
+        miuix::glass_navigation_transition(
+            ui,
+            nav_id,
+            rect,
+            !self.actions,
+            Some(GLASS),
+            Some(crate::gpu::bar_filter),
+            |ui| self.navigation_bar(ui, rect, search, trailing),
+        );
+        let actions = Rect::from_center_size(
+            rect.center(),
+            vec2(width.min(GlassNavigationBar::max_width(4)), 54.),
+        );
+        let mut bar = ui.new_child(UiBuilder::new().id_salt("bottom-actions").max_rect(actions));
+        // GlassPage.kt leaves the action callbacks empty. Only the ActionBar
+        // preference changes which bar is shown.
+        GlassActionBar::new(&["Share", "Move", "Delete", "More"])
+            .icons(&ACTIONS)
+            .visible(self.actions)
+            .enter_delay_millis(100)
             .horizontal_margin(0.)
             .default_window_insets_padding(false)
-            .corner_radius(self.radius)
-            .corner_extension(self.extension)
             .surface_alpha(self.finish.alpha)
             .stroke_width([0., 0.5, 0.8, 1.2][self.finish.stroke])
             .backdrop_texture(GLASS)
-            .icon_painter(|p, i, r, c, _| NAV[i].paint(p, r, c));
-            if bar.add(nav).changed() {
-                self.search_button = matches!(self.navigation, 0 | 2);
-            }
+            .foreground_filter(crate::gpu::bar_filter)
+            .show(&mut bar);
+    }
+
+    fn navigation_bar(&mut self, ui: &mut Ui, rect: Rect, search: bool, trailing: f32) {
+        let p = Palette::of(ui);
+        let mut bar = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
+            Rect::from_min_size(rect.min, vec2((rect.width() - trailing).max(1.), 54.)),
+        ));
+        let nav =
+            GlassNavigationBar::new(&mut self.navigation, &["Home", "Add", "Image", "Settings"])
+                .horizontal_margin(0.)
+                .default_window_insets_padding(false)
+                .corner_radius(self.radius)
+                .corner_extension(self.extension)
+                .surface_alpha(self.finish.alpha)
+                .stroke_width([0., 0.5, 0.8, 1.2][self.finish.stroke])
+                .backdrop_texture(GLASS)
+                .icon_painter(|p, i, r, c, _| NAV[i].paint(p, r, c));
+        if bar.add(nav).changed() {
+            self.search_button = matches!(self.navigation, 0 | 2);
         }
         if search {
             let r = Rect::from_min_size(rect.right_top() - vec2(54., 0.), Vec2::splat(54.));
@@ -344,7 +411,7 @@ impl GlassPage {
                 )
                 .clicked()
             {
-                self.search = true;
+                self.open_search(ui.ctx());
             }
         }
     }
@@ -735,42 +802,11 @@ impl GlassPage {
 impl GlassPage {
     fn overlays(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx();
-        if self.search {
-            let modal = Modal::new(ui.id().with("search"))
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    ui.set_min_size(ctx.screen_rect().size());
-                    ui.painter()
-                        .rect_filled(ui.min_rect(), 0., Palette::of(ui).page_surface);
-                    Frame::NONE.inner_margin(12).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let width = (ui.available_width() - 56.).max(1.);
-                            let field = ui.add(
-                                GlassTextField::new(&mut self.query)
-                                    .width(width)
-                                    .hint("Search")
-                                    .single_line(true)
-                                    .leading_icon(Symbol::Search)
-                                    .corner_radius(24.)
-                                    .inside_margin(12, 10),
-                            );
-                            if self.finish.icon(Symbol::Close1, "Close").show(ui).clicked() {
-                                self.search = false;
-                            }
-                            if self.query.is_empty() {
-                                field.request_focus();
-                            }
-                        })
-                    });
-                });
-            if modal.should_close() {
-                self.search = false;
-            }
-        }
         GlassDialog::new("Glass Dialog")
             .id(ui.id().with("glass-dialog"))
             .summary("Blurred background with the dialog's own three-layer material.")
             .backdrop_texture(OVERLAY_GLASS)
+            .before_scrim(crate::gpu::dialog_capture)
             .stroke(self.finish.stroke != 0)
             .allow_dismiss(!self.nested)
             .show(ctx, &mut self.dialog, |ui| {
@@ -795,6 +831,7 @@ impl GlassPage {
             .id(ui.id().with("glass-dialog-child"))
             .summary("Stacked over the first dialog.")
             .backdrop_texture(OVERLAY_GLASS)
+            .before_scrim(crate::gpu::dialog_capture)
             .stroke(self.finish.stroke != 0)
             .show(ctx, &mut self.nested, |ui| {
                 if ui
@@ -977,6 +1014,44 @@ mod tests {
         frame(&ctx, &mut page, vec![]);
         click(&ctx, &mut page, pos2(369., 792.));
         assert!(page.search);
+    }
+
+    #[test]
+    fn action_click_keeps_the_contextual_bar_until_the_preference_changes() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut page = GlassPage {
+            actions: true,
+            ..Default::default()
+        };
+        frame(&ctx, &mut page, vec![]);
+        click(&ctx, &mut page, pos2(160., 792.));
+        assert!(page.actions);
+        assert_eq!(page.navigation, 0);
+        page.actions = false;
+        frame(&ctx, &mut page, vec![]);
+        click(&ctx, &mut page, pos2(140., 792.));
+        assert_eq!(page.navigation, 1);
+    }
+
+    #[test]
+    fn search_entries_share_the_query_editor_and_cancel_does_not_open_sort() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut page = GlassPage::default();
+        for entry in [pos2(334., 30.), pos2(369., 792.)] {
+            for _ in 0..2 {
+                frame(&ctx, &mut page, vec![]);
+            }
+            click(&ctx, &mut page, entry);
+            assert!(page.search);
+            frame(&ctx, &mut page, vec![]);
+            frame(&ctx, &mut page, vec![Event::Text("搜索".into())]);
+            assert_eq!(page.query, "搜索");
+            click(&ctx, &mut page, pos2(386., 26.));
+            assert!(!page.search && page.query.is_empty());
+            assert!(!Popup::is_any_open(&ctx));
+        }
     }
 
     #[test]

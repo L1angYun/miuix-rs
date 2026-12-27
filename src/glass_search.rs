@@ -1,0 +1,633 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Apache-2.0 GlassSearchOverlay.kt and SearchClearButton.kt.
+
+//! Full-screen search with a glass input, animated cancellation and a scrolling header.
+
+use crate::{GlassSurface, Palette, Symbol, geometry::fill_squircle};
+use egui::{
+    Align, Align2, Color32, Context, CursorIcon, Event, FontId, Frame, Id, ImeEvent, Key, Layout,
+    Margin, Mesh, Modal, Modifiers, PointerButton, Popup, Rect, Response, RichText, Sense,
+    TextEdit, TextureId, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+};
+use std::hash::Hash;
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    progress: f32,
+    cancel: f32,
+    page_fade: f32,
+    blur: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Transition {
+    from: Sample,
+    expanded: bool,
+    start: f64,
+    focus_pending: bool,
+    composing: bool,
+}
+
+// One second of the upstream damped oscillator played over 400ms.
+fn geometry(t: f32) -> f32 {
+    if t >= 1. {
+        return 1.;
+    }
+    let omega = std::f32::consts::TAU / 0.75;
+    let decay = -0.98 * omega;
+    let frequency = (omega * omega - decay * decay).sqrt();
+    let (s, c) = (frequency * t).sin_cos();
+    1. + (decay * t).exp() * (decay / frequency * s - c)
+}
+
+fn page_easing(t: f32, opening: bool) -> f32 {
+    if t <= 0. || t >= 1. {
+        return t;
+    }
+    let (x1, x2, y2) = if opening {
+        (0., 0.67, 1.)
+    } else {
+        (0.26, 0.6, 0.2)
+    };
+    let cubic = |u: f32, a: f32, b: f32| {
+        let v = 1. - u;
+        3. * u * v * (v * a + u * b) + u * u * u
+    };
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..15 {
+        let mid = (lo + hi) / 2.;
+        if cubic(mid, x1, x2) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    cubic((lo + hi) / 2., 0., y2)
+}
+
+impl Transition {
+    fn sample(self, now: f64, animate: bool) -> Sample {
+        let time = if animate {
+            (now - self.start).max(0.) as f32
+        } else {
+            1.
+        };
+        let blend = |from, progress| egui::lerp(from..=f32::from(self.expanded), progress);
+        let delay = if self.expanded { 0.1 } else { 0. };
+        Sample {
+            progress: blend(self.from.progress, geometry(time / 0.4)),
+            cancel: blend(self.from.cancel, ((time - delay) / 0.15).clamp(0., 1.)),
+            page_fade: blend(
+                self.from.page_fade,
+                page_easing((time / 0.15).min(1.), self.expanded),
+            ),
+            blur: blend(
+                self.from.blur,
+                (time / if self.expanded { 0.15 } else { 0.12 }).min(1.),
+            ),
+        }
+    }
+
+    fn switch(&mut self, expanded: bool, now: f64, animate: bool) {
+        self.from = self.sample(now, animate);
+        self.expanded = expanded;
+        self.start = now;
+        self.focus_pending = expanded;
+        self.composing = false;
+    }
+}
+
+/// Result from a visible search overlay, including its exit animation.
+pub struct GlassSearchResponse<R> {
+    /// Return value of the results callback.
+    pub inner: R,
+    /// The editor keeps its native focus and change notifications.
+    pub field: Response,
+    pub clear: Option<Response>,
+    pub cancel: Response,
+    /// Enter or the keyboard's Done action hid the keyboard and kept the results visible.
+    pub submitted: bool,
+    /// Geometry and content opacity, from fully hidden to fully shown.
+    pub progress: f32,
+}
+
+/// A full-screen modal search layer. Use a stable ID and call [`Self::show`]
+/// every frame, including while closed, so the exit can finish.
+///
+/// Results receive the full content area under the header. Reserve
+/// [`Self::content_top`] inside the scrolling content and pass back its
+/// scroll distance using [`Self::scroll_offset`].
+#[must_use = "Call show to paint the search overlay"]
+pub struct GlassSearchOverlay<'a> {
+    id: Id,
+    label: &'a str,
+    top: f32,
+    padding: f32,
+    sides: Vec2,
+    ime: f32,
+    offset: f32,
+    threshold: Option<f32>,
+    backdrop: Option<TextureId>,
+    progressive: Option<TextureId>,
+    foreground: Option<TextureId>,
+    blur: bool,
+    stroke: bool,
+    shadow: bool,
+    rtl: bool,
+    search_icon: Symbol,
+    close_icon: Symbol,
+}
+
+impl<'a> GlassSearchOverlay<'a> {
+    pub const BAR_HEIGHT: f32 = 44.;
+    pub const HORIZONTAL_PADDING: f32 = 12.;
+    pub const VERTICAL_PADDING: f32 = 4.;
+    pub const PROGRESSIVE_BLUR_OVERHANG: f32 = 24.;
+
+    pub fn new(id: impl Hash) -> Self {
+        Self {
+            id: Id::new(("miuix_search", id)),
+            label: "Search",
+            top: 0.,
+            padding: 0.,
+            sides: Vec2::ZERO,
+            ime: 0.,
+            offset: 0.,
+            threshold: None,
+            backdrop: None,
+            progressive: None,
+            foreground: None,
+            blur: true,
+            stroke: true,
+            shadow: true,
+            rtl: false,
+            search_icon: Symbol::Search,
+            close_icon: Symbol::Close1,
+        }
+    }
+
+    pub fn label(mut self, label: &'a str) -> Self {
+        self.label = label;
+        self
+    }
+
+    /// Safe area above the search field, in logical points.
+    pub fn top_inset(mut self, top: f32) -> Self {
+        self.top = top.max(0.);
+        self
+    }
+
+    /// Extra clearance below a floating rail or another fixed header.
+    pub fn search_top_padding(mut self, padding: f32) -> Self {
+        self.padding = padding.max(0.);
+        self
+    }
+
+    pub fn horizontal_insets(mut self, left: f32, right: f32) -> Self {
+        self.sides = vec2(left.max(0.), right.max(0.));
+        self
+    }
+
+    /// Set this when the host's screen rectangle includes the software keyboard.
+    pub fn ime_inset(mut self, bottom: f32) -> Self {
+        self.ime = bottom.max(0.);
+        self
+    }
+
+    pub fn content_top(&self) -> f32 {
+        self.top + self.padding + Self::BAR_HEIGHT + 2. * Self::VERTICAL_PADDING
+    }
+
+    pub fn scroll_offset(mut self, points: f32) -> Self {
+        self.offset = points.max(0.);
+        self
+    }
+
+    /// Keep both pills solid up to this scroll distance. Omit for permanent glass.
+    pub fn scroll_material_threshold(mut self, points: f32) -> Self {
+        self.threshold = Some(points.max(0.));
+        self
+    }
+
+    /// Screen-space glass texture captured after painting the results.
+    pub fn backdrop_texture(mut self, id: TextureId) -> Self {
+        self.backdrop = Some(id);
+        self
+    }
+
+    /// Optional top-to-bottom progressive blur of the result list.
+    pub fn progressive_texture(mut self, id: TextureId) -> Self {
+        self.progressive = Some(id);
+        self
+    }
+
+    /// Optional foreground blur for the moving cancel button.
+    pub fn foreground_texture(mut self, id: TextureId) -> Self {
+        self.foreground = Some(id);
+        self
+    }
+
+    pub fn blur_enabled(mut self, enabled: bool) -> Self {
+        self.blur = enabled;
+        self
+    }
+
+    pub fn stroke(mut self, enabled: bool) -> Self {
+        self.stroke = enabled;
+        self
+    }
+
+    pub fn shadow(mut self, enabled: bool) -> Self {
+        self.shadow = enabled;
+        self
+    }
+
+    pub fn right_to_left(mut self, enabled: bool) -> Self {
+        self.rtl = enabled;
+        self
+    }
+
+    pub fn search_icon(mut self, icon: Symbol) -> Self {
+        self.search_icon = icon;
+        self
+    }
+
+    pub fn close_icon(mut self, icon: Symbol) -> Self {
+        self.close_icon = icon;
+        self
+    }
+
+    /// Sample the underlying page opacity, top-bar scale and normalized
+    /// top-bar blur strength before painting the page.
+    pub fn page_transition(&self, ctx: &Context) -> (f32, f32, f32) {
+        let Some(state) = ctx.data(|d| d.get_temp::<Transition>(self.id)) else {
+            return (1., 1., 0.);
+        };
+        let sample = state.sample(ctx.input(|i| i.time), ctx.style().animation_time > 0.);
+        (
+            1. - sample.page_fade,
+            1. - 0.1 * sample.progress,
+            if self.blur { sample.blur } else { 0. },
+        )
+    }
+
+    fn rectangles(&self, screen: Rect, progress: f32) -> (Rect, Rect) {
+        let left = (screen.left() + self.sides.x + Self::HORIZONTAL_PADDING).min(screen.right());
+        let right = (screen.right() - self.sides.y - Self::HORIZONTAL_PADDING).max(left);
+        let top = screen.top() + self.padding + Self::VERTICAL_PADDING + self.top * progress;
+        let width = (right - left - 54. * progress).max(0.);
+        let field_x = if self.rtl { right - width } else { left };
+        let field = Rect::from_min_size(pos2(field_x, top), vec2(width, Self::BAR_HEIGHT));
+        let x = Self::BAR_HEIGHT * 0.5 - 66. * (1. - progress);
+        let center = pos2(
+            if self.rtl { left + x } else { right - x },
+            field.center().y,
+        );
+        (
+            field,
+            Rect::from_center_size(center, Vec2::splat(Self::BAR_HEIGHT * progress)),
+        )
+    }
+
+    fn header(&self, ui: &Ui, screen: Rect, alpha: f32, color: Color32) {
+        if alpha <= 0. {
+            return;
+        }
+        let height = (self.content_top() + Self::PROGRESSIVE_BLUR_OVERHANG).min(screen.height());
+        let band = Rect::from_min_size(screen.min, vec2(screen.width(), height));
+        if let Some(id) = self.progressive.filter(|_| self.blur) {
+            blurred(ui, id, band, alpha);
+            ui.painter()
+                .rect_filled(band, 0., color.gamma_multiply(0.3 * alpha));
+        } else {
+            let mut mesh = Mesh::default();
+            let inset = (self.top / height.max(1.)).min(0.8);
+            for (t, weight) in [(0., 1.), (inset, 1.), (0.82, 0.85), (1., 0.)] {
+                let y = screen.top() + t * height;
+                let c = color.gamma_multiply(alpha * weight);
+                mesh.colored_vertex(pos2(screen.left(), y), c);
+                mesh.colored_vertex(pos2(screen.right(), y), c);
+            }
+            for i in [0, 2, 4] {
+                mesh.add_triangle(i, i + 1, i + 2);
+                mesh.add_triangle(i + 2, i + 1, i + 3);
+            }
+            ui.painter().add(mesh);
+        }
+    }
+
+    fn pill(&self, ui: &Ui, rect: Rect, glass: f32, color: Color32) {
+        if !rect.is_positive() {
+            return;
+        }
+        let radius = 0.5 * rect.height();
+        if glass < 1. {
+            fill_squircle(ui.painter(), rect, radius, color);
+        }
+        if let Some(texture) = self.backdrop.filter(|_| glass > 0.) {
+            GlassSurface::new()
+                .backdrop_texture(texture)
+                .corner_radius(radius)
+                .stroke(self.stroke)
+                .shadow(self.shadow)
+                .surface_alpha(glass)
+                .paint(ui, rect);
+        }
+    }
+
+    fn editor(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        query: &mut String,
+        state: &mut Transition,
+    ) -> (Response, Option<Response>, bool) {
+        let id = self.id.with("query");
+        let p = Palette::of(ui);
+        let hint = p.on_surface_container_high;
+        let lens = rect.width() >= 90.;
+        let clear = !query.is_empty() && rect.width() >= 112.;
+        let start = if lens { 52 } else { 8 };
+        // Leave the clear action outside the editor's pointer hit test.
+        let end = if clear { 8 } else { 16 };
+        let (left, right) = if self.rtl { (end, start) } else { (start, end) };
+        let mut edit_rect = rect;
+        if clear {
+            if self.rtl {
+                edit_rect.min.x += 40.;
+            } else {
+                edit_rect.max.x -= 40.;
+            }
+        }
+        let mut edit = ui.new_child(
+            UiBuilder::new()
+                .id_salt(id)
+                .max_rect(edit_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        edit.shrink_clip_rect(edit_rect);
+        if lens {
+            let x = if self.rtl {
+                rect.right() - 30.
+            } else {
+                rect.left() + 30.
+            };
+            self.search_icon.paint(
+                edit.painter(),
+                Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(28.)),
+                hint,
+            );
+        }
+        let visuals = edit.visuals_mut();
+        visuals.selection.bg_fill = p.primary.gamma_multiply(0.22);
+        visuals.selection.stroke.color = p.primary;
+        visuals.text_cursor.stroke.color = p.primary;
+        if state.focus_pending && !ui.is_sizing_pass() {
+            ui.memory_mut(|m| m.request_focus(id));
+            state.focus_pending = false;
+        }
+        let mut composing = state.composing;
+        if ui.memory(|m| m.has_focus(id)) {
+            ui.input(|i| {
+                for event in &i.events {
+                    match event {
+                        Event::Ime(ImeEvent::Preedit(text)) => state.composing = !text.is_empty(),
+                        Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => {
+                            state.composing = false
+                        }
+                        _ => {}
+                    }
+                    composing |=
+                        state.composing || matches!(event, Event::Ime(ImeEvent::Commit(_)));
+                }
+            });
+        }
+        let mut field = edit.add(
+            TextEdit::singleline(query)
+                .id(id)
+                .frame(false)
+                .font(FontId::proportional(17.))
+                .hint_text(RichText::new(self.label).size(17.).color(hint))
+                .text_color(p.on_surface)
+                .min_size(vec2(0., Self::BAR_HEIGHT))
+                .desired_width(f32::INFINITY)
+                .margin(Margin {
+                    left,
+                    right,
+                    top: 0,
+                    bottom: 0,
+                })
+                .vertical_align(Align::Center)
+                .return_key(None)
+                .interactive(state.expanded),
+        );
+        field.rect = rect;
+        let submitted = field.has_focus()
+            && !composing
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        if submitted {
+            field.surrender_focus();
+            ui.output_mut(|o| o.ime = None);
+        }
+        if !field.has_focus() {
+            state.composing = false;
+        }
+        let clear = clear.then(|| {
+            let x = if self.rtl {
+                rect.left() + 28.
+            } else {
+                rect.right() - 28.
+            };
+            let target = Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(24.));
+            let clear = button(ui, target, self.id.with("clear"), "Clear");
+            let opacity = if clear.is_pointer_button_down_on() {
+                0.4
+            } else {
+                77. / 255.
+            };
+            Symbol::SearchBoxClear.paint(
+                ui.painter(),
+                target,
+                p.on_surface.to_opaque().gamma_multiply(opacity),
+            );
+            if clear.clicked() {
+                query.clear();
+                field.mark_changed();
+                field.request_focus();
+                state.composing = false;
+                TextEdit::store_state(ui.ctx(), id, Default::default());
+            }
+            clear
+        });
+        if field.changed() || submitted {
+            ui.ctx().request_repaint();
+        }
+        (field, clear, submitted)
+    }
+
+    /// Opens and focuses a fresh query on entry. Clearing refocuses the
+    /// editor, Enter hides the keyboard, and Cancel, Escape or Back closes
+    /// search. A result can dismiss the overlay by calling `ui.close()`.
+    pub fn show<R>(
+        self,
+        ctx: &Context,
+        expanded: &mut bool,
+        query: &mut String,
+        content: impl FnOnce(&mut Ui, &str) -> R,
+    ) -> Option<GlassSearchResponse<R>> {
+        let now = ctx.input(|i| i.time);
+        let animate = ctx.style().animation_time > 0.;
+        let previous = ctx.data(|d| d.get_temp::<Transition>(self.id));
+        if previous.is_none() && !*expanded {
+            return None;
+        }
+        let mut state = previous.unwrap_or_default();
+        let edit_id = self.id.with("query");
+        if state.expanded != *expanded {
+            state.switch(*expanded, now, animate);
+            query.clear();
+            TextEdit::store_state(ctx, edit_id, Default::default());
+            if !*expanded {
+                ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            }
+        }
+        let sample = state.sample(now, animate);
+        if !*expanded && sample.progress <= 1. / 255. {
+            ctx.data_mut(|d| d.remove::<Transition>(self.id));
+            ctx.request_repaint();
+            return None;
+        }
+        let fade = |part: &str, visible, duration| {
+            if animate {
+                ctx.animate_bool_with_time(self.id.with(part), visible, duration)
+            } else {
+                f32::from(visible)
+            }
+        };
+        let band = fade("band", *expanded && self.offset > 0.5, 0.1);
+        let glass = if self.blur && self.backdrop.is_some() {
+            self.threshold.map_or(1., |limit| {
+                fade("pill", *expanded && self.offset > limit, 0.45)
+            })
+        } else {
+            0.
+        };
+        let screen = ctx.screen_rect();
+        let (field_rect, cancel_rect) = self.rectangles(screen, sample.progress);
+        let area = Modal::default_area(self.id)
+            .anchor(Align2::LEFT_TOP, Vec2::ZERO)
+            .default_size(screen.size())
+            .constrain(false)
+            .fade_in(false);
+        let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == area.layer()));
+        let back = *expanded
+            && topmost
+            && !Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Escape)
+                    || i.key_released(Key::Escape)
+                    || i.pointer.button_pressed(PointerButton::Extra1)
+            });
+        let modal = Modal::new(self.id)
+            .area(area)
+            .frame(Frame::NONE)
+            .backdrop_color(Color32::TRANSPARENT)
+            .show(ctx, |ui| {
+                let p = Palette::of(ui);
+                ui.set_min_size(screen.size());
+                ui.set_clip_rect(screen);
+                if !state.expanded {
+                    let opacity = ui.opacity();
+                    ui.disable();
+                    ui.set_opacity(opacity);
+                }
+                ui.painter().rect_filled(
+                    screen,
+                    0.,
+                    p.page_surface.gamma_multiply(sample.progress),
+                );
+                ui.multiply_opacity(sample.progress);
+                let mut body = screen;
+                body.max.y = (screen.bottom() - self.ime).max(screen.top());
+                let mut results = ui.new_child(UiBuilder::new().id_salt("results").max_rect(body));
+                results.shrink_clip_rect(body);
+                results.painter().rect_filled(body, 0., p.page_surface);
+                let inner = content(&mut results, query);
+                self.header(ui, body, band, p.page_surface);
+                self.pill(ui, field_rect, glass, p.surface_container_high);
+                let (field, clear, submitted) = self.editor(ui, field_rect, query, &mut state);
+                let mut action =
+                    ui.new_child(UiBuilder::new().id_salt("action").max_rect(cancel_rect));
+                action.multiply_opacity(sample.cancel);
+                if sample.cancel <= 0. {
+                    action.disable();
+                }
+                let cancel = button(&mut action, cancel_rect, self.id.with("cancel"), "Cancel");
+                self.pill(&action, cancel_rect, glass, p.surface_container_high);
+                let icon = Rect::from_center_size(
+                    cancel_rect.center(),
+                    Vec2::splat(28. * sample.progress),
+                );
+                self.close_icon.paint(action.painter(), icon, p.on_surface);
+                if cancel.is_pointer_button_down_on() || cancel.has_focus() {
+                    action.painter().circle_filled(
+                        cancel_rect.center(),
+                        cancel_rect.width() * 0.5,
+                        p.on_surface.gamma_multiply(0.08),
+                    );
+                }
+                if let Some(id) = self
+                    .foreground
+                    .filter(|_| self.blur && sample.cancel > 0. && sample.cancel < 0.99)
+                {
+                    blurred(ui, id, cancel_rect.intersect(screen), 1. - sample.cancel);
+                }
+                GlassSearchResponse {
+                    inner,
+                    field,
+                    clear,
+                    cancel,
+                    submitted,
+                    progress: sample.progress,
+                }
+            });
+        if *expanded && (back || modal.response.should_close() || modal.inner.cancel.clicked()) {
+            *expanded = false;
+            query.clear();
+            state.switch(false, now, animate);
+            ctx.memory_mut(|m| m.surrender_focus(edit_id));
+            ctx.output_mut(|o| o.ime = None);
+            TextEdit::store_state(ctx, edit_id, Default::default());
+            ctx.request_repaint();
+        }
+        if state.focus_pending || (animate && now - state.start < 0.4) {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| d.insert_temp(self.id, state));
+        Some(modal.inner)
+    }
+}
+
+fn button(ui: &mut Ui, rect: Rect, id: Id, name: &str) -> Response {
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), name));
+    response
+}
+
+fn blurred(ui: &Ui, texture: TextureId, rect: Rect, opacity: f32) {
+    let screen = ui.ctx().screen_rect();
+    if rect.is_positive() && screen.is_positive() {
+        let uv = Rect::from_min_max(
+            ((rect.min - screen.min) / screen.size()).to_pos2(),
+            ((rect.max - screen.min) / screen.size()).to_pos2(),
+        );
+        ui.painter()
+            .image(texture, rect, uv, Color32::WHITE.gamma_multiply(opacity));
+    }
+}
+
+#[cfg(test)]
+mod tests;

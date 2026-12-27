@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the example AppContent.kt.
 use crate::{home::Home, options::Options, pages::Pages, settings::Settings};
-use egui::{
-    Align2, Color32, Context, FontId, Frame, Key, Painter, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2,
-};
+use egui::{Align2, Color32, Context, FontId, Frame, Key, Pos2, Rect, Sense, Ui, Vec2, pos2, vec2};
 use miuix::{
-    FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationRail, Palette, Snackbar,
-    Symbol,
+    Badge, FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationBarDisplayMode,
+    NavigationRail, Snackbar, Symbol, navigation::Navigation,
 };
 const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];
 const ICONS: [Symbol; 5] = [
@@ -53,18 +51,24 @@ impl Demo {
             expand_by_default: None,
         }
     }
+    pub fn navigation(&mut self, kind: &str, badges: bool) -> Result<(), &'static str> {
+        let s = &mut self.settings;
+        (s.floating, s.glass) = match kind {
+            "glass" => (true, true),
+            "original" => (true, false),
+            "docked" => (false, false),
+            _ => return Err("--bar expects glass, original or docked"),
+        };
+        s.badges = badges;
+        Ok(())
+    }
+
     pub fn show(&mut self, ctx: &Context) {
         self.settings.sync_system(ctx);
         let s = &mut self.settings;
-        let mut p = if s.dark {
-            Palette::DARK
-        } else {
-            Palette::LIGHT
-        };
-        if let Some(accent) = s.accent {
-            p = p.accent(accent);
-        }
-        p.apply(ctx);
+        let controller = s.controller(s.dark);
+        let colors = controller.resolve(ctx);
+        let p = colors.apply(ctx);
         self.routes.swipe_back = s.swipe_back;
         if self.routes.show(ctx, p) {
             return;
@@ -80,7 +84,7 @@ impl Demo {
             self.expanded = initial_expansion;
             self.expand_by_default = Some(initial_expansion);
         }
-        let before = (self.page, s.sub, s.dark, s.accent);
+        let before = (self.page, s.sub, controller);
         s.wide = wide;
         let glass_rail = wide && s.nav && s.glass_rail;
         if glass_rail && self.expanded {
@@ -89,23 +93,15 @@ impl Demo {
                 .resizable(false)
                 .exact_width(miuix::GlassNavigationRail::width())
                 .show(ctx, |_| {});
-        } else if wide && s.nav && !glass_rail {
-            egui::SidePanel::left("sidebar")
-                .frame(Frame::NONE.fill(p.page_surface))
-                .resizable(false)
-                .exact_width(80.)
-                .show(ctx, |ui| {
-                    if ui
-                        .add(
-                            NavigationRail::new(&mut self.page, &LABELS)
-                                .width(80.)
-                                .icon_painter(icon(s.badges)),
-                        )
-                        .changed()
-                    {
-                        s.sub = 0;
-                    }
-                });
+        } else if wide && s.nav {
+            let rail =
+                NavigationRail::new(&mut self.page, &LABELS).expanded_state(&mut self.expanded);
+            if destinations(rail, s.badges)
+                .show_side_panel(ctx, "sidebar")
+                .changed()
+            {
+                s.sub = 0;
+            }
         }
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(p.page_surface))
@@ -122,12 +118,26 @@ impl Demo {
                 };
                 let top = s.top || s.sub != 0;
                 let gap = if self.readme { 50. / 1.75 } else { 21. };
+                let mode = match s.nav_mode {
+                    1 => NavigationBarDisplayMode::IconOnly,
+                    2 => NavigationBarDisplayMode::IconWithSelectedLabel,
+                    _ => NavigationBarDisplayMode::IconAndText,
+                };
                 let height = if !bar {
                     0.
                 } else if s.floating {
-                    gap + if s.glass { 54. } else { 52. }
+                    gap + if s.glass {
+                        54.
+                    } else {
+                        FloatingNavigationBar::new(&mut self.page, &LABELS)
+                            .default_window_insets_padding(false)
+                            .height(ui)
+                    }
                 } else {
-                    57.
+                    NavigationBar::new(&mut self.page, &LABELS)
+                        .symbols(&ICONS)
+                        .mode(mode)
+                        .height(ui)
                 };
                 let bottom = bounds.bottom() - height;
                 let gesture = (s.page_scroll && s.sub == 0 && s.nav).then_some(if s.cross_axis {
@@ -144,6 +154,8 @@ impl Demo {
                     gesture,
                     (glass_rail && self.expanded) || s.sub != 0,
                 );
+                self.catalog
+                    .retain_color_page(self.pager.position(), colors);
                 // Keep the navigation controls' auto IDs independent of how
                 // many pages are visible during a spring or drag.
                 let mut pages =
@@ -228,7 +240,10 @@ impl Demo {
                             if s.glass_top && s.blur {
                                 let uv = Rect::from_min_max(
                                     pos2((r.min.x - screen.min.x) / screen.width(), 0.),
-                                    pos2(1., (r.max.y - screen.min.y) / screen.height()),
+                                    pos2(
+                                        (r.max.x - screen.min.x) / screen.width(),
+                                        (r.max.y - screen.min.y) / screen.height(),
+                                    ),
                                 );
                                 ui.painter().image(BACKDROP, r, uv, Color32::WHITE);
                             } else {
@@ -323,23 +338,36 @@ impl Demo {
                             .layout(egui::Layout::bottom_up(egui::Align::Center))
                             .max_rect(r),
                     );
-                    let icons = icon(s.badges);
                     if !s.floating {
-                        nav.add(NavigationBar::new(&mut self.page, &LABELS).icon_painter(icons));
+                        let mut bar = NavigationBar::new(&mut self.page, &LABELS).mode(mode);
+                        if s.blur {
+                            bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
+                        }
+                        nav.add(destinations(bar, s.badges));
                     } else if s.glass {
                         let mut glass = GlassNavigationBar::new(&mut self.page, &LABELS)
-                            .icon_painter(icons)
+                            .icon_painter(|p, i, r, c, _| ICONS[i].paint(p, r, c))
                             .default_window_insets_padding(false);
+                        if s.badges {
+                            glass = glass.badge(1, Badge::new("8")).badge(3, Badge::dot());
+                        }
                         if s.blur {
                             glass = glass.backdrop_texture(BACKDROP);
                         }
                         nav.add(glass);
                     } else {
-                        nav.add(
-                            FloatingNavigationBar::new(&mut self.page, &LABELS)
-                                .icon_painter(icons)
-                                .default_window_insets_padding(false),
-                        );
+                        let align = match s.floating_position {
+                            1 => egui::Align::Min,
+                            2 => egui::Align::Max,
+                            _ => egui::Align::Center,
+                        };
+                        let mut bar = FloatingNavigationBar::new(&mut self.page, &LABELS)
+                            .horizontal_alignment(align)
+                            .default_window_insets_padding(false);
+                        if s.blur {
+                            bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
+                        }
+                        nav.add(destinations(bar, s.badges));
                     }
                 }
                 if glass_rail {
@@ -372,6 +400,9 @@ impl Demo {
                         .overlay(true)
                         .expanded(&mut self.expanded)
                         .secondary_start(5);
+                    if s.badges {
+                        rail = rail.badge(1, Badge::new("8")).badge(3, Badge::dot());
+                    }
                     if s.blur {
                         rail = rail.backdrop_texture(BACKDROP);
                     }
@@ -417,7 +448,7 @@ impl Demo {
                     ctx.request_repaint();
                 }
             });
-        if before != (self.page, s.sub, s.dark, s.accent) {
+        if before != (self.page, s.sub, s.controller(s.dark)) {
             ctx.request_repaint();
         }
         self.options.opaque = !s.blur || !s.glass_top;
@@ -446,26 +477,15 @@ fn action(ui: &mut Ui, symbol: Symbol, at: Pos2, color: Color32) -> egui::Respon
     );
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-fn icon(badges: bool) -> impl Fn(&Painter, usize, Rect, Color32, bool) {
-    move |p, i, r, c, _| {
-        ICONS[i].paint(p, r, c);
-        if badges && matches!(i, 1 | 3) {
-            let at = r.right_top() + vec2(-1., 3.);
-            p.circle_filled(
-                at,
-                if i == 1 { 8. } else { 4. },
-                Color32::from_rgb(255, 46, 46),
-            );
-            if i == 1 {
-                p.text(
-                    at,
-                    Align2::CENTER_CENTER,
-                    "8",
-                    FontId::proportional(10.),
-                    Color32::WHITE,
-                );
-            }
-        }
+fn destinations<const V: bool, const F: bool>(
+    nav: Navigation<'_, V, F>,
+    badges: bool,
+) -> Navigation<'_, V, F> {
+    let nav = nav.symbols(&ICONS);
+    if badges {
+        nav.badge(1, Badge::new("8")).badge(3, Badge::dot())
+    } else {
+        nav
     }
 }
 
@@ -547,6 +567,44 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         assert_eq!(app.pager.position(), 1.);
         assert_eq!(app.settings.sub, 0);
+    }
+
+    #[test]
+    fn original_bar_alignment_blur_and_docked_safe_edge() {
+        for (style, mode, left) in [
+            ("original", 0, 54.),
+            ("original", 1, 36.),
+            ("original", 2, 72.),
+            ("docked", 0, 0.),
+            ("docked", 1, 0.),
+            ("docked", 2, 0.),
+        ] {
+            let ctx = Context::default();
+            let mut app = Demo::new(0, false, false);
+            app.navigation(style, true).unwrap();
+            app.settings.floating_position = mode;
+            app.settings.nav_mode = mode;
+            let bar = |app: &mut Demo| {
+                let out = frame(&ctx, app, vec![]);
+                ctx.tessellate(out.shapes, out.pixels_per_point)
+                    .into_iter()
+                    .find_map(|j| match j.primitive {
+                        egui::epaint::Primitive::Mesh(m)
+                            if m.texture_id == crate::gpu::NAV_BLUR =>
+                        {
+                            Some(m.calc_bounds())
+                        }
+                        _ => None,
+                    })
+            };
+            bar(&mut app);
+            let r = bar(&mut app).expect("navigation backdrop");
+            assert!((r.left() - left).abs() < 1.1, "{style} {mode} {r:?}");
+            let end = if style == "original" { 819. } else { 840. };
+            assert!((r.bottom() - end).abs() < 1.1, "{style} {mode} {r:?}");
+            app.settings.blur = false;
+            assert!(bar(&mut app).is_none());
+        }
     }
 
     #[test]
