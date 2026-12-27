@@ -1,13 +1,21 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of ComponentDemo.kt and the component destinations.
+mod expansion;
+mod navigation;
+pub(crate) mod snapshots;
+#[cfg(test)]
+mod transition_tests;
 use crate::examples::Examples;
 use egui::{
     Align2, Context, FontId, Frame, Id, LayerId, Order, Rect, Sense, Ui, UiBuilder, Vec2,
     emath::TSTransform, vec2,
 };
-use miuix::nav::{NavDisplay, NavLayer, NavPhase};
-use miuix::{ArrowPreference, Button, Card, NavController, Palette, SmallTitle, Snackbar, Symbol};
+use miuix::nav::{
+    NavDisplay, NavExpansion, NavLayer, NavLifecycle, NavPhase, NavSourceShape,
+    NavTransitionSource, nav_is_returning, nav_transform_group,
+};
+use miuix::{ArrowPreference, Card, NavController, Palette, SmallTitle, Snackbar, Symbol};
 use std::collections::HashMap;
 
 const GROUPS: &[(&str, &[&str])] = &[
@@ -46,6 +54,14 @@ pub struct Routes {
     display: NavDisplay<&'static str>,
     pages: HashMap<Id, Destination>,
     pub swipe_back: bool,
+    pub style: usize,
+    pub dim: bool,
+    pub corner_clip: bool,
+    pub squircle: bool,
+    pub block_input: bool,
+    pending: Option<NavTransitionSource>,
+    anchors: HashMap<Id, NavTransitionSource>,
+    lifecycle: NavLifecycle,
 }
 
 impl Default for Routes {
@@ -55,6 +71,14 @@ impl Default for Routes {
             display: NavDisplay::new("component-routes"),
             pages: HashMap::new(),
             swipe_back: true,
+            style: 0,
+            dim: true,
+            corner_clip: true,
+            squircle: true,
+            block_input: false,
+            pending: None,
+            anchors: HashMap::new(),
+            lifecycle: NavLifecycle::default(),
         }
     }
 }
@@ -68,6 +92,9 @@ struct Destination {
     effects: crate::effects::Effects,
     count: usize,
     nested: usize,
+    selected: Option<NavTransitionSource>,
+    squircle: bool,
+    expand_rows: bool,
     inner: NavController<usize>,
     inner_display: NavDisplay<usize>,
 }
@@ -81,6 +108,9 @@ impl Destination {
             effects: Default::default(),
             count: 20,
             nested: 0,
+            selected: None,
+            squircle: true,
+            expand_rows: false,
             inner: NavController::new(1),
             inner_display: NavDisplay::new(id.with("inner")),
         }
@@ -104,10 +134,22 @@ impl Routes {
             }
             Card::new().show(ui, |ui| {
                 for name in links.iter().copied().filter(visible) {
-                    if ui.add(ArrowPreference::new(name)).clicked()
+                    let (response, origin) = if self.style == 2 {
+                        let (hit, source) = NavTransitionSource::capture(
+                            ui,
+                            NavSourceShape::Corners([16.; 4]),
+                            Palette::of(ui).surface_container,
+                            |ui| ui.add(ArrowPreference::new(name)),
+                        );
+                        (hit, Some(source))
+                    } else {
+                        (ui.add(ArrowPreference::new(name)), None)
+                    };
+                    if response.clicked()
                         && self.nav.current() == Some(&"Home")
                         && !self.display.blocks_input()
                     {
+                        self.pending = origin;
                         self.push(ui.ctx(), name);
                     }
                 }
@@ -133,9 +175,14 @@ impl Routes {
         ctx.request_repaint();
     }
 
-    /// Returning false lets Demo draw its real shell on the background layer.
-    /// The entering or leaving page is drawn above it for the entire transition.
-    pub fn show(&mut self, ctx: &Context, p: Palette) -> bool {
+    #[cfg(test)]
+    fn show(&mut self, ctx: &Context, p: Palette) -> bool {
+        self.present(ctx, p, |_| {})
+    }
+
+    /// Lay out the shell before the entry above it, so a returning expansion
+    /// sees the live placement after scrolling, resizing or filtering.
+    pub fn present(&mut self, ctx: &Context, p: Palette, shell: impl FnOnce(&mut Self)) -> bool {
         let screen = ctx.available_rect();
         let previous = self.display.current_id();
         let inner_owns_back = self.nav.current() == Some(&"Nested Navigation Test")
@@ -143,10 +190,22 @@ impl Routes {
                 .and_then(|id| self.pages.get(&id))
                 .is_some_and(|page| page.inner.back_stack.len() > 1);
         self.display.swipe_enabled = self.swipe_back;
+        self.display.cross_activity = self.style == 1
+            && self.pending.is_none()
+            && !previous.is_some_and(|id| self.anchors.contains_key(&id));
         self.display
             .update(ctx, &mut self.nav, screen, !inner_owns_back);
         self.pages.retain(|id, _| self.display.contains(*id));
 
+        self.anchors.retain(|id, _| self.display.contains(*id));
+        self.lifecycle.retain(|id| self.display.contains(id));
+        let current = self.display.current_id();
+        if let Some(source) = self.pending.take()
+            && let Some(target) = current
+            && previous != current
+        {
+            self.anchors.insert(target, source);
+        }
         let blocked = self.display.blocks_input();
         if blocked || (previous.is_some() && previous != self.display.current_id()) {
             // Release focus from the old owner once. A newly revealed text
@@ -157,43 +216,42 @@ impl Routes {
                 }
             });
         }
-        let home = self.display.layers().find(|layer| layer.index == 0);
-        let translation = home.as_ref().map_or(0.0, |layer| layer.translation);
-        ctx.set_transform_layer(
-            LayerId::background(),
-            TSTransform::from_translation(vec2(translation * screen.width(), 0.0)),
-        );
         let moving = self.display.driver().phase() != NavPhase::Idle;
-        if !moving && home.is_some() {
+        let home = self.display.layers().find(|layer| layer.index == 0);
+        let upper = self.display.layers().nth(1);
+        let expansion = upper
+            .as_ref()
+            .and_then(|layer| self.anchors.get(&layer.id))
+            .cloned();
+        if let Some(source) = &expansion {
+            source.request_live(ctx);
+        }
+        let depth = self.display.driver().depth();
+        let cross = (self.style == 1 && expansion.is_none() && upper.is_some())
+            .then(|| self.display.cross_activity_sample(ctx, screen));
+        let lower = cross.map(|s| s.frame_at_depth(depth.fract(), false));
+        let transform = match (home.as_ref(), lower) {
+            (Some(_), Some(frame)) => frame.transform(screen),
+            (Some(layer), _) if expansion.is_none() => {
+                TSTransform::from_translation(vec2(layer.translation * screen.width(), 0.))
+            }
+            _ => TSTransform::IDENTITY,
+        };
+        ctx.set_transform_layer(LayerId::background(), transform);
+        let has_home = home.is_some();
+        let home_interactive = home.as_ref().is_some_and(|layer| layer.interactive);
+        let home_opacity = if expansion.is_some() {
+            1.
+        } else {
+            lower.map_or_else(|| home.as_ref().map_or(1., |l| l.opacity), |f| f.opacity)
+        };
+        let upper_id = upper.map(|layer| layer.id);
+        if !moving && has_home {
+            shell(self);
             return false;
         }
-        let id = Id::new("component-viewport");
-        let overlay = LayerId::new(Order::Middle, id);
-        if home.is_some() {
-            ctx.move_to_top(overlay);
-        }
-        // Even disabled widgets on a separate egui layer occlude lower
-        // layers during hit testing. Keep the leaving widgets in Home's
-        // layer, then move just their paint commands above the shell.
-        let background = LayerId::background();
-        let saved = home
-            .as_ref()
-            .filter(|layer| layer.interactive)
-            .map(|_| ctx.graphics_mut(|graphics| std::mem::take(graphics.entry(background))));
-        let layer_id = if home.is_some() && saved.is_none() {
-            overlay
-        } else {
-            background
-        };
-        let mut host = Ui::new(
-            ctx.clone(),
-            id,
-            UiBuilder::new().layer_id(layer_id).max_rect(screen),
-        );
-        host.spacing_mut().item_spacing = Vec2::ZERO;
-        if blocked {
-            // Suppress global raw touch handlers (including the Home pager)
-            // and wheel scrolling while the navigation gesture owns input.
+        let shield = self.block_input && depth.fract() != 0.;
+        if blocked || shield {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = Vec2::ZERO;
                 i.smooth_scroll_delta = Vec2::ZERO;
@@ -205,25 +263,134 @@ impl Routes {
                 });
             });
         }
-        if let Some(home) = &home {
-            // Alpha of the covered shell, composited against the backdrop.
+        if cross.is_some() {
+            // AOSP moves both pages. Paint a stationary surface in the space
+            // revealed by the drift, even if Home itself has a layer transform.
+            let bounds = transform.inverse() * screen;
+            egui::Painter::new(ctx.clone(), LayerId::background(), bounds)
+                .rect_filled(bounds, 0., p.surface);
+        }
+        if has_home {
+            shell(self);
+        }
+        let id = Id::new("component-viewport");
+        let overlay = LayerId::new(Order::Middle, id);
+        if has_home {
+            ctx.move_to_top(overlay);
+        }
+        // Keep leaving widgets on Home's layer for hit testing, and lift
+        // only their paint commands over the shell after layout.
+        let background = LayerId::background();
+        let saved = (home_interactive && !shield)
+            .then(|| ctx.graphics_mut(|g| std::mem::take(g.entry(background))));
+        let layer_id = if has_home && saved.is_none() {
+            overlay
+        } else {
+            background
+        };
+        let mut host = Ui::new(
+            ctx.clone(),
+            id,
+            UiBuilder::new().layer_id(layer_id).max_rect(screen),
+        );
+        host.spacing_mut().item_spacing = Vec2::ZERO;
+        if has_home && home_opacity < 1. {
             host.painter().rect_filled(
                 screen,
-                0.0,
-                p.page_surface.gamma_multiply(1.0 - home.opacity),
+                0.,
+                p.page_surface.gamma_multiply(1. - home_opacity),
             );
         }
-        for layer in self.display.layers().filter(|layer| layer.index != 0) {
+        for mut layer in self.display.layers().filter(|layer| layer.index != 0) {
+            let is_upper = Some(layer.id) == upper_id;
+            let phase = self.display.driver().phase();
             let page = self
                 .pages
                 .entry(layer.id)
                 .or_insert_with(|| Destination::new(layer.id));
             page.inner_display.swipe_enabled = self.swipe_back;
-            layer.show(&mut host, screen, p.page_surface, |ui| {
-                page.show(ui, p, &layer, &mut self.nav);
-            });
+            page.expand_rows = self.style == 2;
+            page.squircle = self.squircle;
+            if !self.dim {
+                layer.scrim = 0.;
+            }
+            if shield {
+                layer.interactive = false;
+            }
+            if let Some(source) = expansion.as_ref().filter(|_| is_upper) {
+                let live = source.live(ctx);
+                let returning = nav_is_returning(layer.removing, phase, false);
+                if let Some(frame) = source.frame(
+                    &mut self.lifecycle,
+                    layer.id,
+                    screen,
+                    1. + depth - layer.index as f32,
+                    returning,
+                    live.as_ref(),
+                ) {
+                    if !frame.source_in_place()
+                        && let Some(active) = &live
+                    {
+                        active.hide(ctx);
+                    }
+                    let effect = NavExpansion {
+                        source: live.as_ref().unwrap_or(source),
+                        frame,
+                        squircle: self.squircle,
+                        filter: crate::gpu::nav_filter,
+                    };
+                    effect.show(&layer, &mut host, p.page_surface, |ui| {
+                        page.show(ui, p, &layer, &mut self.nav)
+                    });
+                }
+            } else if let Some(sample) = cross {
+                let frame = sample.frame_at_depth(depth - layer.index as f32, layer.removing);
+                if is_upper && self.dim {
+                    let amount = if p.dark { 0.8 } else { 0.2 };
+                    let alpha = lower.unwrap().scrim * amount;
+                    host.painter().rect_filled(
+                        screen,
+                        0.,
+                        egui::Color32::from_black_alpha((alpha * 255.).round() as u8),
+                    );
+                }
+                layer.translation = 0.;
+                layer.opacity = 1.;
+                layer.scrim = 0.;
+                let start = host.painter().add(egui::Shape::Noop);
+                layer.show(&mut host, screen, p.page_surface, |ui| {
+                    page.show(ui, p, &layer, &mut self.nav)
+                });
+                let transform = frame.transform(screen);
+                nav_transform_group(host.painter(), start, transform);
+                let radius = if self.corner_clip && is_upper {
+                    32. * frame.scale
+                } else {
+                    0.
+                };
+                let outline =
+                    NavSourceShape::Corners([radius; 4]).outline(transform * screen, self.squircle);
+                crate::gpu::nav_filter(host.painter(), start, &outline, frame.opacity);
+            } else {
+                if expansion.is_some() {
+                    layer.translation = 0.;
+                    layer.opacity = 1.;
+                }
+                layer.show(&mut host, screen, p.page_surface, |ui| {
+                    page.show(ui, p, &layer, &mut self.nav)
+                });
+            }
+            if let Some(origin) = page.selected.take() {
+                self.pending = Some(origin);
+            }
         }
-        if blocked {
+        if shield {
+            host.interact(
+                screen,
+                id.with("transition-shield"),
+                Sense::click_and_drag(),
+            );
+        } else if blocked {
             self.display.shield(&mut host, screen);
         }
         drop(host);
@@ -233,7 +400,7 @@ impl Routes {
                 *graphics.entry(overlay) = leaving;
             });
         }
-        home.is_none()
+        !has_home
     }
 }
 
@@ -277,7 +444,7 @@ impl Destination {
             ui.ctx().request_repaint();
         }
         let title = match route {
-            "Navigation test" => format!("Navigate Test {}", layer.index),
+            "Navigation test" | "Expansion detail" => format!("Navigate Test {}", layer.index),
             "Nested Navigation Test" => "Nested Navigation".into(),
             _ => route.into(),
         };
@@ -290,7 +457,7 @@ impl Destination {
         );
         if route.ends_with("Blur") {
             self.material(ui, route);
-        } else if GROUPS.last().unwrap().1.contains(&route) {
+        } else if route == "Expansion detail" || GROUPS.last().unwrap().1.contains(&route) {
             self.other(ui, route, nav);
         } else if let Some(text) = self.examples.show(ui, route) {
             self.message = Some(Snackbar::new(text));
@@ -387,35 +554,32 @@ impl Destination {
                 });
             }
             _ => {
-                Frame::NONE.inner_margin(12).show(ui, |ui| {
-                    ui.add(SmallTitle::new("Continuous depth"));
-                    Card::new().show(ui, |ui| {
-                        for (label, steps) in [
-                            ("Push another Navigation page", 1),
-                            ("Push three pages at once", 3),
-                            ("Pop all Navigation pages", 0),
-                        ] {
-                            if ui.add(ArrowPreference::new(label)).clicked() {
-                                if steps == 0 {
-                                    nav.pop_until(|route| *route != "Navigation test");
-                                } else {
-                                    for _ in 0..steps {
-                                        nav.push("Navigation test");
-                                    }
+                miuix::VerticalScrollBar::new()
+                    .id_salt("nav-test")
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        if let Some((steps, origin)) = navigation::continuous(ui) {
+                            if steps == 0 {
+                                nav.pop_until(|route| {
+                                    !matches!(*route, "Navigation test" | "Expansion detail")
+                                });
+                            } else {
+                                if self.expand_rows && steps == 1 {
+                                    self.selected = Some(origin);
                                 }
-                                ui.ctx().request_repaint();
+                                for _ in 0..steps {
+                                    nav.push("Navigation test");
+                                }
                             }
+                            ui.ctx().request_repaint();
                         }
+                        if let Some(origin) = expansion::section(ui, self.squircle) {
+                            self.selected = Some(origin);
+                            nav.push("Expansion detail");
+                            ui.ctx().request_repaint();
+                        }
+                        navigation::details(ui);
                     });
-                    ui.add_space(12.);
-                    if ui
-                        .add(Button::new("Back to Home").width(ui.available_width()))
-                        .clicked()
-                    {
-                        nav.pop_until(|route| *route == "Home");
-                        ui.ctx().request_repaint();
-                    }
-                });
             }
         }
     }

@@ -11,6 +11,7 @@
 use crate::{
     Badge, Palette,
     geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points, squircle_points_with_extension},
+    navigation::centered,
 };
 use egui::{
     Align, Align2, Color32, FontId, Key, Mesh, Painter, Rect, Response, Sense, Shape, Stroke,
@@ -669,12 +670,15 @@ impl GlassNavigationBar<'_> {
         };
         let w = (width - 2. * self.margin).max(0.).min(self.limit);
         let slot = (w - 2. * INSET).max(0.) / n as f32;
+        let ppp = ui.pixels_per_point();
+        let pixels = |value: f32| (value * ppp).round() / ppp;
+        let measured_icon = pixels(ICON);
         let mut height = HEIGHT;
         let label_size = if self.font_scale >= 1.6 { 16. } else { 11. };
         let glyph = |i: usize| self.icons.get(i).copied().unwrap_or("").trim();
         let icon_height = |i: usize| {
             if self.paint_icon.is_some() || !glyph(i).is_empty() {
-                ICON
+                measured_icon
             } else {
                 0.
             }
@@ -939,15 +943,42 @@ impl GlassNavigationBar<'_> {
             let painter = ui.painter_at(item.rect);
             // Compose measures the weighted row in physical pixels, then
             // rounds each child's center within those measured slot edges.
-            let ppp = ui.pixels_per_point();
-            let edge = |n: usize| ((bar.left() + INSET + n as f32 * slot) * ppp).round();
-            let column = visual_index(i);
-            let x = ((edge(column) + edge(column + 1)) * 0.5).ceil() / ppp;
+            let edge = |n: usize| pixels(bar.left() + INSET + n as f32 * slot);
+            let index = visual_index(i);
+            let start = edge(index);
+            let width = edge(index + 1) - start;
+            // Box centers the column, which in turn centers the icon. A row
+            // and label of opposite parity may each contribute a half pixel.
+            // Text layout can snap every glyph advance independently. Measure
+            // the whole line in em units before snapping the column width.
+            let column_width = caption
+                .as_ref()
+                .map_or(0., |g| {
+                    let font = FontId::proportional(label_size);
+                    let line_width = ui.fonts(|fonts| {
+                        let em = fonts.glyph_width(&font, '\u{3000}');
+                        if em <= 0. || !fonts.has_glyph(&font, '\u{3000}') {
+                            return g.size().x;
+                        }
+                        g.rows
+                            .iter()
+                            .map(|r| {
+                                r.glyphs.iter().map(|ch| ch.advance_width).sum::<f32>() * label_size
+                                    / em
+                            })
+                            .fold(0., f32::max)
+                    });
+                    pixels(line_width)
+                })
+                .max(icon_height(i))
+                .min(width);
+            let column = start + centered(width - column_width, ppp);
+            let x = column + centered(column_width - measured_icon, ppp) + measured_icon * 0.5;
             let text_h = caption
                 .as_ref()
                 .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
             let center = pos2(x, bar.center().y - text_h / 2.);
-            let icon = Rect::from_center_size(center, Vec2::splat(ICON));
+            let icon = Rect::from_center_size(center, Vec2::splat(measured_icon));
             if let Some(draw) = &self.paint_icon {
                 draw(&painter, i, icon, color, selected);
             } else if !glyph(i).is_empty() {
@@ -976,7 +1007,10 @@ impl GlassNavigationBar<'_> {
                 ui.set_opacity(opacity);
             }
             if let Some(g) = caption {
-                let center = pos2(x, bar.center().y + icon_height(i) / 2.);
+                let center = pos2(
+                    start + centered(width, ppp),
+                    bar.center().y + icon_height(i) / 2.,
+                );
                 painter.galley(center - g.rect.center().to_vec2(), g, color);
             }
             if item.has_focus() && !item.hovered() {
@@ -1071,6 +1105,46 @@ mod tests {
     }
 
     #[test]
+    fn fractional_density_rounds_each_icon_inside_its_measured_column() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(720., 250.) / 1.75,
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(input.viewport_id)
+            .or_default()
+            .native_pixels_per_point = Some(1.75);
+        let bounds = std::cell::RefCell::new([Rect::NOTHING; 5]);
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let mut selected = 0;
+                    ui.add(
+                        GlassNavigationBar::new(&mut selected, &[""; 5]).icon_painter(
+                            |_, i, r, _, _| {
+                                bounds.borrow_mut()[i] = r;
+                            },
+                        ),
+                    );
+                });
+        });
+        for (icon, center) in bounds
+            .into_inner()
+            .iter()
+            .zip([117., 239., 360., 482., 603.])
+        {
+            assert!((icon.center().x * 1.75 - center).abs() < 0.001, "{icon:?}");
+            assert!((icon.width() * 1.75 - 44.).abs() < 0.001);
+        }
+    }
+
+    #[test]
     fn glass_uses_screen_uvs_and_the_same_icon_tint_in_each_slot() {
         let labels = ["Home", "Icon", "Color", "TextStyle", "Settings"];
         let texture = TextureId::User(42);
@@ -1102,8 +1176,12 @@ mod tests {
                 assert_eq!(selected, i == active);
                 assert_eq!(color, palette.on_background);
                 assert!((rect.width() - 25.).abs() < 0.01);
-                // 24dp outer margin, 8dp inset and five equal 67.2dp slots.
-                assert_eq!(rect.center().x, [66., 133., 200., 268., 335.][i]);
+                // Center the column and icon separately. An even label width
+                // can advance an odd-width icon by one additional pixel.
+                let edge = |j: usize| (32. + 67.2 * j as f32).round();
+                let ideal = (edge(i) + edge(i + 1) - 25.) / 2.;
+                assert!((0.0..=1.0).contains(&(rect.left() - ideal)));
+                assert_eq!(rect.left().fract(), 0.);
                 assert!((rect.center().y - 20.5).abs() < 2.);
             }
             let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);

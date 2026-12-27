@@ -14,6 +14,7 @@ use egui::{
 };
 
 mod bars;
+pub(crate) use bars::centered;
 mod rail;
 #[cfg(test)]
 mod regression;

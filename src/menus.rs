@@ -426,7 +426,7 @@ impl Widget for SpinnerPreference<'_> {
 fn end_action(ui: &mut Ui, value: &str) {
     let p = Palette::of(ui);
     ui.spacing_mut().item_spacing.x = 0.0;
-    let color = if !ui.is_enabled() {
+    let color = if !crate::nav::paint_enabled(ui) {
         p.disabled_on_secondary_variant
     } else if p.dark {
         Color32::from_white_alpha(102)

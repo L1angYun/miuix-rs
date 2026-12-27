@@ -53,6 +53,29 @@ fn midpoint(a: Point, b: Point) -> Point {
     point((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
 }
 
+// Keep the native pixel grid and the rasterizer's area coverage. Its default
+// curve tolerance can turn a small rounded corner into a single straight line.
+// For n equal parameter intervals a quadratic deviates from each chord by
+// at most |a - 2b + c| / (4 n²). Target 1/512 pixel without a larger bitmap.
+fn small_quad(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
+    let dx = a.x - 2.0 * b.x + c.x;
+    let dy = a.y - 2.0 * b.y + c.y;
+    let curvature = (dx * dx + dy * dy).sqrt();
+    let segments = (128.0 * curvature).sqrt().ceil() as usize;
+    let mut previous = a;
+    for i in 1..segments {
+        let t = i as f32 / segments as f32;
+        let u = 1.0 - t;
+        let next = point(
+            u * u * a.x + 2.0 * u * t * b.x + t * t * c.x,
+            u * u * a.y + 2.0 * u * t * b.y + t * t * c.y,
+        );
+        raster.draw_line(previous, next);
+        previous = next;
+    }
+    raster.draw_line(previous, c);
+}
+
 type Masks = Vec<([usize; 2], f32, TextureHandle)>;
 
 impl Symbol {
@@ -156,6 +179,13 @@ impl Symbol {
             )
         };
         let mut raster = Rasterizer::new(dims[0], dims[1]);
+        // Use the tighter tolerance for UI symbols only. Keep the original
+        // large-preview path and the texture cache's existing memory budget.
+        let quad = if dims[0].max(dims[1]) <= 128 {
+            small_quad
+        } else {
+            Rasterizer::draw_quad
+        };
         let mut begin = 0;
         for c in 0..count {
             let end = short(bytes, 8 + c * 2) as usize;
@@ -178,7 +208,7 @@ impl Symbol {
             for (p, on) in range.map(at).chain(std::iter::once((start, true))) {
                 if on {
                     if let Some(ctrl) = control.take() {
-                        raster.draw_quad(pen, ctrl, p);
+                        quad(&mut raster, pen, ctrl, p);
                     } else {
                         raster.draw_line(pen, p);
                     }
@@ -186,7 +216,7 @@ impl Symbol {
                 } else if let Some(ctrl) = control.replace(p) {
                     // TrueType inserts an implied midpoint between two controls.
                     let mid = midpoint(ctrl, p);
-                    raster.draw_quad(pen, ctrl, mid);
+                    quad(&mut raster, pen, ctrl, mid);
                     pen = mid;
                 }
             }
@@ -205,6 +235,38 @@ impl Symbol {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_masks_follow_quadratic_pixel_coverage_at_25px() {
+        // Independent reference: split each native quadratic at intersections
+        // with the pixel edges and integrate clamp(x - left, 0, 1) dy over
+        // the pixel's Y interval, summing signed contours before rounding.
+        // These samples lie on curves the default rasterizer approximates
+        // too coarsely, including both outer corners and inner cutouts.
+        for (symbol, samples) in [
+            (Symbol::HomeScreen, [(4, 9, 75), (3, 11, 30), (4, 10, 225)]),
+            (Symbol::Photos, [(8, 8, 223), (8, 9, 234), (5, 20, 180)]),
+            (
+                Symbol::DecorationMaintenance,
+                [(11, 22, 165), (3, 17, 137), (5, 16, 149)],
+            ),
+            (Symbol::Book, [(7, 20, 92), (3, 19, 220), (3, 4, 64)]),
+            (
+                Symbol::AppSettings,
+                [(4, 7, 142), (20, 17, 142), (10, 10, 87)],
+            ),
+        ] {
+            let mask = symbol.rasterize([25; 2], REGULAR);
+            assert_eq!(mask.size, [25; 2]);
+            for (x, y, expected) in samples {
+                let alpha = mask[(x, y)].a();
+                assert!(
+                    alpha.abs_diff(expected) <= 1,
+                    "{symbol:?} ({x}, {y}): alpha {alpha}, expected {expected}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn intrinsic_width_tracks_the_regular_advance() {

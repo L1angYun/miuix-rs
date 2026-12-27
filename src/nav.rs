@@ -6,7 +6,19 @@
 //! The controller owns the logical stack. The display keeps outgoing entries
 //! alive until their visible part has left the viewport.
 
+mod cross_activity;
 mod display;
+mod expand;
+mod lifecycle;
+mod outline;
+mod renderer;
+mod source;
+pub use cross_activity::*;
+pub use expand::*;
+pub use lifecycle::*;
+pub use outline::NavSourceShape;
+pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
+pub use source::NavTransitionSource;
 mod driver;
 #[cfg(test)]
 mod gesture_tests;
@@ -50,6 +62,14 @@ impl<K> NavController<K> {
             self.push(key);
         }
     }
+}
+
+const PAINT_ENABLED: &str = "miuix-nav-paint-enabled";
+
+/// Input suppression by the navigator must not recolor a covered page.
+/// Used only by color selection, never to opt a control back into input.
+pub(crate) fn paint_enabled(ui: &egui::Ui) -> bool {
+    ui.is_enabled() || ui.stack().iter().any(|n| n.tags().contains(PAINT_ENABLED))
 }
 
 pub const NAV_DURATION: std::time::Duration = std::time::Duration::from_millis(500);

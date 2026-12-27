@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of miuix-nav's NavDriver.kt and NavMotion.kt (Apache-2.0).
 
-use super::{NAV_DURATION, settle_sample};
+use super::{
+    CROSS_ACTIVITY_CANCEL_STIFFNESS, CROSS_ACTIVITY_DURATION, CrossActivityEdge,
+    CrossActivityGesture, CrossActivitySample, NAV_DURATION, settle_sample,
+};
 
 const STIFFNESS: f32 = 300.0;
-const VISIBILITY_THRESHOLD: f32 = 0.0025;
+pub(super) const VISIBILITY_THRESHOLD: f32 = 0.0025;
 const MAX_PROGRESS: f32 = 0.999;
 
 /// Fling speed is measured in viewport widths per second, positive toward back.
@@ -26,6 +29,34 @@ pub enum NavPhase {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Curve {
+    Tween,
+    CrossActivity,
+    Spring { omega: f32 },
+}
+
+// Sample a unit push. The driver applies the signed remaining distance, so
+// commits start exactly at the release depth even when a pop was interrupted.
+fn activity_tween(t: f32) -> (f32, f32) {
+    let travel = |elapsed_seconds| {
+        CrossActivitySample {
+            phase: NavPhase::Programmatic,
+            elapsed_seconds,
+            ..Default::default()
+        }
+        .depth_fraction()
+    };
+    // Differentiate the same interpolator, independent of the frame interval.
+    let h = 0.0001_f32.min(t).min(CROSS_ACTIVITY_DURATION - t);
+    let speed = if h > 0.0 {
+        (travel(t + h) - travel(t - h)) / (2.0 * h)
+    } else {
+        0.0
+    };
+    (travel(t), speed)
+}
+
 /// One continuous depth coordinate shared by every page in a display.
 /// Times use the same monotonically increasing seconds as egui's InputState.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +68,9 @@ pub struct NavDriver {
     from: f32,
     seed: f32,
     started: f64,
-    tween: bool,
+    curve: Curve,
+    cross_activity: bool,
+    release_velocity: f32,
 }
 
 impl NavDriver {
@@ -51,12 +84,58 @@ impl NavDriver {
             from: depth,
             seed: 0.0,
             started: 0.0,
-            tween: false,
+            curve: Curve::Tween,
+            cross_activity: false,
+            release_velocity: 0.0,
         }
     }
 
     pub fn phase(&self) -> NavPhase {
         self.phase
+    }
+
+    /// Select AOSP motion for subsequent settles. Calling this every frame
+    /// preserves the curve and clock of a transition that's already running.
+    pub fn set_cross_activity(&mut self, enabled: bool) {
+        self.cross_activity = enabled;
+    }
+
+    /// Capture the tracks for both layers after advancing to `now`. Supply
+    /// physical-edge and vertical touch information on the returned gesture
+    /// when available. Use `frame_at_depth` to follow interrupted transitions.
+    pub fn cross_activity_sample(
+        &self,
+        size: egui::Vec2,
+        pixels_per_point: f32,
+        now: f64,
+    ) -> CrossActivitySample {
+        let released = matches!(self.phase, NavPhase::Commit | NavPhase::Cancel);
+        let progress = match self.phase {
+            NavPhase::Gesture => Some(self.progress()),
+            NavPhase::Commit => Some(self.target + 1.0 - self.from),
+            NavPhase::Cancel => Some(self.target - self.from),
+            NavPhase::Idle | NavPhase::Programmatic => None,
+        };
+        CrossActivitySample {
+            size,
+            pixels_per_point,
+            pop: progress.is_some()
+                || (self.phase == NavPhase::Programmatic && self.from > self.target),
+            phase: self.phase,
+            elapsed_seconds: if now.is_finite()
+                && (released || self.phase == NavPhase::Programmatic)
+            {
+                (now - self.started).max(0.0) as f32
+            } else {
+                0.0
+            },
+            release_velocity: if released { self.release_velocity } else { 0.0 },
+            gesture: progress.map(|progress| CrossActivityGesture {
+                progress: progress.clamp(0.0, MAX_PROGRESS),
+                edge: CrossActivityEdge::Left,
+                touch_delta_y: 0.0,
+            }),
+        }
     }
 
     /// A cancelled gesture keeps both pages paused until the spring returns
@@ -76,7 +155,7 @@ impl NavDriver {
     }
 
     /// Progress toward revealing the previous entry, including the release
-    /// spring even after the logical top has already changed.
+    /// settle even after the logical top has already changed.
     pub fn progress(&self) -> f32 {
         let top = if self.phase == NavPhase::Commit {
             self.target + 1.0
@@ -99,19 +178,9 @@ impl NavDriver {
         }
         let t = (now - self.started).max(0.0) as f32;
         let distance = self.from - self.target;
-        if self.tween {
-            let duration = NAV_DURATION.as_secs_f32();
-            if t >= duration {
-                self.finish();
-                return;
-            }
-            let (progress, slope) = settle_sample(t / duration);
-            self.depth = self.from - distance * progress;
-            self.velocity = -distance * slope / duration;
-        } else {
+        if let Curve::Spring { omega } = self.curve {
             // Exact critically damped spring. Velocity at t=0 is the release
             // velocity or the derivative of the interrupted transition.
-            let omega = STIFFNESS.sqrt();
             let decay = (-omega * t).exp();
             let travel = (self.seed + omega * distance) * t;
             self.depth = self.target + (distance + travel) * decay;
@@ -122,7 +191,26 @@ impl NavDriver {
             {
                 self.finish();
             }
+            return;
         }
+        let activity = matches!(self.curve, Curve::CrossActivity);
+        let duration = if activity {
+            CROSS_ACTIVITY_DURATION
+        } else {
+            NAV_DURATION.as_secs_f32()
+        };
+        if t >= duration {
+            self.finish();
+            return;
+        }
+        let (progress, speed) = if activity {
+            activity_tween(t)
+        } else {
+            let (progress, slope) = settle_sample(t / duration);
+            (progress, slope / duration)
+        };
+        self.depth = self.from - distance * progress;
+        self.velocity = -distance * speed;
     }
 
     fn settle(&mut self, now: f64, phase: NavPhase, target: f32, velocity: f32) {
@@ -135,7 +223,25 @@ impl NavDriver {
             self.finish();
             return;
         }
-        self.tween = phase == NavPhase::Programmatic && velocity == 0.0 && distance.abs() >= 0.999;
+        let full_step =
+            phase == NavPhase::Programmatic && velocity == 0.0 && distance.abs() >= 0.999;
+        if full_step || (self.cross_activity && phase == NavPhase::Commit) {
+            self.curve = if self.cross_activity {
+                Curve::CrossActivity
+            } else {
+                Curve::Tween
+            };
+            // The release speed drives the predictive overlay only. A fixed
+            // duration tween has its own derivative and cannot take a seed.
+            self.velocity = 0.0;
+            return;
+        }
+        let omega = if self.cross_activity && phase == NavPhase::Cancel {
+            CROSS_ACTIVITY_CANCEL_STIFFNESS.sqrt()
+        } else {
+            STIFFNESS.sqrt()
+        };
+        self.curve = Curve::Spring { omega };
         // Select the curve using the live velocity first. Reversing a running
         // transition still uses the spring, but never drifts away from target.
         let velocity = if phase == NavPhase::Programmatic && velocity * distance > 0.0 {
@@ -144,7 +250,7 @@ impl NavDriver {
             velocity
         };
         // Bound only a seed that would take the spring through its endpoint.
-        let limit = -STIFFNESS.sqrt() * distance;
+        let limit = -omega * distance;
         self.seed = if distance > 0.0 {
             velocity.max(limit)
         } else {
@@ -156,7 +262,7 @@ impl NavDriver {
     pub fn animate_to(&mut self, index: usize, now: f64) {
         self.advance(now);
         // Reconciliation can see the target of a gesture commit that already
-        // owns the spring. Preserve both its release seed and its phase.
+        // owns the settle. Preserve its release state, clock and phase.
         if self.target == index as f32 && self.phase != NavPhase::Gesture {
             return;
         }
@@ -196,6 +302,7 @@ impl NavDriver {
             return;
         }
         let velocity = if velocity.is_finite() { velocity } else { 0.0 };
+        self.release_velocity = velocity;
         if commit {
             self.settle(now, NavPhase::Commit, self.target - 1.0, -velocity);
         } else {
@@ -207,6 +314,129 @@ impl NavDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(driver: &NavDriver, now: f64) -> CrossActivitySample {
+        driver.cross_activity_sample(egui::vec2(400.0, 850.0), 1.75, now)
+    }
+
+    #[test]
+    fn activity_full_steps_share_the_clock_in_both_directions() {
+        for (from, to) in [(0, 3), (3, 0)] {
+            let mut d = NavDriver::new(from);
+            d.set_cross_activity(true);
+            d.animate_to(to, 1.0);
+            d.advance(1.075);
+            let push = to > from;
+            assert!((d.depth() - if push { 1.2 } else { 1.8 }).abs() < 0.0001);
+            d.set_cross_activity(true);
+            d.animate_to(to, 1.1);
+            let s = sample(&d, 1.1);
+            assert_eq!(s.phase, NavPhase::Programmatic);
+            assert_eq!(s.pop, !push);
+            assert!(s.gesture.is_none());
+            assert_eq!(s.elapsed_seconds, 0.1);
+            assert!((d.depth() - 3.0 * s.depth_fraction()).abs() < 1e-6);
+            assert_eq!(d.velocity() > 0.0, push);
+            let mut left = d;
+            let mut right = d;
+            left.advance(1.0998);
+            right.advance(1.1002);
+            assert!((d.velocity() - (right.depth() - left.depth()) / 0.0004).abs() < 0.01);
+            d.advance(1.449);
+            assert_eq!(d.phase(), NavPhase::Programmatic);
+            d.advance(1.45);
+            assert_eq!(d.phase(), NavPhase::Idle);
+            assert_eq!(d.depth(), to as f32);
+            assert_eq!(d.velocity(), 0.0);
+        }
+    }
+
+    #[test]
+    fn activity_commit_freezes_the_gesture_and_reserves_speed_for_the_overlay() {
+        let mut d = NavDriver::new(2);
+        d.set_cross_activity(true);
+        assert!(d.begin_back(0.5));
+        d.predict_back(0.25);
+        let drag = sample(&d, 0.8);
+        assert_eq!(drag.size, egui::vec2(400.0, 850.0));
+        assert_eq!(drag.pixels_per_point, 1.75);
+        assert_eq!(drag.elapsed_seconds, 0.0);
+        assert_eq!(
+            drag.gesture,
+            Some(CrossActivityGesture {
+                progress: 0.25,
+                edge: CrossActivityEdge::Left,
+                touch_delta_y: 0.0,
+            })
+        );
+        let mut slow = d;
+        slow.release_back(1.0, true, 0.0);
+        d.release_back(1.0, true, 4.0);
+        assert_eq!(d.velocity(), 0.0);
+        d.animate_to(1, 1.06);
+        slow.advance(1.06);
+        let s = sample(&d, 1.06);
+        assert_eq!(s.phase, NavPhase::Commit);
+        assert_eq!(s.gesture, drag.gesture);
+        assert_eq!(s.release_velocity, 4.0);
+        assert_eq!(s.elapsed_seconds, 0.06);
+        assert!((d.depth() - 1.0 - s.depth_fraction()).abs() < 1e-6);
+        assert_eq!(d.depth(), slow.depth());
+        assert_eq!(d.velocity(), slow.velocity());
+        assert!(s.frame(true).scale < sample(&slow, 1.06).frame(true).scale);
+        d.advance(1.45);
+        assert_eq!(d.phase(), NavPhase::Idle);
+        assert_eq!(d.depth(), 1.0);
+        assert_eq!(sample(&d, 1.45).gesture, None);
+        assert_eq!(sample(&d, 1.45).release_velocity, 0.0);
+    }
+
+    #[test]
+    fn activity_cancel_follows_the_stiffer_spring_and_keeps_the_signed_release() {
+        for velocity in [-2.0_f32, 0.4] {
+            let mut d = NavDriver::new(1);
+            d.set_cross_activity(true);
+            assert!(d.begin_back(0.0));
+            d.predict_back(0.375);
+            d.release_back(0.3, false, velocity);
+            assert_eq!(d.velocity(), -velocity.max(0.0));
+            d.advance(0.35);
+            let s = sample(&d, 0.35);
+            assert_eq!(s.phase, NavPhase::Cancel);
+            assert_eq!(s.gesture.unwrap().progress, 0.375);
+            assert_eq!(s.release_velocity, velocity);
+            assert!((d.depth() - s.depth_fraction()).abs() < 1e-6);
+            d.advance(0.55);
+            assert_eq!(d.phase(), NavPhase::Idle);
+            assert_eq!(d.depth(), 1.0);
+        }
+    }
+
+    #[test]
+    fn activity_retarget_uses_live_spring_and_mode_changes_apply_to_next_settle() {
+        let mut d = NavDriver::new(0);
+        d.set_cross_activity(true);
+        d.animate_to(1, 0.0);
+        d.advance(0.12);
+        let (x, v) = (d.depth(), d.velocity());
+        let mut forward = d;
+        forward.animate_to(2, 0.12);
+        assert_eq!((forward.depth(), forward.velocity()), (x, v));
+        let mut reverse = d;
+        reverse.animate_to(0, 0.12);
+        assert_eq!((reverse.depth(), reverse.velocity()), (x, 0.0));
+        reverse.advance(0.19);
+        let wt = STIFFNESS.sqrt() * 0.07;
+        assert!((reverse.depth() - x * (1.0 + wt) * (-wt).exp()).abs() < 1e-6);
+        d.set_cross_activity(false);
+        d.advance(0.45);
+        assert_eq!(d.phase(), NavPhase::Idle);
+        d.animate_to(0, 1.0);
+        d.advance(1.45);
+        assert_eq!(d.phase(), NavPhase::Programmatic);
+        d.advance(1.5);
+        assert_eq!(d.phase(), NavPhase::Idle);
+    }
 
     #[test]
     fn velocity_wins_over_position() {

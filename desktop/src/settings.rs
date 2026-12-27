@@ -8,8 +8,9 @@ use egui::{
     Response, Sense, Shape, Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use miuix::{
-    Button, Card, ColorSchemeMode, Dialog, GlassCard, PALETTE_STYLES, Palette, Preference, Slider,
-    SmallTitle, SpinnerPreference, Switch, TextField, ThemeColorSpec, ThemeController,
+    Button, Card, ColorSchemeMode, Dialog, GlassCard, GlassDropdownPreference, PALETTE_STYLES,
+    Palette, Preference, Slider, SmallTitle, SpinnerPreference, Switch, SwitchPreference,
+    TextField, ThemeColorSpec, ThemeController,
     geometry::{fill_squircle, squircle_points, squircle_shape},
     typography::TextStyle,
 };
@@ -38,12 +39,16 @@ pub struct Settings {
     pub page_scroll: bool,
     pub cross_axis: bool,
     initial_dark: bool,
-    squircle: bool,
+    pub squircle: bool,
     seed: usize,
     scale: f32,
     applied_scale: f32,
     scale_input: Option<String>,
     license: Option<bool>,
+    pub transition_style: usize,
+    pub corner_clip: bool,
+    pub dim: bool,
+    pub block_input: bool,
     pub swipe_back: bool,
     swipe_origin: Option<egui::Pos2>,
     about_started: Option<f64>,
@@ -81,6 +86,10 @@ impl Settings {
             applied_scale: 100.,
             scale_input: None,
             license: None,
+            transition_style: 0,
+            corner_clip: true,
+            dim: true,
+            block_input: false,
             swipe_back: false,
             swipe_origin: None,
             about_started: None,
@@ -375,7 +384,30 @@ impl Settings {
         });
         ui.add(SmallTitle::new("Navigation"));
         group(ui, self.squircle, |ui| {
-            toggle(ui, "Enable Swipe Back", &mut self.swipe_back);
+            ui.add(
+                GlassDropdownPreference::new(
+                    "Transition Style",
+                    &mut self.transition_style,
+                    &["Miuix", "AOSP", "Expansion"],
+                )
+                .backdrop_texture(crate::gpu::OVERLAY_GLASS),
+            );
+            ui.add(
+                SwitchPreference::new("Enable Corner Clip", &mut self.corner_clip)
+                    .summary("Clip the top scene with rounded corners during transitions"),
+            );
+            ui.add(
+                SwitchPreference::new("Enable Dim", &mut self.dim)
+                    .summary("Dim the scene behind during transitions"),
+            );
+            ui.add(
+                SwitchPreference::new("Block Input During Transition", &mut self.block_input)
+                    .summary("Block touch input on the non-target scene"),
+            );
+            ui.add(
+                SwitchPreference::new("Enable Swipe Back", &mut self.swipe_back)
+                    .summary("Swipe a pushed page to pop it; direction follows layout"),
+            );
         });
         if let Some(input) = &mut self.scale_input {
             let dialog = Dialog::new("Global Scale").show(ui.ctx(), |ui| {

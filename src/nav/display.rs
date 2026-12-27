@@ -1,7 +1,7 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of miuix-nav's NavDisplay, NavPresentation, NavSwipeDismiss,
-// NavSwipeArbitrator and MiuixDefault transition (Apache-2.0).
+// NavSwipeArbitrator, NavReconciler and MiuixDefault transition (Apache-2.0).
 
 use super::{NavController, NavDriver, NavPhase, nav_back_commit_decision};
 use egui::{
@@ -9,6 +9,10 @@ use egui::{
     UiBuilder, vec2,
 };
 use std::{collections::VecDeque, hash::Hash};
+
+#[cfg(test)]
+#[path = "reentry_tests.rs"]
+mod reentry_tests;
 
 struct Entry<K> {
     key: K,
@@ -49,9 +53,18 @@ impl<K> NavLayer<'_, K> {
             );
         }
         let x = self.translation * viewport.width();
-        let x = if self.translation > 0.0 { x.round() } else { x };
+        let x = if self.translation > 0.0 {
+            (x * ui.pixels_per_point()).round() / ui.pixels_per_point()
+        } else {
+            x
+        };
         let rect = viewport.translate(vec2(x, 0.0));
-        let mut page = ui.new_child(UiBuilder::new().id_salt(self.id).max_rect(rect));
+        let mut builder = UiBuilder::new().id_salt(self.id).max_rect(rect);
+        if !self.interactive && super::paint_enabled(ui) {
+            builder =
+                builder.ui_stack_info(egui::UiStackInfo::default().with_tag(super::PAINT_ENABLED));
+        }
+        let mut page = ui.new_child(builder);
         page.set_clip_rect(ui.clip_rect().intersect(viewport).intersect(rect));
         if !self.interactive {
             page.disable();
@@ -107,8 +120,12 @@ pub struct NavDisplay<K> {
     serial: u64,
     entries: Vec<Entry<K>>,
     live: usize,
+    lifecycle: super::NavLifecycle,
     driver: NavDriver,
     swipe: Option<Swipe>,
+    touch_delta_y: f32,
+    /// Select the sample's 450 ms motion instead of the default navigation spring.
+    pub cross_activity: bool,
     /// Disable pointer-driven back without disabling keyboard or platform back.
     pub swipe_enabled: bool,
 }
@@ -120,14 +137,39 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             serial: 0,
             entries: vec![],
             live: 0,
+            lifecycle: super::NavLifecycle::default(),
             driver: NavDriver::new(0),
             swipe: None,
+            touch_delta_y: 0.,
+            cross_activity: false,
             swipe_enabled: true,
         }
     }
 
+    /// Per-frame card motion with vertical finger travel held through release.
+    pub fn cross_activity_sample(
+        &self,
+        ctx: &Context,
+        viewport: Rect,
+    ) -> super::CrossActivitySample {
+        let mut sample = self.driver.cross_activity_sample(
+            viewport.size(),
+            ctx.pixels_per_point(),
+            ctx.input(|i| i.time),
+        );
+        if let Some(gesture) = &mut sample.gesture {
+            gesture.touch_delta_y = self.touch_delta_y;
+        }
+        sample
+    }
+
     pub fn driver(&self) -> &NavDriver {
         &self.driver
+    }
+
+    /// Lifecycle ceiling of a live or exiting instance. Duplicate keys have independent IDs.
+    pub fn lifecycle(&self, id: Id) -> Option<super::NavEntryLifecycle> {
+        self.lifecycle.state(id)
     }
 
     /// Stable state key of a live destination, even for duplicate route values.
@@ -161,10 +203,42 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                 opacity: 1.0 - 0.1 * covered,
                 scrim: if index > first { 0.5 * (1.0 + d) } else { 0.0 },
                 interactive: index + 1 == self.live && !dragging,
-                resumed: !removing && !dragging && (-0.5..0.5).contains(&d),
+                resumed: super::nav_max_lifecycle_for(d, removing, dragging).resumed(),
                 removing,
             })
         })
+    }
+
+    // NavPresentation revives a still-present content key. K can stand in for
+    // that key only when unique, since Rust also permits repeated routes.
+    fn revive(&mut self, key: &K) -> bool {
+        let index = self.live;
+        let Some(slot) = self.entries.get(index) else {
+            return false;
+        };
+        // An ordinary push can reclaim its own slot. A source tap can also
+        // reopen the topmost exiting entry after a multi-pop, at a lower slot.
+        let old = if slot.key == *key {
+            index
+        } else {
+            self.entries.len() - 1
+        };
+        if self.entries[old].key != *key
+            || self
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(i, e)| i != old && e.key == *key)
+        {
+            return false;
+        }
+        if old != index {
+            // Keep intermediate leaving entries at their original indices.
+            let replaced = self.entries.swap_remove(index);
+            self.lifecycle.remove(replaced.id);
+        }
+        self.entries[index].key = key.clone();
+        true
     }
 
     fn reconcile(&mut self, stack: &[K], now: f64) {
@@ -180,7 +254,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
         let first = self.live == 0;
         self.swipe = None;
-        if common < stack.len() {
+        let revived =
+            common == self.live && stack.len() == common + 1 && self.revive(&stack[common]);
+        if common < stack.len() && !revived {
             // A new entry supersedes only the occupant of its own index.
             // In [A, B, C] -> [A, D], C still has to slide away above D.
             let end = stack.len().min(self.entries.len());
@@ -191,7 +267,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     id: self.id.with(self.serial),
                 }
             });
-            self.entries.splice(common..end, incoming);
+            for replaced in self.entries.splice(common..end, incoming) {
+                self.lifecycle.remove(replaced.id);
+            }
         }
         self.live = stack.len();
         let index = self.live.saturating_sub(1);
@@ -212,6 +290,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             return false;
         }
         self.swipe = None;
+        self.touch_delta_y = 0.;
         true
     }
 
@@ -317,6 +396,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                                 continue;
                             }
                         }
+                        self.touch_delta_y = delta.y;
                         self.driver.predict_back((delta.x - SLOP) / swipe.extent);
                     }
                     Event::PointerButton {
@@ -329,6 +409,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                             continue;
                         };
                         let velocity = swipe.sample(now, pos.x);
+                        self.touch_delta_y = pos.y - swipe.origin.y;
                         self.driver
                             .predict_back((pos.x - swipe.origin.x - SLOP) / swipe.extent);
                         let commit = nav_back_commit_decision(self.driver.progress(), velocity);
@@ -350,6 +431,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Set input to false for a covered display or if a nested stack owns back.
     pub fn update(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, input: bool) {
         let now = ctx.input(|i| i.time);
+        self.driver.set_cross_activity(self.cross_activity);
         self.driver.advance(now);
         self.reconcile(&nav.back_stack, now);
         let enabled = input
@@ -388,7 +470,15 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         } else {
             self.live.max(self.driver.depth().ceil() as usize + 1)
         };
-        self.entries.truncate(presented);
+        for removed in self.entries.drain(presented.min(self.entries.len())..) {
+            self.lifecycle.remove(removed.id);
+        }
+        let depth = self.driver.depth();
+        let dragging = self.driver.gesture_dragging();
+        for (index, entry) in self.entries.iter().enumerate() {
+            self.lifecycle
+                .update(entry.id, depth - index as f32, index >= self.live, dragging);
+        }
         if !matches!(self.driver.phase(), NavPhase::Idle | NavPhase::Gesture) {
             ctx.request_repaint();
         }

@@ -1,0 +1,316 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from NavigationExpansionSection.kt (Apache-2.0).
+
+use egui::{
+    Color32, CursorIcon, Frame, Margin, Mesh, PointerButton, Pos2, Rect, Response, Sense, Shape,
+    Stroke, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+};
+use miuix::{
+    ArrowPreference, Colors, SmallTitle, Text,
+    nav::{NavSourceShape, NavTransitionSource},
+};
+
+const ROUNDED: NavSourceShape = NavSourceShape::Corners([16.; 4]);
+
+fn star() -> NavSourceShape {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let points = (0..10)
+        .map(|i| {
+            let (sin, cos) = (-FRAC_PI_2 + f64::from(i) * PI / 5.).sin_cos();
+            let r = if i % 2 == 0 { 0.5 } else { 0.25 };
+            pos2(0.5 + r * cos as f32, 0.5 + r * sin as f32)
+        })
+        .collect();
+    NavSourceShape::Polygon(points)
+}
+
+/// The full-width preference and the three sources below it are one list
+/// item. Finish the row even on a click so the scroll range stays unchanged.
+pub(super) fn section(ui: &mut Ui, squircle: bool) -> Option<NavTransitionSource> {
+    ui.push_id("nav_expansion", |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let colors = Colors::of(ui);
+        let color = colors.surface_container;
+        ui.add(SmallTitle::new("Component expansion"));
+        let mut selected = Frame::NONE
+            .inner_margin(Margin::symmetric(12, 0))
+            .show(ui, |ui| {
+                let (response, source) = NavTransitionSource::capture(ui, ROUNDED, color, |ui| {
+                    let background = ui.painter().add(Shape::Noop);
+                    let response = ui.add(
+                        ArrowPreference::new("Push another Navigation page")
+                            .summary("Component expansion"),
+                    );
+                    ui.painter().set(
+                        background,
+                        Shape::convex_polygon(
+                            ROUNDED.outline(response.rect, squircle),
+                            color,
+                            Stroke::NONE,
+                        ),
+                    );
+                    response
+                });
+                clicked(ui, &response, &ROUNDED.outline(response.rect, squircle)).then_some(source)
+            })
+            .inner;
+        ui.add_space(12.);
+        let width = ui.available_width().min(360.);
+        let side = ((width - 48.) / 3.).max(0.);
+        let (row, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
+        if side > 0. {
+            for (key, shape) in [(3, ROUNDED), (4, NavSourceShape::Circle), (5, star())] {
+                let x = 12. + (key - 3) as f32 * (side + 12.);
+                let rect = Rect::from_min_size(row.min + vec2(x, 0.), Vec2::splat(side));
+                let outline = shape.outline(rect, squircle);
+                let concave = matches!(shape, NavSourceShape::Polygon(_));
+                let (response, source) = NavTransitionSource::capture(ui, shape, color, |ui| {
+                    let id = ui.id().with(("expansion", key));
+                    let response = ui.interact(rect, id, Sense::click());
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, response.enabled(), "Title")
+                    });
+                    if ui.is_rect_visible(rect) {
+                        paint_card(ui, &response, &outline, concave);
+                    }
+                    response
+                });
+                if clicked(ui, &response, &outline) {
+                    selected = Some(source);
+                }
+            }
+        }
+        ui.add_space(12.);
+        // At zero progress the source is the only visible copy. The host
+        // hides the live source once the expanding surface takes over.
+        selected
+    })
+    .inner
+}
+
+fn contains(points: &[Pos2], pos: Pos2) -> bool {
+    let mut inside = false;
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        if (a.y > pos.y) != (b.y > pos.y) && pos.x < a.x + (b.x - a.x) * (pos.y - a.y) / (b.y - a.y)
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+// egui tests the bounding box. A press starting in a transparent notch must
+// not activate a card even if it ends a couple of points inside its shape.
+fn clicked(ui: &Ui, response: &Response, outline: &[Pos2]) -> bool {
+    if !response.clicked() && !response.is_pointer_button_down_on() {
+        return false;
+    }
+    let id = response.id.with("inside_source");
+    let pressed = ui.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                ..
+            } => Some(*pos),
+            _ => None,
+        })
+    });
+    if let Some(pos) = pressed {
+        let local = ui
+            .ctx()
+            .layer_transform_from_global(ui.layer_id())
+            .unwrap_or_default()
+            * pos;
+        ui.data_mut(|d| d.insert_temp(id, contains(outline, local)));
+    }
+    response.clicked()
+        && (!response.clicked_by(PointerButton::Primary)
+            || (response
+                .interact_pointer_pos()
+                .is_some_and(|p| contains(outline, p))
+                && ui.data(|d| d.get_temp::<bool>(id).unwrap_or(true))))
+}
+
+fn paint_card(ui: &Ui, response: &Response, outline: &[Pos2], concave: bool) {
+    let rect = response.rect;
+    let colors = Colors::of(ui);
+    let ink = colors.on_surface_container;
+    let hover = response.hover_pos().is_some_and(|p| contains(outline, p));
+    if hover {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let target = if hover && response.is_pointer_button_down_on() {
+        0.14
+    } else if hover || response.has_focus() {
+        0.08
+    } else {
+        0.
+    };
+    let tint = if ui.visuals().dark_mode {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    let alpha = miuix::motion::spring(ui, response.id.with("surface"), target);
+    let fill = colors
+        .surface_container
+        .lerp_to_gamma(tint, alpha.clamp(0., 1.));
+    if concave {
+        ui.painter()
+            .add(star_mesh(rect, outline, fill, ui.pixels_per_point()));
+    } else {
+        ui.painter()
+            .add(Shape::convex_polygon(outline.to_vec(), fill, Stroke::NONE));
+    }
+    let clip = if concave {
+        Rect::from_center_size(rect.center(), rect.size() * vec2(0.42, 0.25))
+    } else {
+        rect
+    };
+    let text = Text::new("Title")
+        .color(ink)
+        .max_lines(1)
+        .layout(ui, clip.size());
+    ui.painter_at(clip).galley(
+        rect.center() - text.size * 0.5 + text.offset,
+        text.galley,
+        ink,
+    );
+}
+
+// Store an ordinary mesh in the captured source. Convex fills bridge the
+// five notches, and a GPU callback would tie the snapshot to its first frame.
+fn star_mesh(rect: Rect, points: &[Pos2], color: Color32, density: f32) -> Mesh {
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(rect.center(), color);
+    let feather = (0.5 / density).min(rect.width() * 0.04);
+    let count = points.len();
+    for (i, &point) in points.iter().enumerate() {
+        let next = (i + 1) % count;
+        let a = (point - points[(i + count - 1) % count])
+            .normalized()
+            .rot90();
+        let b = (points[next] - point).normalized().rot90();
+        let offset = (a + b) * (feather / (1. + a.dot(b)).max(0.25));
+        mesh.colored_vertex(point - offset, color);
+        mesh.colored_vertex(point + offset, Color32::TRANSPARENT);
+        let j = (2 * i + 1) as u32;
+        let k = (2 * next + 1) as u32;
+        mesh.add_triangle(0, j, k);
+        mesh.add_triangle(j, j + 1, k);
+        mesh.add_triangle(k, j + 1, k + 1);
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CentralPanel, Context, Event, FullOutput, Modifiers, RawInput};
+
+    fn frame(ctx: &Context, events: Vec<Event>) -> (Option<NavTransitionSource>, FullOutput) {
+        let mut selected = None;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 360.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    selected = section(ui, true);
+                });
+            },
+        );
+        (selected, output)
+    }
+
+    fn click(ctx: &Context, down: Pos2, up: Pos2) -> (Option<NavTransitionSource>, FullOutput) {
+        let events = |pos, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        assert!(frame(ctx, events(down, true)).0.is_none());
+        frame(ctx, events(up, false))
+    }
+
+    fn titles(output: &FullOutput) -> usize {
+        output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Text(text) if text.galley.text() == "Title"))
+            .count()
+    }
+
+    #[test]
+    fn each_source_has_a_distinct_anchor_and_remains_visible_on_click() {
+        let ctx = Context::default();
+        let mut anchors = std::collections::HashSet::new();
+        // The preference uses all 420 points. Only the row has a 360-point cap.
+        for pos in [
+            pos2(392., 71.),
+            pos2(64., 173.),
+            pos2(180., 173.),
+            pos2(296., 173.),
+        ] {
+            assert_eq!(titles(&frame(&ctx, vec![]).1), 3);
+            let (selected, output) = click(&ctx, pos, pos);
+            assert!(anchors.insert(selected.expect("missing expansion source").anchor));
+            assert_eq!(titles(&output), 3);
+            assert!(output.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Push another Navigation page")
+            }));
+        }
+        let pos = pos2(296., 173.);
+        assert!(anchors.contains(&click(&ctx, pos, pos).0.unwrap().anchor));
+    }
+
+    #[test]
+    fn rounded_corners_gaps_and_the_star_notch_are_not_clickable() {
+        let ctx = Context::default();
+        frame(&ctx, vec![]);
+        for point in [
+            pos2(13., 122.),
+            pos2(122., 173.),
+            pos2(132., 125.),
+            pos2(296., 208.),
+        ] {
+            let (selected, output) = click(&ctx, point, point);
+            assert!(selected.is_none(), "transparent at {point:?}");
+            assert_eq!(titles(&output), 3);
+        }
+        // The lower notch starts 26 points below the center.
+        let outside = pos2(296., 201.);
+        let inside = pos2(296., 198.);
+        assert!(click(&ctx, outside, inside).0.is_none());
+        assert!(click(&ctx, inside, outside).0.is_none());
+        assert!(click(&ctx, inside, inside).0.is_some());
+    }
+
+    #[test]
+    fn star_uses_a_regular_mesh_with_transparent_physical_pixel_edges() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(104.));
+        let points = star().outline(rect, true);
+        assert_eq!(points.len(), 10);
+        for density in [1., 1.5, 2.] {
+            let mesh = star_mesh(rect, &points, Color32::WHITE, density);
+            assert!(mesh.is_valid());
+            assert_eq!(mesh.indices.len(), 90);
+            let edge = (points[1] - points[0]).normalized().rot90();
+            let (inner, outer) = (mesh.vertices[1], mesh.vertices[2]);
+            assert_eq!(outer.color.a(), 0);
+            assert_eq!(inner.color.a(), 255);
+            assert!(((outer.pos - inner.pos).dot(edge) * density - 1.).abs() < 0.001);
+        }
+    }
+}

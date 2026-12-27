@@ -124,7 +124,7 @@ impl<'a> Button<'a> {
 impl Widget for Button<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let p = Palette::of(ui);
-        let (bg, fg) = match (ui.is_enabled(), self.primary) {
+        let (bg, fg) = match (crate::nav::paint_enabled(ui), self.primary) {
             (false, true) => (p.disabled_primary, p.disabled_on_primary_button),
             (false, false) => (
                 p.disabled_secondary_variant,
@@ -399,14 +399,16 @@ impl<'a> Preference<'a> {
             Sense::hover()
         };
         let (title_color, summary_color) = match Colors::installed(ui) {
-            Some(c) if ui.is_enabled() => (c.on_background, c.on_surface_variant_summary),
+            Some(c) if crate::nav::paint_enabled(ui) => {
+                (c.on_background, c.on_surface_variant_summary)
+            }
             Some(c) => (
                 c.disabled_on_secondary_variant,
                 c.disabled_on_secondary_variant,
             ),
             None => {
                 let p = Palette::of(ui);
-                if ui.is_enabled() {
+                if crate::nav::paint_enabled(ui) {
                     (p.on_surface, p.foreground_variant)
                 } else {
                     (p.disabled_text, p.disabled_text)

@@ -51,6 +51,9 @@ impl Demo {
             expand_by_default: None,
         }
     }
+    pub(crate) fn transition_style(&mut self, style: usize) {
+        self.settings.transition_style = style;
+    }
     pub fn navigation(&mut self, kind: &str, badges: bool) -> Result<(), &'static str> {
         let s = &mut self.settings;
         (s.floating, s.glass) = match kind {
@@ -69,10 +72,26 @@ impl Demo {
         let controller = s.controller(s.dark);
         let colors = controller.resolve(ctx);
         let p = colors.apply(ctx);
-        self.routes.swipe_back = s.swipe_back;
-        if self.routes.show(ctx, p) {
-            return;
-        }
+        let mut routes = std::mem::take(&mut self.routes);
+        routes.swipe_back = s.swipe_back;
+        routes.style = s.transition_style;
+        routes.corner_clip = s.corner_clip;
+        routes.block_input = s.block_input;
+        routes.dim = s.dim;
+        routes.squircle = s.squircle;
+        routes.present(ctx, p, |routes| self.shell(ctx, routes, colors, p));
+        self.routes = routes;
+    }
+
+    fn shell(
+        &mut self,
+        ctx: &Context,
+        routes: &mut crate::routes::Routes,
+        colors: miuix::Colors,
+        p: miuix::Palette,
+    ) {
+        let s = &mut self.settings;
+        let controller = s.controller(s.dark);
         if ctx.input(|i| i.key_pressed(Key::Escape)) && s.sub != 0 {
             s.sub = 0;
         }
@@ -213,7 +232,7 @@ impl Demo {
                                 ui.add_space(inset + 12.);
                             }
                             let message = match page {
-                                0 => self.home.show(ui, &mut self.routes),
+                                0 => self.home.show(ui, routes),
                                 1..=3 => self.catalog.show(ui, page),
                                 _ => s.show(ui),
                             };
@@ -408,7 +427,7 @@ impl Demo {
                     }
                     let response = layer.add(rail);
                     if selected >= 5 {
-                        self.routes
+                        routes
                             .open(if selected == 5 {
                                 "Preferences"
                             } else {

@@ -19,15 +19,17 @@ pub(super) const BAR: TextureId = TextureId::User(u64::MAX - 6);
 pub(super) const NAV: TextureId = TextureId::User(u64::MAX - 7);
 
 /// Draw-list boundaries, consumed before issuing any egui render commands.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Boundary {
     BeforeScrim,
     Bar { radius: f32 },
+    NavStart,
+    NavEnd(std::sync::Arc<egui::Mesh>),
 }
 
 fn boundary(job: &ClippedPrimitive) -> Option<Boundary> {
     if let Primitive::Callback(cb) = &job.primitive {
-        cb.callback.downcast_ref::<Boundary>().copied()
+        cb.callback.downcast_ref::<Boundary>().cloned()
     } else {
         None
     }
@@ -126,6 +128,9 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
 pub(super) struct Capture {
     pub index: usize,
     pub isolated_from: Option<usize>,
+    // Native navigation masks draw straight into this full-resolution target.
+    // No Gaussian passes, texture downsampling, or framebuffer copy.
+    pub direct: Option<TextureView>,
     layer: Option<(usize, u32)>,
 }
 
@@ -148,6 +153,8 @@ pub(super) struct Targets {
     source: TextureView,
     scratch: Option<TextureView>,
     layers: Vec<Layer>,
+    groups: Vec<(TextureView, TextureId)>,
+    format: TextureFormat,
     size: [u32; 2],
     density: f32,
     material: GlassMaterial,
@@ -197,6 +204,9 @@ impl Blur {
             for layer in targets.layers {
                 renderer.free_texture(&layer.id);
             }
+            for (_, id) in targets.groups {
+                renderer.free_texture(&id);
+            }
         }
     }
 
@@ -210,42 +220,29 @@ impl Blur {
     ) -> &Targets {
         let size = screen.size_in_pixels;
         let density = screen.pixels_per_point;
-        if self
-            .targets
-            .as_ref()
-            .is_some_and(|t| t.size != size || t.density != density || t.material != material)
-        {
+        if self.targets.as_ref().is_some_and(|t| {
+            t.size != size || t.density != density || t.material != material || t.format != format
+        }) {
             self.release(renderer);
         }
         self.targets.get_or_insert_with(|| {
-            let texture = |label, [width, height]: [u32; 2], format: TextureFormat| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[format.remove_srgb_suffix()],
-                })
-            };
-            let scene = texture("Pre-glass scene", size, format);
+            let scene = target_texture(device, "Pre-glass scene", size, format);
             // egui expects gamma-encoded bytes, even on an sRGB swapchain.
             let source = scene.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(format.remove_srgb_suffix()),
                 ..Default::default()
             });
             let reduced = size.map(|n| n.div_ceil(2));
-            let intermediate = texture("Horizontal blur", reduced, TextureFormat::Rgba8Unorm)
-                .create_view(&Default::default());
-            let glass = texture("Glass material", reduced, TextureFormat::Rgba8Unorm)
-                .create_view(&Default::default());
+            let intermediate = target_texture(
+                device,
+                "Horizontal blur",
+                reduced,
+                TextureFormat::Rgba8Unorm,
+            )
+            .create_view(&Default::default());
+            let glass =
+                target_texture(device, "Glass material", reduced, TextureFormat::Rgba8Unorm)
+                    .create_view(&Default::default());
             let bind = |view: &TextureView, axis: usize| {
                 let step = 1.0 / reduced[axis] as f32;
                 let sigma = material.sigma() * density / (size[axis] as f32 * step);
@@ -269,6 +266,8 @@ impl Blur {
                 source,
                 scratch: None,
                 layers: Vec::new(),
+                groups: Vec::new(),
+                format,
                 size,
                 density,
                 material,
@@ -291,24 +290,76 @@ impl Blur {
     ) -> Vec<Capture> {
         separate_regions(jobs);
         let t = self.targets.as_mut().expect("prepared blur targets");
-        let (overlay_dark, overlay_preset) = overlay.uniforms();
         let mut captures = Vec::new();
         let mut glass = false;
         let mut count = 0;
         let mut page_end = None;
         let mut before_scrim = None;
         let mut bar = None;
+        let mut navigation = Vec::new();
+        let mut groups = 0;
         let mut cursor = 0;
         while cursor < jobs.len() {
             let index = cursor;
             if let Some(marker) = boundary(&jobs[index]) {
-                jobs.remove(index);
+                let clip_rect = jobs.remove(index).clip_rect;
                 match marker {
                     // Both levels in GlassDialogDemo.kt share pageBackdrop.
                     // Keep the first boundary for nested dialogs, but leave
                     // unrelated popup captures at their own draw positions.
                     Boundary::BeforeScrim => before_scrim = Some(*page_end.get_or_insert(index)),
                     Boundary::Bar { radius } => bar = Some((index, radius)),
+                    Boundary::NavStart => {
+                        navigation.push((index, page_end.take(), before_scrim.take()));
+                    }
+                    Boundary::NavEnd(mesh) => {
+                        let Some((start, parent_end, parent_scrim)) = navigation.pop() else {
+                            continue;
+                        };
+                        page_end = parent_end;
+                        before_scrim = parent_scrim;
+                        if start == index {
+                            continue;
+                        }
+                        if groups == t.groups.len() {
+                            let target =
+                                target_texture(device, "Navigation group", t.size, t.format);
+                            // Match the swapchain on write; egui always samples gamma bytes.
+                            let sampled = target.create_view(&wgpu::TextureViewDescriptor {
+                                format: Some(t.format.remove_srgb_suffix()),
+                                ..Default::default()
+                            });
+                            let id = renderer.register_native_texture(
+                                device,
+                                &sampled,
+                                wgpu::FilterMode::Nearest,
+                            );
+                            t.groups.push((target.create_view(&Default::default()), id));
+                        }
+                        let (view, id) = &t.groups[groups];
+                        let mut mesh = std::sync::Arc::unwrap_or_clone(mesh);
+                        mesh.texture_id = *id;
+                        let scale =
+                            egui::vec2(t.density / t.size[0] as f32, t.density / t.size[1] as f32);
+                        for vertex in &mut mesh.vertices {
+                            vertex.uv = (vertex.pos.to_vec2() * scale).to_pos2();
+                        }
+                        jobs.insert(
+                            index,
+                            ClippedPrimitive {
+                                clip_rect,
+                                primitive: Primitive::Mesh(mesh),
+                            },
+                        );
+                        captures.push(Capture {
+                            index,
+                            isolated_from: Some(start),
+                            direct: Some(view.clone()),
+                            layer: None,
+                        });
+                        groups += 1;
+                        cursor += 1;
+                    }
                 }
                 continue;
             }
@@ -317,11 +368,18 @@ impl Blur {
             let Primitive::Mesh(mesh) = &mut job.primitive else {
                 continue;
             };
+            // A moving page has its own inline backdrop. The global shared
+            // capture may belong to a different page or an earlier group.
+            let inline = mesh.texture_id == BACKDROP && !navigation.is_empty();
+            let material = if inline { t.material } else { overlay };
+            let (overlay_dark, overlay_preset) = material.uniforms();
             let mode = match mesh.texture_id {
+                BACKDROP if inline => 5.0 + f32::from(overlay_dark),
                 BACKDROP if !glass => {
                     captures.push(Capture {
                         index,
                         isolated_from: None,
+                        direct: None,
                         layer: None,
                     });
                     glass = true;
@@ -358,8 +416,8 @@ impl Blur {
             };
             let sigma = if let Some((_, radius)) = isolated {
                 radius * RADIUS_TO_SIGMA
-            } else if popup {
-                overlay.sigma()
+            } else if popup || inline {
+                material.sigma()
             } else {
                 config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
             } * t.density;
@@ -423,7 +481,7 @@ impl Blur {
                     region.top(),
                     region.right(),
                     region.bottom(),
-                    if popup {
+                    if popup || inline {
                         overlay_preset
                     } else {
                         config.direction.min(3) as f32
@@ -446,12 +504,16 @@ impl Blur {
             captures.push(Capture {
                 index: source_end,
                 isolated_from: isolated.map(|(start, _)| start),
+                direct: None,
                 layer: Some((count, padding)),
             });
             count += 1;
         }
         for layer in t.layers.drain(count..) {
             renderer.free_texture(&layer.id);
+        }
+        for (_, id) in t.groups.drain(groups..) {
+            renderer.free_texture(&id);
         }
         if count == 0 {
             t.scratch = None;
@@ -579,21 +641,28 @@ fn bind_pass(
     })
 }
 
-fn blur_image(device: &wgpu::Device, label: &str, [width, height]: [u32; 2]) -> TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        })
-        .create_view(&Default::default())
+fn target_texture(
+    device: &wgpu::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+    format: TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[format.remove_srgb_suffix()],
+    })
+}
+
+fn blur_image(device: &wgpu::Device, label: &str, size: [u32; 2]) -> TextureView {
+    target_texture(device, label, size, TextureFormat::Rgba8Unorm).create_view(&Default::default())
 }

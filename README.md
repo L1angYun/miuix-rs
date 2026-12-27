@@ -38,6 +38,9 @@ cargo run --release --locked -p miuix-desktop
 | `--snapshot home.png --readme` | 以 README 截图尺寸输出首页，不模拟 Android 系统栏 |
 | `--snapshot wide.png --wide` | 宽屏布局 |
 | `--bar=docked`、`--bar=original`、`--bar=glass` | 窄屏下使用贴底、原版悬浮、玻璃悬浮导航，可加 `--badges` 显示徽标 |
+| `--route="Navigation test"` | 直接体验连续推入、组件展开、手势返回和长文本布局 |
+| `--transition-snapshots transitions` | 用指针点击和 Escape 返回，保存浅、深色下 32 张导航过程截图 |
+| `--viewport=720x1563@1.75` | 指定 `--snapshot` 或 `--snapshots` 的物理像素尺寸与缩放倍数 |
 | `--snapshots captures` | 输出七个页面的深浅色冷启动截图 |
 | `--snapshots switched --switch-theme` | 保留页面，切换系统主题后截图。可用[离线对比工具](docs/PORTING.md#复现)同时查看两套结果 |
 

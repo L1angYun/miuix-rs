@@ -295,7 +295,7 @@ impl Widget for BreadcrumbBar<'_> {
             if !current {
                 let c = pos2(x + gap * 0.5, rect.center().y);
                 let d = 3.5_f32.min(gap * 0.3).min(height * 0.25);
-                let color = if ui.is_enabled() {
+                let color = if crate::nav::paint_enabled(ui) {
                     p.foreground_variant
                 } else {
                     p.disabled_text

@@ -325,7 +325,7 @@ impl Widget for RadioButtonPreference<'_> {
 // first to preserve its size even when a value string is very long.
 fn end_actions(ui: &mut Ui, value: Option<&str>, arrow: bool) {
     let p = Palette::of(ui);
-    let tint = if !ui.is_enabled() {
+    let tint = if !crate::nav::paint_enabled(ui) {
         p.disabled_on_secondary_variant
     } else if p.dark {
         Color32::from_white_alpha(102)

@@ -25,6 +25,158 @@ pub fn dialog_capture(ui: &egui::Ui) {
         .add(marker(ui.ctx().screen_rect(), blur::Boundary::BeforeScrim));
 }
 
+/// Composite the shapes since `slot` at native resolution. The page and
+/// its contents can have independent masks. End an inner group first.
+/// The ordered outline uses absolute, logical coordinates in the painter.
+pub fn nav_filter(
+    painter: &egui::Painter,
+    slot: egui::layers::ShapeIdx,
+    outline: &[egui::Pos2],
+    opacity: f32,
+) {
+    let clip = painter.clip_rect().intersect(painter.ctx().screen_rect());
+    let mesh = navigation_mesh(outline, opacity, painter.pixels_per_point());
+    if !clip.is_positive()
+        || !painter.is_visible()
+        || mesh.is_empty()
+        || !mesh.calc_bounds().intersects(clip)
+    {
+        clear_group(painter, slot);
+        return;
+    }
+    // Both callbacks use the same clip. A callback at the end prevents egui
+    // from batching the masks of two groups that end at the same position.
+    let layer = painter
+        .ctx()
+        .layer_painter(painter.layer_id())
+        .with_clip_rect(clip);
+    layer.set(slot, marker(clip, blur::Boundary::NavStart));
+    layer.add(marker(
+        clip,
+        blur::Boundary::NavEnd(std::sync::Arc::new(mesh)),
+    ));
+}
+
+fn clear_group(painter: &egui::Painter, slot: egui::layers::ShapeIdx) {
+    painter.ctx().graphics_mut(|graphics| {
+        let list = graphics.entry(painter.layer_id());
+        for i in slot.0..list.next_idx().0 {
+            list.reset_shape(egui::layers::ShapeIdx(i));
+        }
+    });
+}
+
+/// Find a point visible from every edge. The common symmetric outline only
+/// needs the bounds center. For asymmetric stars, clip the bounding rectangle
+/// against each edge's interior half-plane and take a point in that kernel.
+fn fan_center(points: &[egui::Pos2], bounds: egui::Rect) -> Option<egui::Pos2> {
+    let edges = points
+        .iter()
+        .copied()
+        .zip(points.iter().copied().cycle().skip(1));
+    let center = bounds.center();
+    if edges
+        .clone()
+        .all(|(a, b)| (center - a).dot((b - a).rot90()) <= 0.)
+    {
+        return Some(center);
+    }
+    let mut kernel = vec![
+        bounds.left_top(),
+        bounds.right_top(),
+        bounds.right_bottom(),
+        bounds.left_bottom(),
+    ];
+    let mut next = Vec::new();
+    for (a, b) in edges {
+        let n = (b - a).rot90();
+        let mut prev = *kernel.last()?;
+        let mut d = (prev - a).dot(n);
+        for &p in &kernel {
+            let distance = (p - a).dot(n);
+            if (d <= 0.) != (distance <= 0.) {
+                next.push(prev + (p - prev) * (d / (d - distance)));
+            }
+            if distance <= 0. {
+                next.push(p);
+            }
+            prev = p;
+            d = distance;
+        }
+        std::mem::swap(&mut kernel, &mut next);
+        next.clear();
+    }
+    (!kernel.is_empty()).then(|| {
+        let sum = kernel
+            .iter()
+            .fold(egui::Vec2::ZERO, |sum, p| sum + p.to_vec2());
+        (sum / kernel.len() as f32).to_pos2()
+    })
+}
+
+fn navigation_mesh(outline: &[egui::Pos2], opacity: f32, density: f32) -> egui::Mesh {
+    use egui::{Color32, Mesh, Pos2, epaint::Vertex};
+    let color = Color32::WHITE.gamma_multiply(opacity.clamp(0., 1.));
+    if !opacity.is_finite() || color.a() == 0 || outline.iter().any(|p| !p.is_finite()) {
+        return Mesh::default();
+    }
+    let mut points = outline.to_vec();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let n = points.len();
+    if n < 3 {
+        return Mesh::default();
+    }
+    let bounds = egui::Rect::from_points(&points);
+    let area = (0..n)
+        .map(|i| {
+            let a = points[i] - bounds.center();
+            let b = points[(i + 1) % n] - bounds.center();
+            a.dot(b.rot90())
+        })
+        .sum::<f32>();
+    if !area.is_finite() || area == 0. {
+        return Mesh::default();
+    }
+    if area < 0. {
+        points.reverse();
+    }
+    let Some(center) = fan_center(&points, bounds) else {
+        return Mesh::default();
+    };
+    let mut mesh = Mesh::default();
+    // Texture coordinates are resolved against the actual render target
+    // dimensions in prepare, including non-integral viewport scales.
+    let vertex = |pos, color| Vertex {
+        pos,
+        uv: Pos2::ZERO,
+        color,
+    };
+    mesh.reserve_vertices(2 * n + 1);
+    mesh.reserve_triangles(3 * n);
+    mesh.vertices.push(vertex(center, color));
+    let feather = (0.5 / density).min(bounds.size().min_elem() * 0.25);
+    for i in 0..n {
+        let p = points[i];
+        let next = (i + 1) % n;
+        let a = (p - points[(i + n - 1) % n]).normalized().rot90();
+        let b = (points[next] - p).normalized().rot90();
+        // Miter the one-physical-pixel feather. Limit sharp tips so a
+        // vanishing notch cannot produce a long spike across the scene.
+        let offset = (a + b) * (feather / (1. + a.dot(b)).max(0.25));
+        mesh.vertices.push(vertex(p - offset, color));
+        mesh.vertices.push(vertex(p + offset, Color32::TRANSPARENT));
+        let j = (2 * i + 1) as u32;
+        let k = (2 * next + 1) as u32;
+        mesh.add_triangle(0, j, k);
+        mesh.add_triangle(j, j + 1, k);
+        mesh.add_triangle(k, j + 1, k + 1);
+    }
+    mesh
+}
+
 /// Render just this bar into a transparent layer. The surrounding page must
 /// remain sharp through the transparent corners and beyond the moving shadow.
 pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, opacity: f32) {
@@ -72,12 +224,7 @@ fn isolated_filter(
     if opacity <= 0. {
         // A transparent image can be culled before the renderer encounters
         // the end marker. Remove this group directly at the hidden endpoint.
-        painter.ctx().graphics_mut(|graphics| {
-            let list = graphics.entry(painter.layer_id());
-            for i in slot.0..list.next_idx().0 {
-                list.reset_shape(egui::layers::ShapeIdx(i));
-            }
-        });
+        clear_group(painter, slot);
         return;
     }
     let screen = painter.ctx().screen_rect();
@@ -304,7 +451,7 @@ impl Gpu {
                     draw(
                         &mut encoder,
                         &self.renderer,
-                        &scene,
+                        capture.direct.as_ref().unwrap_or(&scene),
                         &jobs[..capture.index],
                         wgpu::Color::TRANSPARENT,
                     );
@@ -324,7 +471,9 @@ impl Gpu {
                         wgpu::Color::WHITE,
                     );
                 }
-                blur.apply(&mut encoder, &mut jobs, capture);
+                if capture.direct.is_none() {
+                    blur.apply(&mut encoder, &mut jobs, capture);
+                }
             }
         }
         let view = texture.create_view(&Default::default());
@@ -435,6 +584,191 @@ impl Gpu {
 mod tests {
     use super::*;
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    fn navigation_fan_handles_asymmetric_notches_and_both_windings() {
+        let mut outline = [
+            pos2(0., 0.),
+            pos2(12., 0.),
+            pos2(20., 26.),
+            pos2(28., 0.),
+            pos2(40., 0.),
+            pos2(40., 40.),
+            pos2(0., 40.),
+            pos2(0., 0.),
+        ];
+        for _ in 0..2 {
+            let mesh = navigation_mesh(&outline, 1., 1.);
+            assert!(mesh.is_valid());
+            // The bounds center is outside this notch.
+            assert!(mesh.vertices[0].pos.y > 26.);
+            assert_eq!(mesh.vertices.len(), 15);
+            assert_eq!(mesh.indices.len(), 63);
+            outline.reverse();
+        }
+        assert!(navigation_mesh(&outline, 0., 1.).is_empty());
+        assert!(navigation_mesh(&outline[..2], 1., 1.).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn navigation_groups_keep_native_pixels_and_clip_concave_edges_at_each_dpi() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        for density in [1., 1.25, 2.] {
+            let ctx = egui::Context::default();
+            let at = |x, y| pos2(x, y) / density;
+            let screen = Rect::from_min_max(Pos2::ZERO, at(257., 161.));
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let output = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(screen, 0., Color32::BLACK);
+                let outer = p.add(egui::Shape::Noop);
+                p.rect_filled(screen, 0., Color32::RED);
+                let mut stripes = Mesh::default();
+                for x in 48..96 {
+                    let x = x as f32;
+                    let rect = Rect::from_min_max(at(x, 68.), at(x + 1., 100.));
+                    stripes.add_colored_rect(
+                        rect,
+                        if x as i32 % 2 == 0 {
+                            Color32::WHITE
+                        } else {
+                            Color32::BLACK
+                        },
+                    );
+                }
+                p.add(stripes);
+                let inner = p.add(egui::Shape::Noop);
+                p.rect_filled(screen, 0., Color32::GREEN);
+                p.rect_filled(screen, 0., Color32::BLUE);
+                nav_filter(
+                    &p,
+                    inner,
+                    &[at(160., 96.), at(230., 96.), at(230., 128.), at(160., 128.)],
+                    0.5,
+                );
+                nav_filter(
+                    &p,
+                    outer,
+                    &[
+                        at(16.5, 16.),
+                        at(80., 16.),
+                        at(112., 56.),
+                        at(144., 16.),
+                        at(208., 16.),
+                        at(208., 144.),
+                        at(16.5, 144.),
+                    ],
+                    1.,
+                );
+                // Independent sibling with reversed winding. The last group
+                // is fully hidden and must not leak its unmasked source.
+                let sibling = p.add(egui::Shape::Noop);
+                p.rect_filled(screen, 0., Color32::GREEN);
+                nav_filter(
+                    &p,
+                    sibling,
+                    &[at(220., 20.), at(220., 72.), at(246., 72.), at(246., 20.)],
+                    1.,
+                );
+                let hidden = p.add(egui::Shape::Noop);
+                p.rect_filled(screen, 0., Color32::WHITE);
+                nav_filter(&p, hidden, &[at(0., 0.), at(200., 0.), at(200., 150.)], 0.);
+                p.rect_filled(
+                    Rect::from_min_max(at(35., 110.), at(45., 130.)),
+                    0.,
+                    Color32::GREEN,
+                );
+            });
+            assert_eq!(output.pixels_per_point, density);
+            let bytes = gpu.readback([257, 161], &ctx, output)?;
+            let pixel = |x: usize, y: usize| {
+                let i = (y * 257 + x) * 4;
+                &bytes[i..i + 4]
+            };
+            for x in 48..96 {
+                let color = if x % 2 == 0 {
+                    Color32::WHITE
+                } else {
+                    Color32::BLACK
+                };
+                assert_eq!(pixel(x, 80), color.to_array(), "stripe {x} at {density}x");
+            }
+            assert_eq!(pixel(15, 80), Color32::BLACK.to_array());
+            assert!(
+                (125..=130).contains(&pixel(16, 80)[0]),
+                "edge at {density}x: {:?}",
+                pixel(16, 80)
+            );
+            assert_eq!(pixel(17, 80), Color32::RED.to_array());
+            assert_eq!(pixel(112, 44), Color32::BLACK.to_array());
+            assert_eq!(pixel(112, 65), Color32::RED.to_array());
+            let blended = pixel(180, 110);
+            assert!(blended[0].abs_diff(127) <= 1 && blended[2].abs_diff(128) <= 1);
+            assert_eq!(blended[1], 0);
+            assert_eq!(pixel(215, 110), Color32::BLACK.to_array());
+            assert_eq!(pixel(233, 45), Color32::GREEN.to_array());
+            assert_eq!(pixel(40, 120), Color32::GREEN.to_array());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn navigation_groups_capture_their_own_backdrops_before_compositing() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(256., 96.));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(screen, 0., Color32::RED);
+                for (x, color) in [(0., Color32::BLACK), (128., Color32::WHITE)] {
+                    let slot = p.add(egui::Shape::Noop);
+                    p.rect_filled(screen, 0., color);
+                    p.image(
+                        TextureId::User(u64::MAX - 1),
+                        screen,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    nav_filter(
+                        &p,
+                        slot,
+                        &[
+                            pos2(x, 0.),
+                            pos2(x + 128., 0.),
+                            pos2(x + 128., 96.),
+                            pos2(x, 96.),
+                        ],
+                        1.,
+                    );
+                }
+            },
+        );
+        let bytes = gpu.readback([256, 96], &ctx, output)?;
+        for (x, expected) in [(64, 102), (192, 253)] {
+            let i = (48 * 256 + x) * 4;
+            let pixel = &bytes[i..i + 4];
+            assert!(pixel[0].abs_diff(expected) <= 1, "group {x}: {pixel:?}");
+            assert_eq!(&pixel[..3], &[pixel[0]; 3]);
+            assert_eq!(pixel[3], 255);
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

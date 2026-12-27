@@ -260,7 +260,7 @@ impl<'a> GlassDropdownPreference<'a> {
                     start(&mut leading);
                 } else if let Some(icon) = self.icon {
                     let p = Palette::of(ui);
-                    let tint = if ui.is_enabled() {
+                    let tint = if crate::nav::paint_enabled(ui) {
                         p.on_surface
                     } else {
                         p.disabled_text
@@ -356,7 +356,7 @@ impl Widget for GlassDropdownPreference<'_> {
 
 fn end_action(ui: &mut Ui, value: &str) -> Rect {
     let p = Colors::of(ui);
-    let tint = if !ui.is_enabled() {
+    let tint = if !crate::nav::paint_enabled(ui) {
         p.disabled_on_secondary_variant
     } else {
         p.on_surface_variant_actions

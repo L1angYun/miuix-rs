@@ -175,7 +175,7 @@ impl Widget for GlassDialogButton<'_> {
         let colors = self
             .colors
             .unwrap_or_else(|| D::button_colors(p, self.role));
-        let (fill, ink) = if ui.is_enabled() {
+        let (fill, ink) = if crate::nav::paint_enabled(ui) {
             (colors.color, colors.content_color)
         } else {
             (colors.disabled_color, colors.disabled_content_color)
