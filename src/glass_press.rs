@@ -14,7 +14,10 @@
 //! ```
 
 use crate::press_feedback::{Motion, PressInput, sink};
-use egui::{Event, Id, InputState, Key, Rect, Response, Sense, TouchPhase, Ui, Vec2, vec2};
+use egui::{
+    Event, Id, InputState, Key, Rect, Response, Sense, TouchPhase, Ui, Vec2, cache::FramePublisher,
+    vec2,
+};
 
 #[cfg(test)]
 mod tests;
@@ -37,6 +40,10 @@ struct State {
     source: Option<Id>,
     cancelled_hold: bool,
 }
+
+// A press belongs to the mounted control. Abandoning a list row must drop
+// its animation and input ownership, even if that ID never appears again.
+type Presses = FramePublisher<Id, Option<State>>;
 
 /// A press effect driven by the primary pointer, Enter, Space, or an external hold.
 #[derive(Clone, Copy, Debug)]
@@ -116,66 +123,74 @@ impl GlassPress {
     fn sample(self, ui: &Ui, response: &Response) -> Vec2 {
         let id = response.id.with("miuix.glass.press");
         let rect = response.rect;
+        let previous = ui.memory_mut(|m| m.caches.cache::<Presses>().get(&id).copied().flatten());
         if !self.enabled
             || !response.enabled()
             || !rect.is_positive()
             || !rect.is_finite()
             || !ui.is_rect_visible(rect)
         {
-            ui.data_mut(|d| d.remove::<State>(id));
+            if previous.is_some() {
+                // A later layout pass in this frame may show it again.
+                ui.memory_mut(|m| m.caches.cache::<Presses>().set(id, None));
+            }
             return Vec2::ZERO;
         }
 
+        // A stationary list can have hundreds of buttons. Without an owner
+        // or a new press there's no event stream or spring to sample.
+        if previous.is_none()
+            && !self.held
+            && !response.is_pointer_button_down_on()
+            && !response.clicked()
+            && !response.has_focus()
+        {
+            return Vec2::ZERO;
+        }
         let frame = ui.ctx().cumulative_frame_nr();
-        let animate = ui.style().animation_time > 0.;
-        let (dt, cancel) = ui.input(|i| (i.stable_dt, interrupted(i)));
-        let input = PressInput::read(response);
-        let (value, repaint) = ui.data_mut(|d| {
-            let state = d.get_temp_mut_or_default::<State>(id);
-            if state
-                .motion
-                .frame
-                .is_some_and(|f| frame.saturating_sub(f) > 1)
-            {
-                // Detached widgets cannot inherit a held pointer on re-entry.
-                *state = State::default();
-            }
-            let motion = &mut state.motion;
-            if self.source != state.source {
-                let old = std::mem::take(motion);
-                motion.position = old.position;
-                motion.velocity = old.velocity;
-                motion.frame = old.frame;
-                state.source = self.source;
-                state.cancelled_hold = false;
-            }
-            state.cancelled_hold = self.held && (cancel || state.cancelled_hold);
-            let pressed =
-                motion.pressed(input, rect, frame) || (self.held && !state.cancelled_hold);
-            // Track the scale displacement separately from tint strength so that
-            // resizing a held surface retargets the spring without a scale jump.
-            let target = if pressed {
-                let scale = if self.floating {
-                    MIN_SCALE
-                } else {
-                    glass_press_scale(rect.size().min_elem(), 1.)
-                };
-                vec2(1. - scale, 1.)
+        let mut state = previous.unwrap_or_default();
+        let motion = &mut state.motion;
+        if self.source != state.source {
+            let old = std::mem::take(motion);
+            motion.position = old.position;
+            motion.velocity = old.velocity;
+            motion.frame = old.frame;
+            state.source = self.source;
+            state.cancelled_hold = false;
+        }
+        state.cancelled_hold = self.held && (state.cancelled_hold || ui.input(interrupted));
+        let pressed = motion.pressed(PressInput::read(response), rect, frame)
+            || (self.held && !state.cancelled_hold);
+        // Track the scale displacement separately from tint strength so that
+        // resizing a held surface retargets the spring without a scale jump.
+        let target = if pressed {
+            let scale = if self.floating {
+                MIN_SCALE
             } else {
-                Vec2::ZERO
+                glass_press_scale(rect.size().min_elem(), 1.)
             };
-            if !animate || !dt.is_finite() {
+            vec2(1. - scale, 1.)
+        } else {
+            Vec2::ZERO
+        };
+        if motion.position != target || motion.velocity != Vec2::ZERO {
+            let dt = ui.input(|i| i.stable_dt);
+            if ui.style().animation_time <= 0. || !dt.is_finite() {
                 motion.position = target;
                 motion.velocity = Vec2::ZERO;
             } else if motion.frame != Some(frame) {
                 self.advance(motion, target, dt);
             }
-            motion.frame = Some(frame);
-            let repaint = motion.position != target
-                || motion.velocity != Vec2::ZERO
-                || motion.tap_frame == Some(frame);
-            (motion.position, repaint)
-        });
+        }
+        motion.frame = Some(frame);
+        let value = motion.position;
+        let repaint =
+            value != target || motion.velocity != Vec2::ZERO || motion.tap_frame == Some(frame);
+        if repaint || pressed || state.cancelled_hold {
+            ui.memory_mut(|m| m.caches.cache::<Presses>().set(id, Some(state)));
+        } else if previous.is_some() {
+            ui.memory_mut(|m| m.caches.cache::<Presses>().set(id, None));
+        }
         if repaint {
             ui.ctx().request_repaint();
         }
@@ -241,9 +256,14 @@ impl VisibilityPressGuard {
     /// Keep an input barrier for hidden controls while they animate out.
     /// Only a press begun in the current visibility session can activate them.
     pub fn interact(self, ui: &Ui, rect: Rect, sense: Sense) -> Option<Response> {
-        if self.allowed {
+        if self.allowed && rect.is_positive() && ui.is_rect_visible(rect) {
             Some(ui.interact(rect, self.id, sense))
         } else {
+            if self.allowed {
+                // Scrolling can fully hide the control without changing
+                // the caller's visibility flag or moving the pointer.
+                let _ = remember_visibility_press_guard(ui, self.id, false);
+            }
             ui.interact(rect, self.id, Sense::CLICK | Sense::DRAG)
                 .surrender_focus();
             None
@@ -263,8 +283,9 @@ pub fn remember_visibility_press_guard(ui: &Ui, id: Id, visible: bool) -> Visibi
         )
     });
     let visible = visible && ui.is_enabled() && ui.is_visible() && !cancelled;
-    let allowed = ui.data_mut(|d| {
-        let session = d.get_temp_mut_or_default::<Session>(id.with("glass.visibility"));
+    let allowed = ui.memory_mut(|m| {
+        let cache = m.caches.cache::<FramePublisher<Id, Session>>();
+        let mut session = cache.get(&id).copied().unwrap_or_default();
         if session.frame != Some(frame) {
             if !session.down || session.frame != frame.checked_sub(1) {
                 session.allowed = fresh;
@@ -274,6 +295,7 @@ pub fn remember_visibility_press_guard(ui: &Ui, id: Id, visible: bool) -> Visibi
         // Multiple egui passes can hide and show a control in a single frame.
         session.allowed &= visible;
         session.down = down;
+        cache.set(id, session);
         session.allowed
     });
     VisibilityPressGuard { id, allowed }

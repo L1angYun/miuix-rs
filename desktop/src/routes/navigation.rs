@@ -3,13 +3,14 @@
 // Adapted from NavigateTestPage.kt, Component.kt, ArrowPreference.kt and MiuixIndication.kt (Apache-2.0).
 
 use egui::{
-    Align, CursorIcon, Frame, Margin, Rect, Response, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Align, CursorIcon, Frame, Margin, Rect, Response, Sense, Ui, Vec2, WidgetInfo, WidgetType,
+    pos2, vec2,
 };
 use miuix::{
     Card, Colors, SmallTitle, Symbol, Text, TextLayoutResult,
     geometry::fill_squircle,
     nav::{NavSourceShape, NavTransitionSource},
-    typography::{FontWeight, TextStyles},
+    typography::{FontWeight, TextStyles, paint_galley, uses_platform_metrics},
 };
 
 pub(super) fn section<R>(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui) -> R) -> R {
@@ -104,12 +105,26 @@ pub(super) fn details(ui: &mut Ui) {
 fn paint(ui: &Ui, layout: TextLayoutResult, x: f32, top: f32) {
     let rect = Rect::from_min_size(pos2(x, top), layout.size);
     if rect.is_positive() && ui.is_rect_visible(rect) {
-        ui.painter_at(rect).galley(
+        paint_galley(
+            &ui.painter_at(rect),
             rect.min + layout.offset,
             layout.galley,
             ui.visuals().text_color(),
         );
     }
+}
+
+// ArrowPreference places an unbounded Image in the action slot, then
+// ContentScale.Fit aligns the painter inside the Image. Both alignments
+// round independently, including negative slack from the overhang.
+fn arrow_image(slot: Rect, density: f32) -> Rect {
+    let frame = (vec2(12., 32.) * density).round();
+    let ratio = Symbol::Next.width_ratio();
+    let height = frame.y.min(frame.x / ratio);
+    let size = vec2(height * ratio, height).round();
+    let half = |slack: Vec2| ((slack + Vec2::splat(1.)) * 0.5).floor();
+    let offset = half((slot.size() * density).round() - frame) + half(frame - size);
+    Rect::from_min_size(slot.min + offset / density, size / density)
 }
 
 // MiuixTheme supplies onBackground as the indication color. The background's
@@ -141,31 +156,54 @@ pub(super) fn row(
 ) -> Response {
     let colors = Colors::of(ui);
     let styles = TextStyles::of(ui);
-    let width = ui.available_width();
-    let inset = 16.0_f32.min(width * 0.5);
-    let inner = (width - 2. * inset).max(0.);
-    let measure = |text: Text<'_>, limit: f32| text.layout(ui, vec2(limit.max(0.), f32::INFINITY));
-    let start = start.then(|| measure(Text::new("Start"), inner));
-    let leading = start.as_ref().map_or(0., |s| s.size.x + 8.);
-    let available = (inner - leading).max(0.);
+    let platform = uses_platform_metrics(ui);
     let ppp = ui.pixels_per_point();
-    let cap = ((available - 8.).max(0.) * ppp * 0.6).floor() / ppp;
+    let dp = |v: f32| if platform { (v * ppp).round() / ppp } else { v };
+    let width = ui.available_width();
+    let padding = dp(16.);
+    let inset = padding.min(width * 0.5);
+    let gap = dp(8.);
+    let inner = dp((width - 2. * inset).max(0.));
+    let measure = |text: Text<'_>, limit: f32| {
+        let mut layout = text.layout(ui, vec2(limit.max(0.), f32::INFINITY));
+        if platform {
+            let size = (layout.size * ppp).round() / ppp;
+            layout.offset.x += (size.x - layout.size.x) * layout.galley.job.halign.to_factor();
+            layout.size = size;
+        }
+        layout
+    };
+    let start = start.then(|| measure(Text::new("Start"), inner));
+    let leading = start.as_ref().map_or(0., |s| s.size.x + gap);
+    let available = (inner - leading).max(0.);
+    let remaining = (available - gap).max(0.) * ppp;
+    let cap = if platform {
+        (remaining.round() * 6. / 10.).floor() / ppp
+    } else {
+        (remaining * 0.6).floor() / ppp
+    };
     let arrow = if actions.is_some() {
-        10.0_f32.min(cap)
+        dp(10.).min(cap)
     } else {
         0.
     };
     let mut trailing = arrow;
-    let mut labels = Vec::new();
-    let mut action_height = start.as_ref().map_or(0., |s| s.size.y);
-    for &label in actions.unwrap_or_default() {
-        let layout = measure(Text::new(label).text_align(Align::Max), cap - trailing - 8.);
-        trailing += 8. + layout.size.x;
-        action_height = action_height.max(layout.size.y);
+    let end_actions = actions.unwrap_or_default();
+    let mut labels = Vec::with_capacity(end_actions.len());
+    let start_height = start.as_ref().map_or(0., |s| s.size.y);
+    let arrow_height = dp(16.);
+    let mut end_height = if arrow > 0. { arrow_height } else { 0. };
+    for &label in end_actions {
+        let layout = measure(
+            Text::new(label).text_align(Align::Max),
+            cap - trailing - gap,
+        );
+        trailing += gap + layout.size.x;
+        end_height = end_height.max(layout.size.y);
         labels.push(layout);
     }
     let center = if trailing > 0. {
-        available - trailing - 8.
+        available - trailing - gap
     } else {
         available
     };
@@ -185,7 +223,8 @@ pub(super) fn row(
         center,
     );
     let text_height = heading.size.y + body.size.y;
-    let height = (text_height.max(action_height) + 32.).max(56.);
+    let header = text_height.max(start_height).max(end_height);
+    let height = (header + 2. * padding).max(dp(56.));
     let clickable = actions.is_some();
     let (bounds, mut response) = ui.allocate_exact_size(
         vec2(width, height),
@@ -226,28 +265,48 @@ pub(super) fn row(
     let cy = bounds.center().y;
     let left = bounds.left() + inset;
     let right = bounds.right() - inset;
+    // Column centers the whole header with half-up rounding. Inside the
+    // header, BasicComponent uses integer division to place each child.
+    let slot_top = |h: f32| {
+        if platform {
+            let extra = ((height - 2. * padding - header) * ppp).round();
+            let slack = ((header - h) * ppp).round();
+            bounds.top() + padding + ((0.5 * extra).round() + (0.5 * slack).floor()) / ppp
+        } else {
+            cy - h * 0.5
+        }
+    };
     if let Some(start) = start {
-        let top = cy - start.size.y * 0.5;
-        paint(ui, start, left, top);
+        paint(ui, start, left, slot_top(start_height));
     }
-    let top = cy - text_height * 0.5;
+    let top = slot_top(text_height);
     let summary_y = top + heading.size.y;
     paint(ui, heading, left + leading, top);
     paint(ui, body, left + leading, summary_y);
     let mut x = right - trailing;
+    let end_top = slot_top(end_height);
     for layout in labels {
-        let top = cy - layout.size.y * 0.5;
-        let advance = layout.size.x + 8.;
+        let top = if platform {
+            end_top
+        } else {
+            slot_top(layout.size.y)
+        };
+        let advance = layout.size.x + gap;
         paint(ui, layout, x, top);
         x += advance;
     }
     if arrow > 0. {
-        Symbol::Next.paint_weighted(
-            ui.painter(),
-            Rect::from_center_size(pos2(right - arrow * 0.5, cy), vec2(12., 32.)),
-            colors.on_surface_variant_actions,
-            250.,
-        );
+        let image = if platform {
+            let slack = ((end_height - arrow_height) * ppp).round();
+            let top = end_top + (slack * 0.5).round() / ppp;
+            arrow_image(
+                Rect::from_min_size(pos2(right - arrow, top), vec2(arrow, arrow_height)),
+                ppp,
+            )
+        } else {
+            Rect::from_center_size(pos2(right - arrow * 0.5, cy), vec2(12., 32.))
+        };
+        Symbol::Next.paint_weighted(ui.painter(), image, colors.on_surface_variant_actions, 250.);
     }
     response
 }
@@ -283,6 +342,54 @@ mod tests {
             },
         );
         (result, output)
+    }
+
+    #[test]
+    fn navigation_and_preference_draw_the_same_arrow_on_fractional_screens() {
+        for density in [1.25, 1.5, 1.75, 2.] {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let stack = fonts.families[&FontFamily::Proportional].clone();
+            for weight in [FontWeight::Normal, FontWeight::Medium] {
+                fonts.families.insert(weight.family(), stack.clone());
+            }
+            ctx.set_fonts(fonts);
+            miuix::typography::set_platform_metrics(&ctx, true);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(384., 400.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut rows = [Rect::NOTHING; 2];
+            let output = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    assert!(uses_platform_metrics(ui));
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    rows[0] = row(ui, "Open", "First\nSecond", false, Some(&[])).rect;
+                    rows[1] = ui
+                        .add(miuix::ArrowPreference::new("Open").summary("First\nSecond"))
+                        .rect;
+                });
+            });
+            let arrows: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Mesh(m) if m.texture_id != egui::TextureId::default() => {
+                        Some((m.texture_id, m.calc_bounds()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(arrows.len(), 2);
+            assert_eq!(arrows[0].0, arrows[1].0, "same mask at {density}x");
+            let offset = |i: usize| ((arrows[i].1.min - rows[i].right_top()) * density).round();
+            assert_eq!(offset(0), offset(1), "same placement at {density}x");
+        }
     }
 
     #[test]

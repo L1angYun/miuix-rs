@@ -7,7 +7,11 @@ use egui::{
     Align, Align2, Color32, Context, Frame, Id, Layout, Margin, Modal, PointerButton, Rect, Sense,
     TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use miuix::{Colors, SearchClearButton, Symbol, geometry::fill_squircle, typography::TextStyle};
+use miuix::{
+    Colors, SearchClearButton, Symbol,
+    geometry::fill_squircle,
+    typography::{TextStyle, TextStyles, paint_galley, platform_dp},
+};
 
 const HEIGHT: f32 = 45.;
 const MARGIN: f32 = 12.;
@@ -198,14 +202,7 @@ impl Pages {
         let colors = Colors::of(ui);
         ui.painter().rect_filled(outer, 0., colors.surface);
         capsule(ui, rect, colors);
-        let style = TextStyle::new(17.).medium();
-        ui.painter_at(rect).text(
-            rect.left_center() + vec2(44., 0.),
-            Align2::LEFT_CENTER,
-            TITLE,
-            style.font_id(ui),
-            colors.on_surface_container_high,
-        );
+        search_hint(ui, rect, colors, TextStyles::of(ui).main);
         // The collapsed input is decorative. Its parent is the only tab stop.
         let launch = icon_action(ui, outer, Id::new("icon.search.launch"), TITLE);
         if launch.clicked() && self.preview.is_none() {
@@ -288,13 +285,14 @@ impl Pages {
                     && ui.input(|i| i.focused)
                     && (keyboard_back(ui)
                         || ui.input(|i| i.pointer.button_pressed(PointerButton::Extra1)));
-                let cancel = TextStyle::new(17.).bold().layout_galley(
-                    ui,
-                    "Cancel",
-                    colors.primary,
-                    f32::INFINITY,
-                );
-                let cancel_width = cancel.size().x + 20.;
+                let main = TextStyles::of(ui).main;
+                let action = main.bold();
+                let cancel = action.layout_galley(ui, "Cancel", colors.primary, f32::INFINITY);
+                let text_width = action
+                    .single_line_width(ui, "Cancel")
+                    .unwrap_or(cancel.size().x);
+                let start_padding = platform_dp(ui, 4.);
+                let cancel_width = text_width + start_padding + platform_dp(ui, 16.);
                 let field_width =
                     (bounds.width() - 2. * MARGIN - sample.cancel * cancel_width).max(1.);
                 let rect = Rect::from_min_size(
@@ -313,24 +311,32 @@ impl Pages {
                     motion.focus_pending = false;
                 }
                 let mut query = std::mem::take(&mut self.query);
+                // InputField draws its label outside the fading editable
+                // value. Restore it as soon as an empty search collapses.
+                if !self.searching && query.is_empty() {
+                    search_hint(ui, rect, colors, main);
+                }
                 let text_alpha = if self.searching {
                     1.
                 } else {
                     // InputField waits 100ms before fading an uncleared value.
                     1. - ease(((now - motion.start) as f32 - 0.1) / 0.2, 0.4)
                 };
-                editor(ui, rect, edit_id, &mut query, colors, text_alpha);
+                editor(ui, rect, edit_id, &mut query, colors, main, text_alpha);
                 let button = Rect::from_center_size(
                     pos2(
                         bounds.right()
                             + cancel_width * (1. - 2. * sample.cancel)
-                            + 4.
-                            + cancel.size().x / 2.,
+                            + start_padding
+                            + text_width / 2.,
                         rect.center().y,
                     ),
-                    cancel.size(),
+                    vec2(text_width, cancel.size().y),
                 );
-                ui.painter().galley(button.min, cancel, colors.primary);
+                if ui.is_rect_visible(button) {
+                    let origin = button.min + action.galley_offset(ui, &cancel);
+                    paint_galley(ui.painter(), origin, cancel, colors.primary);
+                }
                 let cancel =
                     ready && icon_action(ui, button, id.with("cancel"), "Cancel").clicked();
                 if ready || results_alpha > 0. {
@@ -364,6 +370,24 @@ impl Pages {
     }
 }
 
+fn search_hint(ui: &Ui, rect: Rect, colors: Colors, main: TextStyle) {
+    let mut slot = rect;
+    slot.min.x += platform_dp(ui, 44.);
+    if !slot.is_positive() || !ui.is_rect_visible(slot) {
+        return;
+    }
+    let style = TextStyle {
+        font_size: 17.,
+        ..main
+    }
+    .medium();
+    let ink = colors.on_surface_container_high;
+    let text = style.layout_galley(ui, TITLE, ink, slot.width());
+    let origin =
+        slot.left_center() - vec2(0., text.size().y * 0.5) + style.galley_offset(ui, &text);
+    paint_galley(&ui.painter_at(slot), origin, text, ink);
+}
+
 fn capsule(ui: &Ui, rect: Rect, colors: Colors) {
     let painter = ui.painter_at(rect);
     fill_squircle(
@@ -379,8 +403,17 @@ fn capsule(ui: &Ui, rect: Rect, colors: Colors) {
     );
 }
 
-fn editor(ui: &mut Ui, rect: Rect, id: Id, query: &mut String, colors: Colors, alpha: f32) {
-    let clear = !query.is_empty() && rect.width() >= 96.;
+fn editor(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    query: &mut String,
+    colors: Colors,
+    main: TextStyle,
+    alpha: f32,
+) {
+    let show_clear = |text: &str| !text.is_empty() && rect.width() >= 96.;
+    let clear = show_clear(query);
     let visibility = ui.ctx().animate_bool_with_time(
         id.with("clear"),
         clear,
@@ -406,7 +439,7 @@ fn editor(ui: &mut Ui, rect: Rect, id: Id, query: &mut String, colors: Colors, a
     let response = edit.add(
         TextEdit::singleline(query)
             .id(id)
-            .font(TextStyle::new(17.).medium().font_id(&edit))
+            .font(main.medium().font_id(&edit))
             .interactive(ui.is_enabled())
             .return_key(None)
             .text_color(colors.on_surface)
@@ -421,7 +454,9 @@ fn editor(ui: &mut Ui, rect: Rect, id: Id, query: &mut String, colors: Colors, a
                 bottom: 0,
             }),
     );
-    if response.changed() {
+    // Filtering and editor painting already see the live text in this pass.
+    // Only a clear-button visibility change needs another layout pass.
+    if response.changed() && clear != show_clear(query) {
         ui.ctx().request_repaint();
     }
     if visibility > 0. {

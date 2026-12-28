@@ -47,7 +47,10 @@ impl NavTransitionSource {
         else {
             return;
         };
-        if !self.bounds.full.is_positive() || self.recording.is_empty() {
+        if !self.bounds.full.is_positive()
+            || self.recording.is_empty()
+            || !self.belongs_to(painter.ctx())
+        {
             return;
         }
         let factor = source.width() / self.bounds.full.width();

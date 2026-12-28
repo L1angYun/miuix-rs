@@ -5,17 +5,18 @@
 
 use super::{available_width, outline};
 use crate::controls::reading_rtl;
+use crate::glass_search::hint;
 use crate::input::transform::{self, EditCheck};
 use crate::{
     Colors, GlassSurface, Palette, Symbol,
     geometry::squircle_shape,
     motion::spring,
-    typography::{TextStyle, TextStyles},
+    typography::{TextStyle, TextStyles, paint_galley, uses_platform_metrics},
 };
 use egui::{
     Align, Color32, FontId, Id, Layout, Margin, Rect, Response, RichText, ScrollArea, Shape,
-    Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2, Widget, pos2,
-    scroll_area::ScrollBarVisibility, text::CCursorRange, text_edit::TextEditState, vec2,
+    Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2, Widget, cache::FramePublisher,
+    pos2, scroll_area::ScrollBarVisibility, text::CCursorRange, text_edit::TextEditState, vec2,
 };
 use std::sync::Arc;
 
@@ -432,19 +433,26 @@ impl Widget for GlassTextField<'_> {
         let id = self
             .id
             .unwrap_or_else(|| ui.next_auto_id().with("glass_edit"));
-        let layer = ui.painter().add(Shape::Noop);
-        let backdrop = self.texture.map(|_| ui.painter().add(Shape::Noop));
+        // Only custom slots can paint before we know the outer height.
+        // Ordinary fields need no empty draw commands in a clipped list.
+        let custom = self.leading_slot.is_some() || self.trailing_slot.is_some();
+        let layer = custom.then(|| ui.painter().add(Shape::Noop));
+        let backdrop = (custom && self.texture.is_some()).then(|| ui.painter().add(Shape::Noop));
         let suffix = self.suffix.map(|text| {
             ui.painter()
                 .layout_no_wrap(text.into(), font.clone(), c.on_surface_variant_actions)
         });
         // Slot content supplies its own padding. Measure actions independently
         // and shrink empty side margins before sacrificing a visible action.
-        let custom = self.leading_slot.is_some() || self.trailing_slot.is_some();
         let slot_key = id.with("slot_height");
         let previous = if custom {
-            ui.data(|d| d.get_temp::<f32>(slot_key))
-                .unwrap_or(min_height)
+            ui.memory_mut(|m| {
+                m.caches
+                    .cache::<FramePublisher<Id, f32>>()
+                    .get(&slot_key)
+                    .copied()
+            })
+            .unwrap_or(min_height)
         } else {
             min_height
         };
@@ -531,32 +539,49 @@ impl Widget for GlassTextField<'_> {
         );
         let outer = (height + vertical_pad).max(left.y).max(right.y);
         let (_, rect) = ui.allocate_space(vec2(width, outer));
-        if custom && (outer - previous).abs() > 0.1 {
-            ui.data_mut(|d| d.insert_temp(slot_key, outer));
+        let paint = ui.is_rect_visible(rect);
+        if custom {
+            ui.memory_mut(|m| {
+                m.caches
+                    .cache::<FramePublisher<Id, f32>>()
+                    .set(slot_key, outer)
+            });
             // The first measurement may wrap differently after the actions
             // claim their widths. Resolve their centers on the next pass.
-            ui.ctx().request_repaint();
+            if paint && (outer - previous).abs() > 0.1 {
+                ui.ctx().request_repaint();
+            }
         }
         if !enabled {
             ui.memory_mut(|m| m.surrender_focus(id));
         }
-        if let Some(texture) = self.texture {
-            ui.painter().set(
-                layer,
-                GlassSurface::new()
-                    .backdrop_texture(texture)
-                    .corner_radius(self.radius)
-                    .shadow(false)
-                    .stroke(false)
-                    .popup_face(ui.painter(), Palette::of(ui), rect),
+        if paint {
+            let add = |slot, shape| {
+                if let Some(index) = slot {
+                    ui.painter().set(index, shape);
+                } else {
+                    ui.painter().add(shape);
+                }
+            };
+            if let Some(texture) = self.texture {
+                add(
+                    layer,
+                    GlassSurface::new()
+                        .backdrop_texture(texture)
+                        .corner_radius(self.radius)
+                        .shadow(false)
+                        .stroke(false)
+                        .popup_face(ui.painter(), Palette::of(ui), rect),
+                );
+            }
+            add(
+                backdrop.or(layer),
+                squircle_shape(rect, self.radius, background),
             );
         }
-        ui.painter().set(
-            backdrop.unwrap_or(layer),
-            squircle_shape(rect, self.radius, background),
-        );
         let painter = ui.painter_at(rect);
-        if let Some(galley) = suffix
+        if paint
+            && let Some(galley) = suffix
             && end.x > 0.
         {
             let x = if rtl {
@@ -565,7 +590,7 @@ impl Widget for GlassTextField<'_> {
                 rect.right() - end.x
             };
             let pos = pos2(x, rect.center().y - galley.size().y * 0.5);
-            painter.galley(pos, galley, label);
+            paint_galley(&painter, pos, galley, label);
         }
         let (left_icon, right_icon) = if rtl {
             (self.trailing, self.leading)
@@ -576,7 +601,7 @@ impl Widget for GlassTextField<'_> {
             (left_icon, left.x, rect.left() + ICON / 2.),
             (right_icon, right.x, rect.right() - ICON / 2.),
         ] {
-            if let Some(icon) = icon.filter(|_| space > 0.) {
+            if let Some(icon) = icon.filter(|_| paint && space > 0.) {
                 icon.paint(
                     &painter,
                     Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(ICON)),
@@ -586,6 +611,12 @@ impl Widget for GlassTextField<'_> {
         }
         let has_label = !self.placeholder && !self.label.is_empty();
         let floating = has_label && !visible.is_empty();
+        let atlas_hint = paint
+            && single
+            && self.placeholder
+            && !self.label.is_empty()
+            && visible.is_empty()
+            && uses_platform_metrics(ui);
         let offset = vertical / 2;
         let mut edit_rect = rect.shrink2(vec2(0., (outer - height - vertical_pad) / 2.));
         edit_rect.min.x += left.x;
@@ -691,12 +722,30 @@ impl Widget for GlassTextField<'_> {
         .char_limit(self.limit)
         .desired_width(f32::INFINITY)
         .return_key(None);
+        let mut decoration = 0..0;
         if self.placeholder {
-            edit = edit.hint_text(
-                RichText::new(self.label)
-                    .font(TextStyle::new(FONT).medium().font_id(ui))
-                    .color(label),
-            );
+            let style = TextStyle::new(FONT).medium();
+            if atlas_hint {
+                // Paint only the decoration. TextEdit still owns selection,
+                // composition, the caret and the accessible hint string.
+                let bounds = edit_rect - margin;
+                if bounds.is_positive() && child.is_rect_visible(bounds) {
+                    let mut job = style.layout_job(&child, self.label, label, f32::INFINITY);
+                    job.break_on_newline = false;
+                    let galley = child.painter().layout_job(job);
+                    let clip = child.clip_rect();
+                    child.shrink_clip_rect(bounds);
+                    decoration = hint::paint(&child, bounds, rtl, style, label, galley);
+                    child.set_clip_rect(clip);
+                }
+                edit = edit.hint_text(hint::semantics(&child, self.label));
+            } else {
+                edit = edit.hint_text(
+                    RichText::new(self.label)
+                        .font(style.font_id(ui))
+                        .color(label),
+                );
+            }
         }
         if map.is_some() || (rtl && !single) {
             edit = edit.layouter(&mut layouter);
@@ -732,6 +781,9 @@ impl Widget for GlassTextField<'_> {
         let filled = preview
             .as_ref()
             .map_or(!self.text.is_empty(), |p| !p.text.is_empty());
+        if filled && !decoration.is_empty() {
+            hint::hide(&child, decoration);
+        }
         let state = if let Some(preview) = preview {
             TextEdit::store_state(ui.ctx(), id, preview.state.clone());
             preview.state
@@ -761,34 +813,39 @@ impl Widget for GlassTextField<'_> {
                 ui.ctx().request_repaint();
             }
         }
-        if has_label {
-            if floating != filled {
-                // TextEdit handles input during painting. Move this editor's
-                // text, caret, clip and IME anchor together on the change frame.
-                let delta = vec2(0., f32::from(if filled { offset } else { -offset }));
-                ui.ctx().graphics_mut(|g| {
-                    let list = g.entry(layer_id);
-                    list.transform_range(
-                        start,
-                        list.next_idx(),
-                        egui::emath::TSTransform::from_translation(delta),
-                    );
+        if has_label && floating != filled {
+            // TextEdit handles input during painting. Move this editor's
+            // text, caret, clip and IME anchor together on the change frame.
+            let delta = vec2(0., f32::from(if filled { offset } else { -offset }));
+            ui.ctx().graphics_mut(|g| {
+                let list = g.entry(layer_id);
+                list.transform_range(
+                    start,
+                    list.next_idx(),
+                    egui::emath::TSTransform::from_translation(delta),
+                );
+            });
+            if response.has_focus() {
+                // IME output is already in viewport coordinates.
+                let delta = delta
+                    * ui.ctx()
+                        .layer_transform_to_global(layer_id)
+                        .unwrap_or_default()
+                        .scaling;
+                ui.output_mut(|o| {
+                    if let Some(ime) = &mut o.ime {
+                        ime.rect = ime.rect.translate(delta);
+                        ime.cursor_rect = ime.cursor_rect.translate(delta);
+                    }
                 });
-                if response.has_focus() {
-                    // IME output is already in viewport coordinates.
-                    let delta = delta
-                        * ui.ctx()
-                            .layer_transform_to_global(layer_id)
-                            .unwrap_or_default()
-                            .scaling;
-                    ui.output_mut(|o| {
-                        if let Some(ime) = &mut o.ime {
-                            ime.rect = ime.rect.translate(delta);
-                            ime.cursor_rect = ime.cursor_rect.translate(delta);
-                        }
-                    });
-                }
             }
+        }
+        // Keep TextEdit and its IME output alive while scrolled away. Hidden
+        // decoration must not shape a label or run its focus/label springs.
+        if !paint {
+            return response;
+        }
+        if has_label {
             let up = spring(ui, id.with("label"), f32::from(filled)).clamp(0., 1.);
             let size = egui::lerp(FONT..=FLOATING, up);
             let mut job = egui::text::LayoutJob::simple_singleline(
@@ -807,7 +864,7 @@ impl Widget for GlassTextField<'_> {
                     },
                     (outer - height) * 0.5 - f32::from(vertical) * 0.5 * up,
                 );
-            painter.galley(position, galley, label);
+            paint_galley(&painter, position, galley, label);
         }
         let focus = spring(
             ui,

@@ -374,28 +374,126 @@ fn divider_bounds(
     )
 }
 
-// Start edges plus the final end edge. The leading action is a separate slot.
-fn collapsed_slots(
-    widths: &[f32],
+// Keep only scalar measurements. Font atlas UVs, galleys, and the labels
+// themselves stay owned by the renderer and caller.
+#[derive(Clone, Default)]
+struct RailMeasurements {
+    key: Option<egui::Id>,
+    faces: Vec<std::sync::Weak<egui::epaint::text::FontData>>,
+    widths: Vec<f32>,
+    badge_alpha: Vec<f32>,
+    slots: Vec<f32>,
     viewport: f32,
     toggle: bool,
-    snap: impl Fn(f32) -> f32,
-) -> (f32, Vec<f32>) {
+    capsule_width: f32,
+}
+
+impl RailMeasurements {
+    fn measure(
+        &mut self,
+        ui: &Ui,
+        labels: &[&str],
+        font: &egui::FontId,
+        style: crate::typography::TextStyle,
+        native: bool,
+    ) -> bool {
+        use std::sync::{Arc, Weak};
+
+        let scale = ui.pixels_per_point();
+        let key = egui::Id::new((
+            labels,
+            font,
+            style.line_height_em.map(f32::to_bits),
+            scale.to_bits(),
+            native,
+        ));
+        // set_fonts can replace a face while reusing the same family name.
+        // Compare the whole fallback chain once, outside the per-label loop.
+        let unchanged = ui.fonts(|fonts| {
+            let lock = fonts.lock();
+            let defs = lock.fonts.definitions();
+            let family = defs
+                .families
+                .get(&font.family)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| defs.font_data.get(name));
+            if self.key == Some(key)
+                && self
+                    .faces
+                    .iter()
+                    .map(Weak::as_ptr)
+                    .eq(family.clone().map(Arc::as_ptr))
+            {
+                return true;
+            }
+            self.faces.clear();
+            self.faces.extend(family.map(Arc::downgrade));
+            false
+        });
+        if unchanged {
+            return false;
+        }
+        self.key = Some(key);
+        if labels.len() < self.widths.len() {
+            // A smaller destination list should not retain the old buffers.
+            self.widths = Vec::new();
+            self.badge_alpha = Vec::new();
+            self.slots = Vec::new();
+        }
+        self.widths.clear();
+        self.widths.extend(labels.iter().map(|label| {
+            if label.is_empty() {
+                return 0.;
+            }
+            if native {
+                if let Some(width) = style.single_line_width(ui, label) {
+                    return width;
+                }
+                let mut job = style.layout_job(ui, label, Color32::PLACEHOLDER, f32::INFINITY);
+                job.round_output_to_gui = false;
+                // TextMeasurer rounds up in physical pixels.
+                return (ui.painter().layout_job(job).size().x * scale).ceil() / scale;
+            }
+            ui.painter()
+                .layout_no_wrap((*label).into(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+                .ceil()
+        }));
+        true
+    }
+}
+
+fn capsule_size(widths: impl Iterator<Item = f32>, viewport: f32, toggle: bool) -> (f32, f32, f32) {
     let start = 8. + if toggle { CAPSULE } else { 0. };
-    let total: f32 = widths.iter().map(|w| w + 34.).sum();
+    let total: f32 = widths.map(|w| w + 34.).sum();
     let chrome = start + 3.;
     let width = (total + chrome)
         .min((viewport - 162.).max(192.))
         .min(viewport);
     let ratio = ((width - chrome) / total.max(1.)).clamp(0., 1.);
+    (width, start, ratio)
+}
+
+// Start edges plus the final end edge. The leading action is a separate slot.
+fn collapsed_slots(
+    widths: impl ExactSizeIterator<Item = f32> + Clone,
+    viewport: f32,
+    toggle: bool,
+    snap: impl Fn(f32) -> f32,
+    slots: &mut Vec<f32>,
+) -> f32 {
+    let (width, start, ratio) = capsule_size(widths.clone(), viewport, toggle);
     let mut x = snap(start.min(width));
-    let mut slots = Vec::with_capacity(widths.len() + 1);
+    slots.clear();
+    slots.reserve(widths.len() + 1);
     slots.push(x);
     for label in widths {
         x += snap((label + 34.) * ratio);
         slots.push(x);
     }
-    (width, slots)
+    width
 }
 
 fn slot_at(slots: &[f32], x: f32) -> usize {
@@ -559,65 +657,71 @@ impl Widget for GlassNavigationRail<'_> {
                 dp
             }
         };
-        let badge_alpha: Vec<_> = (0..self.primary)
-            .map(|index| {
-                ui.ctx().animate_bool_with_time_and_easing(
+        // Reuse a single set of measurement buffers through scrolling and
+        // relayout. The panel width and badge fades don't change glyph widths.
+        let mut previous = ui.data_mut(|d| d.get_temp_mut_or_default::<Option<State>>(id).take());
+        let mut measurements = previous
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.measurements))
+            .unwrap_or_default();
+        let mut resize_slots =
+            measurements.measure(ui, &self.labels[..self.primary], &font, style, native)
+                || measurements.viewport != viewport.width()
+                || measurements.toggle != self.toggle;
+        let label_widths = &measurements.widths;
+        let initialized = measurements.badge_alpha.len();
+        measurements.badge_alpha.resize(self.primary, 0.);
+        let mut fading_badge = false;
+        for (index, alpha) in measurements.badge_alpha.iter_mut().enumerate() {
+            let visible = self.badges.get(index).is_some();
+            // Register each initial value, then sample only changing badges.
+            // egui bounds the resumed animation's first step by stable_dt.
+            if index >= initialized || *alpha != f32::from(visible) {
+                let next = ui.ctx().animate_bool_with_time_and_easing(
                     id.with(("badge", index)),
-                    self.badges.get(index).is_some(),
+                    visible,
                     if animate { 0.30 } else { 0. },
                     easing,
-                )
-            })
-            .collect();
-        let label_widths: Vec<_> = self.labels[..self.primary]
-            .iter()
-            .map(|label| {
-                if label.is_empty() {
-                    return 0.;
-                }
-                if native {
-                    if let Some(width) = style.single_line_width(ui, label) {
-                        return width;
-                    }
-                    let mut job = style.layout_job(ui, label, Color32::WHITE, f32::INFINITY);
-                    job.round_output_to_gui = false;
-                    // TextMeasurer rounds up in physical pixels, before
-                    // converting the intrinsic width back to logical points.
-                    return (ui.painter().layout_job(job).size().x * scale).ceil() / scale;
-                }
-                ui.painter()
-                    .layout_no_wrap((*label).into(), font.clone(), Color32::WHITE)
-                    .size()
-                    .x
-                    .ceil()
-            })
-            .collect();
-        let widths: Vec<_> = label_widths
-            .iter()
-            .zip(&badge_alpha)
-            .map(|(label, alpha)| label + BADGE_RESERVE * alpha)
-            .collect();
+                );
+                resize_slots |= next != *alpha;
+                *alpha = next;
+                fading_badge |= next != f32::from(visible);
+            }
+        }
+        let badge_alpha = &measurements.badge_alpha;
         // Both row placement and gestures sum individually rounded slot
         // widths, while the capsule itself uses the total intrinsic width.
-        let (collapsed_w, slots) = collapsed_slots(&widths, viewport.width(), self.toggle, snap);
+        if resize_slots {
+            measurements.viewport = viewport.width();
+            measurements.toggle = self.toggle;
+            let widths = label_widths
+                .iter()
+                .zip(badge_alpha)
+                .map(|(label, alpha)| label + BADGE_RESERVE * alpha);
+            measurements.capsule_width = collapsed_slots(
+                widths,
+                viewport.width(),
+                self.toggle,
+                snap,
+                &mut measurements.slots,
+            );
+        }
+        let collapsed_w = measurements.capsule_width;
+        let slots = &measurements.slots;
         let mut selected = (*self.selected < count).then_some(*self.selected);
-        // Move the row springs and badge buffers out for the duration of
-        // the frame instead of cloning each allocation on every repaint.
-        let mut state = ui
-            .data_mut(|d| d.get_temp_mut_or_default::<Option<State>>(id).take())
-            .unwrap_or_else(|| {
-                State::new(
-                    self.expanded.as_deref().copied().unwrap_or(true),
-                    selected,
-                    count,
-                    self.primary,
-                    &slots,
-                )
-            });
+        let mut state = previous.unwrap_or_else(|| {
+            State::new(
+                self.expanded.as_deref().copied().unwrap_or(true),
+                selected,
+                count,
+                self.primary,
+                slots,
+            )
+        });
         if let Some(expanded) = self.expanded.as_deref() {
             state.expanded = *expanded;
         }
-        let structure_changed = state.reconcile(count, self.primary, &slots);
+        let structure_changed = state.reconcile(count, self.primary, slots);
         // Badges borrow their text for one frame. Keep an owned copy through
         // the outgoing fade, including when the row scrolls out of view.
         for (i, &alpha) in badge_alpha.iter().enumerate() {
@@ -663,19 +767,11 @@ impl Widget for GlassNavigationRail<'_> {
         if self.id.is_some() {
             // The host's title follows the target obstruction, independently
             // of the capsule's animated width while badges appear or fade.
-            let target_width = if badge_alpha
-                .iter()
-                .enumerate()
-                .any(|(i, &a)| a != f32::from(self.badges.get(i).is_some()))
-            {
-                let targets: Vec<_> = label_widths
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &label)| {
-                        label + BADGE_RESERVE * f32::from(self.badges.get(i).is_some())
-                    })
-                    .collect();
-                collapsed_slots(&targets, viewport.width(), self.toggle, snap).0
+            let target_width = if fading_badge {
+                let targets = label_widths.iter().enumerate().map(|(i, &label)| {
+                    label + BADGE_RESERVE * f32::from(self.badges.get(i).is_some())
+                });
+                capsule_size(targets, viewport.width(), self.toggle).0
             } else {
                 collapsed_w
             };
@@ -768,8 +864,6 @@ impl Widget for GlassNavigationRail<'_> {
         if settled && fresh {
             state.scroll(ui, body, id.with("scroll"), max_scroll, dt);
         }
-        let mut rows = Vec::with_capacity(count);
-        let mut hits = Vec::with_capacity(count);
         let drag_rows = !expanded || max_scroll == 0.;
         let (cancel, escape, press, down) = ui.input(|i| {
             (
@@ -855,11 +949,31 @@ impl Widget for GlassNavigationRail<'_> {
         // Input preceded this frame's animation step. Resolve a new down
         // against the rows that were actually on screen when it happened.
         let targets = (fresh && press && !cancel).then(|| PressTargets::read(ui, id, self.primary));
+        // Only an in-flight gesture needs a dense array of primary slots.
+        // Keep ordinary painting and hit testing proportional to visible rows.
+        let tracking = fresh && (targets.is_some() || state.drag.is_some());
+        let mut rows = Vec::with_capacity(if tracking { self.primary } else { 0 });
         let mut activation = None;
         let clip = ui.clip_rect();
         ui.shrink_clip_rect(body);
+        let body_clip = ui.clip_rect();
+        let show_rows = ui.is_visible() && body_clip.is_positive();
+        let capacity = if !show_rows {
+            0
+        } else if settled {
+            count.min((body_clip.height() / PITCH).ceil() as usize + 1)
+        } else {
+            count
+        };
+        let mut hits = Vec::with_capacity(capacity);
         for i in 0..count {
+            if !show_rows && (!tracking || i >= self.primary) {
+                break;
+            }
             let t = state.row_fraction(i, self.primary);
+            if i >= self.primary && secondary_alpha(t) == 0. {
+                continue;
+            }
             let tab = i.min(self.primary - 1);
             let from = Rect::from_min_max(pos2(slots[tab], 3.), pos2(slots[tab + 1], 41.));
             let to = Rect::from_min_size(
@@ -875,14 +989,18 @@ impl Widget for GlassNavigationRail<'_> {
                 ),
                 rtl,
             );
-            rows.push(row);
-            let clipped = row.intersect(body);
-            if !clipped.is_positive()
-                || !ui.is_rect_visible(clipped)
-                || i >= visible_count
-                || (i >= self.primary && secondary_alpha(t) == 0.)
-            {
-                hits.push(None);
+            if tracking && i < self.primary {
+                rows.push(row);
+            }
+            if settled && !tracking && row.top() >= body_clip.bottom() {
+                break;
+            }
+            if !show_rows || !row.intersect(body_clip).is_positive() {
+                continue;
+            }
+            if i >= visible_count {
+                // Secondary rows fade out after they stop accepting input.
+                hits.push((i, row, None));
                 continue;
             }
             let sense = if drag_rows {
@@ -941,14 +1059,14 @@ impl Widget for GlassNavigationRail<'_> {
                     activation = Some(i);
                 }
             }
-            hits.push(Some(hit));
+            hits.push((i, row, Some(hit)));
         }
         ui.set_clip_rect(clip);
         if cancel || state.cancelled {
             state.drag = None;
-        } else if fresh && (targets.is_some() || state.drag.is_some()) {
+        } else if tracking {
             activation = state
-                .gestures(ui, targets.as_ref(), &slots, &rows, rtl)
+                .gestures(ui, targets.as_ref(), slots, &rows, rtl)
                 .or(activation);
         }
         if fresh {
@@ -1039,7 +1157,7 @@ impl Widget for GlassNavigationRail<'_> {
 
         if self.primary < count {
             let t = state.rows[self.primary].value.clamp(0., 1.);
-            let divider = divider_bounds(panel, &slots, item_width, state.offset, t, rtl, snap);
+            let divider = divider_bounds(panel, slots, item_width, state.offset, t, rtl, snap);
             let alpha = secondary_alpha(t);
             if alpha > 0. && divider.is_positive() && divider.intersects(painter.clip_rect()) {
                 let stroke = Stroke::new(0.5_f32, p.divider.gamma_multiply(alpha));
@@ -1055,7 +1173,7 @@ impl Widget for GlassNavigationRail<'_> {
                 }
             }
         }
-        for (i, (row, hit)) in rows.into_iter().zip(hits).enumerate() {
+        for (i, row, hit) in hits {
             let selected = selected == Some(i)
                 || (!expanded
                     && selected.is_some_and(|index| index >= self.primary)
@@ -1063,9 +1181,6 @@ impl Widget for GlassNavigationRail<'_> {
             let t = state.row_fraction(i, self.primary);
             let primary = i < self.primary;
             let visibility = if primary { 1. } else { secondary_alpha(t) };
-            if visibility == 0. || !row.intersects(painter.clip_rect()) || !row.is_positive() {
-                continue;
-            }
             if let Some(mut hit) = hit {
                 if state.activation.is_some_and(|(index, _)| index == i) {
                     if !hit.clicked() {
@@ -1129,7 +1244,11 @@ impl Widget for GlassNavigationRail<'_> {
             } else {
                 p.on_surface
             };
-            let press = tween("row-press", horizontal_drag.is_some_and(|g| g.index == i));
+            let press = if primary {
+                tween("row-press", horizontal_drag.is_some_and(|g| g.index == i))
+            } else {
+                0.
+            };
             let opacity = visibility * (1. - 0.4 * press);
             let color = tint.gamma_multiply(opacity);
             let badge = (badge_visibility > 0.).then(|| {
@@ -1152,7 +1271,11 @@ impl Widget for GlassNavigationRail<'_> {
             let row_painter = painter.with_clip_rect(row);
             let text = (!self.labels[i].is_empty()).then(|| {
                 let mut job = if native {
-                    let mut job = style.layout_job(ui, self.labels[i], color, text_w);
+                    // Selection and press fades change ink, never advances.
+                    // Let the atlas and the fallback painter apply the tint
+                    // without creating a fresh galley for each animation step.
+                    let mut job =
+                        style.layout_job(ui, self.labels[i], Color32::PLACEHOLDER, text_w);
                     job.round_output_to_gui = false;
                     job.break_on_newline = false;
                     job
@@ -1193,10 +1316,16 @@ impl Widget for GlassNavigationRail<'_> {
             }
             if let Some(text) = text {
                 if native {
-                    at.y = native_row_top(row, style.line_height_for(ui), primary, scale);
+                    let line_height = text
+                        .job
+                        .sections
+                        .first()
+                        .and_then(|s| s.format.line_height)
+                        .unwrap_or_else(|| style.line_height_for(ui));
+                    at.y = native_row_top(row, line_height, primary, scale);
                     at += style.galley_offset(ui, &text);
                 }
-                row_painter.galley(at, text, color);
+                crate::typography::paint_galley(&row_painter, at, text, color);
             }
             if let Some(badge) = badge {
                 let original_alpha = ui.opacity();
@@ -1297,6 +1426,7 @@ impl Widget for GlassNavigationRail<'_> {
             ui.ctx().request_repaint();
         }
         state.frame = frame;
+        state.measurements = measurements;
         ui.data_mut(|d| *d.get_temp_mut_or_default::<Option<State>>(id) = Some(state));
         response.with_new_rect(reserved)
     }
@@ -1317,6 +1447,7 @@ fn easing(x: f32) -> f32 {
 
 #[derive(Clone)]
 struct State {
+    measurements: RailMeasurements,
     expanded: bool,
     last_primary: usize,
     last_selected: Option<usize>,
@@ -1352,6 +1483,7 @@ impl State {
         let fraction = Spring::at(f32::from(expanded));
         let main = selected.filter(|&index| index < primary).unwrap_or(0);
         Self {
+            measurements: RailMeasurements::default(),
             expanded,
             last_primary: main,
             last_selected: selected,
@@ -1659,19 +1791,21 @@ mod tests {
         assert_eq!(GlassNavigationRail::width(), 274.);
         assert_eq!(content_height(3, 3), 210.);
         assert_eq!(content_height(3, 2), 227.);
-        let (width, slots) = collapsed_slots(&[60., 100., 40.], 960., true, |v| v);
+        let mut slots = Vec::new();
+        let width = collapsed_slots([60., 100., 40.].into_iter(), 960., true, |v| v, &mut slots);
         assert_eq!(width, 357.);
         assert_eq!(slots, [52., 146., 280., 354.]);
         assert_eq!(slot_at(&slots, 146.), 1);
         assert_eq!(slot_at(&slots, 380.), 2);
-        let (width, slots) = collapsed_slots(&[60., 100., 40.], 400., false, |v| v);
+        let width = collapsed_slots([60., 100., 40.].into_iter(), 400., false, |v| v, &mut slots);
         assert_eq!(width, 238.);
         assert!((slots[3] - 235.).abs() < 0.001);
     }
 
     #[test]
     fn reveal_scrolls_under_the_fixed_header_and_across_the_divider() {
-        let (_, slots) = collapsed_slots(&[30.; 4], 720., true, |v| v);
+        let mut slots = Vec::new();
+        collapsed_slots([30.; 4].into_iter(), 720., true, |v| v, &mut slots);
         let mut state = State::new(true, Some(0), 8, 4, &slots);
         let panel = 200.;
         let limit = content_height(8, 4) - panel;

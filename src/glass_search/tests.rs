@@ -4,6 +4,7 @@ use super::*;
 use egui::{ImeEvent, Pos2, RawInput, epaint::Primitive};
 
 mod ime;
+mod rendering;
 
 fn raw(events: Vec<Event>) -> RawInput {
     RawInput {

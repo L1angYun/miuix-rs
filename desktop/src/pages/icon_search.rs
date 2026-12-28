@@ -45,13 +45,18 @@ impl ResultRows {
         };
         let line = dp(title.line_height_for(ui)).max(dp(24.));
         let height = (2. * dp(16.) + line).max(dp(56.)).round_ui() + 2. * RESULT_PADDING;
-        self.offsets = (0..=count).map(|i| i as f32 * height).collect();
+        self.offsets.clear();
+        self.offsets.extend((0..=count).map(|i| i as f32 * height));
         self.metrics = Some(metrics);
     }
 
     fn show(&mut self, ui: &mut Ui, count: usize, mut render: impl FnMut(&mut Ui, usize)) {
         self.prepare(ui, count);
         let clip = ui.clip_rect();
+        if !clip.is_positive() || ui.opacity() == 0. {
+            ui.add_space(self.offsets[count]);
+            return;
+        }
         let origin = ui.cursor().top();
         let first = self
             .offsets
@@ -62,7 +67,7 @@ impl ResultRows {
         ui.skip_ahead_auto_ids(first);
         let mut end = first;
         let mut delta = 0.;
-        while end < count && ui.cursor().top() < clip.bottom() && clip.is_positive() {
+        while end < count && ui.cursor().top() < clip.bottom() {
             let top = ui.cursor().top();
             render(ui, end);
             let height = (ui.cursor().top() - top).round_ui();
@@ -288,7 +293,11 @@ impl Pages {
         if query != self.last_query {
             query.clone_into(&mut self.last_query);
             self.matches = icon_catalog::search(query);
-            self.search_rows = ResultRows::default();
+            // Reuse only the storage across keystrokes. reset_query releases
+            // it when this search session ends.
+            self.search_rows.offsets.clear();
+            self.search_rows.scroll = None;
+            self.search_rows.block_press = false;
         }
         let suggestions = self.glass_top && query.trim().is_empty();
         let count = if suggestions {
@@ -329,6 +338,7 @@ impl Pages {
             .auto_shrink([false, false]);
         let result = scroll.show(ui, |ui| {
             let mut hit = None;
+            let fallback = Palette::of(ui).on_background;
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add_space(top);
             self.search_rows.show(ui, count, |ui, i| {
@@ -341,7 +351,7 @@ impl Pages {
                 // Keep widget storage bounded by the row slots, not by the
                 // number of distinct queries typed over the page lifetime.
                 if ui
-                    .push_id(i, |ui| row(ui, title, icon, self.weight, active))
+                    .push_id(i, |ui| row(ui, title, icon, self.weight, fallback, active))
                     .inner
                 {
                     hit = Some(i);
@@ -366,7 +376,14 @@ impl Pages {
     }
 }
 
-fn row(ui: &mut Ui, title: &'static str, icon: Option<Symbol>, weight: f32, active: bool) -> bool {
+fn row(
+    ui: &mut Ui,
+    title: &'static str,
+    icon: Option<Symbol>,
+    weight: f32,
+    fallback: egui::Color32,
+    active: bool,
+) -> bool {
     let mut clicked = false;
     ui.add_space(RESULT_PADDING);
     inset(ui, |ui| {
@@ -377,9 +394,7 @@ fn row(ui: &mut Ui, title: &'static str, icon: Option<Symbol>, weight: f32, acti
             }
             if let Some(symbol) = icon {
                 row = row.start_action(move |ui| {
-                    let tint = symbol
-                        .default_color()
-                        .unwrap_or(Palette::of(ui).on_background);
+                    let tint = symbol.default_color().unwrap_or(fallback);
                     ui.add(
                         Icon::new(symbol)
                             .size(24.)
@@ -400,6 +415,35 @@ fn row(ui: &mut Ui, title: &'static str, icon: Option<Symbol>, weight: f32, acti
 mod tests {
     use super::*;
     use egui::{CentralPanel, Frame, Pos2, RawInput, Rect, scroll_area::ScrollBarVisibility, vec2};
+
+    #[test]
+    fn filtering_reuses_empty_row_storage_only_until_the_search_closes() {
+        let ctx = Context::default();
+        let mut pages = Pages::default();
+        pages.toggle_search();
+        let draw = |pages: &mut Pages, query| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 240.))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    pages.search_results(ui, query, 0.);
+                });
+            });
+        };
+        draw(&mut pages, "S");
+        let capacity = pages.search_rows.offsets.capacity();
+        assert!(capacity > SUGGESTIONS.len() + 1);
+        draw(&mut pages, "NoSuchIconName");
+        assert!(pages.search_rows.offsets.is_empty());
+        assert_eq!(pages.search_rows.scroll, None);
+        draw(&mut pages, "");
+        assert_eq!(pages.search_rows.offsets.len(), SUGGESTIONS.len() + 1);
+        assert_eq!(pages.search_rows.offsets.capacity(), capacity);
+        pages.reset_query();
+        assert_eq!(pages.search_rows.offsets.capacity(), 0);
+    }
 
     #[test]
     fn lazy_rows_keep_wrapped_heights_and_widget_ids_across_scroll() {
@@ -456,5 +500,17 @@ mod tests {
         assert_eq!(resized, line * count as f32);
         assert_eq!(draw(500., 0.).1, resized);
         assert_eq!(draw(400., 0.).1, extent);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 2. * line))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ui.set_opacity(0.);
+                let top = ui.cursor().top();
+                rows.show(ui, count, |_, _| panic!("transparent row was built"));
+                assert_eq!(ui.cursor().top() - top, extent);
+            });
+        });
     }
 }

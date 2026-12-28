@@ -9,8 +9,8 @@ use crate::{
     geometry::fill_squircle,
     glass::{nav_content, navigation_events},
     nav::mix_oklab,
-    navigation::weighted_slot,
-    typography::{TextStyle, TextStyles, platform_dp},
+    navigation::{centered, weighted_slot},
+    typography::{TextStyle, TextStyles, paint_galley, platform_dp, uses_platform_metrics},
 };
 use egui::{
     Align, Color32, CursorIcon, EventFilter, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
@@ -408,7 +408,9 @@ fn keyboard(
     armed: &mut Option<(usize, Key)>,
     activations: &mut Vec<(usize, usize)>,
 ) -> Option<usize> {
-    let Some(index) = hits.iter().position(|h| h.enabled() && h.has_focus()) else {
+    let focused = ui.memory(|memory| memory.focused());
+    let Some(index) = focused.and_then(|id| hits.iter().position(|h| h.enabled() && h.id == id))
+    else {
         *armed = None;
         return None;
     };
@@ -470,7 +472,11 @@ fn keyboard(
 fn label(ui: &Ui, text: &str, style: TextStyle, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = style.layout_job(ui, text, Color32::PLACEHOLDER, width);
     job.break_on_newline = false;
-    job.halign = Align::Center;
+    // The desktop glyph atlas expects a left-origin run. Center its line
+    // box in the tab below, without changing hit or ellipsis bounds.
+    if !uses_platform_metrics(ui) {
+        job.halign = Align::Center;
+    }
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     ui.painter().layout_job(job)
 }
@@ -539,9 +545,40 @@ impl Widget for GlassTabRow<'_> {
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let rtl = crate::controls::reading_rtl(ui);
         let id = response.id.with(("glass_tabs", self.mode, n, rtl));
+        let scroll_id = response.id.with("glass_scroll");
+        let outset = if self.shadow { SHADOW_PADDING } else { 0. };
+        // A clipped row has fixed layout bounds. Skip the two font measures
+        // per caption, nested scroll area and all per-tab hit records when
+        // keyboard traversal doesn't need them. Keep the parent's auto IDs
+        // and logical scroll distance independent of the viewport.
+        if !ui.is_rect_visible(rect.expand(outset))
+            && !ui.input(|input| {
+                input
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { .. }))
+            })
+            && !ui.memory(|m| {
+                m.focused()
+                    .is_some_and(|focus| (0..n).any(|i| focus == id.with(i)))
+            })
+        {
+            if self.mode == LayoutMode::Scroll {
+                ui.skip_ahead_auto_ids(1);
+                if let Some(distance) = previous_frame::<f32>(ui, scroll_id) {
+                    publish(ui, scroll_id, distance);
+                }
+            }
+            response.sense |=
+                if segmented || (self.mode != LayoutMode::Scroll && self.drag_to_select) {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                };
+            return response;
+        }
         let gap = self.gap.unwrap_or(if segmented { 8. } else { 12. });
         if self.mode == LayoutMode::Scroll {
-            let scroll_id = response.id.with("glass_scroll");
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .max_rect(rect)
@@ -558,20 +595,22 @@ impl Widget for GlassTabRow<'_> {
             let gap = platform_dp(ui, gap);
             let padding = 2. * platform_dp(ui, SIDE);
             let min_width = platform_dp(ui, self.min_tab_width);
-            let widths: Vec<_> = self
-                .labels
-                .iter()
-                .map(|text| {
-                    let measure = |style: TextStyle| {
-                        style
-                            .single_line_width(ui, text)
-                            .unwrap_or_else(|| label(ui, text, style, f32::INFINITY).size().x)
-                    };
-                    let width = measure(styles.body2).max(measure(styles.subtitle));
-                    min_width.max(width + padding)
-                })
-                .collect();
-            let total = widths.iter().sum::<f32>() + (n - 1) as f32 * gap;
+            let mut rows = Vec::with_capacity(n);
+            let mut total = 0.;
+            for text in self.labels {
+                let measure = |style: TextStyle| {
+                    style
+                        .single_line_width(ui, text)
+                        .unwrap_or_else(|| label(ui, text, style, f32::INFINITY).size().x)
+                };
+                let width =
+                    min_width.max(measure(styles.body2).max(measure(styles.subtitle)) + padding);
+                if !rows.is_empty() {
+                    total += gap;
+                }
+                rows.push(Rect::from_min_size(pos2(total, 0.), vec2(width, height)));
+                total += width;
+            }
             let max_scroll = (total - width).max(0.);
             // rememberScrollState stores distance from logical start, even
             // when the viewport, labels or number of tabs change. Clamp it
@@ -587,12 +626,12 @@ impl Widget for GlassTabRow<'_> {
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
             let out = scroll.show(&mut child, |ui| {
-                let mut rows = Vec::with_capacity(n);
-                let start = ui.next_widget_position();
-                let mut x = start.x + if rtl { (width - total).max(0.) } else { 0. };
-                for w in widths {
-                    rows.push(Rect::from_min_size(pos2(x, start.y), vec2(w, height)));
-                    x += w + gap;
+                let mut shift = ui.next_widget_position().to_vec2();
+                if rtl {
+                    shift.x += (width - total).max(0.);
+                }
+                for row in &mut rows {
+                    *row = row.translate(shift);
                 }
                 ui.allocate_space(vec2(total.max(width), height));
                 self.draw(ui, id, rect, &rows, rtl, &mut response);
@@ -896,6 +935,16 @@ impl GlassTabRow<'_> {
             cancel || !ui.is_enabled() || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
         if press && fresh {
             gesture.cancelled = false;
+        } else if previous.is_none() {
+            // A pill returning from outside the viewport cannot claim the
+            // release of a press from its previous appearance.
+            gesture.cancelled = true;
+        }
+        if !ui.is_rect_visible(rect) {
+            // Focused controls still participate in keyboard traversal. A
+            // captured pointer cannot commit a completely hidden preview.
+            gesture.cancelled = true;
+            gesture.drag = None;
         }
         let buttons = (!draggable && fresh && (press || release)).then(|| button_bounds(ui));
         let paint_clip = ui.clip_rect();
@@ -968,7 +1017,10 @@ impl GlassTabRow<'_> {
             if draggable {
                 gesture.pointer(ui, rows, &hits, self, track, &mut activations);
             }
-            if hits.iter().any(|h| h.has_focus()) {
+            if ui.memory(|m| {
+                m.focused()
+                    .is_some_and(|id| hits.iter().any(|h| h.id == id))
+            }) {
                 ui.input_mut(|input| {
                     input.events.retain(|e| {
                         !matches!(
@@ -1181,9 +1233,18 @@ impl GlassTabRow<'_> {
                     styles.body2
                 };
                 let text = label(ui, self.labels[i], style, inner.width());
-                let pos = row.center() - vec2(0., style.line_height_for(ui) * 0.5)
-                    + style.galley_offset(ui, &text);
-                ui.painter_at(inner).galley(pos, text, ink);
+                let h = style.line_height_for(ui);
+                let pos = if text.job.halign == Align::Min {
+                    let ppp = ui.pixels_per_point();
+                    row.min
+                        + vec2(
+                            centered(row.width() - text.size().x, ppp),
+                            centered(row.height() - h, ppp),
+                        )
+                } else {
+                    row.center() - vec2(0., h * 0.5)
+                } + style.galley_offset(ui, &text);
+                paint_galley(&ui.painter_at(inner), pos, text, ink);
             }
             *response |= hit;
         }

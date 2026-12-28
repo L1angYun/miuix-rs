@@ -416,7 +416,12 @@ impl<'a> Text<'a> {
             _ => ui.clip_rect().intersect(response.rect),
         };
         let painter = ui.painter().with_clip_rect(clip);
-        painter.galley(origin, layout.galley.clone(), ui.visuals().text_color());
+        crate::typography::paint_galley(
+            &painter,
+            origin,
+            layout.galley.clone(),
+            ui.visuals().text_color(),
+        );
         if self.runs.len() > 1 {
             self.actions(ui, &mut response, &layout, origin, clip);
         }

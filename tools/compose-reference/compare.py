@@ -10,6 +10,7 @@ from PIL import Image
 
 from capture import (RAILS, REVISION, ROUTES, TARGET, capture_folder, capture_keys, digest,
                      validate_rail, wide_layout)
+from diff_regions import locate, with_region_panel
 
 CASES = {
     "-glass": "玻璃悬浮栏",
@@ -56,17 +57,26 @@ def region(key, width, height, density, rail="glass"):
     return (42, 1431, 678, 1526)
 
 
-def measure(reference, rust, key, density, rail="glass"):
+def measure(reference, rust, key, density, rail="glass", *, localize=False):
     if reference.shape != rust.shape:
         raise ValueError(f"Different input sizes: {reference.shape}, {rust.shape}")
+    if reference.ndim != 3 or reference.shape[2] != 3 or not reference.size:
+        raise ValueError(f"Expected a nonempty RGB pair, got {reference.shape}")
     h, w, _ = reference.shape
-    diff = np.abs(reference - rust)
+    # Widen before subtraction, even for callers supplying uint8 arrays.
+    diff = np.subtract(reference, rust, dtype=np.int16)
+    np.abs(diff, out=diff)
+    peak = np.maximum(diff[..., 0], diff[..., 1])
+    np.maximum(peak, diff[..., 2], out=peak)
+    over = peak > 16
     crop = region(key, w, h, density, rail)
-    scores = {
-        "size": [w, h], "mae": float(diff.mean()),
-        "percent": float(100 * (diff.max(axis=-1) > 16).mean()),
-        "bounds": crop, "nav": None,
-    }
+    scores = {"size": [w, h], "bounds": crop, "nav": None}
+    if localize:
+        scores["mae"], scores["difference"] = locate(diff, peak, over)
+        scores["percent"] = scores["difference"]["percent"]
+    else:
+        scores["mae"] = float(diff.mean())
+        scores["percent"] = 100 * (int(np.count_nonzero(over)) / (w * h))
     if crop:
         x, y, right, bottom = crop
         scores["nav"] = float(diff[y:bottom, x:right].mean())
@@ -149,18 +159,24 @@ def main(argv=None):
     nav_label = "Rail" if rail == "original" else ("" if routes or wide else "Bar")
     column = max(18, max(map(len, cases)) + len("light") + 1)
     results = []
-    print(f"{'Scene':<{column}} Whole RGB MAE    >16%" + (f"   {nav_label} RGB MAE" if nav_label else ""))
+    print(f"{'Scene':<{column}} Whole RGB MAE    >16%" + (f"   {nav_label} RGB MAE" if nav_label else "") +
+          "    Changed%   Peak (x,y)   Worst region [left,top,right,bottom)")
     for mode in ("light", "dark"):
         for key, label in cases.items():
             name = mode + key
             a, b = (folder / (name + ".png") for folder in (args.reference, args.rust))
-            scores = measure(read(a), read(b), key, port["density"], rail)
+            scores = measure(read(a), read(b), key, port["density"], rail, localize=True)
             if scores["size"] != [port["width"], port["height"]]:
                 raise ValueError(f"Wrong PNG dimensions: {name}")
             row = {"key": key, "label": label, "mode": mode, **scores}
             nav = f"{row['nav']:8.3f}" if row["nav"] is not None else "       -"
+            diff = row["difference"]
+            peak = f"{diff['maxDelta']} {tuple(diff['maxAt'])}" if diff["maxAt"] else "-"
+            worst = diff["regions"][0] if diff["regions"] else None
+            area = f"[{','.join(map(str, worst['bounds']))}) MAE {worst['mae']:.3f}" if worst else "-"
             print(f"{name:<{column}} {row['mae']:12.3f} {row['percent']:7.2f}" +
-                  (f" {nav:>13}" if nav_label else ""))
+                  (f" {nav:>13}" if nav_label else "") +
+                  f" {diff['changedPercent']:10.2f}   {peak:<16} {area}")
             results.append(row)
     data = {"upstream": REVISION, "rust": port["revision"], "frame": port["frame"],
             "density": port["density"], "wide": wide, "routes": routes, "rail": rail,
@@ -173,7 +189,7 @@ def main(argv=None):
             filename = row["mode"] + row["key"] + ".png"
             row["a"] = embed(args.reference / filename)
             row["b"] = embed(args.rust / filename)
-        template = Path(__file__).with_name("desktop.html").read_text(encoding="utf-8-sig")
+        template = with_region_panel(Path(__file__).with_name("desktop.html").read_text(encoding="utf-8-sig"))
         args.html.parent.mkdir(exist_ok=True, parents=True)
         args.html.write_text(template.replace("__DATA__", json.dumps(data).replace("<", "\\u003c")),
                              encoding="utf-8")

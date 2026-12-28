@@ -3,7 +3,7 @@
 // Adapted from GlassNavigationBar.kt and GlassNavigationIndicator.kt (Apache-2.0).
 
 use super::{EDGE, Motion, Spring};
-use egui::Ui;
+use egui::{Color32, Ui};
 
 // Default FloatSpringSpec displacement, in the animated value's own units.
 const VISIBILITY_THRESHOLD: f32 = 0.01;
@@ -116,15 +116,18 @@ impl Motion {
         moving
     }
 
-    pub(super) fn animate(&mut self, ui: &Ui, min_height: f32, rest: [f32; 2]) {
+    pub(super) fn animate(&mut self, ui: &Ui, min_height: f32, rest: [f32; 2]) -> ContentFrame {
         let frame = ui.ctx().cumulative_frame_nr();
+        let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
+        let immediate = ui.style().animation_time <= 0.;
+        let mut moving = false;
         let held = self.gesture.is_some();
         let pressed_scale = if held || self.timing.held {
             crate::glass_press_scale(min_height - 2. * EDGE, 1.)
         } else {
             1.
         };
-        if ui.style().animation_time <= 0. {
+        if immediate {
             if !held {
                 self.aim(rest, false, None);
             }
@@ -135,17 +138,16 @@ impl Motion {
                 held,
                 ..Timing::default()
             };
-        } else if self.frame != frame
-            && self.advance(
-                ui.input(|i| i.stable_dt),
-                pressed_scale,
-                rest,
-                ui.pixels_per_point(),
-            )
-        {
-            ui.ctx().request_repaint();
+        } else if self.frame != frame {
+            moving = self.advance(dt, pressed_scale, rest, ui.pixels_per_point());
         }
         self.frame = frame;
+        ContentFrame {
+            frame,
+            now,
+            immediate,
+            moving,
+        }
     }
 }
 
@@ -204,34 +206,78 @@ impl<T: Copy + PartialEq> ContentTween<T> {
     }
 }
 
-pub(super) fn content<T: Copy + PartialEq + Send + Sync + 'static>(
-    ui: &Ui,
-    id: egui::Id,
-    target: T,
-    interpolate: impl Fn(T, T, f32) -> T,
-) -> T {
-    let frame = ui.ctx().cumulative_frame_nr();
-    let now = ui.input(|i| i.time);
-    let immediate = ui.style().animation_time <= 0.;
-    let (value, moving) = ui.data_mut(|d| {
-        let initial = ContentTween::still(target, frame);
-        let state = d.get_temp_mut_or(id, initial);
-        if immediate {
-            *state = initial;
-        }
-        let value = state.sample(target, frame, now, interpolate);
-        (value, state.from != state.to)
-    });
-    if moving {
-        ui.ctx().request_repaint();
+// One clock and one repaint request for the entire bar. Each destination
+// still owns independent tint and press transitions, including reversals.
+pub(super) struct ContentFrame {
+    frame: u64,
+    now: f64,
+    immediate: bool,
+    pub(super) moving: bool,
+}
+
+impl ContentFrame {
+    pub(super) fn sample(
+        &mut self,
+        ui: &Ui,
+        id: egui::Id,
+        target: Color32,
+        held: bool,
+    ) -> (Color32, f32) {
+        let strength = f32::from(held);
+        ui.data_mut(|data| {
+            let initial = (
+                ContentTween::still(target, self.frame),
+                ContentTween::still(strength, self.frame),
+            );
+            let pair = data.get_temp_mut_or(id, initial);
+            if self.immediate {
+                *pair = initial;
+            }
+            let (color, press) = pair;
+            let tint = color.sample(target, self.frame, self.now, crate::nav::mix_oklab);
+            let alpha = press.sample(strength, self.frame, self.now, |a, b, t| {
+                egui::lerp(a..=b, t)
+            });
+            self.moving |= color.from != color.to || press.from != press.to;
+            (tint, alpha)
+        })
     }
-    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{DragLayout, Motion, at_slot};
-    use super::ContentTween;
+    use super::{Color32, ContentFrame, ContentTween};
+
+    #[test]
+    fn a_still_neighbor_cannot_cancel_the_shared_content_repaint() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let sample = |frame, now, held, immediate| {
+                    let mut clock = ContentFrame {
+                        frame,
+                        now,
+                        immediate,
+                        moving: false,
+                    };
+                    let target = if held { Color32::RED } else { Color32::BLUE };
+                    let result = clock.sample(ui, ui.id().with(0), target, held);
+                    let still = clock.sample(ui, ui.id().with(1), Color32::WHITE, false);
+                    assert_eq!(still, (Color32::WHITE, 0.));
+                    (result, clock.moving)
+                };
+                assert_eq!(sample(1, 0., false, false), ((Color32::BLUE, 0.), false));
+                assert_eq!(sample(2, 0.01, true, false), ((Color32::BLUE, 0.), true));
+                assert_eq!(sample(3, 0.02, true, false), ((Color32::BLUE, 0.), true));
+                let ((color, strength), moving) = sample(4, 0.095, true, false);
+                assert!(moving && color != Color32::RED && color != Color32::BLUE);
+                assert!((strength - 0.5).abs() < 0.0001);
+                assert_eq!(sample(5, 0.18, true, false), ((Color32::RED, 1.), false));
+                assert_eq!(sample(6, 0.2, false, true), ((Color32::BLUE, 0.), false));
+            });
+        });
+    }
 
     #[test]
     fn wide_bar_edges_stop_requesting_frames_even_at_high_refresh_rates() {

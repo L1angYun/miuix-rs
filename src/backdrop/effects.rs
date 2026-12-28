@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from BackdropEffects.kt, ProgressiveBlur.kt and internal/Shaders.kt (Apache-2.0).
 
-use super::level::Level;
+use super::{BlurColors, BlurDefaults, blend::BlendPass, level::Level};
 use egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 
 /// A two-point gradient. Angles are clockwise from +X in degrees. A reversed
@@ -41,7 +41,7 @@ impl ProgressiveBlur {
         ..Self::TOP
     };
 
-    /// Strength shared by blur radius and any immediately following tint.
+    /// Strength shared by blur radius and any immediately following tint or blend.
     /// Invalid geometry or non-finite parameters yield zero strength.
     pub fn strength(self, rect: Rect, point: Pos2) -> f32 {
         if !super::valid_area(rect) || !point.is_finite() {
@@ -100,6 +100,9 @@ pub enum BackdropEffect {
         gradient: Option<ProgressiveBlur>,
     },
     Tint(Color32),
+    /// One ordered set of layers. Directly after a progressive blur, mix the
+    /// entire result with the original pixel using that blur's strength.
+    BlendColors(BlurColors),
 }
 
 /// An ordered sequence of effects. Radii are in logical points, with independent
@@ -164,6 +167,48 @@ impl BackdropEffects {
         self
     }
 
+    /// Apply one blend pass. Only the MiBrightness and MiSaturation modes
+    /// read the corresponding controls here. An empty layer list is a no-op.
+    pub fn blend_colors(mut self, colors: impl Into<BlurColors>) -> Self {
+        let colors = colors.into();
+        if !colors.layers().is_empty() {
+            self.passes
+                .push(BackdropEffect::BlendColors(colors.checked()));
+        }
+        self
+    }
+
+    /// Apply color controls before the blur, ordered layers after it and
+    /// noise once at the end. See [BlurDefaults] for the default settings.
+    pub fn texture_blur(
+        self,
+        radius: Vec2,
+        noise_coefficient: f32,
+        colors: impl Into<BlurColors>,
+    ) -> Self {
+        let colors = colors.into().checked();
+        self.noise_dither(noise_coefficient)
+            .color_controls(colors.brightness, colors.contrast, colors.saturation)
+            .blur(radius)
+            .blend_colors(colors)
+    }
+
+    /// As [Self::texture_blur], with one gradient for the radius and the
+    /// complete layer stack. Even a zero radius can drive the color ramp.
+    pub fn progressive_texture_blur(
+        self,
+        radius: Vec2,
+        gradient: ProgressiveBlur,
+        noise_coefficient: f32,
+        colors: impl Into<BlurColors>,
+    ) -> Self {
+        let colors = colors.into().checked();
+        self.noise_dither(noise_coefficient)
+            .color_controls(colors.brightness, colors.contrast, colors.saturation)
+            .progressive_blur(radius, gradient)
+            .blend_colors(colors)
+    }
+
     /// Dither once at the end, regardless of position in the chain.
     pub fn noise_dither(mut self, coefficient: f32) -> Self {
         if coefficient.is_finite() && coefficient > 0. {
@@ -226,6 +271,14 @@ impl BackdropEffects {
                         *pixel = pixel.blend(color.gamma_multiply(weight));
                     }
                 }
+                BackdropEffect::BlendColors(colors) => {
+                    let blend = BlendPass::new(&colors);
+                    let ramp = progressive.take();
+                    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+                        let weight = ramp.as_ref().map(|r| r(center(i, width)));
+                        *pixel = blend.apply(*pixel, weight);
+                    }
+                }
             }
         }
         if self.noise > 0. {
@@ -256,7 +309,11 @@ impl BackdropEffects {
 fn clamped_radius(mut radius: Vec2) -> Vec2 {
     for axis in 0..2 {
         let r = radius[axis];
-        radius[axis] = if r.is_finite() { r.clamp(0., 100.) } else { 0. };
+        radius[axis] = if r.is_finite() {
+            r.clamp(0., BlurDefaults::MAX_BLUR_RADIUS)
+        } else {
+            0.
+        };
     }
     radius
 }

@@ -445,6 +445,210 @@ fn controls_are_ordered_and_dither_is_deferred() {
 }
 
 #[test]
+fn blend_modes_match_reference_values_on_translucent_inputs() {
+    use BlurBlendMode::*;
+    // Independent double-precision evaluation of the Miuix shader with
+    // straight source (215, 63, 142, 172) and premultiplied destination.
+    let backdrop = Color32::from_rgba_premultiplied(17, 70, 113, 160);
+    let cases = [
+        (Clear, 0, [0, 0, 0, 0]),
+        (Src, 1, [145, 42, 96, 172]),
+        (Dst, 2, [17, 70, 113, 160]),
+        (SrcOver, 3, [151, 65, 133, 224]),
+        (DstOver, 4, [71, 86, 149, 224]),
+        (SrcIn, 5, [91, 27, 60, 108]),
+        (DstIn, 6, [11, 47, 76, 108]),
+        (SrcOut, 7, [54, 16, 36, 64]),
+        (DstOut, 8, [6, 23, 37, 52]),
+        (SrcAtop, 9, [97, 49, 97, 160]),
+        (DstAtop, 10, [65, 63, 112, 172]),
+        (Xor, 11, [60, 39, 72, 116]),
+        (Plus, 12, [162, 112, 209, 255]),
+        (Modulate, 13, [10, 12, 42, 108]),
+        (Screen, 14, [152, 101, 166, 224]),
+        (Overlay, 15, [79, 62, 152, 224]),
+        (Darken, 16, [71, 65, 133, 224]),
+        (Lighten, 17, [151, 86, 149, 224]),
+        (ColorDodge, 18, [133, 101, 180, 224]),
+        (ColorBurn, 19, [60, 39, 123, 224]),
+        (HardLight, 20, [137, 62, 152, 224]),
+        (SoftLight, 21, [86, 72, 150, 224]),
+        (Difference, 22, [139, 59, 89, 224]),
+        (Exclusion, 23, [143, 89, 124, 224]),
+        (Multiply, 24, [69, 50, 115, 224]),
+        (Hue, 25, [141, 55, 123, 224]),
+        (Saturation, 26, [71, 86, 148, 224]),
+        (Color, 27, [141, 55, 123, 224]),
+        (Luminosity, 28, [81, 96, 159, 224]),
+        (LinearLight, 100, [91, 23, 125, 160]),
+        (LinearLightWithGreyscale, 101, [44, 53, 118, 160]),
+        (MiDifference, 102, [85, 43, 53, 160]),
+        (LabLightenWithGreyscale, 103, [40, 86, 130, 160]),
+        (LabDarkenWithGreyscale, 105, [6, 64, 107, 160]),
+        (Lab, 106, [36, 82, 126, 160]),
+        (LinearLightLab, 107, [159, 32, 185, 224]),
+        (MiColorDodge, 118, [79, 85, 145, 160]),
+        (MiColorBurn, 119, [6, 23, 88, 160]),
+        (PlusDarker, 120, [31, 0, 59, 224]),
+        (PlusLighter, 121, [162, 112, 209, 224]),
+        (AlphaBlend, 200, [38, 20, 38, 160]),
+        (MiSaturation, 201, [47, 64, 78, 160]),
+        (MiBrightness, 202, [34, 87, 130, 160]),
+        (MiLuminance, 203, [17, 70, 113, 160]),
+    ];
+    for (mode, id, expected) in cases {
+        assert_eq!(mode as u8, id);
+        let colors = BlurColors::new([BlendColorEntry::from_argb(0xacd73f8e, mode)])
+            .with_controls(0.25, 1., 0.);
+        let mut image = ColorImage::filled([1, 1], backdrop);
+        BackdropEffects::new()
+            .blend_colors(colors)
+            .apply(&mut image, 1.);
+        let actual = image[(0, 0)].to_array();
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "{mode:?} produced {actual:?}, expected {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn texture_colors_reuse_glass_layers_and_only_consume_eight_entries() {
+    let glass = crate::GlassMaterial::pured_thin_glass(true);
+    let colors = BlurColors::from(glass);
+    assert!(
+        colors
+            .layers()
+            .iter()
+            .map(|l| l.srgba)
+            .eq(glass.layers().map(|l| l.srgba))
+    );
+    assert_eq!(colors.layers()[0].mode, BlurBlendMode::PlusDarker);
+    assert_eq!(colors.layers()[1].mode, BlurBlendMode::Luminosity);
+    assert_eq!(colors.layers()[2].mode, BlurBlendMode::Overlay);
+    let effects = BackdropEffects::new().texture_blur(
+        vec2(-1., 101.),
+        BlurDefaults::NOISE_COEFFICIENT,
+        glass,
+    );
+    assert_eq!(
+        effects.noise_coefficient(),
+        crate::GlassMaterialRequest::DEFAULT_NOISE_COEFFICIENT
+    );
+    assert_eq!(
+        effects.passes(),
+        &[
+            BackdropEffect::Blur {
+                radius: vec2(0., 100.),
+                gradient: None
+            },
+            BackdropEffect::BlendColors(colors),
+        ]
+    );
+    let layers = (0..9).map(|i| {
+        assert!(i < 8, "trailing layers must not be read");
+        BlendColorEntry::from(Color32::from_gray(i))
+    });
+    let capped = BlurColors::new(layers);
+    assert_eq!(capped.layers().len(), 8);
+    let mut image = ColorImage::filled([1, 1], Color32::BLACK);
+    BackdropEffects::new()
+        .blend_colors(capped)
+        .apply(&mut image, 1.);
+    assert_eq!(image[(0, 0)], Color32::from_gray(7));
+}
+
+#[test]
+fn progressive_blending_mixes_the_completed_stack_once() {
+    let colors = BlurColors::new([
+        BlendColorEntry::from(Color32::RED),
+        BlendColorEntry::new(Color32::RED, BlurBlendMode::Difference),
+    ]);
+    let mut image = ColorImage::filled([3, 1], Color32::WHITE);
+    BackdropEffects::new()
+        .progressive_texture_blur(
+            Vec2::ZERO,
+            ProgressiveBlur::LEFT,
+            BlurDefaults::PROGRESSIVE_NOISE_COEFFICIENT,
+            colors,
+        )
+        .apply(&mut image, 1.);
+    assert_eq!(image[(1, 0)], Color32::from_gray(128));
+    assert!(image[(0, 0)].r() < image[(1, 0)].r());
+    assert!(image[(1, 0)].r() < image[(2, 0)].r());
+
+    // An empty blend has no effect on the pending ramp. Only the first
+    // non-empty stack consumes it, even when that stack contains a clear.
+    let clear = BlendColorEntry::new(Color32::TRANSPARENT, BlurBlendMode::Clear);
+    BackdropEffects::new()
+        .progressive_blur(Vec2::ZERO, ProgressiveBlur::LEFT)
+        .blend_colors(BlurColors::default())
+        .blend_colors(BlurColors::new([clear]))
+        .blend_colors(BlurColors::new([Color32::BLUE.into()]))
+        .apply(&mut image, 1.);
+    assert!(image.pixels.iter().all(|p| *p == Color32::BLUE));
+}
+
+#[test]
+fn texture_controls_precede_blur_and_empty_layers_leave_the_controls_active() {
+    let mut colors = BlurColors::default().with_controls(0.25, 1., 1.);
+    colors.contrast = f32::NAN;
+    let effects = BackdropEffects::new().texture_blur(Vec2::splat(4.), 0., colors);
+    assert!(matches!(
+        effects.passes(),
+        [
+            BackdropEffect::ColorControls {
+                brightness: 0.25,
+                contrast: 1.,
+                saturation: 1.
+            },
+            BackdropEffect::Blur { .. }
+        ]
+    ));
+    let mut image = ColorImage::filled([2, 2], Color32::BLACK);
+    effects.apply(&mut image, 1.);
+    assert!(image.pixels.iter().all(|p| *p == Color32::from_gray(128)));
+}
+
+#[test]
+fn foreground_logo_uses_the_full_ordered_blend_before_quantization() {
+    use BlurBlendMode::*;
+    // BlurSection.kt uses different three-layer foreground palettes per theme.
+    for (argb, mode, expected) in [
+        (
+            [0xcc4a4a4a, 0xff4f4f4f, 0xff1af200],
+            ColorBurn,
+            [28, 28, 28],
+        ),
+        (
+            [0xe6a1a1a1, 0x4de6e6e6, 0xff1af500],
+            ColorDodge,
+            [182, 238, 242],
+        ),
+    ] {
+        let colors = BlurColors::new([
+            BlendColorEntry::from_argb(argb[0], mode),
+            BlendColorEntry::from_argb(argb[1], LinearLight),
+            BlendColorEntry::from_argb(argb[2], Lab),
+        ]);
+        let mut image = ColorImage::filled([1, 1], Color32::from_rgb(64, 128, 192));
+        BackdropEffects::new()
+            .blend_colors(colors)
+            .apply(&mut image, 1.);
+        let actual = image[(0, 0)].to_array();
+        assert!(
+            actual
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 1)
+        );
+    }
+}
+
+#[test]
 fn a_consumer_reads_past_its_own_edge_but_not_past_the_source() {
     let source = LayerBackdrop::new(Id::new("edge")).background(Color32::BLACK);
     let effects = BackdropEffects::new().blur(vec2(8., 0.));

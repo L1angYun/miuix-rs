@@ -285,24 +285,50 @@ impl std::fmt::Debug for RecordedTextures {
 }
 
 impl RecordedTextures {
-    pub(crate) fn capture(ctx: &Context, shapes: &[ClippedShape]) -> Self {
-        fn collect(shape: &Shape, ids: &mut Vec<TextureId>) {
+    fn all_managed(shapes: &[ClippedShape], mut visit: impl FnMut(TextureId) -> bool) -> bool {
+        fn check(shape: &Shape, visit: &mut impl FnMut(TextureId) -> bool) -> bool {
             if let Shape::Vec(nested) = shape {
-                for child in nested {
-                    collect(child, ids);
-                }
+                nested.iter().all(|child| check(child, visit))
             } else if let TextureId::Managed(id) = shape.texture_id()
                 && id != 0
             {
-                // The font atlas lives with the context. User textures belong
-                // to the backend and cannot be retained by egui.
-                ids.push(TextureId::Managed(id));
+                visit(TextureId::Managed(id))
+            } else {
+                // The default font atlas lives with the context. User
+                // textures belong to the backend and cannot be retained.
+                true
             }
         }
-        let mut ids = Vec::new();
-        for entry in shapes {
-            collect(&entry.shape, &mut ids);
+        shapes.iter().all(|entry| check(&entry.shape, &mut visit))
+    }
+
+    /// Replace a recording in the same context. An unchanged texture set
+    /// needs no new handles, scratch allocation, or texture manager locks.
+    pub(crate) fn recapture(&mut self, ctx: &Context, shapes: &[ClippedShape]) {
+        // Record membership in the sorted handle list. Multiple glyph runs
+        // can reference the same page and paint order can change each frame.
+        let mut seen = 0_u64;
+        if self.0.len() <= u64::BITS as usize
+            && Self::all_managed(shapes, |id| {
+                let Ok(index) = self.0.binary_search_by_key(&id, TextureHandle::id) else {
+                    return false;
+                };
+                seen |= 1 << index;
+                true
+            })
+            && seen.count_ones() as usize == self.0.len()
+        {
+            return;
         }
+        *self = Self::capture(ctx, shapes);
+    }
+
+    pub(crate) fn capture(ctx: &Context, shapes: &[ClippedShape]) -> Self {
+        let mut ids = Vec::new();
+        Self::all_managed(shapes, |id| {
+            ids.push(id);
+            true
+        });
         if ids.is_empty() {
             return Self::default();
         }
@@ -586,6 +612,48 @@ mod tests {
         assert_eq!(count(), Some(1));
         drop(clone);
         assert_eq!(count(), None);
+    }
+
+    #[test]
+    fn recapture_reuses_the_texture_set_and_releases_missing_pages() {
+        let ctx = Context::default();
+        let load = |name| {
+            ctx.load_texture(
+                name,
+                ColorImage::filled([2; 2], Color32::WHITE),
+                TextureOptions::LINEAR,
+            )
+        };
+        let page = load("page");
+        let image = load("image");
+        let (page_id, image_id) = (page.id(), image.id());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(2.));
+        let mesh = Shape::image(page_id, rect, rect, Color32::WHITE);
+        let brush = Shape::Rect(
+            egui::epaint::RectShape::filled(rect, 0., Color32::WHITE).with_texture(image_id, rect),
+        );
+        let draw = |shape| ClippedShape {
+            clip_rect: rect,
+            shape,
+        };
+        let mut held = RecordedTextures::capture(&ctx, &[draw(mesh.clone()), draw(brush.clone())]);
+        assert_eq!(held.0.len(), 2);
+        drop((page, image));
+        let previous = held.clone();
+        held.recapture(
+            &ctx,
+            &[draw(Shape::Vec(vec![brush, mesh.clone(), mesh.clone()]))],
+        );
+        assert!(Arc::ptr_eq(&held.0, &previous.0));
+        drop(previous);
+        held.recapture(&ctx, &[draw(mesh)]);
+        assert!(ctx.tex_manager().read().meta(image_id).is_none());
+        assert_eq!(
+            ctx.tex_manager().read().meta(page_id).unwrap().retain_count,
+            1
+        );
+        held.recapture(&ctx, &[]);
+        assert!(ctx.tex_manager().read().meta(page_id).is_none());
     }
 
     #[test]

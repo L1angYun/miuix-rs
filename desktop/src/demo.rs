@@ -216,7 +216,7 @@ impl Demo {
                 self.catalog
                     .icon_search_insets(safe_top, layout.search_top());
                 self.catalog
-                    .retain_color_page(self.pager.position(), colors);
+                    .retain_pager_resources(self.pager.position(), colors);
                 // Keep the navigation controls' auto IDs independent of how
                 // many pages are visible during a spring or drag.
                 let mut pages =

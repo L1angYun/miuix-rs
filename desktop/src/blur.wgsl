@@ -29,6 +29,9 @@ struct BlurParams {
 // Only the foreground entry point binds this extra uniform. Two symmetric
 // pairs per vector; the last zw are the center weight and active pair count.
 @group(0) @binding(4) var<uniform> folded: array<vec4f, 4>;
+// The progressive resolve reads the bridge from binding 3 and the 1x band
+// here. This entry point has no foreground weight buffer.
+@group(0) @binding(5) var sharp_layer: texture_2d<f32>;
 
 struct Vertex {
     @builtin(position) position: vec4f,
@@ -128,12 +131,10 @@ fn progressive(xy: vec2f) -> f32 {
     return 1.0 - smoothstep(0.0, 1.0, curved);
 }
 
-// Shaders.kt's progressive loop at 1x. With no box prefilter the target
-// sigma is already in source pixels. The 24-tap cap belongs to the downscaled
-// tiers; here wide kernels keep every adjacent pair and their full reach.
-fn progressive_kernel(uv: vec2f, strength: f32) -> vec4f {
+// Shaders.kt's fractional loop. The host supplies a box-compensated radius
+// for each reduced tier. At 1x the direct path uses physical pixel sigma.
+fn progressive_kernel(uv: vec2f, strength: f32, max_radius: f32) -> vec4f {
     let kernel = params.kernel;
-    let max_radius = 2.0 * kernel.z - 1.0;
     let radius = max_radius * strength;
     var color = sample_scene(uv);
     if max_radius < 0.5 || radius <= 0.004 { return color; }
@@ -307,10 +308,7 @@ fn finish(color: vec4f, xy: vec2f, mask: f32, strength: f32) -> vec4f {
     return result;
 }
 
-// DrawBackdropModifier.kt reduces only the recorded scene. Never convolve
-// or interpolate the sharp coverage together with those reduced images.
-@fragment
-fn foreground(v: Vertex) -> @location(0) vec4f {
+fn reduce_scene(v: Vertex) -> vec4f {
     let kernel = params.kernel;
     let stage = kernel.w;
     if stage == 0.0 {
@@ -319,19 +317,26 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
         let at = params.ramp.xy + v.position.xy * kernel.xy;
         return adjust(textureSampleLevel(source, bilinear, clamp(at, params.bounds.xy, params.bounds.zw), 0.0));
     }
-    if stage == 1.0 {
-        // Shaders.kt DOWNSAMPLE_4X_SHADER uses ±1, DOWNSAMPLE_2X_SHADER
-        // uses ±0.25. The latter also handles a fractional final reduction.
-        let at = v.position.xy * kernel.xy;
-        let delta = vec2f(kernel.z) / vec2f(textureDimensions(source, 0));
-        let flip = vec2f(delta.x, -delta.y);
-        let color = textureSampleLevel(source, bilinear, at - delta, 0.0)
-                  + textureSampleLevel(source, bilinear, at + flip, 0.0)
-                  + textureSampleLevel(source, bilinear, at - flip, 0.0)
-                  + textureSampleLevel(source, bilinear, at + delta, 0.0);
-        // Only the last recording step has non-identity color controls.
-        return adjust(color * 0.25);
-    }
+    // Shaders.kt DOWNSAMPLE_4X_SHADER uses ±1, DOWNSAMPLE_2X_SHADER
+    // uses ±0.25. The latter also handles a fractional final reduction.
+    let at = v.position.xy * kernel.xy;
+    let delta = vec2f(kernel.z) / vec2f(textureDimensions(source, 0));
+    let flip = vec2f(delta.x, -delta.y);
+    let color = textureSampleLevel(source, bilinear, at - delta, 0.0)
+              + textureSampleLevel(source, bilinear, at + flip, 0.0)
+              + textureSampleLevel(source, bilinear, at - flip, 0.0)
+              + textureSampleLevel(source, bilinear, at + delta, 0.0);
+    // Only the last recording step has non-identity color controls.
+    return adjust(color * 0.25);
+}
+
+// DrawBackdropModifier.kt reduces only the recorded scene. Never convolve
+// or interpolate the sharp coverage together with those reduced images.
+@fragment
+fn foreground(v: Vertex) -> @location(0) vec4f {
+    let kernel = params.kernel;
+    let stage = kernel.w;
+    if stage < 2.0 { return reduce_scene(v); }
     if stage == 2.0 || stage == 3.0 {
         // Every pair uses the weighted centroid of two adjacent texels,
         // including the single last tap of an odd-radius kernel.
@@ -370,6 +375,91 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
     return finish(color, v.position.xy, mask, 1.0);
 }
 
+fn over_band(base: vec4f, layer: texture_2d<f32>, xy: vec2f, origin: vec2f, scale: f32) -> vec4f {
+    if scale == 0.0 { return base; }
+    let at = xy - origin;
+    let extent = scale * vec2f(textureDimensions(layer, 0));
+    if any(at < vec2f(0.0)) || any(at >= extent) { return base; }
+    let over = textureSampleLevel(layer, bilinear, at / extent, 0.0);
+    return base * (1.0 - over.a) + over;
+}
+
+// Exact 2x box on a texel-aligned RGBA8 recording. A hardware halfway
+// sample followed by a UNORM store can round 127.5 down on one adapter and
+// up on another. That bias then survives every level of the cascade. Recover
+// the integer sum once and use the same nearest-byte rule as the scalar path.
+fn progressive_box_2x(position: vec2f) -> vec4f {
+    let size = textureDimensions(source, 0);
+    var lo = vec2i(0);
+    var hi = vec2i(size) - vec2i(1);
+    if params.kernel.w == 0.0 {
+        lo = clamp(vec2i(floor(params.bounds.xy * vec2f(size))), lo, hi);
+        hi = clamp(vec2i(floor(params.bounds.zw * vec2f(size))), lo, hi);
+    }
+    let origin = vec2i(params.tint.xy) + vec2i(position) * 2;
+    let a = clamp(origin, lo, hi);
+    let b = clamp(origin + vec2i(1), lo, hi);
+    let sum = textureLoad(source, a, 0)
+            + textureLoad(source, vec2i(b.x, a.y), 0)
+            + textureLoad(source, vec2i(a.x, b.y), 0)
+            + textureLoad(source, b, 0);
+    if any(params.controls.xyz != vec3f(0, 1, 1)) { return adjust(sum * 0.25); }
+    return floor((round(sum * 255.0) + 2.0) * 0.25) / 255.0;
+}
+
+@fragment
+fn progressive_level(v: Vertex) -> @location(0) vec4f {
+    let stage = params.kernel.w;
+    if stage < 2.0 {
+        if params.tint.z == 2.0 { return progressive_box_2x(v.position.xy); }
+        return reduce_scene(v);
+    }
+    let size = vec2f(textureDimensions(source, 0));
+    if stage == 5.0 {
+        // Upscale with the actual step, not a ratio of rounded extents.
+        let xy = params.region.xy + v.position.xy;
+        let uv = (xy - params.ramp.xy) / (params.ramp.z * size);
+        var base = textureSampleLevel(source, bilinear, uv, 0.0);
+        if params.controls.w > 0.0 {
+            base = finish(base, v.position.xy, 1.0, 1.0);
+        }
+        let bridge = over_band(base, coverage, xy, params.bounds.xy, params.tint.x);
+        return over_band(bridge, sharp_layer, xy, params.bounds.zw, params.tint.y);
+    }
+
+    // Each band uses the same physical ramp. Its horizontal margin supplies
+    // the vertical taps even where the final overlay is fully transparent.
+    let region = params.region;
+    let xy = region.xy + v.position.xy * region.z;
+    let strength = progressive(xy);
+    let threshold = region.w;
+    var decay = strength;
+    var opacity = 1.0;
+    if threshold > 0.0 {
+        let m = saturate((1.0 - strength - threshold) / (1.0 - threshold));
+        decay = 1.0 - m;
+        if stage >= 3.0 {
+            let slope = select(1.5384615, 1.8181818, region.z == 2.0);
+            opacity = smoothstep(0.0, 1.0, m * select(slope, 1.0, stage == 4.0));
+            if opacity <= 0.004 { return vec4f(0.0); }
+        }
+    }
+    let uv = (v.position.xy + params.tint.xy) / size;
+    var color: vec4f;
+    if stage == 4.0 {
+        // A small 1x handoff uses a single sharp sample and an alpha ramp.
+        color = sample_scene(uv);
+    } else {
+        color = progressive_kernel(uv, decay, params.kernel.z);
+    }
+    if stage == 2.0 { return color; }
+    if color.a > 0.0039 && color.a < 0.996 {
+        color = vec4f(color.rgb / color.a, 1.0);
+    }
+    if threshold > 0.0 { return color * opacity; }
+    return finish(color, v.position.xy, 1.0, strength);
+}
+
 @fragment
 fn gaussian(v: Vertex) -> @location(0) vec4f {
     let kernel = params.kernel;
@@ -382,7 +472,7 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
         if kernel.y != 0.0 { xy += round(region.xy * size); }
         let strength = progressive(xy);
         let at = xy / size;
-        var color = progressive_kernel(at, strength);
+        var color = progressive_kernel(at, strength, 2.0 * kernel.z - 1.0);
         if kernel.y == 0.0 || color.a == 0.0 { return color; }
         if color.a > 0.0039 && color.a < 0.996 {
             color = vec4f(color.rgb / color.a, 1.0);
@@ -408,7 +498,25 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
     }
     let sigma = kernel.z;
     var sum = sample_scene(uv);
-    if sigma >= 0.1 {
+    if sigma >= 0.1 && kernel.w < 2.0 && kernel.y != 0.0 {
+        // The shared glass scratch and destination have identical extents.
+        // Fold adjacent vertical texels into a single linear sample at
+        // their weighted centroid. The horizontal pass still samples the
+        // original 2x2 source blocks, where adjacent taps are two pixels apart.
+        let radius = i32(ceil(3.0 * sigma));
+        let factor = -0.5 / (sigma * sigma);
+        var total = 1.0;
+        for (var i = 1; i <= radius; i += 2) {
+            let d = vec2f(f32(i), f32(i + 1));
+            let weights = exp(factor * d * d);
+            let neighbor = select(0.0, weights.y, i < radius);
+            let combined = weights.x + neighbor;
+            let delta = kernel.xy * (d.x + neighbor / max(combined, 1e-30));
+            sum += combined * (sample_scene(uv - delta) + sample_scene(uv + delta));
+            total += 2.0 * combined;
+        }
+        sum /= total;
+    } else if sigma >= 0.1 {
         // For wide non-glass kernels keep the same support but bound tap count.
         let radius = i32(ceil(3.0 * sigma));
         let taps = select(radius, min(radius, 54), kernel.w >= 2.0);
@@ -427,5 +535,9 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
     if kernel.y == 0.0 || sum.a == 0.0 { return sum; }
     if kernel.w >= 2.0 && kernel.w < 5.0 { return finish(sum, v.position.xy, mask, 1.0); }
     if sigma < 0.1 { return sum; }
-    return vec4f(material(sum.rgb / sum.a) * sum.a, sum.a);
+    // Resolve to the same eight-bit grid as the Rgba8Unorm intermediate.
+    // A surface close to a half step can otherwise round differently at
+    // the render target boundary on different adapters.
+    let result = vec4f(material(sum.rgb / sum.a) * sum.a, sum.a);
+    return floor(result * 255.0 + 0.5) / 255.0;
 }

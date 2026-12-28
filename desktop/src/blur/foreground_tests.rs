@@ -198,6 +198,7 @@ fn static_uniforms_still_render_fresh_scenes_and_release_old_levels() -> crate::
             match &targets.layers[0].passes {
                 LayerFilters::Screen(p) => assert!(p.iter().all(|s| s.uploads == 1)),
                 LayerFilters::Foreground(f) => assert!(f.passes.iter().all(|s| s.uploads == 1)),
+                LayerFilters::Progressive(_) => unreachable!(),
             }
         }
     }

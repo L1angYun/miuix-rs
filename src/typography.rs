@@ -22,7 +22,25 @@ use egui::{
 };
 use std::sync::Arc;
 mod advances;
+mod labels;
 pub(crate) mod mask;
+pub use labels::MeshLabels;
+
+/// Paint a Miuix paragraph without changing its layout or hit-test data.
+/// Compatible desktop faces share subpixel-positioned glyph masks.
+/// Single-line overflow uses the visible glyphs including the ellipsis.
+/// Other fonts, annotated runs and multi-line truncation use egui's painter.
+pub fn paint_galley(
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    galley: Arc<Galley>,
+    fallback: Color32,
+) {
+    if mask::atlas::paint(painter, origin, &galley, fallback).is_none() {
+        painter.galley(origin, galley, fallback);
+    }
+}
+
 #[cfg(test)]
 mod theme_tests;
 
@@ -70,6 +88,7 @@ fn platform_enabled(ctx: &egui::Context) -> bool {
 #[derive(Clone)]
 struct FaceMetrics {
     data: std::sync::Weak<egui::epaint::text::FontData>,
+    subpixel_masks: bool,
     ascent: f32,
     height: f32,
 }
@@ -92,6 +111,7 @@ fn face_metrics(ctx: &egui::Context, font: &FontId) -> Option<FaceMetrics> {
     let units = face.units_per_em()?;
     let metrics = FaceMetrics {
         data: Arc::downgrade(&data),
+        subpixel_masks: mask::atlas::supports(&data),
         ascent: face.ascent_unscaled() / units,
         height: face.height_unscaled() / units,
     };
@@ -322,7 +342,7 @@ impl TextStyle {
     /// bearings. Explicit paragraph indents and the wrap limit stay intact.
     pub fn layout_galley(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> Arc<Galley> {
         let job = self.layout_job(ui, text, color, max_width);
-        let mut galley = ui.painter().layout_job(job);
+        let mut galley = layout_paragraph(ui, job);
         if uses_platform_metrics(ui) {
             return galley;
         }
@@ -377,6 +397,71 @@ impl TextStyle {
         }
         job
     }
+}
+
+/// SkParagraph can break *after* a regular space even if that final blank
+/// does not fit. egui normally breaks at the previous word in this case.
+/// Keep positions and character indices from the same text layout engine.
+pub(crate) fn layout_paragraph(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
+    let original = ui.painter().layout_job(job);
+    let job = &original.job;
+    if original.rows.len() < 2
+        || original.elided
+        || job.justify
+        || job.halign != egui::Align::Min
+        || job.wrap.break_anywhere
+        || !job.wrap.max_width.is_finite()
+        || !uses_platform_metrics(ui)
+    {
+        return original;
+    }
+    let width = job.effective_wrap_width();
+    let overhang = original.rows.windows(2).find_map(|pair| {
+        if pair[0].ends_with_newline {
+            return None;
+        }
+        let gap = pair[0].glyphs.last()?;
+        if gap.chr != ' ' {
+            return None;
+        }
+        let word = &pair[1].glyphs;
+        let end = word.iter().position(|g| g.chr.is_whitespace())?;
+        let blank = &word[end];
+        if end == 0 || blank.chr != ' ' {
+            return None;
+        }
+        let visible = gap.max_x() + word[end - 1].max_x();
+        let excess = gap.max_x() + blank.max_x() - width;
+        (visible <= width && excess > 0.).then_some(blank.advance_width)
+    });
+    let Some(space) = overhang else {
+        return original;
+    };
+    let mut trial = (**job).clone();
+    trial.wrap.max_width += space;
+    let mut candidate = ui.painter().layout_job(trial);
+    if candidate.elided
+        || candidate.rows.len() > original.rows.len()
+        || candidate.rows.iter().any(|row| {
+            row.glyphs
+                .iter()
+                .rev()
+                .find(|g| g.chr != ' ')
+                .is_some_and(|g| g.max_x() > width)
+        })
+        || !original
+            .rows
+            .iter()
+            .zip(candidate.rows.iter())
+            .find(|(a, b)| a.glyphs.len() != b.glyphs.len())
+            .is_some_and(|(a, b)| b.glyphs.len() > a.glyphs.len())
+    {
+        return original;
+    }
+    let adjusted = Arc::make_mut(&mut candidate);
+    adjusted.job = job.clone();
+    adjusted.rect.max.x = adjusted.rect.max.x.min(job.wrap.max_width);
+    candidate
 }
 
 /// Measure and draw both top bars with the same line boxes. The Windows

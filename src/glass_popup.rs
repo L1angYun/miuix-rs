@@ -30,6 +30,7 @@ use std::{f32::consts::TAU, sync::Arc};
 mod back;
 pub use back::*;
 mod dropdown;
+mod indication;
 #[cfg(test)]
 mod lifecycle_tests;
 mod transform;
@@ -99,6 +100,7 @@ pub(crate) use menu_options;
 struct Picture {
     area: Rect,
     palette: Palette,
+    mask: egui::Color32,
     scroll: Id,
     rows: Arc<[ClippedShape]>,
     _textures: crate::icon::RecordedTextures,
@@ -313,6 +315,37 @@ pub(crate) fn take_rows(ctx: &Context, layer: LayerId, start: usize) -> Arc<[Cli
     })
 }
 
+// Transforming even by the identity makes epaint copy a shared mesh, which
+// would detach each settled text run from its cached glyph atlas geometry.
+pub(crate) fn replay_rows(
+    painter: &egui::Painter,
+    rows: &[ClippedShape],
+    panel: Rect,
+    transform: TSTransform,
+) {
+    let panel = panel.intersect(painter.clip_rect());
+    if !panel.is_positive() || painter.opacity() <= 0. || !painter.is_visible() {
+        return;
+    }
+    for row in rows {
+        let clip = panel.intersect(transform * row.clip_rect);
+        if clip.is_positive() {
+            let mut shape = row.shape.clone();
+            if transform != TSTransform::IDENTITY {
+                shape.transform(transform);
+            }
+            painter.with_clip_rect(clip).add(shape);
+        }
+    }
+}
+
+// GlassPopupDefaults keys both the pressed ink and the stack mask to the
+// actual background luminance, including custom and dynamic schemes.
+fn dark_background(background: egui::Color32) -> bool {
+    let [r, g, b, _] = egui::Rgba::from(background).to_rgba_unmultiplied();
+    0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5
+}
+
 pub(crate) fn spring(
     value: &mut f32,
     velocity: &mut f32,
@@ -330,9 +363,11 @@ pub(crate) fn spring(
     let decay = (-k * dt).exp();
     let (s, c) = (freq * dt).sin_cos();
     let x = *value - goal;
-    let b = (*velocity + k * x) / freq;
-    *value = goal + decay * (x * c + b * s);
-    *velocity = decay * (*velocity * c - (x * freq + k * b) * s);
+    // Hover entry is critically damped. sin(wt) / w tends to t at w = 0.
+    let step = if freq == 0. { dt } else { s / freq };
+    let v = *velocity;
+    *value = goal + decay * (x * c + (v + k * x) * step);
+    *velocity = decay * (v * c - (w * w * x + k * v) * step);
     if (*value - goal).abs() < 0.001 && velocity.abs() < 0.01 {
         *value = goal;
         *velocity = 0.;
@@ -412,7 +447,7 @@ impl Picture {
         let alpha = motion.back.popup_fraction(motion.alpha);
         let t = motion.back.popup_fraction(motion.progress).max(0.);
         let rect = popup.frame(self.area, motion);
-        if popup.dropdown && (alpha <= 0. || (motion.open && t <= 0.1)) {
+        if ctx.will_discard() || (popup.dropdown && (alpha <= 0. || (motion.open && t <= 0.1))) {
             return rect;
         }
         let mut paint = ctx.layer_painter(layer).with_clip_rect(popup.host());
@@ -429,15 +464,7 @@ impl Picture {
         let transform = row_transform(self.area, rect);
         // Sample the texture again at the current panel bounds. Scale
         // only the row display list, including the scroll thumb.
-        for row in self.rows.iter() {
-            let clip = rect.intersect(transform.mul_rect(row.clip_rect));
-            if !clip.is_positive() {
-                continue;
-            }
-            let mut shape = row.shape.clone();
-            shape.transform(transform);
-            paint.with_clip_rect(clip).add(shape);
-        }
+        replay_rows(&paint, &self.rows, rect, transform);
         rect
     }
 }
@@ -688,6 +715,13 @@ impl<'a> GlassPopup<'a> {
                     }
                     ui.set_opacity(1.);
                     let palette = Palette::of(ui);
+                    let mask = if self.transform.is_some()
+                        && dark_background(crate::Colors::of(ui).background)
+                    {
+                        egui::Color32::BLACK
+                    } else {
+                        egui::Color32::WHITE
+                    };
                     let layout = |ui: &mut Ui| {
                         let width = self.width.unwrap_or_else(|| measure(ui).clamp(200., 288.));
                         ui.set_width(width.min(available.x));
@@ -698,10 +732,10 @@ impl<'a> GlassPopup<'a> {
                     } else {
                         layout(ui)
                     };
-                    captured = Some((palette, scroll));
+                    captured = Some((palette, mask, scroll));
                     inner
                 });
-            if let (Some(r), Some((palette, scroll))) = (&response, captured) {
+            if let (Some(r), Some((palette, mask, scroll))) = (&response, captured) {
                 // egui registers the expected Area before measuring the rows.
                 // Rebuild even when only its bottom or trailing edge moved,
                 // so the old hit map cannot cover a newly exposed control.
@@ -716,6 +750,7 @@ impl<'a> GlassPopup<'a> {
                 state.picture = Some(Picture {
                     area: r.response.rect,
                     palette,
+                    mask,
                     scroll,
                     _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
                     rows,
@@ -795,6 +830,31 @@ impl<'a> GlassPopup<'a> {
 mod tests {
     use super::*;
     use egui::{CentralPanel, Event, Modifiers, PointerButton, Pos2, RawInput, Sense};
+
+    #[test]
+    fn settled_replay_keeps_the_shared_mesh_and_zero_opacity_emits_nothing() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(24., 30.), vec2(80., 22.));
+        let mut mesh = egui::Mesh::default();
+        mesh.add_colored_rect(rect, egui::Color32::WHITE);
+        let mesh = Arc::new(mesh);
+        let rows = [ClippedShape {
+            clip_rect: rect,
+            shape: egui::Shape::Mesh(mesh.clone()),
+        }];
+        let output = ctx.run(RawInput::default(), |ctx| {
+            let mut painter = ctx.layer_painter(LayerId::background());
+            replay_rows(&painter, &rows, rect, TSTransform::IDENTITY);
+            let count = || ctx.graphics_mut(|g| g.entry(LayerId::background()).next_idx().0);
+            let before = count();
+            painter.set_opacity(0.);
+            replay_rows(&painter, &rows, rect, TSTransform::IDENTITY);
+            assert_eq!(count(), before);
+        });
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Mesh(other) if Arc::ptr_eq(&mesh, other))
+        }));
+    }
 
     #[test]
     fn reveal_keeps_the_aligned_edge_and_the_overlapping_anchor_pivot() {

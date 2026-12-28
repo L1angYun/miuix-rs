@@ -310,13 +310,17 @@ impl<'a> BottomSheet<'a> {
         };
         let key = self.id.with("motion");
         let layer = LayerId::new(Order::Foreground, self.id);
-        let previous = ctx.data(|d| d.get_temp::<State>(key));
+        // Hidden sheets only need a single context read. Don't create a
+        // state entry until the caller actually opens one.
+        let (previous, pending_focus) = ctx.data(|d| match d.get_temp::<State>(key) {
+            Some(state) => (Some(state), None),
+            None => (None, d.get_temp::<(u64, Id)>(key.with("focus"))),
+        });
         if previous.is_none() {
             // A synchronous dismissal still drew the modal on its final
             // pass. egui drops focus behind that layer on the next pass.
-            let focus = key.with("focus");
-            if let Some((pass, target)) = ctx.data(|d| d.get_temp::<(u64, Id)>(focus)) {
-                ctx.data_mut(|d| d.remove::<(u64, Id)>(focus));
+            if let Some((pass, target)) = pending_focus {
+                ctx.data_mut(|d| d.remove::<(u64, Id)>(key.with("focus")));
                 if pass == ctx.cumulative_pass_nr() {
                     restore_focus(ctx, layer, target);
                 }
@@ -422,6 +426,12 @@ impl<'a> BottomSheet<'a> {
                 let mut clip = ui.clip_rect();
                 clip.max.y = clip.bottom().min(screen.bottom() - keyboard);
                 ui.set_clip_rect(clip);
+                // A short sheet can travel the full window height, and the
+                // IME can cover it before its exit completes. Keep measuring
+                // and returning content without painting outside the viewport.
+                if state.drag.is_none() && ui.max_rect().top() >= clip.bottom() {
+                    ui.set_invisible();
+                }
                 if state.phase.closing() {
                     ui.visuals_mut().disabled_alpha = 1.;
                     ui.disable();
@@ -430,7 +440,7 @@ impl<'a> BottomSheet<'a> {
                 let overlay = decoration.filter(|d| d.overlay_header());
                 ui.set_width(width);
                 ui.set_max_height(max_h);
-                let shape = ui.painter().add(Shape::Noop);
+                let shape = ui.is_visible().then(|| ui.painter().add(Shape::Noop));
                 let x = self.inside.x.min((width - 1.) * 0.5);
                 let bottom = self.inside.y.min((max_h - 24.).max(0.));
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
@@ -491,9 +501,10 @@ impl<'a> BottomSheet<'a> {
                     // Paint over the body and shield it from clicks through the header.
                     // Keep callbacks and meshes with different textures out of
                     // the same Shape::Vec for egui's parallel tessellator.
-                    let slots = std::array::from_fn(|_| ui.painter().add(Shape::Noop));
                     let scrolled = overlay.header_scrolled(ui, state.scroll_y);
                     let (mask, info) = state.header.overlay(ui, scrolled);
+                    let slots = (mask > 0.001 && ui.is_visible())
+                        .then(|| std::array::from_fn(|_| ui.painter().add(Shape::Noop)));
                     let mut header = ui.new_child(
                         UiBuilder::new()
                             .id_salt("header")
@@ -510,26 +521,38 @@ impl<'a> BottomSheet<'a> {
                     h = h.max(measured);
                     ui.set_height(h);
                     let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
-                    overlay.header(ui, band, self.radius, mask, slots);
+                    if let Some(slots) = slots {
+                        overlay.header(ui, band, self.radius, mask, slots);
+                    }
                 }
                 ui.set_height(h);
+                let Some(shape) = shape else {
+                    return scroll.inner;
+                };
                 let mut surface = ui.min_rect();
                 let radius = self.radius.min(width * 0.5).min(h);
+                let bottom = screen.bottom() - keyboard;
+                if offset < 0. && surface.bottom() < bottom {
+                    // Compose adds the overscroll extension to the sheet's
+                    // hit area. Don't let clicks on that visible strip reach
+                    // the scrim or inflate the cached natural measurement.
+                    let tail = Rect::from_x_y_ranges(surface.x_range(), surface.bottom()..=bottom);
+                    ui.interact(tail, self.id.with("overscroll"), Sense::click_and_drag());
+                }
                 if let Some(decoration) = decoration {
                     decoration.panel(
                         ui,
                         SheetPaint {
                             slot: shape,
                             rect: surface,
-                            bottom: screen.bottom() - keyboard,
+                            bottom,
                             radius,
                             scrim: dim,
                         },
                     );
-                } else {
+                } else if surface.top() < ui.clip_rect().bottom() {
                     // Extend the bottom corners past the viewport, including overscroll.
-                    surface.max.y =
-                        (screen.bottom() - keyboard).max(surface.bottom()) + radius * 2.;
+                    surface.max.y = bottom.max(surface.bottom()) + radius * 2.;
                     let bg = self.background.unwrap_or_else(|| sheet_background(p));
                     ui.painter().set(shape, squircle_shape(surface, radius, bg));
                 }
@@ -583,7 +606,8 @@ impl<'a> BottomSheet<'a> {
             if state.moving() {
                 ctx.request_repaint();
             }
-            ctx.data_mut(|d| d.insert_temp(key, state));
+            // Overwrite the existing box while animating or dragging.
+            ctx.data_mut(|d| *d.get_temp_mut_or(key, state) = state);
         }
         result
     }
@@ -666,18 +690,16 @@ impl<'a> BottomSheet<'a> {
         }
         if let Some(title) = self.title {
             let text_rect = row.shrink2(vec2(inset, 0.));
-            if text_rect.is_positive() {
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    title.to_owned(),
-                    TextStyles::of(ui).title4.medium().font_id(ui),
-                    p.on_surface,
-                );
+            if text_rect.is_positive() && ui.is_rect_visible(text_rect) {
+                let style = TextStyles::of(ui).title4.medium();
+                let mut job = style.layout_job(ui, title, p.on_surface, text_rect.width());
                 job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
                 let text = ui.painter().layout_job(job);
                 let at = Align2::CENTER_CENTER
                     .align_size_within_rect(text.size(), text_rect)
-                    .min;
-                ui.painter().galley(at, text, p.on_surface);
+                    .min
+                    + style.galley_offset(ui, &text);
+                crate::typography::paint_galley(&ui.painter_at(text_rect), at, text, p.on_surface);
             }
         }
         ui.add_space(12.);
@@ -833,6 +855,10 @@ impl State {
     }
 
     fn gesture(&mut self, ctx: &Context, handle: Id, body: Id, allow: bool, nested: bool) -> bool {
+        let started = ctx.drag_started_id();
+        if self.drag.is_none() && started.is_none() {
+            return false;
+        }
         let (origin, position, down, released, velocity, cancelled) = ctx.input(|i| {
             (
                 i.pointer.press_origin(),
@@ -858,7 +884,7 @@ impl State {
             self.drag = None;
             return false;
         }
-        if let (Some(id), Some(start)) = (ctx.drag_started_id(), origin)
+        if let (Some(id), Some(start)) = (started, origin)
             && down
         {
             let from_body = id == body || Some(id) == self.scroll_drag();
@@ -949,6 +975,11 @@ impl State {
     }
 
     fn advance(&mut self, dt: f32, viewport: f32, motion: SheetMotion, animate: bool) {
+        // A held drag or predictive back is driven by input, not the timer.
+        // Keep the final BackCancel transition even at an exactly zero offset.
+        if self.phase != Phase::BackCancel && !self.moving() {
+            return;
+        }
         let glass = motion == SheetMotion::Glass;
         let closing = self.phase.closing();
         self.elapsed += dt;

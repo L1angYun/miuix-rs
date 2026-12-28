@@ -59,7 +59,18 @@ pub(super) fn search(query: &str) -> Vec<Symbol> {
             buckets[i].push(symbol);
         }
     }
-    buckets.into_iter().flatten().collect()
+    // Like filterIconIndices, keep a single matching bucket as-is. If
+    // several ranks matched, grow the first buffer once in source order.
+    let total: usize = buckets.iter().map(Vec::len).sum();
+    let mut groups = buckets.into_iter().filter(|group| !group.is_empty());
+    let Some(mut result) = groups.next() else {
+        return Vec::new();
+    };
+    result.reserve_exact(total - result.len());
+    for group in groups {
+        result.extend(group);
+    }
+    result
 }
 
 #[cfg(test)]

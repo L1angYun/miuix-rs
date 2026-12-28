@@ -115,18 +115,24 @@ fn check_icon_truncation(ctx: Context, require_native: bool) {
     for width in [720., 728., 715.] {
         let mut raw = scaled_input(1.75);
         raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(width / 1.75, 1000.)));
-        let out = ctx.run(raw, |ctx| {
-            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                native = miuix::typography::uses_platform_metrics(ui);
-                pages.show(ui, 1);
-            });
+        let (out, labels) = miuix::typography::MeshLabels::capture(|| {
+            ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    native = miuix::typography::uses_platform_metrics(ui);
+                    pages.show(ui, 1);
+                });
+            })
         });
         if !native {
             assert!(!require_native);
             return;
         }
         let mut elided = 0;
-        for g in texts(&out).map(|t| t.galley.as_ref()) {
+        for g in out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.as_ref()),
+            Shape::Mesh(mesh) => labels.get(mesh),
+            _ => None,
+        }) {
             if g.job.halign != egui::Align::Center || g.job.wrap.max_rows != 1 {
                 continue;
             }
@@ -513,11 +519,11 @@ fn painted_swatch_remembers_theme_but_current_card_and_recreated_page_follow_liv
     check(&mut pages, dark, dark);
     check(&mut pages, light, dark);
     check(&mut pages, dynamic, dark);
-    pages.retain_color_page(4., light);
-    pages.retain_color_page(3., light);
-    pages.retain_color_page(2., dark);
+    pages.retain_pager_resources(4., light);
+    pages.retain_pager_resources(3., light);
+    pages.retain_pager_resources(2., dark);
     check(&mut pages, dark, light);
-    pages.retain_color_page(0., light);
+    pages.retain_pager_resources(0., light);
     check(&mut pages, dark, dark);
 }
 

@@ -25,7 +25,7 @@ use crate::{
     Colors, Dialog, GlassSurface, Palette,
     geometry::{fill_squircle, squircle_points},
     motion::spring,
-    typography::TextStyles,
+    typography::{TextStyles, paint_galley},
 };
 use egui::{
     Color32, Context, CursorIcon, Id, InnerResponse, Rect, Response, Sense, Shape, Stroke,
@@ -231,7 +231,7 @@ impl Widget for GlassDialogButton<'_> {
         let painter = ui.painter();
         fill_squircle(painter, rect, self.radius, fill);
         let pos = rect.center() - label.size() * 0.5 + text.galley_offset(ui, &label);
-        ui.painter_at(rect).galley(pos, label, ink);
+        paint_galley(&ui.painter_at(rect), pos, label, ink);
         if response.enabled() {
             let target = if response.is_pointer_button_down_on() || response.clicked() {
                 1.

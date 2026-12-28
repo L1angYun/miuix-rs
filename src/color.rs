@@ -15,7 +15,7 @@
 mod grid;
 mod sliders;
 
-pub use sliders::ColorSpace;
+pub use sliders::{ColorSlider, ColorSpace, HsvChannel, OkLabChannel, OkLchChannel};
 
 use crate::{color_space::Hsv, geometry::fill_squircle, motion::spring, theme::Palette};
 use egui::{
@@ -379,14 +379,18 @@ fn strip(ui: &Ui, rect: Rect) {
     ui.painter().add(mesh);
 }
 
+fn picker_width(ui: &Ui, requested: Option<f32>) -> f32 {
+    let width = requested.unwrap_or(ui.available_width());
+    if width.is_finite() {
+        width.max(52.0)
+    } else {
+        260.0
+    }
+}
+
 impl Widget for ColorPicker<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let width = self.width.unwrap_or(ui.available_width());
-        let width = if width.is_finite() {
-            width.max(52.0)
-        } else {
-            260.0
-        };
+        let width = picker_width(ui, self.width);
         if let Some(space) = self.space {
             return sliders::show(ui, self.color, width, space, self.preview, self.alpha);
         }

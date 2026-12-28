@@ -50,21 +50,24 @@ impl Home {
             if self.pager.position().round() as usize != selected {
                 ui.ctx().request_repaint();
             }
+            if !visible.is_positive() {
+                return;
+            }
             let color = miuix::Colors::of(ui).on_background;
             let painter = ui.painter_at(view);
             for (page, offset) in self.pager.visible_pages(count) {
-                let text = format!("Content of {}", TABS[page]);
                 let rect = view.translate(vec2(view.width() * offset, 0.));
                 if !rect.intersects(visible) {
                     continue;
                 }
+                let text = format!("Content of {}", TABS[page]);
                 let info = ui.interact(rect.intersect(visible), hit.id.with(page), Sense::hover());
                 info.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Label, interactive, &text)
                 });
                 let galley = style.layout_galley(ui, &text, color, view.width());
                 let at = rect.min + style.galley_offset(ui, &galley);
-                painter.galley(at, galley, color);
+                miuix::typography::paint_galley(&painter, at, galley, color);
             }
         });
     }

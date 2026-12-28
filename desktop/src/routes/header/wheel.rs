@@ -111,9 +111,13 @@ impl Wheel {
     }
 
     pub(super) fn before(&mut self, ui: &Ui, offset: f32, travel: f32, glass: bool) -> f32 {
+        if !self.smoothing && self.motion.is_none() && self.deferred.is_none() {
+            return offset;
+        }
         if self.smoothing {
-            let fresh = ui.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO);
-            if fresh || ui.input(|i| i.pointer.any_pressed()) {
+            let fresh =
+                ui.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed());
+            if fresh {
                 if lines(ui) == 0. {
                     *self = Self::default();
                 }
@@ -138,8 +142,13 @@ impl Wheel {
             return offset;
         }
         let delta = self.tick(ui.input(|i| i.time));
-        ui.ctx().request_repaint();
-        self.advance(frame, offset, travel, delta, glass)
+        let visible = self.advance(frame, offset, travel, delta, glass);
+        // The final tick is already included in this pass. Only a glass
+        // padding handoff or further motion still needs a following frame.
+        if self.motion.is_some() || self.deferred.is_some() {
+            ui.ctx().request_repaint();
+        }
+        visible
     }
 
     pub(super) fn after(
@@ -153,8 +162,11 @@ impl Wheel {
     ) -> f32 {
         let deferred = self.deferred.map(|p| p.logical);
         let offset = deferred.unwrap_or(current);
+        if !cfg!(target_os = "windows") || !consumed {
+            return offset;
+        }
         let frame = ui.ctx().cumulative_frame_nr();
-        if !cfg!(target_os = "windows") || !consumed || self.last_event == Some(frame) {
+        if self.last_event == Some(frame) {
             return offset;
         }
         let amount = lines(ui);
@@ -190,6 +202,33 @@ impl Wheel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_tick_only_requests_a_frame_if_padding_is_still_deferred() {
+        use egui::{Context, Id, RawInput, UiBuilder};
+
+        for glass in [false, true] {
+            let ctx = Context::default();
+            for _ in 0..3 {
+                let _ = ctx.run(Default::default(), |_| {});
+            }
+            let mut wheel = Wheel::default();
+            let first = wheel.start(0., 20., true);
+            let input = RawInput {
+                time: Some(1.),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let ui = Ui::new(ctx.clone(), Id::new("tick"), UiBuilder::new());
+                assert!(!ctx.has_requested_repaint());
+                let visible = wheel.before(&ui, first, 40., glass);
+                assert_eq!(visible, if glass { first } else { 20. });
+                assert!(wheel.motion.is_none());
+                assert_eq!(wheel.padding_pending(), glass);
+                assert_eq!(ctx.has_requested_repaint(), glass);
+            });
+        }
+    }
 
     #[test]
     fn nested_title_steps_match_recorded_compose_offsets() {

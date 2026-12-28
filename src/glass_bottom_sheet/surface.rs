@@ -4,10 +4,11 @@
 
 use crate::{
     Colors, Palette,
-    glass_effect::{EdgeStroke, GlassColorLayer, GlassEffect, GlassShape},
+    glass_effect::{EdgeStroke, GlassColorLayer, GlassEffect, GlassShape, lighting},
+    material::backdrop,
     sheets::{SheetPaint, sheet_background},
 };
-use egui::{Color32, Frame, InnerResponse, Rect, Shape, TextureId, Ui, Vec2};
+use egui::{Color32, Frame, InnerResponse, Rect, Shape, Stroke, TextureId, Ui, Vec2};
 
 pub struct GlassBottomSheetDefaults;
 
@@ -91,6 +92,9 @@ impl GlassBottomSheetSurface {
     }
 
     pub fn paint(self, ui: &mut Ui, rect: Rect) {
+        if !ui.is_rect_visible(rect) || !rect.is_positive() {
+            return;
+        }
         let slot = ui.painter().add(Shape::Noop);
         self.decorate(
             ui,
@@ -132,40 +136,64 @@ impl GlassBottomSheetSurface {
         if !rect.is_positive() {
             return;
         }
-        let p = Colors::of(ui);
-        let shape = GlassShape::corners(radius, radius, 0., 0.);
         // Use a single backdrop capture for the panel and any upward overscroll.
         let mut extended = rect;
         extended.max.y = extended.bottom().max(bottom);
-        let mut effect = GlassEffect::new().shape(shape).shading(false).fill(
+        if !ui.is_rect_visible(extended) || !extended.intersect(ui.clip_rect()).is_positive() {
+            return;
+        }
+        let p = Colors::of(ui);
+        let shape = GlassShape::corners(radius, radius, 0., 0.);
+        let fallback = || {
             self.color
                 .unwrap_or_else(|| sheet_background(p))
-                .to_opaque(),
-        );
-        if let Some(id) = self.texture {
+                .to_opaque()
+        };
+        if let Some(id) = self.texture
+            && (scrim.a() > 0 || self.layers[0].is_some())
+        {
             let dim = (scrim.a() > 0).then_some(GlassColorLayer::SrcOver(scrim));
-            effect = effect
+            GlassEffect::new()
+                .shape(shape)
+                .shading(false)
+                .fill(fallback())
                 .backdrop_texture(id)
-                .material(dim.into_iter().chain(self.layers.into_iter().flatten()));
+                .material(dim.into_iter().chain(self.layers.into_iter().flatten()))
+                .decorate(ui, extended, slot, None);
+        } else {
+            // A prepared texture or solid fallback needs just one shape.
+            // Move the contour into the fill instead of cloning it for a layer.
+            let path = shape.contour(extended, false);
+            if path.len() < 3 {
+                return;
+            }
+            let body = self
+                .texture
+                .and_then(|id| backdrop(ui.painter(), &path, id, 1.))
+                .map(Shape::mesh)
+                .unwrap_or_else(|| Shape::convex_polygon(path, fallback(), Stroke::NONE));
+            ui.painter().set(slot, body);
         }
-        effect.decorate(ui, extended, slot, None);
         let stroke = self
             .stroke
             .unwrap_or_else(|| Some(EdgeStroke::middle(p.dark)));
-        if let Some(stroke) = stroke {
+        if let Some(stroke) = stroke
+            && stroke.width > 0.
+            && ui.is_rect_visible(rect)
+        {
             // Move the lower stroke below the panel's clip. The extra material
             // below the natural height must not gain a second pair of side edges.
             let mut edge = rect;
             edge.max.y += (stroke.width + stroke.bevel).max(0.) + 1.;
-            let original = ui.clip_rect();
-            ui.set_clip_rect(original.intersect(rect));
-            GlassEffect::new()
-                .shape(shape)
-                .shading(false)
-                .fill(Color32::TRANSPARENT)
-                .stroke(stroke)
-                .paint(ui, edge);
-            ui.set_clip_rect(original);
+            // Draw lighting directly, without a transparent copy of the
+            // entire panel underneath it.
+            let path = shape.contour(edge, false);
+            if path.len() >= 3 {
+                let mesh = lighting(&path, edge, ui.pixels_per_point(), 1., Some(stroke), None);
+                if !mesh.vertices.is_empty() {
+                    ui.painter_at(rect).add(mesh);
+                }
+            }
         }
     }
 }

@@ -8,22 +8,29 @@ use crate::{
     gpu::{Gpu, Result},
 };
 use egui::{Event, FullOutput, PointerButton, Pos2, Shape};
+use miuix::typography::MeshLabels;
 use std::path::Path;
 
 /// Select the visible text of the actual control. The title can wrap and
 /// pushes all following rows down by a font- and density-dependent amount.
+pub(super) fn targets<'a>(
+    output: &'a FullOutput,
+    labels: &'a MeshLabels,
+    label: &'a str,
+) -> impl DoubleEndedIterator<Item = Pos2> + 'a {
+    output.shapes.iter().filter_map(move |s| {
+        let pos = match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => t.visual_bounding_rect().center(),
+            Shape::Mesh(m) if labels.get(m)?.text() == label => m.calc_bounds().center(),
+            _ => return None,
+        };
+        s.clip_rect.contains(pos).then_some(pos)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn target(output: &FullOutput, label: &str, occurrence: usize) -> Option<Pos2> {
-    output
-        .shapes
-        .iter()
-        .filter_map(|s| {
-            let Shape::Text(text) = &s.shape else {
-                return None;
-            };
-            let pos = text.visual_bounding_rect().center();
-            (text.galley.text() == label && s.clip_rect.contains(pos)).then_some(pos)
-        })
-        .nth(occurrence)
+    targets(output, &MeshLabels::default(), label).nth(occurrence)
 }
 
 pub(crate) fn capture(folder: &Path) -> Result<()> {
@@ -86,9 +93,11 @@ fn replay(
                     }],
                     _ => vec![],
                 };
-                output.append(ctx.run(raw, |ctx| gallery.show(ctx)));
+                let (frame, labels) = MeshLabels::capture(|| ctx.run(raw, |ctx| gallery.show(ctx)));
+                output.append(frame);
                 if i == 1 {
-                    pos = target(&output, label, occurrence)
+                    pos = targets(&output, &labels, label)
+                        .nth(occurrence)
                         .ok_or_else(|| format!("No visible navigation target for {name}"))?;
                 }
                 let routes = &gallery.demo.as_ref().unwrap().routes;

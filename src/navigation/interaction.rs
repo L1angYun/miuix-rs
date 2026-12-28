@@ -41,6 +41,25 @@ impl Input {
             return result;
         }
         let events = ui.input(|input| {
+            // An unowned move, wheel or release cannot begin a gesture.
+            // Avoid building a paired event list on every scroll frame.
+            if press.is_none()
+                && !input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::PointerButton {
+                            pressed: true,
+                            button: PointerButton::Primary,
+                            ..
+                        } | Event::Touch {
+                            phase: TouchPhase::Start,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Vec::new();
+            }
             let mut events = crate::glass::navigation_events(input);
             // PointerGone also follows successful touch releases. Preserve
             // the ordering so it only cancels a press still in flight.

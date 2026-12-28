@@ -49,9 +49,16 @@ fn scaled_labels_reserve_space_above_the_system_inset() {
                     .bottom_inset(inset)
                     .font_scale(1.3),
             );
-            let label_height = Caption::new(ui, "Home", 12. * 1.3, 420., true, false)
-                .size()
-                .y;
+            let label_height = Caption::layout(
+                ui,
+                "Home",
+                Caption::rail_style(ui, 12. * 1.3),
+                420.,
+                true,
+                false,
+            )
+            .size()
+            .y;
             assert!(bar.rect.height() - 34. - label_height >= 8. - 0.5);
         }
     });
@@ -453,6 +460,95 @@ fn measure_reports_the_same_wrapped_height_as_paint() {
         assert!(height > 56.75 && height < 156.75);
         assert_eq!(height, ui.add(bar).rect.height());
     });
+}
+
+#[test]
+fn a_reveal_clip_skips_hidden_icons_in_both_bottom_bars() {
+    fn draw<const FLOAT: bool>(visible_width: f32) -> u32 {
+        let drawn = Cell::new(0);
+        frame(&Context::default(), vec![], |ui| {
+            ui.shrink_clip_rect(Rect::from_min_size(
+                ui.min_rect().min,
+                vec2(visible_width, 100.),
+            ));
+            let mut selected = 1;
+            let bar = Navigation::<false, FLOAT>::new(&mut selected, &["First", "Second"])
+                .width(320.)
+                .icon_painter(|_, i, _, _, _| drawn.set(drawn.get() | (1 << i)));
+            assert_eq!(ui.add(bar).rect.width(), 320.);
+            assert_eq!(selected, 1);
+        });
+        drawn.get()
+    }
+    for (width, seen) in [(0., 0), (160., 1), (320., 3)] {
+        assert_eq!(draw::<false>(width), seen);
+        assert_eq!(draw::<true>(width), seen);
+    }
+}
+
+#[test]
+fn clipped_selection_tweens_do_not_wake_the_host_and_reappear_at_elapsed_time() {
+    let ctx = Context::default();
+    let draw = |time, active, clipped| {
+        let second = Cell::new(None);
+        timed_frame(&ctx, time, |ui| {
+            if clipped {
+                ui.shrink_clip_rect(Rect::from_min_size(pos2(0., 150.), vec2(420., 100.)));
+            }
+            let mut selected = active;
+            let bar = NavigationBar::new(&mut selected, &["First", "Second"])
+                .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                .show_divider(false)
+                .icon_painter(|_, index, bounds, _, _| {
+                    if index == 1 {
+                        second.set(Some(bounds.top()));
+                    }
+                });
+            ui.add(bar);
+        });
+        second.get()
+    };
+    for i in 0..5 {
+        assert_eq!(draw(i as f64 / 60., 0, true), None);
+    }
+    assert_eq!(draw(0.1, 1, true), None);
+    assert!(!ctx.has_requested_repaint(), "{:?}", ctx.repaint_causes());
+    assert!((8.0..15.).contains(&draw(0.25, 1, false).unwrap()));
+    assert!(ctx.has_requested_repaint());
+    for i in 0..5 {
+        assert_eq!(draw(0.5 + i as f64 / 60., 1, false), Some(8.));
+    }
+    assert!(!ctx.has_requested_repaint(), "{:?}", ctx.repaint_causes());
+}
+
+#[test]
+fn expanded_rail_stops_repainting_after_its_spring_settles() {
+    let ctx = Context::default();
+    let draw = |time, expanded| {
+        let mut width = 0.;
+        timed_frame(&ctx, time, |ui| {
+            let mut selected = 0;
+            let mut expanded = expanded;
+            width = ui
+                .add(
+                    NavigationRail::new(&mut selected, &["First", "Second"])
+                        .expanded_state(&mut expanded)
+                        .show_divider(false),
+                )
+                .rect
+                .width();
+        });
+        width
+    };
+    assert_eq!(draw(0., false), 80.);
+    assert!((80.0..240.).contains(&draw(1. / 60., true)));
+    assert!(ctx.has_requested_repaint());
+    for i in 2..120 {
+        if draw(i as f64 / 60., true) == 240. && !ctx.has_requested_repaint() {
+            return;
+        }
+    }
+    panic!("rail failed to settle: {:?}", ctx.repaint_causes());
 }
 
 #[test]

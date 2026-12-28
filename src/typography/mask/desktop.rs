@@ -9,6 +9,8 @@
 //! contrast 0.5. The two sampling grids approximate its 9/17 distinct levels.
 //! Snap the local outline to 1/64 px before finding analytic intersections
 //! with the sample rows. The same shape is reusable at integer translations.
+//! MiSans stems in the Windows reference include samples exactly on both
+//! sides of a straight stroke, including its lower and left boundaries.
 //! Layout, fractional pen positions and the baseline come from the caller.
 
 use ab_glyph::OutlinedGlyph;
@@ -81,6 +83,10 @@ struct Scan {
     origin: Vec2,
     first: Vec2,
     pen: Vec2,
+    // Whether the first edge owns its start and the last owns its end.
+    // None until a contour has extended in both dimensions.
+    first_inclusive: Option<bool>,
+    last_inclusive: bool,
     stride: usize,
     height: usize,
     deltas: Vec<i32>,
@@ -95,6 +101,8 @@ impl Scan {
             origin: Vec2::ZERO,
             first: Vec2::ZERO,
             pen: Vec2::ZERO,
+            first_inclusive: None,
+            last_inclusive: false,
             stride: 0,
             height: 0,
             deltas: Vec::new(),
@@ -127,7 +135,50 @@ impl Scan {
     /// the endpoints but leaves its control point unchanged.
     fn segment(&mut self, from: Vec2, control: Option<Vec2>, to: Vec2) {
         self.remaining = self.remaining.saturating_sub(1);
-        if self.remaining == 0 || from.y == to.y {
+        if self.remaining == 0 {
+            return;
+        }
+        // Delay the initial straight run until a turn. An entire contour
+        // may have collapsed onto a sample line when snapped to 1/64 px.
+        if self.first_inclusive.is_none() {
+            let p = self.first;
+            if (p.x == from.x && p.x == to.x && control.is_none_or(|b| b.x == p.x))
+                || (p.y == from.y && p.y == to.y && control.is_none_or(|b| b.y == p.y))
+            {
+                return;
+            }
+            if p != from {
+                self.draw(p, None, from);
+            }
+        }
+        self.draw(from, control, to);
+    }
+
+    fn draw(&mut self, from: Vec2, control: Option<Vec2>, to: Vec2) {
+        if from == to {
+            return;
+        }
+        // TrueType's clockwise exterior has ink on its right in screen
+        // coordinates. The normal half-open scan already owns the top and
+        // right sides. Also include leftward bottoms and upward left sides.
+        let horizontal = from.y == to.y;
+        let vertical = from.x == to.x && control.is_none_or(|b| b.x == from.x);
+        let bottom = horizontal && from.x > to.x;
+        let starts = bottom || from.y < to.y;
+        if self.first_inclusive.is_none() {
+            self.first_inclusive = Some(starts);
+        } else if self.last_inclusive && starts {
+            self.shared_sample(from);
+        }
+        self.last_inclusive = bottom || (vertical && from.y > to.y);
+        if horizontal && !bottom {
+            return;
+        }
+        if bottom || vertical {
+            match self.grid {
+                Grid::Symmetric => self.axis::<4, 4>(from, to),
+                Grid::Horizontal => self.axis::<8, 1>(from, to),
+            }
             return;
         }
         let (a, c, sign) = if from.y < to.y {
@@ -157,12 +208,75 @@ impl Scan {
         }
     }
 
+    fn axis<const NX: usize, const NY: usize>(&mut self, from: Vec2, to: Vec2) {
+        let left = |x: f32| (x * NX as f32 - 0.5).ceil() as usize;
+        let right = |x: f32| (x * NX as f32 + 0.5) as usize;
+        if from.y == to.y {
+            // Only an exact tie needs an extra interval on this subrow.
+            let sample = from.y * NY as f32 - 0.5;
+            let i = sample as usize;
+            if i < self.height * NY && sample == i as f32 {
+                self.delta::<NX>(i / NY, left(to.x), -1);
+                self.delta::<NX>(i / NY, right(from.x), 1);
+            }
+            return;
+        }
+        let (top, bottom, sign, q) = if from.y < to.y {
+            (from.y, to.y, 1, right(from.x))
+        } else {
+            (to.y, from.y, -1, left(from.x))
+        };
+        // A vertical stem crosses at the same x on every subrow. Add its
+        // contribution once per pixel row, including partial end rows.
+        let samples = self.rows::<NY>(top, bottom);
+        let mut start = samples.start;
+        while start < samples.end {
+            let row = start / NY;
+            let end = ((row + 1) * NY).min(samples.end);
+            self.delta::<NX>(row, q, sign * (end - start) as i32);
+            start = end;
+        }
+    }
+
+    // If both adjacent intervals include the same endpoint, their signed
+    // crossings differ by one sample there. Cancel that duplicate only.
+    fn shared_sample(&mut self, p: Vec2) {
+        let (nx, ny) = match self.grid {
+            Grid::Symmetric => (4, 4),
+            Grid::Horizontal => (8, 1),
+        };
+        let x = p.x * nx as f32 - 0.5;
+        let y = p.y * ny as f32 - 0.5;
+        let (i, j) = (x as usize, y as usize);
+        if x == i as f32 && y == j as f32 && i / nx < self.stride - 1 && j / ny < self.height {
+            let at = (j / ny) * self.stride + i / nx;
+            self.deltas[at] += 1;
+            self.deltas[at + 1] -= 1;
+        }
+    }
+
     fn span(&mut self, top: f32, bottom: f32, sign: i32, x_at: impl Fn(f32) -> f32) {
         // Specialize both the grid and the intersection outside the inner loop.
         match self.grid {
             Grid::Symmetric => self.crossings::<4, 4>(top, bottom, sign, x_at),
             Grid::Horizontal => self.crossings::<8, 1>(top, bottom, sign, x_at),
         }
+    }
+
+    fn rows<const NY: usize>(&mut self, top: f32, bottom: f32) -> std::ops::Range<usize> {
+        // Half-open intervals include a shared vertex once. At a minimum the
+        // two equal crossings cancel, and at a maximum both are excluded.
+        let row = |y: f32| ((y * NY as f32 - 0.5).ceil() as usize).min(self.height * NY);
+        let start = row(top);
+        let end = row(bottom);
+        if start >= end {
+            return 0..0;
+        }
+        self.remaining = self.remaining.saturating_sub(end - start);
+        if self.remaining == 0 {
+            return 0..0;
+        }
+        start..end
     }
 
     fn crossings<const NX: usize, const NY: usize>(
@@ -172,31 +286,23 @@ impl Scan {
         sign: i32,
         x_at: impl Fn(f32) -> f32,
     ) {
-        // Half-open intervals include a shared vertex once. At a minimum the
-        // two equal crossings cancel, and at a maximum both are excluded.
-        let row = |y: f32| ((y * NY as f32 - 0.5).ceil() as usize).min(self.height * NY);
-        let start = row(top);
-        let end = row(bottom);
-        if start >= end {
-            return;
-        }
-        self.remaining = self.remaining.saturating_sub(end - start);
-        if self.remaining == 0 {
-            return;
-        }
-        for sample in start..end {
+        for sample in self.rows::<NY>(top, bottom) {
             let y = (sample as f32 + 0.5) / NY as f32;
             let q = (x_at(y) * NX as f32 + 0.5) as usize;
-            let column = q / NX;
-            if column >= self.stride - 1 {
-                continue;
-            }
-            // One crossing covers part of this pixel and all subsequent
-            // pixels until a crossing of the opposite winding cancels it.
-            let at = (sample / NY) * self.stride + column;
-            self.deltas[at] += sign * (NX - q % NX) as i32;
-            self.deltas[at + 1] += sign * (q % NX) as i32;
+            self.delta::<NX>(sample / NY, q, sign);
         }
+    }
+
+    fn delta<const NX: usize>(&mut self, row: usize, q: usize, sign: i32) {
+        let column = q / NX;
+        if column >= self.stride - 1 {
+            return;
+        }
+        // One crossing covers part of this pixel and all subsequent
+        // pixels until a crossing of the opposite winding cancels it.
+        let at = row * self.stride + column;
+        self.deltas[at] += sign * (NX - q % NX) as i32;
+        self.deltas[at + 1] += sign * (q % NX) as i32;
     }
 
     fn paint(&self, image: &mut ColorImage, left: usize, top: usize, lut: &[u8; 17]) {
@@ -226,6 +332,7 @@ impl OutlineBuilder for Scan {
     fn move_to(&mut self, x: f32, y: f32) {
         self.first = self.map(x, y);
         self.pen = self.first;
+        self.first_inclusive = None;
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
@@ -258,6 +365,9 @@ impl OutlineBuilder for Scan {
 
     fn close(&mut self) {
         self.edge(self.first);
+        if self.last_inclusive && self.first_inclusive == Some(true) {
+            self.shared_sample(self.first);
+        }
     }
 }
 
@@ -359,6 +469,98 @@ mod tests {
         let mut image = ColorImage::filled([scan.stride - 1, 1], Color32::TRANSPARENT);
         scan.paint(&mut image, 0, 0, &COVERAGE[0]);
         image.pixels.iter().map(|p| p.a()).collect()
+    }
+
+    #[test]
+    fn straight_boundaries_include_samples_once_even_at_corners_and_counters() {
+        fn trace(scan: &mut Scan, points: &[(f32, f32)]) {
+            scan.move_to(points[0].0, -points[0].1);
+            for &(x, y) in &points[1..] {
+                scan.line_to(x, -y);
+            }
+            scan.close();
+        }
+        for (grid, nx, ny) in [(Grid::Symmetric, 4, 4), (Grid::Horizontal, 8, 1)] {
+            let mut scan = Scan::new(grid, 1.);
+            let dx = 0.5 / nx as f32;
+            let dy = 0.5 / ny as f32;
+            for offset in [-1. / 64., 0., 1. / 64.] {
+                let l = dx + offset;
+                let r = 1. - l;
+                let b = 1. - dy - offset;
+                for t in [0., dy + offset] {
+                    if t >= b {
+                        continue;
+                    }
+                    // Count actual sample centres independently of the
+                    // winding buffer. A counter removes its strict interior.
+                    let mut solid = 0;
+                    let mut hole = 0;
+                    for j in 0..ny {
+                        let y = (j as f32 + 0.5) / ny as f32;
+                        for i in 0..nx {
+                            let x = (i as f32 + 0.5) / nx as f32;
+                            solid += usize::from(l <= x && x <= r && t <= y && y <= b);
+                            hole += usize::from(l < x && x < r && t < y && y < b);
+                        }
+                    }
+                    let mut rect = [(l, t), (r, t), (r, b), (l, b)];
+                    let factor = 16 / (nx * ny);
+                    // A font may start a contour on any corner.
+                    for _ in 0..4 {
+                        scan.begin(Vec2::ZERO, 1, 1);
+                        trace(&mut scan, &rect);
+                        assert_eq!(row(&scan), [COVERAGE[0][solid * factor]]);
+
+                        scan.begin(Vec2::ZERO, 1, 1);
+                        trace(&mut scan, &[(0., 0.), (1., 0.), (1., 1.), (0., 1.)]);
+                        let mut counter = rect;
+                        counter.reverse();
+                        trace(&mut scan, &counter);
+                        assert_eq!(row(&scan), [COVERAGE[0][16 - hole * factor]]);
+                        rect.rotate_left(1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contours_collapsed_onto_a_sample_line_leave_no_ink() {
+        for (grid, x, y) in [
+            (Grid::Symmetric, 0.125, 0.375),
+            (Grid::Horizontal, 0.0625, 0.5),
+        ] {
+            let mut scan = Scan::new(grid, 1.);
+            scan.begin(Vec2::ZERO, 2, 1);
+            scan.move_to(x, 0.);
+            scan.line_to(x, -1.);
+            scan.quad_to(x, -0.75, x, -0.25);
+            scan.close();
+            scan.move_to(0., -y);
+            scan.line_to(2., -y);
+            scan.line_to(0.25, -y);
+            scan.close();
+            assert_eq!(row(&scan), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn a_stem_groups_subrows_without_filling_its_partial_ends() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        scan.begin(Vec2::ZERO, 2, 3);
+        scan.move_to(0.125, -0.5);
+        scan.line_to(1.875, -0.5);
+        scan.line_to(1.875, -2.25);
+        scan.line_to(0.125, -2.25);
+        scan.close();
+        let mut image = ColorImage::filled([2, 3], Color32::TRANSPARENT);
+        scan.paint(&mut image, 0, 0, &COVERAGE[0]);
+        for (row, level) in [8, 16, 4].into_iter().enumerate() {
+            for col in 0..2 {
+                assert_eq!(image[(col, row)].a(), COVERAGE[0][level]);
+            }
+        }
     }
 
     #[test]

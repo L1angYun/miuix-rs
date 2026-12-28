@@ -2,30 +2,86 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from MainPage.kt and GroupedCardItems.kt (Apache-2.0).
 
-use egui::{Id, Ui};
+use egui::{
+    Id, Ui,
+    epaint::{TextureAtlas, mutex::Mutex},
+};
+use miuix::typography::{TextStyle, TextStyles, uses_platform_metrics};
+use std::sync::{Arc, Weak};
+
+/// The catalog has a fixed set of non-interactive headings. Keep only
+/// their measured sizes. The visible text always uses the live palette.
+#[derive(Default)]
+pub(super) struct Captions {
+    atlas: Weak<Mutex<TextureAtlas>>,
+    layout: Option<(TextStyle, bool, f32)>,
+    sizes: Vec<(&'static str, egui::Vec2)>,
+}
+
+impl Captions {
+    pub(super) fn begin(&mut self, ui: &Ui) {
+        let layout = (
+            TextStyles::of(ui).subtitle,
+            uses_platform_metrics(ui),
+            ui.pixels_per_point(),
+        );
+        let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        if self.layout != Some(layout) || !std::ptr::eq(self.atlas.as_ptr(), Arc::as_ptr(&atlas)) {
+            self.layout = Some(layout);
+            self.atlas = Arc::downgrade(&atlas);
+            self.sizes.clear();
+        }
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, name: &'static str) {
+        let previous = self.sizes.iter_mut().find(|(label, _)| *label == name);
+        if let Some((_, size)) = &previous
+            && size.x == ui.available_width()
+            && !ui.is_rect_visible(egui::Rect::from_min_size(
+                ui.available_rect_before_wrap().min,
+                *size,
+            ))
+        {
+            // Same allocation and auto ID as SmallTitle, with no text layout.
+            ui.allocate_space(*size);
+            return;
+        }
+        // Parent and subtitle insets sum to the source's 28dp.
+        let hit = ui.add(miuix::SmallTitle::new(name).inset(16.));
+        let measured = hit.intrinsic_size.unwrap_or(hit.rect.size());
+        if let Some((_, size)) = previous {
+            *size = measured;
+        } else {
+            self.sizes.push((name, measured));
+        }
+    }
+}
 
 /// Boundaries follow LazyColumn items, including off-screen rows. Marking
 /// each start after the gap assigns that gap to the preceding item's padding.
 pub(super) struct Items {
     start: f32,
-    sizes: Vec<f32>,
+    sizes: Option<Vec<f32>>,
 }
 
 impl Items {
-    pub(super) fn new(ui: &Ui) -> Self {
+    pub(super) fn new(ui: &Ui, last_count: Option<usize>) -> Self {
         Self {
             start: ui.next_widget_position().y,
-            sizes: Vec::new(),
+            // The scroll area consumes the vector. Reserve its last measured
+            // length on subsequent passes, never the old item heights.
+            sizes: last_count.map(Vec::with_capacity),
         }
     }
 
     pub(super) fn next(&mut self, ui: &Ui) {
+        let Some(sizes) = &mut self.sizes else { return };
         let y = ui.next_widget_position().y;
-        self.sizes.push(y - self.start);
+        sizes.push(y - self.start);
         self.start = y;
     }
 
-    pub(super) fn finish(mut self, ui: &Ui) -> Vec<f32> {
+    pub(super) fn finish(mut self, ui: &Ui) -> Option<Vec<f32>> {
         self.next(ui);
         self.sizes
     }
@@ -66,6 +122,45 @@ mod tests {
     use super::*;
     use crate::{home::Home, routes::Routes};
     use egui::{CentralPanel, Context, Frame, Pos2, RawInput, Rect, ScrollArea, UiBuilder, vec2};
+
+    #[test]
+    fn clipped_headings_reserve_the_same_height_and_id_after_reflow() {
+        let ctx = Context::default();
+        miuix::typography::set_platform_metrics(&ctx, true);
+        let mut captions = Captions::default();
+        let mut render = |width, font_size, clipped| {
+            TextStyles {
+                subtitle: TextStyle::new(font_size),
+                ..Default::default()
+            }
+            .apply(&ctx);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                ..Default::default()
+            };
+            let mut layout = None;
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    if clipped {
+                        ui.set_clip_rect(Rect::NOTHING);
+                    }
+                    captions.begin(ui);
+                    captions.show(ui, "Basic Component");
+                    layout = Some((ui.next_auto_id(), ui.next_widget_position().y));
+                });
+            });
+            layout.unwrap()
+        };
+        let wide = render(480., 16., false);
+        assert_eq!(render(480., 16., true), wide);
+        let narrow = render(100., 16., true);
+        assert!(narrow.1 > wide.1);
+        assert_eq!(render(100., 16., false), narrow);
+        let larger = render(100., 26., true);
+        assert!(larger.1 > narrow.1);
+        assert_eq!(render(100., 26., false), larger);
+        assert_eq!(captions.sizes.len(), 1);
+    }
 
     #[test]
     fn home_measures_full_sections_fixed_rows_and_the_single_trailing_spacer() {

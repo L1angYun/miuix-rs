@@ -14,6 +14,7 @@ use egui::{
 };
 use std::sync::{Arc, Weak};
 
+pub(super) mod atlas;
 mod desktop;
 
 #[cfg(test)]

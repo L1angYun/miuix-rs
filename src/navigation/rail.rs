@@ -140,10 +140,12 @@ impl Options<'_> {
                 frame,
             };
             let spring = data.get_temp_mut_or_insert_with(id.with("rail-expand"), || rest);
-            if !animate {
+            if !animate || !dt.is_finite() {
                 *spring = rest;
             } else if spring.frame != frame {
-                spring.advance(target, dt);
+                if spring.value != target || spring.velocity != 0. {
+                    spring.advance(target, dt);
+                }
                 spring.frame = frame;
             }
             *spring
@@ -183,19 +185,22 @@ impl Options<'_> {
                 self.descriptions[**expanded as usize],
             )
         });
-        let color = Palette::of(ui).on_surface_container;
-        if hit.enabled() && (pressed || hit.hovered() || hit.has_focus()) {
-            ui.painter().circle_filled(
-                at,
-                button * 0.5,
-                color.gamma_multiply(if pressed { 0.1 } else { 0.06 }),
+        // Keep the scrollable toggle in keyboard order when it is off screen.
+        if ui.is_rect_visible(rect) {
+            let color = Palette::of(ui).on_surface_container;
+            if hit.enabled() && (pressed || hit.hovered() || hit.has_focus()) {
+                ui.painter().circle_filled(
+                    at,
+                    button * 0.5,
+                    color.gamma_multiply(if pressed { 0.1 } else { 0.06 }),
+                );
+            }
+            Symbol::Sidebar.paint(
+                ui.painter(),
+                Rect::from_center_size(at, Vec2::splat(m.icon)),
+                color,
             );
         }
-        Symbol::Sidebar.paint(
-            ui.painter(),
-            Rect::from_center_size(at, Vec2::splat(m.icon)),
-            color,
-        );
         if hit.clicked() {
             **expanded = !**expanded;
             ui.ctx().request_repaint();
@@ -246,6 +251,7 @@ impl Metrics {
 struct RailRow {
     caption: Caption,
     label_size: Vec2,
+    label_start_px: f32,
     height: f32,
 }
 
@@ -262,17 +268,25 @@ fn scaled_box(child: Vec2, scale: f32, max_width: f32) -> (Vec2, Vec2) {
     (size, shift)
 }
 
-fn label_size(
+// NavigationRailItemLabel places the 16sp Text with placeWithLayer(x, y)
+// and scales it around the child centre. The Text starts at the left of
+// that transformed box. Its advance can be shorter than the measured box.
+fn layer_start_px(width: f32, scaled_width: f32, scale: f32) -> f32 {
+    let inset = ((scaled_width - width) * 0.5 + 0.5).floor();
+    inset + width * (1.0 - scale) * 0.5
+}
+
+fn label_metrics(
     ui: &Ui,
     caption: &mut Caption,
     expanded: TextStyle,
     scale: f32,
     max_width: f32,
-) -> Vec2 {
+) -> (Vec2, f32) {
     let size = caption.size();
     let galley = &caption.galley;
     if scale == 1.0 || !caption.platform || galley.rows.len() != 1 {
-        return size;
+        return (size, 0.);
     }
     let density = ui.pixels_per_point();
     let limit = (max_width * density).round();
@@ -282,7 +296,7 @@ fn label_size(
     } else if let Some(width) = expanded.single_line_width(ui, galley.text()) {
         (width * density).round().min(child_limit)
     } else {
-        return size;
+        return (size, 0.);
     };
     let child = vec2(width, (expanded.line_height_for(ui) * density).round());
     let (scaled, mut shift) = scaled_box(child, scale, limit);
@@ -295,7 +309,56 @@ fn label_size(
         shift.y += full * scale - small;
     }
     caption.offset += shift / density;
-    scaled / density
+    (scaled / density, layer_start_px(child.x, scaled.x, scale))
+}
+
+impl RailRow {
+    fn paint_label(
+        &self,
+        painter: &Painter,
+        center: egui::Pos2,
+        left: Option<f32>,
+        color: Color32,
+    ) {
+        if color == Color32::TRANSPARENT || !painter.clip_rect().is_positive() {
+            return;
+        }
+        let caption = &self.caption;
+        if caption.platform
+            && let Some(left) = left
+            && let Some(row) = caption.galley.rows.first()
+            && let Some(first) = row.glyphs.first()
+        {
+            let baseline = center.y - caption.galley.rect.center().y
+                + caption.offset.y
+                + row.pos.y
+                + first.pos.y;
+            let density = painter.pixels_per_point();
+            let start = (left * density).round() + self.label_start_px;
+            let residual = (start - start.round()) / density;
+            // platform_title caches masks on integer origins. Keep the
+            // layer's fractional translation on the mask quad alone.
+            let layer = painter.layer_id();
+            let index =
+                (residual != 0.).then(|| painter.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
+            if crate::typography::mask::platform_title(
+                painter,
+                &caption.galley,
+                pos2(start.round() / density, baseline),
+                color,
+            ) {
+                if let Some(index) = index {
+                    painter.ctx().graphics_mut(|g| {
+                        g.entry(layer).mutate_shape(index, |s| {
+                            s.shape.translate(vec2(residual, 0.));
+                        });
+                    });
+                }
+                return;
+            }
+        }
+        caption.paint(painter, center, color);
+    }
 }
 
 impl<const V: bool, const F: bool> Navigation<'_, V, F> {
@@ -337,6 +400,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         let expandable = self.rail.state.is_some() || self.rail.expanded;
         let expanded_label = TextStyle::new(16. * self.font_scale).medium();
         let label_sp = egui::lerp(12.0..=16., t);
+        let label_style = Caption::rail_style(ui, label_sp * self.font_scale);
         let label_scale = if expandable { label_sp / 16.0 } else { 1. };
         let rows: Vec<_> = self
             .labels
@@ -349,13 +413,14 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                     column_width
                 };
                 let max = m.round(egui::lerp(column_width..=inline, t));
-                let size = label_sp * self.font_scale;
-                let mut caption = Caption::new(ui, label, size, max, false, expandable);
-                let label_size = label_size(ui, &mut caption, expanded_label, label_scale, max);
+                let mut caption = Caption::layout(ui, label, label_style, max, false, expandable);
+                let (label_size, label_start_px) =
+                    label_metrics(ui, &mut caption, expanded_label, label_scale, max);
                 let height = m.row_height(label_size.y, t);
                 RailRow {
                     caption,
                     label_size,
+                    label_start_px,
                     height,
                 }
             })
@@ -377,10 +442,13 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         };
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let palette = Palette::of(ui);
-        ui.painter()
-            .rect_filled(rect, 0., self.color.unwrap_or(palette.page_surface));
+        let visible = ui.is_rect_visible(rect);
+        if visible {
+            ui.painter()
+                .rect_filled(rect, 0., self.color.unwrap_or(palette.page_surface));
+        }
         consume_background(ui, response.id, rect);
-        if self.divider {
+        if visible && self.divider {
             let x = if rtl {
                 rect.left()
             } else {
@@ -426,16 +494,13 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 Sense::hover(),
             );
             let mut y = area.top();
-            let rects: Vec<_> = rows
-                .iter()
-                .map(|row| {
-                    let rect =
-                        Rect::from_min_size(pos2(area.left(), y), vec2(column_width, row.height));
-                    y += row.height;
-                    rect
-                })
-                .collect();
-            for tab in self.tabs(ui, &mut response, &rects) {
+            let rects = rows.iter().map(|row| {
+                let rect =
+                    Rect::from_min_size(pos2(area.left(), y), vec2(column_width, row.height));
+                y += row.height;
+                rect
+            });
+            for tab in self.tabs(ui, &mut response, rects) {
                 if ui.is_rect_visible(tab.hit.rect) {
                     self.paint_row(ui, &tab, &rows[tab.index], t, rtl, m);
                 }
@@ -498,7 +563,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 paint.rect_filled(cell, 0., overlay);
             }
         }
-        let label = if has_icon {
+        let (label, origin) = if has_icon {
             self.paint_icon(
                 ui,
                 tab,
@@ -515,11 +580,14 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 .max(0.);
             let stacked = m.margin + m.icon + 3. * m.gap;
             let top = m.round(egui::lerp(stacked..=((row.height - size.y) * 0.5), t));
-            pos2(x(left + size.x * 0.5), cell.top() + top + size.y * 0.5)
+            let center = pos2(x(left + size.x * 0.5), cell.top() + top + size.y * 0.5);
+            // placeRelative mirrors the outer label box. The transform
+            // inside it uses physical coordinates in either direction.
+            (center, expandable.then_some(center.x - size.x * 0.5))
         } else {
-            cell.center()
+            (cell.center(), None)
         };
-        row.caption.paint(&paint, label, p.on_surface_container);
+        row.paint_label(&paint, label, origin, p.on_surface_container);
         tab.focus(ui, if expandable { indicator } else { cell });
     }
 }
@@ -527,6 +595,73 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_start_keeps_the_unrounded_ink_width_at_each_scale() {
+        for (width, scale, start) in [
+            (51., 1., 0.),
+            (51., 0.875, 0.1875),
+            (51., 0.75, 0.375),
+            (56., 0.75, 0.),
+            (86., 0.75, 0.75),
+            (55., 0.75, -0.125),
+        ] {
+            let (size, _) = scaled_box(vec2(width, 27.), scale, 120.);
+            assert_eq!(layer_start_px(width, size.x, scale), start);
+        }
+    }
+
+    #[test]
+    fn rail_labels_share_a_left_anchored_mask_and_translate_only_their_own_quad() {
+        use crate::typography::{FontWeight, set_platform_metrics};
+        use egui::{CentralPanel, Context, FontDefinitions, FontFamily, Frame, RawInput, Shape};
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        let family = fonts.families[&FontFamily::Proportional].clone();
+        for weight in [FontWeight::Normal, FontWeight::Medium] {
+            fonts.families.insert(weight.family(), family.clone());
+        }
+        ctx.set_fonts(fonts);
+        set_platform_metrics(&ctx, true);
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(1.25);
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let caption =
+                    Caption::layout(ui, "Item", Caption::rail_style(ui, 16.), 160., false, true);
+                let mut row = RailRow {
+                    label_size: caption.size(),
+                    caption,
+                    label_start_px: 0.,
+                    height: 56.,
+                };
+                for (center, phase) in [(56., 0.), (56.5, 0.), (56., 0.375), (56., -0.125)] {
+                    row.label_start_px = phase;
+                    row.paint_label(ui.painter(), pos2(center, 40.), Some(20.), Color32::BLACK);
+                }
+            });
+        });
+        let masks: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some((mesh.texture_id, mesh.calc_bounds(), s.clip_rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(masks.len(), 4);
+        assert_eq!(masks[0], masks[1]);
+        for (i, phase) in [(2, 0.375), (3, -0.125)] {
+            assert_eq!(masks[0].0, masks[i].0);
+            assert_eq!(masks[0].2, masks[i].2);
+            let shift = (masks[i].1.min - masks[0].1.min) * out.pixels_per_point;
+            assert!((shift - vec2(phase, 0.)).length() < 1e-4);
+        }
+    }
 
     #[test]
     fn collapsed_label_uses_the_expanded_line_box_and_centred_child_origin() {

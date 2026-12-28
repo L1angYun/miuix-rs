@@ -28,7 +28,9 @@ use egui::{
 };
 pub use icon::{CascadingDropdownResponse, IconCascadingDropdownMenu, IconDropdownMenu};
 pub use placement::*;
+pub use rows::{DropdownArrowEndAction, DropdownColors, DropdownRow};
 use rows::{draw_rows, popup_size};
+use std::borrow::Cow;
 
 /// An option with an optional leading symbol and second line.
 #[derive(Clone, Copy, Debug)]
@@ -126,12 +128,49 @@ enum Items<'a> {
 }
 
 #[derive(Clone, Copy)]
+struct Options<'a> {
+    items: Items<'a>,
+    selected: Option<usize>,
+    colors: Option<DropdownColors>,
+}
+
+impl<'a> Options<'a> {
+    fn rows(self) -> Vec<Row<'a>> {
+        self.items.rows(self.selected).collect()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Row<'a> {
     index: (usize, usize),
     item: DropdownItem<'a>,
 }
 
 impl<'a> Items<'a> {
+    // In the common indexed case a closed spinner only needs its chosen label.
+    // Grouped preferences allocate a string only for a multi-line selection.
+    fn value(self, index: Option<usize>) -> Cow<'a, str> {
+        if let Some(index) = index {
+            let label = match self {
+                Self::Labels(labels) => labels.get(index).copied(),
+                Self::Single(items) => items.get(index).map(|item| item.text),
+                Self::Groups(_) => None,
+            };
+            return Cow::Borrowed(label.filter(|s| !s.trim().is_empty()).unwrap_or_default());
+        }
+        let mut labels = self
+            .rows(None)
+            .filter(|row| row.item.selected && !row.item.text.trim().is_empty())
+            .map(|row| row.item.text);
+        let mut value = Cow::Borrowed(labels.next().unwrap_or_default());
+        for label in labels {
+            let joined = value.to_mut();
+            joined.push('\n');
+            joined.push_str(label);
+        }
+        value
+    }
+
     // Skip empty entries without renumbering the indices reported to the caller.
     fn rows(self, selected: Option<usize>) -> impl Iterator<Item = Row<'a>> {
         let groups = match self {
@@ -172,6 +211,7 @@ pub struct DropdownMenu<'a> {
     row: Preference<'a>,
     selected: Option<&'a mut usize>,
     items: Items<'a>,
+    colors: Option<DropdownColors>,
     show_value: bool,
     collapse: bool,
     height: f32,
@@ -206,6 +246,7 @@ impl<'a> DropdownMenu<'a> {
             row: Preference::new(title).clickable(),
             selected,
             items,
+            colors: None,
             show_value: false,
             collapse: !matches!(items, Items::Groups(entries) if entries.len() > 1),
             height: f32::INFINITY,
@@ -215,6 +256,12 @@ impl<'a> DropdownMenu<'a> {
             root_scaffold: true,
             back: 0.,
         }
+    }
+
+    /// Override the option colors without changing the preference title or arrow.
+    pub fn colors(mut self, colors: DropdownColors) -> Self {
+        self.colors = Some(colors);
+        self
     }
 
     pub fn summary(mut self, text: &'a str) -> Self {
@@ -275,19 +322,11 @@ impl<'a> DropdownMenu<'a> {
     pub fn show(self, ui: &mut Ui) -> DropdownResponse {
         let index = self.selected.as_deref().copied();
         let has_items = self.items.rows(index).next().is_some();
-        let mut value = String::new();
-        if self.show_value {
-            for row in self
-                .items
-                .rows(index)
-                .filter(|r| r.item.selected && !r.item.text.trim().is_empty())
-            {
-                if !value.is_empty() {
-                    value.push('\n');
-                }
-                value.push_str(row.item.text);
-            }
-        }
+        let value = if self.show_value {
+            self.items.value(index)
+        } else {
+            Cow::Borrowed("")
+        };
         let title = self.row.title;
         let row = ui
             .add_enabled_ui(has_items, |ui| {
@@ -299,7 +338,11 @@ impl<'a> DropdownMenu<'a> {
         let mut response = row.response;
         let id = Popup::default_response_id(&response);
         let ctx = ui.ctx();
-        let rows: Vec<_> = self.items.rows(index).collect();
+        let options = Options {
+            items: self.items,
+            selected: index,
+            colors: self.colors,
+        };
         let mut activated = None;
         let expanded;
         if let Some(cancel) = self.dialog {
@@ -318,6 +361,7 @@ impl<'a> DropdownMenu<'a> {
                 .scrollable(false)
                 .min_body_height(62. + 48.)
                 .show_open(ctx, &mut live, |ui| {
+                    let rows = options.rows();
                     ui.spacing_mut().item_spacing.y = 0.;
                     if !ui.is_sizing_pass()
                         && ui
@@ -335,7 +379,9 @@ impl<'a> DropdownMenu<'a> {
                         .max_height(limit)
                         .min_scrolled_height(0.)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| draw_options(owner, ui, id, &rows, true));
+                        .show(ui, |ui| {
+                            draw_options(owner, ui, id, &rows, true, options.colors)
+                        });
                     crate::list_popup::paint_thumb(
                         ui,
                         &list,
@@ -375,7 +421,7 @@ impl<'a> DropdownMenu<'a> {
             (expanded, activated) = show_options(
                 ui,
                 &anchor,
-                &rows,
+                options,
                 self.collapse,
                 ListPopup::new(&anchor)
                     .max_height(self.height)
@@ -409,16 +455,18 @@ pub(crate) fn block_popup_background(ui: &Ui, id: Id, bounds: Rect) {
     ui.interact(bounds, id.with("dismiss"), Sense::CLICK | Sense::DRAG);
 }
 
-fn popup_activation(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) -> Option<(usize, usize)> {
+fn popup_activation<'a>(
+    ctx: &egui::Context,
+    id: Id,
+    mut rows: impl Iterator<Item = Row<'a>>,
+) -> Option<Row<'a>> {
     let target = ctx
         .interaction_snapshot(|i| i.clicked)
         .or_else(|| ctx.memory(|m| m.focused()))?;
     if !ctx.read_response(target)?.clicked() {
         return None;
     }
-    rows.iter()
-        .find(|row| row.item.enabled && id.with(row.index) == target)
-        .map(|row| row.index)
+    rows.find(|row| row.item.enabled && id.with(row.index) == target)
 }
 
 impl Widget for DropdownMenu<'_> {
@@ -446,6 +494,12 @@ impl<'a> SpinnerPreference<'a> {
 
     pub fn from_entries(title: &'a str, entries: &'a [DropdownEntry<'a>]) -> Self {
         Self(DropdownMenu::from_entries(title, entries)).show_value(true)
+    }
+
+    /// Overrides the popup or dialog row colors.
+    pub fn colors(mut self, colors: DropdownColors) -> Self {
+        self.0 = self.0.colors(colors);
+        self
     }
 
     pub fn summary(mut self, text: &'a str) -> Self {
@@ -606,15 +660,16 @@ fn draw_options(
     id: Id,
     rows: &[Row<'_>],
     dialog: bool,
+    colors: Option<DropdownColors>,
 ) -> Option<(usize, usize)> {
     let styles = crate::typography::TextStyles::of(owner);
     let rtl = menu_rtl(owner);
     let render = |ui: &mut Ui| {
         if rtl == menu_rtl(ui) {
-            draw_rows(ui, id, rows, dialog)
+            draw_rows(ui, id, rows, dialog, colors)
         } else {
             let mut list = ui.new_child(egui::UiBuilder::new().ui_stack_info(direction_info(rtl)));
-            let hit = draw_rows(&mut list, id, rows, dialog);
+            let hit = draw_rows(&mut list, id, rows, dialog, colors);
             ui.advance_cursor_after_rect(list.min_rect());
             hit
         }
@@ -629,7 +684,7 @@ fn draw_options(
 fn show_options(
     ui: &Ui,
     response: &Response,
-    rows: &[Row<'_>],
+    options: Options<'_>,
     collapse: bool,
     popup: ListPopup<'_>,
     root_scaffold: bool,
@@ -650,14 +705,18 @@ fn show_options(
     if response.clicked() && !open {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
-    if open || response.clicked() {
-        popup = popup.measured_size(popup_size(ui, rows, visible.width().max(0.)));
-    }
+    let rows = if open || response.clicked() {
+        let rows = options.rows();
+        popup = popup.measured_size(popup_size(ui, &rows, visible.width().max(0.)));
+        rows
+    } else {
+        Vec::new()
+    };
     if let Some(out) = popup.show(|panel| {
         if !panel.is_sizing_pass() && ctx.data_mut(|d| d.remove_temp::<bool>(pending)).is_some() {
-            focus_start(ctx, id, rows);
+            focus_start(ctx, id, &rows);
         }
-        let hit = draw_options(ui, panel, id, rows, false);
+        let hit = draw_options(ui, panel, id, &rows, false, options.colors);
         if collapse && hit.is_some() {
             panel.close();
         }
@@ -679,6 +738,32 @@ mod touch_tests;
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, pos2};
+
+    #[test]
+    fn single_values_borrow_the_label_and_grouped_values_skip_blank_selections() {
+        let labels = Items::Labels(&["A", "B", "   "]);
+        assert!(matches!(labels.value(Some(1)), Cow::Borrowed("B")));
+        assert!(matches!(labels.value(Some(2)), Cow::Borrowed("")));
+        assert!(matches!(labels.value(Some(9)), Cow::Borrowed("")));
+        let first = [
+            DropdownItem::new("A").selected(true),
+            DropdownItem::new("  ").selected(true),
+        ];
+        let last = [DropdownItem::new("B").selected(true)];
+        assert!(matches!(
+            Items::Single(&first).value(Some(0)),
+            Cow::Borrowed("A")
+        ));
+        let groups = [
+            DropdownEntry::new(&first),
+            DropdownEntry::new(&last).enabled(false),
+        ];
+        assert!(matches!(
+            Items::Groups(&groups[..1]).value(None),
+            Cow::Borrowed("A")
+        ));
+        assert_eq!(Items::Groups(&groups).value(None), "A\nB");
+    }
 
     #[test]
     fn grouped_items_preserve_indices_and_combine_enabled_flags() {

@@ -10,6 +10,14 @@ use tauri::Window;
 type Owner = (bool, Id);
 type Session = (Owner, WindowIme);
 
+// On Windows Tao 0.38 emits ReceivedImeText only for GCS_RESULTSTR at
+// WM_IME_ENDCOMPOSITION. Keep its fallback result in the same focus-transfer
+// batch as a native commit, even if the editor could not attach the subclass.
+pub(super) fn fallback_commit(input: &mut Input, text: &str) {
+    input.ime(miuix_ime_win32::Edit::Commit(text.to_owned()));
+    input.ime(miuix_ime_win32::Edit::End);
+}
+
 // IMM events drained before this frame all belong to the previous editor.
 // egui handles focus and pointer selection before keyboard events, so an
 // unsplit batch could paste the result into the field that was just clicked.
@@ -385,14 +393,24 @@ mod tests {
     fn click_and_native_result_in_either_order_only_edit_the_composition_owner() {
         for old in [0, 1] {
             for result_first in [false, true] {
-                for commit in [false, true] {
-                    switch_fields(old, result_first, commit);
+                for result in [
+                    ResultKind::Preedit,
+                    ResultKind::Commit,
+                    ResultKind::Fallback,
+                ] {
+                    switch_fields(old, result_first, result);
                 }
             }
         }
     }
 
-    fn switch_fields(old: usize, result_first: bool, commit: bool) {
+    enum ResultKind {
+        Preedit,
+        Commit,
+        Fallback,
+    }
+
+    fn switch_fields(old: usize, result_first: bool, result: ResultKind) {
         let ctx = Context::default();
         let mut input = Input::default();
         let mut values = [String::from("A"), String::from("B")];
@@ -416,8 +434,10 @@ mod tests {
         frame(input.take([735, 1470], 1.75, 0.));
         ctx.memory_mut(|m| m.request_focus(ids[old]));
         frame(input.take([735, 1470], 1.75, 0.1));
-        input.ime(Edit::Begin);
-        input.ime(Edit::Preedit("ni".into()));
+        if !matches!(result, ResultKind::Fallback) {
+            input.ime(Edit::Begin);
+            input.ime(Edit::Preedit("ni".into()));
+        }
         let (_, bounds) = frame(input.take([735, 1470], 1.75, 0.2));
 
         let next = 1 - old;
@@ -431,11 +451,14 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ];
-        if commit {
-            input.ime(Edit::Commit("你".into()));
-            input.ime(Edit::End);
-        } else {
-            input.ime(Edit::Preedit("nin".into()));
+        let commit = !matches!(result, ResultKind::Preedit);
+        match result {
+            ResultKind::Commit => {
+                input.ime(Edit::Commit("你".into()));
+                input.ime(Edit::End);
+            }
+            ResultKind::Fallback => fallback_commit(&mut input, "你"),
+            ResultKind::Preedit => input.ime(Edit::Preedit("nin".into())),
         }
         let mut raw = input.take([735, 1470], 1.75, 0.3);
         if result_first {

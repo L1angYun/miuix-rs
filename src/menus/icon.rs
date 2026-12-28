@@ -3,7 +3,9 @@
 // Adapted from IconButton.kt and the overlay/window icon dropdown menus
 // in compose-miuix-ui (Apache-2.0).
 
-use super::{DropdownEntry, DropdownResponse, Items, cascade, show_options};
+use super::{
+    DropdownColors, DropdownEntry, DropdownResponse, Items, Options, cascade, show_options,
+};
 use crate::{Colors, Symbol};
 use egui::{
     Color32, CursorIcon, Rect, Response, Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
@@ -34,6 +36,7 @@ pub struct IconMenu<'a, const CASCADING: bool> {
     symbol: Symbol,
     description: &'a str,
     entries: &'a [DropdownEntry<'a>],
+    colors: Option<DropdownColors>,
     enabled: bool,
     collapse: bool,
     max_height: f32,
@@ -49,6 +52,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             symbol,
             description: symbol.name(),
             entries,
+            colors: None,
             enabled: true,
             collapse: C || entries.len() <= 1,
             max_height: f32::INFINITY,
@@ -56,6 +60,12 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             root_scaffold: true,
             back: 0.,
         }
+    }
+
+    /// Option colors shared by the primary and secondary lists.
+    pub fn colors(mut self, colors: DropdownColors) -> Self {
+        self.colors = Some(colors);
+        self
     }
 
     /// Accessible label for the trigger. Defaults to the symbol name.
@@ -106,8 +116,12 @@ impl<'a, const C: bool> IconMenu<'a, C> {
         self
     }
 
-    fn trigger(&self, ui: &mut Ui) -> (Response, Items<'a>) {
-        let items = Items::Groups(self.entries);
+    fn trigger(&self, ui: &mut Ui) -> (Response, Options<'a>) {
+        let items = Options {
+            items: Items::Groups(self.entries),
+            selected: None,
+            colors: self.colors,
+        };
         let side = 40.0_f32.round_to_pixels(ui.pixels_per_point());
         let (id, rect) = ui.allocate_space(Vec2::splat(side));
         let response = if self.enabled && self.entries.iter().any(|group| !group.items.is_empty()) {
@@ -168,11 +182,10 @@ impl<'a, const C: bool> IconMenu<'a, C> {
 impl IconMenu<'_, false> {
     pub fn show(self, ui: &mut Ui) -> DropdownResponse {
         let (mut response, items) = self.trigger(ui);
-        let rows: Vec<_> = items.rows(None).collect();
         let (expanded, activated) = show_options(
             ui,
             &response,
-            &rows,
+            items,
             self.collapse,
             crate::ListPopup::new(&response)
                 .max_height(self.max_height)
@@ -295,7 +308,7 @@ mod tests {
         let _ = Context::default().run(Default::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
                 let (hit, items) = multi.trigger(ui);
-                let rows: Vec<_> = items.rows(None).collect();
+                let rows = items.rows();
                 assert!(hit.enabled());
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].index, (1, 0));

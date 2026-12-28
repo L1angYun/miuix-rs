@@ -95,6 +95,97 @@ fn delegating_discrete_back_keeps_the_outer_swipe_available() {
 }
 
 #[test]
+fn a_side_button_and_its_key_aliases_are_consumed_by_one_stack_once() {
+    for aliases in [false, true] {
+        let ctx = Context::default();
+        let mut inner = NavDisplay::new("inner");
+        let mut outer = NavDisplay::new("outer");
+        let mut child = NavController {
+            back_stack: vec![1, 2, 3],
+        };
+        let mut parent = NavController {
+            back_stack: vec![4, 5],
+        };
+        let mut events = vec![Event::PointerButton {
+            pos: pos2(20., 40.),
+            button: PointerButton::Extra1,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }];
+        if aliases {
+            events.extend([key_down(Key::BrowserBack), key_down(Key::Escape)]);
+        }
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let bounds = ctx.screen_rect();
+                inner.update(ctx, &mut child, bounds, true);
+                inner.update(ctx, &mut child, bounds, true);
+                outer.update(ctx, &mut parent, bounds, true);
+            },
+        );
+        assert_eq!(child.back_stack, [1, 2]);
+        assert_eq!(parent.back_stack, [4, 5]);
+        assert_eq!(inner.driver().phase(), NavPhase::Programmatic);
+        assert_eq!(outer.driver().phase(), NavPhase::Idle);
+    }
+}
+
+#[test]
+fn a_recreated_display_with_the_same_salt_rejects_the_previous_hosts_callbacks() {
+    let mut old = Host::new();
+    let stale = old
+        .display
+        .begin_predictive_back_session(&old.ctx, &old.nav)
+        .unwrap();
+    drop(old);
+    let mut h = Host::new();
+    let fresh = h
+        .display
+        .begin_predictive_back_session(&h.ctx, &h.nav)
+        .unwrap();
+    assert_ne!(stale, fresh);
+    let sample = CrossActivityGesture {
+        progress: 0.35,
+        ..Default::default()
+    };
+    assert!(!stale.progress(&mut h.display, &h.ctx, sample));
+    assert!(!stale.finish(&mut h.display, &h.ctx, &mut h.nav, true, 2.));
+    assert_eq!(h.display.driver().depth(), 1.);
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert!(fresh.progress(&mut h.display, &h.ctx, sample));
+    assert!(fresh.finish(&mut h.display, &h.ctx, &mut h.nav, true, 2.));
+    assert_eq!(h.nav.back_stack, [1]);
+}
+
+#[test]
+fn duplicate_predictive_samples_need_no_redraw_but_vertical_movement_does() {
+    let mut h = Host::new();
+    h.frame(0., vec![]);
+    let session = h
+        .display
+        .begin_predictive_back_session(&h.ctx, &h.nav)
+        .unwrap();
+    let mut sample = CrossActivityGesture {
+        progress: 0.25,
+        ..Default::default()
+    };
+    assert!(session.progress(&mut h.display, &h.ctx, sample));
+    for frame in 1..=4 {
+        h.frame(frame as f64 / 60., vec![]);
+    }
+    assert!(!h.ctx.has_requested_repaint());
+    assert!(session.progress(&mut h.display, &h.ctx, sample));
+    assert!(!h.ctx.has_requested_repaint());
+    sample.touch_delta_y = 20.;
+    assert!(session.progress(&mut h.display, &h.ctx, sample));
+    assert!(h.ctx.has_requested_repaint());
+}
+
+#[test]
 fn resize_preserves_the_active_swipe_extent_and_resamples_it_on_next_down() {
     let mut h = Host::new();
     h.frame(0., vec![button(10., true)]);

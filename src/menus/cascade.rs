@@ -3,8 +3,8 @@
 // Adapted from CascadingListPopupLayout.kt and CascadingMorphContent.kt.
 
 use super::{
-    CascadingDropdownResponse, Items, MenuLayout, MenuPlacement, Row, focus_start, host::Host,
-    morph::Morph, popup_activation, request_window, rows::*,
+    CascadingDropdownResponse, Items, MenuLayout, MenuPlacement, Options, Row, focus_start,
+    host::Host, morph::Morph, popup_activation, request_window, rows::*,
 };
 use crate::{
     Colors,
@@ -231,6 +231,7 @@ impl State {
         placement: MenuPlacement,
         rtl: bool,
         rows: &[Row<'_>],
+        colors: Option<DropdownColors>,
     ) -> Option<Activation> {
         let id = Popup::default_response_id(anchor);
         let fill = Colors::of(ui).surface_container;
@@ -251,13 +252,14 @@ impl State {
             rect,
             rtl,
             ui.is_enabled() && self.open.is_none(),
-            |ui| draw_primary(ui, id, rows, self.open, arrow),
+            |ui| draw_primary(ui, id, rows, colors),
         );
         self.primary_scroll = Some(scroll);
         self.primary = Some(Panel::capture(ui, begin, layout, rect, [16.; 4], fill));
 
         let sub = id.with("children");
-        if self.open.is_none()
+        let was_collapsed = self.open.is_none();
+        if was_collapsed
             && let Some(index) = selected
             && let Some(row) = rows.iter().find(|r| r.index == index && r.item.enabled)
         {
@@ -270,12 +272,6 @@ impl State {
                 self.anchor = ui.ctx().read_response(id.with(index)).map(|r| r.rect);
                 self.open = Some(index);
                 self.displayed = Some(index);
-                let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
-                if children.iter().any(|child| child.item.enabled) {
-                    focus_start(ui.ctx(), sub, &children);
-                } else {
-                    ui.memory_mut(|m| m.request_focus(sub.with("header")));
-                }
                 ui.ctx().request_repaint();
             }
         }
@@ -291,6 +287,13 @@ impl State {
         {
             let row = rows[i];
             let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
+            if was_collapsed && self.open.is_some() {
+                if children.iter().any(|child| child.item.enabled) {
+                    focus_start(ui.ctx(), sub, &children);
+                } else {
+                    ui.memory_mut(|m| m.request_focus(sub.with("header")));
+                }
+            }
             let width = menu_width(ui, &children)
                 .max(rect.width())
                 .min(placement.constraints().max.x);
@@ -317,11 +320,11 @@ impl State {
                         row,
                         t,
                         arrow,
-                        data.anchor.height(),
-                        if i == 0 { 20. } else { 12. },
+                        (data.anchor.height(), if i == 0 { 20. } else { 12. }),
+                        colors,
                     );
                     draw_divider(ui);
-                    (header, draw_children(ui, sub, &children))
+                    (header, draw_children(ui, sub, &children, colors))
                 },
             );
             self.child_scroll = Some(scroll);
@@ -357,7 +360,7 @@ pub(super) fn present(anchor: &Response) -> bool {
 pub(super) fn show(
     ui: &Ui,
     mut response: Response,
-    items: Items<'_>,
+    items: Options<'_>,
     collapse: bool,
     max_height: f32,
     host: Host,
@@ -378,7 +381,7 @@ pub(super) fn show(
         };
     }
     let mut state = stored.unwrap_or_default();
-    let rows: Vec<_> = items.rows(None).collect();
+    let rows = items.rows();
     let rows = rows.as_slice();
     let rtl = super::menu_rtl(ui);
     let now = ctx.input(|i| i.time);
@@ -430,16 +433,14 @@ pub(super) fn show(
             // the fading picture. The next tap must reach the underlying UI.
             if let Some(parent) = state.open {
                 if let Some(row) = rows.iter().find(|r| r.index == parent && r.item.enabled) {
-                    let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
-                    activated = popup_activation(ctx, id.with("children"), &children)
-                        .map(|(_, i)| (parent.0, parent.1, Some(i)));
+                    let children = Items::Single(row.item.children).rows(None);
+                    activated = popup_activation(ctx, id.with("children"), children)
+                        .map(|child| (parent.0, parent.1, Some(child.index.1)));
                 }
             } else {
-                activated = popup_activation(ctx, id, rows).and_then(|pos| {
-                    rows.iter()
-                        .any(|r| r.index == pos && r.item.children.is_empty())
-                        .then_some((pos.0, pos.1, None))
-                });
+                activated = popup_activation(ctx, id, rows.iter().copied())
+                    .filter(|row| row.item.children.is_empty())
+                    .map(|row| (row.index.0, row.index.1, None));
             }
             if activated.is_some() {
                 host.close(ctx);
@@ -493,7 +494,7 @@ pub(super) fn show(
                 ui.set_min_size(screen.size());
                 ui.set_clip_rect(screen);
                 super::block_popup_background(ui, id, screen);
-                state.layout(ui, &response, placement, rtl, rows)
+                state.layout(ui, &response, placement, rtl, rows, items.colors)
             })
             .inner;
         host.consume_scroll(ctx);

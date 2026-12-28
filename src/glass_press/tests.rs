@@ -72,6 +72,37 @@ fn tint_and_scale_share_one_animated_step_per_frame() {
 }
 
 #[test]
+fn idle_buttons_store_no_spring_and_detached_owners_expire() {
+    let ctx = Context::default();
+    let effect = GlassPress::new();
+    let (idle, _, _) = frame(&ctx, effect, 56., vec![]);
+    let id = idle.id.with("miuix.glass.press");
+    let cached = || ctx.memory_mut(|m| m.caches.cache::<Presses>().get(&id).copied().flatten());
+    assert!(cached().is_none());
+    frame(&ctx, effect.held(true), 56., vec![]);
+    assert!(cached().is_some());
+    let _ = ctx.run(RawInput::default(), |_| {});
+    assert!(cached().is_none());
+    let (_, scale, progress) = frame(&ctx, effect, 56., vec![]);
+    assert_eq!((scale, progress), (1., 0.));
+}
+
+#[test]
+fn cancelled_external_hold_must_be_released_before_it_can_press_again() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let effect = GlassPress::new().held(true);
+    assert_eq!(frame(&ctx, effect, 56., vec![]).2, 1.);
+    let cancel = Event::WindowFocused(false);
+    assert_eq!(frame(&ctx, effect, 56., vec![cancel]).2, 0.);
+    for _ in 0..3 {
+        assert_eq!(frame(&ctx, effect, 56., vec![]).2, 0.);
+    }
+    frame(&ctx, effect.held(false), 56., vec![]);
+    assert_eq!(frame(&ctx, effect, 56., vec![]).2, 1.);
+}
+
+#[test]
 fn same_frame_tap_is_visible_once_and_regular_release_never_represses() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
@@ -141,6 +172,43 @@ fn centered_scale_preserves_hit_rect_and_parent_clip() {
     assert_eq!(painted_clip, clip);
     assert!(painted.center().distance(rect.center()) < 1e-4);
     assert!((painted.size() - rect.size() * 0.9).length() < 1e-4);
+}
+
+#[test]
+fn viewport_clipping_invalidates_a_press_until_the_next_down() {
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(40., 40.), Vec2::splat(60.));
+    let pos = rect.center();
+    let run = |clipped, events| {
+        let mut clicked = false;
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    if clipped {
+                        ui.shrink_clip_rect(rect.translate(vec2(0., 100.)));
+                    }
+                    let guard = remember_visibility_press_guard(ui, Id::new("scroll-button"), true);
+                    let hit = guard.interact(ui, rect, Sense::click());
+                    if clipped {
+                        assert!(hit.is_none());
+                    }
+                    clicked |= hit.is_some_and(|r| r.clicked());
+                });
+            },
+        );
+        clicked
+    };
+    let down = || vec![Event::PointerMoved(pos), pointer(pos, true)];
+    run(false, vec![]);
+    run(false, down());
+    run(true, vec![]);
+    assert!(!run(false, vec![pointer(pos, false)]));
+    run(false, down());
+    assert!(run(false, vec![pointer(pos, false)]));
 }
 
 #[test]

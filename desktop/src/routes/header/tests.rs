@@ -223,3 +223,103 @@ fn returning_from_the_pinned_bar_reopens_a_title_when_only_the_title_had_scrolle
     page.wait(0.02);
     assert_eq!(page.origin, expanded);
 }
+
+#[test]
+fn platform_title_travel_is_an_integer_pixel_distance_for_both_materials() {
+    let ctx = Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.families.insert(
+        miuix::typography::FontWeight::Normal.family(),
+        fonts.families[&egui::FontFamily::Proportional].clone(),
+    );
+    ctx.set_fonts(fonts);
+    miuix::typography::set_platform_metrics(&ctx, true);
+    let mut input = RawInput::default();
+    let scale = 1.75_f32;
+    input
+        .viewports
+        .get_mut(&input.viewport_id)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    let _ = ctx.run(input, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.set_width(360.);
+            let title = "Wrapped\nheader";
+            for glass in [false, true] {
+                let (fixed, travel) = bar_dimensions(ui, title, "", 8., glass, false);
+                let pixels = travel * scale;
+                assert!(pixels > 0.);
+                assert!((pixels - pixels.round()).abs() < 0.001);
+                assert_eq!(bar_dimensions(ui, title, "", 8., glass, true), (fixed, 0.));
+                let large = if glass {
+                    GlassTopAppBar::new(title).expanded_height(ui)
+                } else {
+                    8. + TopAppBar::new(title).expanded_height(ui)
+                };
+                assert_eq!(((large - fixed) * scale).round(), pixels.round());
+            }
+        });
+    });
+}
+
+#[test]
+fn clipped_header_keeps_list_geometry_without_painting_titles_or_material() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let sample = |clip_top| {
+            let mut origin = 0.;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 720.))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut clip = ui.max_rect();
+                    clip.min.y = clip_top;
+                    ui.shrink_clip_rect(clip);
+                    Header {
+                        obstruction: None,
+                        enabled: true,
+                        glass,
+                        blur: true,
+                    }
+                    .show(ui, "Text", "Detail title", |list| {
+                        origin = list.next_widget_position().y;
+                        list.add_space(1800.);
+                    });
+                });
+            });
+            let title = out.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Detail title"),
+            );
+            (origin, title)
+        };
+        let (origin, shown) = sample(0.);
+        assert!(shown);
+        assert_eq!(
+            sample(origin + GlassTopAppBar::PROGRESSIVE_BLUR_OVERHANG + 1.),
+            (origin, false)
+        );
+        assert_eq!(sample(0.), (origin, true));
+    }
+}
+
+#[test]
+fn a_collapsed_glass_header_skips_large_text_layout_until_it_reopens() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            let mut count = |offset, large: &str| {
+                let bar = GlassTopAppBar::new("Small")
+                    .large_title(large)
+                    .title_blur_radius(0.);
+                glass_scroll(bar, offset, 42., true).show(ui, |_| {}, |_| {});
+                ui.fonts(|fonts| fonts.num_galleys_in_cache())
+            };
+            let compact = count(42., "Initial heading");
+            assert_eq!(count(90., "Replacement heading"), compact);
+            assert!(count(0., "Replacement heading") > compact);
+        });
+    });
+}

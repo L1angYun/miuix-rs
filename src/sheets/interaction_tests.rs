@@ -211,6 +211,80 @@ fn first_post_scroll_locks_eligibility_using_a_half_physical_pixel() {
 }
 
 #[test]
+fn a_short_entering_sheet_measures_offscreen_without_painting() {
+    let ctx = Context::default();
+    let mut open = true;
+    let mut hidden_passes = 0;
+    let mut visible_passes = 0;
+    for frame in 0..75 {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 800.));
+        let mut result = None;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 / 60.),
+                ..Default::default()
+            },
+            |ctx| {
+                result = Some(BottomSheet::new("short-enter").title("Title").show(
+                    ctx,
+                    &mut open,
+                    |ui| {
+                        ui.add_space(80.);
+                        ui.is_visible()
+                    },
+                ));
+            },
+        );
+        let result = result.unwrap();
+        let rect = result.rect.unwrap();
+        assert!(rect.height() >= 80.);
+        if rect.top() > screen.bottom() {
+            assert_eq!(result.inner, Some(false));
+            hidden_passes += 1;
+        } else if result.inner == Some(true) {
+            visible_passes += 1;
+        }
+        if frame == 74 {
+            assert!(
+                !out.viewport_output[&egui::ViewportId::ROOT]
+                    .repaint_delay
+                    .is_zero()
+            );
+        }
+    }
+    assert!(hidden_passes > 0 && visible_passes > 0);
+}
+
+#[test]
+fn overscroll_shields_the_extended_strip_without_growing_the_body_or_ticking_at_rest() {
+    let mut s = Scene::new(160.);
+    let panel = s.frame(vec![]).rect.unwrap();
+    let elapsed = s.state().elapsed;
+    s.frame(vec![]);
+    assert_eq!(s.state().elapsed, elapsed);
+    let start = panel.center_top() + vec2(0., 12.);
+    let end = start - vec2(0., 160.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let raised = s.frame(vec![Event::PointerMoved(end)]).rect.unwrap();
+    let state = s.state();
+    assert!(!state.moving());
+    assert_eq!(raised.height(), panel.height());
+    assert_eq!(state.height(), panel.height());
+    assert!(raised.bottom() < panel.bottom());
+    let tail_id = BottomSheet::new("probe").id.with("overscroll");
+    let tail = s.ctx.read_response(tail_id).unwrap();
+    assert!(tail.sense.senses_click());
+    assert_eq!(tail.rect.top(), raised.bottom());
+    assert_eq!(tail.rect.bottom(), panel.bottom());
+    s.frame(vec![]);
+    assert_eq!(s.state().elapsed, state.elapsed);
+    assert_eq!(s.state().y, state.y);
+    s.frame(vec![button(end, false)]);
+    assert_eq!(s.state().y, 0.);
+}
+
+#[test]
 fn default_body_releases_its_scroll_state_after_both_immediate_and_animated_exits() {
     for duration in [0., 0.2] {
         let mut s = Scene::new(1200.);

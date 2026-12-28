@@ -14,11 +14,12 @@ use crate::{
     navigation::{Insets, centered},
 };
 use egui::{
-    Align, Align2, Color32, FontId, Key, Mesh, Painter, Rect, Response, Sense, Shape, Stroke,
-    TextureId, TouchPhase, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, Key, Painter, Rect, Response, Sense, Shape, Stroke, TextureId, TouchPhase, Ui, Vec2,
+    Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
-use std::{f32::consts::TAU, sync::Arc};
+use std::f32::consts::TAU;
 
+mod backdrop;
 mod caption;
 mod insets;
 mod layout;
@@ -391,80 +392,6 @@ fn material(color: Color32, dark: bool, tint: Option<Color32>) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-// GlassShadows.Float and GlassEdgeStrokes.Middle. Sample their distance
-// profiles along the contour normals, outside the captured backdrop.
-fn glass_edges(painter: &Painter, contour: &[egui::Pos2], dark: bool, stroke: f32) {
-    let density = painter.pixels_per_point();
-    let reach = (24. / 3. * density).max(1.);
-    // EdgeStrokeDrawing.kt biases both measures by half a physical pixel.
-    let bevel = 1.5 * stroke * density + 0.5;
-    let width = (stroke * density + 0.5).max(0.75);
-    let (primary, secondary) = if dark { (0.4, 0.2) } else { (0.5, 0.3) };
-    let light1 = vec2(-0.3, -0.2).normalized();
-    let light2 = vec2(0.2, 0.1).normalized();
-    let smooth = |x: f32| {
-        let t = x.clamp(0., 1.);
-        t * t * (3. - 2. * t)
-    };
-    let distances = [
-        reach,
-        reach * 0.75,
-        reach * 0.5,
-        0.5,
-        0.25,
-        0.,
-        -0.2 * bevel,
-        -0.4 * bevel,
-        -0.6 * bevel,
-        -0.8 * bevel,
-        -bevel,
-    ];
-    let profile = distances.map(|d| {
-        let coverage = (0.5 - d).clamp(0., 1.);
-        let shadow = 0.05 * (1. - d / reach).min(1.).powi(2) * (1. - coverage);
-        let depth = smooth(1. + d / bevel);
-        let xy2 = (bevel + d).powi(2);
-        let normal_xy2 = xy2 / (xy2 + (bevel * bevel - depth * depth).max(0.));
-        let flat = 0.1 * smooth(d + width).powi(2);
-        (
-            d / density,
-            (255. * shadow).round() as u8,
-            255. * coverage * flat,
-            255. * coverage * normal_xy2.powi(2),
-        )
-    });
-    let stride = profile.len() as u32;
-    let n = contour.len();
-    let mut mesh = Mesh::default();
-    mesh.reserve_vertices(n * profile.len());
-    mesh.reserve_triangles(n * (profile.len() - 1) * 2);
-    for (i, &point) in contour.iter().enumerate() {
-        let before = (point - contour[(i + n - 1) % n]).normalized();
-        let after = (contour[(i + 1) % n] - point).normalized();
-        let normal = (before + after).normalized().rot90();
-        let lights = primary * (-normal.y * normal.dot(light1)).max(0.).powi(2)
-            + secondary * (normal.y * normal.dot(light2)).max(0.).powi(2);
-        for (j, &(d, shadow, flat, bevel_light)) in profile.iter().enumerate() {
-            // egui's premultiplied blending adds RGB and attenuates the
-            // destination by alpha. This combines the additive rim and shade.
-            let white = if stroke > 0.0 {
-                (flat + lights * bevel_light).round() as u8
-            } else {
-                0
-            };
-            let color = Color32::from_rgba_premultiplied(white, white, white, shadow);
-            mesh.colored_vertex(point + normal * d, color);
-            if j > 0 {
-                let a = i as u32 * stride + j as u32;
-                let b = ((i + 1) % n) as u32 * stride + j as u32;
-                mesh.add_triangle(a - 1, b - 1, b);
-                mesh.add_triangle(a - 1, b, a);
-            }
-        }
-    }
-    painter.add(mesh);
-}
-
 fn surface(
     painter: &Painter,
     bar: Rect,
@@ -479,35 +406,20 @@ fn surface(
     painter.multiply_opacity(style.surface_alpha);
     let radius = style.radius.unwrap_or(bar.height() / 2.);
     let extension = if style.squircle { style.extension } else { 1. };
-    let contour = squircle_points_with_extension(bar, radius, extension);
-    if contour.len() < 3 {
+    if let Some(texture) = style.backdrop_texture {
+        backdrop::paint(
+            &painter,
+            bar,
+            texture,
+            radius,
+            extension,
+            dark,
+            style.stroke_width,
+        );
         return;
     }
-    if let Some(texture) = style.backdrop_texture {
-        let screen = painter.ctx().screen_rect();
-        if !screen.is_positive() || !painter.clip_rect().intersects(bar) {
-            return;
-        }
-        let feather = painter.ctx().tessellation_options(|options| {
-            if options.feathering {
-                options.feathering_size_in_pixels
-            } else {
-                0.
-            }
-        }) / painter.pixels_per_point();
-        let mut path = egui::epaint::tessellator::Path::default();
-        path.add_line_loop(&contour);
-        let mut mesh = Mesh::with_texture(texture);
-        // Derive UVs from the final positions of both antialiasing rings.
-        path.fill_with_uv(
-            feather,
-            Color32::WHITE,
-            texture,
-            |pos| ((pos - screen.min) / screen.size()).to_pos2(),
-            &mut mesh,
-        );
-        painter.add(mesh);
-        glass_edges(&painter, &contour, dark, style.stroke_width);
+    let contour = squircle_points_with_extension(bar, radius, extension);
+    if contour.len() < 3 {
         return;
     }
     let shadow = egui::epaint::Shadow {
@@ -993,7 +905,7 @@ struct BarLayout {
     label_size: f32,
     platform: bool,
     measured_icon: f32,
-    items: Vec<(f32, Option<Arc<egui::Galley>>)>,
+    row: layout::Row,
 }
 
 impl GlassNavigationBar<'_> {
@@ -1023,14 +935,12 @@ impl GlassNavigationBar<'_> {
         let slot = (w - 2. * INSET).max(0.) / n as f32;
         let measured_icon = pixels(ICON);
         let platform = crate::typography::uses_platform_metrics(ui);
-        let padding = if platform { 2. * pixels(6.) } else { 12. };
-        let mut height = if platform {
+        let min_height = if platform {
             pixels(self.min_height)
         } else {
             self.min_height
         };
         let label_size = if self.font_scale >= 1.6 { 16. } else { 11. };
-        let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
         let bounds = ui.available_rect_before_wrap();
         let center = if bounds.left().is_finite() {
             bounds.left() + width * 0.5
@@ -1038,54 +948,7 @@ impl GlassNavigationBar<'_> {
             bounds.right() - width * 0.5
         };
         let row_start = center + center_shift - w * 0.5 + INSET;
-        let items = self
-            .labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let icon_height = if self.paint_icon.is_some() || !self.glyph(i).is_empty() {
-                    measured_icon
-                } else {
-                    0.
-                };
-                if label.is_empty() {
-                    height = height.max(icon_height + padding);
-                    return (icon_height, None);
-                }
-                // Account for the extra pixel assigned to some weighted cells.
-                let column = visual_index(i);
-                let edge = |k: usize| pixels(row_start + k as f32 * slot);
-                let cell_width = if platform {
-                    layout::cell(0., w, i, n, rtl, ppp).1
-                } else {
-                    edge(column + 1) - edge(column)
-                };
-                let text_width = (cell_width - 2. * pixels(OVERHANG)).max(1.);
-                let mut job = if platform {
-                    crate::typography::TextStyle::new(label_size).layout_job(
-                        ui,
-                        label,
-                        Color32::PLACEHOLDER,
-                        text_width,
-                    )
-                } else {
-                    let mut job = egui::text::LayoutJob::simple(
-                        (*label).to_owned(),
-                        FontId::proportional(label_size),
-                        Color32::PLACEHOLDER,
-                        text_width,
-                    );
-                    // The compact mobile caption uses a tracked mask.
-                    job.sections[0].format.extra_letter_spacing = -0.4;
-                    job
-                };
-                job.halign = Align::Center;
-                job.wrap.max_rows = 2;
-                let galley = ui.painter().layout_job(job);
-                height = height.max(galley.size().y + icon_height + padding);
-                (icon_height, Some(galley))
-            })
-            .collect();
+        let row = layout::Row::measure(ui, self, w, row_start, label_size, platform);
         BarLayout {
             width,
             center_shift,
@@ -1093,10 +956,10 @@ impl GlassNavigationBar<'_> {
             platform,
             capsule_width: w,
             slot,
-            height,
+            height: min_height.max(row.height()),
             label_size,
             measured_icon,
-            items,
+            row,
         }
     }
 
@@ -1119,7 +982,7 @@ impl GlassNavigationBar<'_> {
             height,
             label_size,
             measured_icon,
-            items: captions,
+            row,
             platform,
         } = self.measure(ui);
         let rtl = ui.layout().prefer_right_to_left();
@@ -1382,7 +1245,7 @@ impl GlassNavigationBar<'_> {
                 // Custom fills can also animate hue, even at equal alpha.
                 1.
             };
-        state.animate(ui, self.min_height, at_slot(active, slot));
+        let mut content = state.animate(ui, self.min_height, at_slot(active, slot));
         ui.data_mut(|data| data.insert_temp(id, state));
 
         let body = self.backdrop.map_or(p.surface_container, |c| {
@@ -1415,8 +1278,10 @@ impl GlassNavigationBar<'_> {
         let selected_color =
             self.selected_color
                 .unwrap_or(if dynamic { p.primary } else { p.on_background });
-        for (i, (mut item, (icon_height, caption))) in items.into_iter().zip(captions).enumerate() {
+        for (i, (mut item, measured)) in items.into_iter().zip(row.items()).enumerate() {
             use egui::response::Flags;
+            let icon_height = measured.icon_height;
+            let caption = &measured.caption;
             // Match the public response and accessibility events to the
             // actual activation, including a drag or a cancelled tap.
             if !activations.iter().any(|&(_, index)| i == index) {
@@ -1448,20 +1313,16 @@ impl GlassNavigationBar<'_> {
             } else {
                 state.gesture.is_some_and(|g| g.pressed == i)
             };
-            let mut color = motion::content(
+            let (mut color, strength) = content.sample(
                 ui,
-                item.id.with("tint"),
+                item.id,
                 if selected {
                     selected_color
                 } else {
                     unselected_color
                 },
-                crate::nav::mix_oklab,
+                held,
             );
-            let strength =
-                motion::content(ui, item.id.with("press"), f32::from(held), |a, b, t| {
-                    egui::lerp(a..=b, t)
-                });
             if actions && strength > 0. {
                 let r = item.rect.expand2(vec2(OVERHANG, -EDGE));
                 fill_squircle(
@@ -1485,32 +1346,7 @@ impl GlassNavigationBar<'_> {
             };
             // Box centers the column, which in turn centers the icon. A row
             // and label of opposite parity may each contribute a half pixel.
-            // Text layout can snap every glyph advance independently. Measure
-            // the whole line in em units before snapping the column width.
-            let column_width = caption
-                .as_ref()
-                .map_or(0., |g| {
-                    if platform {
-                        return crate::navigation::column_width(ui, g);
-                    }
-                    let font = FontId::proportional(label_size);
-                    let line_width = ui.fonts(|fonts| {
-                        let em = fonts.glyph_width(&font, '\u{3000}');
-                        if em <= 0. || !fonts.has_glyph(&font, '\u{3000}') {
-                            return g.size().x;
-                        }
-                        g.rows
-                            .iter()
-                            .map(|r| {
-                                r.glyphs.iter().map(|ch| ch.advance_width).sum::<f32>() * label_size
-                                    / em
-                            })
-                            .fold(0., f32::max)
-                    });
-                    pixels(line_width)
-                })
-                .max(icon_height)
-                .min(width);
+            let column_width = measured.width.max(icon_height).min(width);
             let column = start + centered(width - column_width, ppp);
             let x = column + centered(column_width - measured_icon, ppp) + measured_icon * 0.5;
             let text_h = caption
@@ -1525,14 +1361,11 @@ impl GlassNavigationBar<'_> {
             let icon = Rect::from_center_size(center, Vec2::splat(measured_icon));
             if let Some(draw) = &self.paint_icon {
                 draw(&painter, i, icon, color, selected);
-            } else if !self.glyph(i).is_empty() {
-                painter.text(
-                    center,
-                    Align2::CENTER_CENTER,
-                    self.glyph(i),
-                    FontId::proportional(ICON),
-                    color,
-                );
+            } else {
+                let glyph = self.glyph(i);
+                if !glyph.is_empty() {
+                    measured.paint_glyph(&painter, glyph, center, color);
+                }
             }
             if icon_height > 0.
                 && let Some(badge) = self.badges.get(i)
@@ -1546,7 +1379,7 @@ impl GlassNavigationBar<'_> {
                     pos2(column, center.y + icon_height * 0.5),
                     vec2(column_width, g.size().y),
                 );
-                layout::label(ui, &painter, g, label_size, bounds, color);
+                layout::label(&painter, g, measured.offset, bounds, color);
             } else if let Some(g) = caption {
                 let center = pos2(
                     // Snap within the same measured column as the icon.
@@ -1555,8 +1388,8 @@ impl GlassNavigationBar<'_> {
                     bar.center().y + icon_height / 2.,
                 );
                 let optical_center = pos2(column + column_width * 0.5, center.y);
-                if !caption::paint(&painter, &g, optical_center, label_size, color) {
-                    painter.galley(center - g.rect.center().to_vec2(), g, color);
+                if !caption::paint(&painter, g, optical_center, label_size, color) {
+                    painter.galley(center - g.rect.center().to_vec2(), g.clone(), color);
                 }
             }
             if item.has_focus() && !item.hovered() {
@@ -1572,6 +1405,9 @@ impl GlassNavigationBar<'_> {
             }
             response |= item;
         }
+        if content.moving {
+            ui.ctx().request_repaint();
+        }
         response.with_new_rect(rect)
     }
 }
@@ -1585,6 +1421,69 @@ mod options_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_stroke_folds_at_half_the_measured_pixel_extent() {
+        let density = 1.75;
+        let draw = |height: f32, origin: egui::Pos2, dark: bool| {
+            let bar = Rect::from_min_size(origin, vec2(208., height) / density);
+            let path = squircle_points_with_extension(bar, bar.height() * 0.5, DEFAULT_EXTENSION);
+            let mut input = egui::RawInput {
+                screen_rect: Some(bar.expand(24.)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(density);
+            let result = egui::Context::default().run(input, |ctx| {
+                let mut selected = 0;
+                let style = GlassNavigationBar::new(&mut selected, &["A", "B"])
+                    .backdrop_texture(TextureId::User(71));
+                surface(
+                    &ctx.layer_painter(egui::LayerId::background()),
+                    bar,
+                    Color32::BLACK,
+                    dark,
+                    &style,
+                );
+            });
+            let mesh = result
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id == TextureId::default() => Some(mesh),
+                    _ => None,
+                })
+                .expect("lit edge");
+            assert!(mesh.is_valid());
+            let stride = mesh.vertices.len() / path.len();
+            let sample = |y: f32, sign: f32| {
+                let anchor = path.iter().position(|p| p.y == y).unwrap();
+                let ring = &mesh.vertices[anchor * stride..(anchor + 1) * stride];
+                let at = |inset: f32| {
+                    ring.iter()
+                        .find(|v| ((v.pos.y - y) * density * sign - inset).abs() < 0.01)
+                        .unwrap()
+                };
+                assert_eq!(at(0.).pos, path[anchor]);
+                assert!(at(-0.5).color.a() > 0);
+                assert_eq!(at(0.5).color.a(), 0);
+                [at(0.5).color.r(), at(1.5).color.r()]
+            };
+            [sample(bar.top(), 1.), sample(bar.bottom(), -1.)]
+        };
+        // EdgeStrokeShader.kt at d = -0.5 and -1.5, MiddleDark / MiddleLight. The
+        // 2.6 px bevel uses opposite half-pixel offsets only at odd heights.
+        // The composited straight portion uses alpha 26/255 from EdgeStroke.
+        for origin in [pos2(25., 30.), pos2(31.125, 803.75)] {
+            assert_eq!(draw(64., origin, true), [[34, 4], [34, 4]]);
+            assert_eq!(draw(65., origin, true), [[30, 3], [38, 6]]);
+            assert_eq!(draw(64., origin, false), [[36, 5], [36, 5]]);
+            assert_eq!(draw(65., origin, false), [[31, 3], [41, 7]]);
+        }
+    }
 
     #[test]
     fn badges_share_the_icon_anchor_and_do_not_move_the_five_destinations() {

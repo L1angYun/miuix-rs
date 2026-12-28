@@ -16,7 +16,9 @@ use egui::{
     Modal, Modifiers, PointerButton, Popup, Rect, Response, RichText, Sense, TextureId, Ui,
     UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
-use std::hash::Hash;
+use std::{hash::Hash, sync::Arc};
+
+pub(crate) mod hint;
 
 /// Pairs Escape presses with releases for a single search overlay.
 ///
@@ -484,16 +486,33 @@ impl<'a> GlassSearchOverlay<'a> {
         let top = (self.top * density).round();
         let height = ((top + (bar * density).round()) / density).min(screen.height());
         let band = Rect::from_min_size(screen.min, vec2(screen.width(), height));
+        if !ui.is_rect_visible(band) {
+            return;
+        }
         if let Some(id) = self.progressive.filter(|_| self.blur) {
             if let Some(capture) = self.capture {
                 ui.painter().add(egui::Shape::Callback(capture(ui, id)));
             }
-            let [image, tint] =
-                header_meshes(ui.ctx().screen_rect(), band, id, color, alpha, ui.opacity());
-            ui.painter().add(image);
-            ui.painter().add(tint);
+            let screen = ui.ctx().screen_rect();
+            let opacity = ui.opacity();
+            let meshes = if alpha == 1. && opacity == 1. {
+                let key = HeaderKey {
+                    screen,
+                    band,
+                    id,
+                    color,
+                };
+                ui.memory_mut(|m| m.caches.cache::<HeaderCache>().get(key))
+            } else {
+                header_meshes(screen, band, id, color, alpha, opacity).map(Arc::new)
+            };
+            for mesh in meshes {
+                ui.painter().add(egui::Shape::Mesh(mesh));
+            }
         } else {
             let mut mesh = Mesh::default();
+            mesh.reserve_vertices(8);
+            mesh.reserve_triangles(6);
             let inset = (top / (height * density).max(1.)).min(0.8);
             for (t, weight) in [(0., 1.), (inset, 1.), (0.82, 0.85), (1., 0.)] {
                 let y = screen.top() + t * height;
@@ -605,23 +624,42 @@ impl<'a> GlassSearchOverlay<'a> {
         let keep_focus = state.expanded
             && ui.input(|i| i.pointer.any_pressed())
             && ui.memory(|m| m.has_focus(id) && m.allows_interaction(ui.layer_id()));
-        let font = TextStyles::of(ui).body1.font_id(ui);
+        let style = TextStyles::of(ui).body1;
+        let font = style.font_id(ui);
+        let mut decoration = 0..0;
+        let label = if query.is_empty() {
+            if !self.label.is_empty() && text.is_positive() && edit.is_rect_visible(text) {
+                let galley = style.layout_galley(&edit, self.label, hint, f32::INFINITY);
+                decoration = hint::paint(&edit, text, self.rtl, style, hint, galley);
+            }
+            hint::semantics(&edit, self.label)
+        } else {
+            // A deletion can empty the query during the edit. In that case
+            // let TextEdit reveal the hint immediately under its own caret.
+            RichText::new(self.label)
+                .font(font.clone())
+                .color(hint)
+                .into()
+        };
         let (mut field, submitted, preediting) = edit_query(
             &mut edit,
             id,
             query,
             state.expanded,
             margin,
-            font.clone(),
+            font,
             |editor| {
                 editor
-                    .hint_text(RichText::new(self.label).font(font).color(hint))
+                    .hint_text(label)
                     .text_color(p.on_surface)
                     .min_size(vec2(0., rect.height()))
                     .vertical_align(Align::Center)
                     .horizontal_align(if self.rtl { Align::Max } else { Align::Min })
             },
         );
+        if preediting || !query.is_empty() {
+            hint::hide(&edit, decoration);
+        }
         field.rect = rect;
         field.interact_rect = rect.intersect(ui.clip_rect());
         // egui blurs on pointer down. A drag through the results should
@@ -886,6 +924,40 @@ fn button(ui: &mut Ui, rect: Rect, id: Id, name: &str) -> Response {
     response
 }
 
+// Scrolling changes pixels in the capture, not the UVs or the mask. Share
+// only steady-state geometry and let FrameCache evict it on the first
+// unused frame. The capture callback above still runs on every visible pass.
+#[derive(Clone, Copy)]
+struct HeaderKey {
+    screen: Rect,
+    band: Rect,
+    id: TextureId,
+    color: Color32,
+}
+
+impl Hash for HeaderKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for rect in [self.screen, self.band] {
+            for v in [rect.left(), rect.top(), rect.right(), rect.bottom()] {
+                v.to_bits().hash(state);
+            }
+        }
+        self.id.hash(state);
+        self.color.hash(state);
+    }
+}
+
+#[derive(Default)]
+struct HeaderComputer;
+
+type HeaderCache = egui::cache::FrameCache<[Arc<Mesh>; 2], HeaderComputer>;
+
+impl egui::cache::ComputerMut<HeaderKey, [Arc<Mesh>; 2]> for HeaderComputer {
+    fn compute(&mut self, key: HeaderKey) -> [Arc<Mesh>; 2] {
+        header_meshes(key.screen, key.band, key.id, key.color, 1., 1.).map(Arc::new)
+    }
+}
+
 // progressiveTextureBlur folds the surface tint into the same ramp as the
 // blur. Sample the cubic ramp finely enough to keep interpolation error
 // below one 8-bit step, including at the transparent lower edge.
@@ -899,9 +971,13 @@ fn header_meshes(
 ) -> [Mesh; 2] {
     let mut image = Mesh::with_texture(texture);
     let mut tint = Mesh::default();
+    const STEPS: u32 = 16;
+    image.reserve_vertices(2 * (STEPS as usize + 1));
+    image.reserve_triangles(2 * STEPS as usize);
+    tint.reserve_vertices(2 * (STEPS as usize + 1));
     let surface = color.to_opaque();
-    for row in 0..=16 {
-        let y = egui::lerp(band.y_range(), row as f32 / 16.);
+    for row in 0..=STEPS {
+        let y = egui::lerp(band.y_range(), row as f32 / STEPS as f32);
         let strength = crate::ProgressiveBlur::TOP.strength(band, pos2(band.left(), y));
         let amount = 0.3 * strength;
         // The tint draws over the image. Compensate its coverage so fading

@@ -3,6 +3,7 @@
 use super::*;
 use egui::{CentralPanel, Context, Event, FullOutput, ImeEvent, Pos2, RawInput, Shape};
 
+mod hint;
 mod ime;
 
 fn frame(

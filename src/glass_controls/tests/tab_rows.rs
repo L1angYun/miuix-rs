@@ -252,6 +252,54 @@ fn releasing_on_a_pill_hidden_by_its_parent_does_not_click_it() {
 }
 
 #[test]
+fn a_row_scrolled_away_during_a_press_cannot_commit_on_reentry() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let mut tabs = Tabs::new(mode, false);
+        let pos = text_slot(&tabs.run(vec![]), "Two").center();
+        tabs.down(pos);
+        tabs.clip = Some(Rect::from_min_max(pos2(0., 100.), pos2(360., 360.)));
+        let hidden = tabs.run(vec![]);
+        assert!(
+            !hidden
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Text(_)))
+        );
+        tabs.clip = None;
+        tabs.up(pos);
+        assert_eq!(tabs.selected, 0, "{mode:?}");
+        assert!(!tabs.clicked && !tabs.changed && tabs.selections.is_empty());
+        tabs.run(vec![]);
+        tabs.down(pos);
+        tabs.up(pos);
+        assert_eq!(tabs.selections, [1]);
+    }
+}
+
+#[test]
+fn culling_scroll_rows_preserves_layout_and_subsequent_auto_ids() {
+    let ctx = Context::default();
+    let draw = |clipped: bool| {
+        let mut result = None;
+        frame(&ctx, vec![], |ui| {
+            let clip = ui.clip_rect();
+            if clipped {
+                ui.shrink_clip_rect(Rect::from_min_max(pos2(0., 240.), pos2(360., 360.)));
+            }
+            let row = ui.add(
+                GlassTabRow::new(&mut 0, &["One", "Two", "Three"])
+                    .width(150.)
+                    .scrollable(true),
+            );
+            ui.set_clip_rect(clip);
+            result = Some((row.rect, row.sense, ui.next_auto_id()));
+        });
+        result.unwrap()
+    };
+    assert_eq!(draw(false), draw(true));
+}
+
+#[test]
 fn segmented_drag_uses_host_click_distance_unless_overridden() {
     for (slop, moved) in [(None, false), (Some(4.), true), (Some(f32::NAN), false)] {
         let mut tabs = Tabs::new(Mode::Segmented, false);
@@ -372,6 +420,29 @@ fn narrow_segmented_labels_keep_the_full_sixteen_point_inset() {
         let caption = text(&out, name);
         assert!((caption.galley.job.wrap.max_width - 8.).abs() < 0.01);
         assert!(caption.galley.elided);
+    }
+}
+
+#[test]
+fn desktop_tab_captions_center_left_origin_runs_in_both_directions() {
+    for rtl in [false, true] {
+        let mut tabs = Tabs::new(Mode::Segmented, rtl);
+        // Platform layout requires a registered family, even in a
+        // deterministic test that uses egui's bundled face.
+        let mut fonts = egui::FontDefinitions::default();
+        let default = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(crate::typography::FontWeight::Normal.family(), default);
+        tabs.ctx.set_fonts(fonts);
+        crate::typography::set_platform_metrics(&tabs.ctx, true);
+        let out = tabs.run(vec![]);
+        for label in ["One", "Two", "Three"] {
+            let run = text(&out, label);
+            assert_eq!(run.galley.job.halign, Align::Min);
+            let bounds = run.galley.rect.translate(run.pos.to_vec2());
+            assert!((bounds.center().x - text_slot(&out, label).center().x).abs() <= 1.);
+        }
     }
 }
 

@@ -7,7 +7,10 @@ use egui::{
     Color32, Context, Id, LayerId, Rect, Response, Ui, ViewportId, emath::TSTransform,
     epaint::ClippedShape, layers::ShapeIdx,
 };
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 /// A retained recording of a navigation trigger, in window coordinates.
 /// Clones share the drawing. Only its original pass can hide the source.
@@ -19,6 +22,7 @@ pub struct NavTransitionSource {
     pub bounds: NavExpandSourceBounds,
     pub(super) recording: Arc<[ClippedShape]>,
     _textures: crate::icon::RecordedTextures,
+    owner: Weak<dyn Send + Sync>,
     layer: LayerId,
     range: Range<usize>,
     viewport: ViewportId,
@@ -28,7 +32,19 @@ pub struct NavTransitionSource {
 // A single request and its optional answer, consumed together by live().
 type LiveRequest = (u64, Option<NavTransitionSource>);
 
+// A restored context may start at the same viewport, pass and texture IDs.
+// Keep only the manager's allocation identity. A strong Context here would
+// cycle through its own live requests, even for a recording with no textures.
+fn texture_owner(ctx: &Context) -> Weak<dyn Send + Sync> {
+    let manager: Arc<dyn Send + Sync> = ctx.tex_manager();
+    Arc::downgrade(&manager)
+}
+
 impl NavTransitionSource {
+    pub(super) fn belongs_to(&self, ctx: &Context) -> bool {
+        self.owner.ptr_eq(&texture_owner(ctx))
+    }
+
     /// Record just the commands appended to this UI's layer by `content`.
     /// Return the source widget's response with a stable ID so the return
     /// transition can find it again after a scroll or layout change.
@@ -55,21 +71,27 @@ impl NavTransitionSource {
                 NavExpandSourceBounds::new(transform * hit.rect, Rect::NOTHING)
                     .with_live_visibility(false)
             });
-        let recording: Arc<[ClippedShape]> = ctx.graphics_mut(|graphics| {
-            let list = graphics.entry(layer);
-            list.all_entries()
-                .skip(start)
-                .cloned()
-                .map(|mut command| {
-                    command.clip_rect =
-                        transform * source_clip(command.clip_rect, ancestor, hit.rect);
-                    if transform != TSTransform::IDENTITY {
-                        command.shape.transform(transform);
-                    }
-                    command
-                })
-                .collect()
-        });
+        // A fully clipped trigger cannot supply a live placement. Avoid
+        // cloning its path meshes, text and managed textures just to drop it.
+        let recording: Arc<[ClippedShape]> = if bounds.is_live_visible {
+            ctx.graphics_mut(|graphics| {
+                let list = graphics.entry(layer);
+                list.all_entries()
+                    .skip(start)
+                    .cloned()
+                    .map(|mut command| {
+                        command.clip_rect =
+                            transform * source_clip(command.clip_rect, ancestor, hit.rect);
+                        if transform != TSTransform::IDENTITY {
+                            command.shape.transform(transform);
+                        }
+                        command
+                    })
+                    .collect()
+            })
+        } else {
+            Arc::default()
+        };
         let source = Self {
             anchor: hit.id,
             shape,
@@ -78,17 +100,21 @@ impl NavTransitionSource {
             layer,
             range: start..start + recording.len(),
             _textures: crate::icon::RecordedTextures::capture(ctx, &recording),
+            owner: texture_owner(ctx),
             recording,
             viewport: ctx.viewport_id(),
             pass: ctx.cumulative_pass_nr(),
         };
         let key = source.request_key();
         ctx.data_mut(|data| {
-            if let Some((pass, None)) = data.get_temp::<LiveRequest>(key)
+            // Also retire an unconsumed answer from a discarded pass,
+            // releasing its retained texture handles without cloning it.
+            if let Some((pass, answer)) = data.remove_temp::<LiveRequest>(key)
                 && pass == source.pass
-                && source.bounds.is_live_visible
             {
-                data.insert_temp(key, (pass, Some(source.clone())));
+                let answer =
+                    answer.or_else(|| source.bounds.is_live_visible.then(|| source.clone()));
+                data.insert_temp(key, (pass, answer));
             }
         });
         (hit, source)
@@ -97,7 +123,11 @@ impl NavTransitionSource {
     /// Suppress the original drawing during handoff without changing the
     /// retained commands or the indices of the surrounding UI's shapes.
     pub fn hide(&self, ctx: &Context) {
-        if self.viewport != ctx.viewport_id() || self.pass != ctx.cumulative_pass_nr() {
+        if self.range.is_empty()
+            || self.viewport != ctx.viewport_id()
+            || self.pass != ctx.cumulative_pass_nr()
+            || !self.belongs_to(ctx)
+        {
             return;
         }
         ctx.graphics_mut(|graphics| {
@@ -115,6 +145,7 @@ impl NavTransitionSource {
 
     /// Call immediately before drawing the underlying page. Only a new
     /// capture of this anchor in the same pass may answer the request.
+    /// A restored host may request a new recording in its own context.
     pub fn request_live(&self, ctx: &Context) {
         if self.viewport == ctx.viewport_id() {
             let request: LiveRequest = (ctx.cumulative_pass_nr(), None);
@@ -131,7 +162,9 @@ impl NavTransitionSource {
         }
         let (pass, source) =
             ctx.data_mut(|data| data.remove_temp::<LiveRequest>(self.request_key()))?;
-        source.filter(|s| pass == ctx.cumulative_pass_nr() && s.bounds.is_live_visible)
+        source.filter(|s| {
+            pass == ctx.cumulative_pass_nr() && s.bounds.is_live_visible && s.belongs_to(ctx)
+        })
     }
 }
 
@@ -256,6 +289,51 @@ mod tests {
     }
 
     #[test]
+    fn restored_host_with_matching_pass_can_recapture_but_not_hide_an_unrelated_layer() {
+        let original = pass(&Context::default(), |ui| card(ui, "item", 10.));
+        let restored = Context::default();
+        pass(&restored, |ui| {
+            assert_eq!(original.viewport, restored.viewport_id());
+            assert_eq!(original.pass, restored.cumulative_pass_nr());
+            let other = card(ui, "unrelated", 20.);
+            assert_eq!(original.range, other.range);
+            original.hide(&restored);
+            restored.graphics(|graphics| {
+                assert!(
+                    graphics
+                        .get(ui.layer_id())
+                        .unwrap()
+                        .all_entries()
+                        .skip(other.range.start)
+                        .take(other.range.len())
+                        .all(|s| !matches!(s.shape, Shape::Noop))
+                );
+            });
+            original.request_live(&restored);
+            let current = card(ui, "item", 120.);
+            let rebound = original.live(&restored).unwrap();
+            assert!(rebound.belongs_to(&restored));
+            assert!(Arc::ptr_eq(&current.recording, &rebound.recording));
+        });
+    }
+
+    #[test]
+    fn unconsumed_live_recording_is_released_on_the_next_capture() {
+        let ctx = Context::default();
+        let original = pass(&ctx, |ui| card(ui, "item", 10.));
+        let retained = pass(&ctx, |ui| {
+            original.request_live(&ctx);
+            Arc::downgrade(&card(ui, "item", 120.).recording)
+        });
+        assert!(retained.upgrade().is_some());
+        pass(&ctx, |ui| {
+            card(ui, "item", 150.);
+            assert!(retained.upgrade().is_none());
+            assert!(original.live(&ctx).is_none());
+        });
+    }
+
+    #[test]
     fn live_requires_a_new_matching_capture_and_consumes_it_once() {
         let ctx = Context::default();
         let original = pass(&ctx, |ui| card(ui, "item", 10.));
@@ -276,6 +354,7 @@ mod tests {
             ui.set_clip_rect(rect(10.));
             let clipped = card(ui, "item", 120.);
             assert!(!clipped.bounds.is_live_visible);
+            assert!(clipped.recording.is_empty());
             assert!(original.live(&ctx).is_none());
         });
     }

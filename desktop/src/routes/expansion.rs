@@ -9,6 +9,7 @@ use egui::{
 use miuix::{
     ArrowPreference, Colors, SmallTitle, Text,
     nav::{NavSourceShape, NavTransitionSource},
+    typography::{paint_galley, uses_platform_metrics},
 };
 
 const ROUNDED: NavSourceShape = NavSourceShape::Corners([16.; 4]);
@@ -134,6 +135,13 @@ fn clicked(ui: &Ui, response: &Response, outline: &[Pos2]) -> bool {
                 && ui.data(|d| d.get_temp::<bool>(id).unwrap_or(true))))
 }
 
+fn centered_title(rect: Rect, size: Vec2, density: f32) -> Pos2 {
+    // Compose's Box centers the measured child, with half pixels toward
+    // the end. Quantize each dimension before subtracting egui's 1/32pt sizes.
+    let spare = (rect.size() * density).round() - (size * density).round();
+    rect.min + ((spare + Vec2::splat(1.)) * 0.5).floor() / density
+}
+
 fn paint_card(ui: &Ui, response: &Response, outline: &[Pos2], concave: bool) {
     let rect = response.rect;
     let colors = Colors::of(ui);
@@ -174,11 +182,12 @@ fn paint_card(ui: &Ui, response: &Response, outline: &[Pos2], concave: bool) {
         .color(ink)
         .max_lines(1)
         .layout(ui, clip.size());
-    ui.painter_at(clip).galley(
-        rect.center() - text.size * 0.5 + text.offset,
-        text.galley,
-        ink,
-    );
+    let origin = if uses_platform_metrics(ui) {
+        centered_title(rect, text.size, ui.pixels_per_point())
+    } else {
+        rect.center() - text.size * 0.5
+    };
+    paint_galley(&ui.painter_at(clip), origin + text.offset, text.galley, ink);
 }
 
 // Store an ordinary mesh in the captured source. Convex fills bridge the
@@ -295,6 +304,20 @@ mod tests {
         assert!(click(&ctx, outside, inside).0.is_none());
         assert!(click(&ctx, inside, outside).0.is_none());
         assert!(click(&ctx, inside, inside).0.is_some());
+    }
+
+    #[test]
+    fn centered_title_rounds_the_child_and_box_before_sharing_odd_pixels() {
+        for scale in [1.25, 1.5, 1.75, 2.] {
+            let min = pos2(9., 15.);
+            let rect = Rect::from_min_size(min, vec2(100.98, 100.98) / scale);
+            let text = vec2(60.02, 31.02) / scale;
+            let offset = (centered_title(rect, text, scale) - min) * scale;
+            // 101 - 60 = 41 leaves the extra pixel at the leading edge.
+            // 101 - 31 = 70 leaves exactly equal space above and below.
+            assert_eq!(offset.round(), vec2(21., 35.));
+            assert!((offset - offset.round()).length() < 0.001);
+        }
     }
 
     #[test]

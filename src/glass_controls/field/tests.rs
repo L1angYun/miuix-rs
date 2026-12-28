@@ -40,6 +40,64 @@ fn painted(output: &FullOutput, value: &str) -> Option<Pos2> {
 }
 
 #[test]
+fn clipped_decorations_leave_the_editor_and_its_layout_intact() {
+    let ctx = Context::default();
+    let id = Id::new("clipped-field");
+    let mut value = String::new();
+    let mut draw = |clipped: bool, events| {
+        let mut bounds = Rect::NOTHING;
+        let output = frame(&ctx, events, |ui| {
+            if clipped {
+                ui.shrink_clip_rect(Rect::from_min_max(pos2(0., 120.), pos2(360., 540.)));
+            }
+            bounds = ui
+                .add(
+                    GlassTextField::new(&mut value)
+                        .id(id)
+                        .label("Weight")
+                        .suffix("kg")
+                        .single_line(true)
+                        .backdrop_texture(TextureId::User(73)),
+                )
+                .rect;
+        });
+        (bounds, output)
+    };
+    let (original, shown) = draw(false, vec![]);
+    assert!(painted(&shown, "Weight").is_some() && painted(&shown, "kg").is_some());
+    ctx.memory_mut(|m| m.request_focus(id));
+    let (clipped, hidden) = draw(true, vec![Event::Text("2".into())]);
+    assert_eq!(original, clipped);
+    assert!(painted(&hidden, "Weight").is_none() && painted(&hidden, "kg").is_none());
+    assert!(ctx.memory(|m| m.has_focus(id)));
+    assert_eq!(value, "2");
+}
+
+#[test]
+fn desktop_hint_disappears_on_the_input_frame_and_returns_on_deletion() {
+    let ctx = Context::default();
+    crate::typography::set_platform_metrics(&ctx, true);
+    let id = Id::new("desktop-hint");
+    let mut value = String::new();
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .single_line(true)
+                    .id(id)
+                    .hint("Hint"),
+            );
+        })
+    };
+    assert!(painted(&draw(vec![]), "Hint").is_some());
+    ctx.memory_mut(|m| m.request_focus(id));
+    let typed = draw(vec![Event::Text("a".into())]);
+    assert!(painted(&typed, "Hint").is_none());
+    assert!(painted(&typed, "a").is_some());
+    assert!(painted(&draw(vec![key(Key::Backspace)]), "Hint").is_some());
+}
+
+#[test]
 fn colors_follow_linear_background_luminance_even_when_disabled() {
     let ctx = Context::default();
     let mut c = Colors::fixed(false);

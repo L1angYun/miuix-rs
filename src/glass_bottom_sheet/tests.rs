@@ -321,6 +321,52 @@ fn progressive_header_has_separate_linear_fades_and_sleeps_when_idle() {
 }
 
 #[test]
+fn prepared_surface_captures_once_and_only_the_lighting_is_clipped_to_the_natural_body() {
+    use egui::Shape;
+    const PANEL: TextureId = TextureId::User(311);
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(20., 20.), vec2(220., 120.));
+    let bottom = rect.bottom() + 24.;
+    let out = ctx.run(raw(vec![]), |ctx| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let surface = GlassBottomSheetSurface::new().backdrop_texture(PANEL);
+                let before = ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+                surface.paint(ui, rect.translate(vec2(0., 600.)));
+                let after = ctx.graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+                assert_eq!(before.0, after.0);
+                let slot = ui.painter().add(Shape::Noop);
+                surface.decorate(
+                    ui,
+                    SheetPaint {
+                        slot,
+                        rect,
+                        bottom,
+                        radius: 24.,
+                        scrim: Color32::TRANSPARENT,
+                    },
+                );
+            });
+    });
+    let mut captures = 0;
+    let mut lights = 0;
+    for entry in out.shapes {
+        if entry.clip_rect == rect {
+            assert!(matches!(&entry.shape, Shape::Mesh(m) if m.texture_id != PANEL));
+            lights += 1;
+        }
+        if let Shape::Mesh(mesh) = entry.shape
+            && mesh.texture_id == PANEL
+        {
+            captures += 1;
+            assert!((mesh.calc_bounds().bottom() - bottom).abs() < 1.);
+        }
+    }
+    assert_eq!((captures, lights), (1, 1));
+}
+
+#[test]
 fn fallback_surface_is_opaque_and_overscroll_extends_only_the_body() {
     let ctx = Context::default();
     let rect = Rect::from_min_size(pos2(20., 20.), vec2(200., 100.));

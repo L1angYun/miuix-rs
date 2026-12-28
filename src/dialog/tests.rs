@@ -823,6 +823,141 @@ fn themed_glass_and_solid_panels_share_insets_and_text_measurement() {
 }
 
 #[test]
+fn a_settled_panel_reuses_recording_storage_and_exit_rebinds_default_text() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("frozen text");
+        let frame = |time, mut open| {
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let content = |ui: &mut Ui| {
+                        ui.add(crate::GlassDialogButton::new("Action"));
+                    };
+                    if glass {
+                        Dialog::glass("Heading")
+                            .id(id)
+                            .large_screen(true)
+                            .show(ctx, &mut open, content);
+                    } else {
+                        Dialog::new("Heading")
+                            .id(id)
+                            .large_screen(true)
+                            .show_open(ctx, &mut open, content);
+                    }
+                },
+            )
+        };
+        let buffer = || {
+            ctx.data(|data| {
+                data.get_temp::<State>(id.with("miuix.dialog"))
+                    .and_then(|s| s.picture)
+                    .map(|p| p.content.as_ptr())
+            })
+        };
+        for time in [0., 0.1, 0.8, 1.] {
+            let _ = frame(time, true);
+        }
+        let live = buffer().unwrap();
+        let _ = frame(1.1, true);
+        assert_eq!(buffer(), Some(live));
+        assert!(!ctx.has_requested_repaint());
+        let _ = frame(1.2, false);
+        ctx.set_pixels_per_point(1.5);
+        let exit = frame(1.25, false);
+        let labels = exit
+            .shapes
+            .iter()
+            .filter_map(|entry| match &entry.shape {
+                Shape::Text(t) => Some((t.galley.text(), t.galley.pixels_per_point)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [("Heading", 1.5), ("Action", 1.5)]);
+        let _ = frame(1.5, false);
+        assert!(buffer().is_none());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn misans_and_icon_pages_survive_cache_eviction_until_glass_exit_finishes() {
+    use crate::typography::{FontWeight, MeshLabels, set_platform_metrics};
+    let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf") else {
+        return;
+    };
+    let ctx = Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("MiSans".into(), egui::FontData::from_owned(bytes).into());
+    for weight in [FontWeight::Normal, FontWeight::Medium] {
+        fonts
+            .families
+            .insert(weight.family(), vec!["MiSans".into()]);
+    }
+    ctx.set_fonts(fonts);
+    set_platform_metrics(&ctx, true);
+    let frame = |time, mut open| {
+        ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                ..Default::default()
+            },
+            |ctx| {
+                Dialog::glass("Heading")
+                    .summary("Details")
+                    .show(ctx, &mut open, |ui| {
+                        ui.add(crate::Symbol::Next.widget());
+                        ui.add(crate::GlassDialogButton::new("Action"));
+                    });
+            },
+        )
+    };
+    for time in [0., 0.1, 0.8, 1.] {
+        let _ = frame(time, true);
+    }
+    let (live, labels) = MeshLabels::capture(|| frame(1.1, true));
+    let text = live
+        .shapes
+        .iter()
+        .filter_map(|entry| match &entry.shape {
+            Shape::Mesh(mesh) => labels.get(mesh).map(|g| g.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(text, ["Heading", "Details", "Action"]);
+    let pages = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .map(|entry| entry.shape.texture_id())
+            .filter(|id| matches!(id, egui::TextureId::Managed(n) if *n != 0))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let ids = pages(&live);
+    assert!(ids.len() >= 2);
+    ctx.memory_mut(|memory| memory.caches = Default::default());
+    for time in [1.2, 1.24, 1.28] {
+        let exit = frame(time, false);
+        assert_eq!(pages(&exit), ids);
+        for &id in &ids {
+            assert!(!exit.textures_delta.free.contains(&id));
+            assert_eq!(ctx.tex_manager().read().meta(id).unwrap().retain_count, 1);
+        }
+    }
+    let gone = frame(1.5, false);
+    for id in ids {
+        assert!(gone.textures_delta.free.contains(&id));
+        assert!(ctx.tex_manager().read().meta(id).is_none());
+    }
+}
+
+#[test]
 fn glass_capture_precedes_the_scrim_and_stays_in_screen_space_through_exit() {
     fn capture(ui: &Ui) {
         ui.painter()

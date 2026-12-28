@@ -167,7 +167,9 @@ fn component_headers_follow_appearance_and_collapse_to_a_pinned_wide_row() {
         s.size = vec2(920., 720.);
         let wide_hidden = y(&s.wait(0.02));
         s.routes.show_top_app_bar = true;
-        for (glass, height) in [(true, 64.), (false, 60.)] {
+        // PageUtils uses TopAppBar(expandable = false) on wide layouts.
+        // Its 4dp bottom padding remains even without a large title.
+        for (glass, height) in [(true, 64.), (false, 64.)] {
             s.routes.glass_top = glass;
             let delta = y(&s.wait(0.02)) - wide_hidden;
             assert!(

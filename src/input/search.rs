@@ -9,6 +9,7 @@ use super::{
 use crate::{
     Colors, SearchEscape, Symbol,
     geometry::fill_squircle,
+    glass_search::hint,
     typography::{TextStyle, TextStyles},
 };
 use egui::{
@@ -318,23 +319,19 @@ impl SearchBar<'_> {
             ..default_style
         });
         let font = style.font_id(ui);
-        let label_font = label_style.font_id(ui);
         let tint = colors.on_surface_container_high;
         let hint = if !state.expanded && empty {
             self.hint
         } else {
             ""
         };
-        let label = (!hint.is_empty() && field_width > 0.).then(|| {
+        let label = if !hint.is_empty() && field_width > 0. {
             let dummy = Rect::from_min_size(egui::Pos2::ZERO, vec2(field_width, SEARCH_HEIGHT));
             let (_, edit, _) = geometry(dummy, reserve_clear, rtl);
-            ui.painter().layout(
-                hint.to_owned(),
-                label_font.clone(),
-                tint,
-                edit.width().max(1.),
-            )
-        });
+            (edit.width() > 0.).then(|| label_style.layout_galley(ui, hint, tint, edit.width()))
+        } else {
+            None
+        };
         let height = crate::typography::platform_dp(ui, SEARCH_HEIGHT)
             .max(style.line_height_for(ui))
             .max(label_style.line_height_for(ui))
@@ -368,16 +365,17 @@ impl SearchBar<'_> {
         if !enabled {
             edit.disable();
         }
-        let wrapped = label.filter(|galley| galley.rows.len() > 1);
-        let foreground = ui
-            .visuals()
-            .override_text_color
-            .unwrap_or(colors.on_surface);
+        // Only the editable text fades during cleanup. The decorator uses
+        // its own theme tint and the same measured line box as the parent.
+        let decoration =
+            label.map(|label| hint::paint(&edit, edit_rect, rtl, label_style, tint, label));
+        let foreground = crate::text::content_color(ui);
         let visuals = edit.visuals_mut();
         visuals.selection.bg_fill = colors.primary.gamma_multiply(0.22);
         visuals.selection.stroke.color = colors.primary;
         visuals.text_cursor.stroke.color = colors.primary;
         edit.multiply_opacity(alpha);
+        let hint = hint::semantics(&edit, hint);
         let (mut response, submitted, preediting) = edit_query(
             &mut edit,
             edit_id,
@@ -387,28 +385,17 @@ impl SearchBar<'_> {
             font,
             |editor| {
                 editor
-                    .hint_text(
-                        egui::RichText::new(if wrapped.is_some() { "" } else { hint })
-                            .font(label_font)
-                            .color(tint),
-                    )
+                    .hint_text(hint)
                     .text_color(foreground)
                     .min_size(vec2(0., height))
                     .vertical_align(Align::Center)
                     .horizontal_align(if rtl { Align::Max } else { Align::Min })
             },
         );
-        if !preediting
-            && self.query.is_empty()
-            && let Some(label) = wrapped
+        if (preediting || !self.query.is_empty())
+            && let Some(commands) = decoration
         {
-            let align = if rtl {
-                egui::Align2::RIGHT_CENTER
-            } else {
-                egui::Align2::LEFT_CENTER
-            };
-            let pos = align.align_size_within_rect(label.size(), edit_rect).min;
-            edit.painter().galley(pos, label, tint);
+            hint::hide(&edit, commands);
         }
         if finish {
             clear_value(self.query, &mut response, self.hint);
@@ -428,12 +415,12 @@ impl SearchBar<'_> {
         } else {
             (target, clear_opacity)
         };
-        let mut button_ui = ui.new_child(
-            UiBuilder::new()
-                .id_salt(key.with("clear-area"))
-                .max_rect(target),
-        );
         let clear = if !self.query.is_empty() && target.is_positive() {
+            let mut button_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(key.with("clear-area"))
+                    .max_rect(target),
+            );
             if !enabled {
                 button_ui.disable();
             }
@@ -447,6 +434,9 @@ impl SearchBar<'_> {
             response |= clear.clone();
             Some(clear)
         } else {
+            // Keep the outside action and results on their original IDs
+            // without constructing a child Ui for an absent clear button.
+            ui.skip_ahead_auto_ids(1);
             ui.memory_mut(|m| m.surrender_focus(clear_id));
             if reserve_clear {
                 paint_clear(ui, target, false, clear_opacity);

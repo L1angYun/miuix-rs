@@ -16,6 +16,26 @@ pub(crate) fn dropdown(ui: &mut Ui, value: &str) -> Rect {
     group(ui, Some(Symbol::CallOutMenu), value, None, |_| ()).0
 }
 
+pub(crate) fn dropdown_arrow(ui: &mut Ui, tint: Color32) -> egui::Response {
+    let dp = |v| crate::typography::platform_dp(ui, v);
+    let size = vec2(dp(10.).min(ui.available_width()), dp(16.));
+    let (id, space) = ui.allocate_space(size);
+    let mut slot = ui.layout().align_size_within_rect(size, space);
+    let platform = uses_platform_metrics(ui);
+    if platform && ui.layout().is_horizontal() && ui.layout().vertical_align() == Align::Min {
+        slot = center_in_row(slot, ui.min_rect(), ui.pixels_per_point());
+    }
+    paint_arrow(ui, Symbol::CallOutMenu, slot, tint, false, platform);
+    ui.interact(slot, id, Sense::hover())
+}
+
+fn center_in_row(slot: Rect, row: Rect, density: f32) -> Rect {
+    // RowScope.align(CenterVertically) rounds half-pixel ties up.
+    let slack = ((row.height() - slot.height()) * density).round();
+    let top = row.top() + (0.5 * slack).round() / density;
+    slot.translate(vec2(0., top - slot.top()))
+}
+
 pub(super) fn preference<R>(
     ui: &mut Ui,
     arrow: bool,
@@ -114,10 +134,7 @@ fn group<R>(
     let row = ui.min_rect();
     let center = |mut slot: Rect| {
         if platform && ui.layout().vertical_align() == Align::Min {
-            // RowScope.align(CenterVertically) rounds half-pixel ties up.
-            let slack = ((row.height() - slot.height()) * density).round();
-            let top = row.top() + (0.5 * slack).round() / density;
-            slot = slot.translate(vec2(0., top - slot.top()));
+            slot = center_in_row(slot, row, density);
         } else if ui.layout().vertical_align() == Align::Center {
             // A tall value can grow the row after the icon was allocated.
             slot = slot.translate(vec2(0., row.center().y - slot.center().y));
@@ -128,16 +145,7 @@ fn group<R>(
     if let Some((symbol, slot)) = arrow {
         let slot = center(slot);
         anchor = slot;
-        if slot.is_positive() {
-            let mirror = rtl && !dropdown;
-            let frame = vec2(if dropdown { 14. } else { 12. }, 32.);
-            let rect = if platform {
-                fitted_image(slot, frame, symbol.width_ratio(), density, mirror)
-            } else {
-                Rect::from_center_size(slot.center(), frame)
-            };
-            paint(ui, symbol, rect, tint, mirror);
-        }
+        paint_arrow(ui, symbol, slot, tint, rtl && !dropdown, platform);
     }
     if let Some((id, rect, layout)) = text {
         let rect = center(rect);
@@ -153,6 +161,32 @@ fn group<R>(
         }
     }
     (anchor, result)
+}
+
+fn paint_arrow(ui: &Ui, symbol: Symbol, slot: Rect, tint: Color32, mirror: bool, platform: bool) {
+    if !slot.is_positive() {
+        return;
+    }
+    let frame = vec2(
+        if symbol == Symbol::CallOutMenu {
+            14.
+        } else {
+            12.
+        },
+        32.,
+    );
+    let rect = if platform {
+        fitted_image(
+            slot,
+            frame,
+            symbol.width_ratio(),
+            ui.pixels_per_point(),
+            mirror,
+        )
+    } else {
+        Rect::from_center_size(slot.center(), frame)
+    };
+    paint(ui, symbol, rect, tint, mirror);
 }
 
 // Compose centers the unbounded Image inside its smaller layout slot, then

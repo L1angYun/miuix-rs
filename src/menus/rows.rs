@@ -17,6 +17,9 @@ use egui::{
 };
 use std::sync::Arc;
 
+mod standalone;
+pub use standalone::{DropdownArrowEndAction, DropdownColors, DropdownRow};
+
 #[cfg(test)]
 mod tests;
 
@@ -29,6 +32,7 @@ enum Mode {
     Primary,
     Header,
     Children,
+    Standalone { dialog: bool, submenu: bool },
 }
 
 impl Mode {
@@ -37,7 +41,12 @@ impl Mode {
     }
 
     fn chevron(self, item: DropdownItem<'_>) -> bool {
-        self == Self::Header || (self == Self::Primary && !item.children.is_empty())
+        matches!(self, Self::Header | Self::Standalone { submenu: true, .. })
+            || (self == Self::Primary && !item.children.is_empty())
+    }
+
+    fn dialog(self) -> bool {
+        matches!(self, Self::Dialog | Self::Standalone { dialog: true, .. })
     }
 }
 
@@ -121,13 +130,9 @@ impl Layout {
         let ppp = ui.pixels_per_point();
         let dp = |size: f32| size.round_to_pixels(ppp);
         // The dropdown dialog is full-bleed. Only the action has a separate inset.
-        let pad = if mode == Mode::Dialog {
-            dp(28.)
-        } else {
-            dp(20.)
-        };
+        let pad = if mode.dialog() { dp(28.) } else { dp(20.) };
         let mut inner = width - 2. * pad - trailing(ppp);
-        if mode != Mode::Dialog {
+        if !mode.dialog() {
             inner = inner.min(dp(216.));
         }
         let text_width = (inner - leading(item, ppp)).max(1. / ppp);
@@ -144,18 +149,18 @@ impl Layout {
         if item.icon.is_some() || item.swatch.is_some() {
             body = body.max(dp(26.));
         }
-        let mut top = dp(if first && !matches!(mode, Mode::Dialog | Mode::Children) {
+        let mut top = dp(if first && !mode.dialog() && mode != Mode::Children {
             20.
         } else {
             12.
         });
-        let bottom = dp(if last && !matches!(mode, Mode::Dialog | Mode::Header) {
+        let bottom = dp(if last && !mode.dialog() && mode != Mode::Header {
             20.
         } else {
             12.
         });
         let mut height = top + body + bottom;
-        if mode == Mode::Dialog {
+        if mode.dialog() {
             height = height.max(dp(56.));
             top = dp((height - body) * 0.5);
         }
@@ -239,39 +244,67 @@ pub(super) fn header_height(ui: &Ui, row: Row<'_>, width: f32) -> f32 {
     Layout::measure(ui, row.item, width, Mode::Header, true, false).height
 }
 
+struct RowColors {
+    palette: DropdownColors,
+    disabled: Color32,
+    dark: bool,
+}
+
+impl RowColors {
+    fn new(ui: &Ui, mode: Mode, custom: Option<DropdownColors>) -> Self {
+        let theme = Colors::of(ui);
+        let palette = custom.unwrap_or_else(|| {
+            let mut colors = DropdownColors::from_theme(&theme, mode == Mode::Dialog);
+            // The enclosing list already paints surface_container. Avoid
+            // painting over it on every ordinary row, especially during fades.
+            if !matches!(mode, Mode::Standalone { .. } | Mode::Dialog) {
+                colors.container = Color32::TRANSPARENT;
+                colors.selected_container = Color32::TRANSPARENT;
+            }
+            colors
+        });
+        Self {
+            palette,
+            disabled: theme.disabled_on_secondary_variant,
+            dark: theme.dark,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Ink {
     title: Color32,
     summary: Color32,
     background: Color32,
+    indicator: Color32,
 }
 
 impl Ink {
-    fn new(colors: &Colors, item: DropdownItem<'_>, mode: Mode, enabled: bool) -> Self {
+    fn new(colors: &RowColors, item: DropdownItem<'_>, mode: Mode, enabled: bool) -> Self {
         // The cloned header is a back button and always uses the regular palette.
         let selected = item.selected && mode != Mode::Header;
-        let dialog = mode == Mode::Dialog;
-        let title = if !enabled {
-            colors.disabled_on_secondary_variant
-        } else if !selected {
-            colors.on_surface_container
-        } else if dialog {
-            colors.on_tertiary_container
-        } else {
-            colors.primary
+        let palette = colors.palette;
+        let resolve = |normal, active| {
+            if !enabled {
+                colors.disabled
+            } else if selected {
+                active
+            } else {
+                normal
+            }
         };
         Self {
-            title,
-            summary: if selected || !enabled {
-                title
+            title: resolve(palette.content, palette.selected_content),
+            summary: resolve(palette.summary, palette.selected_summary),
+            indicator: if mode.chevron(item) {
+                resolve(palette.summary, palette.selected_content)
             } else {
-                colors.on_surface_variant_summary
+                resolve(Color32::TRANSPARENT, palette.selected_indicator)
             },
-            // Regular popup rows share the surface painted by their rounded host.
-            background: if selected && dialog {
-                colors.tertiary_container
+            background: if selected {
+                palette.selected_container
             } else {
-                Color32::TRANSPARENT
+                palette.container
             },
         }
     }
@@ -331,7 +364,12 @@ impl Layout {
         let text = painter.with_clip_rect(label_rect);
         let draw = |style: TextStyle, galley: Arc<Galley>, y: f32, color| {
             let origin = pos2(if rtl { x - galley.size().x } else { x }, y);
-            text.galley(origin + style.galley_offset(ui, &galley), galley, color);
+            crate::typography::paint_galley(
+                &text,
+                origin + style.galley_offset(ui, &galley),
+                galley,
+                color,
+            );
         };
         let summary_y = start_y + dp(self.title.size().y);
         draw(self.title_style, self.title, start_y, ink.title);
@@ -342,10 +380,10 @@ impl Layout {
         let center = pos2(from_start(rect.width() - self.pad - size * 0.5), y);
         if mode.chevron(item) {
             let bounds = Rect::from_center_size(center, vec2(size, dp(32.)));
-            chevron(&painter, bounds, ink.summary, rtl, arrow);
+            chevron(&painter, bounds, ink.indicator, rtl, arrow);
         } else if item.selected {
             let check = Rect::from_center_size(center, Vec2::splat(size));
-            Symbol::Ok.paint_weighted(&painter, check, ink.title, 700.);
+            Symbol::Ok.paint_weighted(&painter, check, ink.indicator, 700.);
         }
     }
 }
@@ -364,10 +402,16 @@ fn show_row(
     mode: Mode,
     layout: Layout,
     arrow: f32,
+    colors: &RowColors,
 ) -> Response {
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), layout.height));
     let header = mode == Mode::Header;
-    let response = if header || item.enabled {
+    let mut response = if header || item.enabled {
+        // A disabled row uses one child Ui. Reserve the same auto id when
+        // enabled so toggling an option never shifts its siblings' focus.
+        if matches!(mode, Mode::Standalone { .. }) {
+            ui.skip_ahead_auto_ids(1);
+        }
         ui.interact(rect, id, Sense::click())
     } else {
         ui.new_child(UiBuilder::new().max_rect(rect).disabled())
@@ -389,9 +433,34 @@ fn show_row(
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
+    if matches!(mode, Mode::Standalone { .. }) && response.has_focus() {
+        update_modality(ui);
+    }
+    if !header && mode.chevron(item) && response.enabled() && response.has_focus() {
+        if matches!(mode, Mode::Standalone { .. }) {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        }
+        let forward = if super::menu_rtl(ui) {
+            Key::ArrowLeft
+        } else {
+            Key::ArrowRight
+        };
+        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, forward)) {
+            response
+                .flags
+                .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+        }
+    }
     if ui.is_rect_visible(rect) {
-        let colors = Colors::of(ui);
-        let ink = Ink::new(&colors, item, mode, item.enabled || header);
+        let ink = Ink::new(colors, item, mode, item.enabled || header);
         if ink.background != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, 0., ink.background);
         }
@@ -421,10 +490,7 @@ fn show_row(
     }
 }
 
-fn draw_list(ui: &mut Ui, id: Id, rows: &[Row<'_>], mode: Mode) -> Option<Index> {
-    ui.spacing_mut().item_spacing.y = 0.;
-    let width = ui.available_width();
-    let mut activated = None;
+fn update_modality(ui: &Ui) {
     let modality = ui.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
             egui::Event::Key { pressed: true, .. } => Some(true),
@@ -435,6 +501,20 @@ fn draw_list(ui: &mut Ui, id: Id, rows: &[Row<'_>], mode: Mode) -> Option<Index>
     if let Some(keyboard) = modality {
         ui.data_mut(|d| d.insert_temp(Id::new("miuix.menu.keyboard"), keyboard));
     }
+}
+
+fn draw_list(
+    ui: &mut Ui,
+    id: Id,
+    rows: &[Row<'_>],
+    mode: Mode,
+    custom: Option<DropdownColors>,
+) -> Option<Index> {
+    ui.spacing_mut().item_spacing.y = 0.;
+    let width = ui.available_width();
+    let mut activated = None;
+    let palette = RowColors::new(ui, mode, custom);
+    update_modality(ui);
     if let Some((pass, target)) =
         ui.data_mut(|d| d.remove_temp::<(u64, Index)>(id.with("arrow-target")))
         && pass.wrapping_add(1) == ui.ctx().cumulative_pass_nr()
@@ -448,7 +528,7 @@ fn draw_list(ui: &mut Ui, id: Id, rows: &[Row<'_>], mode: Mode) -> Option<Index>
             draw_divider(ui);
         }
         let layout = Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len());
-        let hit = show_row(ui, id.with(row.index), row.item, mode, layout, 0.);
+        let hit = show_row(ui, id.with(row.index), row.item, mode, layout, 0., &palette);
         if !hit.enabled() {
             continue;
         }
@@ -467,38 +547,38 @@ fn draw_list(ui: &mut Ui, id: Id, rows: &[Row<'_>], mode: Mode) -> Option<Index>
                 )
             });
             navigate(ui, id, rows, i);
-            if mode.chevron(row.item) {
-                let forward = if super::menu_rtl(ui) {
-                    Key::ArrowLeft
-                } else {
-                    Key::ArrowRight
-                };
-                if ui.input_mut(|input| input.consume_key(Modifiers::NONE, forward)) {
-                    activated = Some(row.index);
-                }
-            }
         }
     }
     activated
 }
 
-pub(super) fn draw_rows(ui: &mut Ui, id: Id, rows: &[Row<'_>], dialog: bool) -> Option<Index> {
-    draw_list(ui, id, rows, Mode::list(dialog))
+pub(super) fn draw_rows(
+    ui: &mut Ui,
+    id: Id,
+    rows: &[Row<'_>],
+    dialog: bool,
+    colors: Option<DropdownColors>,
+) -> Option<Index> {
+    draw_list(ui, id, rows, Mode::list(dialog), colors)
 }
 
 pub(super) fn draw_primary(
     ui: &mut Ui,
     id: Id,
     rows: &[Row<'_>],
-    _open: Option<Index>,
-    _arrow: f32,
+    colors: Option<DropdownColors>,
 ) -> Option<Index> {
     // DropdownImpl keeps the original chevron static throughout the morph.
-    draw_list(ui, id, rows, Mode::Primary)
+    draw_list(ui, id, rows, Mode::Primary, colors)
 }
 
-pub(super) fn draw_children(ui: &mut Ui, id: Id, rows: &[Row<'_>]) -> Option<Index> {
-    draw_list(ui, id, rows, Mode::Children)
+pub(super) fn draw_children(
+    ui: &mut Ui,
+    id: Id,
+    rows: &[Row<'_>],
+    colors: Option<DropdownColors>,
+) -> Option<Index> {
+    draw_list(ui, id, rows, Mode::Children, colors)
 }
 
 pub(super) fn draw_header(
@@ -507,8 +587,8 @@ pub(super) fn draw_header(
     row: Row<'_>,
     progress: f32,
     arrow: f32,
-    anchor_height: f32,
-    anchor_padding: f32,
+    (anchor_height, anchor_padding): (f32, f32),
+    colors: Option<DropdownColors>,
 ) -> Response {
     ui.spacing_mut().item_spacing.y = 0.;
     let mut layout = Layout::measure(
@@ -529,5 +609,6 @@ pub(super) fn draw_header(
     if anchor_height > 0. {
         layout.height = morph(anchor_height, layout.height);
     }
-    show_row(ui, id, row.item, Mode::Header, layout, arrow)
+    let palette = RowColors::new(ui, Mode::Header, colors);
+    show_row(ui, id, row.item, Mode::Header, layout, arrow, &palette)
 }

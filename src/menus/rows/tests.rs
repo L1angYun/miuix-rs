@@ -31,6 +31,143 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn standalone_choices_match_the_list_edges_and_dialog_insets() {
+    let ctx = Context::default();
+    frame(&ctx, vec![], |ui| {
+        let item = DropdownItem::new("Audio").icon(Symbol::Settings);
+        for (index, height) in [58., 50., 58.].into_iter().enumerate() {
+            let row = ui.add(DropdownRow::new(item).position(index, 3));
+            assert_eq!(row.rect.height(), height);
+        }
+        let only = ui.add(DropdownRow::new(item));
+        let middle = ui.add(DropdownRow::new(item).edges(false, false));
+        let submenu = ui.add(DropdownRow::new("More").has_submenu(true));
+        let dialog = ui.add(DropdownRow::new(item).dialog_mode(true));
+        assert_eq!(only.rect.height(), 66.);
+        assert_eq!(middle.rect.height(), 50.);
+        assert_eq!(submenu.rect.height(), 72.);
+        assert_eq!(dialog.rect.height(), 56.);
+    });
+}
+
+#[test]
+fn standalone_clicks_ignore_disabled_rows_and_keep_sibling_focus_ids() {
+    let ctx = Context::default();
+    let run = |enabled, events| {
+        let mut rows = None;
+        frame(&ctx, events, |ui| {
+            rows = Some([
+                ui.add(DropdownRow::new("First").enabled(enabled)),
+                ui.add(DropdownRow::new("Second").selected(true)),
+            ]);
+        });
+        rows.unwrap()
+    };
+    let [first, second] = run(false, vec![]);
+    let pos = first.rect.center();
+    assert!(!first.enabled());
+    for enabled in [false, true] {
+        run(enabled, vec![]);
+        let rows = run(enabled, vec![Event::PointerMoved(pos), button(pos, true)]);
+        assert_eq!(rows[1].id, second.id);
+        assert!(!rows[0].clicked());
+        let rows = run(enabled, vec![button(pos, false)]);
+        assert_eq!(rows[0].clicked(), enabled);
+        assert!(!rows[1].clicked());
+    }
+}
+
+#[test]
+fn standalone_submenu_activates_on_the_logical_forward_arrow() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let run = |events| {
+            let mut row = None;
+            frame(&ctx, events, |ui| {
+                let mut owner =
+                    ui.new_child(UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl)));
+                row = Some(owner.add(DropdownRow::new("More").has_submenu(true)));
+            });
+            row.unwrap()
+        };
+        run(vec![]).request_focus();
+        assert!(run(vec![]).has_focus());
+        let key = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
+        let events = [true, false].map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        assert!(run(events.into()).clicked());
+        assert!(!run(vec![]).clicked());
+    }
+}
+
+#[test]
+fn custom_selected_title_summary_indicator_and_background_are_independent() {
+    let ctx = Context::default();
+    let selected = DropdownItem::new("Music").summary("Stereo").selected(true);
+    let out = frame(&ctx, vec![], |ui| {
+        let custom = DropdownColors {
+            selected_content: Color32::RED,
+            selected_summary: Color32::GREEN,
+            selected_indicator: Color32::BLUE,
+            selected_container: Color32::YELLOW,
+            ..DropdownColors::of(ui)
+        };
+        ui.add(DropdownRow::new(selected).colors(custom));
+        let colors = RowColors::new(ui, Mode::Primary, Some(custom));
+        let children = [DropdownItem::new("Preset")];
+        let submenu = Ink::new(&colors, selected.children(&children), Mode::Primary, true);
+        assert_eq!(submenu.indicator, custom.selected_content);
+        let disabled = Ink::new(&colors, selected, Mode::Popup, false);
+        assert_eq!(
+            disabled.indicator,
+            Colors::of(ui).disabled_on_secondary_variant
+        );
+        assert_eq!(disabled.background, custom.selected_container);
+    });
+    for (label, color) in [("Music", Color32::RED), ("Stereo", Color32::GREEN)] {
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == label && t.fallback_color == color)));
+    }
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == Color32::YELLOW))
+    );
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Mesh(mesh)
+        if mesh.vertices.iter().any(|v| v.color == Color32::BLUE)))
+    );
+}
+
+#[test]
+fn dropdown_arrow_reserves_the_small_slot_and_keeps_its_unbounded_image() {
+    let ctx = Context::default();
+    let output = frame(&ctx, vec![], |ui| {
+        ui.add_space(20.);
+        ui.horizontal(|ui| {
+            let arrow = ui.add(DropdownArrowEndAction::new(Color32::RED));
+            assert_eq!(arrow.rect.size(), vec2(10., 16.));
+            assert!(!arrow.sense.senses_click());
+        });
+    });
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Mesh(mesh)
+        if mesh.calc_bounds().size() == vec2(14., 32.)
+            && mesh.vertices.iter().any(|v| v.color == Color32::RED)))
+    );
+}
+
+#[test]
 fn popup_edge_padding_spans_the_whole_grouped_list() {
     let ctx = Context::default();
     let id = Id::new("grouped");
@@ -43,7 +180,7 @@ fn popup_edge_padding_spans_the_whole_grouped_list() {
         ui.set_width(width);
         let height = rows_height(ui, &rows, width, false);
         let start = ui.cursor().top();
-        assert_eq!(draw_rows(ui, id, &rows, false), None);
+        assert_eq!(draw_rows(ui, id, &rows, false, None), None);
         assert_eq!(ui.cursor().top() - start, height);
         let rect = |i: usize| ui.ctx().read_response(id.with(rows[i].index)).unwrap().rect;
         assert_eq!(
@@ -81,18 +218,18 @@ fn wrapping_dialog_and_child_measurements_match_registration() {
             let start = ui.cursor().top();
             let height = match mode {
                 Mode::Popup | Mode::Dialog => {
-                    draw_rows(ui, id, &rows, mode == Mode::Dialog);
+                    draw_rows(ui, id, &rows, mode == Mode::Dialog, None);
                     rows_height(ui, &rows, width, mode == Mode::Dialog)
                 }
                 Mode::Primary => {
-                    draw_primary(ui, id, &rows, None, 0.);
+                    draw_primary(ui, id, &rows, None);
                     primary_height(ui, &rows, width)
                 }
                 Mode::Children => {
-                    draw_children(ui, id, &rows);
+                    draw_children(ui, id, &rows, None);
                     children_height(ui, &rows, width)
                 }
-                Mode::Header => unreachable!(),
+                Mode::Header | Mode::Standalone { .. } => unreachable!(),
             };
             let first = ctx.read_response(id.with(rows[0].index)).unwrap().rect;
             let last = ctx.read_response(id.with(rows[1].index)).unwrap().rect;
@@ -127,7 +264,7 @@ fn only_primary_and_cloned_header_use_the_submenu_chevron() {
             assert_eq!(primary_height(ui, &rows, 200.), 72.);
             assert!(rows_height(ui, &rows, 200., false) < 72.);
             assert_eq!(header_height(ui, row, 200.), 64.);
-            let hit = draw_header(ui, id, row, progress, progress, 56., 12.);
+            let hit = draw_header(ui, id, row, progress, progress, (56., 12.), None);
             assert_eq!(hit.id, id);
             assert_eq!(hit.rect.height(), expected);
         });
@@ -163,7 +300,7 @@ fn disabled_groups_ignore_clicks_and_enabled_triggers_keep_their_key() {
         let mut action = None;
         frame(&ctx, events, |ui| {
             ui.set_width(200.);
-            action = draw_primary(ui, id, &rows, None, 0.);
+            action = draw_primary(ui, id, &rows, None);
         });
         action
     };
@@ -185,18 +322,20 @@ fn dialog_selection_uses_container_roles_even_when_disabled() {
     frame(&Context::default(), vec![], |ui| {
         let item = DropdownItem::new("Selected").selected(true);
         let colors = Colors::of(ui);
-        let active = Ink::new(&colors, item, Mode::Dialog, true);
+        let dialog = RowColors::new(ui, Mode::Dialog, None);
+        let popup = RowColors::new(ui, Mode::Primary, None);
+        let active = Ink::new(&dialog, item, Mode::Dialog, true);
         assert_eq!(active.title, colors.on_tertiary_container);
         assert_eq!(active.summary, colors.on_tertiary_container);
         assert_eq!(active.background, colors.tertiary_container);
-        let disabled = Ink::new(&colors, item, Mode::Dialog, false);
+        let disabled = Ink::new(&dialog, item, Mode::Dialog, false);
         assert_eq!(disabled.title, colors.disabled_on_secondary_variant);
         assert_eq!(disabled.background, colors.tertiary_container);
-        let header = Ink::new(&colors, item, Mode::Header, true);
+        let header = Ink::new(&popup, item, Mode::Header, true);
         assert_eq!(header.title, colors.on_surface_container);
         assert_eq!(header.summary, colors.on_surface_variant_summary);
         assert_eq!(
-            Ink::new(&colors, item, Mode::Primary, true).title,
+            Ink::new(&popup, item, Mode::Primary, true).title,
             colors.primary
         );
     });

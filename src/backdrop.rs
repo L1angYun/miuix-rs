@@ -30,12 +30,15 @@
 //! # }
 //! ```
 
+mod blend;
+mod colors;
 mod effects;
 mod level;
 mod software;
 #[cfg(test)]
 mod tests;
 
+pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};
 
 use egui::{

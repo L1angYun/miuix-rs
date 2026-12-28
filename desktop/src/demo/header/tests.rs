@@ -216,17 +216,17 @@ fn wide_header_is_pinned_and_insets_are_applied_exactly_once() {
         page.head.inset = 44.;
         let start = page.frame(0.02, vec![]);
         let title = text(&start, "Text Style").unwrap();
-        let first = page.host.top() + 44. + if glass { 56. } else { 52. };
+        // AdaptiveTopAppBar pins the normal row for either material. This
+        // retains the same four-point lower padding as a collapsed phone bar.
+        let first = page.host.top() + 44. + 52. + 4.;
         assert!((page.origin - first).abs() < 0.1);
         assert!((page.thumb.unwrap().top() - first).abs() < 1.);
         assert!((title.x - page.host.center().x).abs() < 4.);
         // Let the compact title's independent alignment spring finish before
         // checking that scrolling leaves its pinned position unchanged.
-        if glass {
-            page.frame(1. / 60., vec![]);
-            page.frame(1. / 60., vec![]);
-            page.frame(1., vec![]);
-        }
+        page.frame(1. / 60., vec![]);
+        page.frame(1. / 60., vec![]);
+        page.frame(1., vec![]);
         for _ in 0..8 {
             page.scroll(-6.);
         }
@@ -239,6 +239,30 @@ fn wide_header_is_pinned_and_insets_are_applied_exactly_once() {
         }
         assert!((page.thumb.unwrap().bottom() - page.host.bottom() + page.head.bottom).abs() < 1.);
     }
+}
+
+#[test]
+fn a_classic_detail_title_respects_the_center_capsule_after_resizing() {
+    let mut page = Page::new(4, false);
+    page.ctx.style_mut(|s| s.animation_time = 0.);
+    page.head.wide = true;
+    page.head.sub = 1;
+    page.host.max.x += 500.;
+    let back = page.host.min + vec2(36., page.head.inset + 26.);
+    let centered = page.frame(0.01, vec![]);
+    let first = text(&centered, "Theme Settings").unwrap();
+    assert!((first.x - page.host.center().x).abs() < 1.);
+    let origin = page.origin;
+    page.head.center_obstruction_start = Some(300.);
+    let pushed = page.frame(0.01, vec![]);
+    let left = text(&pushed, "Theme Settings").unwrap();
+    assert!(left.x > back.x + 20. && left.x < page.host.left() + 300.);
+    assert_eq!(page.origin, origin);
+    page.head.center_obstruction_start = None;
+    let restored = page.frame(0.01, vec![]);
+    assert_eq!(text(&restored, "Theme Settings"), Some(first));
+    page.click(back);
+    assert!(page.back);
 }
 
 #[test]

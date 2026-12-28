@@ -4,7 +4,8 @@
 use super::*;
 use TouchPhase::{Cancel, End, Move, Start};
 use egui::{
-    CentralPanel, Context, Event, Frame, PointerButton, Pos2, RawInput, TouchDeviceId, TouchId,
+    Align, CentralPanel, Context, Event, Frame, PointerButton, Pos2, RawInput, TouchDeviceId,
+    TouchId,
 };
 
 const PRIMARY: Contact = (TouchDeviceId(1), TouchId(7));

@@ -36,10 +36,24 @@ struct Layout {
 }
 
 #[derive(Clone)]
-struct Run {
-    positions: Arc<[f32]>,
+pub(super) struct Run {
+    pub positions: Arc<[Placed]>,
     advance: i64,
     units: i32,
+}
+
+impl Run {
+    /// Advance of the last shaped paragraph, without per-glyph rounding.
+    pub(super) fn advance_pixels(&self, em: f32) -> f32 {
+        (self.advance as f64 * f64::from(em) / f64::from(self.units)) as f32
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Placed {
+    pub em: f32,
+    /// Zero marks a newline or a run needing the normal fallback painter.
+    pub id: u16,
 }
 
 impl ComputerMut<Key<'_>, Layout> for Shaper {
@@ -58,7 +72,11 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
     let mut positions = Vec::with_capacity(text.len());
     for (paragraph, part) in text.split('\n').enumerate() {
         if paragraph != 0 {
-            positions.push(0.);
+            // Also keep the pen at a hard break for centering that row.
+            positions.push(Placed {
+                em: advance as f32 / units as f32,
+                id: 0,
+            });
         }
         if part.is_empty() {
             continue;
@@ -76,7 +94,14 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
             if glyph.glyph_id == 0 || glyph.cluster as usize != index {
                 return None;
             }
-            positions.push((x + i64::from(pos.x_offset)) as f32 / units as f32);
+            positions.push(Placed {
+                em: (x + i64::from(pos.x_offset)) as f32 / units as f32,
+                id: if pos.y_offset == 0 {
+                    u16::try_from(glyph.glyph_id).ok()?
+                } else {
+                    0
+                },
+            });
             x += i64::from(pos.x_advance);
         }
         if chars.next().is_some() {
@@ -96,7 +121,11 @@ fn shaped(ui: &Ui, font: &egui::FontId, text: &str) -> Option<Run> {
         return None;
     }
     let face = super::face_metrics(ui.ctx(), font)?.data.upgrade()?;
-    crate::presented::get::<Layout, Shaper, _>(ui.ctx(), Key { font: &face, text }).run
+    cached(ui.ctx(), &face, text)
+}
+
+pub(super) fn cached(ctx: &egui::Context, face: &Arc<FontData>, text: &str) -> Option<Run> {
+    crate::presented::get::<Layout, Shaper, _>(ctx, Key { font: face, text }).run
 }
 
 pub(super) fn single_line_width(ui: &Ui, font: &egui::FontId, text: &str) -> Option<f32> {
@@ -118,31 +147,69 @@ pub(super) fn single_line_width(ui: &Ui, font: &egui::FontId, text: &str) -> Opt
     (width.is_finite() && width > 0.).then_some(width)
 }
 
+struct Tracking {
+    _source: Weak<[Placed]>,
+    shifts: Vec<(usize, f32)>,
+}
+
+type Breaks = Arc<std::sync::OnceLock<Tracking>>;
+
+#[derive(Default)]
+struct TrackingCache;
+impl ComputerMut<(usize, &egui::FontId, u32), Breaks> for TrackingCache {
+    fn compute(&mut self, _: (usize, &egui::FontId, u32)) -> Breaks {
+        Breaks::default()
+    }
+}
+
+// TextStyle pages repeat the same shaped run at several font sizes.
+// Cache where the rounded atlas pen needs correction, independently of the
+// paint color or wrap width. The weak reference protects the pointer key.
+fn tracking(ui: &Ui, font: &egui::FontId, text: &str, positions: &Arc<[Placed]>) -> Breaks {
+    let density = ui.pixels_per_point();
+    let key = (positions.as_ptr() as usize, font, density.to_bits());
+    let slot = crate::presented::get::<Breaks, TrackingCache, _>(ui.ctx(), key);
+    slot.get_or_init(|| {
+        let mut shifts = Vec::new();
+        ui.fonts(|fonts| {
+            let mut pen = 0.;
+            for ((index, ch), glyph) in text.char_indices().zip(positions.iter()) {
+                if ch == '\n' {
+                    pen = 0.;
+                    continue;
+                }
+                let ideal = (glyph.em * font.size * density).round();
+                let delta = ideal - pen;
+                if delta != 0. {
+                    shifts.push((index, delta / density));
+                }
+                pen = ideal + (fonts.glyph_width(font, ch) * density).round();
+            }
+        });
+        Tracking {
+            _source: Arc::downgrade(positions),
+            shifts,
+        }
+    });
+    slot
+}
+
 pub(super) fn append(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) {
     let font = &format.font_id;
     let Some(Run { positions, .. }) = shaped(ui, font, text) else {
         job.append(text, 0., format.clone());
         return;
     };
-    let density = ui.pixels_per_point();
-    ui.fonts(|fonts| {
-        let mut pen = 0.;
-        let mut start = 0;
-        let mut leading = 0.;
-        for ((index, ch), em) in text.char_indices().zip(positions.iter()) {
-            if ch == '\n' {
-                pen = 0.;
-                continue;
-            }
-            let ideal = (em * font.size * density).round();
-            let delta = ideal - pen;
-            if delta != 0. {
-                job.append(&text[start..index], leading, format.clone());
-                start = index;
-                leading = delta / density;
-            }
-            pen = ideal + (fonts.glyph_width(font, ch) * density).round();
-        }
-        job.append(&text[start..], leading, format.clone());
-    });
+    let tracking = tracking(ui, font, text, &positions);
+    let shifts = &tracking.get().expect("tracking initialized").shifts;
+    job.sections.reserve(shifts.len() + 1);
+    job.text.reserve(text.len());
+    let mut start = 0;
+    let mut leading = 0.;
+    for &(index, delta) in shifts {
+        job.append(&text[start..index], leading, format.clone());
+        start = index;
+        leading = delta;
+    }
+    job.append(&text[start..], leading, format.clone());
 }

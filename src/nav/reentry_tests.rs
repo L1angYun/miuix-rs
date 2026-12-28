@@ -324,3 +324,56 @@ fn same_content_key_adopts_new_route_arguments_without_restarting_the_transition
     assert_eq!(display.driver().phase(), NavPhase::Idle);
     assert_eq!(display.layers().next().unwrap().key.1, "reviews");
 }
+
+#[test]
+fn explicit_content_identity_reuses_payloads_across_redraw_restore_and_reorder() {
+    use std::{cell::Cell, rc::Rc};
+    #[derive(PartialEq)]
+    struct Detail(u32, String, Rc<Cell<usize>>);
+    impl Clone for Detail {
+        fn clone(&self) -> Self {
+            self.2.set(self.2.get() + 1);
+            Self(self.0, self.1.clone(), self.2.clone())
+        }
+    }
+    let clones = Rc::new(Cell::new(0));
+    let detail = |id, section: &str| Detail(id, section.into(), clones.clone());
+    let mut nav = NavController::new(detail(1, "root"));
+    nav.push(detail(2, "info"));
+    let mut display = NavDisplay::new_with_content_identity("document", |a: &Detail, b| a.0 == b.0);
+    display.reconcile(&nav.back_stack, 0.);
+    let root = display.entries[0].id;
+    let top = display.current_id().unwrap();
+    assert_eq!(clones.get(), 2);
+    for _ in 0..3 {
+        display.reconcile(&nav.back_stack, 0.);
+    }
+    assert_eq!(clones.get(), 2);
+    assert!(display.driver.begin_back(0.1));
+    display.driver.predict_back(0.25);
+    nav.replace(detail(2, "reviews"));
+    display.reconcile(&nav.back_stack, 0.2);
+    assert_eq!(display.current_id(), Some(top));
+    assert_eq!(display.driver().phase(), NavPhase::Gesture);
+    assert_eq!(display.driver().depth(), 0.75);
+    assert_eq!(display.entries[1].key.1, "reviews");
+    assert_eq!(clones.get(), 3);
+    nav.try_restore_state_with("reordered", |_| {
+        Ok::<_, ()>(vec![detail(2, "reviews"), detail(1, "root")])
+    })
+    .unwrap();
+    display.reconcile(&nav.back_stack, 0.3);
+    assert_eq!(display.current_id(), Some(root));
+    assert_eq!(display.indices.get(&top), Some(&0));
+    assert_eq!(display.indices.get(&root), Some(&1));
+    assert_eq!(clones.get(), 3);
+    nav.replace(detail(3, "other"));
+    display.reconcile(&nav.back_stack, 0.4);
+    assert!(!display.contains(root));
+    assert!(display.contains(top));
+    assert_eq!(display.indices.len(), 2);
+    assert_eq!(clones.get(), 4);
+    nav.back_stack.clear();
+    display.reconcile(&nav.back_stack, 0.5);
+    assert!(display.indices.is_empty());
+}

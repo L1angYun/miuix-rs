@@ -329,6 +329,124 @@ fn label_advance_uses_the_full_run_and_rejects_unsupported_measurements() {
 }
 
 #[test]
+fn primary_measurements_are_reused_until_the_run_or_font_environment_changes() {
+    let ctx = context();
+    let mut measurements = RailMeasurements::default();
+    let mut measure = |label: &str, size, scale| {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let mut changed = false;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = TextStyle::new(size);
+                changed |= measurements.measure(
+                    ui,
+                    &[label],
+                    &style.font_id(ui),
+                    style,
+                    crate::typography::uses_platform_metrics(ui),
+                );
+            });
+        });
+        (changed, measurements.widths[0])
+    };
+    let (changed, first) = measure("MMMM", 16., 1.);
+    assert!(changed && first > 0.);
+    assert_eq!(measure("MMMM", 16., 1.), (false, first));
+    assert!(measure("MMMM", 16., 1.25).0);
+    assert!(measure("MMMM", 20., 1.25).1 > first);
+    let (changed, narrow) = measure("iiii", 20., 1.25);
+    assert!(changed && narrow < first);
+    // Re-register the same family name with a different face and no style change.
+    let mut fonts = egui::FontDefinitions::default();
+    let stack = fonts.families[&egui::FontFamily::Monospace].clone();
+    fonts.families.insert(FontWeight::Normal.family(), stack);
+    ctx.set_fonts(fonts);
+    let (changed, mono) = measure("iiii", 20., 1.25);
+    assert!(changed && mono > narrow);
+    assert_eq!(measure("iiii", 20., 1.25), (false, mono));
+    set_platform_metrics(&ctx, false);
+    assert!(measure("iiii", 20., 1.25).0);
+}
+
+#[test]
+fn clipped_native_labels_reuse_layout_while_selection_changes_the_ink() {
+    let ctx = context();
+    let render = |mut selected| {
+        let mut expected = None;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.style_mut().animation_time = 0.;
+                        let palette = Palette::of(ui);
+                        let row = Rect::from_min_size(
+                            pos2(2. * MARGIN, MARGIN + row_top(1, 3)),
+                            vec2(GlassNavigationRail::EXPANDED_WIDTH - 2. * MARGIN, ROW),
+                        );
+                        // Keep the entire viewport available for layout but clip painting to one row.
+                        let clip = row.shrink2(vec2(0., 1.));
+                        ui.shrink_clip_rect(clip);
+                        expected = Some((
+                            clip,
+                            if selected == 1 {
+                                palette.primary
+                            } else {
+                                palette.on_surface
+                            },
+                        ));
+                        ui.add(
+                            GlassNavigationRail::new(
+                                &mut selected,
+                                &["Home", "Library", "More"],
+                                &[],
+                            )
+                            .show_toggle(false)
+                            .dynamic_color(true)
+                            .overlay(true),
+                        );
+                    });
+            },
+        );
+        let (clip, color) = expected.unwrap();
+        // The test font uses egui's fallback path. It must receive the
+        // same clipped origin and tint as the desktop glyph atlas.
+        let mut labels = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some((s.clip_rect, t)),
+            _ => None,
+        });
+        let (actual, text) = labels.next().unwrap();
+        assert!(labels.next().is_none());
+        assert_eq!(actual, clip);
+        assert_eq!(text.galley.text(), "Library");
+        assert_eq!(text.pos.x, clip.left() + LABEL_START);
+        assert!(clip.contains(text.visual_bounding_rect().center()));
+        assert_eq!(text.fallback_color, color);
+        assert!(
+            text.galley
+                .job
+                .sections
+                .iter()
+                .all(|s| s.format.color == Color32::PLACEHOLDER)
+        );
+        text.galley.clone()
+    };
+    let active = render(1);
+    let resting = render(0);
+    assert!(std::sync::Arc::ptr_eq(&active, &resting));
+}
+
+#[test]
 fn scoped_body_style_sizes_both_the_caption_and_its_collapsed_slot() {
     use crate::typography::TextStyles;
     for ctx in [Context::default(), context()] {

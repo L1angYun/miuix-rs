@@ -41,6 +41,64 @@ fn start_edge_tracks_direction_and_fits_the_host() {
 }
 
 #[test]
+fn cascade_measures_every_row_and_uses_the_primary_as_a_minimum() {
+    use crate::{Colors, DropdownItem, glass_popup::dropdown_row};
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let wide = Rect::from_min_size(pos2(20., 30.), vec2(620., 500.));
+    let row = Rect::from_min_size(pos2(240., 92.), vec2(204., 52.));
+    let trigger = Rect::from_min_size(pos2(405., 42.), vec2(44., 44.));
+    let render = |host, rtl, long| {
+        let mut bounds = Rect::NOTHING;
+        let mut open = true;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(wide),
+                ..Default::default()
+            },
+            |ctx| {
+                let result = GlassSecondaryPopup::new("intrinsic width", row)
+                    .primary(Id::new("parent"), trigger, 1.)
+                    .window_bounds(host)
+                    .right_to_left(rtl)
+                    .max_height(112.)
+                    .show(ctx, &mut open, |ui| {
+                        let colors = Colors::of(ui);
+                        for _ in 0..4 {
+                            let _ =
+                                dropdown_row(ui, DropdownItem::new("Short"), &colors, None, rtl);
+                        }
+                        if long {
+                            // Even a summary below the viewport participates in measurement.
+                            let item = DropdownItem::new("Next").summary(
+                                "A secondary option that needs far more space than its parent",
+                            );
+                            let _ = dropdown_row(ui, item, &colors, None, rtl);
+                        }
+                    })
+                    .unwrap();
+                bounds = result.response.rect;
+            },
+        );
+        bounds
+    };
+    for rtl in [false, true] {
+        let expanded = render(wide, rtl, true);
+        assert_eq!(expanded.width(), 288.);
+        if rtl {
+            assert_eq!(expanded.right(), row.right());
+        } else {
+            assert_eq!(expanded.left(), row.left());
+        }
+        let narrow = Rect::from_min_size(pos2(160., 70.), vec2(260., 300.));
+        let bounded = render(narrow, rtl, true);
+        assert_eq!(bounded.width(), narrow.width() - 24.);
+        assert!(narrow.shrink(12.).contains_rect(bounded));
+        assert_eq!(render(wide, rtl, false).width(), row.width());
+    }
+}
+
+#[test]
 fn clip_starts_at_the_row_with_both_vertical_paddings() {
     let end = Rect::from_min_size(pos2(80., 100.), vec2(240., 320.));
     let start = secondary_popup_rect(anchor(), end, 6., 14., 0.);
@@ -213,6 +271,59 @@ fn back_keys_close_only_the_secondary_layer_once() {
         }
         assert_eq!((open, requests, finished), (false, 1, 1));
     }
+}
+
+#[test]
+fn a_zero_alpha_cascade_skips_replay_and_releases_input_on_a_single_pass_host() {
+    let ctx = Context::default();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let parent = Id::new("primary");
+    let trigger = Rect::from_min_size(pos2(26., 40.), Vec2::splat(44.));
+    let replay = LayerId::new(Order::Foreground, parent.with("glass.replay"));
+    let mut open = true;
+    let mut clicks = 0;
+    let mut frame = |time, pressed: Option<bool>| {
+        let pos = anchor().center();
+        let events = pressed.map_or_else(Vec::new, |pressed| {
+            vec![Event::PointerMoved(pos), button(pos, pressed)]
+        });
+        let mut captured = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(host()),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let under = ui.interact(ui.max_rect(), Id::new("under"), Sense::click());
+                    clicks += usize::from(under.clicked());
+                });
+                let visible = open;
+                GlassSecondaryPopup::new("choices", anchor())
+                    .primary(parent, trigger, f32::from(visible))
+                    .show(ctx, &mut open, |ui| {
+                        assert!(visible);
+                        let hit =
+                            ui.allocate_response(vec2(ui.available_width(), 72.), Sense::click());
+                        ui.painter().rect_filled(hit.rect, 0., Color32::RED);
+                        if hit.clicked() {
+                            ui.close();
+                        }
+                    });
+                captured =
+                    ctx.graphics(|g| g.get(replay).is_some_and(|list| list.next_idx().0 > 0));
+            },
+        );
+        (open, clicks, captured)
+    };
+    frame(0., None);
+    frame(0.8, None);
+    assert_eq!(frame(0.9, Some(true)), (true, 0, true));
+    assert_eq!(frame(0.91, Some(false)), (false, 0, true));
+    assert_eq!(frame(0.92, Some(true)), (false, 0, false));
+    assert_eq!(frame(0.93, Some(false)), (false, 1, false));
 }
 
 #[test]

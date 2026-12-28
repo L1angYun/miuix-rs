@@ -417,6 +417,28 @@ fn plain_search_has_a_non_editable_launcher_and_a_focused_expanded_input() {
 }
 
 #[test]
+fn plain_empty_search_restores_its_hint_before_the_launcher_can_be_clicked() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    pages.icon_options(false, false);
+    let launcher = Id::new("icon.search.launch");
+    let grid = settle(&ctx, &mut pages);
+    let resting = label(&grid, "Search icons").unwrap();
+    click(&ctx, &mut pages, resting);
+    let open = settle(&ctx, &mut pages);
+    assert!(label(&open, "Search icons").is_none());
+    click(&ctx, &mut pages, label(&open, "Cancel").unwrap());
+    let closing = frame(&ctx, &mut pages, vec![]);
+    let moving = label(&closing, "Search icons").unwrap();
+    assert!(moving.y < resting.y);
+    assert!(ctx.read_response(launcher).is_none());
+    assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
+    let grid = settle(&ctx, &mut pages);
+    assert_eq!(label(&grid, "Search icons"), Some(resting));
+    assert!(ctx.read_response(launcher).is_some());
+}
+
+#[test]
 fn ordinary_escape_waits_for_key_up_and_keeps_the_modal_until_the_return_is_done() {
     let ctx = Context::default();
     let mut pages = Pages::default();

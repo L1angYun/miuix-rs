@@ -19,6 +19,11 @@ use egui::{
 };
 use std::sync::{Arc, OnceLock};
 
+mod channel;
+pub use channel::{ColorSlider, HsvChannel, OkLabChannel, OkLchChannel};
+
+const ALPHA: usize = 3;
+
 pub(super) const PITCH: f32 = 38.;
 pub(super) const HEIGHT: f32 = 26.;
 const CAP: f32 = HEIGHT * 0.5;
@@ -62,32 +67,62 @@ impl ColorSpace {
         }
     }
 
-    // Keep the underlying OkLab coordinates outside the thumb range when
-    // necessary. The sliders span ±0.3 but pure blue has b below -0.3.
-    fn channels(self, base: Color32) -> [f32; 3] {
-        match self {
-            Self::Hsv => {
-                let hsv = Hsv::from(base);
-                [hsv.h / 360., hsv.s / 100., hsv.v / 100.]
-            }
-            Self::OkHsv => OkHsv::from(base).to_normalized(),
-            Self::OkLab => {
-                let lab = OkLab::from(base);
-                [lab.l / 100., 0.5 + lab.a / 150., 0.5 + lab.b / 150.]
-            }
-            Self::OkLch => {
-                let lch = OkLch::from(base);
-                [lch.h / 360., lch.l / 100., lch.c / 100.]
-            }
+    // Native units in the Rust color types, expressed as (span, position
+    // of zero). OkLab's ±0.3 slider spans ±75 of its ±100 component units.
+    fn units(self, channel: usize) -> (f32, f32) {
+        match (self, channel) {
+            (_, ALPHA) => (1., 0.),
+            (Self::Hsv | Self::OkHsv | Self::OkLch, 0) => (360., 0.),
+            (Self::OkLab, 1 | 2) => (150., 0.5),
+            _ => (100., 0.),
         }
     }
 
-    fn color(self, [x, y, z]: [f32; 3]) -> Color32 {
+    fn position(self, channel: usize, value: f32) -> f32 {
+        let (span, zero) = self.units(channel);
+        if value.is_finite() {
+            value / span + zero
+        } else {
+            zero
+        }
+    }
+
+    fn component(self, channel: usize, position: f32) -> f32 {
+        let (span, zero) = self.units(channel);
+        (position - zero) * span
+    }
+
+    // Keep the underlying OkLab coordinates outside the thumb range when
+    // necessary. The sliders span ±0.3 but pure blue has b below -0.3.
+    fn channels(self, base: Color32) -> [f32; 3] {
+        let values = match self {
+            Self::Hsv => {
+                let hsv = Hsv::from(base);
+                [hsv.h, hsv.s, hsv.v]
+            }
+            Self::OkHsv => {
+                let hsv = OkHsv::from(base);
+                [hsv.h, hsv.s, hsv.v]
+            }
+            Self::OkLab => {
+                let lab = OkLab::from(base);
+                [lab.l, lab.a, lab.b]
+            }
+            Self::OkLch => {
+                let lch = OkLch::from(base);
+                [lch.h, lch.l, lch.c]
+            }
+        };
+        std::array::from_fn(|i| self.position(i, values[i]))
+    }
+
+    fn color(self, channels: [f32; 3]) -> Color32 {
+        let [x, y, z]: [f32; 3] = std::array::from_fn(|i| self.component(i, channels[i]));
         match self {
-            Self::Hsv => Hsv::new(x * 360., y * 100., z * 100.).to_color(),
-            Self::OkHsv => OkHsv::from_normalized(x, y, z).to_color(),
-            Self::OkLab => OkLab::new(x * 100., (y - 0.5) * 150., (z - 0.5) * 150.).to_color(),
-            Self::OkLch => OkLch::new(y * 100., z * 100., x * 360.).to_color(),
+            Self::Hsv => Hsv::new(x, y, z).to_color(),
+            Self::OkHsv => OkHsv::new(x, y, z).to_color(),
+            Self::OkLab => OkLab::new(x, y, z).to_color(),
+            Self::OkLch => OkLch::new(y, z, x).to_color(),
         }
     }
 
@@ -95,7 +130,9 @@ impl ColorSpace {
     // changes its own gradient. In particular, neither HSV hue ramp depends
     // on any channel, and the saturation ramp is independent of brightness.
     fn stops(self, ctx: &egui::Context, channel: usize, mut values: [f32; 3]) -> Arc<[Color32]> {
-        values[channel] = 0.;
+        if channel != ALPHA {
+            values[channel] = 0.;
+        }
         if matches!(self, Self::Hsv | Self::OkHsv) {
             match channel {
                 0 => values = [0.; 3],
@@ -108,6 +145,7 @@ impl ColorSpace {
 
     fn gradient(self, channel: usize, mut values: [f32; 3]) -> Vec<Color32> {
         match (self, channel) {
+            (_, ALPHA) => return vec![Color32::TRANSPARENT, self.color(values)],
             (Self::Hsv, 0) => return generate_hsv_hue_colors().to_vec(),
             (Self::OkHsv, 0) => return generate_ok_hsv_hue_colors().to_vec(),
             (Self::OkLch, 0) => return generate_ok_lch_hue_colors(values[1], values[2], 36),
@@ -198,13 +236,9 @@ pub(super) fn show(
     let tracks: [_; 3] = std::array::from_fn(|i| {
         let y = pitch * (i as f32 + f32::from(show_preview));
         let area = Rect::from_min_size(rect.min + vec2(0., y), vec2(width, track_height));
-        interact(
-            ui,
-            id.with((space, i)),
-            area,
-            &mut selection.channels[i],
-            names[i],
-        )
+        let track = interact(ui, id.with((space, i)), area, &mut selection.channels[i]);
+        describe(&track.0, selection.channels[i], names[i]);
+        track
     });
     if old_channels != selection.channels {
         selection.base = space.color(selection.channels);
@@ -280,25 +314,30 @@ pub(super) fn alpha_slider(
     rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
     let mut alpha = old;
-    let (hit, dragging) = interact(ui, id, rect, &mut alpha, "Alpha");
+    let (hit, dragging) = interact(ui, id, rect, &mut alpha);
+    describe(&hit, alpha, "Alpha");
     if alpha != old {
         *color = with_alpha(base, (255. * alpha).round() as u8);
     }
     if ui.is_rect_visible(rect) {
-        let slot = visible_texture(ui, ImageKey::Checkerboard);
-        let checker = slot.get_or_init(|| {
-            let light = Color32::from_gray(0xcc);
-            let dark = Color32::from_gray(0xaa);
-            let image = ColorImage::new([2, 2], vec![light, dark, dark, light]);
-            ui.ctx()
-                .load_texture("Transparency grid", image, TextureOptions::NEAREST_REPEAT)
-        });
-        texture(ui, rect, CAP, checker, |pos| {
-            ((pos - rect.min) / 6.).to_pos2()
-        });
+        checkerboard(ui, rect);
         paint(ui, &hit, &[Color32::TRANSPARENT, base], alpha, dragging);
     }
     hit
+}
+
+fn checkerboard(ui: &Ui, rect: Rect) {
+    let slot = visible_texture(ui, ImageKey::Checkerboard);
+    let checker = slot.get_or_init(|| {
+        let light = Color32::from_gray(0xcc);
+        let dark = Color32::from_gray(0xaa);
+        let image = ColorImage::new([2, 2], vec![light, dark, dark, light]);
+        ui.ctx()
+            .load_texture("Transparency grid", image, TextureOptions::NEAREST_REPEAT)
+    });
+    texture(ui, rect, CAP, checker, |pos| {
+        ((pos - rect.min) / 6.).to_pos2()
+    });
 }
 
 pub(super) fn texture(
@@ -325,7 +364,11 @@ pub(super) fn texture(
     ui.painter().add(mesh);
 }
 
-fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> (Response, bool) {
+fn describe(hit: &Response, value: f32, name: &str) {
+    hit.widget_info(|| WidgetInfo::slider(hit.enabled(), f64::from(value), name));
+}
+
+fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32) -> (Response, bool) {
     let hit = ui
         .interact(rect, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -375,24 +418,44 @@ fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> (Respon
                     },
                 )
             });
-            ui.input(|input| {
-                let delta =
-                    |plus, minus| input.num_presses(plus) as f32 - input.num_presses(minus) as f32;
-                let dx = delta(Key::ArrowRight, Key::ArrowLeft);
-                let direction = delta(Key::ArrowUp, Key::ArrowDown) + if rtl { -dx } else { dx };
-                if input.key_pressed(Key::Home) {
-                    *value = 0.;
-                } else if input.key_pressed(Key::End) {
-                    *value = 1.;
-                } else if direction != 0. {
-                    let step = if input.modifiers.shift { 0.1 } else { 0.01 };
-                    *value = (*value + direction * step).clamp(0., 1.);
-                }
-            });
+            keyboard(ui, rtl, value);
         }
     }
-    hit.widget_info(|| WidgetInfo::slider(hit.enabled(), f64::from(*value), name));
     (hit, dragging)
+}
+
+fn keyboard(ui: &Ui, rtl: bool, value: &mut f32) {
+    // Native key repeats can be batched with Home/End. Apply the commands
+    // in order, consuming only keys owned by the focused slider.
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                return true;
+            }
+            let step = if modifiers.shift { 0.1 } else { 0.01 };
+            let right = if rtl { -step } else { step };
+            *value = match key {
+                Key::Home => 0.,
+                Key::End => 1.,
+                Key::ArrowUp => *value + step,
+                Key::ArrowDown => *value - step,
+                Key::ArrowRight => *value + right,
+                Key::ArrowLeft => *value - right,
+                _ => return true,
+            }
+            .clamp(0., 1.);
+            false
+        });
+    });
 }
 
 fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool) {

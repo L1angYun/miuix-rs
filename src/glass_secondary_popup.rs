@@ -26,17 +26,51 @@ use crate::{
     GlassSurface, Palette,
     glass_popup::{
         OutsidePress, clear_transform, dismiss_layer, outside_release, popup_rows, release_targets,
-        replay_layer, spring, take_rows,
+        replay_layer, replay_rows, spring, take_rows,
     },
 };
 use egui::{
     Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
     Ui, Vec2, emath::TSTransform, epaint::ClippedShape, pos2, vec2,
 };
-use std::{hash::Hash, sync::Arc};
+use std::{
+    hash::Hash,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 #[cfg(test)]
 mod tests;
+
+// GlassIconDropdownMenu copies the primary width into sizing.minWidth.
+// Collect the natural child widths in the same layout pass, including rows
+// below the scroll clip. Arbitrary standalone content keeps its fixed width.
+const MEASURE: &str = "miuix.glass.secondary.intrinsic";
+
+#[derive(Default)]
+pub(crate) struct IntrinsicWidth(AtomicU32);
+
+impl IntrinsicWidth {
+    pub(crate) fn observe(&self, width: f32) {
+        if width.is_finite() && width > 0. {
+            // Nonnegative finite floats sort in bit order. A UiStack tag must
+            // be Sync, but is only observed within this one synchronous pass.
+            self.0.fetch_max(width.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    fn width(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+}
+
+pub(crate) fn intrinsic_measure(ui: &Ui) -> Option<&IntrinsicWidth> {
+    ui.stack()
+        .iter()
+        .find_map(|s| s.tags().get_downcast(MEASURE))
+}
 
 /// Align the panel to its row's start edge and shift it into the safe area.
 /// A submenu near the bottom slides upward without flipping above its anchor.
@@ -398,16 +432,18 @@ impl<'a> GlassSecondaryPopup<'a> {
             } else {
                 (layer, 1.)
             };
-            let mut painter = ctx
-                .layer_painter(replay_layer(ctx, parent))
-                .with_clip_rect(host);
-            painter.set_opacity(alpha);
-            picture.paint(
-                &painter,
-                transform,
-                clip,
-                self.surface.corner_radius(self.radius * transform.scaling),
-            );
+            if alpha > 0. && host.is_positive() && !ctx.will_discard() {
+                let mut painter = ctx
+                    .layer_painter(replay_layer(ctx, parent))
+                    .with_clip_rect(host);
+                painter.set_opacity(alpha);
+                picture.paint(
+                    &painter,
+                    transform,
+                    clip,
+                    self.surface.corner_radius(self.radius * transform.scaling),
+                );
+            }
         }
         if state.motion.progress != f32::from(*open)
             || state.motion.velocity != 0.
@@ -429,26 +465,43 @@ impl<'a> GlassSecondaryPopup<'a> {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
         let available = host.size() - Vec2::splat(self.safe_margin * 2.);
-        let size = vec2(self.width, self.max_height).min(available);
+        let minimum = self.width.min(available.x);
+        let maximum = if self.primary.is_some() {
+            288_f32.min(available.x).max(minimum)
+        } else {
+            minimum
+        };
+        let width = state
+            .picture
+            .as_ref()
+            .map_or(minimum, |p| p.settled.width().clamp(minimum, maximum));
+        let size = vec2(width, self.max_height.min(available.y));
         let height = state
             .picture
             .as_ref()
             .map_or(size.y, |p| p.settled.height().min(size.y));
-        let place = |height| {
+        let place = |width, height| {
             place_glass_secondary_popup(
                 anchor,
-                vec2(size.x, height),
+                vec2(width, height),
                 self.safe_margin,
                 host,
                 self.rtl,
             )
         };
-        let frame = self.clip(anchor, place(height), state.motion.fraction());
+        let frame = self.clip(anchor, place(width, height), state.motion.fraction());
         let transform = self.parent_transform(anchor);
         ctx.set_transform_layer(layer, transform);
         let local_host = transform.inverse() * host;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-        let mut area = Area::new(self.id)
+        let mut popup = Area::new(self.id);
+        if maximum > minimum {
+            popup = popup.info(
+                egui::UiStackInfo::new(egui::UiKind::GenericArea)
+                    .with_tag_value(MEASURE, IntrinsicWidth::default()),
+            );
+        }
+        let mut area = popup
             .order(Order::Foreground)
             .movable(false)
             .sense(Sense::hover())
@@ -464,13 +517,15 @@ impl<'a> GlassSecondaryPopup<'a> {
                 ui.set_width(size.x);
                 let palette = Palette::of(ui);
                 let (inner, scroll) = popup_rows(ui, size.y, self.padding, self.rtl, content);
-                (inner, scroll, palette)
+                let measured = intrinsic_measure(ui).map_or(minimum, IntrinsicWidth::width);
+                (inner, scroll, palette, measured.clamp(minimum, maximum))
             });
-        let (inner, scroll, palette) = area.inner;
-        let settled = place(area.response.rect.height().min(size.y));
+        let (inner, scroll, palette, measured) = area.inner;
+        let settled = place(measured, area.response.rect.height().min(size.y));
         let actual = self.clip(anchor, settled, state.motion.fraction());
         let tolerance = 0.5 / ctx.pixels_per_point();
         if actual.min.distance(frame.min) > tolerance
+            || (measured - width).abs() > tolerance
             || (actual.height() - frame.height()).abs() > tolerance
         {
             ctx.request_discard("Align secondary menu to its measured rows");
@@ -504,16 +559,14 @@ impl Picture {
         frame: Rect,
         surface: GlassSurface,
     ) {
-        painter.add(surface.popup_face(painter, self.palette, transform * frame));
+        let panel = transform * frame;
+        painter.add(surface.popup_face(painter, self.palette, panel));
         let delta = frame.min - self.origin;
-        for row in self.rows.iter() {
-            let clip = row.clip_rect.translate(delta).intersect(frame);
-            if clip.is_positive() {
-                let mut shape = row.shape.clone();
-                shape.translate(delta);
-                shape.transform(transform);
-                painter.with_clip_rect(transform * clip).add(shape);
-            }
-        }
+        replay_rows(
+            painter,
+            &self.rows,
+            panel,
+            transform * TSTransform::from_translation(delta),
+        );
     }
 }

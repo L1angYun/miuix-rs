@@ -11,7 +11,11 @@ use egui::{
     Color32, Context, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense, TouchPhase, Ui,
     UiBuilder, Vec2, vec2,
 };
-use std::hash::Hash;
+use std::{
+    collections::HashMap,
+    hash::Hash,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 #[cfg(test)]
 #[path = "reentry_tests.rs"]
@@ -135,7 +139,7 @@ impl NavSwipeDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NavPredictiveBackSession {
     display: Id,
-    generation: u64,
+    generation: usize,
 }
 
 impl NavPredictiveBackSession {
@@ -149,9 +153,7 @@ impl NavPredictiveBackSession {
         if display.predictive_session() != Some(self) || !gesture.progress.is_finite() {
             return false;
         }
-        display.edge = gesture.edge;
-        display.touch_delta_y = gesture.touch_delta_y;
-        display.predict_back(ctx, gesture.progress);
+        display.apply_prediction(ctx, gesture);
         true
     }
 
@@ -184,9 +186,13 @@ struct Swipe {
 pub struct NavDisplay<K> {
     id: Id,
     serial: u64,
-    predictive_generation: u64,
+    predictive_generation: usize,
     predictive_progress: Option<f32>,
     entries: Vec<Entry<K>>,
+    // Includes leaving entries, whose logical indices may no longer
+    // coincide with physical positions in the presentation vector.
+    indices: HashMap<Id, usize>,
+    same_content: Option<fn(&K, &K) -> bool>,
     live: usize,
     driver: NavDriver,
     swipe: Option<Swipe>,
@@ -212,6 +218,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             predictive_generation: 0,
             predictive_progress: None,
             entries: vec![],
+            indices: HashMap::new(),
+            same_content: None,
             live: 0,
             driver: NavDriver::new(0),
             swipe: None,
@@ -221,6 +229,21 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             swipe_enabled: true,
             swipe_direction: NavSwipeDirection::default(),
             system_back_enabled: true,
+        }
+    }
+
+    /// Match destinations by stable content identity while retaining full
+    /// route equality for argument changes. For example, two detail routes
+    /// may share a document ID while selecting different sections.
+    ///
+    /// The predicate must be an equivalence relation and `K::eq` must
+    /// compare the full payload. Unchanged payloads need no clone on
+    /// redraw. [Self::new] also supports types whose equality compares
+    /// identity alone, so it always refreshes the payload of a match.
+    pub fn new_with_content_identity(id_salt: impl Hash, same_content: fn(&K, &K) -> bool) -> Self {
+        Self {
+            same_content: Some(same_content),
+            ..Self::new(id_salt)
         }
     }
 
@@ -255,10 +278,10 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     pub fn lifecycle(&self, id: Id) -> Option<super::NavEntryLifecycle> {
         // Platform callbacks can begin, move and finish a gesture between
         // update passes. Use the same live sample as layers() in that window.
-        let entry = self.entries.iter().find(|e| e.id == id)?;
+        let &index = self.indices.get(&id)?;
         Some(super::nav_max_lifecycle_for(
-            self.driver.depth() - entry.index as f32,
-            entry.index >= self.live,
+            self.driver.depth() - index as f32,
+            index >= self.live,
             self.driver.gesture_dragging(),
         ))
     }
@@ -270,7 +293,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
 
     /// Includes pages that are no longer on the stack but still animating out.
     pub fn contains(&self, id: Id) -> bool {
-        self.entries.iter().any(|e| e.id == id)
+        self.indices.contains_key(&id)
     }
 
     pub fn layers(&self) -> impl Iterator<Item = NavLayer<'_, K>> {
@@ -326,17 +349,19 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     }
 
     fn reconcile(&mut self, stack: &[K], now: f64) {
-        let common = self
-            .entries
-            .iter()
-            .take(self.live)
-            .zip(stack)
-            .take_while(|(e, key)| e.key == **key)
-            .count();
-        // Equality may describe just the stable content key. The page must
-        // still see fresh route arguments on a same-identity replacement.
-        for (entry, key) in self.entries[..common].iter_mut().zip(stack) {
-            entry.key.clone_from(key);
+        let same = self.same_content.unwrap_or(K::eq);
+        let refresh = |entry: &mut Entry<K>, key: &K| {
+            if self.same_content.is_none() || entry.key != *key {
+                entry.key.clone_from(key);
+            }
+        };
+        let mut common = 0;
+        for (entry, key) in self.entries[..self.live].iter_mut().zip(stack) {
+            if !same(&entry.key, key) {
+                break;
+            }
+            refresh(entry, key);
+            common += 1;
         }
         if self.live == stack.len() && common == self.live {
             return;
@@ -345,34 +370,47 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         let replacing = self.live == stack.len();
         self.swipe = None;
         if stack.is_empty() {
-            self.entries.clear();
+            self.entries = Vec::new();
+            self.indices = HashMap::new();
         } else if common < stack.len() {
             // Match across the whole changed suffix, including leaving
             // instances. Reorders and mixed replacements can move a page
             // without destroying its saved state. A repeated route value
             // is ambiguous, so only its unchanged prefix keeps identity.
+            let additional = stack.len().saturating_sub(self.entries.len());
+            self.entries.reserve(additional);
+            self.indices.reserve(additional);
             let mut old = self.entries.split_off(common);
             for (index, key) in stack.iter().enumerate().skip(common) {
-                let mut matches = old.iter().enumerate().filter(|(_, e)| e.key == *key);
+                let mut matches = old.iter().enumerate().filter(|(_, e)| same(&e.key, key));
                 let reusable = matches.next().map(|(i, _)| i).filter(|_| {
                     matches.next().is_none()
-                        && !stack[..index].contains(key)
-                        && !stack[index + 1..].contains(key)
+                        && !stack[..index].iter().any(|k| same(k, key))
+                        && !stack[index + 1..].iter().any(|k| same(k, key))
                 });
-                let id = if let Some(i) = reusable {
-                    old.remove(i).id
+                let entry = if let Some(i) = reusable {
+                    let mut entry = old.remove(i);
+                    refresh(&mut entry, key);
+                    entry.index = index;
+                    entry
                 } else {
                     self.serial = self.serial.wrapping_add(1);
-                    self.id.with(self.serial)
+                    Entry {
+                        key: key.clone(),
+                        id: self.id.with(self.serial),
+                        index,
+                    }
                 };
-                self.entries.push(Entry {
-                    key: key.clone(),
-                    id,
-                    index,
-                });
+                self.indices.insert(entry.id, index);
+                self.entries.push(entry);
             }
-            self.entries
-                .extend(old.into_iter().filter(|e| e.index >= stack.len()));
+            for entry in old {
+                if entry.index >= stack.len() {
+                    self.entries.push(entry);
+                } else {
+                    self.indices.remove(&entry.id);
+                }
+            }
         }
         self.live = stack.len();
         let index = self.live.saturating_sub(1);
@@ -416,7 +454,10 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         if !self.driver.begin_back(now) {
             return false;
         }
-        self.predictive_generation = self.predictive_generation.wrapping_add(1);
+        // A restored display can reuse its salt and first stack position.
+        // A callback from the destroyed host must still be distinguishable.
+        static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
+        self.predictive_generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         self.predictive_progress = Some(0.);
         self.swipe = None;
         self.edge = CrossActivityEdge::Left;
@@ -427,8 +468,29 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
 
     pub fn predict_back(&mut self, ctx: &Context, progress: f32) {
         if self.predictive_session().is_some() && progress.is_finite() {
-            self.predictive_progress = Some(progress.clamp(0., 1.));
-            self.driver.predict_back(progress);
+            self.apply_prediction(
+                ctx,
+                super::CrossActivityGesture {
+                    progress,
+                    edge: self.edge,
+                    touch_delta_y: self.touch_delta_y,
+                },
+            );
+        }
+    }
+
+    fn apply_prediction(&mut self, ctx: &Context, gesture: super::CrossActivityGesture) {
+        let previous_depth = self.driver.depth();
+        let progress = Some(gesture.progress.clamp(0., 1.));
+        self.driver.predict_back(gesture.progress);
+        if self.driver.depth() != previous_depth
+            || self.predictive_progress != progress
+            || self.edge != gesture.edge
+            || self.touch_delta_y != gesture.touch_delta_y
+        {
+            self.predictive_progress = progress;
+            self.edge = gesture.edge;
+            self.touch_delta_y = gesture.touch_delta_y;
             ctx.request_repaint();
         }
     }
@@ -441,11 +503,11 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         completed: bool,
         velocity: f32,
     ) -> bool {
-        let now = ctx.input(|i| i.time);
-        self.reconcile(&nav.back_stack, now);
-        if self.swipe.is_some() {
+        if self.predictive_session().is_none() {
             return false;
         }
+        let now = ctx.input(|i| i.time);
+        self.reconcile(&nav.back_stack, now);
         let commit = completed && (!velocity.is_finite() || velocity > -1.0);
         // A platform cancellation has no hand-off velocity. In particular,
         // a fast motion that was cancelled by the OS mustn't fling a page
@@ -616,9 +678,26 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         } else if ctx.current_pass_index() == 0 {
             let back = self.system_back_enabled
                 && ctx.input_mut(|i| {
-                    i.consume_key(Modifiers::NONE, Key::Escape)
-                        || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                        || i.pointer.button_pressed(PointerButton::Extra1)
+                    // Hosts may report a side button and its BrowserBack
+                    // alias together. Consume the whole action once so a
+                    // second update or enclosing stack cannot pop again.
+                    let escape = i.consume_key(Modifiers::NONE, Key::Escape);
+                    let browser = i.consume_key(Modifiers::NONE, Key::BrowserBack);
+                    let side = i.pointer.button_pressed(PointerButton::Extra1) && {
+                        let count = i.events.len();
+                        i.events.retain(|event| {
+                            !matches!(
+                                event,
+                                Event::PointerButton {
+                                    button: PointerButton::Extra1,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        });
+                        i.events.len() != count
+                    };
+                    escape || browser || side
                 });
             if back {
                 if self.driver.phase() == NavPhase::Gesture {
@@ -626,7 +705,11 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     // pointer hasn't reached the swipe commit threshold.
                     self.release(nav, now, true, 0.0);
                 } else if nav.pop() {
-                    self.reconcile(&nav.back_stack, now);
+                    // Already reconciled this pass. A single pop cannot
+                    // change the retained prefix or its route arguments.
+                    self.swipe = None;
+                    self.live -= 1;
+                    self.driver.animate_to(self.live - 1, now);
                 }
             } else if self.swipe_enabled
                 && (self.swipe.is_some() || self.driver.phase() != NavPhase::Gesture)
@@ -642,10 +725,14 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         // Discard a leaving page when its relative depth reaches -1, even
         // if a multi-page transition still has more pages to traverse.
         let depth = self.driver.depth();
-        let presented = self
+        while self
             .entries
-            .partition_point(|e| e.index < self.live || depth - e.index as f32 > -1.);
-        self.entries.truncate(presented);
+            .last()
+            .is_some_and(|e| e.index >= self.live && depth - e.index as f32 <= -1.)
+        {
+            let entry = self.entries.pop().unwrap();
+            self.indices.remove(&entry.id);
+        }
         if !matches!(self.driver.phase(), NavPhase::Idle | NavPhase::Gesture) {
             ctx.request_repaint();
         }

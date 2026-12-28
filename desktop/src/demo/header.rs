@@ -3,7 +3,9 @@
 // Adapted from PageUtils.kt, MainPage.kt and IconPage.kt (Apache-2.0).
 
 use super::{LABELS, Options, Pages};
-use crate::routes::header::{TitleMotion, bar_dimensions, glass_material};
+use crate::routes::header::{
+    TitleMotion, bar_dimensions, glass_material, glass_scroll, header_visible,
+};
 use egui::{Rect, Response, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use miuix::{Colors, GlassTopAppBar, IconButton, Symbol, TopAppBar};
 
@@ -164,7 +166,7 @@ impl PrimaryHeader {
         let track_top = search_slot.map_or(visible, |slot| slot.bottom() - view.top());
         let mut chrome = ui.new_child(
             UiBuilder::new()
-                .id_salt(("primary-header", self.page, self.sub))
+                .id_salt(("primary-header", self.page, self.sub, self.wide))
                 .max_rect(view),
         );
         chrome.spacing_mut().item_spacing = Vec2::ZERO;
@@ -190,8 +192,19 @@ impl PrimaryHeader {
         }
 
         let rect = Rect::from_min_size(view.min, vec2(view.width(), visible));
+        // Include the classic icon search launcher and glass gradient in
+        // the painted extent. The list above must still retain its position.
+        let search_slot = if offset != list_offset && search_slot.is_some() {
+            catalog.icon_search_rect(offset)
+        } else {
+            search_slot
+        };
+        let footprint = search_slot.map_or(rect, |slot| rect.union(slot));
+        if !header_visible(&chrome, footprint, self.glass, self.blur) {
+            return false;
+        }
         chrome.interact(
-            Rect::from_min_size(view.min, vec2(view.width(), track_top)),
+            footprint,
             key.with("shield"),
             Sense::click_and_drag() - Sense::focusable_noninteractive(),
         );
@@ -230,10 +243,18 @@ impl PrimaryHeader {
                     .clicked()
             }
         } else if self.glass {
-            let under = list_offset > layout.travel + if self.page < 2 { 0. } else { 1. };
-            let bar = glass_material(self.glass_bar(), self.blur)
-                .scroll_offset(offset)
-                .is_content_scrolled(under);
+            let threshold = if self.page < 2 {
+                0.
+            } else {
+                1. / ui.pixels_per_point()
+            };
+            let under = list_offset > layout.travel + threshold;
+            let bar = glass_scroll(
+                glass_material(self.glass_bar(), self.blur),
+                offset,
+                layout.travel,
+                under,
+            );
             let mut back = false;
             let layer = (opacity < 1. || scale < 1. || blur > 0.).then(|| {
                 chrome.set_opacity(ui.opacity());
@@ -275,12 +296,15 @@ impl PrimaryHeader {
             back
         } else {
             let colors = Colors::of(&chrome);
-            let mut bar = TopAppBar::new(self.title()).subtitle(self.subtitle());
-            bar = if self.wide {
-                bar.small()
-            } else {
-                bar.collapsed_fraction(offset / layout.travel.max(1.))
-            };
+            let mut bar = TopAppBar::new(self.title())
+                .subtitle(self.subtitle())
+                .expandable(!self.wide)
+                .collapsed_fraction(offset / layout.travel.max(1.));
+            if self.sub != 0
+                && let Some(start) = self.center_obstruction_start
+            {
+                bar = bar.center_obstruction_start(start);
+            }
             if self.blur {
                 bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
             }

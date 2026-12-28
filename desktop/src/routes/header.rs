@@ -10,6 +10,7 @@ use miuix::{
 };
 use std::time::Duration;
 
+mod measure;
 #[cfg(test)]
 mod tests;
 mod wheel;
@@ -30,7 +31,7 @@ impl TitleMotion {
     // padding reflects the last completed top-bar measurement.
     pub(crate) fn offset(&mut self, ui: &Ui, travel: f32, glass: bool) -> f32 {
         if self.travel != travel {
-            // A pinned small bar retains only contentOffset. On return it
+            // A pinned bar retains only contentOffset. On return it
             // expands when the list is at the top (TopAppBar.kt). A title
             // wrapping within the same layout keeps its absolute offset.
             self.scroll = if self.scroll > self.travel {
@@ -42,18 +43,20 @@ impl TitleMotion {
             self.snap = None;
         }
         self.scroll = self.wheel.before(ui, self.scroll, travel, glass);
-        let now = ui.input(|i| i.time);
         if self.scrolling || travel == 0. || self.scroll <= 0. || self.scroll >= travel {
             self.snap = None;
             return self.scroll;
         }
+        // TopAppBar.kt ignores the final one percent at either end. There
+        // is no idle animation to wake up for in that range.
+        if self.snap.is_none() && !(0.01..=0.99).contains(&(self.scroll / travel)) {
+            return self.scroll;
+        }
+        let now = ui.input(|i| i.time);
         if now < self.idle_at {
             self.snap = None;
             ui.ctx()
                 .request_repaint_after(Duration::from_secs_f64(self.idle_at - now));
-            return self.scroll;
-        }
-        if self.snap.is_none() && !(0.01..=0.99).contains(&(self.scroll / travel)) {
             return self.scroll;
         }
         let (start, from) = *self.snap.get_or_insert((now, self.scroll));
@@ -74,9 +77,9 @@ impl TitleMotion {
 
     // Only a wheel event consumed by this list or an actual drag of this
     // viewport can reschedule settling. Other controls share the same input.
-    fn record(&mut self, now: f64, offset: f32, wheel: bool, scrolling: bool) {
+    fn record(&mut self, ui: &Ui, offset: f32, wheel: bool, scrolling: bool) {
         if wheel || scrolling || self.scrolling {
-            self.idle_at = now + if wheel { 0.18 } else { 0. };
+            self.idle_at = ui.input(|i| i.time) + if wheel { 0.18 } else { 0. };
             self.snap = None;
         }
         self.scroll = offset;
@@ -102,16 +105,17 @@ impl TitleMotion {
             .wheel
             .after(ui, wheel, offset, before, self.travel, extent)
             .min((out.content_size.y - extent).max(0.));
-        if before != out.state.offset.y {
-            out.state.store(ui.ctx(), out.id);
-        }
         // A wrapped title can exceed Margin's signed-byte range. Inset
         // only the track while retaining the list's full viewport metrics.
         let mut track = out.inner_rect;
         track.min.y += top;
         track.max.y -= bottom;
         let bar = VerticalScrollBar::new();
-        let thumb = if item_sizes.is_empty() {
+        let thumb = if !ui.is_rect_visible(track)
+            && !ui.ctx().is_being_dragged(out.id.with("miuix-thumb"))
+        {
+            None
+        } else if item_sizes.is_empty() {
             bar.attach_adapter(
                 ui,
                 out.id,
@@ -141,11 +145,10 @@ impl TitleMotion {
                 } else {
                     self.travel + list
                 };
-                out.state.store(ui.ctx(), out.id);
             }
             thumb
         };
-        if thumb.as_ref().is_some_and(|r| r.changed()) {
+        if before != out.state.offset.y || thumb.as_ref().is_some_and(|r| r.changed()) {
             out.state.store(ui.ctx(), out.id);
         }
         let dragging = ui.ctx().is_being_dragged(out.id.with("area"))
@@ -154,8 +157,8 @@ impl TitleMotion {
         // Wait for actual vertical displacement before taking over a snap.
         let scrolling = out.state.velocity().y != 0.
             || (dragging && (self.scrolling || out.state.offset.y != offset));
-        self.record(ui.input(|i| i.time), out.state.offset.y, wheel, scrolling);
-        ui.data_mut(|d| d.insert_temp(key, self));
+        self.record(ui, out.state.offset.y, wheel, scrolling);
+        ui.data_mut(|d| *d.get_temp_mut_or_default::<Self>(key) = self);
         if title_changed {
             out.state.offset.y
         } else {
@@ -165,7 +168,8 @@ impl TitleMotion {
 }
 
 /// Visible pinned height and extra title travel, including the host's top
-/// clearance exactly once. The small classic bar has its own pinned layout.
+/// clearance exactly once. PageUtils.kt uses the regular TopAppBar with
+/// expandable=false on wide screens, including its bottom padding.
 pub(crate) fn bar_dimensions(
     ui: &Ui,
     title: &str,
@@ -174,25 +178,59 @@ pub(crate) fn bar_dimensions(
     glass: bool,
     wide: bool,
 ) -> (f32, f32) {
-    let classic = || TopAppBar::new(title).subtitle(subtitle);
-    if wide && !glass {
-        return (inset + classic().small().expanded_height(ui), 0.);
-    }
-    let glass_bar = || {
-        GlassTopAppBar::new(title)
-            .subtitle(subtitle)
-            .top_inset(inset)
-    };
-    // Expandable Classic and Glass share TopAppBarLayout's fixed row.
-    let fixed = glass_bar().expandable(false).expanded_height(ui);
-    let expanded = if wide {
-        fixed
-    } else if glass {
-        glass_bar().expanded_height(ui)
+    measure::cached(ui, title, subtitle, inset, glass, wide, || {
+        let height = |expandable| {
+            if glass {
+                GlassTopAppBar::new(title)
+                    .subtitle(subtitle)
+                    .top_inset(inset)
+                    .expandable(expandable)
+                    .expanded_height(ui)
+            } else {
+                inset
+                    + TopAppBar::new(title)
+                        .subtitle(subtitle)
+                        .expandable(expandable)
+                        .expanded_height(ui)
+            }
+        };
+        let fixed = height(false);
+        let travel = if wide {
+            0.
+        } else {
+            // The library reports egui grid coordinates, but Compose's
+            // heightOffsetLimit is the integer height of the large group.
+            miuix::typography::platform_dp(ui, (height(true) - fixed).max(0.))
+        };
+        (fixed, travel)
+    })
+}
+
+/// Keep the real list offset for the buttons. When all title travel has
+/// been consumed, the glass bar can skip measuring its expanded text.
+pub(crate) fn glass_scroll(
+    bar: GlassTopAppBar<'_>,
+    offset: f32,
+    travel: f32,
+    overlap: bool,
+) -> GlassTopAppBar<'_> {
+    let bar = bar.scroll_offset(offset).is_content_scrolled(overlap);
+    if travel > 0. && offset >= travel {
+        bar.collapsed_fraction(1.)
     } else {
-        inset + classic().expanded_height(ui)
-    };
-    (fixed, (expanded - fixed).max(0.))
+        bar
+    }
+}
+
+pub(crate) fn header_visible(ui: &Ui, mut bounds: Rect, glass: bool, blur: bool) -> bool {
+    if glass {
+        bounds.max.y += if blur {
+            GlassTopAppBar::PROGRESSIVE_BLUR_OVERHANG
+        } else {
+            GlassTopAppBar::BAND_OVERHANG
+        };
+    }
+    ui.is_visible() && ui.clip_rect().intersect(bounds).is_positive()
 }
 
 pub(crate) fn glass_material(bar: GlassTopAppBar<'_>, blur: bool) -> GlassTopAppBar<'_> {
@@ -272,19 +310,22 @@ impl Header {
         } else {
             0.
         };
-        let focus_key = ui.make_persistent_id(("component-back", self.glass));
-        if self.enabled
-            && ui.is_enabled()
-            && let Some(id) = ui.data(|d| d.get_temp::<Id>(focus_key))
-        {
-            // The header paints last, but Back remains first in Tab order.
-            ui.memory_mut(|m| m.interested_in_focus(id, ui.layer_id()));
-        }
         let motion_key = ui.make_persistent_id(("title-motion", route));
         let mut motion = ui
             .data(|d| d.get_temp::<TitleMotion>(motion_key))
             .unwrap_or_default();
         let offset = motion.offset(ui, travel, self.glass);
+        let height = |offset: f32| fixed + (travel - offset).max(0.);
+        let bounds = |offset| Rect::from_min_size(view.min, vec2(view.width(), height(offset)));
+        let focus_key = ui.make_persistent_id(("component-back", self.glass, wide));
+        if self.enabled
+            && ui.is_enabled()
+            && header_visible(ui, bounds(offset), self.glass, self.blur)
+            && let Some(id) = ui.data(|d| d.get_temp::<Id>(focus_key))
+        {
+            // The header paints last, but Back remains first in Tab order.
+            ui.memory_mut(|m| m.interested_in_focus(id, ui.layer_id()));
+        }
         let mut out = ScrollArea::vertical()
             .id_salt(route)
             .vertical_scroll_offset(offset)
@@ -302,7 +343,6 @@ impl Header {
                 // consumes the remaining wheel delta after this closure.
                 ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
             });
-        let height = |offset: f32| fixed + (travel - offset).max(0.);
         let offset = motion.finish(
             ui,
             motion_key,
@@ -311,19 +351,22 @@ impl Header {
             [height(offset) + extra, if navigation { 12. } else { 0. }],
             &[],
         );
-        if !self.enabled {
+        if !self.enabled || !header_visible(ui, bounds(offset), self.glass, self.blur) {
             return false;
         }
-        let mut header = ui.new_child(UiBuilder::new().id_salt("component-header").max_rect(view));
+        let mut header = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("component-header", wide))
+                .max_rect(view),
+        );
         header.spacing_mut().item_spacing = Vec2::ZERO;
         // Cover both click and drag targets behind the material. Wheel
         // scrolling remains available and Back paints above this shield.
         header.interact(
-            Rect::from_min_size(view.min, vec2(view.width(), height(offset))),
+            bounds(offset),
             header.id().with("cover"),
             Sense::click_and_drag() - Sense::focusable_noninteractive(),
         );
-        let colors = Colors::of(&header);
         let mut back = None;
         if self.glass {
             let mut bar = GlassTopAppBar::new(title).expandable(!wide);
@@ -332,21 +375,25 @@ impl Header {
             }
             let bar = glass_material(bar, self.blur);
             // ComponentPage uses canScrollBackward; Navigation uses the
-            // scroll behavior's one-point threshold after title collapse.
-            bar.scroll_offset(offset)
-                .is_content_scrolled(offset > travel + f32::from(navigation))
-                .show(
-                    &mut header,
-                    |nav| back = Some(nav.icon_button(Symbol::ChevronBackward, "Back")),
-                    |_| {},
-                );
-        } else {
-            let mut classic = TopAppBar::new(title);
-            classic = if wide {
-                classic.small()
+            // scroll behavior's one-physical-pixel overlap threshold.
+            let threshold = if navigation {
+                1. / ui.pixels_per_point()
             } else {
-                classic.collapsed_fraction(offset / travel.max(1.))
+                0.
             };
+            glass_scroll(bar, offset, travel, offset > travel + threshold).show(
+                &mut header,
+                |nav| back = Some(nav.icon_button(Symbol::ChevronBackward, "Back")),
+                |_| {},
+            );
+        } else {
+            let colors = Colors::of(&header);
+            let mut classic = TopAppBar::new(title)
+                .expandable(!wide)
+                .collapsed_fraction(offset / travel.max(1.));
+            if let Some(x) = self.obstruction {
+                classic = classic.center_obstruction_start(x);
+            }
             if self.blur {
                 classic = classic.backdrop_texture(crate::gpu::NAV_BLUR);
             }
@@ -369,7 +416,7 @@ impl Header {
             );
         }
         back.is_some_and(|hit| {
-            ui.data_mut(|d| d.insert_temp(focus_key, hit.id));
+            ui.data_mut(|d| *d.get_temp_mut_or_insert_with(focus_key, || hit.id) = hit.id);
             hit.clicked()
         })
     }

@@ -10,7 +10,7 @@ use crate::{
     geometry::squircle_shape,
     glass_dialog::{GlassDialogSurface, align_backdrop},
     nav::NavSourceShape,
-    typography::TextStyles,
+    typography::{TextStyles, paint_galley},
 };
 use egui::{
     Align, Align2, Color32, Context, Frame, Id, Key, LayerId, Margin, Modal, ModalResponse,
@@ -143,7 +143,8 @@ struct Picture {
     radius: f32,
     screen: Rect,
     content: Arc<[ClippedShape]>,
-    _textures: crate::icon::RecordedTextures,
+    textures: crate::icon::RecordedTextures,
+    text: crate::recorded_text::RecordedText,
     before_scrim: usize,
     glass: Option<GlassDialogSurface>,
     dim: Color32,
@@ -448,7 +449,8 @@ impl<'a> Dialog<'a> {
                                 hit.widget_info(|| {
                                     egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
                                 });
-                                ui.painter().galley(
+                                paint_galley(
+                                    ui.painter(),
                                     rect.center() - galley.rect.center().to_vec2() + offset,
                                     galley,
                                     ink,
@@ -503,34 +505,46 @@ impl<'a> Dialog<'a> {
                     );
                 }
                 if let Some(state) = record {
-                    let (content, before_scrim) = ctx.graphics_mut(|g| {
+                    let (previous, mut textures) = state
+                        .picture
+                        .take()
+                        .map(|p| (Some(p.content), p.textures))
+                        .unwrap_or_default();
+                    let content = ctx.graphics_mut(|g| {
                         let list = g.entry(layer);
-                        let mut commands = Vec::new();
-                        let mut before_scrim = 0;
-                        for index in first.0..list.next_idx().0 {
+                        let range = first.0..list.next_idx().0;
+                        // Keep the original slots, including no-op placeholders,
+                        // to reuse the recording across stable layout passes.
+                        let mut commands = previous
+                            .filter(|old| old.len() == range.len())
+                            .unwrap_or_else(|| {
+                                vec![
+                                    ClippedShape {
+                                        clip_rect: Rect::NOTHING,
+                                        shape: Shape::Noop
+                                    };
+                                    range.len()
+                                ]
+                                .into()
+                            });
+                        for (index, slot) in range.zip(Arc::make_mut(&mut commands)) {
                             list.mutate_shape(ShapeIdx(index), |entry| {
-                                let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
-                                if !matches!(shape, Shape::Noop) {
-                                    if index < start.0 {
-                                        before_scrim += 1;
-                                    }
-                                    commands.push(ClippedShape {
-                                        clip_rect: entry.clip_rect,
-                                        shape,
-                                    });
-                                }
+                                slot.clip_rect = entry.clip_rect;
+                                slot.shape = std::mem::replace(&mut entry.shape, Shape::Noop);
                             });
                         }
-                        (Arc::<[ClippedShape]>::from(commands), before_scrim)
+                        commands
                     });
+                    textures.recapture(ctx, &content);
                     state.scroll = scroll.or(state.scroll);
                     state.picture = Some(Picture {
                         rect,
                         radius,
                         screen,
-                        _textures: crate::icon::RecordedTextures::capture(ctx, &content),
+                        textures,
+                        text: crate::recorded_text::RecordedText::capture(ctx),
                         content,
-                        before_scrim,
+                        before_scrim: start.0 - first.0,
                         glass: self.glass,
                         dim,
                     });
@@ -672,7 +686,10 @@ impl<'a> Dialog<'a> {
         if self.window {
             crate::menus::request_window(ctx);
         }
-        if let Some(pic) = &state.picture {
+        if let Some(pic) = &mut state.picture {
+            if !*open && !out.dismiss_requested {
+                pic.text.refresh(ctx, &mut pic.content);
+            }
             out.rect = Some(pic.paint(ctx, self.id, state.motion, b));
         }
         if state.motion.moving() {
@@ -698,6 +715,9 @@ impl Picture {
         let mut painter = ctx.layer_painter(layer).with_clip_rect(screen);
         let (capture, panel) = self.content.split_at(self.before_scrim);
         for entry in capture {
+            if matches!(entry.shape, Shape::Noop) {
+                continue;
+            }
             painter
                 .with_clip_rect(entry.clip_rect)
                 .add(entry.shape.clone());
@@ -741,32 +761,56 @@ impl Picture {
         } else {
             crate::menus::popup_filter(ctx)
         };
-        let start = painter.add(Shape::Noop);
-        if filter.is_none() {
-            painter.set_opacity(alpha);
-        }
+        let filter = filter.map(|apply| (apply, painter.add(Shape::Noop)));
         let clip_bounds = if self.glass.is_some() {
             screen
         } else {
             screen.intersect(visible)
         };
-        for entry in panel {
+        let draws = panel.iter().filter_map(|entry| {
+            if matches!(entry.shape, Shape::Noop) {
+                return None;
+            }
             let clip = clip_bounds.intersect(trans * entry.clip_rect);
-            if clip.is_positive() {
-                let mut shape = entry.shape.clone();
-                if trans != TSTransform::IDENTITY {
+            if !clip.is_positive() {
+                return None;
+            }
+            let mut shape = entry.shape.clone();
+            if trans != TSTransform::IDENTITY {
+                if trans.scaling == 1.
+                    && let Shape::Text(label) = &mut shape
+                {
+                    // A slide moves the text origin. TextShape::transform
+                    // would also deep-copy every row of the shared galley.
+                    label.pos += trans.translation;
+                } else {
                     shape.transform(trans);
                 }
-                if (trans != TSTransform::IDENTITY || self.screen != screen)
-                    && let Some(texture) = self.glass.and_then(GlassDialogSurface::active_backdrop)
-                    && screen.is_positive()
-                {
-                    align_backdrop(&mut shape, texture, screen);
-                }
+            }
+            if (trans != TSTransform::IDENTITY || self.screen != screen)
+                && let Some(texture) = self.glass.and_then(GlassDialogSurface::active_backdrop)
+                && screen.is_positive()
+            {
+                align_backdrop(&mut shape, texture, screen);
+            }
+            Some((clip, shape))
+        });
+        if alpha < 1. && filter.is_none() {
+            painter.set_opacity(alpha);
+            for (clip, shape) in draws {
                 painter.with_clip_rect(clip).add(shape);
             }
+        } else {
+            // The layer painter has no tint. Submit the settled panel and
+            // compact slides with one graphics lock, keeping per-item clips.
+            ctx.graphics_mut(|graphics| {
+                let target = graphics.entry(layer);
+                for (clip, shape) in draws {
+                    target.add(clip, shape);
+                }
+            });
         }
-        if let Some(filter) = filter {
+        if let Some((filter, start)) = filter {
             let path =
                 NavSourceShape::Corners([self.radius * trans.scaling; 4]).outline(visible, true);
             if path.len() >= 3 {

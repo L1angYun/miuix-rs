@@ -154,7 +154,7 @@ impl Widget for Button<'_> {
             } else {
                 pos
             };
-            ui.painter_at(rect).galley(pos, g, fg);
+            crate::typography::paint_galley(&ui.painter_at(rect), pos, g, fg);
             false
         } else if measured {
             measured_label(ui, rect.shrink2(vec2(4., 0.)), self.label, style, fg)

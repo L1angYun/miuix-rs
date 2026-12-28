@@ -4,6 +4,49 @@ use super::*;
 use crate::{Button, Preference, SmallTitle};
 use egui::{CentralPanel, Context, Frame, FullOutput, Rect, Shape};
 
+#[test]
+fn intrinsic_width_uses_physical_advances_and_respects_the_constraint() {
+    let ctx = context(true);
+    let mut raw = egui::RawInput::default();
+    raw.viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(1.75);
+    let _ = ctx.run(raw, |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let text = crate::Text::new("End2").font_size(14.);
+            let measured = text.layout(ui, Vec2::INFINITY);
+            let width = TextStyle::new(14.).single_line_width(ui, "End2").unwrap();
+            assert_eq!(measured.size.x, width);
+            assert_eq!(width * 1.75, (width * 1.75).ceil());
+            let narrow = text.layout(ui, vec2(width * 0.8, 100.));
+            assert!(narrow.size.x <= width * 0.8);
+        });
+    });
+}
+
+#[test]
+fn a_trailing_space_can_hang_but_not_a_letter_or_nonbreaking_space() {
+    let ctx = context(true);
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let style = TextStyle::new(16.);
+            let text = "One a sample";
+            let full = style.layout_galley(ui, text, Color32::WHITE, f32::INFINITY);
+            let boundary = full.rows[0].glyphs[4].max_x();
+            let layout = style.layout_galley(ui, text, Color32::WHITE, boundary);
+            let row = |g: &Galley| g.rows[0].glyphs.iter().map(|x| x.chr).collect::<String>();
+            assert_eq!(row(&layout), "One a ");
+            assert_eq!(layout.text(), text);
+            assert!(layout.size().x <= boundary);
+            let short = style.layout_galley(ui, text, Color32::WHITE, boundary - 2.);
+            assert_eq!(row(&short), "One ");
+            let nbsp = style.layout_galley(ui, "One a\u{a0}sample", Color32::WHITE, boundary);
+            assert_eq!(row(&nbsp), "One ");
+        });
+    });
+}
+
 fn context(platform: bool) -> Context {
     let ctx = Context::default();
     let mut fonts = egui::FontDefinitions::default();

@@ -6,10 +6,8 @@
 //! final compositing always use physical pixels. A layer owns only the images
 //! of its current level, never a cache of every radius it has displayed.
 
-use super::{Blur, FilterPass, Layer, Params, TextureView, blur_image};
-
-const BOX_VARIANCE: [f32; 5] = [0., 3.0265, 7.5625, 9., 202.696];
-const MAX_SIDE: f32 = 4096.;
+use super::levels::{MAX_SIDE, Step, adjusted_variance, reduction_steps};
+use super::{Blur, Extra, FilterPass, Layer, Params, Recording, TextureView, blur_image};
 
 fn level(sigma: f32, longest: f32) -> f32 {
     let bucket = ((sigma / 2.5).clamp(1., 16.).log2() * 4.).round();
@@ -19,13 +17,6 @@ fn level(sigma: f32, longest: f32) -> f32 {
     } else {
         scale
     }
-}
-
-fn adjusted_variance(sigma: f32, scale: f32) -> f32 {
-    let pos = scale.clamp(1., 16.).log2();
-    let i = (pos as usize).min(3);
-    let implied = egui::lerp(BOX_VARIANCE[i]..=BOX_VARIANCE[i + 1], pos - i as f32);
-    ((sigma * sigma - implied) / (scale * scale)).max(0.1)
 }
 
 // Seven (offset, weight) pairs followed by the center weight and pair count.
@@ -55,13 +46,6 @@ fn folded_weights(variance: f32) -> [f32; 16] {
     }
     result[14] = (1. - 2. * side).max(0.);
     result
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Step {
-    scale: f32,
-    offset: f32,
-    size: [u32; 2],
 }
 
 // BackdropEffects.kt limits the capture to the kernel's reach. Padding is
@@ -109,38 +93,11 @@ impl Plan {
         let longest = size[0].max(size[1]) as f32;
         let scale = level(sigma, longest);
         let weights = folded_weights(adjusted_variance(sigma, scale));
-        let mut steps = Vec::new();
-        if weights[15] > 0. {
-            let mut push = |scale, offset| {
-                steps.push(Step {
-                    scale,
-                    offset,
-                    // LayerRecorder.kt rounds each level from the original
-                    // extent. Recursive rounding would shift odd edges.
-                    size: size.map(|n| ((n as f32 / scale).round() as u32).max(1)),
-                });
-            };
-            if scale <= 2.001 || longest > 2. * MAX_SIDE {
-                push(scale, 0.);
-            } else {
-                // First record at half size. Use one 4x4 box whenever it
-                // fits, then a 2x tent and the same tent for a fractional step.
-                push(2., 0.);
-                let mut covered = 2.;
-                for (factor, offset) in [(4., 1.), (2., 0.25)] {
-                    if covered * factor <= scale + 0.001 {
-                        covered *= factor;
-                        if (covered - scale).abs() <= 0.001 {
-                            covered = scale;
-                        }
-                        push(covered, offset);
-                    }
-                }
-                if scale - covered > 0.001 {
-                    push(scale, 0.25);
-                }
-            }
-        }
+        let steps = if weights[15] > 0. {
+            reduction_steps(size, scale)
+        } else {
+            Vec::new()
+        };
         Self {
             sigma,
             size,
@@ -157,16 +114,6 @@ impl Plan {
                 .flat_map(|last| [last.size; 2]),
         )
     }
-}
-
-pub(super) struct Recording<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub pipeline: &'a wgpu::RenderPipeline,
-    pub sampler: &'a wgpu::Sampler,
-    pub source: &'a TextureView,
-    pub mask: &'a TextureView,
-    pub screen: [u32; 2],
 }
 
 pub(super) struct Foreground {
@@ -224,8 +171,8 @@ impl Foreground {
                 rec.pipeline,
                 rec.sampler,
                 source,
-                Some(rec.mask),
-                Some(&self.weights),
+                rec.mask,
+                Some(Extra::Weights(&self.weights)),
             )
         };
         if self.passes.is_empty() {

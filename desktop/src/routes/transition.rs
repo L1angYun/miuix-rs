@@ -5,6 +5,9 @@
 use super::*;
 use miuix::nav::{CrossActivitySample, NavDriver};
 
+#[cfg(test)]
+mod replay_tests;
+
 // AppContent uses NavCornerClipMode.All for CrossActivity. Both moving
 // layers expose their corners, including the page revealed by a back swipe.
 fn cross_activity_radius(enabled: bool, relative_depth: f32, scale: f32) -> f32 {
@@ -135,23 +138,52 @@ impl Transition<'_> {
             if is_upper && self.dim {
                 let amount = if p.dark { 0.8 } else { 0.2 };
                 let alpha = sample.frame_at_depth(depth.fract(), false).scrim * amount;
-                host.painter().rect_filled(
-                    screen,
-                    0.,
-                    egui::Color32::from_black_alpha((alpha * 255.).round() as u8),
-                );
+                let alpha = (alpha * 255.).round() as u8;
+                if alpha > 0 {
+                    host.painter()
+                        .rect_filled(screen, 0., egui::Color32::from_black_alpha(alpha));
+                }
+            }
+            // Both close tracks finish fading well before the movement ends.
+            // Keep the entry in the display for reentry, but a fully faded
+            // outgoing surface has no pixels or hit targets. The predictive
+            // scrim above still runs on its own clock.
+            if frame.opacity <= 0. && layer.removing && !layer.interactive {
+                return;
             }
             layer.translation = 0.;
             layer.opacity = 1.;
             layer.scrim = 0.;
             let start = host.painter().add(egui::Shape::Noop);
             layer.show(host, screen, p.page_surface, |ui| content(ui, &layer));
+            if frame.opacity <= 0. {
+                // The incoming page can already receive input during its
+                // opening delay. Discard its paint without copying shared
+                // glyph meshes into a transform that cannot be seen.
+                crate::gpu::nav_filter(host.painter(), start, &[], 0.);
+                return;
+            }
             let transform = frame.transform(screen);
-            nav_transform_group(host.painter(), start, transform);
+            if transform != TSTransform::IDENTITY {
+                nav_transform_group(host.painter(), start, transform);
+            }
             let radius = cross_activity_radius(self.corner_clip, relative_depth, frame.scale);
-            let outline =
-                NavSourceShape::Corners([radius; 4]).outline(transform * screen, self.squircle);
-            crate::gpu::nav_filter(host.painter(), start, &outline, frame.opacity);
+            let bounds = transform * screen;
+            let contour;
+            let corners;
+            let outline: &[egui::Pos2] = if radius > 0. {
+                contour = NavSourceShape::Corners([radius; 4]).outline(bounds, self.squircle);
+                &contour
+            } else {
+                corners = [
+                    bounds.left_top(),
+                    bounds.right_top(),
+                    bounds.right_bottom(),
+                    bounds.left_bottom(),
+                ];
+                &corners
+            };
+            crate::gpu::nav_filter(host.painter(), start, outline, frame.opacity);
         } else {
             if self.expansion.is_some() {
                 layer.translation = 0.;

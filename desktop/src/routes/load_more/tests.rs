@@ -463,3 +463,136 @@ fn dragging_back_from_the_upper_bounce_spends_stretch_before_scrolling() {
     assert!((s.page.motion.scroll - 30.).abs() < 0.01);
     assert!(s.page.motion.over.abs() < 0.01);
 }
+
+#[test]
+fn a_fast_touch_up_with_pointer_gone_keeps_the_last_sample_then_coasts() {
+    let mut s = Scene::new(false);
+    let start = pos2(160., 400.);
+    let end = start - vec2(0., 80.);
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(vec![
+        Event::PointerMoved(end),
+        button(end, false),
+        Event::PointerGone,
+    ]);
+    assert_eq!(s.page.motion.scroll, 80.);
+    assert!(s.page.motion.fling < 0.);
+    s.step(vec![]);
+    assert!(s.page.motion.scroll > 80.);
+}
+
+#[test]
+fn last_segment_reversal_wins_over_older_velocity_and_a_pause_clears_it() {
+    let mut s = Scene::new(false);
+    s.wheel(320.);
+    let start = pos2(160., 400.);
+    let turn = start - vec2(0., 180.);
+    let end = turn + vec2(0., 60.);
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(vec![Event::PointerMoved(turn)]);
+    s.step(vec![Event::PointerMoved(end)]);
+    s.step(vec![button(end, false)]);
+    let released = s.page.motion.scroll;
+    assert!((released - 440.).abs() < 0.01);
+    assert!(s.page.motion.fling > 0.);
+    s.step(vec![]);
+    assert!(s.page.motion.scroll < released);
+
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(vec![Event::PointerMoved(end)]);
+    let held = s.page.motion.scroll;
+    for _ in 0..10 {
+        s.step(vec![]);
+    }
+    s.step(vec![button(end, false)]);
+    s.step(vec![]);
+    assert_eq!(s.page.motion.scroll, held);
+    assert_eq!(s.page.motion.fling, 0.);
+}
+
+#[test]
+fn pointer_loss_without_release_cancels_the_old_contact_and_its_stretch() {
+    let mut s = Scene::new(false);
+    let start = pos2(160., 200.);
+    let pull = start + vec2(0., 80.);
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(vec![Event::PointerMoved(pull)]);
+    assert!(s.page.motion.over > 0.);
+    s.step(vec![Event::PointerGone]);
+    assert_eq!(s.page.motion.over, 0.);
+    assert!(s.page.motion.contact.is_none());
+    let returned = pos2(160., 100.);
+    s.step(vec![Event::PointerMoved(returned)]);
+    s.step(vec![button(returned, false)]);
+    s.step(vec![]);
+    assert_eq!(s.page.motion.scroll, 0.);
+    assert_eq!(s.page.motion.fling, 0.);
+    assert_eq!(s.page.motion.velocity, 0.);
+}
+
+#[test]
+fn a_page_inserted_during_rebound_keeps_the_layer_clip_and_goes_idle() {
+    let mut s = Scene::new(false);
+    s.wheel(3000.);
+    let offset = s.page.motion.scroll;
+    s.now = s.page.deadline.unwrap();
+    s.step(vec![]);
+    assert_eq!(s.page.count(), 50);
+    assert_eq!(s.page.motion.scroll, offset);
+    assert!(s.page.motion.over < -100.);
+    // Only the old bottom padding has room for a new row. The spring
+    // translates its clip with the content, not the logical visible range.
+    assert!(s.label("Item 31").is_some());
+    assert!(s.label("Item 32").is_none());
+    for _ in 0..100 {
+        s.step(vec![]);
+    }
+    assert_eq!(s.page.motion.over, 0.);
+    assert_eq!(s.page.motion.velocity, 0.);
+    assert!(!s.ctx.has_requested_repaint());
+}
+
+#[test]
+fn fast_boundary_handoff_and_reverse_use_the_factory_velocities_once() {
+    let mut motion = Motion {
+        scroll: 90.,
+        ..Default::default()
+    };
+    motion.release(-10_000., 1.);
+    motion.advance(0.016, 100., 1.);
+    assert_eq!(motion.scroll, 100.);
+    assert_eq!(motion.fling, 0.);
+    assert_eq!(motion.over, 0.);
+    assert_eq!(motion.velocity, -9984. / 1.53333);
+    assert_eq!(motion.frequency, TAU / 0.55);
+    motion.advance(0.016, 100., 1.);
+    assert!(motion.over < -1.);
+    motion.release(1200., 1.);
+    assert_eq!(motion.fling, 1200. / 2.13333);
+    assert_eq!(motion.velocity, 1200.);
+    assert_eq!(motion.frequency, TAU / 0.4);
+    motion.advance(0.016, 100., 1.);
+    assert!(motion.scroll < 100.);
+}
+
+#[test]
+fn fractional_scroll_well_inside_a_long_list_never_starts_a_spring() {
+    let mut motion = Motion {
+        scroll: 1_000_000.,
+        ..Default::default()
+    };
+    motion.shift(-0.1, 2_000_000., 560.);
+    assert_eq!(motion.over, 0.);
+    assert_eq!(motion.raw_drag, Some(0.));
+}
+
+#[test]
+fn a_line_height_change_preserves_the_first_visible_item_and_its_offset() {
+    let mut motion = Motion::default();
+    motion.resize(60., 125., 48.);
+    motion.scroll = 60. + 125. + 12. * 48. + 10.;
+    motion.resize(0., 90., 54.);
+    assert_eq!(motion.scroll, 90. + 12. * 54. + 10.);
+    motion.resize(60., 125., 48.);
+    assert_eq!(motion.scroll, 60. + 125. + 12. * 48. + 10.);
+}

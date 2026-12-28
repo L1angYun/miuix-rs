@@ -6,11 +6,12 @@
 use super::{GlassPopup, MenuOptions};
 use crate::{
     Colors, DropdownEntry, DropdownItem, GlassSurface, Symbol,
-    typography::{TextStyle, TextStyles},
+    typography::{TextStyle, TextStyles, paint_galley},
 };
 use egui::{
     Color32, CursorIcon, Pos2, Rect, Response, Sense, Shape, Ui, Vec2, WidgetInfo, WidgetType,
-    emath::Rot2, pos2, vec2,
+    emath::{GuiRounding, Rot2},
+    pos2, vec2,
 };
 
 /// Dropdown with independent size and position springs. Empty groups do not
@@ -127,13 +128,18 @@ impl<'a> GlassDropdownPopup<'a> {
                 .filter(|(_, e)| !e.items.is_empty())
             {
                 if divider {
-                    let (r, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 16.), Sense::hover());
-                    let thickness = 0.5f32.max(1. / ui.pixels_per_point());
+                    let ppp = ui.pixels_per_point();
+                    let pad = 7.75_f32.round_to_pixels(ppp);
+                    let inset = 20_f32.round_to_pixels(ppp);
+                    let thickness = 0.5_f32.round_to_pixels(ppp).max(1. / ppp);
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 2. * pad + thickness),
+                        Sense::hover(),
+                    );
                     ui.painter().rect_filled(
                         Rect::from_center_size(
                             r.center(),
-                            vec2((r.width() - 40.).max(0.), thickness),
+                            vec2((r.width() - 2. * inset).max(0.), thickness),
                         ),
                         0.,
                         palette.divider_line,
@@ -165,22 +171,78 @@ impl<'a> GlassDropdownPopup<'a> {
     }
 }
 
-pub(crate) fn row_width(ui: &Ui, item: DropdownItem<'_>, arrow: bool) -> f32 {
-    let styles = TextStyles::of(ui);
+// Compose rounds each nested padding and size modifier separately. Keep
+// both the intrinsic measurement and the rendered label in the same slots.
+struct Slots {
+    press: f32,
+    inset: f32,
+    icon: f32,
+    gap: f32,
+    tick: f32,
+    leading: f32,
+    trailing: f32,
+}
+
+impl Slots {
+    fn new(ppp: f32, item: DropdownItem<'_>, arrow: bool) -> Self {
+        let dp = |n: f32| n.round_to_pixels(ppp);
+        let press = dp(7.);
+        let inset = press + dp(13.);
+        let icon = dp(24.);
+        let gap = dp(8.);
+        let tick = dp(16.);
+        let leading = inset
+            + if item.icon.is_some() || item.swatch.is_some() {
+                icon + gap
+            } else {
+                0.
+            };
+        let trailing = inset + (tick + gap) * if arrow { 2. } else { 1. };
+        Self {
+            press,
+            inset,
+            icon,
+            gap,
+            tick,
+            leading,
+            trailing,
+        }
+    }
+}
+
+fn intrinsic(ui: &Ui, item: DropdownItem<'_>, styles: TextStyles, slots: &Slots) -> f32 {
+    let ppp = ui.pixels_per_point();
     let width = |style: TextStyle, text: &str| {
         style.single_line_width(ui, text).unwrap_or_else(|| {
-            ui.painter()
+            let width = ui
+                .painter()
                 .layout_no_wrap(text.to_owned(), style.font_id(ui), Color32::WHITE)
                 .size()
-                .x
+                .x;
+            (width * ppp).ceil() / ppp
         })
     };
     let label = width(styles.body1.medium(), item.text);
     let summary = item.summary.map_or(0., |s| width(styles.body2, s));
-    40. + 24.
-        + f32::from(arrow) * 24.
-        + f32::from(item.icon.is_some()) * 32.
-        + label.max(summary).ceil()
+    slots.leading + slots.trailing + label.max(summary)
+}
+
+pub(crate) fn row_width(ui: &Ui, item: DropdownItem<'_>, arrow: bool) -> f32 {
+    let slots = Slots::new(ui.pixels_per_point(), item, arrow);
+    intrinsic(ui, item, TextStyles::of(ui), &slots)
+}
+
+fn title_ink(p: &Colors, enabled: bool, selected: bool) -> Color32 {
+    if !enabled {
+        // contentColor.copy(alpha = 0.4f) replaces the dark scheme's
+        // existing translucent ink rather than multiplying its alpha.
+        let [r, g, b, _] = p.on_surface_container.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, 102)
+    } else if selected {
+        p.primary
+    } else {
+        p.on_surface_container
+    }
 }
 
 pub(crate) fn row(
@@ -191,15 +253,28 @@ pub(crate) fn row(
     rtl: bool,
 ) -> Response {
     let styles = TextStyles::of(ui);
+    let ppp = ui.pixels_per_point();
+    let dp = |size: f32| size.round_to_pixels(ppp);
+    let slots = Slots::new(ppp, item, arrow.is_some());
+    if let Some(measure) = crate::glass_secondary_popup::intrinsic_measure(ui) {
+        measure.observe(intrinsic(ui, item, styles, &slots));
+    }
     let title = styles.body1.medium();
     let title_height = title.line_height_for(ui);
     let summary_height = item
         .summary
         .map_or(0., |_| styles.body2.line_height_for(ui));
     let text_height = title_height + summary_height;
-    let height = (20. + text_height).max(if arrow.is_some() { 52. } else { 44. });
+    let adjacent = if arrow.is_some() {
+        dp(32.)
+    } else if item.icon.is_some() || item.swatch.is_some() {
+        slots.icon
+    } else {
+        slots.tick
+    };
+    let height = (2. * dp(10.) + text_height.max(adjacent)).max(dp(44.));
     let (id, r) = ui.allocate_space(vec2(ui.available_width(), height));
-    let press = r.shrink2(vec2(7., 0.));
+    let press = r.shrink2(vec2(slots.press, 0.));
     let mut hit = ui.interact(press, id, Sense::click());
     crate::controls::cancel_press(ui, &mut hit);
     hit.rect = r;
@@ -212,51 +287,41 @@ pub(crate) fn row(
         )
     });
     let mut painter = ui.painter_at(r);
-    let pressed = hit.is_pointer_button_down_on() && hit.contains_pointer();
+    if !painter.clip_rect().is_positive() || !painter.is_visible() {
+        return hit.on_hover_cursor(CursorIcon::PointingHand);
+    }
     if !hit.enabled() {
         painter.set_opacity(1.);
-    } else if pressed || hit.hovered() || hit.has_focus() {
-        let color = if p.dark {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        };
-        crate::geometry::fill_squircle(
-            &painter,
-            press,
-            15.,
-            color.gamma_multiply(if pressed { 0.1 } else { 0.055 }),
-        );
+    } else if let Some(color) = super::indication::overlay(ui, &hit, p.background) {
+        crate::geometry::fill_squircle(&painter, press, 15., color);
     }
-    let tint = if !hit.enabled() {
-        p.on_surface_container.gamma_multiply(0.4)
-    } else if item.selected {
-        p.primary
-    } else {
-        p.on_surface_container
-    };
+    let tint = title_ink(p, hit.enabled(), item.selected);
     let from_start = |dx| if rtl { r.right() - dx } else { r.left() + dx };
     let center = r.center().y;
-    let mut leading = 20.;
-    if let Some(icon) = item.icon {
-        icon.paint(
-            &painter,
-            Rect::from_center_size(pos2(from_start(leading + 12.), center), Vec2::splat(24.)),
-            tint,
-        );
-        leading += 32.;
+    let leading_box = Rect::from_center_size(
+        pos2(from_start(slots.inset + slots.icon * 0.5), center),
+        Vec2::splat(slots.icon),
+    );
+    if let Some(color) = item.swatch {
+        crate::geometry::fill_squircle(&painter, leading_box, 6., color);
+    } else if let Some(icon) = item.icon {
+        icon.paint(&painter, leading_box, tint);
     }
-    let trailing = if arrow.is_some() { 68. } else { 44. };
-    let width = (r.width() - leading - trailing).max(0.);
+    let width = (r.width() - slots.leading - slots.trailing).max(0.);
+    let start = from_start(slots.leading);
+    let text_painter = painter.with_clip_rect(Rect::from_min_size(
+        pos2(if rtl { start - width } else { start }, r.top()),
+        vec2(width, height),
+    ));
     let label = |style: TextStyle, text: &str, color, top| {
         let mut job = style.layout_job(ui, text, color, width);
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         job.break_on_newline = false;
         let galley = painter.layout_job(job);
-        let x = from_start(leading) - if rtl { galley.size().x } else { 0. };
+        let x = start - if rtl { galley.size().x } else { 0. };
         let origin = pos2(x, top) + style.galley_offset(ui, &galley);
-        painter.galley(origin, galley, color);
+        paint_galley(&text_painter, origin, galley, color);
     };
     let top = center - text_height * 0.5;
     if width > 0. {
@@ -274,29 +339,43 @@ pub(crate) fn row(
         Symbol::Ok.paint_weighted(
             &painter,
             Rect::from_center_size(
-                pos2(from_start(r.width() - trailing + 16.), center),
-                Vec2::splat(16.),
+                pos2(
+                    from_start(r.width() - slots.trailing + slots.gap + slots.tick * 0.5),
+                    center,
+                ),
+                Vec2::splat(slots.tick),
             ),
             p.primary,
             700.,
         );
     }
     if let Some(turn) = arrow {
-        let rect =
-            Rect::from_center_size(pos2(from_start(r.width() - 28.), center), vec2(16., 32.));
+        let rect = Rect::from_center_size(
+            pos2(
+                from_start(r.width() - slots.inset - slots.tick * 0.5),
+                center,
+            ),
+            vec2(slots.tick, dp(32.)),
+        );
         if painter.is_visible() && painter.clip_rect().intersects(rect) {
-            let layer = painter.layer_id();
-            let slot = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
-            Symbol::Next.paint(&painter, rect, p.on_surface_container_variant);
             let angle = if rtl { 2. + turn } else { -turn } * std::f32::consts::FRAC_PI_2;
-            ui.ctx().graphics_mut(|g| {
-                g.entry(layer).mutate_shape(slot, |item| {
-                    if let Shape::Mesh(mesh) = &mut item.shape {
-                        std::sync::Arc::make_mut(mesh)
-                            .rotate(Rot2::from_angle(angle), rect.center());
+            let layer = painter.layer_id();
+            let slot = (angle != 0.).then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
+            Symbol::Next.paint(&painter, rect, p.on_surface_container_variant);
+            if let Some(slot) = slot {
+                ui.ctx().graphics_mut(|g| {
+                    let shapes = g.entry(layer);
+                    if slot.0 >= shapes.next_idx().0 {
+                        return;
                     }
+                    shapes.mutate_shape(slot, |item| {
+                        if let Shape::Mesh(mesh) = &mut item.shape {
+                            std::sync::Arc::make_mut(mesh)
+                                .rotate(Rot2::from_angle(angle), rect.center());
+                        }
+                    });
                 });
-            });
+            }
         }
     }
     hit.on_hover_cursor(CursorIcon::PointingHand)
@@ -342,6 +421,67 @@ mod tests {
     use super::super::Reveal;
     use super::*;
     use egui::{CentralPanel, Context, Event, Modifiers, PointerButton, Popup, RawInput};
+
+    #[test]
+    fn disabled_ink_replaces_alpha_and_swatches_share_the_icon_slot() {
+        for dark in [false, true] {
+            let palette = Colors::fixed(dark);
+            assert_eq!(title_ink(&palette, false, true).a(), 102);
+            assert_eq!(title_ink(&palette, true, true), palette.primary);
+            assert_eq!(
+                title_ink(&palette, true, false),
+                palette.on_surface_container
+            );
+        }
+        let ctx = Context::default();
+        for rtl in [false, true] {
+            let mut row_rect = Rect::NOTHING;
+            let output = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let item = DropdownItem::new("Shade").summary("Description");
+                    let swatch = item.swatch(Color32::RED);
+                    let with_icon = item.icon(Symbol::Ok);
+                    assert_eq!(
+                        row_width(ui, swatch, false),
+                        row_width(ui, with_icon, false)
+                    );
+                    assert_eq!(
+                        row_width(ui, swatch, false) - row_width(ui, item, false),
+                        32.
+                    );
+                    let palette = Colors::of(ui);
+                    row_rect = row(ui, swatch, &palette, None, rtl).rect;
+                });
+            });
+            let swatch = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Path(path) if path.fill == Color32::RED => {
+                        Some(path.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .expect("leading swatch");
+            let inset = if rtl {
+                row_rect.right() - swatch.right()
+            } else {
+                swatch.left() - row_rect.left()
+            };
+            assert!((inset - 20.).abs() < 0.01);
+            assert!((swatch.width() - 24.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn slot_sizes_round_each_modifier_to_device_pixels() {
+        let ppp = 1.75;
+        let slots = Slots::new(ppp, DropdownItem::new("Choice").icon(Symbol::Ok), true);
+        let px = |value: f32| (value * ppp).round();
+        let inset = px(7.) + px(13.);
+        assert_eq!(px(slots.leading), inset + px(24.) + px(8.));
+        assert_eq!(px(slots.trailing), inset + 2. * (px(16.) + px(8.)));
+    }
 
     #[test]
     fn dropdown_reverses_relative_spring_speed_and_keeps_overlap_pivot() {

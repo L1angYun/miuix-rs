@@ -56,6 +56,7 @@ pub mod preferences;
 mod presented;
 pub mod press_feedback;
 pub mod ranges;
+mod recorded_text;
 pub mod scaffold;
 pub mod sheets;
 pub mod surfaces;
@@ -97,7 +98,7 @@ pub use actions::{
     BreadcrumbBar, BreadcrumbBarColors, BreadcrumbBarState, BreadcrumbItem, ButtonIcon,
     FloatingActionButton, IconButton, join_to_path,
 };
-pub use color::{ColorPalette, ColorPicker};
+pub use color::{ColorPalette, ColorPicker, ColorSlider, HsvChannel, OkLabChannel, OkLchChannel};
 pub use color_space::*;
 pub use controls::{
     Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider, SliderResponse,

@@ -24,6 +24,51 @@ fn button_columns_are_equal_and_the_rows_keep_a_twelve_point_gap() {
 }
 
 #[test]
+fn both_button_rows_split_only_the_pixels_left_after_the_spacer() {
+    for (scale, pixels) in [(1.75_f32, 720), (1.75, 721), (1.25, 520), (2., 821)] {
+        let ctx = Context::default();
+        miuix::Palette::LIGHT.apply(&ctx);
+        miuix::typography::set_platform_metrics(&ctx, true);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                vec2(pixels as f32 / scale, 500.),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let mut home = Home::default();
+        let mut routes = Routes::default();
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let _ = home.catalog(ui, &mut routes, Some("Button"));
+            });
+        });
+        let gap = (12. * scale).round() as i32;
+        let first = (pixels - 3 * gap) / 2;
+        let row = [(gap, first), (2 * gap + first, pixels - 3 * gap - first)];
+        let buttons: Vec<_> = output
+            .shapes
+            .into_iter()
+            .filter_map(|s| {
+                let Shape::Path(path) = s.shape else {
+                    return None;
+                };
+                let rect = Rect::from_points(&path.points);
+                let width = (rect.width() * scale).round() as i32;
+                (path.closed && (width - first).abs() <= 2)
+                    .then_some(((rect.left() * scale).round() as i32, width))
+            })
+            .collect();
+        assert_eq!(buttons, [row, row].concat());
+    }
+}
+
+#[test]
 fn independent_plain_and_paged_tabs_keep_the_new_selection_in_view() {
     let mut scene = Scene::section("TabRow");
     assert_eq!(scene.home.horizontal_children().len(), 2);
@@ -231,6 +276,62 @@ fn wrapping_uses_each_flex_lines_own_height_and_distributes_the_leftover_space()
             assert_eq!(badges[3].center().x, 45.);
         });
     });
+}
+
+#[test]
+fn clipping_wrapped_examples_keeps_visible_cell_ids_and_the_next_control_in_place() {
+    let ctx = Context::default();
+    let render = |clip| {
+        let mut seen = Vec::new();
+        let mut next = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(90., 200.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.set_clip_rect(clip);
+                crate::home::examples_row(ui, &[28.; 4], 16., |cell, index| {
+                    seen.push((index, cell.next_auto_id()));
+                });
+                next = Some((ui.next_auto_id(), ui.next_widget_position()));
+            });
+        });
+        (seen, next.unwrap())
+    };
+    let (all, next) = render(Rect::EVERYTHING);
+    assert_eq!(all.len(), 4);
+    let clip = Rect::from_min_max(egui::pos2(0., 45.), egui::pos2(90., 65.));
+    assert_eq!(render(clip), (vec![all[3]], next));
+    assert_eq!(render(Rect::NOTHING), (vec![], next));
+}
+
+#[test]
+fn a_static_progress_track_alone_does_not_start_the_demo_clock() {
+    let ctx = Context::default();
+    let render = |clip, animated| {
+        let mut next = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 200.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                ui.set_clip_rect(clip);
+                crate::home::progress(ui);
+                next = Some((ui.next_auto_id(), ui.next_widget_position()));
+                let clock = ui.data(|d| d.get_temp::<f64>(ui.id().with("cycle")));
+                assert_eq!(clock.is_some(), animated);
+            });
+        });
+        next.unwrap()
+    };
+    let clip = Rect::from_min_max(egui::pos2(0., 19.), egui::pos2(340., 23.));
+    let next = render(clip, false);
+    assert_eq!(render(Rect::NOTHING, false), next);
+    assert_eq!(render(Rect::EVERYTHING, true), next);
 }
 
 #[test]

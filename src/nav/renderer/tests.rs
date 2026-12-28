@@ -92,6 +92,69 @@ fn capture(
 }
 
 #[test]
+fn retained_texture_ids_can_only_be_replayed_on_their_original_manager() {
+    fn image_source(ctx: &Context, color: Color32) -> (egui::TextureId, NavTransitionSource) {
+        let mut result = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            let image = ctx.load_texture(
+                "trigger",
+                egui::ColorImage::filled([1, 1], color),
+                Default::default(),
+            );
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::new("list"),
+                UiBuilder::new().max_rect(host()),
+            );
+            let (_, source) =
+                NavTransitionSource::capture(&mut ui, NavSourceShape::Circle, color, |ui| {
+                    let rect = Rect::from_min_size(pos2(80., 150.), vec2(96., 96.));
+                    ui.painter().image(
+                        image.id(),
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    ui.interact(rect, Id::new("item"), Sense::click())
+                });
+            result = Some((image.id(), source));
+        });
+        result.unwrap()
+    }
+    let first = Context::default();
+    let restored = Context::default();
+    let (old_id, old) = image_source(&first, Color32::RED);
+    let (new_id, new) = image_source(&restored, Color32::BLUE);
+    assert_eq!(old_id, new_id);
+    let frame = old
+        .frame(
+            &mut NavLifecycle::default(),
+            Id::new("entry"),
+            host(),
+            0.1,
+            false,
+            None,
+        )
+        .unwrap();
+    for (ctx, source, expected) in [
+        (&first, &old, 1),
+        (&restored, &old, 0),
+        (&restored, &new, 1),
+    ] {
+        let output = ctx.run(RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            source.replay(&painter, &frame, |_, _, _, _| {}, false);
+        });
+        let draws = output
+            .shapes
+            .iter()
+            .filter(|s| s.shape.texture_id() == old_id)
+            .count();
+        assert_eq!(draws, expected);
+    }
+}
+
+#[test]
 fn opening_uses_the_full_source_and_return_tracks_the_scrolled_visible_part() {
     let ctx = Context::default();
     let mut life = NavLifecycle::default();

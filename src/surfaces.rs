@@ -66,7 +66,7 @@ fn measured_label(ui: &Ui, rect: Rect, label: &str, style: TextStyle, color: Col
         center(rect.height(), g.size().y),
     );
     let pos = rect.min + offset + style.galley_offset(ui, &g);
-    ui.painter_at(rect).galley(pos, g, color);
+    crate::typography::paint_galley(&ui.painter_at(rect), pos, g, color);
     elided
 }
 
@@ -218,9 +218,12 @@ impl Widget for SmallTitle<'_> {
                     rect.left() + inset
                 };
                 let pos = egui::pos2(left, rect.top() + top) + style.galley_offset(ui, &g);
-                ui.painter()
-                    .with_clip_rect(rect)
-                    .galley(pos, g, p.on_background_variant);
+                crate::typography::paint_galley(
+                    &ui.painter_at(rect),
+                    pos,
+                    g,
+                    p.on_background_variant,
+                );
             }
             return response;
         }

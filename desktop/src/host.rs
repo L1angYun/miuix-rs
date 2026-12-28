@@ -132,6 +132,7 @@ pub fn run(
 struct PendingFrame {
     output: (egui::FullOutput, bool),
     retry_at: Instant,
+    after_present: Option<Instant>,
     stale: bool,
 }
 
@@ -153,7 +154,20 @@ struct Repaint {
 }
 
 impl Repaint {
+    fn expose(&mut self, now: Instant) {
+        // A pending presentation already satisfies an OS paint request.
+        // A suspended surface has no deadline, so let exposure wake it.
+        if self.pending.is_none() || self.next.is_none() {
+            self.next = Some(now);
+        }
+    }
+
     fn request(&mut self, now: Instant, check_window: bool) {
+        if let Some(frame) = &mut self.pending {
+            // The pending output predates this input. Draw again after the
+            // surface recovers, even if the saved egui output was idle.
+            frame.after_present = Some(now);
+        }
         // Focus, minimization and close handling must run even during backoff.
         if check_window || !self.wait_for_retry(now) {
             self.next = Some(now);
@@ -170,11 +184,17 @@ impl Repaint {
         false
     }
 
-    fn timed_out(&mut self, now: Instant, output: (egui::FullOutput, bool)) {
+    fn timed_out(
+        &mut self,
+        now: Instant,
+        output: (egui::FullOutput, bool),
+        after_present: Option<Instant>,
+    ) {
         let retry_at = now + Duration::from_millis(33);
         self.pending = Some(PendingFrame {
             output,
             retry_at,
+            after_present,
             stale: false,
         });
         self.next = Some(retry_at);
@@ -186,16 +206,36 @@ impl Repaint {
         }
     }
 
-    fn presented(&mut self, started: Instant, delay: Duration, retried: bool) {
-        // A retry used saved output and left new input queued for a fresh pass.
-        // Normal egui deadlines include the time spent drawing and presenting.
-        self.next = if retried {
-            Some(started)
-        } else if delay == Duration::MAX {
+    fn deadline(started: Instant, delay: Duration) -> Option<Instant> {
+        // Keep the original egui deadline across presentation and retries.
+        if delay == Duration::MAX {
             None
         } else {
             started.checked_add(delay)
-        };
+        }
+    }
+}
+
+#[derive(Default)]
+struct Visibility {
+    checked: bool,
+    suspended: bool,
+}
+
+impl Visibility {
+    fn update(
+        &mut self,
+        size: [u32; 2],
+        smoke: bool,
+        hidden: impl FnOnce() -> Result<bool>,
+    ) -> Result<bool> {
+        // Tao sends WM_SIZE on minimize and restore. Avoid a synchronous
+        // Wry getter on every Windows animation frame between state changes.
+        // A sleeping window must always recheck on its first new wake.
+        let check = !cfg!(windows) || !self.checked || self.suspended;
+        self.suspended = size.contains(&0) || (!smoke && check && hidden()?);
+        self.checked = true;
+        Ok(self.suspended)
     }
 }
 
@@ -213,6 +253,7 @@ struct View {
     cursor_known: bool,
     focused: bool,
     focus_dirty: bool,
+    visibility: Visibility,
     escape: bool,
     cursor: egui::CursorIcon,
     start: Instant,
@@ -245,6 +286,7 @@ impl View {
             cursor_known: false,
             focused: true,
             focus_dirty: true,
+            visibility: Visibility::default(),
             escape: false,
             cursor: egui::CursorIcon::Default,
             start,
@@ -261,7 +303,7 @@ impl View {
 
     fn redraw(&mut self) {
         if !self.closing {
-            let check_window = self.focus_dirty || self.close_requested || self.size.contains(&0);
+            let check_window = self.focus_dirty || self.close_requested || !self.visibility.checked;
             self.repaint.request(Instant::now(), check_window);
         }
     }
@@ -309,6 +351,7 @@ impl View {
             WindowEvent::Focused(_) => {
                 // Coalesce the owner's blur and its dialog's focus events.
                 self.focus_dirty = true;
+                self.visibility.checked = false;
                 self.redraw();
                 return;
             }
@@ -331,6 +374,9 @@ impl View {
                 if dialog {
                     return;
                 }
+                if !matches!(event, WindowEvent::Moved(_)) {
+                    self.visibility.checked = false;
+                }
                 let previous = (self.size, self.scale);
                 match event {
                     WindowEvent::Resized(s) => self.size = [s.width, s.height],
@@ -350,6 +396,12 @@ impl View {
             }
             WindowEvent::ThemeChanged(_) if !dialog => {}
             _ if !dialog::accepts_input(event, dialog, active) => return,
+            #[cfg(windows)]
+            WindowEvent::ReceivedImeText(text) if self.ctx.wants_keyboard_input() => {
+                ime::fallback_commit(&mut self.input, text);
+                self.redraw();
+                return;
+            }
             WindowEvent::CursorMoved { .. } => self.cursor_known = true,
             WindowEvent::CursorLeft { .. } => self.cursor_known = false,
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
@@ -425,7 +477,9 @@ impl View {
             self.stop();
             return Ok(());
         }
-        let suspended = self.size.contains(&0) || (!smoke && self.window.is_minimized()?);
+        let suspended = self.visibility.update(self.size, smoke, || {
+            Ok(self.window.is_minimized()? || (cfg!(windows) && !self.window.is_visible()?))
+        })?;
         if !smoke && (std::mem::take(&mut self.focus_dirty) || suspended) {
             let owner = !suspended && self.window.is_focused()?;
             let child = !suspended && self.dialog.as_ref().is_some_and(Dialog::focused);
@@ -465,16 +519,16 @@ impl View {
             // Wait for the native Close message to become an Escape press.
             return Ok(());
         }
-        let mut retry = false;
-        let (out, requested) = match self.repaint.pending.take() {
-            Some(saved) if saved.stale && !smoke => {
-                saved.refresh(self.output(custom_caption, probe)?)
+        let ((out, requested), after_present) = match self.repaint.pending.take() {
+            Some(saved) if !saved.stale || smoke => (saved.output, saved.after_present),
+            stale => {
+                let mut frame = self.output(custom_caption, probe)?;
+                if let Some(saved) = stale {
+                    frame = saved.refresh(frame);
+                }
+                let delay = frame.0.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                (frame, Repaint::deadline(started, delay))
             }
-            Some(saved) => {
-                retry = true;
-                saved.output
-            }
-            None => self.output(custom_caption, probe)?,
         };
         let popup = self.dialog.is_some() && dialog::use_surface(&self.ctx, was_dialog, requested);
         if probe && (self.dialog.is_none() || requested != popup) {
@@ -490,7 +544,8 @@ impl View {
             self.gpu.acquire(self.size)?
         };
         let Some(frame) = target else {
-            self.repaint.timed_out(Instant::now(), (out, requested));
+            self.repaint
+                .timed_out(Instant::now(), (out, requested), after_present);
             return Ok(());
         };
         let cursor = out.platform_output.cursor_icon;
@@ -510,7 +565,6 @@ impl View {
             target.set_cursor_icon(native_cursor(cursor))?;
             self.cursor = cursor;
         }
-        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         self.gpu.present(frame, self.size, &self.ctx, out);
         if popup != was_dialog {
             self.cursor_known = false;
@@ -544,7 +598,7 @@ impl View {
             }
         }
         self.frames += 1;
-        self.repaint.presented(started, delay, retry);
+        self.repaint.next = after_present;
         Ok(())
     }
 }
@@ -587,10 +641,17 @@ impl Host {
             .smoke
             .as_ref()
             .map_or(u64::MAX, |(test, _)| test.target());
+        let mut owner_visibility_changed = false;
         for view in self.views.iter_mut().flatten() {
             if view.closing || view.frames >= target {
                 view.repaint.next = None;
                 continue;
+            }
+            if owner_visibility_changed {
+                // Windows may hide or show the owned Color window without
+                // changing its size or giving it keyboard focus.
+                view.visibility.checked = false;
+                view.redraw();
             }
             #[cfg(windows)]
             if view.ime.drain(&mut view.input) {
@@ -598,7 +659,9 @@ impl Host {
             }
             if view.repaint.next.is_some_and(|t| t <= Instant::now()) {
                 let before = view.frames;
+                let suspended = view.visibility.suspended;
                 view.render(self.custom_caption, self.smoke.is_some())?;
+                owner_visibility_changed = cfg!(windows) && view.visibility.suspended != suspended;
                 if self.smoke.is_some() && view.frames != before {
                     view.repaint.next = (view.frames < target).then(Instant::now);
                 }
@@ -723,7 +786,12 @@ impl Plugin<AppEvent> for Host {
             }
             Event::UserEvent(Message::Window(
                 id,
-                WindowMessage::Close | WindowMessage::Destroy,
+                WindowMessage::Close
+                | WindowMessage::Destroy
+                | WindowMessage::Show
+                | WindowMessage::Hide
+                | WindowMessage::Minimize
+                | WindowMessage::Unminimize,
             )) => Some(*id),
             _ => None,
         };
@@ -775,8 +843,20 @@ impl Plugin<AppEvent> for Host {
                     view.redraw();
                 }
                 Event::UserEvent(Message::Window(_, WindowMessage::Destroy)) => view.stop(),
+                Event::UserEvent(Message::Window(
+                    _,
+                    WindowMessage::Show
+                    | WindowMessage::Hide
+                    | WindowMessage::Minimize
+                    | WindowMessage::Unminimize,
+                )) if !dialog => {
+                    view.visibility.checked = false;
+                    view.redraw();
+                }
                 Event::WindowEvent { event, .. } => view.handle(event, dialog),
-                Event::RedrawRequested(_) if !dialog || view.dialog_active() => view.redraw(),
+                Event::RedrawRequested(_) if !view.closing && (!dialog || view.dialog_active()) => {
+                    view.repaint.expose(Instant::now());
+                }
                 _ => {}
             }
         }

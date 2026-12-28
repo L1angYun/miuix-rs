@@ -5,7 +5,7 @@
 
 use egui::{
     Align, Color32 as C, CursorIcon, Frame, Key, Margin, Rect, Sense, Shape, Stroke, Ui, Vec2,
-    WidgetInfo, WidgetType, emath::GuiRounding, text::TextWrapping, vec2,
+    WidgetInfo, WidgetType, emath::GuiRounding, vec2,
 };
 use miuix::{
     Card, Divider, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
@@ -16,6 +16,7 @@ use miuix::{
 mod icon_catalog;
 #[cfg(test)]
 mod icon_interaction;
+mod icon_labels;
 mod icon_search;
 mod icon_search_pager;
 pub(crate) use icon_search::header_capture as search_header_capture;
@@ -25,6 +26,7 @@ pub struct Pages {
     retained_colors: Option<miuix::Colors>,
     preview: Option<IconPreview>,
     icons: Vec<Symbol>,
+    icon_labels: icon_labels::Labels,
     icon_sections: Vec<icon_catalog::Section>,
     glass_top: bool,
     blur_icons: bool,
@@ -49,6 +51,7 @@ impl Default for Pages {
             preview: None,
             icons,
             icon_sections,
+            icon_labels: Default::default(),
             glass_top: true,
             blur_icons: true,
             searching: false,
@@ -80,7 +83,10 @@ impl Pages {
     // AppPager keeps one neighboring page composed. ColorPage remembers
     // its swatches by the identity of the mutable Colors object. The card
     // fill, however, is read afresh when a system theme change occurs.
-    pub fn retain_color_page(&mut self, position: f32, colors: miuix::Colors) {
+    pub fn retain_pager_resources(&mut self, position: f32, colors: miuix::Colors) {
+        if (position - 1.).abs() >= 2. {
+            self.icon_labels.clear();
+        }
         if (position - 2.).abs() < 2. {
             self.retained_colors.get_or_insert(colors);
         } else {
@@ -174,15 +180,21 @@ impl Pages {
                 ui.add(Slider::new(&mut self.weight, 150.0..=700.0));
                 let value =
                     style.layout_galley(ui, &self.weight.round().to_string(), muted, f32::INFINITY);
-                ui.painter_at(line).galley(
+                let label_width = style
+                    .single_line_width(ui, value.text())
+                    .unwrap_or(value.size().x);
+                let painter = ui.painter_at(line);
+                miuix::typography::paint_galley(
+                    &painter,
                     line.min + style.galley_offset(ui, &caption),
                     caption,
                     p.on_surface,
                 );
-                ui.painter_at(line).galley(
+                miuix::typography::paint_galley(
+                    &painter,
                     line.right_center()
                         + vec2(
-                            -value.size().x,
+                            -label_width,
                             style.galley_offset(ui, &value).y - value.size().y * 0.5,
                         ),
                     value,
@@ -195,6 +207,7 @@ impl Pages {
         // still needs the destination's exact size at this frame's width.
         let target = self.take_search_target(ui.ctx(), overlay);
         let label_style = styles.footnote2;
+        let mut captions = self.icon_labels.begin(ui, label_style, muted, native);
         let covered = self.search_pager.opaque;
         let visible = |ui: &Ui, size: Vec2| {
             let rect = Rect::from_min_size(ui.next_widget_position(), size);
@@ -259,19 +272,10 @@ impl Pages {
                             self.weight,
                         );
                         let name = icon.name();
-                        let mut job = label_style.layout_job(ui, name, muted, width);
-                        job.wrap = TextWrapping::truncate_at_width(width);
-                        if native {
-                            // The cell is already pixel-aligned. egui's half-point
-                            // wrapping allowance can put a glyph into the 4dp inset.
-                            job.round_output_to_gui = false;
-                        }
-                        job.halign = Align::Center;
-                        let label = ui.painter().layout_job(job);
-                        let pos = cell.center_top()
-                            + vec2(0., snap(10.) + snap(28.) + snap(6.))
-                            + label_style.galley_offset(ui, &label);
-                        ui.painter_at(cell).galley(pos, label, muted);
+                        let (label, offset) = captions.get(ui, *icon, width);
+                        let pos =
+                            cell.center_top() + vec2(0., snap(10.) + snap(28.) + snap(6.)) + offset;
+                        miuix::typography::paint_galley(&ui.painter_at(cell), pos, label, muted);
                         if overlay || self.preview.is_some() {
                             continue;
                         }
@@ -757,58 +761,81 @@ fn swatch_text(
         let space = ui.fonts(|f| f.glyph_width(&font, ' '));
         let density = ui.pixels_per_point();
         job.wrap.max_width = width + (space * density).ceil() / density;
-        let candidate = ui.painter().layout_job(job.clone());
+        let candidate = ui.painter().layout_job(job);
         if candidate.rows.iter().all(|r| r.size.x <= width + 0.001) {
             return candidate;
         }
+        job = (*candidate.job).clone();
         job.wrap.max_width = width;
     }
     ui.painter().layout_job(job)
 }
 
+mod color_blocks;
+
 fn colors(ui: &mut Ui, retained: miuix::Colors) {
     use miuix::Colors;
-    let current = Colors::of(ui);
+    use miuix::typography::{TextStyles, paint_galley};
+
+    // ColorPage's list ends at sliderKeyPointForeground. The additional
+    // sliderBackground role belongs to the scheme, not this gallery.
+    const COUNT: usize = 52;
     let native = miuix::typography::uses_platform_metrics(ui);
     let density = ui.pixels_per_point();
-    for (section, (title, scheme)) in [
-        ("Current Theme Colors", retained),
-        ("Light Theme Colors", Colors::fixed(false)),
-        ("Dynamic Light Colors", Colors::platform_dynamic(false)),
-        ("Dark Theme Colors", Colors::fixed(true)),
-        ("Dynamic Dark Colors", Colors::platform_dynamic(true)),
+    let inset = if native {
+        12_f32.round_to_pixels(density)
+    } else {
+        12.
+    };
+    let grid = SwatchGrid::measure(ui);
+    let height = grid.height(COUNT);
+    let style = TextStyles::of(ui).main;
+    let line_px = (style.line_height_for(ui) * density).round();
+    for (section, title) in [
+        "Current Theme Colors",
+        "Light Theme Colors",
+        "Dynamic Light Colors",
+        "Dark Theme Colors",
+        "Dynamic Dark Colors",
     ]
     .into_iter()
     .enumerate()
     {
         catalog_title(ui, title);
-        let roles = &scheme.swatches()[..52];
-        let grid = SwatchGrid::measure(ui);
-        let height = grid.height(roles.len());
-        let (card, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let card = if native {
-            card.round_to_pixels(density)
-                .shrink2(vec2(12_f32.round_to_pixels(density), 0.))
-        } else {
-            card.shrink2(vec2(12.0, 0.0))
+        let (_, mut card) = ui.allocate_space(vec2(ui.available_width(), height));
+        ui.add_space(inset);
+        if native {
+            card = card.round_to_pixels(density);
+        }
+        let card = card.shrink2(vec2(inset, 0.));
+        if !card.is_positive() || !ui.is_rect_visible(card) {
+            continue;
+        }
+        // Defer the scheme lookup and ARGB conversion until the section
+        // reaches the viewport, just as a lazy list would for its rows.
+        let scheme = match section {
+            0 => retained,
+            1 => Colors::fixed(false),
+            2 => Colors::platform_dynamic(false),
+            3 => Colors::fixed(true),
+            _ => Colors::platform_dynamic(true),
         };
         let fill = if section == 0 {
-            current.surface_container
+            Colors::of(ui).surface_container
         } else {
             scheme.surface_container
         };
         fill_squircle(ui.painter(), card, 16.0, fill);
-        for (index, &(label, value, partner)) in roles.iter().enumerate() {
+        let roles = scheme.swatches();
+        let mut contours = color_blocks::Contours::default();
+        for index in color_blocks::visible(grid, card, ui.clip_rect(), COUNT) {
+            let (label, value, partner) = roles[index];
             let rect = grid.cell(card, index);
             if !rect.is_positive() || !ui.is_rect_visible(rect) {
                 continue;
             }
             catalog_label(ui, ui.id().with((title, index)), rect, label);
-            let label_rect = rect.shrink(if native {
-                12_f32.round_to_pixels(density)
-            } else {
-                12.
-            });
+            let label_rect = rect.shrink(inset);
             let bg = color(value);
             let fg = match partner {
                 Some(idx) => color(roles[idx].1),
@@ -819,31 +846,31 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
                     if lum > 0.5 { C::BLACK } else { C::WHITE }
                 }
             };
-            if rect.width() <= 1. {
-                fill_squircle(ui.painter(), rect, 12., fg);
+            contours.paint(ui.painter(), index, rect, bg, fg);
+            if !label_rect.is_positive() || !ui.is_rect_visible(label_rect) {
                 continue;
             }
-            ui.painter().add(Shape::convex_polygon(
-                squircle_points(rect.shrink(0.5), 11.5),
-                bg,
-                Stroke::new(1.0_f32, fg),
-            ));
-            if !label_rect.is_positive() {
-                continue;
-            }
-            let style = miuix::typography::TextStyles::default().main;
             let text = swatch_text(ui, style, label, fg, label_rect.width().max(1.));
             let mut pos = rect.center() - text.rect.center().to_vec2();
             if native {
-                // Center the measured text block, not each line separately.
-                let height = (style.line_height_for(ui) * density).round() * text.rows.len() as f32;
-                let spare = (rect.height() * density).round() - height;
-                pos.y = rect.top() + (spare * 0.5).round() / density;
+                let width = if text.rows.len() == 1 {
+                    style
+                        .single_line_width(ui, label)
+                        .unwrap_or(label_rect.width())
+                } else {
+                    label_rect.width()
+                };
+                pos = color_blocks::text_origin(
+                    label_rect,
+                    density,
+                    width,
+                    line_px * text.rows.len() as f32,
+                );
+                pos.x -= text.rect.center().x;
             }
             let pos = pos + style.galley_offset(ui, &text);
-            ui.painter_at(label_rect).galley(pos, text, fg);
+            paint_galley(&ui.painter_at(label_rect), pos, text, fg);
         }
-        ui.add_space(12.0);
     }
 }
 
@@ -880,7 +907,10 @@ fn typography(ui: &mut Ui) {
                             if index > 0 {
                                 ui.add_space(gap);
                                 ui.add(Divider);
-                                ui.add_space(gap);
+                                // The mobile sample snaps each spacer even when
+                                // the host leaves ordinary dp sizes fractional.
+                                let stroke = Divider::THICKNESS;
+                                ui.add_space(gap + physical(stroke) - spacing(stroke));
                             }
                             let width = ui.available_width().max(1.0);
                             let mut detail = format!("{}sp", style.font_size);
@@ -896,11 +926,19 @@ fn typography(ui: &mut Ui) {
                             };
                             // The unweighted description is measured before the weighted name.
                             let info = layout(scale.footnote2, &detail, summary, width);
+                            let info_width = if info.rows.len() == 1 {
+                                scale
+                                    .footnote2
+                                    .single_line_width(ui, &detail)
+                                    .unwrap_or(info.size().x)
+                            } else {
+                                info.size().x
+                            };
                             let label = layout(
                                 scale.footnote1,
                                 name,
                                 p.on_surface,
-                                (width - info.size().x).max(1.),
+                                (width - info_width).max(1.),
                             );
                             let heading = line_box(ui, scale.footnote1, &label).max(line_box(
                                 ui,
@@ -931,7 +969,7 @@ fn typography(ui: &mut Ui) {
                             let painter = ui.painter().with_clip_rect(rect);
                             let id = ui.id().with((title, name));
                             let start = rect.min + vec2(0., row_padding);
-                            let name_width = (width - info.size().x).max(0.);
+                            let name_width = (width - info_width).max(0.);
                             let name_box = Rect::from_min_size(start, vec2(name_width, heading));
                             let detail_box = Rect::from_min_size(
                                 name_box.right_top(),
@@ -944,14 +982,16 @@ fn typography(ui: &mut Ui) {
                                     + spacing((heading - line_box(ui, s, g)) * 0.5)
                                     + s.galley_offset(ui, g).y
                             };
-                            painter.galley(
+                            miuix::typography::paint_galley(
+                                &painter,
                                 rect.left_top() + vec2(0., heading_offset(scale.footnote1, &label)),
                                 label,
                                 p.on_surface,
                             );
-                            painter.galley(
+                            miuix::typography::paint_galley(
+                                &painter,
                                 rect.right_top()
-                                    + vec2(-info.size().x, heading_offset(scale.footnote2, &info)),
+                                    + vec2(-info_width, heading_offset(scale.footnote2, &info)),
                                 info,
                                 summary,
                             );
@@ -964,7 +1004,8 @@ fn typography(ui: &mut Ui) {
                                     Rect::from_min_size(pos, vec2(width, height)),
                                     sample.text(),
                                 );
-                                painter.galley(
+                                miuix::typography::paint_galley(
+                                    &painter,
                                     pos + style.galley_offset(ui, &sample),
                                     sample,
                                     color,
@@ -1186,15 +1227,15 @@ mod color_page_tests {
         for (home, neighbor, other) in [(0., 1., 4.), (4., 3., 0.)] {
             let first = Colors::fixed(home > 2.);
             let next = Colors::fixed(!first.dark);
-            pages.retain_color_page(home, first);
+            pages.retain_pager_resources(home, first);
             assert_eq!(pages.retained_colors, None);
-            pages.retain_color_page(neighbor, first);
-            pages.retain_color_page(2., next);
-            pages.retain_color_page(4. - neighbor, next);
+            pages.retain_pager_resources(neighbor, first);
+            pages.retain_pager_resources(2., next);
+            pages.retain_pager_resources(4. - neighbor, next);
             assert_eq!(pages.retained_colors, Some(first));
-            pages.retain_color_page(other, next);
+            pages.retain_pager_resources(other, next);
             assert_eq!(pages.retained_colors, None);
-            pages.retain_color_page(2., next);
+            pages.retain_pager_resources(2., next);
             assert_eq!(pages.retained_colors, Some(next));
         }
     }

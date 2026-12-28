@@ -9,6 +9,7 @@ use crate::{
     gpu::{Gpu, Result},
 };
 use egui::{Context, Event, FullOutput, Id, PointerButton, Popup, Pos2, Theme, pos2};
+use miuix::typography::MeshLabels;
 use std::path::Path;
 
 const SIZE: [u32; 2] = [735, 1470];
@@ -19,6 +20,7 @@ struct Sample {
     gallery: Gallery,
     input: Input,
     output: FullOutput,
+    labels: MeshLabels,
     theme: Theme,
     time: f64,
     window: bool,
@@ -36,6 +38,7 @@ impl Sample {
             gallery,
             input: Input::default(),
             output: FullOutput::default(),
+            labels: MeshLabels::default(),
             theme: if dark { Theme::Dark } else { Theme::Light },
             time: 0.,
             window: false,
@@ -63,7 +66,9 @@ impl Sample {
         let mut raw = self.input.take(SIZE, DENSITY, self.time);
         raw.system_theme = Some(self.theme);
         raw.events = events;
-        let output = self.ctx.run(raw, |ctx| self.gallery.show(ctx));
+        let (output, labels) =
+            MeshLabels::capture(|| self.ctx.run(raw, |ctx| self.gallery.show(ctx)));
+        self.labels = labels;
         self.window = miuix::take_window_popup(&self.ctx);
         self.output.append(output);
     }
@@ -80,7 +85,8 @@ impl Sample {
     }
 
     fn label(&self, name: &str) -> Result<Pos2> {
-        super::snapshots::target(&self.output, name, 0)
+        super::snapshots::targets(&self.output, &self.labels, name)
+            .next()
             .ok_or_else(|| format!("Menu label {name:?} missing at {:.3}s", self.time).into())
     }
 

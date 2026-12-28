@@ -9,9 +9,10 @@ use crate::{
     gpu::{Gpu, Result},
 };
 use egui::{
-    CentralPanel, Context, Event, Frame, FullOutput, MouseWheelUnit, PointerButton, Pos2, Shape,
-    Theme, vec2,
+    CentralPanel, Context, Event, Frame, FullOutput, MouseWheelUnit, PointerButton, Pos2, Theme,
+    vec2,
 };
+use miuix::typography::MeshLabels;
 use miuix::{Card, DropdownEntry, DropdownItem, SmallTitle, SpinnerPreference};
 use std::path::Path;
 
@@ -89,6 +90,7 @@ struct Sample {
     view: View,
     input: Input,
     output: FullOutput,
+    labels: MeshLabels,
     theme: Theme,
     time: f64,
     window: bool,
@@ -115,6 +117,7 @@ impl Sample {
             selected: 0,
             input: Input::default(),
             output: FullOutput::default(),
+            labels: MeshLabels::default(),
             time: 0.,
             window: false,
         };
@@ -138,13 +141,16 @@ impl Sample {
         let mut input = self.input.take(self.view.size, self.view.scale, self.time);
         input.system_theme = Some(self.theme);
         input.events = events;
-        let output = self.ctx.run(input, |ctx| {
-            if self.long {
-                long_list(ctx, &mut self.selected);
-            } else {
-                self.gallery.show(ctx);
-            }
+        let (output, labels) = MeshLabels::capture(|| {
+            self.ctx.run(input, |ctx| {
+                if self.long {
+                    long_list(ctx, &mut self.selected);
+                } else {
+                    self.gallery.show(ctx);
+                }
+            })
         });
+        self.labels = labels;
         self.window = miuix::take_window_popup(&self.ctx);
         self.output.append(output);
     }
@@ -156,20 +162,9 @@ impl Sample {
     }
 
     fn label(&self, name: &str) -> Result<Pos2> {
-        self.output
-            .shapes
-            .iter()
+        super::snapshots::targets(&self.output, &self.labels, name)
             .rev()
-            .find_map(|s| {
-                let Shape::Text(text) = &s.shape else {
-                    return None;
-                };
-                let pos = text.visual_bounding_rect().center();
-                (text.galley.text() == name
-                    && s.clip_rect.contains(pos)
-                    && self.ctx.screen_rect().contains(pos))
-                .then_some(pos)
-            })
+            .find(|pos| self.ctx.screen_rect().contains(*pos))
             .ok_or_else(|| {
                 format!(
                     "{} at {:.3}s: missing visible label {name:?}",

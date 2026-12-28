@@ -138,6 +138,7 @@ impl State {
             glass(&mut page).height(ui) + gap
         } else {
             FloatingNavigationBar::new(&mut page, &LABELS)
+                .symbols(&ICONS)
                 .default_window_insets_padding(false)
                 .height(ui)
                 + gap

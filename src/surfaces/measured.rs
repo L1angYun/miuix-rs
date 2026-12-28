@@ -207,7 +207,7 @@ impl Preference<'_> {
             if rtl {
                 job.halign = Align::Max;
             }
-            let g = ui.painter().layout_job(job);
+            let g = crate::typography::layout_paragraph(ui, job);
             let (height, shift) = if measured {
                 (g.size().y, style.galley_offset(ui, &g))
             } else {
@@ -276,10 +276,10 @@ impl Preference<'_> {
                 if rtl { text.right() } else { text.left() },
                 text.top() + place(center_height, header),
             );
-            painter.galley(origin + shift, title, colors.0);
+            crate::typography::paint_galley(&painter, origin + shift, title, colors.0);
             if let Some((g, _, shift)) = summary {
                 origin.y += next;
-                painter.galley(origin + shift, g, colors.1);
+                crate::typography::paint_galley(&painter, origin + shift, g, colors.1);
             }
         }
         ui.set_min_size(vec2(width, height.max(minimum)));

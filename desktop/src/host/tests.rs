@@ -1,20 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Duration, Instant, Repaint};
+use super::{Duration, Instant, Repaint, Visibility};
+
+#[test]
+fn zero_sized_and_hidden_windows_sleep_but_restoration_rechecks_visibility() {
+    let mut view = Visibility::default();
+    let size = [480, 800];
+    assert!(view.update([0, 800], false, || unreachable!()).unwrap());
+    assert!(view.update(size, false, || Ok(true)).unwrap());
+    assert!(!view.update(size, false, || Ok(false)).unwrap());
+    view.checked = false;
+    assert!(view.update(size, false, || Ok(true)).unwrap());
+    // Smoke exercises intentionally invisible windows, but still needs a surface.
+    assert!(!view.update(size, true, || unreachable!()).unwrap());
+    assert!(view.update([480, 0], true, || unreachable!()).unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn steady_animation_skips_wry_visibility_getters_until_a_window_change() {
+    let mut view = Visibility::default();
+    let size = [480, 800];
+    assert!(!view.update(size, false, || Ok(false)).unwrap());
+    for _ in 0..60 {
+        assert!(!view.update(size, false, || unreachable!()).unwrap());
+    }
+    view.checked = false;
+    assert!(view.update(size, false, || Ok(true)).unwrap());
+    assert!(!view.update(size, false, || Ok(false)).unwrap());
+}
 
 #[test]
 fn deadlines_start_at_render_and_an_idle_view_can_sleep() {
-    let mut view = Repaint::default();
     let start = Instant::now();
     let period = Duration::from_millis(20);
-    view.presented(start, period, false);
+    let mut view = Repaint {
+        next: Repaint::deadline(start, period),
+        ..Default::default()
+    };
     assert_eq!(view.next, Some(start + period));
     // A frame that took longer than its interval is due immediately.
     let finished = start + period + Duration::from_millis(1);
     assert!(view.next.unwrap() < finished);
-    view.presented(finished, Duration::ZERO, false);
+    view.next = Repaint::deadline(finished, Duration::ZERO);
     assert_eq!(view.next, Some(finished));
-    view.presented(finished, Duration::MAX, false);
+    view.next = Repaint::deadline(finished, Duration::MAX);
     assert_eq!(view.next, None);
     view.request(finished, false);
     assert_eq!(view.next, Some(finished));
@@ -27,28 +57,56 @@ fn input_cannot_shorten_or_extend_the_surface_retry() {
     let mut out = egui::FullOutput::default();
     let texture = egui::TextureId::Managed(42);
     out.textures_delta.free.push(texture);
-    view.timed_out(timeout, (out, true));
+    view.timed_out(timeout, (out, true), None);
     let retry = timeout + Duration::from_millis(33);
     for ms in [1, 12, 32] {
         view.request(timeout + Duration::from_millis(ms), false);
         assert_eq!(view.next, Some(retry));
     }
     assert!(!view.wait_for_retry(retry));
-    let (out, popup) = view.pending.take().unwrap().output;
+    let saved = view.pending.take().unwrap();
+    let (out, popup) = saved.output;
     assert!(popup);
     assert_eq!(out.textures_delta.free, [texture]);
     // Even idle saved output needs a fresh pass for any queued input.
-    view.presented(retry, Duration::MAX, true);
-    assert_eq!(view.next, Some(retry));
-    view.presented(retry, Duration::MAX, false);
+    assert!(saved.after_present.is_some_and(|next| next <= retry));
+    view.next = Repaint::deadline(retry, Duration::MAX);
     assert_eq!(view.next, None);
+}
+
+#[test]
+fn repeated_surface_timeouts_and_paints_preserve_sleep_or_the_original_timer() {
+    let started = Instant::now();
+    for delay in [
+        Duration::MAX,
+        Duration::from_millis(40),
+        Duration::from_secs(1),
+    ] {
+        let mut view = Repaint::default();
+        let deadline = Repaint::deadline(started, delay);
+        view.timed_out(started, (egui::FullOutput::default(), false), deadline);
+        for _ in 0..3 {
+            let wake = view.next.unwrap();
+            view.expose(wake - Duration::from_millis(1));
+            assert_eq!(view.next, Some(wake));
+            let retry = view.pending.take().unwrap();
+            assert_eq!(retry.after_present, deadline);
+            view.timed_out(wake, retry.output, retry.after_present);
+        }
+        // Exposure also restarts an interrupted retry after suspension.
+        view.next = None;
+        let resume = started + Duration::from_secs(2);
+        view.expose(resume);
+        assert_eq!(view.next, Some(resume));
+        assert_eq!(view.pending.unwrap().after_present, deadline);
+    }
 }
 
 #[test]
 fn window_checks_run_during_backoff_without_reacquiring_the_surface() {
     let mut view = Repaint::default();
     let timeout = Instant::now();
-    view.timed_out(timeout, (egui::FullOutput::default(), false));
+    view.timed_out(timeout, (egui::FullOutput::default(), false), None);
     let check = timeout + Duration::from_millis(5);
     view.request(check, true);
     assert_eq!(view.next, Some(check));
@@ -57,10 +115,11 @@ fn window_checks_run_during_backoff_without_reacquiring_the_surface() {
     let retry = timeout + Duration::from_millis(33);
     assert_eq!(view.next, Some(retry));
     assert!(!view.wait_for_retry(retry));
-    let frame = view.pending.take().unwrap().output;
+    let frame = view.pending.take().unwrap();
     let second_timeout = retry + Duration::from_millis(7);
-    view.timed_out(second_timeout, frame);
+    view.timed_out(second_timeout, frame.output, frame.after_present);
     assert_eq!(view.next, Some(second_timeout + Duration::from_millis(33)));
+    assert_eq!(view.pending.unwrap().after_present, Some(check));
 }
 
 #[test]
@@ -87,7 +146,7 @@ fn stale_retry_keeps_atlas_updates_but_replaces_dpi_and_ime_output() {
     previous.textures_delta.free.push(TextureId::Managed(2));
     let mut view = Repaint::default();
     let now = Instant::now();
-    view.timed_out(now, (previous, true));
+    view.timed_out(now, (previous, true), None);
     view.invalidate_layout();
     assert!(view.wait_for_retry(now));
     let retry = view.pending.take().unwrap();

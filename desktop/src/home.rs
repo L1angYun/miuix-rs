@@ -38,6 +38,8 @@ pub struct Home {
     pager: miuix::PagerState,
     paths: [miuix::BreadcrumbBarState; 2],
     horizontal_children: Vec<egui::Rect>,
+    item_count: usize,
+    captions: metrics::Captions,
     fields: [String; 4],
     long_dialog: bool,
 }
@@ -56,6 +58,8 @@ impl Default for Home {
             pager: miuix::PagerState::new(0),
             paths: Default::default(),
             horizontal_children: Vec::new(),
+            item_count: 0,
+            captions: Default::default(),
             fields: Default::default(),
             long_dialog: false,
         }
@@ -81,14 +85,18 @@ impl Home {
             .inner_margin(Margin::symmetric(12, 0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
-                let mut items = metrics::Items::new(ui);
-                caption(ui, "SearchBar");
+                let mut items =
+                    metrics::Items::new(ui, section.is_none().then_some(self.item_count));
+                let mut captions = std::mem::take(&mut self.captions);
+                captions.begin(ui);
+                captions.show(ui, "SearchBar");
                 ui.style_mut().override_font_id = Some(FontId::proportional(17.0));
                 self.search.show(ui);
                 let mut sections = Sections {
                     ui,
                     section,
                     items: &mut items,
+                    captions,
                 };
                 sections.add("Basic Component", |ui| {
                     Card::new().show(ui, |ui| {
@@ -124,16 +132,13 @@ impl Home {
                     });
                 });
                 sections.add("Button", |ui| {
-                    let width = (ui.available_width() - GAP) / 2.0;
+                    let widths = button_columns(ui);
                     ui.horizontal(|ui| {
                         for (i, name) in ["Cancel", "Submit"].into_iter().enumerate() {
                             let count = &mut self.clicks[i];
-                            let label = if *count == 0 {
-                                name.to_owned()
-                            } else {
-                                format!("Click: {count}")
-                            };
-                            let button = Button::new(&label).width(width);
+                            let clicked = (*count != 0).then(|| format!("Click: {count}"));
+                            let button =
+                                Button::new(clicked.as_deref().unwrap_or(name)).width(widths[i]);
                             if ui
                                 .add(if i == 0 { button } else { button.primary() })
                                 .clicked()
@@ -145,8 +150,8 @@ impl Home {
                     });
                     ui.add_space(GAP);
                     ui.horizontal(|ui| {
-                        ui.add_enabled(false, Button::new("Disabled").width(width));
-                        ui.add_enabled(false, Button::new("Disabled").width(width).primary());
+                        ui.add_enabled(false, Button::new("Disabled").width(widths[0]));
+                        ui.add_enabled(false, Button::new("Disabled").width(widths[1]).primary());
                     });
                 });
                 self.horizontal_children.clear();
@@ -213,6 +218,7 @@ impl Home {
                         });
                     });
                 });
+                self.captions = sections.captions;
                 if section.is_none() {
                     routes.links(ui, "", |ui| items.next(ui));
                     // MainPage.kt ends with one independent spacer item.
@@ -222,19 +228,24 @@ impl Home {
                 items.finish(ui)
             })
             .inner;
-        metrics::record(ui, section.is_none().then_some(items));
+        if let Some(sizes) = &items {
+            self.item_count = sizes.len();
+        }
+        metrics::record(ui, items);
         miuix::GlassDialog::new("Long Press Action")
             .id(ui.id().with("card-long-press"))
             .summary("Triggered by long pressing the card.")
             .backdrop_texture(crate::gpu::OVERLAY_GLASS)
             .before_scrim(crate::gpu::dialog_capture)
             .show(ui.ctx(), &mut self.long_dialog, |ui| {
-                ui.spacing_mut().item_spacing.x = GAP;
+                let [first, second] = button_columns(ui);
                 ui.horizontal(|ui| {
-                    let w = ((ui.available_width() - GAP) / 2.).max(1.);
-                    let cancel = ui.add(miuix::GlassDialogButton::new("Cancel").width(w));
-                    let confirm =
-                        ui.add(miuix::GlassDialogButton::new("Confirm").primary().width(w));
+                    let cancel = ui.add(miuix::GlassDialogButton::new("Cancel").width(first));
+                    let confirm = ui.add(
+                        miuix::GlassDialogButton::new("Confirm")
+                            .primary()
+                            .width(second),
+                    );
                     if cancel.clicked() || confirm.clicked() {
                         ui.close();
                     }
@@ -244,33 +255,42 @@ impl Home {
     }
 }
 
+// Compose measures the spacer first. If rounding both weights up would
+// overflow the row, the first logical child gives back the extra pixel.
+fn button_columns(ui: &mut Ui) -> [f32; 2] {
+    let scale = ui.pixels_per_point();
+    let spacer = (GAP * scale).round();
+    let pixels = ((ui.available_width() * scale).round() - spacer).max(2.);
+    let gap = spacer / scale;
+    if ui.spacing().item_spacing.x != gap {
+        ui.spacing_mut().item_spacing.x = gap;
+    }
+    let first = (pixels * 0.5).floor();
+    [first / scale, (pixels - first) / scale]
+}
+
 struct Sections<'a> {
     ui: &'a mut Ui,
     section: Option<&'a str>,
     items: &'a mut metrics::Items,
+    captions: metrics::Captions,
 }
 
 impl Sections<'_> {
-    fn add(&mut self, name: &str, show: impl FnOnce(&mut Ui)) {
+    fn add(&mut self, name: &'static str, show: impl FnOnce(&mut Ui)) {
         if self.section.is_none_or(|filter| filter == name) {
             self.ui.push_id(name, |ui| {
                 ui.add_space(GAP);
                 self.items.next(ui);
-                caption(ui, name);
+                self.captions.show(ui, name);
                 show(ui);
             });
         }
     }
 }
 
-// Parent and subtitle insets sum to the source's 28dp.
-fn caption(ui: &mut Ui, name: &str) {
-    ui.add(miuix::SmallTitle::new(name).inset(16.));
-}
-
 // BasicComponent has leading and trailing slots as well as a two-line title.
 fn basic_row(ui: &mut Ui, enabled: bool) {
-    let p = Palette::of(ui);
     if miuix::typography::uses_platform_metrics(ui) {
         use miuix::{Colors, Preference, Text};
         let c = Colors::of(ui);
@@ -300,6 +320,10 @@ fn basic_row(ui: &mut Ui, enabled: bool) {
         return;
     }
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 69.3));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = Palette::of(ui);
     let rect = rect.shrink2(vec2(16.0, 0.0));
     let painter = ui.painter().with_clip_rect(rect);
     let color = |value| {
@@ -368,7 +392,8 @@ fn spaced_row(ui: &mut Ui, count: usize, side: f32, min_gap: f32, content: impl 
     });
 }
 
-// FlexBox with Wrap and SpaceEvenly. Distribute space anew on each line.
+// FlexBox with Wrap and SpaceEvenly. These cells contain only badges and
+// progress indicators. A clipped cell still owns its auto ID and line height.
 fn examples_row(ui: &mut Ui, widths: &[f32], row_gap: f32, mut draw: impl FnMut(&mut Ui, usize)) {
     let width = ui.available_width().max(0.);
     let rtl = ui.layout().prefer_right_to_left();
@@ -385,6 +410,11 @@ fn examples_row(ui: &mut Ui, widths: &[f32], row_gap: f32, mut draw: impl FnMut(
         }
         let height = widths[i..end].iter().copied().fold(0., f32::max);
         let (row, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        if !ui.is_rect_visible(row) {
+            ui.skip_ahead_auto_ids(end - i);
+            i = end;
+            continue;
+        }
         let gap = ((width - used) / (end - i + 1) as f32).max(0.);
         let mut start = gap;
         for (index, &side) in widths.iter().enumerate().take(end).skip(i) {
@@ -397,47 +427,56 @@ fn examples_row(ui: &mut Ui, widths: &[f32], row_gap: f32, mut draw: impl FnMut(
                 egui::pos2(x + side * 0.5, row.center().y),
                 egui::Vec2::splat(side),
             );
+            start += side + gap;
+            if !ui.is_rect_visible(r) {
+                ui.skip_ahead_auto_ids(1);
+                continue;
+            }
             let mut cell = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("example", index))
                     .max_rect(r),
             );
             draw(&mut cell, index);
-            start += side + gap;
         }
         i = end;
     }
 }
 
 fn progress(ui: &mut Ui) {
-    let now = ui.input(|i| i.time);
-    let start = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(ui.id().with("cycle"), || now));
-    let phase = (now - start).rem_euclid(2.);
-    let forward = if phase > 1. { 2. - phase } else { phase };
-    let demo = if ui.style().animation_time > 0. {
-        if ui.is_rect_visible(egui::Rect::from_min_size(
-            ui.next_widget_position(),
-            vec2(ui.available_width(), 180.),
-        )) {
+    const BAR_HEIGHT: f32 = 6.;
+    const FIXED: [f32; 5] = [0., 0.25, 0.5, 0.75, 1.];
+    const INDETERMINATE: usize = FIXED.len() + 1;
+    // Only the two visible animated examples need this shared sample.
+    // The indeterminate indicators manage their own clocks.
+    let key = ui.id().with("cycle");
+    let mut sample = None;
+    let mut indicator = |ui: &Ui, i: usize| match i {
+        0 => ProgressIndicator::new(*sample.get_or_insert_with(|| {
+            if ui.style().animation_time <= 0. {
+                return 0.;
+            }
             ui.ctx().request_repaint();
-        }
-        miuix::fast_out_slow_in(forward as f32)
-    } else {
-        0.
-    };
-    let values = [demo, 0.0, 0.25, 0.5, 0.75, 1.0];
-    let fraction = |i: usize| {
-        values
-            .get(i)
-            .map_or_else(ProgressIndicator::indeterminate, |&v| {
-                ProgressIndicator::new(v)
-            })
+            let now = ui.input(|i| i.time);
+            let start = ui.data_mut(|d| *d.get_temp_mut_or(key, now));
+            let phase = (now - start).rem_euclid(2.);
+            let forward = if phase > 1. { 2. - phase } else { phase };
+            miuix::fast_out_slow_in(forward as f32)
+        })),
+        INDETERMINATE => ProgressIndicator::indeterminate(),
+        _ => ProgressIndicator::new(FIXED[i - 1]),
     };
     Frame::NONE
         .inner_margin(Margin::symmetric(3, 0))
         .show(ui, |ui| {
-            for i in 0..=values.len() {
-                ui.add(fraction(i));
+            let size = vec2(ui.available_width(), BAR_HEIGHT);
+            for i in 0..=INDETERMINATE {
+                let rect = egui::Rect::from_min_size(ui.available_rect_before_wrap().min, size);
+                if ui.is_rect_visible(rect) {
+                    ui.add(indicator(ui, i).height(BAR_HEIGHT));
+                } else {
+                    ui.allocate_space(size);
+                }
                 ui.add_space(GAP);
             }
         });
@@ -446,8 +485,8 @@ fn progress(ui: &mut Ui) {
         &[30., 30., 30., 30., 30., 30., 30., 20.],
         0.,
         |ui, i| {
-            if i <= values.len() {
-                ui.add(fraction(i).circular());
+            if i <= INDETERMINATE {
+                ui.add(indicator(ui, i).circular());
             } else {
                 ui.add(miuix::InfiniteProgressIndicator::new());
             }
@@ -496,15 +535,16 @@ fn cards(ui: &mut Ui, long_dialog: &mut bool) {
         ));
     };
     ui.add_space(GAP);
-    ui.columns(2, |cols| {
-        let effects = [PressFeedbackType::Sink, PressFeedbackType::Tilt];
-        for (kind, col) in effects.into_iter().zip(cols) {
+    ui.columns_const::<2, _>(|cols| {
+        let effects = [
+            (PressFeedbackType::Sink, "PressFeedback\nType: Sink"),
+            (PressFeedbackType::Tilt, "PressFeedback\nType: Tilt"),
+        ];
+        for ((kind, label), col) in effects.into_iter().zip(cols) {
             let r = Card::new()
                 .padding(16)
                 .press_feedback(kind)
-                .show(col, |ui| {
-                    body(ui, &format!("PressFeedback\nType: {kind:?}"))
-                });
+                .show(col, |ui| body(ui, label));
             match kind {
                 PressFeedbackType::Sink if r.response.clicked() => println!("Card click"),
                 PressFeedbackType::Tilt if long_pressed(&r.response) => println!("Card long press"),

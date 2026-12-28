@@ -5,7 +5,7 @@
 use super::{GlassPopup, MenuOptions, Picture, spring};
 use crate::GlassSurface;
 use egui::{
-    Color32, Context, InnerResponse, LayerId, Margin, Rect, Response, Ui,
+    Context, InnerResponse, LayerId, Margin, Rect, Response, Ui,
     emath::{RectAlign, TSTransform},
     layers::ShapeIdx,
 };
@@ -394,6 +394,9 @@ impl Options<'_> {
         let size = motion.size * progress;
         let radius = egui::lerp(self.radius..=popup.radius, size) * (1. - 0.05 * push);
         let rect = motion.frame(start, end, preview);
+        if ctx.will_discard() {
+            return rect;
+        }
         let icon = motion.icon * progress;
         let panel = if self.floating {
             egui::lerp(self.alpha..=1., size.clamp(0., 1.))
@@ -441,24 +444,12 @@ impl Options<'_> {
             motion.content * progress * panel,
             |painter| {
                 let transform = super::row_transform(end, rect);
-                for row in picture.rows.iter() {
-                    let clip = rect.intersect(transform.mul_rect(row.clip_rect));
-                    if clip.is_positive() {
-                        let mut shape = row.shape.clone();
-                        shape.transform(transform);
-                        painter.with_clip_rect(clip).add(shape);
-                    }
-                }
+                super::replay_rows(painter, &picture.rows, rect, transform);
             },
         );
-        if push > 1. / 256. {
-            let mask = if picture.palette.dark {
-                Color32::BLACK
-            } else {
-                Color32::WHITE
-            };
+        if panel > 0. && push > 1. / 256. {
             painter.set_opacity(push * 0.4 * panel);
-            painter.rect_filled(rect, radius, mask);
+            crate::geometry::fill_squircle(&painter, rect, radius, picture.mask);
         }
         rect
     }
@@ -467,7 +458,7 @@ impl Options<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Popup, RawInput, pos2, vec2};
+    use egui::{CentralPanel, Color32, Popup, RawInput, pos2, vec2};
 
     #[test]
     fn placement_shares_the_anchor_edge_and_respects_safe_bounds() {

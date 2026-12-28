@@ -163,7 +163,7 @@ fn a_scoped_text_scale_is_preserved_when_the_panel_uses_another_ui() {
                 let size = popup_size(owner, &rows, 400.);
                 assert!(size.y > unscaled.y);
                 panel.set_width(size.x);
-                draw_options(owner, &mut panel, id, &rows, false);
+                draw_options(owner, &mut panel, id, &rows, false, None);
                 assert_eq!(
                     ctx.read_response(id.with(rows[0].index))
                         .unwrap()

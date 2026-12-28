@@ -11,7 +11,12 @@ use wgpu::{TextureFormat, TextureView, util::DeviceExt};
 
 #[path = "blur/foreground.rs"]
 mod foreground;
-use foreground::{Foreground, Recording};
+#[path = "blur/levels.rs"]
+mod levels;
+#[path = "blur/progressive.rs"]
+mod progressive;
+use foreground::Foreground;
+use progressive::Progressive;
 
 const BACKDROP: TextureId = TextureId::User(u64::MAX - 1);
 const TEXTURE: TextureId = TextureId::User(u64::MAX - 2);
@@ -229,6 +234,23 @@ struct Layer {
 enum LayerFilters {
     Screen(Box<[FilterPass; 2]>),
     Foreground(Foreground),
+    Progressive(Box<Progressive>),
+}
+
+struct Recording<'a> {
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    pipeline: &'a wgpu::RenderPipeline,
+    sampler: &'a wgpu::Sampler,
+    source: &'a TextureView,
+    mask: Option<&'a TextureView>,
+    screen: [u32; 2],
+}
+
+#[derive(Clone, Copy)]
+enum Extra<'a> {
+    Weights(&'a wgpu::Buffer),
+    Sharp(&'a TextureView),
 }
 
 struct FilterPass {
@@ -246,7 +268,7 @@ impl FilterPass {
         sampler: &wgpu::Sampler,
         source: &TextureView,
         mask: Option<&TextureView>,
-        weights: Option<&wgpu::Buffer>,
+        extra: Option<Extra<'_>>,
     ) -> Self {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Blur region parameters"),
@@ -254,7 +276,7 @@ impl FilterPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = bind_pass(device, pipeline, sampler, source, &buffer, mask, weights);
+        let bind = bind_pass(device, pipeline, sampler, source, &buffer, mask, extra);
         Self {
             bind,
             buffer,
@@ -282,6 +304,7 @@ pub(super) struct Blur {
     pipeline: wgpu::RenderPipeline,
     shader: wgpu::ShaderModule,
     foreground_pipeline: Option<wgpu::RenderPipeline>,
+    progressive_pipeline: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     targets: Option<Targets>,
     // The benchmark can alternate between the original rectangular work
@@ -439,6 +462,7 @@ impl Blur {
             pipeline,
             shader,
             foreground_pipeline: None,
+            progressive_pipeline: None,
             sampler,
             targets: None,
             full_region: false,
@@ -717,7 +741,8 @@ impl Blur {
             let extent = std::array::from_fn(|i| {
                 ((size[i] * t.size[i] as f32).round() as u32).clamp(1, t.size[i])
             });
-            needs_scratch |= mask_start.is_none();
+            let tiered = progressive && progressive::exponent(sigma) != 0;
+            needs_scratch |= mask_start.is_none() && !tiered;
             if t.layers
                 .get(count)
                 .is_some_and(|l| l.mask.is_some() != mask_start.is_some())
@@ -726,6 +751,20 @@ impl Blur {
                     renderer.free_texture(&layer.id);
                 }
             }
+            let mut filters = || {
+                if mask_start.is_some() {
+                    LayerFilters::Foreground(Foreground::new(device))
+                } else if tiered {
+                    LayerFilters::Progressive(Box::default())
+                } else {
+                    let scratch = t.scratch.get_or_insert_with(|| {
+                        blur_image(device, "Blur horizontal scratch", t.size)
+                    });
+                    LayerFilters::Screen(Box::new([&t.source, &*scratch].map(|source| {
+                        FilterPass::new(device, &self.pipeline, &self.sampler, source, None, None)
+                    })))
+                }
+            };
             if count == t.layers.len() {
                 let output = blur_image(device, "Blur region", extent);
                 // The shared egui renderer writes a transparent, screen-aligned
@@ -736,24 +775,18 @@ impl Blur {
                 });
                 let id =
                     renderer.register_native_texture(device, &output, wgpu::FilterMode::Linear);
-                let passes = if mask.is_some() {
-                    LayerFilters::Foreground(Foreground::new(device))
-                } else {
-                    let scratch = t.scratch.get_or_insert_with(|| {
-                        blur_image(device, "Blur horizontal scratch", t.size)
-                    });
-                    LayerFilters::Screen(Box::new([&t.source, &*scratch].map(|source| {
-                        FilterPass::new(device, &self.pipeline, &self.sampler, source, None, None)
-                    })))
-                };
                 t.layers.push(Layer {
                     region,
                     size: extent,
                     output,
                     mask,
                     id,
-                    passes,
+                    passes: filters(),
                 });
+            } else if matches!(t.layers[count].passes, LayerFilters::Progressive(_)) != tiered {
+                // Crossing the first level threshold changes the inputs, not
+                // the output texture sampled by the already registered mesh.
+                t.layers[count].passes = filters();
             }
             let layer = &mut t.layers[count];
             if layer.size != extent {
@@ -849,10 +882,28 @@ impl Blur {
                             pipeline,
                             sampler: &self.sampler,
                             source: &t.source,
-                            mask: layer.mask.as_ref().expect("foreground coverage"),
+                            mask: layer.mask.as_ref(),
                             screen: t.size,
                         },
                         params,
+                    );
+                }
+                LayerFilters::Progressive(filter) => {
+                    let pipeline = self.progressive_pipeline.get_or_insert_with(|| {
+                        Self::pipeline(device, &self.shader, "progressive_level")
+                    });
+                    filter.prepare(
+                        Recording {
+                            device,
+                            queue,
+                            pipeline,
+                            sampler: &self.sampler,
+                            source: &t.source,
+                            mask: None,
+                            screen: t.size,
+                        },
+                        params,
+                        t.density,
                     );
                 }
             }
@@ -935,6 +986,13 @@ impl Blur {
                     layer,
                     filter.ink,
                     t.size,
+                ),
+                LayerFilters::Progressive(levels) => levels.draw(
+                    self.progressive_pipeline
+                        .as_ref()
+                        .expect("progressive pipeline"),
+                    encoder,
+                    layer,
                 ),
             }
             return;
@@ -1211,7 +1269,7 @@ fn bind_pass(
     view: &TextureView,
     buffer: &wgpu::Buffer,
     mask: Option<&TextureView>,
-    weights: Option<&wgpu::Buffer>,
+    extra: Option<Extra<'_>>,
 ) -> wgpu::BindGroup {
     let entries = [
         wgpu::BindGroupEntry {
@@ -1230,15 +1288,26 @@ fn bind_pass(
             binding: 3,
             resource: wgpu::BindingResource::TextureView(mask.unwrap_or(view)),
         },
-        wgpu::BindGroupEntry {
-            binding: 4,
-            resource: weights.unwrap_or(buffer).as_entire_binding(),
+        match extra {
+            Some(Extra::Sharp(view)) => wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            Some(Extra::Weights(weights)) => wgpu::BindGroupEntry {
+                binding: 4,
+                resource: weights.as_entire_binding(),
+            },
+            None => wgpu::BindGroupEntry {
+                // Omitted from the four-entry bind group below.
+                binding: 4,
+                resource: buffer.as_entire_binding(),
+            },
         },
     ];
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Blur pass"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: if weights.is_some() {
+        entries: if extra.is_some() {
             &entries
         } else {
             &entries[..4]
@@ -1455,6 +1524,80 @@ mod tests {
             sample(24),
             sample(72)
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn thin_glass_preserves_flat_background_rounding_at_every_extent() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        for (size, shade) in [([320, 200], 247), ([319, 201], 247), ([256, 128], 128)] {
+            let pixels = snapshot(&mut gpu, size, |p, screen| {
+                p.rect_filled(screen, 0., Color32::from_gray(shade));
+                backdrop(p, BACKDROP, screen);
+            })?;
+            // Ordered plus-darker, soft light and hard light on a uniform
+            // source. A normalized Gaussian leaves this value unchanged.
+            let d = (f64::from(shade) - 5.) / 255.;
+            let soft = 0.4 * d + 0.6 * d.sqrt();
+            let expected = (255. * (0.6 * soft + 0.4)).round() as u8;
+            let [w, h] = size.map(|v| v as usize);
+            for (x, y) in [(2, 2), (w / 2, h / 2), (w - 3, h - 3)] {
+                let i = 4 * (y * w + x);
+                assert_eq!(
+                    pixels[i..i + 3],
+                    [expected; 3],
+                    "source={shade} {w}x{h} ({x}, {y})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn folded_glass_taps_match_the_unfolded_axis_at_steps_and_impulses() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        // Shared glass reduces by exactly two. Equal pairs isolate the blur
+        // from the reduction. Only the Y pass folds neighboring taps. The
+        // other pass stores its convolution in an 8-bit scratch texture.
+        for size in [224, 225] {
+            let mut render = |vertical| {
+                snapshot(&mut gpu, [size, size], |p, screen| {
+                    let mut mesh = egui::Mesh::default();
+                    for i in 0..size {
+                        let c = match i / 2 {
+                            0 | 17 | 95..=106 => 255,
+                            34..=62 => 178,
+                            67..=77 => ((i / 2 * 83) % 256) as u8,
+                            _ => 0,
+                        };
+                        let strip = if vertical {
+                            Rect::from_min_size(pos2(i as f32, 0.), vec2(1., screen.height()))
+                        } else {
+                            Rect::from_min_size(pos2(0., i as f32), vec2(screen.width(), 1.))
+                        };
+                        mesh.add_colored_rect(strip, Color32::from_gray(c));
+                    }
+                    p.add(mesh);
+                    backdrop(p, BACKDROP, screen);
+                })
+            };
+            let horizontal = render(true)?;
+            let vertical = render(false)?;
+            let n = size as usize;
+            let mut error = 0;
+            let (mut lo, mut hi) = (u8::MAX, 0u8);
+            for i in 0..n {
+                let a = horizontal[4 * ((n / 2) * n + i)];
+                let b = vertical[4 * (i * n + n / 2)];
+                (lo, hi) = (lo.min(b), hi.max(b));
+                assert!(a.abs_diff(b) <= 2, "{size}, index {i}: {a}, {b}");
+                error += a.abs_diff(b) as usize;
+            }
+            assert!(hi - lo > 30);
+            assert!(error < n, "sum {error} for {size}");
+        }
         Ok(())
     }
 
@@ -1781,7 +1924,27 @@ mod tests {
                 backdrop(&p, PROGRESSIVE, rect);
             });
             let pixels = gpu.readback([w, h], &ctx, output)?;
-            let expected = progressive_reference(&source, W, config, density);
+            // The full-resolution optical comparison remains exact below
+            // sigma=4.5. Above it BackdropEffects.kt selects a different
+            // physical filter. Measure that optical difference separately
+            // and keep the same byte tolerances against a scalar tier model.
+            let optical = progressive_reference(&source, W, config, density);
+            let expected = if config.radius * RADIUS_TO_SIGMA * density < 4.5 {
+                optical
+            } else {
+                let tiered = progressive::tests::tier_reference(&source, W, config, density);
+                let delta = optical
+                    .iter()
+                    .flatten()
+                    .zip(tiered.iter().flatten())
+                    .map(|(a, b)| usize::from(a.abs_diff(*b)))
+                    .sum::<usize>();
+                eprintln!(
+                    "{config:?}: tier vs 1x optical MAE {}",
+                    delta as f32 / (3 * W * H) as f32
+                );
+                tiered
+            };
             let mut total = 0;
             for (i, rgb) in expected.iter().enumerate() {
                 let (x, y) = (i % W, i / W);

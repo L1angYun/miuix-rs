@@ -49,6 +49,11 @@ pub enum NavigationBarDisplayMode {
 
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
 
+enum Icons<'a> {
+    Symbols(&'a [Symbol]),
+    Custom(Box<IconPainter<'a>>),
+}
+
 #[derive(Clone, Copy, Default)]
 struct Item<'a> {
     disabled: bool,
@@ -77,7 +82,7 @@ pub struct Navigation<'a, const VERTICAL: bool, const FLOATING: bool = false> {
     selected: &'a mut usize,
     labels: &'a [&'a str],
     icons: &'a [&'a str],
-    paint_icon: Option<Box<IconPainter<'a>>>,
+    paint_icon: Option<Icons<'a>>,
     options: Vec<Item<'a>>,
     width: Option<f32>,
     divider: bool,
@@ -127,17 +132,14 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         mut self,
         paint: impl Fn(&Painter, usize, Rect, Color32, bool) + 'a,
     ) -> Self {
-        self.paint_icon = Some(Box::new(paint));
+        self.paint_icon = Some(Icons::Custom(Box::new(paint)));
         self
     }
 
     /// Paint Miuix symbols at their native navigation sizes.
-    pub fn symbols(self, symbols: &'a [Symbol]) -> Self {
-        self.icon_painter(move |painter, index, rect, tint, _| {
-            if let Some(icon) = symbols.get(index) {
-                icon.paint(painter, rect, tint);
-            }
-        })
+    pub fn symbols(mut self, symbols: &'a [Symbol]) -> Self {
+        self.paint_icon = Some(Icons::Symbols(symbols));
+        self
     }
 
     /// Toggle the top divider, trailing rail divider or floating outline.
@@ -225,22 +227,31 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
     }
 
     fn paint_icon(&self, ui: &mut Ui, tab: &Tab, bounds: Rect, tint: Color32) {
-        let painter = ui.painter_at(tab.hit.rect);
         let side = bounds.width().min(bounds.height());
         if side > 0. {
             let ink = Rect::from_center_size(bounds.center(), Vec2::splat(side));
-            if let Some(draw) = &self.paint_icon {
-                draw(&painter, tab.index, ink, tint, tab.selected);
-            } else {
-                painter.text(
-                    ink.center(),
-                    Align2::CENTER_CENTER,
-                    self.glyph(tab.index),
-                    FontId::proportional(side),
-                    tint,
-                );
+            let painter = ui.painter_at(tab.hit.rect);
+            if painter.clip_rect().intersect(ink).is_positive() {
+                match &self.paint_icon {
+                    Some(Icons::Custom(draw)) => draw(&painter, tab.index, ink, tint, tab.selected),
+                    Some(Icons::Symbols(symbols)) => {
+                        if let Some(icon) = symbols.get(tab.index) {
+                            icon.paint(&painter, ink, tint);
+                        }
+                    }
+                    None => {
+                        painter.text(
+                            ink.center(),
+                            Align2::CENTER_CENTER,
+                            self.glyph(tab.index),
+                            FontId::proportional(side),
+                            tint,
+                        );
+                    }
+                }
             }
         }
+        // A badge can remain visible just beyond its icon.
         if let Some(badge) = self.item(tab.index).badge {
             badge.overlay(ui, bounds, self.font_scale, 1., true, Some(tab.hit.rect));
         }
@@ -248,11 +259,16 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
 
     // Register the entire group before painting to avoid one-frame double
     // selection. egui maps its mutually exclusive choice roles to AccessKit.
-    fn tabs(&mut self, ui: &mut Ui, response: &mut Response, rects: &[Rect]) -> Vec<Tab> {
+    fn tabs(
+        &mut self,
+        ui: &mut Ui,
+        response: &mut Response,
+        rects: impl ExactSizeIterator<Item = Rect>,
+    ) -> Vec<Tab> {
         let mut active = (*self.selected).min(self.labels.len() - 1);
         let mut tabs = Vec::with_capacity(rects.len());
         response.widget_info(|| WidgetInfo::new(WidgetType::RadioGroup));
-        for (index, &rect) in rects.iter().enumerate() {
+        for (index, rect) in rects.enumerate() {
             let id = response.id.with(index);
             let hit = if self.item(index).disabled {
                 ui.new_child(UiBuilder::new().disabled().max_rect(rect))
@@ -379,13 +395,12 @@ struct Caption {
 }
 
 impl Caption {
-    fn new(ui: &Ui, label: &str, size: f32, width: f32, bold: bool, single: bool) -> Self {
-        // Rail items keep medium weight in both selection states.
+    fn rail_style(ui: &Ui, size: f32) -> TextStyle {
         let mut style = TextStyle::new(size).medium();
         if !crate::typography::uses_platform_metrics(ui) {
             style = style.line_height(14. / 12.);
         }
-        Self::layout(ui, label, style, width, bold, single)
+        style
     }
 
     fn layout(
@@ -396,8 +411,8 @@ impl Caption {
         bold: bool,
         single: bool,
     ) -> Self {
-        let platform =
-            style.line_height_em.is_none() && crate::typography::uses_platform_metrics(ui);
+        // Both navigation styles supply explicit leading outside desktop mode.
+        let platform = style.line_height_em.is_none();
         if bold {
             style = style.bold();
         }
@@ -430,6 +445,9 @@ impl Caption {
     }
 
     fn paint(&self, painter: &Painter, center: egui::Pos2, color: Color32) {
+        if color == Color32::TRANSPARENT || !painter.clip_rect().is_positive() {
+            return;
+        }
         let at = center - self.galley.rect.center().to_vec2() + self.offset;
         if self.platform
             && let Some(row) = self.galley.rows.first()
@@ -452,7 +470,9 @@ impl Caption {
             painter.galley_with_override_text_color(at + delta, self.galley.clone(), ink);
             return;
         }
-        painter.galley_with_override_text_color(at, self.galley.clone(), color);
+        // Captions use PLACEHOLDER for every section. This also lets
+        // supported single-line fallback runs share the desktop glyph atlas.
+        crate::typography::paint_galley(painter, at, self.galley.clone(), color);
     }
 }
 
