@@ -13,8 +13,8 @@ use crate::{
     typography::{TextStyle, TextStyles},
 };
 use egui::{
-    Align, Color32, Id, Key, Layout, Margin, Modifiers, PointerButton, Popup, Rect, Response,
-    Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo, vec2,
+    Align, Color32, Event, Id, Key, Layout, Margin, Modifiers, PointerButton, Popup, Rect,
+    Response, Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo, vec2,
 };
 
 #[cfg(test)]
@@ -37,6 +37,11 @@ pub struct SearchBarResponse {
 
 type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 
+enum Adornment<'a> {
+    Icon(Symbol),
+    Content(Vec2, Slot<'a>),
+}
+
 /// A Miuix search capsule and optional expanding results. Use `ui.add` for
 /// local state, or [Self::expanded] and [Self::show] to control the lifecycle.
 /// Continue drawing while collapsed so a pending close can finish.
@@ -50,6 +55,8 @@ pub struct SearchBar<'a> {
     enabled: bool,
     style: Option<TextStyle>,
     background: Option<Color32>,
+    leading: Adornment<'a>,
+    trailing: Option<Adornment<'a>>,
     outside: Option<(f32, Slot<'a>)>,
     content: Option<Slot<'a>>,
 }
@@ -66,6 +73,8 @@ impl<'a> SearchBar<'a> {
             enabled: true,
             style: None,
             background: None,
+            leading: Adornment::Icon(Symbol::Search),
+            trailing: None,
             outside: None,
             content: None,
         }
@@ -114,6 +123,47 @@ impl<'a> SearchBar<'a> {
         self
     }
 
+    /// Replace the search glyph, retaining its padding and tap-to-focus behavior.
+    pub fn leading_icon(mut self, icon: Symbol) -> Self {
+        self.leading = Adornment::Icon(icon);
+        self
+    }
+
+    /// Replace the automatic clear button with a persistent, decorative glyph.
+    /// For a clickable action use [Self::trailing_content].
+    pub fn trailing_icon(mut self, icon: Symbol) -> Self {
+        self.trailing = Some(Adornment::Icon(icon));
+        self
+    }
+
+    /// Replace the search glyph with content in the standard icon slot.
+    pub fn leading_content(self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.leading_content_sized(vec2(CLEAR_WIDTH, SEARCH_HEIGHT), content)
+    }
+
+    /// Replace the clear button even for an empty query, e.g. with a voice
+    /// search action. The action owns its clicks and supplies its own padding.
+    pub fn trailing_content(self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.trailing_content_sized(vec2(CLEAR_WIDTH, SEARCH_HEIGHT), content)
+    }
+
+    /// Reserve a custom width and minimum height inside the leading edge.
+    /// Both slots shrink on narrow screens and follow the reading direction.
+    pub fn leading_content_sized(mut self, size: Vec2, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.leading = Adornment::Content(size.max(Vec2::ZERO), Box::new(content));
+        self
+    }
+
+    /// Reserve a custom width and minimum height in place of the clear button.
+    pub fn trailing_content_sized(
+        mut self,
+        size: Vec2,
+        content: impl FnOnce(&mut Ui) + 'a,
+    ) -> Self {
+        self.trailing = Some(Adornment::Content(size.max(Vec2::ZERO), Box::new(content)));
+        self
+    }
+
     /// Show an action such as Cancel beside the expanded field. The reserved
     /// width includes any padding supplied by the action.
     pub fn outside_end_action(mut self, width: f32, action: impl FnOnce(&mut Ui) + 'a) -> Self {
@@ -144,6 +194,14 @@ struct State {
     closing: Option<f64>,
     escape: SearchEscape,
     content_height: f32,
+}
+
+// On the first frame of focus egui may clear focus on Escape before it
+// installs the editor's focus-lock filter. Remember which search owned it.
+#[derive(Clone, Copy)]
+struct BackOwner {
+    editor: Id,
+    frame: u64,
 }
 
 // Animatable<Float>.animateTo uses a critically damped spring with the
@@ -191,43 +249,129 @@ impl State {
         (alpha, finished)
     }
 
-    fn back(&mut self, ui: &Ui, enabled: bool) -> bool {
-        let active = self.expanded
+    fn back(&mut self, ui: &Ui, enabled: bool, edit_id: Id, clear_id: Id, owner_id: Id) -> bool {
+        let eligible = self.expanded
             && enabled
             && ui.memory(|m| m.top_modal_layer().is_none_or(|l| l == ui.layer_id()))
             && !Popup::is_any_open(ui.ctx());
-        self.escape.released(ui.ctx(), active)
-            || (active
-                && ui.input_mut(|i| {
-                    i.focused
-                        && (i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                            || i.pointer.button_pressed(PointerButton::Extra1))
-                }))
+        // The first Escape after focus can precede egui's focus lock. Restore
+        // only that editor so a composing query cancels the candidate first.
+        if eligible
+            && ui.input(|i| i.focused && i.key_pressed(Key::Escape))
+            && ui.memory(|m| m.focused().is_none() && m.had_focus_last_frame(edit_id))
+        {
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+        cancel_query_escape(ui.ctx(), edit_id);
+        let active = eligible
+            && match ui.memory(|m| m.focused()) {
+                Some(id) => id == edit_id || id == clear_id,
+                None => ui
+                    .data(|d| d.get_temp::<BackOwner>(owner_id))
+                    .is_none_or(|owner| {
+                        owner.editor == edit_id || self.frame.wrapping_sub(owner.frame) > 1
+                    }),
+            };
+        let escape = self.escape.released(ui.ctx(), active);
+        if !active {
+            return false;
+        }
+        ui.input_mut(|i| {
+            if !i.focused {
+                return false;
+            }
+            let browser = i.consume_key(Modifiers::NONE, Key::BrowserBack);
+            // The pointer's aggregate pressed flag stays true for every
+            // widget in the pass. Take the raw press just like a key event.
+            let before = i.events.len();
+            if i.pointer.button_pressed(PointerButton::Extra1) {
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        Event::PointerButton {
+                            button: PointerButton::Extra1,
+                            pressed: true,
+                            ..
+                        }
+                    )
+                });
+            }
+            escape || browser || i.events.len() != before
+        })
     }
 }
 
-// Keep the two glyphs for as long as possible before shrinking them. Split
-// spare room proportionally between the 16 and 8 point paddings.
-fn geometry(field: Rect, reserve_clear: bool, rtl: bool) -> (Rect, Rect, Rect) {
-    let width = field.width();
-    let count = if reserve_clear { 2. } else { 1. };
-    let slot = CLEAR_WIDTH.min(width / count);
-    let size = slot.min(CLEAR_DIAMETER);
-    let outer = (slot - size) * CLEAR_END / (CLEAR_WIDTH - CLEAR_DIAMETER);
-    let glyph = |right: bool| {
-        let offset = outer + size * 0.5;
-        let x = if right {
-            field.right() - offset
-        } else {
-            field.left() + offset
-        };
-        Rect::from_center_size(egui::pos2(x, field.center().y), Vec2::splat(size))
+impl Adornment<'_> {
+    fn size(&self) -> Vec2 {
+        match self {
+            Self::Icon(_) => vec2(CLEAR_WIDTH, 0.),
+            Self::Content(size, _) => *size,
+        }
+    }
+
+    fn show(self, ui: &mut Ui, rect: Rect, trailing: bool, enabled: bool, tint: Color32) {
+        let rtl = ui.layout().prefer_right_to_left();
+        if !rect.is_positive() {
+            ui.skip_ahead_auto_ids(1);
+            return;
+        }
+        match self {
+            Self::Icon(icon) => {
+                ui.skip_ahead_auto_ids(1);
+                icon.paint(ui.painter(), glyph(rect, trailing != rtl), tint);
+            }
+            Self::Content(_, content) => {
+                let layout = if rtl {
+                    Layout::right_to_left(Align::Center)
+                } else {
+                    Layout::left_to_right(Align::Center)
+                };
+                let mut slot = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("search-slot", trailing))
+                        .max_rect(rect)
+                        .layout(layout),
+                );
+                slot.shrink_clip_rect(rect);
+                if !enabled {
+                    slot.disable();
+                }
+                content(&mut slot);
+            }
+        }
+    }
+}
+
+// Keep the glyph as long as possible before shrinking it. Split spare room
+// proportionally between the standard outer and inner paddings.
+fn glyph(slot: Rect, right: bool) -> Rect {
+    let size = slot.width().min(CLEAR_DIAMETER);
+    let outer = (slot.width() - size) * CLEAR_END / (CLEAR_WIDTH - CLEAR_DIAMETER);
+    let offset = outer + size * 0.5;
+    let x = if right {
+        slot.right() - offset
+    } else {
+        slot.left() + offset
     };
+    Rect::from_center_size(egui::pos2(x, slot.center().y), Vec2::splat(size))
+}
+
+fn geometry(field: Rect, start: f32, end: f32, rtl: bool) -> (Rect, Rect, Rect) {
+    let width = field.width();
+    // If a side fits into less than half, let the other side use the rest.
+    let start = start.min((width - end).max(width * 0.5));
+    let end = end.min(width - start);
+    let (left, right) = if rtl { (end, start) } else { (start, end) };
     let mut edit = field;
-    let end = if reserve_clear { slot } else { 0. };
-    edit.min.x += if rtl { end } else { slot };
-    edit.max.x = (edit.max.x - if rtl { slot } else { end }).max(edit.min.x);
-    (glyph(rtl), edit, glyph(!rtl))
+    edit.min.x += left;
+    edit.max.x = (edit.max.x - right).max(edit.min.x);
+    let left = Rect::from_min_max(field.min, edit.left_bottom());
+    let right = Rect::from_min_max(edit.right_top(), field.max);
+    if rtl {
+        (right, edit, left)
+    } else {
+        (left, edit, right)
+    }
 }
 
 fn clear_value(query: &mut String, response: &mut Response, hint: &str) {
@@ -286,8 +430,8 @@ impl SearchBar<'_> {
             ui.memory_mut(|m| m.request_focus(edit_id));
             state.focus_pending = false;
         }
-        cancel_query_escape(ui.ctx(), edit_id);
-        let back = state.back(ui, enabled);
+        let owner_id = Id::new(("search-back-owner", ui.ctx().viewport_id()));
+        let back = state.back(ui, enabled, edit_id, clear_id, owner_id);
         let empty = self.query.is_empty();
         let (alpha, finish) = state.cleanup(ui, now, empty);
         if finish {
@@ -301,8 +445,18 @@ impl SearchBar<'_> {
             ctx.animate_bool_with_time(id, show, if animate { 0.22 } else { 0. })
         };
         let progress = fade(key.with("visibility"), state.expanded);
-        let clear_opacity = fade(clear_id.with("visibility"), !empty);
-        let reserve_clear = !empty || clear_opacity > 0.;
+        let default_clear = self.trailing.is_none();
+        let clear_opacity = if default_clear {
+            fade(clear_id.with("visibility"), !empty)
+        } else {
+            0.
+        };
+        let reserve_clear = default_clear && (!empty || clear_opacity > 0.);
+        let start = self.leading.size();
+        let end = self.trailing.as_ref().map_or_else(
+            || vec2(if reserve_clear { CLEAR_WIDTH } else { 0. }, 0.),
+            Adornment::size,
+        );
         let width = self
             .width
             .unwrap_or(ui.available_width())
@@ -327,12 +481,14 @@ impl SearchBar<'_> {
         };
         let label = if !hint.is_empty() && field_width > 0. {
             let dummy = Rect::from_min_size(egui::Pos2::ZERO, vec2(field_width, SEARCH_HEIGHT));
-            let (_, edit, _) = geometry(dummy, reserve_clear, rtl);
+            let (_, edit, _) = geometry(dummy, start.x, end.x, rtl);
             (edit.width() > 0.).then(|| label_style.layout_galley(ui, hint, tint, edit.width()))
         } else {
             None
         };
         let height = crate::typography::platform_dp(ui, SEARCH_HEIGHT)
+            .max(start.y)
+            .max(end.y)
             .max(style.line_height_for(ui))
             .max(label_style.line_height_for(ui))
             .max(ui.fonts(|fonts| fonts.row_height(&font)))
@@ -342,11 +498,10 @@ impl SearchBar<'_> {
             row.min + vec2(margin + if rtl { outside } else { 0. }, self.margin.y),
             vec2(field_width, height),
         );
-        let (lens, edit_rect, target) = geometry(field, reserve_clear, rtl);
+        let (leading, edit_rect, trailing) = geometry(field, start.x, end.x, rtl);
         let background = self.background.unwrap_or(colors.surface_container_high);
         if field.is_positive() {
             fill_squircle(ui.painter(), field, height * 0.5, background);
-            Symbol::Search.paint(ui.painter(), lens, tint);
         }
 
         // The surrounding padding and lens can focus the editor. Neither is
@@ -407,15 +562,20 @@ impl SearchBar<'_> {
         }
         // Keep the action and suggestion IDs stable on the first keystroke.
         // The editor can add text on the very frame the pointer targets Cancel.
-        let (target, clear_opacity) = if empty && !self.query.is_empty() {
-            (
-                geometry(field, true, rtl).2,
-                fade(clear_id.with("visibility"), true),
-            )
+        let (leading, trailing, clear_opacity) = if default_clear && empty && !self.query.is_empty()
+        {
+            let (leading, _, trailing) = geometry(field, start.x, CLEAR_WIDTH, rtl);
+            (leading, trailing, fade(clear_id.with("visibility"), true))
         } else {
-            (target, clear_opacity)
+            (leading, trailing, clear_opacity)
         };
-        let clear = if !self.query.is_empty() && target.is_positive() {
+        self.leading.show(ui, leading, false, enabled, tint);
+        let target = glyph(trailing, !rtl);
+        let clear = if let Some(content) = self.trailing {
+            ui.memory_mut(|m| m.surrender_focus(clear_id));
+            content.show(ui, trailing, true, enabled, tint);
+            None
+        } else if !self.query.is_empty() && target.is_positive() {
             let mut button_ui = ui.new_child(
                 UiBuilder::new()
                     .id_salt(key.with("clear-area"))
@@ -481,9 +641,21 @@ impl SearchBar<'_> {
         }
         state.had_focus = response.has_focus();
         if progress > 0. {
-            self.show_slots(ui, row, &mut state, progress);
+            Self::show_slots(ui, row, &mut state, progress, self.outside, self.content);
         }
-        ui.data_mut(|d| d.insert_temp(key, state));
+        let owns_back = state.expanded && (state.had_focus || ui.memory(|m| m.has_focus(clear_id)));
+        ui.data_mut(|d| {
+            d.insert_temp(key, state);
+            if owns_back {
+                d.insert_temp(
+                    owner_id,
+                    BackOwner {
+                        editor: edit_id,
+                        frame,
+                    },
+                );
+            }
+        });
         SearchBarResponse {
             response,
             field_rect: field,
@@ -494,12 +666,19 @@ impl SearchBar<'_> {
         }
     }
 
-    fn show_slots(self, ui: &mut Ui, row: Rect, state: &mut State, progress: f32) {
+    fn show_slots(
+        ui: &mut Ui,
+        row: Rect,
+        state: &mut State,
+        progress: f32,
+        action: Option<(f32, Slot<'_>)>,
+        content: Option<Slot<'_>>,
+    ) {
         let rtl = ui.layout().prefer_right_to_left();
         let width = row.width();
-        let action_width = self.outside.as_ref().map_or(0., |s| s.0.min(width));
+        let action_width = action.as_ref().map_or(0., |s| s.0.min(width));
         let outside = progress * action_width;
-        if let Some((_, action)) = self.outside {
+        if let Some((_, action)) = action {
             let x = if rtl {
                 row.left() + outside - action_width
             } else {
@@ -520,7 +699,7 @@ impl SearchBar<'_> {
             }
             action(&mut slot);
         }
-        if let Some(content) = self.content {
+        if let Some(content) = content {
             let mut rect = ui.available_rect_before_wrap();
             rect.min.x = row.left();
             rect.max.x = row.right();

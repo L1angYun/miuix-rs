@@ -169,6 +169,13 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Keep the longest complete grapheme prefix that fits the Unicode
+    /// scalar limit. Use [Self::max_length_reject] for whole-edit rejection.
+    pub fn char_limit(mut self, count: usize) -> Self {
+        self.editor = self.editor.char_limit(count);
+        self
+    }
+
     /// Reject an entire insertion or replacement over the UTF-16 limit.
     /// External assignments and ordinary deletions are left untouched.
     pub fn max_length_reject(mut self, limit: usize) -> Self {

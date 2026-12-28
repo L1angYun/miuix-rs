@@ -81,6 +81,35 @@ fn hover_after_pointer_up_preserves_the_owned_kinetic_path_and_boundary_feedback
     }
 }
 
+#[test]
+fn partial_title_sleeps_until_the_wheel_settle_deadline() {
+    for predicted_dt in [1. / 30., 1. / 60., 1. / 144.] {
+        let ctx = Context::default();
+        let mut motion = TitleMotion::default();
+        let mut delay = |time, wheel| {
+            let input = RawInput {
+                time: Some(time),
+                predicted_dt,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let ui = Ui::new(ctx.clone(), Id::new("title"), UiBuilder::new());
+                if wheel {
+                    motion.record(&ui, 20., true, false);
+                }
+                motion.offset(&ui, 40., true);
+            });
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..4 {
+            delay(0., false);
+        }
+        assert_eq!(delay(0., true), Duration::from_millis(180));
+        assert_eq!(delay(0.175, false), Duration::from_millis(5));
+        assert_eq!(delay(0.180, false), Duration::ZERO);
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[test]
 fn a_partial_line_wheel_snap_waits_for_the_terminal_title_tick() {

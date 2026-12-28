@@ -49,13 +49,12 @@ pub(super) fn continuous(ui: &mut Ui, expand_rows: bool) -> Option<ContinuousAct
             let draw = |ui: &mut Ui| row(ui, title, summary, false, Some(&[]));
             let (response, source) = if expand_rows && steps == 1 {
                 let color = Colors::of(ui).surface_container;
-                let (hit, source) = NavTransitionSource::capture(
+                NavTransitionSource::capture_on_click(
                     ui,
                     NavSourceShape::Corners([16., 16., 0., 0.]),
                     color,
                     draw,
-                );
-                (hit, Some(source))
+                )
             } else {
                 (draw(ui), None)
             };

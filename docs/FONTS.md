@@ -25,13 +25,13 @@
 
 ### 为什么相同字重也有差异
 
-宿主识别到 `MiSans-Medium.ttf` 后，将它同时注册为 [navigation_family](../src/typography.rs)。[底栏渲染](../src/glass/caption.rs)对适用的单行 ASCII 标签累加未取整字宽，在实际缩放倍数下绘制字形。缓存区分整数和半像素中心，选中颜色变化可复用覆盖率。发生换行、截断、混合文字或超出槽宽时，继续由 egui 处理。
+宿主识别到 `MiSans-Medium.ttf` 后，将它同时注册为 [navigation_family](../src/typography.rs#L194)。[底栏渲染](../src/glass/caption.rs)对适用的单行 ASCII 标签累加未取整字宽，在实际缩放倍数下绘制字形。缓存区分整数和半像素中心，选中颜色变化可复用覆盖率。发生换行、截断、混合文字或超出槽宽时，继续由 egui 处理。
 
-与 [dd5a8ea](https://github.com/L1angYun/miuix-rs/tree/dd5a8ea218743a3f0ca4bea0edda8371719dd809) 相比，自动配置的标签区误差从浅色 7.88、深色 7.20 降到 5.05 和 4.78。上表中的 Normal、Regular、Demibold 和 Semibold 未启用该字体专用路径，所以各行比较的是整套渲染配置。当前没有逐字形复现系统排版和字体微调。
+与 [dd5a8ea](https://github.com/L1angYun/miuix-rs/tree/dd5a8ea218743a3f0ca4bea0edda8371719dd809) 相比，自动配置的标签区误差从浅色 7.88、深色 7.20 降到 5.03 和 4.78。上表中的 Normal、Regular、Demibold 和 Semibold 未启用该字体专用路径，所以各行比较的是整套渲染配置。当前没有逐字形复现系统排版和字体微调。
 
 ### 与当前桌面源码对照
 
-[桌面测量](DESKTOP.md)另外在 Kotlin 与 Rust 中指定相同的 MiSans 文件，在同一帧取样。真实桌面模式使用字体的度量信息和字形位置计算行框、换行和标题宽度。README 手机模式按移动端字行布局。桌面首页玻璃底栏的平均通道误差仍为浅色 0.325、深色 0.300。Skia 和 Rust 的字形栅格化、半透明叠加、轮廓和背景取样都可能贡献差异。
+[桌面测量](DESKTOP.md)另外在 Kotlin 与 Rust 中指定相同的 MiSans 文件，在同一帧取样。真实桌面模式使用字体的度量信息和字形位置计算行框、换行和标题宽度。README 手机模式按移动端字行布局。桌面首页玻璃底栏的平均通道误差为浅色 0.269、深色 0.295。Skia 和 Rust 的字形栅格化、半透明叠加、轮廓和背景取样都可能贡献差异。
 
 ## 复现
 

@@ -38,6 +38,8 @@ fn focus(ui: &Ui, response: &Response, color: Color32) {
     }
 }
 
+mod colors;
+pub use colors::{CheckboxColors, RadioButtonColors, SliderColors, SwitchColors};
 mod haptics;
 pub(crate) use haptics::SliderFeedback;
 pub use haptics::SliderHapticEffect;
@@ -67,19 +69,12 @@ impl<'a> CheckValue<'a> {
     }
 }
 
-fn selection_fill(colors: &Palette, enabled: bool, tint: f32) -> Color32 {
-    if enabled {
-        colors.unchecked.lerp_to_gamma(colors.checked, tint)
-    } else {
-        colors.disabled.lerp_to_gamma(colors.disabled_primary, tint)
-    }
-}
-
 /// A 49 × 28 switch. Dragging previews the position and commits on release.
 #[must_use = "add the switch to a Ui"]
 pub struct Switch<'a> {
     checked: CheckValue<'a>,
     reverse: Option<bool>,
+    colors: Option<SwitchColors>,
 }
 
 impl<'a> Switch<'a> {
@@ -87,6 +82,7 @@ impl<'a> Switch<'a> {
         Self {
             checked: CheckValue::Editable(checked),
             reverse: None,
+            colors: None,
         }
     }
 
@@ -96,7 +92,14 @@ impl<'a> Switch<'a> {
         Self {
             checked: CheckValue::ReadOnly(checked),
             reverse: None,
+            colors: None,
         }
+    }
+
+    /// Override this switch's track and thumb colors.
+    pub fn colors(mut self, colors: SwitchColors) -> Self {
+        self.colors = Some(colors);
+        self
     }
 
     /// Override the reading direction. True places the checked thumb on the left.
@@ -109,8 +112,16 @@ impl<'a> Switch<'a> {
 impl Widget for Switch<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let reverse = self.reverse.unwrap_or_else(|| reading_rtl(ui));
-        selection::show_switch(ui, self.checked, reverse)
+        selection::show_switch(ui, self.checked, reverse, self.colors)
     }
+}
+
+/// The caller-supplied state of a [controlled checkbox](Checkbox::controlled).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToggleableState {
+    On,
+    Off,
+    Indeterminate,
 }
 
 /// A circular, animated tick. Set `indeterminate(true)` to represent a mixed selection.
@@ -118,6 +129,8 @@ impl Widget for Switch<'_> {
 pub struct Checkbox<'a> {
     checked: CheckValue<'a>,
     mixed: bool,
+    interactive: bool,
+    colors: Option<CheckboxColors>,
 }
 
 impl<'a> Checkbox<'a> {
@@ -125,6 +138,8 @@ impl<'a> Checkbox<'a> {
         Self {
             checked: CheckValue::Editable(checked),
             mixed: false,
+            interactive: true,
+            colors: None,
         }
     }
 
@@ -133,7 +148,25 @@ impl<'a> Checkbox<'a> {
         Self {
             checked: CheckValue::ReadOnly(checked),
             mixed: false,
+            interactive: false,
+            colors: None,
         }
+    }
+
+    /// Let the caller choose the next state on `response.clicked()`.
+    /// Activation keeps the supplied state and never sets `response.changed()`.
+    pub fn controlled(state: ToggleableState) -> Self {
+        Self {
+            checked: CheckValue::ReadOnly(state == ToggleableState::On),
+            mixed: state == ToggleableState::Indeterminate,
+            interactive: true,
+            colors: None,
+        }
+    }
+
+    pub fn colors(mut self, colors: CheckboxColors) -> Self {
+        self.colors = Some(colors);
+        self
     }
 
     /// Clear this flag in the caller once the checkbox reports `changed()`.
@@ -149,15 +182,9 @@ impl Widget for Checkbox<'_> {
         let mut response = selection::hit(
             ui,
             Vec2::splat(crate::typography::platform_dp(ui, 26.)),
-            target.is_some(),
+            self.interactive,
         );
-        if let Some(value) = target
-            && response.enabled()
-            && response.clicked()
-        {
-            checked = !checked;
-            *value = checked;
-            response.mark_changed();
+        if self.interactive && response.enabled() && response.clicked() {
             if self.mixed {
                 crate::haptic::perform_haptic_feedback(
                     ui.ctx(),
@@ -165,7 +192,12 @@ impl Widget for Checkbox<'_> {
                     crate::haptic::HapticFeedbackType::SegmentTick,
                 );
             } else {
-                haptics::toggle(ui, response.id, checked);
+                haptics::toggle(ui, response.id, !checked);
+            }
+            if let Some(value) = target {
+                checked = !checked;
+                *value = checked;
+                response.mark_changed();
             }
         }
         let mixed = self.mixed && !response.changed();
@@ -177,7 +209,13 @@ impl Widget for Checkbox<'_> {
             }
             info
         });
-        paint_check(ui, &response, checked || mixed, mixed, false);
+        paint_check(
+            ui,
+            &response,
+            checked || mixed,
+            mixed,
+            Mark::Checkbox(self.colors),
+        );
         response
     }
 }
@@ -188,6 +226,7 @@ impl Widget for Checkbox<'_> {
 pub struct RadioButton {
     selected: bool,
     interactive: bool,
+    colors: Option<RadioButtonColors>,
 }
 
 impl RadioButton {
@@ -195,6 +234,7 @@ impl RadioButton {
         Self {
             selected,
             interactive: true,
+            colors: None,
         }
     }
 
@@ -203,7 +243,13 @@ impl RadioButton {
         Self {
             selected,
             interactive: false,
+            colors: None,
         }
+    }
+
+    pub fn colors(mut self, colors: RadioButtonColors) -> Self {
+        self.colors = Some(colors);
+        self
     }
 }
 
@@ -225,51 +271,67 @@ impl Widget for RadioButton {
                 "",
             )
         });
-        paint_check(ui, &response, self.selected, false, true);
+        paint_check(
+            ui,
+            &response,
+            self.selected,
+            false,
+            Mark::Radio(self.colors),
+        );
         response
     }
 }
 
-pub(crate) fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, radio: bool) {
+enum Mark {
+    Radio(Option<RadioButtonColors>),
+    Checkbox(Option<CheckboxColors>),
+}
+
+fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, mark: Mark) {
     if !ui.is_rect_visible(response.rect) {
         return;
     }
-    let colors = Palette::of(ui);
     let id = response.id;
     let center = response.rect.center();
     let size = selection::sink_size(ui, response);
     let opacity = selection::opacity(ui, id, on);
-    focus(ui, response, colors.primary);
-    let (points, stroke, start, end) = if radio {
-        let color = if response.enabled() {
-            colors.primary
-        } else {
-            colors.disabled_primary
-        };
-        let point = |x: f32, y: f32| center + vec2(x - 28.0, y - 28.0) * (size / 56.0);
-        (
-            [point(10.9, 29.0), point(23.1, 40.8), point(44.0, 16.0)],
-            Stroke::new(size / 8.0, color.gamma_multiply(opacity)),
-            0.0,
-            selection::radio_trim(ui, id, on),
-        )
-    } else {
-        let (bg, tick) = selection::check_colors(ui, response, &colors, on);
-        ui.painter().circle_filled(center, size / 2.0, bg);
-        let t = selection::gravitation(ui, id, mixed);
-        let point =
-            |x: f32, y: f32| center + vec2(x - 11.5, (y - 11.5) * (1.0 - t)) * (size / 23.0);
-        let (start, end) = selection::check_trim(ui, id, on);
-        (
-            [
-                point(5.0, 9.4),
-                point(10.3 + 1.2 * t, 14.9),
-                point(17.9, 5.1),
-            ],
-            Stroke::new(size * 0.09, tick.gamma_multiply(opacity)),
-            start,
-            end,
-        )
+    let (points, stroke, start, end) = match mark {
+        Mark::Radio(colors) => {
+            let colors = colors.unwrap_or_else(|| RadioButtonColors::of(ui));
+            focus(ui, response, colors.selected);
+            let color = if response.enabled() {
+                colors.selected
+            } else {
+                colors.disabled_selected
+            };
+            let point = |x: f32, y: f32| center + vec2(x - 28.0, y - 28.0) * (size / 56.0);
+            (
+                [point(10.9, 29.0), point(23.1, 40.8), point(44.0, 16.0)],
+                Stroke::new(size / 8.0, color.gamma_multiply(opacity)),
+                0.0,
+                selection::radio_trim(ui, id, on),
+            )
+        }
+        Mark::Checkbox(colors) => {
+            let colors = colors.unwrap_or_else(|| CheckboxColors::of(ui));
+            focus(ui, response, colors.checked_background);
+            let (bg, tick) = selection::check_colors(ui, response, colors, on);
+            ui.painter().circle_filled(center, size / 2.0, bg);
+            let t = selection::gravitation(ui, id, mixed);
+            let point =
+                |x: f32, y: f32| center + vec2(x - 11.5, (y - 11.5) * (1.0 - t)) * (size / 23.0);
+            let (start, end) = selection::check_trim(ui, id, on);
+            (
+                [
+                    point(5.0, 9.4),
+                    point(10.3 + 1.2 * t, 14.9),
+                    point(17.9, 5.1),
+                ],
+                Stroke::new(size * 0.09, tick.gamma_multiply(opacity)),
+                start,
+                end,
+            )
+        }
     };
     if opacity > 0.0 && end > start {
         let [a, b, c] = points;
@@ -783,6 +845,7 @@ pub struct Slider<'a> {
     vertical: bool,
     reverse: bool,
     haptic_effect: SliderHapticEffect,
+    colors: Option<SliderColors>,
 }
 
 impl<'a> Slider<'a> {
@@ -798,6 +861,7 @@ impl<'a> Slider<'a> {
             vertical: false,
             reverse: false,
             haptic_effect: SliderHapticEffect::default(),
+            colors: None,
         }
     }
 
@@ -842,6 +906,12 @@ impl<'a> Slider<'a> {
     /// Set pointer feedback. Defaults to [`SliderHapticEffect::Edge`].
     pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
         self.haptic_effect = effect;
+        self
+    }
+
+    /// Override the track, thumb and key point colors on this slider.
+    pub fn colors(mut self, colors: SliderColors) -> Self {
+        self.colors = Some(colors);
         self
     }
 
@@ -1088,7 +1158,7 @@ impl Slider<'_> {
             enabled && (pressing || dragging || over_thumb),
         );
         let (fill, thumb, selected, unselected) =
-            paint_slider_track(ui, &response, rect, enabled, dragging);
+            paint_slider_track(ui, &response, rect, enabled, dragging, self.colors);
         let painter = ui.painter();
         fill_squircle(
             painter,
@@ -1125,23 +1195,18 @@ pub(crate) fn paint_slider_track(
     rect: Rect,
     enabled: bool,
     dragging: bool,
+    colors: Option<SliderColors>,
 ) -> (Color32, Color32, Color32, Color32) {
-    let colors = Palette::of(ui);
     let scheme = Colors::installed(ui);
+    let colors = colors.unwrap_or_else(|| SliderColors::for_scheme(ui, scheme.as_ref()));
     let radius = rect.size().min_elem() * 0.5;
     let (background, fill, thumb) = if enabled {
-        (
-            scheme
-                .as_ref()
-                .map_or(colors.track, |c| c.slider_background),
-            colors.primary,
-            colors.on_primary,
-        )
+        (colors.background, colors.foreground, colors.thumb)
     } else {
         (
-            colors.disabled,
-            colors.disabled_primary_slider,
-            colors.disabled_on_primary,
+            colors.disabled_background,
+            colors.disabled_foreground,
+            colors.disabled_thumb,
         )
     };
     let painter = ui.painter();
@@ -1160,13 +1225,8 @@ pub(crate) fn paint_slider_track(
     }
     let (selected, unselected) = if !enabled {
         (thumb.gamma_multiply(0.6), thumb.gamma_multiply(0.3))
-    } else if let Some(c) = scheme {
-        (c.slider_key_point_foreground, c.slider_key_point)
     } else {
-        (
-            colors.on_primary.gamma_multiply(0.48),
-            colors.foreground_variant.gamma_multiply(0.48),
-        )
+        (colors.key_point_foreground, colors.key_point)
     };
     (fill, thumb, selected, unselected)
 }
@@ -1263,10 +1323,20 @@ mod tests {
     #[test]
     fn selection_track_preserves_disabled_colors_in_both_themes() {
         for colors in [Palette::LIGHT, Palette::DARK] {
-            assert_eq!(selection_fill(&colors, false, 0.0), colors.disabled);
-            assert_eq!(selection_fill(&colors, false, 1.0), colors.disabled_primary);
-            assert_eq!(selection_fill(&colors, true, 0.0), colors.unchecked);
-            assert_eq!(selection_fill(&colors, true, 1.0), colors.checked);
+            let switch = SwitchColors::from_palette(colors);
+            assert_eq!(
+                switch.pair(false, false),
+                (colors.disabled, colors.disabled_on_secondary)
+            );
+            assert_eq!(
+                switch.pair(false, true),
+                (colors.disabled_primary, colors.disabled_on_primary)
+            );
+            assert_eq!(
+                switch.pair(true, false),
+                (colors.unchecked, colors.on_secondary)
+            );
+            assert_eq!(switch.pair(true, true), (colors.checked, colors.on_primary));
         }
     }
 

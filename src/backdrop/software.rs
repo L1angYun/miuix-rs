@@ -35,41 +35,62 @@ impl BackdropSample<'_> {
         &self,
         mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
-        let density = self.pixels_per_point;
-        let screen = self.screen_rect;
-        if !density.is_finite()
-            || density <= 0.
-            || !valid_area(screen)
-            || !valid_area(self.rect)
-            || !valid_area(self.source_rect)
-            || !valid_transform(self.to_consumer)
-        {
+        let grid = PixelGrid::new(self)?;
+        let size = grid.screen.size();
+        if size.max_elem() > grid.limit {
             return None;
         }
-        let size = (screen.size() * density).round();
-        let limit = self.ctx.input(|i| i.max_texture_side);
-        if !size.is_finite() || size.min_elem() < 1. || size.max_elem() > limit as f32 {
-            return None;
+        let bounds = self.filter_bounds(&grid, grid.surface)?;
+        let region = self.filtered(&grid, bounds, &mut texture)?;
+        if bounds == grid.screen {
+            return Some(region);
         }
+        let mut image =
+            ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
+        for (y, row) in region.pixels.chunks_exact(region.width()).enumerate() {
+            let offset = (bounds.min.y as usize + y) * image.width() + bounds.min.x as usize;
+            image.pixels[offset..offset + row.len()].copy_from_slice(row);
+        }
+        Some(image)
+    }
 
-        let screen_px = Rect::from_min_size(Pos2::ZERO, size);
-        let to_pixels = TSTransform::new(-screen.min.to_vec2() * density, density);
-        let surface = to_pixels * self.rect;
-        let input = (to_pixels * self.source_rect).intersect(screen_px);
-        if !valid_area(surface) || !input.intersect(surface).is_positive() {
-            return None;
-        }
+    pub(super) fn filter_bounds(&self, grid: &PixelGrid, visible: Rect) -> Option<Rect> {
         // One extra texel for bilinear interpolation and contour feathering.
-        let padded = surface.expand2(self.effects.padding(density) + Vec2::splat(1.));
-        let crop = padded.intersect(input);
-        let origin = crop.min.to_vec2().round();
-        let extent = crop.max.to_vec2().round() - origin;
-        if extent.min_elem() < 1. {
+        let padded = visible.expand2(self.effects.padding(self.pixels_per_point) + Vec2::splat(1.));
+        let crop = padded.intersect(grid.input);
+        let bounds = Rect::from_min_max(crop.min.round(), crop.max.round());
+        bounds.is_positive().then_some(bounds)
+    }
+
+    pub(super) fn filtered<'a>(
+        &self,
+        grid: &PixelGrid,
+        bounds: Rect,
+        texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<ColorImage> {
+        if bounds.size().max_elem() > grid.limit {
             return None;
         }
-        let to_crop = TSTransform::from_translation(-origin) * to_pixels;
+        let origin = bounds.min.to_vec2();
+        let extent = bounds.size();
         let mut region =
             ColorImage::filled([extent.x as usize, extent.y as usize], Color32::TRANSPARENT);
+        self.draw_into(&mut region, grid.local(bounds), texture)?;
+        self.effects.apply_region(
+            &mut region,
+            self.pixels_per_point,
+            grid.surface.translate(-origin),
+        );
+        Some(region)
+    }
+
+    pub(super) fn draw_into<'a>(
+        &self,
+        region: &mut ColorImage,
+        to_crop: TSTransform,
+        texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<()> {
+        let extent = vec2(region.width() as f32, region.height() as f32);
         let atlas = self.ctx.fonts(|f| f.texture_atlas());
         let bounds = Rect::from_min_size(Pos2::ZERO, extent);
         for command in self.primitives_in(Some(to_crop.inverse() * bounds)) {
@@ -89,24 +110,55 @@ impl BackdropSample<'_> {
                 continue;
             }
             if mesh.texture_id == TextureId::default() {
-                draw(&mut region, &mesh, clip, to_crop, atlas.lock().image())?;
+                draw(region, &mesh, clip, to_crop, atlas.lock().image())?;
             } else {
-                draw(&mut region, &mesh, clip, to_crop, texture(mesh.texture_id)?)?;
+                draw(region, &mesh, clip, to_crop, texture(mesh.texture_id)?)?;
             }
         }
+        Some(())
+    }
+}
 
-        self.effects
-            .apply_region(&mut region, density, surface.translate(-origin));
-        if origin == Vec2::ZERO && extent == size {
-            return Some(region);
+pub(super) struct PixelGrid {
+    pub to_pixels: TSTransform,
+    pub screen: Rect,
+    pub surface: Rect,
+    pub input: Rect,
+    pub limit: f32,
+}
+
+impl PixelGrid {
+    pub fn new(sample: &BackdropSample<'_>) -> Option<Self> {
+        let density = sample.pixels_per_point;
+        let view = sample.screen_rect;
+        if !density.is_finite()
+            || density <= 0.
+            || !valid_area(view)
+            || !valid_area(sample.rect)
+            || !valid_area(sample.source_rect)
+            || !valid_transform(sample.to_consumer)
+        {
+            return None;
         }
-        let mut image =
-            ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
-        for (y, row) in region.pixels.chunks_exact(region.width()).enumerate() {
-            let offset = (origin.y as usize + y) * image.width() + origin.x as usize;
-            image.pixels[offset..offset + row.len()].copy_from_slice(row);
+        let screen = Rect::from_min_size(Pos2::ZERO, (view.size() * density).round());
+        let to_pixels = TSTransform::new(-view.min.to_vec2() * density, density);
+        let surface = to_pixels * sample.rect;
+        let input = (to_pixels * sample.source_rect).intersect(screen);
+        if !valid_area(screen) || !valid_area(surface) || !input.intersect(surface).is_positive() {
+            return None;
         }
-        Some(image)
+        let limit = sample.ctx.input(|i| i.max_texture_side) as f32;
+        Some(Self {
+            to_pixels,
+            screen,
+            surface,
+            input,
+            limit,
+        })
+    }
+
+    pub fn local(&self, bounds: Rect) -> TSTransform {
+        TSTransform::from_translation(-bounds.min.to_vec2()) * self.to_pixels
     }
 }
 

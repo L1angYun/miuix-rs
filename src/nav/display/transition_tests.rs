@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use egui::{Align, Layout, RawInput, pos2};
+
+fn screen() -> Rect {
+    Rect::from_min_size(pos2(20., 50.), vec2(400., 600.))
+}
+
+fn entry(key: &u8) -> Option<NavTransitionSpec> {
+    match key {
+        2 => Some(NavTransition::Modal.with_swipe(NavSwipeDirection::TopToBottom)),
+        3 => Some(NavTransition::None.into()),
+        4 => Some(NavTransition::Expansion.into()),
+        _ => None,
+    }
+}
+
+fn stack(keys: &[u8]) -> NavDisplay<u8> {
+    let mut display = NavDisplay::new("route-presets");
+    display.entry_transition = Some(entry);
+    display.reconcile(keys, 0.);
+    display
+}
+
+#[test]
+fn modal_tracks_height_and_leaves_the_covered_layer_stationary_through_commit() {
+    let mut display = stack(&[0, 1, 2]);
+    assert_eq!(
+        display.dismiss_direction(),
+        Some(NavSwipeDirection::TopToBottom)
+    );
+    assert!(display.driver.begin_back(0.));
+    display.driver.predict_back(0.5);
+    let id = display.current_id().unwrap();
+    let mut nav = NavController {
+        back_stack: vec![0, 1, 2],
+    };
+    for removing in [false, true] {
+        if removing {
+            assert!(display.release(&mut nav, 0.1, true, 0.));
+        }
+        let layers: Vec<_> = display.layers().collect();
+        assert_eq!(layers.len(), 3);
+        // The bottom boundary belongs to entry 1, which still uses the slide.
+        assert_eq!((layers[0].translation, layers[0].opacity), (-0.25, 0.9));
+        assert_eq!(
+            (
+                layers[1].translation,
+                layers[1].translation_y,
+                layers[1].opacity
+            ),
+            (0., 0., 1.)
+        );
+        assert_eq!((layers[2].translation, layers[2].translation_y), (0., 0.5));
+        assert_eq!((layers[2].id, layers[2].removing), (id, removing));
+        assert_eq!(
+            layers.iter().map(|l| l.scrim).collect::<Vec<_>>(),
+            [0., 0., 0.25]
+        );
+        assert_eq!(layers[1].interactive, removing);
+    }
+    assert_eq!(
+        display.dismiss_direction(),
+        Some(NavSwipeDirection::LeftToRight)
+    );
+    // A still-exiting route keeps its policy when registrations change.
+    display.entry_transition = None;
+    display.reconcile(&nav.back_stack, 0.1);
+    assert_eq!(display.transition_for(id), Some(NavTransition::Modal));
+    assert_eq!(display.layers().count(), 3);
+}
+
+#[test]
+fn modal_layout_uses_unsnapped_height_in_both_layout_directions() {
+    let ctx = Context::default();
+    let mut display = stack(&[0, 2]);
+    assert!(display.driver.begin_back(0.));
+    display.driver.predict_back(0.125);
+    let layer = display.layers().last().unwrap();
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        for layout in [
+            Layout::left_to_right(Align::Min),
+            Layout::right_to_left(Align::Min),
+        ] {
+            let mut ui = Ui::new(
+                ctx.clone(),
+                Id::new(layout.prefer_right_to_left()),
+                UiBuilder::new().layout(layout).max_rect(screen()),
+            );
+            let viewport = screen().with_max_y(553.);
+            let delta = vec2(0., 503. / 8.);
+            layer.show(&mut ui, viewport, Color32::WHITE, |page| {
+                assert_eq!(page.max_rect(), viewport.translate(delta));
+                assert_eq!(
+                    page.clip_rect(),
+                    viewport.intersect(viewport.translate(delta))
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn pointer_direction_is_opt_in_and_uses_the_top_routes_actual_extent() {
+    let ctx = Context::default();
+    let mut display = stack(&[0, 2]);
+    let mut nav = NavController {
+        back_stack: vec![0, 2],
+    };
+    for (time, event) in [
+        (
+            0.,
+            Event::PointerButton {
+                pos: pos2(120., 100.),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ),
+        (0.1, Event::PointerMoved(pos2(120., 408.))),
+    ] {
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                events: vec![event],
+                screen_rect: Some(screen()),
+                ..Default::default()
+            },
+            |ctx| {
+                display.update(ctx, &mut nav, screen(), true);
+            },
+        );
+    }
+    assert_eq!(display.driver.phase(), NavPhase::Gesture);
+    assert_eq!(display.layers().last().unwrap().translation_y, 0.5);
+    display.swipe_enabled = false;
+    let _ = ctx.run(
+        RawInput {
+            time: Some(0.1),
+            screen_rect: Some(screen()),
+            ..Default::default()
+        },
+        |ctx| display.update(ctx, &mut nav, screen(), true),
+    );
+    assert_eq!(display.driver.phase(), NavPhase::Cancel);
+    assert_eq!(display.layers().last().unwrap().translation_y, 0.5);
+    display.swipe_enabled = true;
+    display.transition = Some(NavTransition::Modal.into());
+    display.entry_transition = None;
+    display.reconcile(&[0, 2], 0.1);
+    assert_eq!(display.dismiss_direction(), None);
+}
+
+#[test]
+fn programmatic_modal_reverses_without_changing_the_covered_page() {
+    let mut display = stack(&[0]);
+    display.reconcile(&[0, 2], 0.);
+    display.driver.advance(0.1);
+    let shift = 1. - display.driver.depth();
+    assert!(shift > 0. && shift < 1.);
+    assert_eq!(display.layers().last().unwrap().translation_y, shift);
+    display.reconcile(&[0], 0.1);
+    assert_eq!(display.layers().last().unwrap().translation_y, shift);
+    display.driver.advance(0.15);
+    let layers: Vec<_> = display.layers().collect();
+    assert_eq!((layers[0].translation, layers[0].opacity), (0., 1.));
+    assert!(layers[1].removing && layers[1].translation_y > shift);
+}
+
+#[test]
+fn none_has_identity_geometry_but_still_accepts_system_back() {
+    let mut display = stack(&[0, 3]);
+    let ctx = Context::default();
+    let mut nav = NavController {
+        back_stack: vec![0, 3],
+    };
+    assert_eq!(display.dismiss_direction(), None);
+    let _ = ctx.run(
+        RawInput {
+            events: vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| display.update(ctx, &mut nav, screen(), true),
+    );
+    assert_eq!(nav.back_stack, [0]);
+    display.driver.advance(ctx.input(|i| i.time) + 0.1);
+    assert!(display.layers().last().unwrap().removing);
+    assert!(
+        display
+            .layers()
+            .all(|l| (l.translation, l.translation_y, l.opacity) == (0., 0., 1.))
+    );
+}
+
+#[test]
+fn directional_policy_selects_pure_pop_and_keeps_gesture_branch_through_release() {
+    let mut display = NavDisplay::new("directional");
+    let spec = NavTransitionSpec::directional(
+        NavTransition::None,
+        NavTransition::MiuixDefault,
+        NavTransition::Modal,
+    );
+    assert_eq!(spec.opaque_depth(), 2);
+    display.transition = Some(spec);
+    display.reconcile(&[0], 0.);
+    display.reconcile(&[0, 1, 2], 0.);
+    let id = display.current_id().unwrap();
+    display.driver.advance(0.1);
+    assert_eq!(display.transition_for(id), Some(NavTransition::None));
+    display.driver.advance(0.6);
+    assert_eq!(display.layers().count(), 3);
+    display.reconcile(&[0], 0.6);
+    display.driver.advance(0.65);
+    assert!(display.layers().last().unwrap().translation > 0.);
+    assert_eq!(
+        display.transition_for(id),
+        Some(NavTransition::MiuixDefault)
+    );
+    // A mixed replacement that shortens the stack is still forward.
+    display.reconcile(&[0, 1, 2], 0.7);
+    display.driver.advance(2.);
+    display.reconcile(&[0, 5], 2.);
+    assert_eq!(display.transition_for(id), Some(NavTransition::None));
+    display.driver.advance(3.);
+    let id = display.current_id().unwrap();
+    for commit in [false, true] {
+        assert!(display.driver.begin_back(3.));
+        display.driver.predict_back(0.25);
+        assert_eq!(display.transition_for(id), Some(NavTransition::Modal));
+        display.driver.release_back(3., commit, 0.);
+        assert_eq!(display.transition_for(id), Some(NavTransition::Modal));
+        display.driver.advance(4.);
+    }
+}
+
+#[test]
+fn expansion_owns_both_sides_only_when_bound_to_the_right_instance() {
+    let mut display = stack(&[0, 4, 4]);
+    let top = display.current_id().unwrap();
+    assert!(display.driver.begin_back(0.));
+    display.driver.predict_back(0.5);
+    let layers: Vec<_> = display.layers().collect();
+    assert_eq!(display.transition_for(top), Some(NavTransition::Expansion));
+    for id in [Id::NULL, layers[0].id] {
+        let fallback: Vec<_> = display.layers_with_expansion(id).collect();
+        assert_eq!(
+            (fallback[0].translation, fallback[1].translation),
+            (-0.125, 0.5)
+        );
+    }
+    assert!(display.layers_with_expansion(top).all(|l| (
+        l.translation,
+        l.translation_y,
+        l.opacity
+    ) == (0., 0., 1.)));
+}

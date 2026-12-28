@@ -359,6 +359,19 @@ def outcomes(items):
 def report(directory, data, compose, rust, motion=None):
     directory.mkdir(parents=True, exist_ok=True)
     template = (HERE / "desktop.html").read_text(encoding="utf-8-sig")
+    if motion is not None:
+        inspector = (HERE / "gesture_timeline.html").read_text(encoding="utf-8-sig")
+        template = template.replace("<!--GESTURE_TIMELINE-->", inspector)
+        # Keep the strict JSON unchanged. Each standalone report carries every
+        # observation for its action and the same whole-run verdict.
+        tracks = {scene: [] for scene in SCENES}
+        for row in motion:
+            tracks[row["scene"]].append(row)
+        overall = timeline_summary(motion)
+        failures = {action: 0 for action in ACTIONS}
+        for row in overall.pop("mismatches"):
+            failures[SCENES[row["scene"]][2]] += 1
+        overall["mismatchFrames"] = sum(failures.values())
     for gesture, label in ACTIONS.items():
         items = []
         for row in data["items"]:
@@ -367,7 +380,10 @@ def report(directory, data, compose, rust, motion=None):
                 items.append(dict(row, a=embed(compose / filename), b=embed(rust / filename)))
         payload = dict(data, gesture=gesture, actionLabel=label, items=items, **outcomes(items))
         if motion is not None:
-            payload["timeline"] = timeline_summary([row for row in motion if SCENES[row["scene"]][2] == gesture])
+            scenes = [dict(scene=name, mode=mode, key=key, rows=tracks[name])
+                      for name, (mode, key, action) in SCENES.items() if action == gesture]
+            payload["timeline"] = timeline_summary([row for scene in scenes for row in scene["rows"]])
+            payload["trajectory"] = dict(overall=overall, failures=failures, scenes=scenes)
         html = template.replace("__DATA__", json.dumps(payload, allow_nan=False).replace("<", "\\u003c"))
         (directory / (gesture + ".html")).write_text(html, encoding="utf-8")
 

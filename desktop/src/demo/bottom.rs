@@ -230,7 +230,7 @@ impl Bottom {
                     .mode(self.mode)
                     .bottom_inset(self.safe);
                 if s.blur {
-                    bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
+                    bar = bar.material_texture(crate::gpu::NAV_DOCKED);
                 }
                 nav.add(destinations(bar, s.badges));
                 if let Some(slot) = slot {
@@ -263,7 +263,7 @@ impl Bottom {
                     .horizontal_alignment(align)
                     .default_window_insets_padding(false);
                 if s.blur {
-                    bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
+                    bar = bar.material_texture(crate::gpu::NAV_FLOATING);
                 }
                 nav.add(destinations(bar, s.badges));
             }

@@ -173,6 +173,104 @@ fn slider_examples_keep_disabled_labels_and_vertical_geometry_in_sync() {
 }
 
 #[test]
+fn vertical_and_preference_demos_emit_ticks_on_their_interior_steps() {
+    for vertical in [false, true] {
+        let ctx = Context::default();
+        let mut preferences = Preferences::default();
+        let mut sliders = Sliders::default();
+        let mut draw = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 4800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        if vertical {
+                            sliders.vertical_row(ui);
+                        } else {
+                            preferences.show(ui, false);
+                        }
+                    });
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let tracks = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let Shape::Path(path) = &shape.shape else {
+                    return None;
+                };
+                let rect = Rect::from_points(&path.points);
+                let track = if vertical {
+                    (rect.size() - vec2(25., 160.)).length() < 0.01
+                } else {
+                    rect.width() > 340. && (rect.height() - 28.).abs() < 0.01
+                };
+                track.then_some(rect)
+            })
+            .collect::<Vec<_>>();
+        let mut drag = |track: Rect, to: f32| {
+            let at = |fraction: f32| {
+                if vertical {
+                    let radius = 0.5 * track.width();
+                    track.center_bottom()
+                        - vec2(0., radius + fraction * (track.height() - track.width()))
+                } else {
+                    let radius = 0.5 * track.height();
+                    track.left_center()
+                        + vec2(radius + fraction * (track.width() - track.height()), 0.)
+                }
+            };
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            draw(vec![Event::PointerMoved(at(0.)), button(at(0.), true)]);
+            draw(vec![Event::PointerMoved(at(0.125))]);
+            draw(vec![Event::PointerMoved(at(to))]);
+            let ticks = miuix::take_haptic_events(&ctx);
+            assert_eq!(ticks.len(), 1, "{track:?}");
+            assert_eq!(ticks[0].kind, miuix::HapticFeedbackType::TextHandleMove);
+            draw(vec![button(at(to), false)]);
+            assert!(miuix::take_haptic_events(&ctx).is_empty());
+        };
+        if vertical {
+            for &track in &tracks[1..=3] {
+                drag(track, 0.25);
+            }
+        } else {
+            for (title, stop) in [
+                ("Steps", 0.25),
+                ("Steps with Key Points", 0.25),
+                ("Custom Key Points", 0.25),
+                ("Range with Key Points", 0.375),
+                ("Custom Range Points", 0.4),
+            ] {
+                let y = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        Shape::Text(t) if t.galley.text() == title => {
+                            Some(t.visual_bounding_rect().center().y)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                let track = tracks.iter().find(|r| r.top() > y).unwrap();
+                drag(*track, stop);
+            }
+        }
+    }
+}
+
+#[test]
 fn custom_preference_preserves_lower_keyboard_step_while_snapping_upper_pointer() {
     let ctx = Context::default();
     let mut preferences = Preferences::default();

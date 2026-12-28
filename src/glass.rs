@@ -66,12 +66,16 @@ impl<'a> Badges<'a> {
         self.0.get(index).copied().flatten()
     }
 
-    pub(crate) fn overlap(width: f32) -> Vec2 {
-        if width > 6. {
+    pub(crate) fn overlap(width: f32, density: f32) -> Vec2 {
+        use egui::emath::GuiRounding;
+
+        // Badge::size has already rounded the dot to physical pixels.
+        let delta = if width > 6.0_f32.round_to_pixels(density) {
             vec2(12., 14.)
         } else {
             Vec2::splat(6.)
-        }
+        };
+        delta.round_to_pixels(density)
     }
 
     // GlassBarItemContent uses BadgedBox without the docked bar's
@@ -399,7 +403,7 @@ fn surface(
     dark: bool,
     style: &GlassNavigationBar<'_>,
 ) {
-    if style.surface_alpha <= 0.0 {
+    if style.surface_alpha <= 0.0 || !painter.is_visible() {
         return;
     }
     let mut painter = painter.clone();
@@ -418,16 +422,23 @@ fn surface(
         );
         return;
     }
-    let contour = squircle_points_with_extension(bar, radius, extension);
-    if contour.len() < 3 {
-        return;
-    }
     let shadow = egui::epaint::Shadow {
         blur: 24,
         color: Color32::from_black_alpha(13),
         ..Default::default()
-    };
-    painter.add(shadow.as_shape(bar, radius.round() as u8));
+    }
+    .as_shape(bar, radius.round() as u8);
+    if !painter
+        .clip_rect()
+        .intersects(shadow.visual_bounding_rect())
+    {
+        return;
+    }
+    let contour = squircle_points_with_extension(bar, radius, extension);
+    if contour.len() < 3 {
+        return;
+    }
+    painter.add(shadow);
     painter.add(Shape::convex_polygon(contour, color, Stroke::NONE));
     if style.stroke_width == 0.0 {
         return;
@@ -572,11 +583,14 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
                     ..
                 } => Some((pos, TouchPhase::End, None)),
                 Event::PointerMoved(pos) => Some((pos, TouchPhase::Move, None)),
+                // A window can regain focus before the next redraw. Cancel
+                // before the desktop host's synthetic off-screen button up.
                 Event::Key {
                     key: Key::Escape,
                     pressed: true,
                     ..
-                } => Some((egui::Pos2::ZERO, TouchPhase::Cancel, None)),
+                }
+                | Event::WindowFocused(false) => Some((egui::Pos2::ZERO, TouchPhase::Cancel, None)),
                 Event::Touch {
                     device_id,
                     id,
@@ -604,6 +618,7 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
 #[derive(Clone, Copy)]
 struct Gesture {
     contact: Option<Contact>,
+    density: f32,
     previous_global: Option<egui::Pos2>,
     origin: f32,
     down: f32,
@@ -749,9 +764,13 @@ impl Motion {
         let local = layout.sign * (x - layout.edge);
         let current = index_at(local, layout.slot, layout.count);
         let target = at_slot(current, layout.slot);
+        // A release and the next down may arrive between two animation
+        // frames. The old drag's pending stretch reset belongs to it alone.
+        self.timing.stationary = None;
         self.aim(target, false, None);
         self.gesture = Some(Gesture {
             contact,
+            density: layout.density,
             previous_global: None,
             origin: layout.edge,
             down: x,
@@ -808,20 +827,23 @@ impl Motion {
 
     // egui synthesizes a click on every key-down, including OS repeats.
     // A tab owns its original key until key-up, cancellation or focus loss.
-    fn keyboard(&mut self, ui: &Ui, items: &[Response], activations: &mut Vec<(usize, usize)>) {
-        let Some(index) = items
-            .iter()
-            .position(|item| item.enabled() && item.has_focus())
-        else {
-            self.armed = [None; 2];
-            return;
-        };
+    fn keyboard(
+        &mut self,
+        ui: &Ui,
+        items: &[Response],
+        index: usize,
+        activations: &mut Vec<(usize, usize)>,
+    ) {
         self.armed = self.armed.map(|slot| slot.filter(|owner| *owner == index));
         let rtl = ui.layout().prefer_right_to_left();
         let mut focus = index;
         let mut arrow = false;
         ui.input(|input| {
             for (order, event) in input.events.iter().enumerate() {
+                if matches!(event, egui::Event::WindowFocused(false)) {
+                    self.armed = [None; 2];
+                    continue;
+                }
                 let egui::Event::Key {
                     key,
                     pressed,
@@ -1009,6 +1031,11 @@ impl GlassNavigationBar<'_> {
             // layout pass in the same frame still belongs to the same gesture.
             .filter(|motion| frame.wrapping_sub(motion.frame) <= 1)
             .unwrap_or_else(|| Motion::new(at_slot(active, slot)));
+        // Compose restarts pointerInput when the pixel insets and
+        // overhang change. A width-only resize keeps the original slots.
+        if state.gesture.is_some_and(|drag| drag.density != ppp) {
+            state.gesture = None;
+        }
         // A host can shrink to less than the two insets during a drag.
         // Finish the existing contact with the original hit geometry, but
         // offer no new targets until the row has a positive slot width.
@@ -1074,13 +1101,26 @@ impl GlassNavigationBar<'_> {
             }
             items.push(item);
         }
-        let consume_activation =
-            !cancel && slot > 0. && items.iter().any(|i| i.has_focus() && i.enabled());
+        // Read focus once for the row. Response::has_focus would acquire
+        // input and memory locks for every item, even with no focused tab.
+        let focused = if !cancel && slot > 0. {
+            ui.memory(|m| m.focused()).and_then(|id| {
+                items
+                    .iter()
+                    .position(|item| item.enabled() && item.id == id)
+            })
+        } else {
+            None
+        };
         let pending = state.focus_target.take();
         if cancel {
             state.armed = [None; 2];
-        } else if first_pass && slot > 0. {
-            state.keyboard(ui, &items, &mut activations);
+        } else if first_pass {
+            if let Some(index) = focused {
+                state.keyboard(ui, &items, index, &mut activations);
+            } else {
+                state.armed = [None; 2];
+            }
         } else if let Some(target) = pending {
             items[target].request_focus();
         }
@@ -1171,7 +1211,7 @@ impl GlassNavigationBar<'_> {
                 }
             }
         }
-        if consume_activation {
+        if focused.is_some() {
             // Remove handled keys only after merging pointer and keyboard
             // events, so their original positions still establish ordering.
             ui.input_mut(|i| {
@@ -1285,6 +1325,13 @@ impl GlassNavigationBar<'_> {
         let selected_color =
             self.selected_color
                 .unwrap_or(if dynamic { p.primary } else { p.on_background });
+        let tracked_caption = row.tracked_caption();
+        let visible = ui.is_visible();
+        let focus_ring = if !cancel && (focused.is_some() || pending.is_some()) {
+            ui.memory(|m| m.focused())
+        } else {
+            None
+        };
         for (i, (mut item, measured)) in items.into_iter().zip(row.items()).enumerate() {
             use egui::response::Flags;
             let icon_height = measured.icon_height;
@@ -1339,6 +1386,12 @@ impl GlassNavigationBar<'_> {
                     tint.gamma_multiply(*alpha.end() * strength),
                 );
             }
+            // Preserve activation, accessibility and the transition clock
+            // for clipped tabs. A badge may still extend outside its cell.
+            if !visible || (!item.rect.intersects(ui.clip_rect()) && self.badges.get(i).is_none()) {
+                response |= item;
+                continue;
+            }
             let press_alpha = 1. - 0.4 * strength;
             color = color.gamma_multiply(press_alpha);
             let painter = ui.painter_at(item.rect);
@@ -1356,13 +1409,13 @@ impl GlassNavigationBar<'_> {
             let column_width = measured.width.max(icon_height).min(width);
             let column = start + centered(width - column_width, ppp);
             let x = column + centered(column_width - measured_icon, ppp) + measured_icon * 0.5;
-            let text_h = caption
-                .as_ref()
-                .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
-            let center = if platform {
+            let center = if platform || (!tracked_caption && caption.is_some()) {
                 let top = layout::icon_top(ui, bar, icon_height, caption.as_deref());
                 pos2(x, top + icon_height / 2.)
             } else {
+                let text_h = caption
+                    .as_ref()
+                    .map_or(0., |g| label_size * 1.12 * g.rows.len() as f32);
                 pos2(x, bar.center().y - text_h / 2.)
             };
             let icon = Rect::from_center_size(center, Vec2::splat(measured_icon));
@@ -1381,12 +1434,12 @@ impl GlassNavigationBar<'_> {
                 // error color is independent of the animated icon tint.
                 Badges::paint(ui, badge, icon, self.font_scale, press_alpha, self.squircle);
             }
-            if platform && let Some(g) = caption.as_ref() {
+            if !tracked_caption && let Some(g) = caption.as_ref() {
                 let bounds = Rect::from_min_size(
                     pos2(column, center.y + icon_height * 0.5),
                     vec2(column_width, g.size().y),
                 );
-                layout::label(&painter, g, measured.offset, bounds, color);
+                layout::label(&painter, g, measured.offset, bounds, color, platform);
             } else if let Some(g) = caption {
                 let center = pos2(
                     // Snap within the same measured column as the icon.
@@ -1399,7 +1452,7 @@ impl GlassNavigationBar<'_> {
                     painter.galley(center - g.rect.center().to_vec2(), g.clone(), color);
                 }
             }
-            if item.has_focus() && !item.hovered() {
+            if focus_ring == Some(item.id) && !item.hovered() {
                 let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(slot, height - 10.));
                 painter.add(Shape::closed_line(
                     squircle_points_with_extension(

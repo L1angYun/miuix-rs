@@ -85,11 +85,15 @@ impl TitleMotion {
         if self.snap.is_none() && !(0.01..=0.99).contains(&(self.scroll / travel)) {
             return self.scroll;
         }
-        let now = ui.input(|i| i.time);
+        let (now, predicted_dt) = ui.input(|i| (i.time, i.predicted_dt));
         if now < self.idle_at {
             self.snap = None;
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(self.idle_at - now));
+            // egui subtracts one predicted frame from delayed requests.
+            // Wake at the idle deadline even inside that last frame.
+            let prediction = Duration::try_from_secs_f32(predicted_dt).unwrap_or_default();
+            ui.ctx().request_repaint_after(
+                Duration::from_secs_f64(self.idle_at - now).saturating_add(prediction),
+            );
             return self.scroll;
         }
         let (start, from) = *self.snap.get_or_insert((now, self.scroll));

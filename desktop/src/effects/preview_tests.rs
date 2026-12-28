@@ -5,6 +5,86 @@ use egui::{FontFamily, Pos2, RawInput, Shape};
 use miuix::typography::{FontWeight, set_platform_metrics};
 
 #[test]
+fn wallpaper_waits_for_visibility_and_is_released_after_the_last_consumer() {
+    let ctx = Context::default();
+    let mut preview = Effects::default();
+    let mut glass = Effects::default();
+    let mut frame = |clip_top: Option<f32>, other: bool| {
+        let mut layout = Rect::NOTHING;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 920.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let clip = ui.clip_rect();
+                        if let Some(top) = clip_top {
+                            ui.set_clip_rect(Rect::from_min_max(pos2(0., top), clip.max));
+                            preview.show(ui, "Progressive Blur");
+                            layout = ui.min_rect();
+                            ui.set_clip_rect(clip);
+                        }
+                        if other {
+                            // GlassPage paints its optional background directly.
+                            glass.background(ui, ui.max_rect().expand(5.));
+                        }
+                    });
+            },
+        );
+        let textures: Vec<_> = ctx
+            .tex_manager()
+            .read()
+            .allocated()
+            .filter_map(|(id, meta)| (meta.name == "blur_test").then_some(*id))
+            .collect();
+        (output, layout, textures)
+    };
+    let (hidden, layout, ids) = frame(Some(280.), false);
+    assert!(ids.is_empty());
+    assert!(!hidden.shapes.iter().any(|s| matches!(&s.shape,
+        Shape::Callback(cb) if cb.callback.is::<Preview>())));
+    let (first, entered, ids) = frame(Some(279.), false);
+    assert_eq!(layout, entered);
+    assert_eq!(ids.len(), 1);
+    let id = ids[0];
+    let drawn = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Mesh(mesh) if mesh.texture_id == id))
+            .count()
+    };
+    assert_eq!(drawn(&first), 1);
+    assert_eq!(
+        first
+            .textures_delta
+            .set
+            .iter()
+            .filter(|(key, _)| *key == id)
+            .count(),
+        1
+    );
+    for (clip, other, count) in [
+        (Some(310.), false, 0),
+        (Some(0.), false, 1),
+        (Some(0.), true, 2),
+        (None, true, 1),
+    ] {
+        let (out, _, ids) = frame(clip, other);
+        assert_eq!(ids, [id]);
+        assert_eq!(drawn(&out), count);
+        assert!(!out.textures_delta.set.iter().any(|(key, _)| *key == id));
+        assert!(!out.textures_delta.free.contains(&id));
+    }
+    let (gone, _, ids) = frame(None, false);
+    assert!(ids.is_empty());
+    assert!(gone.textures_delta.free.contains(&id));
+}
+
+#[test]
 fn crop_rounds_both_extents_and_centers_the_overhang_in_pixels() {
     // Check both crop axes, including half-pixel ties, fractional density,
     // a non-integer scaled extent, even overhang, and the exact-fit case.

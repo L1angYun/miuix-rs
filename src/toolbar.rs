@@ -161,7 +161,7 @@ impl Surface {
             Sense::click()
         } else if toolbar {
             // Consume taps on the background without adding an empty tab stop.
-            Sense::click() - Sense::focusable_noninteractive()
+            Sense::CLICK
         } else {
             Sense::hover()
         };
@@ -361,17 +361,25 @@ impl FloatingToolbar {
     }
 
     pub fn show_at<R>(
-        self,
+        mut self,
         ctx: &Context,
         id: impl Hash,
         anchor: Align2,
         offset: Vec2,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
-        Area::new(Id::new(("miuix_toolbar", id)))
+        // FloatingToolbar.kt places outside padding before its tap handler.
+        // Keep the reserved space out of the foreground area's hit map.
+        let padding = margin(self.outside).sum() * 0.5;
+        self.outside = Vec2::ZERO;
+        let mut out = Area::new(Id::new(("miuix_toolbar", id)))
             .order(Order::Foreground)
-            .anchor(anchor, offset)
-            .show(ctx, |ui| self.show(ui, content).inner)
+            .anchor(anchor, offset - anchor.to_sign() * padding)
+            // The anchored area's default click target would precede the actions in tab order.
+            .sense(Sense::CLICK)
+            .show(ctx, |ui| self.show(ui, content).inner);
+        out.response.rect = out.response.rect.expand2(padding);
+        out
     }
 }
 
@@ -433,6 +441,115 @@ mod tests {
     use super::*;
     use TooltipAnchorPosition::*;
     use egui::pos2;
+
+    #[test]
+    fn floating_toolbar_consumes_its_body_but_not_the_margin() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+        let ctx = Context::default();
+        let frame = |events| {
+            let mut clicked = false;
+            let mut hit = Rect::NOTHING;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 240.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        clicked |= ui
+                            .interact(ui.max_rect(), Id::new("page"), Sense::click())
+                            .clicked();
+                    });
+                let tools = FloatingToolbar::new()
+                    .outside_padding(Vec2::splat(24.))
+                    .show_at(ctx, "actions", Align2::RIGHT_BOTTOM, Vec2::ZERO, |ui| {
+                        ui.allocate_space(vec2(110., 40.));
+                    });
+                hit = tools.response.interact_rect;
+                assert_eq!(tools.response.rect, hit.expand(24.));
+            });
+            (clicked, hit)
+        };
+        frame(vec![]);
+        let (_, hit) = frame(vec![]);
+        assert_eq!(hit.right_bottom(), pos2(296., 216.));
+        for (pos, through) in [
+            (hit.center(), false),
+            (hit.right_center() + vec2(12., 0.), true),
+        ] {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            assert_eq!(frame(vec![button(false)]).0, through);
+        }
+    }
+
+    #[test]
+    fn tab_reaches_enabled_toolbar_actions_without_stopping_on_the_background() {
+        use crate::{GlassFloatingToolbar, IconButton, Symbol};
+        use egui::{Event, Key, Modifiers, RawInput};
+
+        let key = |key| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        let actions = |ui: &mut Ui| {
+            ui.add_enabled(false, IconButton::symbol(Symbol::Delete, "Delete"));
+            [Symbol::Edit, Symbol::More].map(|icon| {
+                let button = ui.add(IconButton::symbol(icon, icon.name()));
+                (button.has_focus(), button.clicked())
+            })
+        };
+        for (glass, anchored) in [(true, false), (false, false), (false, true)] {
+            let ctx = Context::default();
+            let frame = |events| {
+                let mut state = None;
+                let input = RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let bar = if anchored {
+                            FloatingToolbar::new().show_at(
+                                ctx,
+                                "tools",
+                                Align2::CENTER_CENTER,
+                                Vec2::ZERO,
+                                actions,
+                            )
+                        } else if glass {
+                            GlassFloatingToolbar::new().show(ui, actions)
+                        } else {
+                            FloatingToolbar::new().show(ui, actions)
+                        };
+                        assert!(!bar.response.clicked());
+                        state = Some(bar.inner);
+                    });
+                });
+                state.unwrap()
+            };
+            frame(vec![]); // Allow the anchored area to size itself.
+            assert_eq!(frame(key(Key::Tab)), [(true, false), (false, false)]);
+            assert_eq!(frame(key(Key::Enter)), [(true, true), (false, false)]);
+            assert_eq!(frame(key(Key::Tab)), [(false, false), (true, false)]);
+            assert_eq!(frame(key(Key::Space)), [(false, false), (true, true)]);
+        }
+    }
 
     #[test]
     fn tooltip_flips_and_clamps_in_both_directions() {

@@ -21,6 +21,7 @@
 //! ```
 
 mod layout;
+mod lifecycle;
 mod motion;
 mod recording;
 #[cfg(test)]
@@ -28,6 +29,7 @@ mod tests;
 
 pub use layout::ListPopupAlign;
 pub(crate) use layout::pivot;
+pub(crate) use lifecycle::{store_popup_state, viewport_key};
 pub(crate) use motion::{Motion, fade};
 pub(crate) use recording::{RecordedRows, fit_recording, replay_rows};
 
@@ -46,7 +48,10 @@ use egui::{
 };
 
 pub(crate) fn present(anchor: &Response) -> bool {
-    let key = Popup::default_response_id(anchor).with("miuix.list");
+    let key = viewport_key(
+        &anchor.ctx,
+        Popup::default_response_id(anchor).with("miuix.list"),
+    );
     anchor.ctx.data(|d| d.get_temp::<State>(key).is_some())
 }
 
@@ -186,29 +191,18 @@ impl<'a> ListPopup<'a> {
 
     /// Lay out variable-height rows with a viewport sized to the first eight.
     pub fn show_rows(
-        mut self,
+        self,
         count: usize,
         mut row: impl FnMut(&mut Ui, usize),
     ) -> Option<InnerResponse<()>> {
-        let id = Popup::default_response_id(self.anchor).with("list.first-eight");
-        let measured = self.anchor.ctx.data(|d| d.get_temp::<Vec2>(id));
-        if count > 8
-            && let Some(size) = measured
-        {
-            self.max_height = Some(
-                self.max_height
-                    .unwrap_or(f32::INFINITY)
-                    .min(size.y.max(50.)),
-            );
-        }
-        self.show(|ui| {
+        self.show_inner(count > 8, |ui, measured| {
             for i in 0..count {
                 row(ui, i);
                 if i == 7 && count > 8 {
                     let size = ui.min_size();
                     ui.set_max_width(size.x);
-                    if measured != Some(size) {
-                        ui.data_mut(|d| d.insert_temp(id, size));
+                    if *measured != Some(size) {
+                        *measured = Some(size);
                         ui.ctx().request_repaint();
                     }
                 }
@@ -218,11 +212,19 @@ impl<'a> ListPopup<'a> {
 
     /// Toggle on the anchor, dismiss on outside tap, Escape, back, or `ui.close()`.
     /// During the exit only the retained drawing is painted, so this returns `None`.
-    pub fn show<R>(mut self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
+    pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
+        self.show_inner(false, |ui, _| content(ui))
+    }
+
+    fn show_inner<R>(
+        mut self,
+        limit_rows: bool,
+        content: impl FnOnce(&mut Ui, &mut Option<Vec2>) -> R,
+    ) -> Option<InnerResponse<R>> {
         let ctx = &self.anchor.ctx;
         let host = self.host();
         let id = host.id;
-        let key = id.with("miuix.list");
+        let key = viewport_key(ctx, id.with("miuix.list"));
         let layer = LayerId::new(Order::Foreground, id);
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<State>(key))
@@ -267,7 +269,16 @@ impl<'a> ListPopup<'a> {
         if host.is_open(ctx) {
             host.keep_open(ctx);
             state.motion.update(now, true, self.back, animate);
-            response = self.layout(id, layer, &mut state, content);
+            let mut measured = state.first_eight.take().filter(|_| limit_rows);
+            if let Some(size) = measured {
+                self.max_height = Some(
+                    self.max_height
+                        .unwrap_or(f32::INFINITY)
+                        .min(size.y.max(50.)),
+                );
+            }
+            response = self.layout(id, layer, &mut state, |ui| content(ui, &mut measured));
+            state.first_eight = measured;
             host.consume_scroll(ctx);
         }
         let live = host.is_open(ctx);
@@ -329,7 +340,8 @@ impl<'a> ListPopup<'a> {
         if state.motion.moving() {
             ctx.request_repaint();
         }
-        ctx.data_mut(|d| d.insert_temp(key, state));
+        let scroll = state.picture.as_ref().map(|picture| picture.scroll);
+        store_popup_state(ctx, key, state, [scroll, None]);
         response
     }
 
@@ -394,6 +406,7 @@ impl<'a> ListPopup<'a> {
                     |c| c.window_dimming,
                 );
                 let scroll = ScrollArea::vertical()
+                    .id_salt(viewport_key(ctx, Id::new("miuix.list.scroll")))
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .max_height(max.y)
                     .min_scrolled_height(0.)
@@ -448,6 +461,7 @@ impl<'a> ListPopup<'a> {
 struct State {
     motion: Motion,
     picture: Option<Picture>,
+    first_eight: Option<Vec2>,
 }
 
 #[derive(Clone)]

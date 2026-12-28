@@ -17,7 +17,7 @@
 //! assert!(palette.dark);
 //! ```
 
-use super::Palette;
+use super::{Palette, Scheme};
 use egui::{Color32, Context, Id, Ui};
 pub use material_colors::dynamic_color::Variant as ThemePaletteStyle;
 use material_colors::{
@@ -197,10 +197,15 @@ impl Colors {
         })
     }
 
-    /// Whether the color roles were generated from a dynamic tonal palette.
-    /// Static palettes, including a custom `Palette`, retain fixed materials.
+    /// Whether components should use their dynamic materials. Controllers
+    /// select them by mode, standalone seed palettes by their origin.
     pub fn is_dynamic(&self) -> bool {
         self.dynamic
+    }
+
+    pub(super) fn with_mode(mut self, mode: ColorSchemeMode) -> Self {
+        self.dynamic = mode.is_dynamic();
+        self
     }
 
     pub fn from_seed(
@@ -255,24 +260,20 @@ impl Colors {
     }
 
     pub fn apply(self, ctx: &Context) -> Palette {
-        let palette = Palette::from(self);
-        palette.install(ctx);
-        ctx.data_mut(|d| d.insert_temp(Id::new("miuix.colors"), self));
-        palette
+        Scheme::new(self, None).apply(ctx)
     }
 
     /// Full role set, if the host installed one for the current appearance.
     pub fn installed(ui: &Ui) -> Option<Self> {
-        let dark = ui.visuals().dark_mode;
-        ui.data(|d| d.get_temp::<Self>(Id::new("miuix.colors")))
-            .filter(|c| c.dark == dark)
+        Scheme::of(ui).map(|s| s.colors)
     }
 
     /// Read the current role set in a renderer, after the UI pass has ended.
     /// A palette applied without its originating scheme clears this value.
     pub fn installed_in(ctx: &Context) -> Option<Self> {
         let dark = ctx.style().visuals.dark_mode;
-        ctx.data(|d| d.get_temp::<Self>(Id::new("miuix.colors")))
+        ctx.data(|d| d.get_temp::<Scheme>(Scheme::id()))
+            .map(|s| s.colors)
             .filter(|c| c.dark == dark)
     }
 
@@ -316,29 +317,45 @@ impl ThemeController {
                 .is_dark
                 .unwrap_or_else(|| ctx.system_theme() == Some(egui::Theme::Dark)),
         };
-        if matches!(self.mode, System | Light | Dark) {
-            return if dark { self.dark } else { self.light };
+        if !self.mode.is_dynamic() {
+            return (if dark { self.dark } else { self.light }).with_mode(self.mode);
         }
         let Some(seed) = self.key_color else {
             return Colors::platform_dynamic(dark);
         };
-        // The two slots keep light and dark settings previews hot without
-        // retaining a cache entry for every sampled color during a drag.
+        // Keep two seeds per appearance so a nested preview and its parent
+        // do not evict each other's HCT table every pass.
         let id = Id::new(("miuix.tonal", dark));
-        type Cache = ((Color32, ThemeColorSpec, ThemePaletteStyle), Colors);
-        let key = (seed, self.color_spec, self.palette_style);
-        if let Some((previous, colors)) = ctx.data(|d| d.get_temp::<Cache>(id))
-            && key == previous
-        {
+        type Cache = ((Color32, u16, ThemePaletteStyle), Colors);
+        let key = (
+            seed,
+            self.color_spec.effective_year(self.palette_style),
+            self.palette_style,
+        );
+        if let Some((_, colors)) = ctx.data(|d| {
+            d.get_temp::<Cache>(id)
+                .filter(|entry| entry.0 == key)
+                .or_else(|| {
+                    d.get_temp::<Cache>(id.with("previous"))
+                        .filter(|entry| entry.0 == key)
+                })
+        }) {
             return colors;
         }
         let colors = Colors::from_seed(seed, self.color_spec, self.palette_style, dark);
-        ctx.data_mut(|d| d.insert_temp(id, (key, colors)));
+        ctx.data_mut(|d| {
+            if let Some(previous) = d.get_temp::<Cache>(id) {
+                d.insert_temp(id.with("previous"), previous);
+            }
+            d.insert_temp(id, (key, colors));
+        });
         colors
     }
 
+    /// Apply at the start of a pass to follow the latest system appearance.
+    /// Use [Self::scope] for a preview inside an existing UI.
     pub fn apply(&self, ctx: &Context) -> Palette {
-        self.resolve(ctx).apply(ctx)
+        Scheme::new(self.resolve(ctx), Some(self.mode)).apply(ctx)
     }
 }
 

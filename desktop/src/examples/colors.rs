@@ -197,10 +197,15 @@ impl Colors {
                             format!("Copy {key}"),
                         )
                     });
-                    copy_requested(&hit)
+                    copy_requested(&hit).then_some(hit.id)
                 });
-                if row.inner {
+                if let Some(source) = row.inner {
                     ui.ctx().copy_text(value.clone());
+                    miuix::perform_haptic_feedback(
+                        ui.ctx(),
+                        source,
+                        miuix::HapticFeedbackType::LongPress,
+                    );
                     copied = Some(format!("Copied {value}"));
                 }
             }
@@ -313,6 +318,11 @@ mod tests {
                     }
                 });
         });
+        let holds = miuix::take_haptic_events(ctx)
+            .into_iter()
+            .filter(|event| event.kind == miuix::HapticFeedbackType::LongPress)
+            .count();
+        assert_eq!(holds, usize::from(message.is_some()));
         if let Some(message) = &message {
             assert!(output.platform_output.commands.iter().any(|command|
                 matches!(command, egui::OutputCommand::CopyText(text) if message == &format!("Copied {text}"))));

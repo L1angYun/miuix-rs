@@ -25,7 +25,11 @@ fn align_home_glass(shape: &mut egui::Shape, screen: egui::Rect, transform: TSTr
         egui::Shape::Mesh(mesh)
             if matches!(
                 mesh.texture_id,
-                crate::demo::BACKDROP | crate::gpu::NAV_BLUR | crate::gpu::NAV_GLASS
+                crate::demo::BACKDROP
+                    | crate::gpu::NAV_BLUR
+                    | crate::gpu::NAV_GLASS
+                    | crate::gpu::NAV_FLOATING
+                    | crate::gpu::NAV_DOCKED
             ) =>
         {
             for vertex in &mut std::sync::Arc::make_mut(mesh).vertices {
@@ -321,6 +325,7 @@ mod tests {
                             id: Id::new("open"),
                             index: 0,
                             translation: 0.,
+                            translation_y: 0.,
                             opacity: 1.,
                             scrim: 0.,
                             interactive: true,
@@ -390,6 +395,8 @@ mod tests {
             [
                 crate::demo::BACKDROP,
                 crate::gpu::NAV_BLUR,
+                crate::gpu::NAV_FLOATING,
+                crate::gpu::NAV_DOCKED,
                 TextureId::Managed(1),
             ]
             .map(|id| {

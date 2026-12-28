@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use crate::glass_effect::{GlassMaterial, GlassShape};
+
+fn request() -> GlassMaterialRequest {
+    GlassMaterialRequest {
+        rect: Rect::from_min_size(pos2(16.0, 4.0), vec2(32.0, 16.0)),
+        screen_rect: Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 24.0)),
+        pixels_per_point: 1.0,
+        alpha: 1.0,
+        shape: GlassShape::RECTANGLE,
+        right_to_left: false,
+        shading: true,
+        material: GlassMaterial::pured_thin_glass(false),
+        underlay: None,
+        noise_coefficient: 0.0,
+    }
+}
+
+fn neutral() -> GlassStyle {
+    let mut s = GlassStyle::default();
+    s.blend.amount = 0.0;
+    s.blend.saturation = 1.0;
+    s.blend.brightness = 0.0;
+    s.blend.darker = 0.0;
+    s.inner.alpha = 1.0;
+    s.inner.tint = Color32::WHITE;
+    s.inner.tint_strength = 1.0;
+    s.inner.color_mix = 0.0;
+    s.inner.color_pow = 1.0;
+    s.inner.bottom = 0.0;
+    s.edge.width = 18.0;
+    s.edge.thickness = 24.0;
+    s.edge.reflect_offset = 48.0;
+    s.edge.pow = 1.0;
+    s.reflect.lighten = 0.0;
+    s.reflect.strength = 0.0;
+    s.refract.ior = 1.0;
+    s.background.un_shade = 0.0;
+    s.blur.big = 0.0;
+    s
+}
+
+fn ramp() -> ColorImage {
+    let mut image = ColorImage::filled([64, 24], Color32::TRANSPARENT);
+    for y in 0..24 {
+        for x in 0..64 {
+            image[(x, y)] = Color32::from_gray((4 * x) as u8);
+        }
+    }
+    image
+}
+
+fn close(a: f32, b: f32) {
+    assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+}
+
+fn check(sample: Sample, rgb: Rgb, alpha: f32) {
+    for (a, b) in sample.rgb.into_iter().zip(rgb) {
+        close(a, b);
+    }
+    close(sample.alpha, alpha);
+}
+
+#[test]
+fn normal_integration_distinguishes_refraction_reflection_and_additive_light() {
+    // GLASS_SHADER on a linear four-byte-per-pixel horizontal ramp.
+    // At x=16 the center ray alone returns 84.971 in the refractive
+    // case. Integrating the three rays gives 84.114 instead.
+    for (ior, strength, lighten, expected) in [
+        (1.0, 0.0, 0.0, [64, 68, 72]),
+        (1.5, 0.0, 0.0, [84, 84, 82]),
+        (1.5, 0.6, 0.0, [78, 84, 82]),
+        (1.5, 0.6, 0.8, [97, 91, 82]),
+    ] {
+        let mut style = neutral();
+        style.refract.ior = ior;
+        style.reflect.strength = strength;
+        style.reflect.lighten = lighten;
+        let mut image = ramp();
+        let area = shade(&mut image, &request(), style, None).unwrap();
+        assert_eq!(area, Rect::from_min_max(pos2(13.0, 1.0), pos2(51.0, 23.0)));
+        for (i, byte) in expected.into_iter().enumerate() {
+            assert_eq!(image[(16 + i, 12)], Color32::from_gray(byte));
+        }
+        assert_eq!(image[(32, 12)], Color32::from_gray(128));
+        assert_eq!(image[(10, 12)], Color32::from_gray(40));
+    }
+}
+
+#[test]
+fn continuous_and_round_corners_keep_their_diagonal_and_resolve_rtl() {
+    let size = vec2(80.0, 32.0);
+    let shape = GlassShape::corners(12.0, 0.0, 1.0, 4.0);
+    let diagonal = Vec2::splat(12.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2));
+    let round = Silhouette::new(shape.extension(1.0), size, false, 1.0);
+    let smooth = Silhouette::new(shape, size, false, 1.0);
+    let rtl = Silhouette::new(shape, size, true, 1.0);
+    let absolute = Silhouette::new(shape.absolute(), size, true, 1.0);
+    close(round.distance(diagonal), 0.0);
+    close(smooth.distance(diagonal), 0.0);
+    let p = vec2(0.0, 12.0);
+    close(round.distance(p), 0.0);
+    assert!(smooth.distance(p) > 0.0);
+    close(rtl.distance(p), 0.0);
+    close(absolute.distance(p), smooth.distance(p));
+    close(rtl.distance(vec2(80.0, 12.0)), smooth.distance(p));
+    let capsule = Silhouette::new(GlassShape::CAPSULE, size, false, 1.0);
+    assert_eq!(capsule.gradient(vec2(40.0, 0.0)), vec2(0.0, -1.0));
+    assert_eq!(capsule.gradient(size * 0.5), Vec2::ZERO);
+}
+
+#[test]
+fn transparent_rays_retry_inside_and_bilinear_taps_use_premultiplied_channels() {
+    let mut image = ColorImage::filled([64, 24], Color32::TRANSPARENT);
+    image[(16, 12)] = Color32::from_rgba_premultiplied(80, 0, 0, 80);
+    image[(17, 12)] = Color32::from_rgba_premultiplied(0, 0, 160, 160);
+    let shader = Shader::new(&image, &request(), neutral(), None);
+    check(
+        shader.backdrop(&image, vec2(-3.5, 8.5)),
+        [1.0, 0.0, 0.0],
+        1.0,
+    );
+    check(
+        shader.backdrop(&image, vec2(1.0, 8.5)),
+        [1.0 / 3.0, 0.0, 2.0 / 3.0],
+        1.0,
+    );
+    check(shader.backdrop(&image, vec2(8.0, 8.5)), [0.0; 3], 0.0);
+    image[(18, 12)] = Color32::from_rgba_premultiplied(0, 1, 0, 1);
+    close(shader.backdrop(&image, vec2(2.5, 8.5)).alpha, 1.0 / 255.0);
+}
+
+#[test]
+fn wide_disc_uses_coverage_and_keeps_local_fallback_for_an_empty_disc() {
+    let mut image = ColorImage::filled([64, 24], Color32::TRANSPARENT);
+    let mut style = neutral();
+    style.background.saturation = 1.0;
+    style.inner.tint_strength = 0.0;
+    style.inner.color_mix = 1.0;
+    style.blur.big = 300.0;
+    let shader = Shader::new(&image, &request(), style, None);
+    assert_eq!(shader.wide_radius, vec2(32.0, 12.0));
+    image[(32, 12)] = Color32::RED;
+    assert!(shader.constant_tint(&image).is_none());
+    let fallback = shader.glass_tint(&image, vec2(16.5, 8.5));
+    let expected = shader.tint_from(Sample::opaque([1.0, 0.0, 0.0]));
+    check(fallback, expected.rgb, expected.alpha);
+    for y in 0..24 {
+        for x in 34..64 {
+            image[(x, y)] = Color32::from_rgba_premultiplied(0, 0, 80, 80);
+        }
+    }
+    let wide = shader.constant_tint(&image).unwrap();
+    let expected = shader.tint_from(Sample::opaque([0.0, 0.0, 1.0]));
+    check(wide, expected.rgb, expected.alpha);
+}
+
+#[test]
+fn partially_collapsed_disc_tracks_the_surface_point() {
+    let mut style = neutral();
+    style.background.saturation = 1.0;
+    style.inner.tint_strength = 0.0;
+    style.inner.color_mix = 1.0;
+    style.blur.big = 12.0;
+    let image = ramp();
+    let shader = Shader::new(&image, &request(), style, None);
+    assert!(shader.constant_tint(&image).is_none());
+    close(shader.collapse, 0.25);
+    // On the ramp the 25-tap average equals one lookup at the disc
+    // centroid. Its normalized x displacement is 0.01803644.
+    check(
+        shader.glass_tint(&image, vec2(4.0, 8.0)),
+        [0.6496923; 3],
+        0.5423332,
+    );
+    check(
+        shader.glass_tint(&image, vec2(28.0, 8.0)),
+        [0.7575845; 3],
+        0.6667566,
+    );
+}
+
+#[test]
+fn glass_tint_and_grade_keep_the_shader_order_and_separate_luma_weights() {
+    let mut s = neutral();
+    s.inner.tint = Color32::from_rgb(65, 143, 229);
+    s.inner.tint_strength = 1.2;
+    s.inner.color_mix = 0.67;
+    s.inner.color_white = 0.2;
+    s.inner.color_pow = 1.2;
+    s.inner.bottom = 0.2;
+    s.background.un_shade = 0.25;
+    s.background.burn = 1.3;
+    s.background.saturation = 0.7;
+    s.background.brightness = 0.08;
+    s.blend.curve_a = -0.3;
+    s.blend.curve_b = 0.7;
+    s.blend.curve_c = 0.45;
+    s.blend.curve_d = 0.12;
+    s.blend.amount = 0.57;
+    s.blend.saturation = 1.34;
+    s.blend.brightness = 0.06;
+    let shader = Shader::new(&ramp(), &request(), s, None);
+    let material = Sample {
+        rgb: [0.18, 0.42, 0.8],
+        alpha: 0.75,
+    };
+    let tint = Sample {
+        rgb: [0.3, 0.6, 0.8],
+        alpha: 0.23,
+    };
+    check(
+        shader.tint_from(material),
+        [0.1748394, 0.5256294, 0.9045763],
+        0.4194461,
+    );
+    check(
+        shader.grade(material, tint, 12.0),
+        [0.2029978, 0.4625673, 0.9025115],
+        0.7080656,
+    );
+}
+
+#[test]
+fn density_tint_and_flat_opacity_apply_once_even_to_an_empty_backdrop() {
+    let mut panel = request();
+    panel.pixels_per_point = 2.0;
+    panel.screen_rect = Rect::from_min_size(pos2(8.0, 2.0), vec2(32.0, 12.0));
+    panel.rect = Rect::from_min_size(pos2(16.0, 4.0), vec2(16.0, 8.0));
+    panel.alpha = 0.5;
+    let mut s = neutral();
+    s.background.un_shade = 1.0;
+    s.inner.alpha = 0.5;
+    let mut image = ColorImage::filled([64, 24], Color32::TRANSPARENT);
+    let tint = Some(Color32::from_rgba_premultiplied(0, 0, 128, 128));
+    let shader = Shader::new(&image, &panel, s, tint);
+    close(shader.style.inner.tint_strength, 128.0 / 255.0);
+    close(shader.style.edge.width, 12.0);
+    close(shader.style.edge.thickness, 16.0);
+    close(shader.style.edge.reflect_offset, 32.0);
+    assert_eq!(shader.origin, vec2(16.0, 4.0));
+    assert_eq!(shader.shape.size, vec2(32.0, 16.0));
+    let area = shade(&mut image, &panel, s, tint).unwrap();
+    assert_eq!(area, Rect::from_min_max(pos2(10.0, 0.0), pos2(54.0, 24.0)));
+    assert_eq!(image[(25, 10)].to_array(), [0, 0, 64, 64]);
+    assert_eq!(image[(5, 5)], Color32::TRANSPARENT);
+    panel.shading = false;
+    let before = image.pixels.clone();
+    assert!(shade(&mut image, &panel, s, None).is_none());
+    assert_eq!(image.pixels, before);
+    panel.shading = true;
+    panel.alpha = 0.0;
+    assert!(shade(&mut image, &panel, s, None).is_none());
+    assert!(image.pixels.iter().all(|c| c.a() == 0));
+}

@@ -3,33 +3,54 @@
 
 use std::collections::VecDeque;
 
+// Compose UI VelocityTracker1D: the most recent contiguous run of samples.
+const HISTORY_SIZE: usize = 20;
+const HORIZON: f64 = 0.100;
+const STOPPED_AFTER: f64 = 0.040;
+
 /// One-axis equivalent of the velocity trackers used by NavSwipeDismiss
 /// and PagerGestureUtils. Sampling is cheap. Fit only on release, when a
 /// reversal near the end must outweigh travel earlier in the gesture.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct GestureVelocity {
+    // Down alone and coalesced input need no heap allocation.
+    latest: Option<(f64, f32)>,
     samples: VecDeque<(f64, f32)>,
 }
 
 impl GestureVelocity {
     pub(crate) fn add(&mut self, time: f64, position: f32) {
-        // egui timestamps a whole input batch together. Only the final
-        // position in a batch supplies a distinct point on the time axis.
-        if self.samples.back().is_some_and(|&(t, _)| t == time) {
-            self.samples.pop_back();
+        if !time.is_finite() || !position.is_finite() {
+            return;
         }
-        while self.samples.len() >= 32 || self.samples.front().is_some_and(|&(t, _)| time - t > 0.1)
+        // Only the final position at an egui timestamp supplies a distinct
+        // point on the time axis, even for a move and lift in one batch.
+        let Some(previous) = self.latest.replace((time, position)) else {
+            return;
+        };
+        if time == previous.0 {
+            return;
+        }
+        if time < previous.0 || time > previous.0 + STOPPED_AFTER {
+            self.samples.clear();
+            return;
+        }
+        while self.samples.len() >= HISTORY_SIZE - 1
+            || self
+                .samples
+                .front()
+                .is_some_and(|&(t, _)| time > t + HORIZON)
         {
             self.samples.pop_front();
         }
-        self.samples.push_back((time, position));
+        self.samples.push_back(previous);
     }
 
     pub(crate) fn velocity(&self) -> Option<f32> {
-        let &(end, last) = self.samples.back()?;
+        let (end, last) = self.latest?;
         let &(start, first) = self.samples.front()?;
         let span = end - start;
-        if span <= 0.001 {
+        if span < 0.001 {
             return None;
         }
         let average = (last - first) / span as f32;
@@ -37,7 +58,6 @@ impl GestureVelocity {
         // With too few motion samples, retain the measured displacement
         // over the whole interval (including any short hold).
         let mut points = self.samples.iter().rev().copied().peekable();
-        points.next();
         let mut origin = end;
         while let Some((time, _)) = points.next_if(|&(_, x)| x == last) {
             origin = time;
@@ -97,6 +117,41 @@ mod tests {
         assert!((v.velocity().unwrap() - 1000.).abs() < 0.01);
         v.add(0.2, 40.);
         assert_eq!(v.velocity(), None);
+    }
+
+    #[test]
+    fn taps_stay_inline_and_a_gap_restarts_the_velocity_window() {
+        let mut v = GestureVelocity::default();
+        v.add(0., 0.);
+        v.add(0., 3.);
+        assert_eq!(v.samples.capacity(), 0);
+        v.add(0.04, 43.);
+        assert_eq!(v.velocity(), Some(1000.));
+        v.add(0.081, 43.);
+        assert_eq!(v.velocity(), None);
+        v.add(0.101, 33.);
+        assert_eq!(v.velocity(), Some(-500.));
+        v.add(0.080, 100.);
+        assert_eq!(v.velocity(), None);
+    }
+
+    #[test]
+    fn fast_displays_fit_the_latest_twenty_points_including_the_last_batch() {
+        let mut v = GestureVelocity::default();
+        for sample in 0..=30 {
+            let time = sample as f64 / 360.;
+            v.add(time, 150.);
+            v.add(
+                time,
+                if sample <= 10 {
+                    0.
+                } else {
+                    (30 - sample) as f32
+                },
+            );
+        }
+        assert_eq!(v.samples.len(), HISTORY_SIZE - 1);
+        assert!((v.velocity().unwrap() + 360.).abs() < 0.001);
     }
 
     #[test]

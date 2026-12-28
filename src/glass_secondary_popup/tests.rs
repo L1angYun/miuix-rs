@@ -22,6 +22,35 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn live_submenu_follows_the_relaid_out_row_and_freezes_the_last_valid_bounds() {
+    let ctx = Context::default();
+    let frame = |time, row, mut open| {
+        let mut state = None;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(host()),
+                ..Default::default()
+            },
+            |ctx| {
+                let popup = GlassSecondaryPopup::new("moved", row);
+                let id = popup.id.with("state");
+                let _ = popup.show(ctx, &mut open, |ui| {
+                    ui.label("Sort");
+                });
+                state = ctx.data(|d| d.get_temp::<State>(id));
+            },
+        );
+        state.unwrap().anchor.unwrap()
+    };
+    let moved = anchor().translate(vec2(10., 70.));
+    assert_eq!(frame(0., anchor(), true), anchor());
+    ctx.set_pixels_per_point(1.5);
+    assert_eq!(frame(0.8, moved, true), moved);
+    assert_eq!(frame(0.9, anchor(), false), moved);
+}
+
+#[test]
 fn start_edge_tracks_direction_and_fits_the_host() {
     let size = vec2(220., 176.);
     for (rtl, x) in [(false, 100.), (true, 60.)] {

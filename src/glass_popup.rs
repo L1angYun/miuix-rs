@@ -17,7 +17,7 @@
 
 use crate::{
     GlassSurface, Palette, VerticalScrollBar,
-    list_popup::{RecordedRows, fit_recording, replay_rows},
+    list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_state, viewport_key},
     typography::TextStyles,
 };
 use egui::{
@@ -99,9 +99,15 @@ macro_rules! menu_options {
 }
 pub(crate) use menu_options;
 
+fn reveal_key(ctx: &Context, id: Id) -> Id {
+    viewport_key(ctx, id.with("miuix.glass.reveal"))
+}
+
 #[derive(Clone)]
 struct Picture {
     area: Rect,
+    // Resting bounds in the current host, before push and reveal animations.
+    replay: Rect,
     palette: Palette,
     mask: egui::Color32,
     scroll: Id,
@@ -279,6 +285,7 @@ pub(crate) fn popup_rows<R>(
     ui.set_max_height(height);
     ui.spacing_mut().item_spacing.y = 0.;
     let mut scroll = ScrollArea::vertical()
+        .id_salt(viewport_key(ui.ctx(), Id::new("miuix.glass.scroll")))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .min_scrolled_height(0.)
         .max_height(height)
@@ -411,7 +418,7 @@ impl Picture {
         }
         let alpha = motion.back.popup_fraction(motion.alpha);
         let t = motion.back.popup_fraction(motion.progress).max(0.);
-        let rect = popup.frame(self.replay_area(popup), motion);
+        let rect = popup.frame(self.replay, motion);
         if ctx.will_discard() || (popup.dropdown && (alpha <= 0. || (motion.open && t <= 0.1))) {
             return rect;
         }
@@ -577,7 +584,7 @@ impl<'a> GlassPopup<'a> {
         let ctx = &self.anchor.ctx;
         let id = Popup::default_response_id(self.anchor);
         let layer = LayerId::new(Order::Foreground, id);
-        let memory = id.with("miuix.glass.reveal");
+        let memory = reveal_key(ctx, id);
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<Reveal>(memory))
             .unwrap_or_default();
@@ -722,6 +729,7 @@ impl<'a> GlassPopup<'a> {
                 let previous = state.picture.take().map(|p| p.rows);
                 state.picture = Some(Picture {
                     area: r.response.rect,
+                    replay: r.response.rect,
                     palette,
                     mask,
                     scroll,
@@ -782,6 +790,7 @@ impl<'a> GlassPopup<'a> {
             && let Some(picture) = &mut state.picture
         {
             picture.rows.refresh(ctx);
+            picture.replay = picture.replay_area(&self);
         }
         if let Some(picture) = &state.picture {
             state.frame = Some(picture.paint(ctx, replay_layer(ctx, layer), &self, &state));
@@ -799,7 +808,8 @@ impl<'a> GlassPopup<'a> {
         {
             ctx.request_repaint();
         }
-        ctx.data_mut(|d| d.insert_temp(memory, state));
+        let scroll = state.picture.as_ref().map(|picture| picture.scroll);
+        store_popup_state(ctx, memory, state, [scroll, None]);
         response
     }
 }

@@ -14,7 +14,7 @@ use egui::{Color32, Rect, Vec2, emath::TSTransform, lerp, vec2};
 #[cfg(test)]
 mod tests;
 
-const SOURCE_COVER_END: f32 = 0.24;
+pub(super) const SOURCE_COVER_END: f32 = 0.24;
 
 /// An opaque destination surface is required beneath the fading page.
 /// Resolve the preset against the host first, then the result against the source.

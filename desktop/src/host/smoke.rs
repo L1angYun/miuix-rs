@@ -32,26 +32,10 @@ pub(super) fn check_output(output: &egui::PlatformOutput) -> crate::Result<()> {
     Ok(())
 }
 
-/// Check native client geometry before the first popup frame is acquired.
-pub(super) fn check_popup(
-    owner: &tauri::Window,
-    popup: &tauri::Window,
-    size: [u32; 2],
-    scale: f32,
-) -> crate::Result<()> {
-    let actual: [u32; 2] = popup.inner_size()?.into();
-    let dpi = popup.scale_factor()? as f32;
-    if owner.is_visible()? || popup.is_visible()? || actual != size || dpi != scale {
-        return Err(format!(
-            "Expected hidden popup at {size:?} scale {scale}, got {actual:?} scale {dpi}"
-        )
-        .into());
-    }
-    if cfg!(windows) && popup.inner_position()? != owner.inner_position()? {
-        return Err("Hidden popup and owner have different client origins".into());
-    }
-    Ok(())
-}
+// GTK applies a queued resize in a later configure event. AppKit can
+// likewise report the old backing scale during a monitor change. Use the
+// surface retry clock, with one fixed deadline for the whole alignment.
+const ALIGN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The original menu probe still requires immediate restoration on Escape.
 fn popup(ctx: &egui::Context, open: &mut bool) {
@@ -97,6 +81,8 @@ pub(super) enum Action {
 /// observations from the original egui pass until presentation succeeds.
 pub(super) struct Probe {
     stage: Stage,
+    align_deadline: Option<Instant>,
+    close_received: bool,
     open: bool,
     started: Option<f64>,
     previous_rect: Option<egui::Rect>,
@@ -112,6 +98,8 @@ impl Probe {
     pub fn new() -> Self {
         Self {
             stage: Stage::Menu,
+            align_deadline: None,
+            close_received: false,
             open: true,
             started: None,
             previous_rect: None,
@@ -126,6 +114,50 @@ impl Probe {
 
     pub fn waiting_for_close(&self) -> bool {
         matches!(self.stage, Stage::CloseMenu | Stage::CloseDialog)
+    }
+
+    pub fn receive_close(&mut self) -> bool {
+        self.waiting_for_close() && !std::mem::replace(&mut self.close_received, true)
+    }
+
+    pub fn waiting_for_alignment(&self) -> bool {
+        self.align_deadline.is_some()
+    }
+
+    fn aligned(&mut self, now: Instant, matches: bool, asynchronous: bool) -> crate::Result<bool> {
+        if matches {
+            self.align_deadline = None;
+            return Ok(true);
+        }
+        if asynchronous && now < *self.align_deadline.get_or_insert(now + ALIGN_TIMEOUT) {
+            return Ok(false);
+        }
+        Err("Popup did not reach its owner's client geometry".into())
+    }
+
+    pub fn check_popup(
+        &mut self,
+        owner: &tauri::Window,
+        popup: &tauri::Window,
+        size: [u32; 2],
+        scale: f32,
+    ) -> crate::Result<bool> {
+        let actual: [u32; 2] = popup.inner_size()?.into();
+        let dpi = popup.scale_factor()? as f32;
+        if owner.is_visible()? || popup.is_visible()? {
+            return Err("Smoke popup or owner became visible during alignment".into());
+        }
+        if cfg!(windows) && popup.inner_position()? != owner.inner_position()? {
+            return Err("Hidden popup and owner have different client origins".into());
+        }
+        self.aligned(
+            Instant::now(),
+            actual == size && dpi == scale,
+            cfg!(any(target_os = "linux", target_os = "macos")),
+        )
+        .map_err(|err| {
+            format!("{err}: expected {size:?} scale {scale}, got {actual:?} scale {dpi}").into()
+        })
     }
 
     pub fn begin(&mut self, raw: &mut egui::RawInput) {
@@ -166,9 +198,10 @@ impl Probe {
         match self.stage {
             Stage::Menu if self.open && popup => {
                 self.stage = Stage::CloseMenu;
+                self.close_received = false;
                 Ok(Action::Close)
             }
-            Stage::CloseMenu if !self.open && !popup => {
+            Stage::CloseMenu if self.close_received && !self.open && !popup => {
                 self.stage = Stage::Enter;
                 self.open = true;
                 Ok(Action::Restored)
@@ -185,12 +218,15 @@ impl Probe {
                     && ctx.screen_rect().contains_rect(rect)
                 {
                     self.stage = Stage::CloseDialog;
+                    self.close_received = false;
                     Ok(Action::Close)
                 } else {
                     Ok(Action::Animate)
                 }
             }
-            Stage::CloseDialog if self.dismissed && !self.open && popup && !self.finished => {
+            Stage::CloseDialog
+                if self.close_received && self.dismissed && !self.open && popup && !self.finished =>
+            {
                 self.stage = Stage::Exit;
                 Ok(Action::Animate)
             }
@@ -235,12 +271,15 @@ struct Resize {
 impl Resize {
     fn new(original: [u32; 2], scale: f32, peer: Option<[u32; 2]>) -> Self {
         let [width, height] = original;
-        let min = (super::MIN_WIDTH * f64::from(scale)).ceil() as u32;
-        let width = if width > min {
-            min + (width - min) / 2
+        // GTK accepts only whole logical units, even for PhysicalSize.
+        let scale = f64::from(scale);
+        let logical = (f64::from(width) / scale).round();
+        let logical = if logical > super::MIN_WIDTH {
+            ((super::MIN_WIDTH + logical) / 2.).floor()
         } else {
-            (super::DEMO_SIZE.0 * f64::from(scale)).round() as u32
+            super::DEMO_SIZE.0
         };
+        let width = (logical * scale).round() as u32;
         Self {
             original,
             requested: [width, height],
@@ -250,7 +289,7 @@ impl Resize {
     }
 
     fn observe(&mut self, slot: usize, dialog: bool, size: [u32; 2]) {
-        if slot == MAIN && !dialog && size != self.original && !size.contains(&0) {
+        if slot == MAIN && !dialog && size == self.requested {
             self.observed = Some(size);
         }
     }
@@ -372,6 +411,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn asynchronous_geometry_waits_once_and_cannot_extend_its_deadline() {
+        let mut probe = Probe::new();
+        let start = Instant::now();
+        assert!(probe.aligned(start, false, false).is_err());
+        assert!(!probe.waiting_for_alignment());
+        assert!(!probe.aligned(start, false, true).unwrap());
+        assert!(probe.waiting_for_alignment());
+        assert!(
+            !probe
+                .aligned(start + ALIGN_TIMEOUT / 2, false, true)
+                .unwrap()
+        );
+        assert!(probe.aligned(start + ALIGN_TIMEOUT, false, true).is_err());
+        let mut probe = Probe::new();
+        assert!(!probe.aligned(start, false, true).unwrap());
+        assert!(
+            probe
+                .aligned(start + ALIGN_TIMEOUT / 2, true, true)
+                .unwrap()
+        );
+        assert!(!probe.waiting_for_alignment());
+        assert_eq!(probe.stage, Stage::Menu);
+    }
+
+    #[test]
+    fn a_physical_resize_survives_a_gtk_logical_round_trip() {
+        let resize = Resize::new([1922, 1280], 2., None);
+        let [width, height] = resize.requested;
+        let size = tauri::PhysicalSize::new(width, height);
+        assert_eq!(size.to_logical::<i32>(2.).to_physical::<u32>(2.), size);
+    }
+
+    #[test]
     fn smoke_rejects_clipboard_and_link_commands_without_executing_them() {
         let mut output = egui::PlatformOutput::default();
         check_output(&output).unwrap();
@@ -420,6 +492,7 @@ mod tests {
                 test.resized(MAIN, true, after);
                 test.resized(COLORS, false, after);
                 test.resized(MAIN, false, before);
+                test.resized(MAIN, false, [after[0] + 1, after[1]]);
                 test.resized(MAIN, false, [0, 0]);
                 assert!(test.waiting_for_resize(MAIN));
                 assert!(!test.waiting_for_resize(COLORS));
@@ -450,7 +523,11 @@ mod tests {
                 };
                 let waiting = probe.waiting_for_close();
                 if waiting {
+                    assert!(probe.receive_close());
+                    assert!(!probe.receive_close());
                     super::super::dialog::send_escape(&mut input);
+                } else {
+                    assert!(!probe.receive_close());
                 }
                 probe.begin(&mut input);
                 let before = probe.stage;

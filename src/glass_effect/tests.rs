@@ -3,6 +3,8 @@
 use super::*;
 use egui::{CentralPanel, Context, Frame, RawInput, pos2, vec2};
 
+mod software;
+
 fn bounds() -> Rect {
     Rect::from_min_size(pos2(40.0, 60.0), vec2(160.0, 64.0))
 }
@@ -147,6 +149,116 @@ fn shaded_body_uses_screen_uvs_and_composites_color_layers_in_order() {
     {
         assert!(matches!(shape, Shape::Path(path) if path.fill == color));
     }
+}
+
+#[test]
+fn tilt_shifts_the_uv_light_in_radians_without_changing_its_energy() {
+    let light = EdgeLightSource::new(0.2, 0.6, -0.4, 0.8);
+    assert_eq!(light.with_tilt(DeviceTilt::ZERO), light);
+    let tilt = DeviceTilt::new(0.5, -0.25);
+    let shifted = light.with_tilt(tilt);
+    assert!((shifted.x - 0.175).abs() < 1e-6 && (shifted.y - 0.55).abs() < 1e-6);
+    assert_eq!(
+        shifted,
+        EdgeLightSource {
+            x: shifted.x,
+            y: shifted.y,
+            ..light
+        }
+    );
+    assert_eq!(light.with_tilt_sensitivity(tilt, 0.), light);
+    let custom = light.with_tilt_sensitivity(tilt, 0.2);
+    assert!((custom.x - 0.15).abs() < 1e-6 && (custom.y - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn style_is_resolved_after_layout_and_material_radius_wins() {
+    let mut style = GlassDefaults::STYLE;
+    style.blur.small = 21.;
+    style.edge.width = 42.;
+    style.light.intensity = 3.;
+    let rim = GlassRim::from(style);
+    assert_eq!(rim.width, 42.);
+    assert_eq!(rim.intensity, 3.);
+    let material = GlassMaterial::new(
+        3.,
+        GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+    );
+    let _ = Context::default().run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let mut calls = 0;
+            for (layer, radius) in [(None, 7.), (Some(material), 3.)] {
+                GlassEffect::new()
+                    .styled_material_with(layer, |ui, panel| {
+                        calls += 1;
+                        assert_eq!(panel.style, style);
+                        assert_eq!(panel.tint, Some(Color32::BLUE));
+                        assert!(panel.request.shading);
+                        assert_eq!(
+                            panel.request.blur_radius_px(),
+                            radius * ui.pixels_per_point()
+                        );
+                        None
+                    })
+                    .style(style)
+                    .tint(Color32::BLUE)
+                    .paint(ui, bounds());
+            }
+            assert_eq!(calls, 2);
+            GlassEffect::new()
+                .styled_material_with(None, |_, _| panic!("hidden panel should not render"))
+                .alpha(0.)
+                .paint(ui, bounds());
+        });
+    });
+}
+
+#[test]
+fn software_backdrop_owns_shading_tint_and_alpha_exactly_once() {
+    let screen = Rect::from_min_size(pos2(12., 24.), vec2(96., 48.));
+    let mut output = None;
+    let mut style = GlassDefaults::STYLE;
+    style.inner.alpha = 0.5;
+    style.background.un_shade = 1.;
+    style.blur.small = 0.;
+    let out = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let source = LayerBackdrop::new(ui.id()).background(Color32::RED);
+                source.record(ui, screen, |_| {});
+                GlassEffect::new()
+                    .software_backdrop(&source, None, &mut output)
+                    .style(style)
+                    .tint(Color32::GREEN)
+                    .alpha(0.5)
+                    .noise_coefficient(0.)
+                    .paint(ui, screen.shrink(4.));
+            });
+        },
+    );
+    let id = output.unwrap().id();
+    let (_, uploaded) = out
+        .textures_delta
+        .set
+        .iter()
+        .find(|(key, _)| *key == id)
+        .unwrap();
+    let egui::ImageData::Color(image) = &uploaded.image;
+    assert_eq!(image[(48, 24)].to_array(), [0, 64, 0, 64]);
+    assert!(out.shapes.iter().any(
+        |entry| matches!(&entry.shape, Shape::Vec(parts) if matches!(parts.as_slice(),
+            [Shape::Mesh(mesh)] if mesh.texture_id == id &&
+            mesh.vertices.iter().any(|v| v.color == Color32::WHITE)))
+    ));
+    assert!(
+        !out.shapes
+            .iter()
+            .any(|entry| matches!(&entry.shape, Shape::Mesh(_)))
+    );
 }
 
 #[test]
@@ -401,7 +513,6 @@ fn measured_panel_accepts_or_declines_the_host_after_layout() {
 
 #[test]
 fn same_frame_materials_blur_a_recorded_edge_independently() {
-    use crate::backdrop::LayerBackdrop;
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 40.0));
     let _ = Context::default().run(
         RawInput {

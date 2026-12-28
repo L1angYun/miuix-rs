@@ -1,0 +1,216 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from GlassShader.kt, GlassUniforms.kt and MaterialAgsl.kt (Apache-2.0).
+
+//! The GLASS_SHADER pass on a full-resolution, already blurred and color-blended
+//! screen capture. egui clips the resulting texture and draws the separate
+//! directional rim and stroke. This pass only adds light from the reflected ray.
+
+mod color;
+mod contour;
+mod sampling;
+#[cfg(test)]
+mod tests;
+
+use super::GlassMaterialRequest;
+use crate::glass_style::{GlassDefaults, GlassStyle};
+use color::{Rgb, Sample};
+use contour::{Silhouette, edge_curve, edge_slope};
+use egui::{Color32, ColorImage, Rect, Vec2, pos2, vec2};
+
+struct Shader {
+    shape: Silhouette,
+    origin: Vec2,
+    style: GlassStyle,
+    tint: Rgb,
+    wide_radius: Vec2,
+    collapse: f32,
+    overspill: f32,
+}
+
+impl Shader {
+    fn new(
+        image: &ColorImage,
+        request: &GlassMaterialRequest,
+        mut style: GlassStyle,
+        tint: Option<Color32>,
+    ) -> Self {
+        let density = request.pixels_per_point;
+        let scale = density / GlassDefaults::SOURCE_DENSITY;
+        let shape = Silhouette::new(
+            request.shape,
+            request.rect.size(),
+            request.right_to_left,
+            density,
+        );
+        // The CPU blur has already reconstructed screen pixels. All distances
+        // and the one-pixel integration footprint use this same grid.
+        let reach = style.blur.big * scale;
+        let half = vec2(image.width() as f32, image.height() as f32) * 0.5;
+        let collapse = (reach / (shape.size.max_elem() * 0.5).max(1.0)).clamp(0.0, 1.0);
+        style.edge.width = (style.edge.width * scale).max(1.0);
+        style.edge.thickness *= scale;
+        style.edge.reflect_offset *= scale;
+        style.edge.pow = style.edge.pow.max(0.01);
+        style.inner.alpha = (style.inner.alpha * request.alpha).clamp(0.0, 1.0);
+        style.background.un_shade = style.background.un_shade.clamp(0.0, 1.0);
+        if let Some(color) = tint {
+            style.inner.tint = color;
+            style.inner.tint_strength = f32::from(color.a()) / 255.0;
+        }
+        let [r, g, b, _] = style.inner.tint.to_srgba_unmultiplied();
+        Self {
+            shape,
+            origin: (request.rect.min - request.screen_rect.min) * density,
+            style,
+            tint: [r, g, b].map(|c| f32::from(c) / 255.0),
+            wide_radius: Vec2::splat(reach).min(half),
+            collapse,
+            overspill: GlassDefaults::OVERSPILL * density,
+        }
+    }
+
+    fn material(
+        &self,
+        image: &ColorImage,
+        local: Vec2,
+        distance: f32,
+        gradient: Vec2,
+        tint: Sample,
+    ) -> Sample {
+        let edge = self.style.edge;
+        let depth = (-distance / edge.width).clamp(0.0, 1.0);
+        let shaped = edge_curve(depth, edge.pow);
+        let mut refracted = local;
+        let mut reflected = Vec2::ZERO;
+        if shaped < 1.0 {
+            let slope = edge_slope(depth, edge.pow);
+            let xy = gradient * slope;
+            let z = (1.0 + xy.length_sq()).sqrt().recip();
+            let normal = xy * z;
+            // refract() and reflect() with an incident vector of (0, 0, -1).
+            let eta = self.style.refract.ior.max(1.0).recip();
+            let bent = normal * (eta * z - (1.0 - eta * eta * (1.0 - z * z)).max(0.0).sqrt());
+            refracted += bent * (2.0 * (edge.thickness - edge.width * (1.0 - shaped)));
+            reflected = normal * (2.0 * z);
+        }
+
+        let mut material = self.backdrop(image, refracted);
+        // Reflection and its additive highlight occupy only the outer third.
+        let rim = 1.0 - edge_curve(depth / 0.33, 1.0);
+        let reflect = self.style.reflect;
+        if rim > 1e-6 && (reflect.strength > 0.0 || reflect.lighten != 0.0) {
+            let mirrored = self.backdrop(
+                image,
+                local + reflected * (edge.reflect_offset * (1.0 - shaped)),
+            );
+            material = material.mix(mirrored, (rim * reflect.strength).clamp(0.0, 1.0));
+            material.add_light(mirrored.rgb, (1.0 - shaped) * reflect.lighten);
+        }
+        self.grade(material, tint, local.y)
+    }
+
+    fn pixel(&self, image: &ColorImage, local: Vec2, constant_tint: Option<Sample>) -> Color32 {
+        let distance = self.shape.distance(local);
+        if distance >= self.overspill {
+            return Color32::TRANSPARENT;
+        }
+        let tint = constant_tint.unwrap_or_else(|| self.glass_tint(image, local));
+        // A flat interior needs neither an SDF normal nor extra ray samples.
+        let gradient = if -distance < self.style.edge.width {
+            self.shape.gradient(local)
+        } else {
+            Vec2::ZERO
+        };
+        let sample = |step: f32| {
+            self.material(
+                image,
+                local + gradient * step,
+                distance + step,
+                gradient,
+                tint,
+            )
+        };
+        let center = sample(0.0);
+        let material = if gradient == Vec2::ZERO {
+            center
+        } else {
+            // Integrate in the normal direction, preserving one shared tint
+            // across the subpixel samples. Premultiply only after integration.
+            center.mix(sample(-0.375).mix(sample(0.375), 0.5), 0.5)
+        };
+        material.output(self.style.inner.alpha)
+    }
+}
+
+/// Return the physical pixel rectangle needing a final screen-space dither.
+pub(super) fn shade(
+    image: &mut ColorImage,
+    request: &GlassMaterialRequest,
+    style: GlassStyle,
+    tint: Option<Color32>,
+) -> Option<Rect> {
+    if !request.shading
+        || !request.rect.is_positive()
+        || !request.rect.is_finite()
+        || !request.screen_rect.is_finite()
+        || !request.pixels_per_point.is_finite()
+        || request.pixels_per_point <= 0.0
+        || image.pixels.is_empty()
+        || image.width().checked_mul(image.height()) != Some(image.pixels.len())
+    {
+        return None;
+    }
+    let shader = Shader::new(image, request, style, tint);
+    if !shader.origin.is_finite() || !shader.shape.size.is_finite() || !shader.overspill.is_finite()
+    {
+        return None;
+    }
+    let lo = shader.origin - Vec2::splat(shader.overspill);
+    let hi = shader.origin + shader.shape.size + Vec2::splat(shader.overspill);
+    let x = (lo.x.floor() as usize)..(hi.x.ceil() as usize).min(image.width());
+    let y = (lo.y.floor() as usize)..(hi.y.ceil() as usize).min(image.height());
+    if x.is_empty() || y.is_empty() {
+        return None;
+    }
+    let area = Rect::from_min_max(
+        pos2(x.start as f32, y.start as f32),
+        pos2(x.end as f32, y.end as f32),
+    );
+    let width = image.width();
+    let local = |x: usize, y: usize| vec2(x as f32 + 0.5, y as f32 + 0.5) - shader.origin;
+    let alpha = shader.style.inner.alpha;
+    let unshaded = 1.0 - shader.style.background.un_shade <= 1e-6;
+    if unshaded || alpha <= 0.0 || !alpha.is_finite() {
+        let flat = Sample::opaque(shader.tint).output(alpha);
+        for row in y {
+            let slice = &mut image.pixels[row * width + x.start..row * width + x.end];
+            if flat.a() == 0 {
+                slice.fill(Color32::TRANSPARENT);
+            } else {
+                for (col, pixel) in x.clone().zip(slice) {
+                    *pixel = if shader.shape.distance(local(col, row)) >= shader.overspill {
+                        Color32::TRANSPARENT
+                    } else {
+                        flat
+                    };
+                }
+            }
+        }
+        return (flat.a() != 0).then_some(area);
+    }
+
+    // Rays may cross the entire source. Leave it untouched while computing
+    // only the visible output patch, with no full-screen copy or retained cache.
+    let constant_tint = shader.constant_tint(image);
+    let mut patch = Vec::with_capacity(x.len() * y.len());
+    for row in y.clone() {
+        for col in x.clone() {
+            patch.push(shader.pixel(image, local(col, row), constant_tint));
+        }
+    }
+    for (row, pixels) in y.zip(patch.chunks_exact(x.len())) {
+        image.pixels[row * width + x.start..row * width + x.end].copy_from_slice(pixels);
+    }
+    Some(area)
+}

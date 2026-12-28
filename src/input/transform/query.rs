@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Both search surfaces expose only committed text to their result lists.
 
-use super::{Buffer, Mark, Rules, filter, preview_with_mode, remember_offset};
+use super::{Buffer, Mark, Rules, editor_event, filter, preview_with_mode, remember_offset};
 use egui::{Context, Event, FontId, Id, Key, Margin, Modifiers, Response, TextEdit, Ui};
 
 /// The same ID may be reused by an unrelated query after a dismissal.
@@ -94,12 +94,13 @@ pub(crate) fn edit_query(
         .return_key(None);
     let out = configure(editor).show(ui);
     let mut submitted = false;
-    if let Some(mut batch) = batch {
+    if let Some(batch) = batch {
         submitted = batch.submit;
-        // A subsequent search can request focus later in this same frame.
-        // Never replay the previous editor's candidate in the new one.
-        batch.original.retain(|e| !matches!(e, Event::Ime(_)));
         ui.input_mut(|input| input.events = batch.original);
+    } else if enabled && out.response.changed() {
+        // Leave navigation-only keys available to suggestion lists. A
+        // committed edit can itself open and focus another search this pass.
+        ui.input_mut(|input| input.events.retain(|e| !editor_event(e)));
     }
     if let Some(preview) = preview {
         TextEdit::store_state(ui.ctx(), id, preview.state);

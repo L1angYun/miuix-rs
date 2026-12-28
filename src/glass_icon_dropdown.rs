@@ -23,6 +23,7 @@ use crate::{
     Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassIcon, GlassIconButton,
     GlassPopupAnchor, GlassSecondaryPopup, GlassSurface, GlassTransformPopup,
     glass_popup::{MenuOptions, dropdown_row, row_width},
+    list_popup::{store_popup_state, viewport_key},
     typography::TextStyles,
 };
 use egui::{
@@ -49,8 +50,8 @@ struct Row<'a> {
     kind: Kind,
 }
 
-// Freeze only the source bounds. Item flags, callbacks
-// and the child list are resolved again on every frame.
+// Keep the original bounds in recording coordinates. Refit once from these
+// bounds each frame, so repeated density or host changes cannot accumulate.
 #[derive(Clone, Copy)]
 struct Cascade {
     parent: Index,
@@ -298,20 +299,21 @@ impl<'a> GlassIconDropdownMenu<'a> {
         if !Popup::is_id_open(ctx, id) {
             return false;
         }
-        let returned = ctx.data_mut(|data| {
-            let Some(child) = data
-                .remove_temp::<Option<Cascade>>(id.with(SUBMENU))
-                .flatten()
-            else {
-                return false;
-            };
-            data.insert_temp(id.with("restore"), child.parent);
-            true
-        });
-        if returned {
-            ctx.request_discard("Return focus to the parent menu");
-        }
-        returned
+        let path = viewport_key(ctx, id.with(SUBMENU));
+        let Some(child) = ctx
+            .data_mut(|data| data.remove_temp::<Option<Cascade>>(path))
+            .flatten()
+        else {
+            return false;
+        };
+        store_popup_state(
+            ctx,
+            viewport_key(ctx, id.with("restore")),
+            child.parent,
+            [None; 2],
+        );
+        ctx.request_discard("Return focus to the parent menu");
+        true
     }
 
     /// Use an already drawn icon button. Call every frame to finish dismissal.
@@ -323,7 +325,8 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let mut response = trigger.clone();
         let ctx = &trigger.ctx;
         let id = Popup::default_response_id(trigger);
-        let path_id = id.with(SUBMENU);
+        let path_id = viewport_key(ctx, id.with(SUBMENU));
+        let restore_id = viewport_key(ctx, id.with("restore"));
         let was_open = Popup::is_id_open(ctx, id);
         let enabled = trigger.enabled() && self.entries.iter().any(|e| !e.items.is_empty());
         let mut options = std::mem::take(&mut self.options);
@@ -334,7 +337,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
             .data_mut(|data| data.remove_temp::<Option<Cascade>>(path_id))
             .flatten()
             .filter(|s| options.open.unwrap_or(was_open) && self.has_children(s.parent));
-        let restore = ctx.data_mut(|data| data.remove_temp::<Index>(id.with("restore")));
+        let restore = ctx.data_mut(|data| data.remove_temp::<Index>(restore_id));
         let rtl = self.rtl.unwrap_or(false);
         let controlled = options.open.is_some();
         let styles = options.text_styles;
@@ -392,7 +395,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
         if child_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, back_key)) {
             child_open = false;
         }
-        let (visibility, turn) = GlassTransformPopup::secondary_visuals(trigger);
+        let (visibility, turn, source) = GlassTransformPopup::secondary_visuals(trigger, source);
         let child = GlassSecondaryPopup::new(path_id, source)
             .window_bounds(host)
             .primary(id, crate::glass_popup::origin(trigger), visibility)
@@ -439,7 +442,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let selected = activated.is_some() || child_activated;
         if let Some(state) = cascade {
             if child_open {
-                ctx.data_mut(|d| d.insert_temp(path_id, Some(state)));
+                store_popup_state(ctx, path_id, Some(state), [None; 2]);
             } else {
                 if selected && collapse {
                     if let Some(request) = child_request {
@@ -450,7 +453,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
                     }
                 }
                 if Popup::is_id_open(ctx, id) {
-                    ctx.data_mut(|d| d.insert_temp(id.with("restore"), state.parent));
+                    store_popup_state(ctx, restore_id, state.parent, [None; 2]);
                 }
                 ctx.request_discard("Restore primary menu after closing its submenu");
                 ctx.request_repaint();
@@ -462,7 +465,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
                 parent: row.index,
                 source,
             };
-            ctx.data_mut(|d| d.insert_temp(path_id, Some(state)));
+            store_popup_state(ctx, path_id, Some(state), [None; 2]);
             ctx.request_discard("Expand the submenu from the activated row");
             ctx.request_repaint();
         }
@@ -686,11 +689,12 @@ mod tests {
         let items = [DropdownItem::new("Refresh"), DropdownItem::new("Sort")];
         let sort = [DropdownItem::new("Date"), DropdownItem::new("Title")];
         let groups = [DropdownEntry::new(&items), DropdownEntry::new(&sort)];
+        let width = std::cell::Cell::new(480.);
         let frame = |events, open| {
             let mut id = Id::NULL;
             let _ = ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 640.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width.get(), 640.))),
                     events,
                     ..Default::default()
                 },
@@ -714,7 +718,11 @@ mod tests {
         frame(vec![], true);
         frame(vec![], false);
         let id = frame(vec![], false);
-        let panel = ctx.read_response(id).unwrap().rect;
+        // After Context::run, egui swaps this_pass and prev_pass. A
+        // read_response here prefers the older hit map, which on the first
+        // zoom frame still has the previous screen size scaled by the zoom.
+        let rendered = |id| ctx.viewport(|vp| vp.prev_pass.widgets.get(id).unwrap().rect);
+        let panel = rendered(id);
         let pos = panel.center_top() + vec2(0., 8. + 44. + 22.);
         for pressed in [true, false] {
             frame(
@@ -738,6 +746,21 @@ mod tests {
         assert_eq!(child.parent, (0, 1));
         assert!(child.source.contains(pos));
         assert_eq!(child.source.width(), panel.width());
+        // The parent stays frozen. A narrower host refits its recording.
+        // The child starts at the refitted row and never rescales old results.
+        let child_id = Id::new(("miuix.glass.secondary", id.with(SUBMENU)));
+        for (size, density) in [(164., 1.5), (188., 1.25), (480., 1.)] {
+            width.set(size);
+            ctx.set_pixels_per_point(density);
+            frame(vec![], false);
+            frame(vec![], false);
+            assert_eq!(ctx.screen_rect().width(), size);
+            let fitted = ((size - 24.) / panel.width()).min(1.);
+            let row_top = panel.top() + (child.source.top() - panel.top()) * fitted;
+            let top = rendered(child_id).top();
+            assert!((top - row_top).abs() * density <= 1., "{top} vs {row_top}");
+            assert_eq!(active().unwrap().source, child.source);
+        }
         frame(
             vec![Event::Key {
                 key: Key::Escape,
@@ -749,6 +772,73 @@ mod tests {
             false,
         );
         assert!(active().is_none());
+    }
+
+    #[test]
+    fn same_anchor_in_another_viewport_cannot_consume_a_path_or_its_return_focus() {
+        use egui::{CentralPanel, Context, RawInput, Sense, ViewportId, pos2};
+        let ctx = Context::default();
+        let child = ViewportId::from_hash_of("child");
+        let input = |viewport_id| {
+            let mut raw = RawInput {
+                viewport_id,
+                ..Default::default()
+            };
+            raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+            raw
+        };
+        let mut id = Id::NULL;
+        let _ = ctx.run(input(ViewportId::ROOT), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let source = Rect::from_min_size(pos2(20., 20.), vec2(180., 48.));
+                let trigger = ui.interact(source, Id::new("same"), Sense::click());
+                id = Popup::default_response_id(&trigger);
+                let state = Cascade {
+                    parent: (1, 2),
+                    source,
+                };
+                store_popup_state(ctx, id.with(SUBMENU), Some(state), [None; 2]);
+            });
+        });
+        let _ = ctx.run(input(child), |ctx| {
+            if ctx.current_pass_index() != 0 {
+                return;
+            }
+            CentralPanel::default().show(ctx, |ui| {
+                let source = Rect::from_min_size(pos2(20., 20.), vec2(180., 48.));
+                let trigger = ui.interact(source, Id::new("same"), Sense::click());
+                assert_eq!(Popup::default_response_id(&trigger), id);
+                Popup::open_id(ctx, id);
+                assert!(!GlassIconDropdownMenu::back(&trigger));
+                let state = Cascade {
+                    parent: (0, 1),
+                    source,
+                };
+                store_popup_state(
+                    ctx,
+                    viewport_key(ctx, id.with(SUBMENU)),
+                    Some(state),
+                    [None; 2],
+                );
+                assert!(GlassIconDropdownMenu::back(&trigger));
+            });
+        });
+        let restore = id.with("restore");
+        ctx.data(|data| {
+            let root = data
+                .get_temp::<Option<Cascade>>(id.with(SUBMENU))
+                .flatten()
+                .unwrap();
+            assert_eq!(root.parent, (1, 2));
+            assert!(data.get_temp::<Index>(restore).is_none());
+            assert_eq!(data.get_temp::<Index>(restore.with(child)), Some((0, 1)));
+        });
+        // Root owner unmounts, while the child viewport is unregistered.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        ctx.data(|data| {
+            assert!(data.get_temp::<Option<Cascade>>(id.with(SUBMENU)).is_none());
+            assert!(data.get_temp::<Index>(restore.with(child)).is_none());
+        });
     }
 
     #[test]

@@ -279,3 +279,88 @@ fn glass_clips_each_consumer_without_leaking_the_screen_or_stale_padding() -> cr
     }
     Ok(())
 }
+
+#[test]
+fn ordinary_consumer_keeps_the_four_to_one_sampling_phase() {
+    // The remaining screen clips the lower 72px halo to 37px.
+    let screen = [720., 1563.];
+    let mut p = Params::default();
+    p[2] = 25. * RADIUS_TO_SIGMA * 1.75;
+    p[3] = 7.;
+    p[4..8].copy_from_slice(&[85. / 720., 1435. / 1563., 636. / 720., 1526. / 1563.]);
+    navigation_bounds(&mut p, screen);
+    let (origin, size) = recording_bounds(&p, screen);
+    assert_eq!(origin, [13., 1363.]);
+    assert_eq!(size, [695, 200]);
+    let plan = Plan::new(p[2], size);
+    let mut clips = Vec::new();
+    glass_demand(&mut clips, &plan.steps, &p, screen, origin);
+    assert_eq!(
+        clips,
+        [
+            [36, 36, 276, 48],
+            [9, 9, 69, 12],
+            [9, 9, 69, 12],
+            [9, 9, 69, 12]
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn ordinary_bar_colors_are_composited_once_before_the_final_dither() -> crate::gpu::Result<()> {
+    use super::super::{DOCKED_NAV, FLOATING_NAV};
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(283., 215.));
+    let bar = Rect::from_min_max(pos2(42., 57.), pos2(237., 149.));
+    let uv =
+        egui::emath::RectTransform::from_to(screen, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)))
+            .transform_rect(bar);
+    for dark in [false, true] {
+        let mut colors = miuix::Colors::fixed(dark);
+        colors.surface_container = Color32::from_rgb(36, 65, 251);
+        colors.surface = Color32::from_rgb(120, 45, 0);
+        colors.apply(&ctx);
+        for (id, tint, opacity) in [
+            (FLOATING_NAV, colors.surface_container, 0.6_f32),
+            (DOCKED_NAV, colors.surface, 0.8_f32),
+            (NAV, Color32::WHITE, 0.0_f32),
+        ] {
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    p.rect_filled(screen, 0., Color32::from_gray(100));
+                    p.image(id, bar, uv, Color32::WHITE);
+                },
+            );
+            let image = gpu.readback([283, 215], &ctx, out)?;
+            let expected = tint
+                .to_array()
+                .map(|c| (100. + opacity * (c as f32 - 100.)).round() as u8);
+            let mut varied = false;
+            for y in 92..111 {
+                for x in 110..165 {
+                    let start = (y * 283 + x) * 4;
+                    let rgb = &image[start..start + 3];
+                    assert_eq!(image[start + 3], 255);
+                    // Dither adds at most 0.0045 per channel to the quantized
+                    // color. The unmodified NAV marker serves plain app bars.
+                    for i in 0..3 {
+                        assert!(
+                            rgb[i].abs_diff(expected[i]) <= u8::from(id != NAV),
+                            "{id:?} {rgb:?} vs {expected:?} at {x},{y}"
+                        );
+                    }
+                    varied |= rgb != &expected[..3];
+                }
+            }
+            assert_eq!(varied, id != NAV);
+        }
+    }
+    Ok(())
+}

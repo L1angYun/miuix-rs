@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Apache-2.0 Tooltip.kt and ListPopupDefaults in ListPopup.kt.
 
-use crate::easing::fast_out_slow_in;
+use crate::{easing::fast_out_slow_in, list_popup::store_popup_state};
 use egui::{
-    Context, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Rect, Response, Ui, Vec2,
+    Context, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Rect, Response, TouchPhase,
+    Ui, Vec2,
 };
 use std::{hash::Hash, time::Duration};
 
@@ -13,9 +14,10 @@ use std::{hash::Hash, time::Duration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooltipState(Id);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 enum Command {
     Show(Option<Duration>),
+    #[default]
     Dismiss,
 }
 
@@ -35,7 +37,7 @@ impl TooltipState {
 
     fn send(self, ctx: &Context, command: Command) {
         let key = self.key(ctx).with("request");
-        ctx.data_mut(|d| d.insert_temp(key, command));
+        store_popup_state(ctx, key, command, [None; 2]);
         ctx.request_repaint();
     }
 
@@ -73,7 +75,7 @@ struct Owner {
     id: Id,
     input: bool,
     acquired: u64,
-    frame: u64,
+    pass: u64,
 }
 
 fn group(ctx: &Context) -> Id {
@@ -82,39 +84,41 @@ fn group(ctx: &Context) -> Id {
 
 fn owner(ctx: &Context) -> Option<Owner> {
     let key = group(ctx);
-    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
     ctx.data(|d| d.get_temp::<Owner>(key))
-        .filter(|o| frame.saturating_sub(o.frame) <= 1)
+        .filter(|o| pass.wrapping_sub(o.pass) <= 1)
 }
 
 fn claim(ctx: &Context, id: Id, input: bool) -> bool {
-    let frame = ctx.cumulative_frame_nr();
-    if let Some(previous) = owner(ctx)
-        && previous.id != id
-    {
+    let pass = ctx.cumulative_pass_nr();
+    let key = group(ctx);
+    if let Some(previous) = ctx.data(|d| d.get_temp::<Owner>(key)) {
         // User input has priority over programmatic requests. Resolve
         // simultaneous equal requests in layout order.
-        if (previous.input && !input) || (previous.acquired == frame && previous.input == input) {
+        if pass.wrapping_sub(previous.pass) <= 1
+            && ((previous.input && !input)
+                || (previous.id != id && previous.acquired == pass && previous.input == input))
+        {
             return false;
         }
-        // The outgoing anchor may already have drawn in this pass.
-        let layer = LayerId::new(Order::Tooltip, previous.id);
-        ctx.graphics_mut(|g| *g.entry(layer) = Default::default());
-        ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
-        ctx.data_mut(|d| {
-            let old = d.get_temp_mut_or_default::<Runtime>(previous.id);
-            old.motion = Motion::default();
-            old.deadline = None;
-        });
+        if previous.id != id {
+            // The outgoing anchor may already have drawn in this pass.
+            let layer = LayerId::new(Order::Tooltip, previous.id);
+            ctx.graphics_mut(|g| *g.entry(layer) = Default::default());
+            ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+            if let Some(mut old) = ctx.data(|d| d.get_temp::<Runtime>(previous.id)) {
+                old.retire(ctx);
+                ctx.data_mut(|d| d.insert_temp(previous.id, old));
+            }
+        }
     }
-    let key = group(ctx);
     ctx.data_mut(|d| {
         d.insert_temp(
             key,
             Owner {
                 id,
-                frame,
-                acquired: frame,
+                pass,
+                acquired: pass,
                 input,
             },
         )
@@ -146,6 +150,9 @@ impl Motion {
         let goal = f32::from(self.open);
         let dt = (now - self.sample).clamp(0., 1.) as f32;
         self.sample = now;
+        if !self.running() {
+            return;
+        }
         if !animate {
             self.alpha = goal;
             self.scale = goal;
@@ -187,22 +194,24 @@ impl Motion {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Runtime {
-    frame: u64,
+    pass: u64,
     hover: bool,
     focus: bool,
     popup_focus: bool,
+    touch_started: Option<f64>,
     controlled: Option<bool>,
     deadline: Option<f64>,
     motion: Motion,
     pub bounds: Option<Rect>,
     pub size: Vec2,
+    pub scroll: Option<Id>,
 }
 
 impl Runtime {
     pub fn load(ctx: &Context, id: Id) -> Self {
-        let frame = ctx.cumulative_frame_nr();
+        let pass = ctx.cumulative_pass_nr();
         ctx.data(|d| d.get_temp::<Self>(id))
-            .filter(|s| frame.saturating_sub(s.frame) <= 1)
+            .filter(|s| pass.wrapping_sub(s.pass) <= 1)
             .unwrap_or_default()
     }
 
@@ -242,29 +251,94 @@ impl Runtime {
         ui.ctx().request_repaint();
     }
 
-    pub fn save(self, ctx: &Context, id: Id) {
+    fn retire(&mut self, ctx: &Context) {
+        self.motion = Motion::default();
+        self.deadline = None;
+        self.bounds = None;
+        self.popup_focus = false;
+        if let Some(scroll) = self.scroll.take() {
+            ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(scroll));
+        }
+    }
+
+    pub fn save(mut self, ctx: &Context, id: Id) {
         let key = group(ctx);
         let mut active = owner(ctx).filter(|o| o.id == id);
         if self.motion.running() {
             ctx.request_repaint();
         }
         if !self.open() && !self.motion.running() {
-            ctx.set_transform_layer(
-                LayerId::new(Order::Tooltip, id),
-                egui::emath::TSTransform::IDENTITY,
-            );
+            self.retire(ctx);
             if active.take().is_some() {
+                ctx.set_transform_layer(
+                    LayerId::new(Order::Tooltip, id),
+                    egui::emath::TSTransform::IDENTITY,
+                );
                 ctx.data_mut(|d| d.remove::<Owner>(key));
             }
-        }
-        ctx.data_mut(|d| {
-            if let Some(mut o) = active {
-                o.frame = self.frame;
-                o.input &= self.open();
-                d.insert_temp(key, o);
+            if !self.hover
+                && !self.focus
+                && self.controlled != Some(true)
+                && self.touch_started.is_none()
+            {
+                ctx.data_mut(|d| d.remove::<Runtime>(id));
+                return;
             }
-            d.insert_temp(id, self);
+        }
+        if let Some(mut o) = active {
+            o.pass = self.pass;
+            o.input &= self.open();
+            ctx.data_mut(|d| d.insert_temp(key, o));
+        }
+        // A page can unmount without ever calling the exit path.
+        store_popup_state(ctx, id, self, [self.scroll, None]);
+    }
+
+    // egui only delivers long_touched to a widget with click sense. A
+    // TooltipBox may also wrap an image or label. Observe the touch without
+    // adding a click target that would steal short taps from its parent.
+    fn long_touch(&mut self, ctx: &Context, anchor: &Response, now: f64) -> bool {
+        if anchor.sense.senses_click() {
+            self.touch_started = None;
+            return anchor.long_touched();
+        }
+        if self.touch_started.is_none() && !anchor.contains_pointer() {
+            return false;
+        }
+        let timing = ctx.options(|o| o.input_options);
+        let (started, cancelled) = ctx.input(|i| {
+            let started = i.pointer.primary_pressed()
+                && anchor.contains_pointer()
+                && i.events.iter().any(|e| {
+                    matches!(e, Event::Touch { phase: TouchPhase::Start, .. })
+                });
+            let cancelled = !i.any_touches()
+                || !i.pointer.primary_down()
+                || i.pointer.press_origin().is_none_or(|pos| {
+                    !anchor.rect.contains(pos)
+                        || i.pointer.interact_pos().is_none_or(|p| !anchor.rect.contains(p))
+                        || i.events.iter().any(|e| {
+                            matches!(e, Event::PointerMoved(p) if p.distance(pos) > timing.max_click_dist)
+                        })
+                });
+            (started, cancelled)
         });
+        if cancelled {
+            self.touch_started = None;
+        } else if started {
+            self.touch_started = Some(now);
+        }
+        if let Some(start) = self.touch_started {
+            let remaining = timing.max_click_duration - (now - start);
+            if remaining <= 0. {
+                self.touch_started = None;
+                return true;
+            }
+            if let Ok(wait) = Duration::try_from_secs_f64(remaining) {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        false
     }
 
     pub fn update<const RICH: bool>(
@@ -276,20 +350,23 @@ impl Runtime {
         available: bool,
     ) -> bool {
         let ctx = ui.ctx();
-        let (now, focused, touch, press) = ctx.input(|i| {
+        let (now, focused, touch, pointer_present, press) = ctx.input(|i| {
             (
                 i.time,
                 i.focused,
                 i.any_touches() || i.events.iter().any(|e| matches!(e, Event::Touch { .. })),
+                i.pointer.hover_pos().is_some(),
                 i.pointer
                     .any_pressed()
                     .then(|| i.pointer.interact_pos())
                     .flatten(),
             )
         });
-        self.frame = ctx.cumulative_frame_nr();
+        self.pass = ctx.cumulative_pass_nr();
         let enabled = options.enabled && anchor.enabled() && ui.is_enabled();
-        let hover = enabled && anchor.hovered() && !touch;
+        // egui hit-tests against interact_pos, which survives PointerGone
+        // until the next pass for releases. Hover ends in the exit pass.
+        let hover = enabled && pointer_present && !touch && anchor.hovered();
         let focus = enabled && anchor.has_focus() && !touch;
         let entered = (hover && !self.hover) || (focus && !self.focus);
         let left = (self.hover && !hover) || (self.focus && !focus && !hover);
@@ -297,31 +374,43 @@ impl Runtime {
         self.focus = focus;
         let controlled = options.visible == Some(true) && self.controlled != Some(true);
         self.controlled = options.visible;
-        let command = ctx.data_mut(|d| {
-            let request = id.with("request");
-            let c = d.get_temp::<Command>(request);
-            d.remove::<Command>(request);
-            c
-        });
+        let command = ctx.data_mut(|d| d.remove_temp::<Command>(id.with("request")));
         if !available || !focused || !anchor.enabled() || !ui.is_enabled() {
-            self.motion = Motion::default();
-            self.deadline = None;
+            self.hover = false;
+            self.focus = false;
+            self.controlled = None;
+            self.touch_started = None;
+            self.retire(ctx);
             return false;
         }
 
         let animate = ui.style().animation_time > 0.;
-        self.motion.advance(now, animate);
         let owns = owner(ctx).is_some_and(|o| o.id == id);
         if !owns {
-            self.motion = Motion::default();
+            self.retire(ctx);
             self.motion.sample = now;
+        } else if let Some(deadline) = self.deadline.filter(|deadline| *deadline <= now) {
+            // A sleeping or suspended host can miss the scheduled wake.
+            // Integrate both sides of the timeout before retargeting.
+            self.motion.advance(deadline, animate);
+            self.motion.target(false, deadline);
             self.deadline = None;
+            if press.is_none() {
+                self.restore_focus(anchor);
+            }
         }
+        self.motion.advance(now, animate);
         let keyboard = enabled
             && options.visible.is_none()
             && focus
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1));
-        let by_input = enabled && options.visible.is_none() && (entered || anchor.long_touched());
+        let long_touch = if touch && enabled && options.visible.is_none() {
+            self.long_touch(ctx, anchor, now)
+        } else {
+            self.touch_started = None;
+            false
+        };
+        let by_input = enabled && options.visible.is_none() && (entered || long_touch);
         let explicit = match command {
             Some(Command::Show(duration)) => Some(duration),
             _ if keyboard => Some(None),
@@ -331,6 +420,7 @@ impl Runtime {
         if !dismiss && (controlled || by_input || explicit.is_some()) && claim(ctx, id, by_input) {
             self.motion.target(true, now);
             self.deadline = explicit
+                .filter(|_| !by_input)
                 .and_then(|duration| {
                     duration
                         .or_else(|| (!options.persistent).then_some(Duration::from_millis(1500)))
@@ -359,7 +449,7 @@ impl Runtime {
                     && explicit.is_none()
                     && owner(ctx).is_some_and(|o| o.input))
             {
-                if back && !outside {
+                if (back || dismiss) && !outside {
                     self.restore_focus(anchor);
                 }
                 self.close(ui);
@@ -370,7 +460,9 @@ impl Runtime {
         {
             ctx.request_repaint_after(remaining);
         }
-        self.motion.advance(now, animate);
+        if !animate {
+            self.motion.advance(now, false);
+        }
         self.open() || self.motion.running()
     }
 }

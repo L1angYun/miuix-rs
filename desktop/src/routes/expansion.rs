@@ -37,23 +37,22 @@ pub(super) fn section(ui: &mut Ui, squircle: bool) -> Option<NavTransitionSource
         let mut selected = Frame::NONE
             .inner_margin(Margin::symmetric(12, 0))
             .show(ui, |ui| {
-                let (response, source) = NavTransitionSource::capture(ui, ROUNDED, color, |ui| {
+                let mut activated = false;
+                let (_, source) = NavTransitionSource::capture_on_click(ui, ROUNDED, color, |ui| {
                     let background = ui.painter().add(Shape::Noop);
                     let response = ui.add(
                         ArrowPreference::new("Push another Navigation page")
                             .summary("Component expansion"),
                     );
+                    let outline = ROUNDED.outline(response.rect, squircle);
+                    activated = clicked(ui, &response, &outline);
                     ui.painter().set(
                         background,
-                        Shape::convex_polygon(
-                            ROUNDED.outline(response.rect, squircle),
-                            color,
-                            Stroke::NONE,
-                        ),
+                        Shape::convex_polygon(outline, color, Stroke::NONE),
                     );
                     response
                 });
-                clicked(ui, &response, &ROUNDED.outline(response.rect, squircle)).then_some(source)
+                source.filter(|_| activated)
             })
             .inner;
         ui.add_space(12.);
@@ -66,19 +65,20 @@ pub(super) fn section(ui: &mut Ui, squircle: bool) -> Option<NavTransitionSource
                 let rect = Rect::from_min_size(row.min + vec2(x, 0.), Vec2::splat(side));
                 let outline = shape.outline(rect, squircle);
                 let concave = matches!(shape, NavSourceShape::Polygon(_));
-                let (response, source) = NavTransitionSource::capture(ui, shape, color, |ui| {
-                    let id = ui.id().with(("expansion", key));
-                    let response = ui.interact(rect, id, Sense::click());
-                    response.widget_info(|| {
-                        WidgetInfo::labeled(WidgetType::Button, response.enabled(), "Title")
+                let (response, source) =
+                    NavTransitionSource::capture_on_click(ui, shape, color, |ui| {
+                        let id = ui.id().with(("expansion", key));
+                        let response = ui.interact(rect, id, Sense::click());
+                        response.widget_info(|| {
+                            WidgetInfo::labeled(WidgetType::Button, response.enabled(), "Title")
+                        });
+                        if ui.is_rect_visible(rect) {
+                            paint_card(ui, &response, &outline, concave);
+                        }
+                        response
                     });
-                    if ui.is_rect_visible(rect) {
-                        paint_card(ui, &response, &outline, concave);
-                    }
-                    response
-                });
                 if clicked(ui, &response, &outline) {
-                    selected = Some(source);
+                    selected = source;
                 }
             }
         }

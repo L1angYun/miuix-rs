@@ -335,16 +335,69 @@ class GesturesTest(unittest.TestCase):
         self.assertEqual((stats["verticalMatches"], stats["verticalFrames"]), (122, 123))
         self.assertEqual((stats["maxAbsDeltaPixels"], stats["maxAbsDeltaVerticalPixels"]), (180, 1))
         self.assertEqual([row["frame"] for row in stats["mismatches"]], [11, 12, 65])
+        self.assertNotIn("trajectory", report)
         for action, wrong in [("click", [11, 12]), ("scroll", [65]), ("drag", []), ("hold", [])]:
             page = (html / (action + ".html")).read_text(encoding="utf-8")
             payload = json.loads(re.search(r"const payload\s*=\s*([^\n]+);", page)[1])
             self.assertEqual([row["frame"] for row in payload["timeline"]["mismatches"]], wrong)
+            track = payload["trajectory"]
+            self.assertEqual(track["failures"], {"click": 2, "hold": 0, "drag": 0, "scroll": 1})
+            self.assertEqual(track["overall"]["mismatchFrames"], 3)
+            self.assertEqual(track["overall"]["frames"], 500)
+            self.assertNotIn("mismatches", track["overall"])
+            self.assertEqual(len(track["scenes"]), 1)
+            frames = track["scenes"][0]["rows"]
+            self.assertEqual(g.timeline_summary(frames), payload["timeline"])
+            self.assertEqual([r["frame"] for r in frames], list(range(3, max(g.STAGES[action].values())+1)))
+            self.assertEqual([r for r in frames if r["frame"] in wrong], payload["timeline"]["mismatches"])
+            self.assertFalse(set(wrong).intersection(item["frame"] for item in payload["items"]))
+            for control in ("inspect", "stateRows", "ktLine", "rsLine", "problem", "nearShot"):
+                self.assertEqual(page.count(f'id="{control}"'), 1)
+            self.assertNotIn("<!--GESTURE_TIMELINE-->", page)
+            self.assertNotIn("<script src=", page)
             early = next(row for row in payload["items"] if row["stage"] == "early")
             if action == "scroll":
                 self.assertEqual((early["expectedVerticalPixels"], early["verticalPixels"]), (100, 100))
                 self.assertEqual(early["deltaVerticalPixels"], 0)
+                self.assertEqual(next(r for r in frames if r["frame"] == 65)["deltaVerticalPixels"], 1)
             else:
                 self.assertNotIn("verticalPixels", early)
+
+    def test_track_splits_all_frames_across_actions_and_scenes_without_changing_strict_data(self):
+        # The full 24-scene schedule, independent of the large original PNGs.
+        frames, items = [], []
+        for prefix, (mode, key, action) in g.SCENES.items():
+            for i in range(3, max(g.STAGES[action].values()) + 1):
+                row = dict(scene=prefix, frame=i, expected="Home", page="Home",
+                           expectedPixels=0, pixels=0, deltaPixels=0)
+                if action == "scroll":
+                    y = int(i == 5 and mode == "dark" and key == "-glass")
+                    row.update(expectedVerticalPixels=0, verticalPixels=y, deltaVerticalPixels=y)
+                frames.append(row)
+            for stage in g.STAGES[action]:
+                items.append(dict(name=prefix+"-"+stage, gesture=action, mode=mode, key=key,
+                                  match=True, positionMatch=True, deltaPixels=0))
+        data = dict(items=items, timeline=g.timeline_summary(frames))
+        before = json.dumps(data, sort_keys=True)
+        folder = self.root / "reports"
+        with patch.object(g, "embed", return_value="fixture"):
+            g.report(folder, data, self.compose, self.rust, frames)
+        self.assertEqual(json.dumps(data, sort_keys=True), before)
+        recovered = {}
+        for action in g.ACTIONS:
+            page = (folder / (action + ".html")).read_text(encoding="utf-8")
+            payload = json.loads(re.search(r"const payload\s*=\s*([^\n]+);", page)[1])
+            track = payload["trajectory"]
+            self.assertEqual(track["overall"]["frames"], 3000)
+            self.assertEqual(track["overall"]["verticalMatches"], 737)
+            self.assertEqual(len(track["scenes"]), 6)
+            for scene in track["scenes"]:
+                self.assertEqual(g.SCENES[scene["scene"]], (scene["mode"], scene["key"], action))
+                for row in scene["rows"]:
+                    key = (scene["scene"], row["frame"])
+                    self.assertNotIn(key, recovered)
+                    recovered[key] = row
+        self.assertEqual(recovered, {(r["scene"], r["frame"]): r for r in frames})
 
     def test_clock_check_and_missing_extra_or_misaligned_samples_fail_closed(self):
         self.setup_capture()
@@ -391,6 +444,8 @@ class GesturesTest(unittest.TestCase):
             page = (html / (action + ".html")).read_text(encoding="utf-8")
             payload = json.loads(re.search(r"const payload\s*=\s*([^\n]+);", page)[1])
             self.assertEqual((payload["gesture"], payload["actionLabel"]), (action, label))
+            self.assertNotIn("trajectory", payload)
+            self.assertNotIn('id="track"', page)
             items = payload["items"]
             self.assertEqual(payload["mismatches"], [name] if action == "hold" else [])
             self.assertEqual(payload["summary"]["pairs"], len(items))

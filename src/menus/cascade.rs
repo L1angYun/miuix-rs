@@ -7,8 +7,11 @@ use super::{
     host::Host, morph::Morph, popup_activation, request_window, rows::*,
 };
 use crate::{
-    Colors,
-    list_popup::{Motion, RecordedRows, fit_recording, paint_thumb, replay_rows},
+    Colors, ListPopupAlign,
+    list_popup::{
+        Motion, RecordedRows, fit_recording, paint_thumb, replay_rows, store_popup_state,
+        viewport_key,
+    },
     nav::{NavFilter, NavSourceShape},
 };
 use egui::{
@@ -19,6 +22,56 @@ use egui::{
 
 type Index = (usize, usize);
 type Activation = (usize, usize, Option<usize>);
+type Surface<'a> = dyn Fn(&egui::Painter, Rect, &[egui::Pos2]) + 'a;
+
+enum Visibility<'a> {
+    Automatic,
+    Bound(&'a mut bool),
+    Controlled(bool),
+}
+
+mod popup;
+
+/// A two-level popup attached to an existing widget. Keep calling
+/// [Self::show] during dismissal so the exit animation and its callback finish.
+///
+/// ```
+/// use miuix::{DropdownEntry, DropdownItem, OverlayCascadingListPopup};
+/// fn sort_menu(ui: &mut egui::Ui, open: &mut bool, sort: &mut usize) {
+///     let anchor = ui.button("Actions");
+///     let choices = [DropdownItem::new("Name"), DropdownItem::new("Date")];
+///     let items = [DropdownItem::new("Sort by").children(&choices)];
+///     let entries = [DropdownEntry::new(&items)];
+///     let result = OverlayCascadingListPopup::new(&anchor, &entries).open(open).show(ui);
+///     if let Some((0, 0, Some(index))) = result.activated {
+///         *sort = index;
+///     }
+/// }
+/// ```
+#[must_use = "Call show every frame"]
+pub struct CascadingListPopup<'a> {
+    response: Response,
+    items: Options<'a>,
+    visibility: Visibility<'a>,
+    window: bool,
+    root_scaffold: bool,
+    bounds: Rect,
+    align: ListPopupAlign,
+    rtl: Option<bool>,
+    margin: Option<Vec2>,
+    dim: bool,
+    min_width: f32,
+    max_height: f32,
+    collapse: bool,
+    back: f32,
+    surface: Option<Box<Surface<'a>>>,
+    item_click: Option<Box<dyn FnOnce(Activation) + 'a>>,
+    dismiss: Option<Box<dyn FnOnce() + 'a>>,
+    finished: Option<Box<dyn FnOnce() + 'a>>,
+}
+
+/// The default overlay host for [CascadingListPopup].
+pub type OverlayCascadingListPopup<'a> = CascadingListPopup<'a>;
 
 /// Supply the host's offscreen compositor to clip text and backgrounds together.
 pub fn set_popup_filter(ctx: &Context, filter: NavFilter) {
@@ -34,7 +87,7 @@ struct State {
     open: Option<Index>,
     displayed: Option<Index>,
     focus_pending: bool,
-    anchor: Option<Rect>,
+    back_requested: bool,
     back_on_child: Option<bool>,
     primary: Option<Panel>,
     child: Option<Panel>,
@@ -49,6 +102,13 @@ struct Panel {
     radius: [f32; 4],
     fill: Color32,
     rows: RecordedRows,
+}
+
+#[derive(Clone, Copy)]
+struct PanelMotion {
+    progress: f32,
+    alpha: f32,
+    fit: TSTransform,
 }
 
 impl Panel {
@@ -79,12 +139,16 @@ impl Panel {
     fn paint(
         &self,
         painter: &egui::Painter,
-        progress: f32,
-        alpha: f32,
+        motion: PanelMotion,
         scale: f32,
         primary_mask: Option<Color32>,
-        fit: TSTransform,
+        surface: Option<&Surface<'_>>,
     ) {
+        let PanelMotion {
+            progress,
+            alpha,
+            fit,
+        } = motion;
         if progress <= 0. || alpha <= 0. {
             return;
         }
@@ -100,7 +164,7 @@ impl Panel {
         if path.len() < 3 {
             return;
         }
-        if primary_mask.is_some() {
+        if primary_mask.is_some() && surface.is_none() {
             let px = |v: f32| (v * transform.scaling).round() as u8;
             painter.add(
                 egui::epaint::Shadow {
@@ -118,11 +182,15 @@ impl Panel {
         if filter.is_none() {
             painter.set_opacity(alpha);
         }
-        painter.add(Shape::convex_polygon(
-            path.clone(),
-            self.fill,
-            egui::Stroke::NONE,
-        ));
+        if let Some(surface) = surface {
+            surface(&painter, rect, &path);
+        } else {
+            painter.add(Shape::convex_polygon(
+                path.clone(),
+                self.fill,
+                egui::Stroke::NONE,
+            ));
+        }
         // The child morph keeps moving after dismiss. Translate its recorded
         // rows during replay so the frozen text and clips stay unchanged.
         let shift = TSTransform::from_translation(self.rect.min - self.rows.host.min);
@@ -168,7 +236,7 @@ fn panel<R>(
     }
     panel.spacing_mut().item_spacing = Vec2::ZERO;
     let scroll = ScrollArea::vertical()
-        .id_salt(id)
+        .id_salt(viewport_key(root.ctx(), id))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .scroll_source(if active {
             egui::scroll_area::ScrollSource::ALL
@@ -235,7 +303,8 @@ impl State {
         let id = Popup::default_response_id(anchor);
         let fill = Colors::of(ui).surface_container;
         let (t, arrow) = self.morph.values();
-        let width = menu_width(ui, rows).min(placement.constraints().max.x);
+        let constraints = placement.constraints();
+        let width = menu_width(ui, rows).clamp(constraints.min.x, constraints.max.x);
         let layout = placement.primary(vec2(width, primary_height(ui, rows, width)));
         let rect = layout.rect;
         let mut activated = None;
@@ -276,7 +345,6 @@ impl State {
                 if self.displayed != Some(index) {
                     self.release_child(ui.ctx());
                 }
-                self.anchor = ui.ctx().read_response(id.with(index)).map(|r| r.rect);
                 self.open = Some(index);
                 self.displayed = Some(index);
                 ui.ctx().request_repaint();
@@ -290,7 +358,9 @@ impl State {
             && let Some(i) = rows
                 .iter()
                 .position(|r| r.index == pos && !r.item.children.is_empty())
-            && let Some(anchor) = self.anchor
+            // The primary row can move after a density, font or host change.
+            // Read this layout's row even when the primary panel is disabled.
+            && let Some(anchor) = ui.ctx().read_response(id.with(pos)).map(|r| r.rect)
         {
             let row = rows[i];
             let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
@@ -368,26 +438,48 @@ impl State {
 }
 
 pub(super) fn present(anchor: &Response) -> bool {
-    let key = Popup::default_response_id(anchor).with("cascade");
+    let key = viewport_key(
+        &anchor.ctx,
+        Popup::default_response_id(anchor).with("cascade"),
+    );
     anchor.ctx.data(|d| d.get_temp::<State>(key).is_some())
 }
 
 pub(super) fn show(
     ui: &Ui,
-    mut response: Response,
+    response: Response,
     items: Options<'_>,
     collapse: bool,
     max_height: f32,
     host: Host,
     back: f32,
 ) -> CascadingDropdownResponse {
+    let popup = CascadingListPopup::from_options(response, items)
+        .collapse_on_selection(collapse)
+        .max_height(max_height)
+        .back_progress(back);
+    run(ui, popup, host)
+}
+
+fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownResponse {
+    let mut response = popup.response;
+    let items = popup.items;
+    let collapse = popup.collapse;
+    let back = popup.back;
+    let controlled = matches!(popup.visibility, Visibility::Controlled(_));
+    let requested = match &popup.visibility {
+        Visibility::Automatic => None,
+        Visibility::Bound(open) => Some(**open),
+        Visibility::Controlled(open) => Some(*open),
+    };
     let ctx = ui.ctx();
     let id = host.id;
     let layer = LayerId::new(Order::Foreground, id);
-    let state_key = id.with("cascade");
+    let state_key = viewport_key(ctx, id.with("cascade"));
     let stored = ctx.data_mut(|d| d.remove_temp::<State>(state_key));
     let was_open = host.is_open(ctx);
-    if stored.is_none() && !was_open && !response.clicked() {
+    let clicked = !controlled && response.clicked();
+    if stored.is_none() && !was_open && !clicked && requested != Some(true) {
         return CascadingDropdownResponse {
             response,
             expanded: false,
@@ -396,12 +488,20 @@ pub(super) fn show(
         };
     }
     let mut state = stored.unwrap_or_default();
-    let rows = items.rows();
+    let allowed = response.enabled() && host.bounds.is_positive();
+    let external_close = requested == Some(false) && !clicked;
+    let opening = !was_open && (clicked || (requested == Some(true) && !state.motion.open));
+    let rows = if allowed && !external_close && (opening || was_open) {
+        items.rows()
+    } else {
+        Vec::new()
+    };
     let rows = rows.as_slice();
-    let rtl = super::menu_rtl(ui);
+    let rtl = popup.rtl.unwrap_or_else(|| super::menu_rtl(ui));
     let now = ctx.input(|i| i.time);
     let animate = ctx.style().animation_time > 0.;
     let mut activated = None;
+    let mut dismiss_requested = false;
     let child_back = if back > 0. {
         *state.back_on_child.get_or_insert(state.open.is_some())
     } else {
@@ -409,15 +509,13 @@ pub(super) fn show(
         false
     };
     let morph_back = if child_back { back } else { 0. };
-    if !response.enabled()
-        || rows.is_empty()
-        || !host.bounds.is_positive()
-        || (was_open && response.clicked())
-    {
+    let back_requested = std::mem::take(&mut state.back_requested);
+    if rows.is_empty() || (was_open && clicked) {
+        dismiss_requested = was_open && clicked && !rows.is_empty();
         if was_open || state.motion.open {
             host.close(ctx);
         }
-    } else if response.clicked() {
+    } else if opening {
         Popup::open_id(ctx, id);
         state.focus_pending = true;
     } else if was_open {
@@ -425,7 +523,8 @@ pub(super) fn show(
         let reverse = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
         let dismiss = host.takes_back(ctx)
             && ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Escape)
+                back_requested
+                    || i.consume_key(Modifiers::NONE, Key::Escape)
                     || i.consume_key(Modifiers::NONE, Key::BrowserBack)
                     || (has_child && i.consume_key(Modifiers::NONE, reverse))
             });
@@ -441,9 +540,9 @@ pub(super) fn show(
             if has_child {
                 state.collapse(ctx, id);
             } else {
-                host.close(ctx);
+                dismiss_requested = true;
             }
-        } else if collapse {
+        } else if collapse && !controlled {
             // Release the live hit targets on this pass, before registering
             // the fading picture. The next tap must reach the underlying UI.
             if let Some(parent) = state.open {
@@ -462,20 +561,21 @@ pub(super) fn show(
                 activated =
                     popup_activation(ui, id, leaves).map(|row| (row.index.0, row.index.1, None));
             }
-            if activated.is_some() {
-                host.close(ctx);
-            }
+            dismiss_requested = activated.is_some();
         }
-    } else if state.motion.open {
-        host.close(ctx);
+        if dismiss_requested && !controlled {
+            host.close(ctx);
+        }
     }
 
     let mut expanded = host.is_open(ctx);
-    if state.displayed.is_some_and(|key| {
-        !rows
-            .iter()
-            .any(|r| r.index == key && r.item.enabled && !r.item.children.is_empty())
-    }) {
+    if expanded
+        && state.displayed.is_some_and(|key| {
+            !rows
+                .iter()
+                .any(|r| r.index == key && r.item.enabled && !r.item.children.is_empty())
+        })
+    {
         state.displayed = None;
         state.open = None;
         state.release_child(ctx);
@@ -488,19 +588,23 @@ pub(super) fn show(
         .morph
         .update(now, state.open.is_some(), morph_back, animate);
     if state.open.is_none() && state.morph.collapsed() {
-        state.anchor = None;
         state.displayed = None;
         state.release_child(ctx);
     }
     let screen = host.bounds;
     if expanded {
         host.keep_open(ctx);
-        let placement = MenuPlacement::from_response(&response)
+        let mut placement = MenuPlacement::from_response(&response)
             .bounds(screen)
+            .align(popup.align)
+            .min_width(popup.min_width)
             .cascading(true)
-            .max_height(max_height)
+            .max_height(popup.max_height)
             .rtl(rtl)
             .constrain_height_to_viewport(host.window);
+        if let Some(margin) = popup.margin {
+            placement = placement.margin(margin);
+        }
         let before = state.open;
         let selected = Area::new(id)
             .order(Order::Foreground)
@@ -528,8 +632,14 @@ pub(super) fn show(
         if let Some(choice) = selected {
             activated = Some(choice);
             if collapse {
-                expanded = false;
-                host.close(ctx);
+                dismiss_requested = true;
+                if controlled {
+                    state.collapse(ctx, id);
+                } else {
+                    state.open = None;
+                    expanded = false;
+                    host.close(ctx);
+                }
             }
         }
     }
@@ -547,8 +657,30 @@ pub(super) fn show(
             frame.bottom_radius,
         ];
     }
+    if let Visibility::Bound(open) = popup.visibility {
+        *open = expanded;
+    }
+    if let Some(choice) = activated
+        && let Some(click) = popup.item_click
+    {
+        click(choice);
+    }
+    if dismiss_requested && let Some(dismiss) = popup.dismiss {
+        dismiss();
+        if controlled {
+            ctx.request_repaint();
+        }
+    }
     if !expanded && state.motion.open {
-        response.request_focus();
+        if allowed && response.sense.is_focusable() && !Popup::is_any_open(ctx) {
+            response.request_focus();
+        } else if let Some(focused) = ctx.memory(|m| m.focused())
+            && ctx
+                .read_response(focused)
+                .is_some_and(|r| r.layer_id == layer)
+        {
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
     }
     let entering_back = if child_back { 0. } else { back };
     state.motion.update(now, expanded, entering_back, animate);
@@ -561,38 +693,45 @@ pub(super) fn show(
         let (progress, alpha, dim) = state.motion.values();
         let (fraction, _) = state.morph.values();
         let painter = ctx.layer_painter(layer).with_clip_rect(screen);
-        painter.rect_filled(screen, 0., colors.window_dimming.gamma_multiply(dim));
+        if popup.dim {
+            painter.rect_filled(screen, 0., colors.window_dimming.gamma_multiply(dim));
+        }
         let fit = if expanded {
             TSTransform::IDENTITY
         } else {
             state.prepare_exit(ctx, screen)
         };
+        let motion = PanelMotion {
+            progress,
+            alpha,
+            fit,
+        };
+        let surface = popup.surface.as_deref();
         if let Some(panel) = &state.primary {
             let mask = if submenu.is_some() {
                 colors.window_dimming.gamma_multiply(0.5 * fraction)
             } else {
                 Color32::TRANSPARENT
             };
-            panel.paint(
-                &painter,
-                progress,
-                alpha,
-                1. - 0.05 * fraction,
-                Some(mask),
-                fit,
-            );
+            panel.paint(&painter, motion, 1. - 0.05 * fraction, Some(mask), surface);
         }
         if let Some(panel) = &state.child {
-            panel.paint(&painter, progress, alpha, 1., None, fit);
+            panel.paint(&painter, motion, 1., None, surface);
         }
         if state.motion.moving() || state.morph.moving() {
             ctx.request_repaint();
         }
-        ctx.data_mut(|d| d.insert_temp(state_key, state));
+        let scrolls = [state.primary_scroll, state.child_scroll];
+        store_popup_state(ctx, state_key, state, scrolls);
     } else {
         state.release_child(ctx);
         if let Some(id) = state.primary_scroll {
             ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+        }
+        if state.primary.is_some()
+            && let Some(finished) = popup.finished
+        {
+            finished();
         }
     }
     if activated.is_some() {

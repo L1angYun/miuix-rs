@@ -22,8 +22,16 @@ SCENES = {
     "about": ["--page=6"],
     "icons": ["--page=1", "--scroll"],
     "text": ["--page=3", "--scroll"],
+    "ordinary": ["--bar=original", "--scroll"],
     "docked": ["--bar=docked", "--scroll"],
 }
+
+# Rust Duration::MAX.as_nanos() is wider than a u64. Preserve every bit when
+# distinguishing a real, possibly long timer from the absence of a request.
+NO_REPAINT_NS = (1 << 64) * 1_000_000_000 - 1
+SCENE_FIELDS = ("scene_requests", "scene_resumes", "scene_prefix_jobs", "scene_reused_jobs")
+FILTERS = ("shared", "screen", "fixed", "progressive")
+FILTER_FIELDS = tuple(f"{path}_{unit}" for path in FILTERS for unit in ("draws", "pixels"))
 
 
 def stats(values):
@@ -31,6 +39,60 @@ def stats(values):
     samples = sorted(values)
     return {"median": median(samples) / 1e6,
             "p95": samples[math.ceil(.95 * len(samples)) - 1] / 1e6}
+
+
+def repaint_groups(rows):
+    """Group forced frames by egui's *next* request. UI time is per ctx.run."""
+    groups = {"immediate": [], "delayed": [], "sleeping": []}
+    for row in rows:
+        delay = row["repaint_ns"]
+        if not 0 <= delay <= NO_REPAINT_NS:
+            raise ValueError(f"Invalid repaint delay in frame {row['frame']}")
+        kind = "sleeping" if delay == NO_REPAINT_NS else "delayed" if delay else "immediate"
+        groups[kind].append(row["ui_ns"])
+    return {kind: {"frames": len(times), "ui_ms": stats(times) if times else None}
+            for kind, times in groups.items()}
+
+
+def blur_work(rows, compare):
+    """Measure live attachment peaks and cumulative scissor work by renderer."""
+    fields = {"blur_texture_pixels", *FILTER_FIELDS}
+    replay = {"replay_" + k for k in fields}
+    present = (fields | replay).intersection(rows[0])
+    if not present:
+        return None  # Older CSV, before the counters were added.
+    if present != (fields | replay if compare else fields):
+        raise ValueError("Incomplete or incompatible blur work columns")
+    # Counters for reuse arrived after the per-filter columns. Keep both
+    # older formats readable, but never compare a partial set of counters.
+    scene = set(SCENE_FIELDS)
+    replay_scene = {"replay_" + k for k in scene}
+    found = (scene | replay_scene).intersection(rows[0])
+    if found and found != (scene | replay_scene if compare else scene):
+        raise ValueError("Incomplete or incompatible scene counters")
+    sums = FILTER_FIELDS + (SCENE_FIELDS if found else ())
+    result = {}
+    renderers = (("full", 1), ("clipped", 0)) if compare else (("primary", 0),)
+    for name, full in renderers:
+        totals = dict.fromkeys(sums, 0)
+        peak = 0
+        for row in rows:
+            prefix = "" if row["full_first"] == full else "replay_"
+            live = row[prefix + "blur_texture_pixels"]
+            peak = max(peak, live)
+            if found and (row[prefix + "scene_reused_jobs"] > row[prefix + "scene_prefix_jobs"]
+                          or row[prefix + "scene_resumes"] > row[prefix + "scene_requests"]):
+                raise ValueError("Reused more work than requested")
+            for key in sums:
+                totals[key] += row[prefix + key]
+        result[name] = {
+            "peak_texture_pixels": peak,
+            "end_texture_pixels": live,
+            "filter_draws": sum(totals[f"{path}_draws"] for path in FILTERS),
+            "filter_pixels": sum(totals[f"{path}_pixels"] for path in FILTERS),
+            **totals,
+        }
+    return result
 
 
 def summarize(file, frames, compare):
@@ -48,17 +110,22 @@ def summarize(file, frames, compare):
         if (row["full_first"] not in (0, 1) or (row["replay_draw_ns"] > 0) != compare
                 or (not compare and row["full_first"])):
             raise ValueError(f"Unexpected comparison mode in {file}")
+    requests = repaint_groups(rows)
     report = {
         "environment": lines[0][2:],
         "ui_ms": stats(r["ui_ns"] for r in rows),
         "multi_pass_frames": sum(r["passes"] > 1 for r in rows),
-        "immediate_repaints": sum(r["repaint_ns"] == 0 for r in rows),
+        "immediate_repaints": requests["immediate"]["frames"],
+        "by_repaint": requests,
         "uploads": sum(r["uploads"] for r in rows),
         "upload_pixels": sum(r["upload_pixels"] for r in rows),
         "peak_managed_bytes": max(r["managed_bytes"] for r in rows),
         "end_managed_bytes": rows[-1]["managed_bytes"],
         "allocator": [line[2:] for line in lines if "allocated_bytes=" in line],
     }
+    work = blur_work(rows, compare)
+    if work is not None:
+        report["blur_work"] = work
     if compare:
         full, clipped = [], []
         for r in rows:
@@ -69,8 +136,14 @@ def summarize(file, frames, compare):
             clipped.append(b)
         if sum(r["full_first"] for r in rows) * 2 != len(rows):
             raise ValueError(f"Unbalanced comparison in {file}")
+        # Uploads and cache refreshes can fall on only the first draw.
+        deltas = [a-b for a, b in zip(full, clipped)]
         report.update(full_ms=stats(full), clipped_ms=stats(clipped),
-                      paired_delta_ms=stats(a-b for a, b in zip(full, clipped)))
+                      paired_delta_ms=stats(deltas),
+                      paired_delta_by_first_ms={
+                          name: stats(d for d, r in zip(deltas, rows) if r["full_first"] == first)
+                          for name, first in (("full", 1), ("clipped", 0))
+                      })
     else:
         report.update(frame_ms=stats(r["total_ns"] for r in rows),
                       submit_ms=stats(r["submit_ns"] for r in rows),
@@ -96,9 +169,11 @@ def main(argv=None):
     args.output.mkdir(exist_ok=True, parents=True)
     data = {"sha256": checksum, "frames": args.frames, "compare_blur": args.compare_blur, "scenes": {}}
     if args.compare_blur:
-        print("Scene          Full (ms)   Clipped (ms)   Paired gain (ms)    full / clipped p95")
+        print("Scene          Full (ms)   Clipped (ms)   Paired gain (ms)    full / clipped p95"
+              "    full / clipped filter pixels")
     else:
-        print("Scene          Frame (ms)    p95 (ms)   UI (ms)   immediate requests    uploads")
+        print("Scene          Frame (ms)    p95 (ms)   UI (ms)   now/delayed/asleep    uploads"
+              "    filter pixels")
     with TemporaryDirectory(dir=args.output) as tmp:
         for name in dict.fromkeys(args.scenes):
             file = Path(tmp) / f"{name}.csv"
@@ -112,14 +187,19 @@ def main(argv=None):
                                    + result.stderr.decode("utf-8", errors="replace")[-512:])
             m = summarize(file, args.frames, args.compare_blur)
             data["scenes"][name] = m
+            work = m.get("blur_work")
             if args.compare_blur:
                 a, b = m["full_ms"], m["clipped_ms"]
+                pixels = " / ".join(str(w["filter_pixels"]) for w in work.values()) if work else "-"
                 print(f"{name:13} {a['median']:10.3f} {b['median']:13.3f} "
-                      f"{m['paired_delta_ms']['median']:17.3f} {a['p95']:11.3f} / {b['p95']:.3f}", flush=True)
+                      f"{m['paired_delta_ms']['median']:17.3f} {a['p95']:11.3f} / {b['p95']:.3f}"
+                      f"    {pixels}", flush=True)
             else:
                 total = m["frame_ms"]
+                counts = "/".join(str(g["frames"]) for g in m["by_repaint"].values())
+                pixels = work["primary"]["filter_pixels"] if work else "-"
                 print(f"{name:13} {total['median']:11.3f} {total['p95']:11.3f} {m['ui_ms']['median']:9.3f}"
-                      f" {m['immediate_repaints']:20d} {m['uploads']:10d}", flush=True)
+                      f" {counts:>20} {m['uploads']:10d}    {pixels}", flush=True)
         if hashlib.sha256(binary.read_bytes()).hexdigest() != checksum:
             raise ValueError("The executable changed during sampling")
         for name in data["scenes"]:

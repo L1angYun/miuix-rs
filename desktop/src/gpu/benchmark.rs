@@ -4,7 +4,7 @@
 //! The explicit completion fence measures end-to-end work without a swapchain,
 //! vsync, PNG readback, disk I/O or an in-flight queue of earlier frames.
 
-use super::{Gpu, Result};
+use super::{Gpu, Result, blur::work::Counts};
 use crate::{Gallery, Input, SnapshotViewport};
 use egui::{Context, Event, MouseWheelUnit, RawInput, vec2};
 use std::{
@@ -58,6 +58,8 @@ struct Sample {
     repaint: Duration,
     full_first: bool,
     replay: Duration,
+    work: Counts,
+    replay_work: Counts,
 }
 
 pub(crate) fn run(
@@ -131,20 +133,25 @@ pub(crate) fn run(
         } else {
             None
         };
+        let mut work = Counts::default();
+        let mut replay_work = Counts::default();
         let drawing = Instant::now();
-        gpu.paint(&texture, size, ctx, output);
+        gpu.paint_with(&texture, size, ctx, output, &mut work);
         let submitted = Instant::now();
         gpu.device.poll(wgpu::PollType::Wait)?;
         let done = Instant::now();
+        work.snapshot(gpu.blur.as_ref());
         let replay = if let Some((copy, preset)) = replay {
             if let Some(index) = preset {
                 super::glass_preview(ctx, index);
             }
             gpu.blur.as_mut().expect("prepared comparison").full_region = !full_first;
             let second = Instant::now();
-            gpu.paint(&texture, size, ctx, copy);
+            gpu.paint_with(&texture, size, ctx, copy, &mut replay_work);
             gpu.device.poll(wgpu::PollType::Wait)?;
-            second.elapsed()
+            let elapsed = second.elapsed();
+            replay_work.snapshot(gpu.blur.as_ref());
+            elapsed
         } else {
             Duration::ZERO
         };
@@ -171,6 +178,8 @@ pub(crate) fn run(
                 repaint,
                 full_first,
                 replay,
+                work,
+                replay_work,
             });
         }
         if index + 1 == WARMUP || index + 1 == WARMUP + count {
@@ -196,12 +205,22 @@ pub(crate) fn run(
             )?;
         }
     }
-    writeln!(
+    // Keep the original numeric columns in place for existing CSV readers.
+    // A filter pixel is one covered texel in one encoded scissor. It excludes
+    // clears, shader tap counts and the unfiltered egui draw list.
+    write!(
         file,
         "frame,ui_ns,submit_ns,wait_ns,total_ns,shapes,uploads,upload_pixels,frees,repaint_ns,passes,managed_bytes,full_first,replay_draw_ns"
     )?;
+    let prefixes: &[&str] = if compare { &["", "replay_"] } else { &[""] };
+    for prefix in prefixes {
+        for (name, _) in Counts::default().fields() {
+            write!(file, ",{prefix}{name}")?;
+        }
+    }
+    writeln!(file)?;
     for (index, s) in samples.iter().enumerate() {
-        writeln!(
+        write!(
             file,
             "{index},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             s.ui.as_nanos(),
@@ -218,6 +237,12 @@ pub(crate) fn run(
             u8::from(s.full_first),
             s.replay.as_nanos()
         )?;
+        for work in [&s.work, &s.replay_work].into_iter().take(prefixes.len()) {
+            for (_, value) in work.fields() {
+                write!(file, ",{value}")?;
+            }
+        }
+        writeln!(file)?;
     }
     file.flush()?;
     Ok(())

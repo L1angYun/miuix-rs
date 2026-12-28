@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Inline glass shares one half-resolution backdrop. Ordinary navigation
-//! captures its own draw-list prefix and reduces a padded crop before blur.
+//! Inline glass shares one half-resolution backdrop. Ordinary navigation and
+//! inset texture previews reduce their own padded draw-list prefixes before blur.
 //! Overlays and isolated transitions still share full-resolution scratch.
 
 use crate::effects::{Config, Preview};
@@ -15,6 +15,8 @@ mod foreground;
 mod levels;
 #[path = "blur/progressive.rs"]
 mod progressive;
+#[path = "blur/work.rs"]
+pub(super) mod work;
 use foreground::Foreground;
 use progressive::Progressive;
 
@@ -28,6 +30,50 @@ pub(super) const BAR: TextureId = TextureId::User(u64::MAX - 6);
 pub(super) const NAV: TextureId = TextureId::User(u64::MAX - 7);
 // Skiko clips each floating glass bar's reduced input independently.
 pub(super) const GLASS_NAV: TextureId = TextureId::User(u64::MAX - 9);
+// Unlike the raw NAV consumed by app bars, these two destinations request
+// an already composited texture. The UI draws only its rim and its children.
+pub(super) const FLOATING_NAV: TextureId = TextureId::User(u64::MAX - 10);
+pub(super) const DOCKED_NAV: TextureId = TextureId::User(u64::MAX - 11);
+
+pub(super) struct FrameEffects {
+    config: Config,
+    overlay: GlassMaterial,
+    floating: egui::Color32,
+    docked: egui::Color32,
+}
+
+impl FrameEffects {
+    pub(super) fn new(
+        config: Config,
+        overlay: GlassMaterial,
+        colors: Option<miuix::Colors>,
+        dark: bool,
+    ) -> Self {
+        let fallback = if dark {
+            miuix::Palette::DARK
+        } else {
+            miuix::Palette::LIGHT
+        };
+        Self {
+            config,
+            overlay,
+            floating: colors.map_or(fallback.surface_container, |c| c.surface_container),
+            docked: colors.map_or(fallback.page_surface, |c| c.surface),
+        }
+    }
+
+    fn navigation_tint(&self, id: TextureId) -> Option<[f32; 4]> {
+        let (color, opacity) = match id {
+            FLOATING_NAV => (self.floating, 0.6),
+            DOCKED_NAV => (self.docked, 0.8),
+            _ => return None,
+        };
+        // Keep straight RGB until the V pass so 36 * 0.6 doesn't round to
+        // 22 before the underlying color has been composited.
+        let [r, g, b, _] = color.to_srgba_unmultiplied();
+        Some([r as f32 / 255., g as f32 / 255., b as f32 / 255., opacity])
+    }
+}
 
 /// Draw-list boundaries, consumed before issuing any egui render commands.
 #[derive(Clone)]
@@ -138,8 +184,8 @@ fn layout_bounds(mesh: &egui::Mesh, point: impl Fn(&egui::epaint::Vertex) -> egu
     bounds
 }
 
-/// Keep the sampling grid anchored to the bar through reveal clips. The
-/// route host already transforms its screen-space UVs along with the page.
+/// Keep the sampling grid anchored to the bar or inset through reveal clips.
+/// The route host already transforms screen-space UVs along with the page.
 fn navigation_region(mesh: &egui::Mesh, size: [u32; 2]) -> Rect {
     let pixels = egui::vec2(size[0] as f32, size[1] as f32);
     let bounds = layout_bounds(mesh, |v| v.uv);
@@ -171,7 +217,7 @@ fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4]
 }
 
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
-    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV | GLASS_NAV))
+    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV | GLASS_NAV | FLOATING_NAV | DOCKED_NAV))
         || boundary(job).is_some()
 }
 
@@ -188,7 +234,7 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
         let count = mesh.vertices.len() / 4;
         if !matches!(
             mesh.texture_id,
-            PROGRESSIVE | FOREGROUND | BAR | NAV | GLASS_NAV
+            PROGRESSIVE | FOREGROUND | BAR | NAV | GLASS_NAV | FLOATING_NAV | DOCKED_NAV
         ) || count < 2
             || count * 4 != mesh.vertices.len()
             || count * 6 != mesh.indices.len()
@@ -250,6 +296,7 @@ struct Layer {
     mask: Option<TextureView>,
     id: TextureId,
     passes: LayerFilters,
+    nav: bool,
 }
 
 enum LayerFilters {
@@ -555,9 +602,10 @@ impl Blur {
         queue: &wgpu::Queue,
         renderer: &mut Renderer,
         jobs: &mut Vec<ClippedPrimitive>,
-        config: Config,
-        overlay: GlassMaterial,
+        effects: FrameEffects,
     ) -> Vec<Capture> {
+        let config = effects.config;
+        let overlay = effects.overlay;
         separate_regions(jobs);
         let t = self.targets.as_mut().expect("prepared blur targets");
         let mut captures = Vec::new();
@@ -640,7 +688,7 @@ impl Blur {
             }
             cursor += 1;
             let (prefix, rest) = jobs.split_at_mut(index);
-            let job = &mut rest[0];
+            let (job, tail) = rest.split_first_mut().expect("current draw");
             let Primitive::Mesh(mesh) = &mut job.primitive else {
                 continue;
             };
@@ -677,6 +725,7 @@ impl Blur {
                     }
                     continue;
                 }
+                FLOATING_NAV | DOCKED_NAV => 7.0,
                 TEXTURE | BAR | NAV => 2.0,
                 PROGRESSIVE => 3.0,
                 FOREGROUND => 4.0,
@@ -705,7 +754,8 @@ impl Blur {
             let mask_start = demo
                 .filter(|_| mesh.texture_id == FOREGROUND)
                 .map(|(start, _, _)| start);
-            let nav = glass_nav || (mesh.texture_id == NAV && demo.is_none());
+            let tint = effects.navigation_tint(mesh.texture_id);
+            let nav = glass_nav || tint.is_some() || (mesh.texture_id == NAV && demo.is_none());
             let config = if let Some((_, effect, _)) = demo {
                 effect.config
             } else if progressive {
@@ -743,9 +793,18 @@ impl Blur {
                 3. * sigma
             };
             let padding = reach.ceil() as u32 + 1;
+            let inset = if mesh.texture_id == TEXTURE
+                && let Some((_, _, recording)) = demo
+            {
+                foreground::inset_region(mesh, recording, t.size, t.density, sigma)
+            } else {
+                None
+            };
             let mut region = Rect::NOTHING;
             if nav {
                 region = navigation_region(mesh, t.size);
+            } else if let Some(inset) = inset {
+                region = inset;
             } else if isolated.is_some() || mask_start.is_some() || progressive {
                 // A fractional crop would resample sharp text edges and the
                 // clear end of a progressive band twice.
@@ -773,15 +832,27 @@ impl Blur {
                 ((size[i] * t.size[i] as f32).round() as u32).clamp(1, t.size[i])
             });
             let tiered = progressive && progressive::exponent(sigma) != 0;
-            let fixed = nav || mask_start.is_some();
+            let fixed = nav || mask_start.is_some() || inset.is_some();
             needs_scratch |= !fixed && !tiered;
-            if t.layers
-                .get(count)
-                .is_some_and(|l| l.mask.is_some() != mask_start.is_some())
+            // The header can gain a progressive band and temporary title layers
+            // ahead of a stable bar. Reorder only the as-yet unclaimed suffix.
+            if nav
+                && t.layers.get(count).is_some_and(|l| !l.nav)
+                && let Some(i) = t.layers[count..].iter().position(|l| l.nav)
             {
-                for layer in t.layers.drain(count..) {
-                    renderer.free_texture(&layer.id);
-                }
+                t.layers.swap(count, count + i);
+            }
+            let reserve = !nav
+                && t.layers.get(count).is_some_and(|l| l.nav)
+                && tail.iter().any(|j| {
+                    matches!(&j.primitive, Primitive::Mesh(m) if matches!(m.texture_id, NAV | GLASS_NAV | FLOATING_NAV | DOCKED_NAV))
+                });
+            let incompatible = t
+                .layers
+                .get(count)
+                .is_some_and(|l| l.mask.is_some() != mask_start.is_some());
+            if incompatible && !reserve {
+                renderer.free_texture(&t.layers.remove(count).id);
             }
             let mut filters = || {
                 if fixed {
@@ -797,7 +868,7 @@ impl Blur {
                     })))
                 }
             };
-            if count == t.layers.len() {
+            if reserve || incompatible || count == t.layers.len() {
                 let output = blur_image(device, "Blur region", extent);
                 // The shared egui renderer writes a transparent, screen-aligned
                 // glyph mask only for ForegroundBlurDemo's DstIn pass.
@@ -807,14 +878,18 @@ impl Blur {
                 });
                 let id =
                     renderer.register_native_texture(device, &output, wgpu::FilterMode::Linear);
-                t.layers.push(Layer {
-                    region,
-                    size: extent,
-                    output,
-                    mask,
-                    id,
-                    passes: filters(),
-                });
+                t.layers.insert(
+                    count,
+                    Layer {
+                        region,
+                        size: extent,
+                        output,
+                        mask,
+                        id,
+                        passes: filters(),
+                        nav,
+                    },
+                );
             } else if matches!(t.layers[count].passes, LayerFilters::Progressive(_)) != tiered
                 || matches!(t.layers[count].passes, LayerFilters::Foreground(_)) != fixed
             {
@@ -834,6 +909,7 @@ impl Blur {
                 );
             }
             layer.region = region;
+            layer.nav = nav;
             if let (Some(start), Some(mask)) = (mask_start, &layer.mask) {
                 captures.push(Capture {
                     index,
@@ -882,7 +958,7 @@ impl Blur {
                 let size = egui::vec2(t.size[0] as f32, t.size[1] as f32);
                 let mut min = rect.min.to_vec2() * t.density;
                 let mut max = rect.max.to_vec2() * t.density;
-                if progressive {
+                if progressive || inset.is_some() {
                     // Clamp to the recorded backdrop's first and last texel
                     // centers even at fractional point-to-pixel scales.
                     min = min.round();
@@ -894,6 +970,9 @@ impl Blur {
                 if !self.full_region && (mask_start.is_none() || ink.is_some()) {
                     recorded = Some(Rect::from_min_max(lo.to_pos2(), hi.to_pos2()));
                 }
+            } else if let Some(tint) = tint {
+                params[15] = miuix::GlassDefaults::NOISE_COEFFICIENT;
+                params[24..].copy_from_slice(&tint);
             } else if popup || inline || glass_nav {
                 params[24..].copy_from_slice(&material.tint(dialog));
             }
@@ -985,11 +1064,21 @@ impl Blur {
         captures
     }
 
+    pub fn scene_clip(&self, capture: &Capture) -> Option<Rect> {
+        let targets = self.targets.as_ref()?;
+        let layer = &targets.layers[capture.layer.as_ref()?.index];
+        let LayerFilters::Foreground(filter) = &layer.passes else {
+            return None;
+        };
+        filter.scene_clip(targets.size, targets.density)
+    }
+
     pub fn apply(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         jobs: &mut [ClippedPrimitive],
         capture: Capture,
+        recorder: &mut impl work::Recorder,
     ) {
         let t = self.targets.as_ref().expect("prepared glass targets");
         if let Some(filter) = capture.layer {
@@ -1003,6 +1092,8 @@ impl Blur {
                         &passes[0].bind,
                         scratch,
                         [filter.horizontal_scissor(layer.region, t.size)],
+                        work::Filter::Screen,
+                        recorder,
                     );
                     Self::draw_pass(
                         &self.pipeline,
@@ -1010,6 +1101,8 @@ impl Blur {
                         &passes[1].bind,
                         &layer.output,
                         [[0, 0, layer.size[0], layer.size[1]]],
+                        work::Filter::Screen,
+                        recorder,
                     );
                 }
                 LayerFilters::Foreground(levels) => levels.draw(
@@ -1020,6 +1113,7 @@ impl Blur {
                     layer,
                     filter.ink,
                     t.size,
+                    recorder,
                 ),
                 LayerFilters::Progressive(levels) => levels.draw(
                     self.progressive_pipeline
@@ -1027,6 +1121,7 @@ impl Blur {
                         .expect("progressive pipeline"),
                     encoder,
                     layer,
+                    recorder,
                 ),
             }
             return;
@@ -1055,6 +1150,8 @@ impl Blur {
                 bind,
                 target,
                 bands.scissors(padding),
+                work::Filter::Shared,
+                recorder,
             );
         }
     }
@@ -1065,6 +1162,8 @@ impl Blur {
         bind: &wgpu::BindGroup,
         target: &TextureView,
         scissors: impl IntoIterator<Item = [u32; 4]>,
+        filter: work::Filter,
+        recorder: &mut impl work::Recorder,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Gaussian blur"),
@@ -1082,6 +1181,7 @@ impl Blur {
         for [x, y, w, h] in scissors {
             pass.set_scissor_rect(x, y, w, h);
             pass.draw(0..3, 0..1);
+            recorder.draw(filter, [w, h]);
         }
     }
 }
@@ -1406,6 +1506,36 @@ mod tests {
         )
         .transform_rect(rect);
         p.image(texture, rect, uv, Color32::WHITE);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn header_insertion_does_not_evict_the_navigation_recording() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let mut nav_id = None;
+        for header in [false, true, true, false, true, false] {
+            let _ = snapshot(&mut gpu, [257, 419], |p, screen| {
+                p.rect_filled(screen, 0., Color32::BLUE);
+                if header {
+                    backdrop(
+                        p,
+                        PROGRESSIVE,
+                        Rect::from_min_size(Pos2::ZERO, vec2(257., 86.)),
+                    );
+                }
+                backdrop(
+                    p,
+                    NAV,
+                    Rect::from_min_size(pos2(30., 342.), vec2(197., 52.)),
+                );
+            })?;
+            let t = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            assert_eq!(t.layers.len(), 1 + usize::from(header));
+            let last = t.layers.last().unwrap();
+            assert_eq!(*nav_id.get_or_insert(last.id), last.id);
+            assert!(last.nav);
+        }
+        Ok(())
     }
 
     #[test]

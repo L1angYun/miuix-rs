@@ -374,6 +374,87 @@ fn stale_platform_callbacks_cannot_move_cancel_or_commit_the_new_stream() {
 }
 
 #[test]
+fn platform_stream_uses_the_event_clock_and_coalesces_equal_timestamps() {
+    let mut h = Host::new();
+    h.ctx.set_pixels_per_point(2.);
+    h.frame(0., vec![]);
+    let mut stream = h
+        .display
+        .begin_predictive_back_stream(&h.ctx, &h.nav)
+        .unwrap();
+    for (progress, frame_time_millis, touch_y) in [
+        (0.10, 100, 20.),
+        (0.20, 120, 25.),
+        (0.25, 120, 30.),
+        (0.90, 0, 35.),
+        (0.27, 130, 50.),
+    ] {
+        assert!(stream.progress(
+            &mut h.display,
+            &h.ctx,
+            NavBackEvent {
+                progress,
+                swipe_edge: CrossActivityEdge::Right,
+                touch_y,
+                frame_time_millis,
+            }
+        ));
+    }
+    assert!(stream.finish(&mut h.display, &h.ctx, &mut h.nav, true));
+    assert_eq!(h.nav.back_stack, [1]);
+    let sample = h.display.cross_activity_sample(&h.ctx, h.ctx.screen_rect());
+    let gesture = sample.gesture.unwrap();
+    assert_eq!(gesture.edge, CrossActivityEdge::Right);
+    assert_eq!(gesture.touch_delta_y, 30. / h.ctx.pixels_per_point());
+    assert_eq!(gesture.progress, 0.27);
+    assert!((sample.release_velocity - 2.).abs() < 1e-5);
+    assert!((h.display.driver().velocity() + 2.).abs() < 1e-5);
+}
+
+#[test]
+fn platform_reversal_or_cancel_returns_without_forward_momentum() {
+    for (completed, last) in [(true, 0.70), (false, 0.90)] {
+        let mut h = Host::new();
+        h.frame(0., vec![]);
+        let mut stream = h
+            .display
+            .begin_predictive_back_stream(&h.ctx, &h.nav)
+            .unwrap();
+        for (frame_time_millis, progress) in [(12, 0.80), (16, last)] {
+            assert!(stream.progress(
+                &mut h.display,
+                &h.ctx,
+                NavBackEvent {
+                    progress,
+                    frame_time_millis,
+                    ..Default::default()
+                }
+            ));
+        }
+        assert!(!stream.finish(&mut h.display, &h.ctx, &mut h.nav, completed));
+        assert_eq!(h.display.driver().velocity(), 0.);
+        assert_cancel_stays_paused(h);
+    }
+}
+
+#[test]
+fn misreported_platform_progress_is_clamped_before_adding_an_interrupted_pop_anchor() {
+    let mut h = Host::new();
+    h.nav.push(3);
+    h.frame(0., vec![]);
+    h.nav.pop();
+    h.frame(0.1, vec![]);
+    h.frame(0.2, vec![]);
+    let previous = h.display.driver().depth();
+    assert!((1.0..2.0).contains(&previous));
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    h.display.predict_back(&h.ctx, 1.5);
+    let sample = h.display.cross_activity_sample(&h.ctx, h.ctx.screen_rect());
+    assert_eq!(sample.gesture.unwrap().progress, driver::MAX_PROGRESS);
+    assert!((h.display.driver().depth() - (previous - driver::MAX_PROGRESS)).abs() < 1e-6);
+}
+
+#[test]
 fn predictive_stream_interrupting_a_push_keeps_raw_progress_separate_from_the_anchor() {
     let mut h = Host::new();
     h.nav.pop();
@@ -694,6 +775,21 @@ fn swipe_cancel_reveals_live_root_then_returns_to_the_same_entry() {
     assert_eq!(h.nav.back_stack, [1, 2]);
     assert_eq!(h.display.current_id(), id);
     assert!(h.display.layers().next().unwrap().interactive);
+}
+
+#[test]
+fn a_short_fast_swipe_held_past_the_stop_gap_does_not_pop() {
+    let mut h = Host::new();
+    h.frame(0., vec![button(10., true)]);
+    h.frame(0.02, vec![Event::PointerMoved(pos2(118., 200.))]);
+    h.frame(0.08, vec![button(118., false)]);
+    assert_eq!(h.display.driver().phase(), NavPhase::Cancel);
+    assert_eq!(h.display.driver().velocity(), 0.);
+    assert_eq!(h.display.driver().depth(), 0.75);
+    assert!(h.display.blocks_input());
+    h.frame(0.8, vec![]);
+    assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+    assert_eq!(h.nav.back_stack, [1, 2]);
 }
 
 #[test]

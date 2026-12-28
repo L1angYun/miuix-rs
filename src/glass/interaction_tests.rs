@@ -78,6 +78,7 @@ struct Scene {
     blurred: bool,
     rtl: bool,
     width: Option<f32>,
+    density: Option<f32>,
     delay: f64,
     events: Vec<egui::output::OutputEvent>,
 }
@@ -100,7 +101,7 @@ impl Scene {
     fn render(&mut self, events: Vec<Event>, repeat: bool) -> Motion {
         let mut state = None;
         let time = self.ctx.input(|i| i.time) + 1. / 60. + std::mem::take(&mut self.delay);
-        let input = RawInput {
+        let mut input = RawInput {
             events,
             time: Some(time),
             focused: !self.blurred,
@@ -110,6 +111,11 @@ impl Scene {
             )),
             ..Default::default()
         };
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = self.density;
         let mut passes = 0;
         let output = self.ctx.run(input, |ctx| {
             passes += 1;
@@ -202,6 +208,9 @@ fn moving_parent_changes_preview_without_consuming_pointer_motion() {
 
 fn mouse(phase: TouchPhase, x: f32) -> Vec<Event> {
     let pos = pos2(x, 24.);
+    if phase == Move {
+        return vec![Event::PointerMoved(pos)];
+    }
     vec![
         Event::PointerMoved(pos),
         Event::PointerButton {
@@ -396,6 +405,75 @@ fn a_discarded_layout_pass_preserves_the_gesture_and_never_replays_release() {
         assert_eq!(scene.selected, 2);
         assert_eq!(scene.activations, [2]);
     }
+}
+
+#[test]
+fn a_new_down_never_inherits_the_previous_drags_pending_trail_reset() {
+    for input in [mouse, primary] {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        s.frame(input(Start, 100.));
+        assert_eq!(s.frame(input(Move, 112.)).target, [47., 185.]);
+        let next = s.frame([input(End, 112.), input(Start, 210.)].concat());
+        assert_eq!(next.target, at_slot(2, 80.));
+        let held = s.frame(vec![]);
+        assert_eq!(held.gesture.unwrap().pressed, 2);
+        assert_eq!(held.target, at_slot(2, 80.));
+        s.frame(input(End, 210.));
+        assert_eq!(s.activations, [1, 2]);
+    }
+}
+
+#[test]
+fn a_density_change_restarts_pointer_input_instead_of_reusing_old_pixel_slots() {
+    for input in [mouse, primary] {
+        let mut s = Scene::default();
+        s.frame(vec![]);
+        s.frame(input(Start, 120.));
+        s.density = Some(1.25);
+        let cancelled = s.frame(input(End, 210.));
+        assert!(cancelled.gesture.is_none());
+        assert!(s.activations.is_empty());
+        assert!(!s.clicked);
+        s.frame(input(Start, 120.));
+        s.frame(input(End, 210.));
+        assert_eq!(s.activations, [2]);
+    }
+}
+
+#[test]
+fn a_focus_round_trip_in_one_frame_cancels_pending_mouse_and_keyboard_releases() {
+    let mut s = Scene {
+        selected: 1,
+        ..Default::default()
+    };
+    s.frame(vec![]);
+    s.frame(mouse(Start, 120.));
+    let outside = pos2(-100., -100.);
+    s.frame(vec![
+        Event::WindowFocused(false),
+        Event::PointerMoved(outside),
+        Event::PointerButton {
+            pos: outside,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerGone,
+        Event::WindowFocused(true),
+    ]);
+    assert!(s.activations.is_empty());
+    assert_eq!(s.selected, 1);
+    s.focus(2);
+    s.frame(vec![key(Key::Enter, true)]);
+    s.frame(vec![
+        Event::WindowFocused(false),
+        Event::WindowFocused(true),
+        key(Key::Enter, false),
+    ]);
+    assert!(s.activations.is_empty());
+    s.frame(vec![key(Key::Enter, true), key(Key::Enter, false)]);
+    assert_eq!(s.activations, [2]);
 }
 
 #[test]

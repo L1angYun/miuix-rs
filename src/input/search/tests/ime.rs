@@ -138,3 +138,26 @@ fn a_later_focus_request_in_the_commit_frame_does_not_repeat_the_candidate() {
     assert_eq!(first, "A你B");
     assert_eq!(second, "other");
 }
+
+#[test]
+fn ordinary_text_and_paste_do_not_follow_an_expansion_focus_transfer() {
+    let ctx = Context::default();
+    let mut first = String::new();
+    let mut second = "other".to_owned();
+    let mut both = |time, events, expand_second| {
+        frame(&ctx, time, events, |ui| {
+            SearchBar::new(&mut first).expanded(true).show(ui);
+            SearchBar::new(&mut second).expanded(expand_second).show(ui)
+        })
+        .0
+    };
+    both(0., vec![], false);
+    let next = both(
+        0.1,
+        vec![Event::Text("查".into()), Event::Paste("找".into())],
+        true,
+    );
+    assert!(next.response.has_focus() && !next.response.changed());
+    assert_eq!(first, "查找");
+    assert_eq!(second, "other");
+}

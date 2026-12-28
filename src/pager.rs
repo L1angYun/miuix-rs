@@ -9,6 +9,7 @@ use egui::{
     Context, Event, InputState, MouseWheelUnit, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase,
     Vec2,
 };
+use std::time::Duration;
 
 pub const PAGER_STIFFNESS: f32 = 322.2;
 const DECAY: f32 = 32.31 / 2.;
@@ -26,6 +27,7 @@ struct Drag {
     last: Pos2,
     accumulated: Vec2,
     acquired: bool,
+    single_move_start: Option<f64>,
     history: GestureVelocity,
 }
 
@@ -254,6 +256,7 @@ impl PagerState {
                     last: pos,
                     accumulated: Vec2::ZERO,
                     acquired: false,
+                    single_move_start: Some(now),
                     history,
                 });
             }
@@ -283,12 +286,21 @@ impl PagerState {
             // keep the other contacts alive. Preserve displacement, never
             // the spatial jump or the previous finger's velocity.
             (drag.id, drag.last) = drag.other.remove(0);
+            drag.single_move_start = None;
             drag.history = GestureVelocity::default();
             drag.history.add(now, drag.last.x);
             return drag.acquired;
         }
         drag.history.add(now, pos.x);
         let delta = pos - drag.last;
+        if phase == TouchPhase::Move
+            && (drag.acquired
+                || drag.accumulated != Vec2::ZERO
+                || delta.x == 0.
+                || drag.single_move_start.is_some_and(|start| now <= start))
+        {
+            drag.single_move_start = None;
+        }
         drag.last = pos;
         let mut dx = delta.x;
         if !drag.acquired {
@@ -310,7 +322,17 @@ impl PagerState {
         self.velocity = 0.;
         self.position = (self.position + sign * dx / rect.width()).clamp(0., last as f32);
         if phase == TouchPhase::End {
-            let speed = sign * drag.history.velocity().unwrap_or_default();
+            // A sparse touch stream can deliver a single slop-crossing
+            // move after the tracker's 40 ms gap, then a stationary UP.
+            // Only that pair reports zero despite movement. An expired UP
+            // reports None, and a second move owns its own velocity.
+            let speed = sign
+                * match (drag.history.velocity(), drag.single_move_start) {
+                    (Some(0.), Some(start)) if delta.x == 0. && now <= start + 0.100 => {
+                        drag.accumulated.x / (now - start) as f32
+                    }
+                    (velocity, _) => velocity.unwrap_or_default(),
+                };
             self.drag = None;
             self.release(speed, rect.width());
         }
@@ -336,6 +358,9 @@ impl PagerState {
         // egui already normalizes units and projects Shift+wheel onto x.
         let delta = input.raw_scroll_delta;
         if delta.x.abs() <= delta.y.abs()
+            // PagerNonTouchScroll.isLowScrollingDelta tests the summed
+            // physical displacement. Noise must not restart the wheel timer.
+            || delta.x.abs() * input.pixels_per_point() < 0.5
             || !delta.is_finite()
             || input.pointer.any_down()
             || !input
@@ -533,11 +558,15 @@ impl PagerState {
             ctx.data_mut(|data| data.insert_temp(key, (frame, consumed)));
         }
         if let Some(wheel) = &self.wheel {
-            let elapsed = ctx.input(|i| i.time) - wheel.last;
+            let (elapsed, predicted_dt) = ctx.input(|i| (i.time - wheel.last, i.predicted_dt));
             if elapsed < wheel.duration {
                 ctx.request_repaint();
             } else {
-                ctx.request_repaint_after_secs((WHEEL_TIMEOUT - elapsed).max(0.) as f32);
+                // egui subtracts one predicted frame. Sleep until the
+                // wheel timeout, including the last fraction of a frame.
+                let remaining = Duration::from_secs_f64((WHEEL_TIMEOUT - elapsed).max(0.));
+                let prediction = Duration::try_from_secs_f32(predicted_dt).unwrap_or_default();
+                ctx.request_repaint_after(remaining.saturating_add(prediction));
             }
         } else if self.is_dragging() && ctx.dragged_id().is_some() {
             ctx.stop_dragging();
@@ -646,7 +675,6 @@ impl PagerState {
             }
             self.frame = Some(frame);
             self.input(ctx, viewport, last, gesture, owner);
-            self.horizontal_children.clear();
             if !self.is_dragging() {
                 // A wide rail snaps commanded page changes only. A touch
                 // release still runs the paging spring in that layout.
@@ -662,6 +690,9 @@ impl PagerState {
                 }
             }
         }
+        // Keep only the children of the final layout. A discarded pass can
+        // place a horizontal list where the final pass leaves a vertical one.
+        self.horizontal_children.clear();
         if !self.is_dragging() {
             if self.position != self.target as f32 || self.velocity != 0. {
                 ctx.request_repaint();
@@ -798,6 +829,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sparse_swipe_cannot_revive_a_pause_or_overrule_braking() {
+        for (moved, release, brake) in [
+            (0.05, 0.095, false),
+            (0.08, 0.11, false),
+            (0.05, 0.08, true),
+        ] {
+            let mut s = Scene::new();
+            s.frame(0., finger(TouchPhase::Start, 300.));
+            s.frame(moved, finger(TouchPhase::Move, 220.));
+            if brake {
+                s.frame(0.065, finger(TouchPhase::Move, 220.));
+            }
+            assert_eq!(s.frame(release, finger(TouchPhase::End, 220.)), 1);
+            assert!(!s.pager.is_dragging());
+        }
+    }
+
+    #[test]
     fn trackpad_and_shift_wheel_settle_once_and_leave_vertical_scroll_alone() {
         let mut scene = Scene::new();
         let pad = |x, y| wheel(vec2(x, y), MouseWheelUnit::Point, Modifiers::NONE);
@@ -816,6 +865,87 @@ mod tests {
             wheel(vec2(0., 1.), MouseWheelUnit::Line, Modifiers::SHIFT),
         );
         assert_eq!(scene.frame(1.2, vec![]), 1);
+    }
+
+    #[test]
+    fn wheel_noise_below_half_a_physical_pixel_cannot_start_or_extend_a_gesture() {
+        let mut s = Scene::new();
+        s.ctx.set_pixels_per_point(2.);
+        let pad = |x| wheel(vec2(x, 0.), MouseWheelUnit::Point, Modifiers::NONE);
+        s.frame(0., vec![]);
+        assert_eq!(s.ctx.pixels_per_point(), 2.);
+        s.frame(0.01, pad(-0.24));
+        assert_eq!(s.pager.position(), 1.);
+        assert!(!s.pager.is_dragging());
+        s.frame(0.02, pad(-0.25));
+        assert!(s.pager.is_dragging());
+        let position = s.pager.position();
+        assert!(position > 1.);
+        s.frame(0.06, pad(0.24));
+        assert_eq!(s.pager.position(), position);
+        s.frame(0.08, vec![]);
+        assert!(!s.pager.is_dragging());
+    }
+
+    #[test]
+    fn pending_trackpad_release_sleeps_until_the_timeout() {
+        for predicted_dt in [1. / 30., 1. / 60., 1. / 144.] {
+            let mut s = Scene::new();
+            s.frame(
+                0.,
+                wheel(vec2(-2., 0.), MouseWheelUnit::Point, Modifiers::NONE),
+            );
+            let mut delay = |time| {
+                let input = RawInput {
+                    time: Some(time),
+                    predicted_dt,
+                    screen_rect: Some(s.viewport),
+                    ..Default::default()
+                };
+                let out = s.ctx.run(input, |ctx| {
+                    s.pager
+                        .update(ctx, 1, 5, s.viewport, Some(PagerGesture::CrossAxis), false);
+                });
+                out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            };
+            for i in 1..=4 {
+                delay(f64::from(i) * 0.005);
+            }
+            assert_eq!(delay(0.045), Duration::from_millis(5));
+            assert_eq!(delay(0.050), Duration::ZERO);
+            assert!(!s.pager.is_dragging());
+        }
+    }
+
+    #[test]
+    fn discarded_horizontal_child_does_not_steal_the_next_swipe() {
+        let mut s = Scene::new();
+        let mut passes = 0;
+        let _ = s.ctx.run(
+            RawInput {
+                screen_rect: Some(s.viewport),
+                time: Some(0.),
+                ..Default::default()
+            },
+            |ctx| {
+                s.pager
+                    .update(ctx, 1, 5, s.viewport, Some(PagerGesture::CrossAxis), false);
+                if passes == 0 {
+                    s.pager.register_horizontal_child(s.viewport);
+                    ctx.request_discard("child moved during layout");
+                } else {
+                    s.pager.register_horizontal_child(Rect::from_min_max(
+                        pos2(0., 400.),
+                        s.viewport.max,
+                    ));
+                }
+                passes += 1;
+            },
+        );
+        assert_eq!(passes, 2);
+        s.frame(0.02, finger(TouchPhase::Start, 300.));
+        s.frame(0.05, finger(TouchPhase::Move, 160.));
+        assert!(s.pager.is_dragging());
     }
 
     #[test]

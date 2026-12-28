@@ -509,9 +509,10 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             ui.data_mut(|d| d.remove::<BarState>(id));
             return None;
         }
-        let (now, touch, cancelled) = ui.input(|i| {
+        let (now, predicted_dt, touch, cancelled) = ui.input(|i| {
             (
                 i.time,
+                i.predicted_dt,
                 i.any_touches()
                     || i.events
                         .iter()
@@ -715,8 +716,12 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         let opacity = if !self.fade || active {
             1.
         } else if elapsed < FADE_DELAY {
-            ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64(FADE_DELAY - elapsed));
+            // egui subtracts one predicted frame. Keep the thumb asleep
+            // until the fade can actually advance.
+            let prediction = Duration::try_from_secs_f32(predicted_dt).unwrap_or_default();
+            ui.ctx().request_repaint_after(
+                Duration::from_secs_f64(FADE_DELAY - elapsed).saturating_add(prediction),
+            );
             1.
         } else if animate && elapsed < FADE_DELAY + FADE_DURATION {
             ui.ctx().request_repaint();

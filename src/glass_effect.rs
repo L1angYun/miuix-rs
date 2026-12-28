@@ -1,16 +1,17 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Rust adaptation of Glass.kt and GlassMaterial.kt (Apache-2.0).
+// Rust adaptation of Glass.kt, GlassMaterial.kt, DeviceTilt.kt and TiltLight.kt (Apache-2.0).
 
 //! Glass decoration for existing rectangles. Use [GlassEffect::backdrop_texture]
-//! for a prepared texture or [GlassEffect::material_with] to process a capture
-//! per panel. egui renders the silhouette, highlights and shadow without an
+//! for a prepared texture or [GlassEffect::software_backdrop] to shade a
+//! recorded layer. egui renders the silhouette, highlights and shadow without an
 //! extra layout or input target.
 
 mod content;
 mod geometry;
 mod light;
 mod material;
+mod refraction;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -19,11 +20,81 @@ pub use geometry::{GlassShadow, GlassShape, glass_shadow};
 pub(crate) use light::lighting;
 pub use light::{EdgeLightSource, EdgePeak, EdgeStroke, GlassRim};
 pub use material::{GlassColorBlendMode, GlassMaterial, GlassMaterialLayer};
-pub use request::GlassMaterialRequest;
 pub(crate) use request::dither_pixel;
+pub use request::{GlassMaterialRequest, StyledGlassMaterialRequest};
 
-use crate::{Palette, material::backdrop};
-use egui::{Color32, Painter, Rect, Shape, Stroke, TextureId, Ui, layers::ShapeIdx};
+use crate::{
+    Palette,
+    backdrop::LayerBackdrop,
+    glass_style::{GlassDefaults, GlassStyle},
+    material::backdrop,
+};
+use egui::{Color32, Painter, Rect, Shape, Stroke, TextureHandle, TextureId, Ui, layers::ShapeIdx};
+
+/// Orientation from a host sensor. Angles are radians. Hosts without a
+/// rotation sensor use [Self::ZERO].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeviceTilt {
+    pub pitch: f32,
+    pub roll: f32,
+    pub gravity_x: f32,
+    pub gravity_y: f32,
+}
+
+impl DeviceTilt {
+    pub const ZERO: Self = Self::new(0., 0.);
+
+    /// Supply Euler angles without a gravity reading. Positive pitch tips
+    /// the top away from the viewer, positive roll brings the right closer.
+    pub const fn new(pitch: f32, roll: f32) -> Self {
+        Self {
+            pitch,
+            roll,
+            gravity_x: 0.,
+            gravity_y: 0.,
+        }
+    }
+}
+
+impl EdgeLightSource {
+    /// Move the light by one tenth of the stroked bounds per radian. Use
+    /// [GlassEffect::stroke_with] to read a live sample at draw time.
+    #[must_use]
+    pub fn with_tilt(self, tilt: DeviceTilt) -> Self {
+        self.with_tilt_sensitivity(tilt, 0.1)
+    }
+
+    /// Shift only the UV position, keeping the light's color and intensity.
+    #[must_use]
+    pub fn with_tilt_sensitivity(self, tilt: DeviceTilt, sensitivity: f32) -> Self {
+        if !sensitivity.is_finite()
+            || sensitivity <= 0.
+            || !tilt.pitch.is_finite()
+            || !tilt.roll.is_finite()
+        {
+            return self;
+        }
+        Self {
+            x: self.x + sensitivity * tilt.roll,
+            y: self.y - sensitivity * tilt.pitch,
+            ..self
+        }
+    }
+}
+
+impl From<GlassStyle> for GlassRim {
+    fn from(style: GlassStyle) -> Self {
+        let light = style.light;
+        Self {
+            width: style.edge.width,
+            power: style.edge.pow,
+            direction: [light.direction_x, light.direction_y, light.direction_z],
+            intensity: light.intensity,
+            opposite_intensity: light.opposite_intensity,
+            angle_range: light.angle_range,
+        }
+    }
+}
 
 /// Color operations available with egui's premultiplied alpha blending.
 /// For all nine shader operations, see [GlassMaterialLayer].
@@ -33,11 +104,17 @@ pub enum GlassColorLayer {
     PlusLighter(Color32),
 }
 
-type RenderMaterial<'a> = dyn FnOnce(&Ui, GlassMaterialRequest) -> Option<TextureId> + 'a;
+type RenderMaterial<'a> = dyn FnOnce(&Ui, StyledGlassMaterialRequest) -> Option<TextureId> + 'a;
 
 struct MaterialRenderer<'a> {
-    material: GlassMaterial,
-    render: Box<RenderMaterial<'a>>,
+    material: Option<GlassMaterial>,
+    render: RenderSource<'a>,
+}
+
+enum RenderSource<'a> {
+    Custom(Box<RenderMaterial<'a>>),
+    Styled(Box<RenderMaterial<'a>>),
+    Software(&'a LayerBackdrop, &'a mut Option<TextureHandle>),
 }
 
 /// A glass modifier without layout, hit targets or an implicit shadow.
@@ -57,6 +134,7 @@ pub struct GlassEffect<'a> {
     texture: Option<TextureId>,
     shaded_texture: Option<TextureId>,
     shape: GlassShape,
+    style: GlassStyle,
     fallback: Option<Color32>,
     tint: Option<Color32>,
     layers: [Option<GlassColorLayer>; 3],
@@ -84,6 +162,7 @@ impl<'a> GlassEffect<'a> {
             texture: None,
             shaded_texture: None,
             shape: GlassShape::default(),
+            style: GlassDefaults::STYLE,
             fallback: None,
             tint: None,
             layers: [None; 3],
@@ -117,13 +196,21 @@ impl<'a> GlassEffect<'a> {
         self
     }
 
+    /// Optics for the software backdrop, style-aware renderers and rim.
+    /// Defaults to [GlassDefaults::STYLE], as in the glass modifier.
+    pub fn style(mut self, style: GlassStyle) -> Self {
+        self.style = style;
+        self
+    }
+
     /// Flat fallback used without a texture. Defaults to the theme's surface container.
     pub fn fill(mut self, color: Color32) -> Self {
         self.fallback = Some(color);
         self
     }
 
-    /// Add a tint over the shaded material. Its alpha sets the tint strength.
+    /// Override the shader's inner tint. Its alpha sets the tint strength.
+    /// Prepared textures and legacy renderers receive a separate tint layer.
     pub fn tint(mut self, color: impl Into<Option<Color32>>) -> Self {
         self.tint = color.into();
         self
@@ -146,6 +233,8 @@ impl<'a> GlassEffect<'a> {
     /// the frame. Return `None` to use the prepared texture or flat fallback
     /// when a source or renderer is unavailable.
     ///
+    /// This callback receives the original request with default optics. Use
+    /// [Self::styled_material_with] to receive custom style and tint values.
     /// A host can use [GlassMaterial::shader_uniforms] in its GPU pass,
     /// [GlassMaterialRequest::render_image] on a CPU capture, or sample a
     /// recorded layer as below. Use a distinct texture for each visible panel.
@@ -171,8 +260,56 @@ impl<'a> GlassEffect<'a> {
     ) -> Self {
         self.layers = [None; 3];
         self.renderer = Some(MaterialRenderer {
-            material,
-            render: Box::new(render),
+            material: Some(material),
+            render: RenderSource::Custom(Box::new(move |ui, styled| render(ui, styled.request))),
+        });
+        self
+    }
+
+    /// Render a complete screen-space material, including style, tint and
+    /// surface alpha. With no material the style supplies the blur radius.
+    /// The callback runs for each visible panel. [StyledGlassMaterialRequest::texture]
+    /// can reuse the previous software rendering inside that callback.
+    /// Return `None` to use the prepared texture or the flat fallback.
+    pub fn styled_material_with(
+        mut self,
+        material: impl Into<Option<GlassMaterial>>,
+        render: impl FnOnce(&Ui, StyledGlassMaterialRequest) -> Option<TextureId> + 'a,
+    ) -> Self {
+        self.layers = [None; 3];
+        self.renderer = Some(MaterialRenderer {
+            material: material.into(),
+            render: RenderSource::Styled(Box::new(render)),
+        });
+        self
+    }
+
+    /// Shade a recorded layer on the CPU without a custom shader. Keep one
+    /// texture slot per visible panel across frames. When the recording and
+    /// optics match, the previous texture can be drawn without rendering or
+    /// uploading it again. Leave the slot untouched or clear it to invalidate.
+    /// For sources containing image textures use [Self::styled_material_with]
+    /// and [StyledGlassMaterialRequest::sample_with].
+    ///
+    /// ```
+    /// # fn paint(ui: &egui::Ui, rect: egui::Rect, source: &miuix::backdrop::LayerBackdrop,
+    /// #          output: &mut Option<egui::TextureHandle>) {
+    /// miuix::GlassEffect::new()
+    ///     .style(miuix::glass_style::GlassDefaults::style(ui.visuals().dark_mode))
+    ///     .software_backdrop(source, None, output)
+    ///     .paint(ui, rect);
+    /// # }
+    /// ```
+    pub fn software_backdrop(
+        mut self,
+        source: &'a LayerBackdrop,
+        material: impl Into<Option<GlassMaterial>>,
+        output: &'a mut Option<TextureHandle>,
+    ) -> Self {
+        self.layers = [None; 3];
+        self.renderer = Some(MaterialRenderer {
+            material: material.into(),
+            render: RenderSource::Software(source, output),
         });
         self
     }
@@ -184,7 +321,7 @@ impl<'a> GlassEffect<'a> {
         self
     }
 
-    /// Dither coefficient for [Self::material_with]. Nonpositive values
+    /// Dither coefficient for rendered material requests. Nonpositive values
     /// disable the final noise pass. Prepared textures already include noise.
     pub fn noise_coefficient(mut self, coefficient: f32) -> Self {
         if coefficient.is_finite() {
@@ -301,8 +438,14 @@ impl<'a> GlassEffect<'a> {
         };
         let end = (prepared.is_none() && self.alpha < 1.0)
             .then(|| ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx()));
+        let material = renderer.material.unwrap_or_else(|| {
+            GlassMaterial::new(
+                self.style.blur.small / GlassDefaults::SOURCE_DENSITY,
+                GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+            )
+        });
         let request = GlassMaterialRequest {
-            material: renderer.material,
+            material,
             underlay: self.underlay,
             alpha: self.alpha,
             noise_coefficient: self.noise_coefficient,
@@ -312,11 +455,21 @@ impl<'a> GlassEffect<'a> {
             shape: self.shape,
             right_to_left,
             shading: self.shading,
+        }
+        .with_style(self.style)
+        .tint(self.tint);
+        let (rendered, includes_tint) = match renderer.render {
+            RenderSource::Custom(render) => (render(ui, request), false),
+            RenderSource::Styled(render) => (render(ui, request), true),
+            RenderSource::Software(source, output) => (request.texture(ui, source, output), true),
         };
-        if let Some(id) = (renderer.render)(ui, request) {
-            // Without shading, Glass.kt scales the material layers only.
-            // A second fade of the entire texture would weaken the blur.
-            return Some((id, if self.shading { self.alpha } else { 1.0 }));
+        if let Some(id) = rendered {
+            // The shader has applied the material and surface alpha already.
+            // Prepared textures retain the separate fixed-function tint.
+            if includes_tint {
+                self.tint = None;
+            }
+            return Some((id, 1.0));
         }
         if let Some(end) = end {
             // The panel measured content at full opacity before the host
@@ -370,6 +523,7 @@ impl<'a> GlassEffect<'a> {
             let end = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
             (blend, end)
         });
+        let surface = self.tint.unwrap_or(self.style.inner.tint);
         let texture = self
             .resolve_texture(ui, rect, slot, right_to_left)
             .and_then(|(id, opacity)| backdrop(ui.painter(), &path, id, opacity));
@@ -389,14 +543,9 @@ impl<'a> GlassEffect<'a> {
                 if let Some(tint) = self.tint {
                     body.push(flat(tint));
                 }
-                let surface =
-                    self.tint
-                        .unwrap_or(Color32::from_gray(if palette.dark { 15 } else { 230 }));
-                rim = Some((
-                    self.rim
-                        .unwrap_or_else(|| GlassRim::for_theme(palette.dark)),
-                    surface,
-                ));
+                if self.style.background.un_shade < 0.999 {
+                    rim = Some((self.rim.unwrap_or_else(|| self.style.into()), surface));
+                }
             }
         } else {
             body.push(flat(self.fallback.unwrap_or(palette.surface_container)));

@@ -2,6 +2,7 @@
 
 //! Native Tauri surfaces sharing one Tao event loop. No WebViews.
 mod dialog;
+mod dispatch;
 #[cfg(windows)]
 mod ime;
 #[cfg(test)]
@@ -25,7 +26,7 @@ use tauri_runtime_wry::{
     self as runtime, EventLoopIterationContext, Message, Plugin, PluginBuilder, WebContextStore,
     WindowMessage,
     tao::{
-        event::{Event, WindowEvent},
+        event::{Event, StartCause, WindowEvent},
         event_loop::{ControlFlow, EventLoopProxy, EventLoopWindowTarget},
     },
 };
@@ -133,6 +134,7 @@ pub fn run(
     let completed = smoke.then(|| Arc::new(AtomicBool::new(false)));
     app.wry_plugin(Host {
         views: [Some(main), child],
+        wake: FrameWake::default(),
         smoke: completed
             .as_ref()
             .map(|done| (Smoke::new(two_windows), Arc::clone(done))),
@@ -405,29 +407,14 @@ impl View {
                 if active {
                     self.redraw();
                 }
-                // Only the owner sets the logical viewport, even while the
-                // dialog is visible on a monitor with another scale factor.
+                if dispatch::update_viewport(dialog, event, &mut self.size, &mut self.scale) {
+                    self.repaint.invalidate_layout();
+                }
                 if dialog {
                     return;
                 }
                 if !matches!(event, WindowEvent::Moved(_)) {
                     self.visibility.checked = false;
-                }
-                let previous = (self.size, self.scale);
-                match event {
-                    WindowEvent::Resized(s) => self.size = [s.width, s.height],
-                    WindowEvent::ScaleFactorChanged {
-                        scale_factor,
-                        new_inner_size,
-                        ..
-                    } => {
-                        self.scale = *scale_factor as f32;
-                        self.size = [new_inner_size.width, new_inner_size.height];
-                    }
-                    _ => {}
-                }
-                if previous != (self.size, self.scale) {
-                    self.repaint.invalidate_layout();
                 }
             }
             WindowEvent::ThemeChanged(_) if !dialog => {}
@@ -579,9 +566,19 @@ impl View {
             return Err("Window popup request and native presentation target disagree".into());
         }
         let target = if let Some(d) = self.dialog.as_mut().filter(|_| popup) {
-            d.align(&self.window, self.size)?;
-            if probe {
-                smoke::check_popup(&self.window, &d.window, self.size, self.scale)?;
+            if !probe || !self.probe.waiting_for_alignment() {
+                d.align(&self.window, self.size)?;
+            }
+            if probe
+                && !self
+                    .probe
+                    .check_popup(&self.window, &d.window, self.size, self.scale)?
+            {
+                // Keep the frame and texture delta together. A retry checks
+                // geometry without resending the resize or advancing egui.
+                self.repaint
+                    .timed_out(Instant::now(), (out, requested), after_present);
+                return Ok(());
             }
             self.gpu.acquire_dialog(self.size)?
         } else {
@@ -688,8 +685,41 @@ fn native_cursor(cursor: egui::CursorIcon) -> tauri::CursorIcon {
     }
 }
 
+#[derive(Default)]
+struct FrameWake {
+    frame_poll: bool,
+}
+
+impl FrameWake {
+    fn schedule(&mut self, next: Instant, now: Instant) -> ControlFlow {
+        // On Windows Tao 0.38 boxes every WaitUntil deadline and hands it
+        // to a timer thread, even for the next frame of a vsynced animation.
+        // Poll posts the same wake directly to the event thread.
+        self.frame_poll = cfg!(windows) && next <= now;
+        if self.frame_poll {
+            ControlFlow::Poll
+        } else {
+            ControlFlow::WaitUntil(next)
+        }
+    }
+
+    fn consume_poll(&mut self, cause: &StartCause, flow: &mut ControlFlow) -> bool {
+        // Wry maps NewEvents(Poll) to RunEvent::Resumed. Consume only our
+        // own one-shot wake, leaving lifecycle and external events to Wry.
+        if std::mem::take(&mut self.frame_poll)
+            && matches!(cause, StartCause::Poll)
+            && matches!(flow, ControlFlow::Poll)
+        {
+            *flow = ControlFlow::Wait;
+            return true;
+        }
+        false
+    }
+}
+
 struct Host {
     views: [Option<Box<View>>; 2],
+    wake: FrameWake,
     smoke: Option<(Smoke, Arc<AtomicBool>)>,
 }
 
@@ -828,11 +858,16 @@ impl Plugin<AppEvent> for Host {
         if matches!(flow, ControlFlow::ExitWithCode(_)) {
             return false;
         }
+        if let Event::NewEvents(cause) = event
+            && self.wake.consume_poll(cause, flow)
+        {
+            return true;
+        }
         if matches!(event, Event::RedrawEventsCleared) {
-            // Wry resets ControlFlow to Wait in its default handler. Only take
-            // over this final event and only if a deadline or exit is pending.
+            // Wry resets ControlFlow to Wait in its default handler. Let it
+            // handle idle loops, and override the flow only for a wake or exit.
             match self.render_due() {
-                Ok(Some(next)) => *flow = ControlFlow::WaitUntil(next),
+                Ok(Some(next)) => *flow = self.wake.schedule(next, Instant::now()),
                 Ok(None) => return false,
                 Err(err) => {
                     eprintln!("Render failed: {err}");
@@ -842,45 +877,23 @@ impl Plugin<AppEvent> for Host {
             return true;
         }
 
-        // Tao IDs and runtime IDs are distinct. Native events use the former,
-        // programmatic close/destroy messages already carry the latter.
-        let id = match event {
-            Event::WindowEvent { window_id, .. } | Event::RedrawRequested(window_id) => {
-                iteration.window_id_map.get(window_id)
-            }
-            Event::UserEvent(Message::Window(
-                id,
-                WindowMessage::Close
-                | WindowMessage::Destroy
-                | WindowMessage::Show
-                | WindowMessage::Hide
-                | WindowMessage::Minimize
-                | WindowMessage::Unminimize,
-            )) => Some(*id),
-            Event::UserEvent(Message::Window(id, message)) if caption::changes_mode(message) => {
-                Some(*id)
-            }
-            _ => None,
+        use dispatch::Signal;
+
+        let Some((id, signal)) = Signal::decode(event, |id| iteration.window_id_map.get(id)) else {
+            return false;
         };
-        let route = id.and_then(|id| {
+        // Drop the Wry windows borrow before callbacks that issue commands.
+        let target = {
             let windows = iteration.windows.0.borrow();
-            let label = windows.get(&id)?.label();
-            LABELS
-                .iter()
-                .position(|l| *l == label)
-                .map(|slot| (slot, false))
-                .or_else(|| {
-                    dialog::LABELS
-                        .iter()
-                        .position(|l| *l == label)
-                        .map(|slot| (slot, true))
-                })
-        });
-        let Some((slot, dialog)) = route else {
+            windows
+                .get(&id)
+                .and_then(|window| dispatch::route(&mut self.views, window.label()))
+        };
+        let Some((slot, dialog, view)) = target else {
             return false;
         };
         if let Some((test, _)) = &mut self.smoke
-            && let Event::WindowEvent { event, .. } = event
+            && let Signal::Input(event) = &signal
         {
             match event {
                 WindowEvent::Focused(true) => {
@@ -892,64 +905,41 @@ impl Plugin<AppEvent> for Host {
                 _ => {}
             }
         }
-        if let Some(view) = &mut self.views[slot] {
-            match event {
-                Event::WindowEvent {
-                    event: WindowEvent::Destroyed,
-                    ..
+        match signal {
+            Signal::Destroyed | Signal::Destroy if dialog => drop(view.remove_dialog()),
+            Signal::Destroyed => self.destroyed(slot),
+            Signal::Close => {
+                if dialog && view.smoke && !view.probe.receive_close() {
+                    return true;
                 }
-                | Event::UserEvent(Message::Window(_, WindowMessage::Destroy))
-                    if dialog =>
-                {
-                    drop(view.remove_dialog());
-                }
-                Event::WindowEvent {
-                    event: WindowEvent::Destroyed,
-                    ..
-                } => self.destroyed(slot),
-                Event::WindowEvent {
-                    event: WindowEvent::CloseRequested,
-                    ..
-                }
-                | Event::UserEvent(Message::Window(_, WindowMessage::Close)) => {
-                    if dialog || view.dialog_active() {
-                        if view.dialog_active() {
-                            view.dismiss();
-                        }
-                        // The retained popup closes logically, not natively.
-                        return true;
-                    }
-                    view.close_requested = true;
-                    view.redraw();
-                }
-                Event::UserEvent(Message::Window(_, WindowMessage::Destroy)) => view.stop(),
-                Event::UserEvent(Message::Window(
-                    _,
-                    WindowMessage::Show
-                    | WindowMessage::Hide
-                    | WindowMessage::Minimize
-                    | WindowMessage::Unminimize,
-                )) if !dialog => {
-                    view.visibility.checked = false;
-                    if view.caption.invalidate() {
-                        view.repaint.invalidate_layout();
-                    }
-                    view.redraw();
-                }
-                Event::UserEvent(Message::Window(_, message))
-                    if !dialog && caption::changes_mode(message) =>
-                {
-                    if view.caption.invalidate() {
-                        view.repaint.invalidate_layout();
+                if dispatch::close(dialog, view.dialog_active(), &mut view.escape) {
+                    if view.escape {
                         view.redraw();
                     }
+                    return true;
                 }
-                Event::WindowEvent { event, .. } => view.handle(event, dialog),
-                Event::RedrawRequested(_) if !view.closing && (!dialog || view.dialog_active()) => {
-                    view.repaint.expose(Instant::now());
-                }
-                _ => {}
+                view.close_requested = true;
+                view.redraw();
             }
+            Signal::Destroy => view.stop(),
+            Signal::Visibility if !dialog => {
+                view.visibility.checked = false;
+                if view.caption.invalidate() {
+                    view.repaint.invalidate_layout();
+                }
+                view.redraw();
+            }
+            Signal::Caption if !dialog => {
+                if view.caption.invalidate() {
+                    view.repaint.invalidate_layout();
+                    view.redraw();
+                }
+            }
+            Signal::Input(event) => view.handle(event, dialog),
+            Signal::Expose if !view.closing && (!dialog || view.dialog_active()) => {
+                view.repaint.expose(Instant::now());
+            }
+            _ => {}
         }
         // Tauri must still dispatch close listeners and remove destroyed windows.
         false

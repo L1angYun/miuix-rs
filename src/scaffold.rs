@@ -383,7 +383,7 @@ pub struct PullToRefreshState {
     gesture: Option<pull::Gesture>,
     edge: pull::Edge,
     haptic: crate::haptic::ScrollEndHaptic,
-    frame: Option<u64>,
+    animation_sample: Option<(u64, f64)>,
     offset: f32,
     content_height: f32,
     velocity: f32,
@@ -521,7 +521,17 @@ impl<'a> PullToRefresh<'a> {
         let mut state = ui
             .data(|d| d.get_temp::<PullToRefreshState>(id))
             .unwrap_or_default();
-        let time = ui.input(|i| i.time);
+        // Without an explicit host timestamp egui advances its clock on
+        // every pass. Both header animations use one sample per frame.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let time = match state.animation_sample {
+            Some((sample, time)) if sample == frame => time,
+            _ => {
+                let time = ui.input(|i| i.time);
+                state.animation_sample = Some((frame, time));
+                time
+            }
+        };
         let height = ui.ctx().screen_rect().height().max(1.);
         let full = height / 3.;
         let rest = height / 24.;
@@ -544,7 +554,7 @@ impl<'a> PullToRefresh<'a> {
                 state.drag_offset = rest;
             }
             state.phase = RefreshState::Refreshing;
-            state.gesture = None;
+            state.cancel_gesture(ui, id.with("drag"));
             state.edge = Default::default();
             state.velocity = 0.;
         } else if state.phase == RefreshState::Refreshing {

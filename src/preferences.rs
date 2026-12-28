@@ -32,15 +32,38 @@ use egui::{Rect, Sense, Vec2, vec2};
 #[cfg(test)]
 use crate::Palette;
 use crate::{
-    Checkbox, Preference, RadioButton, RangeSlider, Slider, SliderHapticEffect, SliderResponse,
-    Switch, surfaces::PreferenceAction, typography::platform_dp,
+    Checkbox, CheckboxColors, Preference, RadioButton, RadioButtonColors, RangeSlider, Slider,
+    SliderColors, SliderHapticEffect, SliderResponse, Switch, SwitchColors, ToggleableState,
+    surfaces::{BasicComponentColors, PreferenceAction},
+    typography::platform_dp,
 };
+
+mod colors;
+pub use colors::{EndActionColors, RadioButtonPreferenceColors};
 
 // Each convenience widget forwards the same header options to BasicComponent.
 macro_rules! row_options {
     () => {
         pub fn summary(mut self, summary: &'a str) -> Self {
             self.row = self.row.summary(summary);
+            self
+        }
+
+        /// Replace the visible labels with a column. The title still names the row.
+        pub fn content(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+            self.row = self.row.content(content);
+            self
+        }
+
+        /// Override the built-in title ink for this row.
+        pub fn title_color(mut self, colors: BasicComponentColors) -> Self {
+            self.row = self.row.title_color(colors);
+            self
+        }
+
+        /// Override the built-in summary ink for this row.
+        pub fn summary_color(mut self, colors: BasicComponentColors) -> Self {
+            self.row = self.row.summary_color(colors);
             self
         }
 
@@ -83,6 +106,7 @@ pub struct SwitchPreference<'a> {
     end: Option<PreferenceAction<'a>>,
     checked: &'a mut bool,
     reverse: Option<bool>,
+    colors: Option<SwitchColors>,
 }
 
 impl<'a> SwitchPreference<'a> {
@@ -92,6 +116,7 @@ impl<'a> SwitchPreference<'a> {
             end: None,
             checked,
             reverse: None,
+            colors: None,
         }
     }
 
@@ -102,6 +127,12 @@ impl<'a> SwitchPreference<'a> {
         self.reverse = Some(reverse);
         self
     }
+
+    /// Customize only this row's switch track and thumb.
+    pub fn switch_colors(mut self, colors: SwitchColors) -> Self {
+        self.colors = Some(colors);
+        self
+    }
 }
 
 impl Widget for SwitchPreference<'_> {
@@ -110,6 +141,9 @@ impl Widget for SwitchPreference<'_> {
         let row = self.row.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = platform_dp(ui, 8.);
             let mut switch = Switch::new(&mut *self.checked);
+            if let Some(colors) = self.colors {
+                switch = switch.colors(colors);
+            }
             if let Some(reverse) = self.reverse {
                 switch = switch.reverse_direction(reverse);
             }
@@ -228,6 +262,7 @@ fn choice_row(
 
 enum Checked<'a> {
     Bound(&'a mut bool),
+    Controlled(bool),
     ReadOnly(bool),
 }
 
@@ -239,6 +274,7 @@ pub struct CheckboxPreference<'a> {
     location: CheckboxLocation,
     checked: Checked<'a>,
     mixed: bool,
+    colors: Option<CheckboxColors>,
 }
 
 impl<'a> CheckboxPreference<'a> {
@@ -251,13 +287,21 @@ impl<'a> CheckboxPreference<'a> {
         Self::build(title, Checked::ReadOnly(checked))
     }
 
+    /// Report clicks on either the row or the indicator without writing a value.
+    /// Rebuild with the caller's chosen state, including an indeterminate state.
+    pub fn controlled(title: &'a str, state: ToggleableState) -> Self {
+        Self::build(title, Checked::Controlled(state == ToggleableState::On))
+            .indeterminate(state == ToggleableState::Indeterminate)
+    }
+
     fn build(title: &'a str, checked: Checked<'a>) -> Self {
         Self {
-            row: Preference::new(title).interactive(matches!(checked, Checked::Bound(_))),
+            row: Preference::new(title).interactive(!matches!(checked, Checked::ReadOnly(_))),
             end: None,
             location: ChoiceLocation::Start,
             checked,
             mixed: false,
+            colors: None,
         }
     }
 
@@ -265,6 +309,12 @@ impl<'a> CheckboxPreference<'a> {
 
     pub fn location(mut self, location: CheckboxLocation) -> Self {
         self.location = location;
+        self
+    }
+
+    /// Style the checkbox independently of the surrounding labels.
+    pub fn checkbox_colors(mut self, colors: CheckboxColors) -> Self {
+        self.colors = Some(colors);
         self
     }
 
@@ -278,16 +328,33 @@ impl<'a> CheckboxPreference<'a> {
 impl Widget for CheckboxPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
+        let indicator = |ui: &mut Ui, mut checkbox: Checkbox<'_>| {
+            if let Some(colors) = self.colors {
+                checkbox = checkbox.colors(colors);
+            }
+            ui.add(checkbox.indeterminate(self.mixed))
+        };
         let (response, checked) = match self.checked {
             Checked::Bound(checked) => {
                 let result = choice_row(self.row, ui, self.location, self.end, |ui| {
-                    ui.add(Checkbox::new(&mut *checked).indeterminate(self.mixed))
+                    indicator(ui, Checkbox::new(&mut *checked))
                 });
                 (toggle_response(result, checked), *checked)
             }
+            Checked::Controlled(checked) => {
+                let state = if checked {
+                    ToggleableState::On
+                } else {
+                    ToggleableState::Off
+                };
+                let result = choice_row(self.row, ui, self.location, self.end, |ui| {
+                    indicator(ui, Checkbox::controlled(state))
+                });
+                (result.response | result.inner, checked)
+            }
             Checked::ReadOnly(checked) => {
                 let result = choice_row(self.row, ui, self.location, self.end, |ui| {
-                    ui.add(Checkbox::read_only(checked).indeterminate(self.mixed))
+                    indicator(ui, Checkbox::read_only(checked))
                 });
                 (result.response, checked)
             }
@@ -312,6 +379,7 @@ pub struct RadioButtonPreference<'a> {
     end: Option<PreferenceAction<'a>>,
     location: RadioButtonLocation,
     selected: bool,
+    indicator_colors: Option<RadioButtonColors>,
 }
 
 impl<'a> RadioButtonPreference<'a> {
@@ -323,6 +391,7 @@ impl<'a> RadioButtonPreference<'a> {
             end: None,
             location: ChoiceLocation::Start,
             selected,
+            indicator_colors: None,
         }
     }
 
@@ -331,6 +400,23 @@ impl<'a> RadioButtonPreference<'a> {
     /// An unclickable row keeps the current selection's colors.
     pub fn clickable(mut self, clickable: bool) -> Self {
         self.row = self.row.interactive(clickable);
+        self
+    }
+
+    /// Choose title and summary colors for the current selection.
+    pub fn colors(mut self, colors: RadioButtonPreferenceColors) -> Self {
+        let (title, summary) = if self.selected {
+            (colors.selected_title_color, colors.selected_summary_color)
+        } else {
+            (colors.title_color, colors.summary_color)
+        };
+        self.row = self.row.title_color(title).summary_color(summary);
+        self
+    }
+
+    /// Customize the selected mark separately from the row's text.
+    pub fn radio_button_colors(mut self, colors: RadioButtonColors) -> Self {
+        self.indicator_colors = Some(colors);
         self
     }
 
@@ -344,9 +430,22 @@ impl Widget for RadioButtonPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
         let result = choice_row(self.row, ui, self.location, self.end, |ui| {
-            ui.add(RadioButton::read_only(self.selected))
+            let mut indicator = RadioButton::read_only(self.selected);
+            if let Some(colors) = self.indicator_colors {
+                indicator = indicator.colors(colors);
+            }
+            ui.add(indicator)
         });
         let response = result.response;
+        // The row owns selection. The passive indicator must not emit a second request.
+        if response.enabled() && response.sense.senses_click() && response.clicked() {
+            let kind = if self.selected {
+                crate::HapticFeedbackType::ToggleOff
+            } else {
+                crate::HapticFeedbackType::ToggleOn
+            };
+            crate::perform_haptic_feedback(ui.ctx(), response.id, kind);
+        }
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::RadioButton,
@@ -367,6 +466,7 @@ pub struct ArrowPreference<'a> {
     row: Preference<'a>,
     end: Option<PreferenceAction<'a>>,
     value: Option<&'a str>,
+    action_colors: Option<EndActionColors>,
 }
 
 impl<'a> ArrowPreference<'a> {
@@ -375,6 +475,7 @@ impl<'a> ArrowPreference<'a> {
             row: Preference::new(title).clickable(),
             end: None,
             value: None,
+            action_colors: None,
         }
     }
 
@@ -391,11 +492,17 @@ impl<'a> ArrowPreference<'a> {
         self
     }
 
+    /// Override the value and chevron ink without coloring custom actions.
+    pub fn end_action_colors(mut self, colors: EndActionColors) -> Self {
+        self.action_colors = Some(colors);
+        self
+    }
+
     /// Insert custom end actions before the value and chevron. Their response
     /// is independent of the main navigation click.
     pub fn show<R>(self, ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         self.row.show(ui, |ui| {
-            end_actions::preference(ui, true, self.value, None, |ui| {
+            end_actions::preference(ui, true, self.value, self.action_colors, None, |ui| {
                 if let Some(end) = self.end {
                     end(ui);
                 }
@@ -415,10 +522,12 @@ impl Widget for ArrowPreference<'_> {
 #[must_use = "add the slider preference with ui.add(...)"]
 pub struct SliderSetting<'a, S> {
     row: Preference<'a>,
+    has_title: bool,
     end: Option<PreferenceAction<'a>>,
     slider: S,
     track_height: f32,
     value: Option<&'a str>,
+    action_colors: Option<EndActionColors>,
     clickable: bool,
 }
 
@@ -449,7 +558,12 @@ pub type SliderPreference<'a> = SliderSetting<'a, Slider<'a>>;
 pub type RangeSliderPreference<'a> = SliderSetting<'a, RangeSlider<'a>>;
 impl<'a> SliderSetting<'a, Slider<'a>> {
     pub fn new(title: &'a str, value: &'a mut f32, range: RangeInclusive<f32>) -> Self {
-        Self::from_track(title, Slider::new(value, range))
+        Self::from_track(Some(title), Slider::new(value, range))
+    }
+
+    /// Omit the title line. A summary or actions can still appear above the track.
+    pub fn untitled(value: &'a mut f32, range: RangeInclusive<f32>) -> Self {
+        Self::from_track(None, Slider::new(value, range))
     }
 
     /// Set the number of intermediate stops, excluding both endpoints.
@@ -486,6 +600,12 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
         self.with_track_height(thickness, Slider::thickness)
     }
 
+    /// Override colors only for the embedded slider.
+    pub fn slider_colors(mut self, colors: SliderColors) -> Self {
+        self.slider = self.slider.colors(colors);
+        self
+    }
+
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
         self.slider = self.slider.reverse_direction(reverse);
         self
@@ -498,7 +618,12 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
 }
 impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     pub fn new(title: &'a str, value: &'a mut [f32; 2], range: RangeInclusive<f32>) -> Self {
-        Self::from_track(title, RangeSlider::new(value, range))
+        Self::from_track(Some(title), RangeSlider::new(value, range))
+    }
+
+    /// Omit the title line. A summary or actions can still appear above the track.
+    pub fn untitled(value: &'a mut [f32; 2], range: RangeInclusive<f32>) -> Self {
+        Self::from_track(None, RangeSlider::new(value, range))
     }
 
     /// Set the number of intermediate stops, excluding both endpoints.
@@ -535,6 +660,12 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
         self.with_track_height(thickness, RangeSlider::thickness)
     }
 
+    /// Override colors for the range track, key points and both thumbs.
+    pub fn slider_colors(mut self, colors: SliderColors) -> Self {
+        self.slider = self.slider.colors(colors);
+        self
+    }
+
     /// Report one edit completion even if the active thumb changed during the drag.
     pub fn show_with_finished(self, ui: &mut Ui) -> InnerResponse<SliderResponse> {
         self.show_with(ui, RangeSlider::show)
@@ -543,13 +674,15 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
 impl<'a, S: Widget> SliderSetting<'a, S> {
     row_options!();
 
-    fn from_track(title: &'a str, slider: S) -> Self {
+    fn from_track(title: Option<&'a str>, slider: S) -> Self {
         Self {
-            row: Preference::new(title),
+            row: Preference::new(title.unwrap_or_default()),
+            has_title: title.is_some(),
             end: None,
             slider,
             track_height: 28.,
             value: None,
+            action_colors: None,
             clickable: false,
         }
     }
@@ -574,6 +707,12 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
         self
     }
 
+    /// Override the value and optional chevron separately from the slider.
+    pub fn end_action_colors(mut self, colors: EndActionColors) -> Self {
+        self.action_colors = Some(colors);
+        self
+    }
+
     /// The outer response belongs to the heading and `inner` belongs to the
     /// slider. Inspect `inner.changed()` and `inner.drag_stopped()` separately.
     pub fn show(self, ui: &mut Ui) -> InnerResponse<Response> {
@@ -587,11 +726,21 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
             |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let margin = self.row.margin;
-                let header = self.row.above_track().show(ui, |ui| {
-                    if self.clickable || self.value.is_some() || self.end.is_some() {
-                        end_actions::preference(ui, self.clickable, self.value, self.end, |_| ());
-                    }
-                });
+                let header = self
+                    .row
+                    .above_track(self.track_height, self.has_title)
+                    .show(ui, |ui| {
+                        if self.clickable || self.value.is_some() || self.end.is_some() {
+                            end_actions::preference(
+                                ui,
+                                self.clickable,
+                                self.value,
+                                self.action_colors,
+                                self.end,
+                                |_| (),
+                            );
+                        }
+                    });
                 // Leave room for both round caps and some thumb travel.
                 // Preserve asymmetric insets when they fit, shrinking the
                 // larger one first on narrow rows.
@@ -607,6 +756,9 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
                     })
                     .show(ui, |ui| track(self.slider, ui))
                     .inner;
+                // BasicComponent's minimum starts at the header. The cursor
+                // is already below the track and its final bottom padding.
+                ui.expand_to_include_y(header.response.rect.top() + platform_dp(ui, 56.));
                 InnerResponse {
                     response: header.response,
                     inner: slider,

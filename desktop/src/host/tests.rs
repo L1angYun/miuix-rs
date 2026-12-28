@@ -1,6 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Duration, Instant, Repaint, Visibility};
+use super::{ControlFlow, Duration, FrameWake, Instant, Repaint, StartCause, Visibility};
+
+#[test]
+fn due_animation_wakes_once_without_turning_the_next_timer_into_a_poll() {
+    let mut wake = FrameWake::default();
+    let start = Instant::now();
+    let due = Repaint::deadline(start, Duration::ZERO).unwrap();
+    let timer = start + Duration::from_millis(33);
+    for now in [start, start + Duration::from_millis(8)] {
+        let mut flow = wake.schedule(due.min(timer), now);
+        if cfg!(windows) {
+            assert_eq!(flow, ControlFlow::Poll);
+            assert!(wake.consume_poll(&StartCause::Poll, &mut flow));
+            assert_eq!(flow, ControlFlow::Wait);
+        } else {
+            assert_eq!(flow, ControlFlow::WaitUntil(due));
+        }
+        // A different window's retry must still sleep until its deadline.
+        assert_eq!(wake.schedule(timer, now), ControlFlow::WaitUntil(timer));
+        let mut external = ControlFlow::Poll;
+        assert!(!wake.consume_poll(&StartCause::Poll, &mut external));
+        assert_eq!(external, ControlFlow::Poll);
+    }
+}
+
+#[test]
+fn frame_wakes_never_override_startup_or_an_exit() {
+    let mut wake = FrameWake::default();
+    let now = Instant::now();
+    let mut flow = wake.schedule(now, now);
+    assert!(!wake.consume_poll(&StartCause::Init, &mut flow));
+    assert!(!wake.consume_poll(&StartCause::Poll, &mut flow));
+    wake.schedule(now, now);
+    flow = ControlFlow::ExitWithCode(5);
+    assert!(!wake.consume_poll(&StartCause::Poll, &mut flow));
+    assert_eq!(flow, ControlFlow::ExitWithCode(5));
+}
 
 #[test]
 fn zero_sized_and_hidden_windows_sleep_but_restoration_rechecks_visibility() {

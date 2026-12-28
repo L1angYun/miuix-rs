@@ -39,6 +39,130 @@ fn tap(pos: Pos2) -> Vec<Event> {
     events
 }
 
+#[test]
+fn custom_slider_colors_apply_to_both_tracks_and_only_the_requested_widget() {
+    let ctx = Context::default();
+    Colors::fixed(false).apply(&ctx);
+    for range in [false, true] {
+        for enabled in [false, true] {
+            let custom = SliderColors {
+                foreground: Color32::RED,
+                disabled_foreground: Color32::YELLOW,
+                background: Color32::GREEN,
+                disabled_background: Color32::BLUE,
+                thumb: Color32::WHITE,
+                disabled_thumb: Color32::from_white_alpha(150),
+                key_point: Color32::GRAY,
+                key_point_foreground: Color32::BLACK,
+            };
+            let out = frame(&ctx, vec![], |ui| {
+                let initial = SliderColors::of(ui);
+                if range {
+                    let mut values = [0., 0.25];
+                    ui.add_enabled(
+                        enabled,
+                        RangeSlider::new(&mut values, 0.0..=1.)
+                            .colors(custom)
+                            .steps(1)
+                            .show_key_points(true),
+                    );
+                } else {
+                    let mut value = 0.25;
+                    ui.add_enabled(
+                        enabled,
+                        Slider::new(&mut value, 0.0..=1.)
+                            .colors(custom)
+                            .steps(1)
+                            .show_key_points(true),
+                    );
+                }
+                assert_eq!(SliderColors::of(ui), initial);
+            });
+            let ink = out
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Path(path) => Some(path.fill),
+                    Shape::Circle(circle) => Some(circle.fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (bg, fg, thumb, selected, unselected) = if enabled {
+                (
+                    custom.background,
+                    custom.foreground,
+                    custom.thumb,
+                    custom.key_point_foreground,
+                    custom.key_point,
+                )
+            } else {
+                let t = custom.disabled_thumb;
+                (
+                    custom.disabled_background,
+                    custom.disabled_foreground,
+                    t,
+                    t.gamma_multiply(0.6),
+                    t.gamma_multiply(0.3),
+                )
+            };
+            let mut expected = vec![bg, fg, selected, unselected, unselected, thumb];
+            if range {
+                expected.push(thumb);
+            }
+            assert_eq!(ink, expected);
+        }
+    }
+}
+
+#[test]
+fn thin_range_tracks_clip_the_fixed_size_marks_to_both_caps() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut rect = Rect::NOTHING;
+        let output = frame(&ctx, vec![], |ui| {
+            ui.scope_builder(
+                egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl)),
+                |ui| {
+                    let mut values = [0.25, 0.75];
+                    rect = ui
+                        .add(
+                            RangeSlider::new(&mut values, 0.0..=1.)
+                                .width(104.)
+                                .thickness(4.)
+                                .steps(1)
+                                .show_key_points(true),
+                        )
+                        .rect;
+                },
+            );
+        });
+        let contour = crate::geometry::squircle_points(rect, 2.);
+        let mut ends = [false; 2];
+        for entry in &output.shapes {
+            match &entry.shape {
+                Shape::Circle(c) if c.radius > 2. => {
+                    assert_eq!(entry.clip_rect.intersect(rect), entry.clip_rect);
+                    assert_eq!(c.center.x, rect.center().x);
+                }
+                Shape::Vec(parts) => {
+                    for part in parts {
+                        let Shape::Mesh(m) = part else { continue };
+                        assert!(m.is_valid());
+                        for vertex in &m.vertices {
+                            for (&a, &b) in contour.iter().zip(contour.iter().cycle().skip(1)) {
+                                assert!((vertex.pos - a).dot((b - a).rot90()) < 0.001);
+                            }
+                            ends[usize::from(vertex.pos.x > rect.center().x)] = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ends, [true, true]);
+    }
+}
+
 fn haptics(ctx: &Context) -> Vec<crate::haptic::HapticFeedbackType> {
     crate::haptic::take_haptic_events(ctx)
         .into_iter()

@@ -20,6 +20,38 @@ struct Layer {
     source: Rgb,
 }
 
+/// Blend a single isolated paint layer. Premultiplied mesh output must not
+/// round-trip through straight 8-bit color, especially on antialiased edges.
+pub(super) fn composite_content(dst: &mut [Color32], src: &[Color32], mode: BlurBlendMode) {
+    debug_assert_eq!(dst.len(), src.len());
+    debug_assert!(mode as u8 <= BlurBlendMode::Luminosity as u8);
+    match mode {
+        BlurBlendMode::Clear => return dst.fill(Color32::TRANSPARENT),
+        BlurBlendMode::Src => return dst.copy_from_slice(src),
+        BlurBlendMode::Dst => return,
+        BlurBlendMode::DstIn => {
+            for (pixel, mask) in dst.iter_mut().zip(src) {
+                *pixel = pixel.gamma_multiply_u8(mask.a());
+            }
+            return;
+        }
+        _ => {}
+    }
+    let pass = BlendPass::new(&BlurColors::default());
+    let rgba = |p: Color32| p.to_array().map(|v| v as f32 / 255.);
+    for (pixel, &top) in dst.iter_mut().zip(src) {
+        let layer = Layer {
+            mode,
+            color: rgba(top),
+            ..Default::default()
+        };
+        let [r, g, b, a] = pass
+            .compose(&layer, rgba(*pixel))
+            .map(|v| (v * 255.).round() as u8);
+        *pixel = Color32::from_rgba_premultiplied(r, g, b, a);
+    }
+}
+
 pub(super) struct BlendPass {
     layers: [Layer; BlurColors::MAX_LAYERS],
     count: usize,

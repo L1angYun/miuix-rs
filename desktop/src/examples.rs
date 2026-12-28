@@ -14,8 +14,8 @@ use egui::{Color32 as C, FontId, Frame, Id, Margin, Ui, vec2};
 use miuix::{
     ArrowPreference, Button, Card, CheckboxPreference, ChoiceLocation, Dialog, DropdownEntry,
     DropdownItem, DropdownMenu, NumberPicker, Palette, Preference, RadioButtonPreference,
-    RangeSlider, RangeSliderPreference, Slider, SliderPreference, SmallTitle, Snackbar,
-    SpinnerPreference, SwitchPreference, Symbol, TextField,
+    RangeSlider, RangeSliderPreference, Slider, SliderHapticEffect, SliderPreference, SmallTitle,
+    Snackbar, SpinnerPreference, SwitchPreference, Symbol, TextField,
 };
 use std::{collections::HashSet, time::Duration};
 
@@ -395,6 +395,9 @@ impl Sliders {
                 .thickness(thickness)
                 .steps(if matches!(i, 1 | 2) { 5 } else { 0 })
                 .show_key_points(i == 2 || i == 3);
+            if matches!(i, 1..=3) {
+                slider = slider.haptic_effect(SliderHapticEffect::Step);
+            }
             if i == 3 {
                 slider = slider.key_points(CUSTOM_MARKS);
             }
@@ -707,6 +710,7 @@ impl Preferences {
                 SliderPreference::new("Steps", &mut self.steps, 0.0..=200.0)
                     .inside_margin(slider_margin)
                     .steps(199)
+                    .haptic_effect(SliderHapticEffect::Step)
                     .value_text(&steps),
             );
             let points = format!("{:.0}/8", self.points);
@@ -714,6 +718,7 @@ impl Preferences {
                 SliderPreference::new("Steps with Key Points", &mut self.points, 0.0..=8.0)
                     .inside_margin(slider_margin)
                     .steps(7)
+                    .haptic_effect(SliderHapticEffect::Step)
                     .show_key_points(true)
                     .value_text(&points),
             );
@@ -723,6 +728,7 @@ impl Preferences {
                     .inside_margin(slider_margin)
                     .value_text(&custom)
                     .key_points(CUSTOM_MARKS)
+                    .haptic_effect(SliderHapticEffect::Step)
                     .show_key_points(true),
             );
             ui.add_enabled(
@@ -743,6 +749,7 @@ impl Preferences {
                 RangeSliderPreference::new("Range with Key Points", &mut self.stops, 0.0..=8.0)
                     .inside_margin(slider_margin)
                     .steps(7)
+                    .haptic_effect(SliderHapticEffect::Step)
                     .show_key_points(true)
                     .value_text(&format!("{a:.0} - {b:.0}")),
             );
@@ -756,6 +763,7 @@ impl Preferences {
                 .inside_margin(slider_margin)
                 .value_text(&format!("{}% - {}%", a.round(), b.round()))
                 .key_points(RANGE_MARKS)
+                .haptic_effect(SliderHapticEffect::Step)
                 .show_key_points(true),
             );
             ui.add_enabled(

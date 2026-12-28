@@ -73,6 +73,57 @@ fn halfway_arc_includes_half_the_minimum_sweep_and_custom_stroke() {
 }
 
 #[test]
+fn translucent_ring_covers_the_minimum_arc_and_meeting_caps_only_once() {
+    let ctx = Context::default();
+    let fg = Color32::from_white_alpha(112);
+    for fraction in [0., 0.5, 0.999] {
+        let (rect, output) = frame(&ctx, 0., || {
+            ProgressIndicator::new(fraction)
+                .circular()
+                .foreground_color(fg)
+        });
+        let mesh = output
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mesh.is_valid());
+        assert!(
+            mesh.vertices
+                .iter()
+                .all(|v| v.pos.is_finite() && v.color.a() <= fg.a())
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|entry| matches!(&entry.shape, Shape::Circle(c) if c.fill == fg))
+        );
+        // Probe the inside of the short arc, then the cap near its start.
+        // At nearly 360 degrees both original cap discs would cover this gap.
+        let start = -std::f32::consts::FRAC_PI_2;
+        let sweep = (0.1 + 359.9 * fraction).to_radians();
+        let gap = std::f32::consts::TAU - sweep;
+        for angle in [start + 0.37 * sweep, start - 0.31 * gap.min(0.1)] {
+            let sample = rect.center() + Vec2::angled(angle) * 13.1;
+            let mut layers = 0;
+            for tri in mesh.triangles() {
+                let vertices = tri.map(|i| mesh.vertices[i as usize]);
+                let [a, b, c] = vertices.map(|v| v.pos);
+                let side = |a: Pos2, b: Pos2| (sample - a).dot((b - a).rot90());
+                let signs = [side(a, b), side(b, c), side(c, a)];
+                if signs.iter().all(|s| *s < 0.) || signs.iter().all(|s| *s > 0.) {
+                    layers += 1;
+                    assert!(vertices.iter().all(|v| v.color == fg));
+                }
+            }
+            assert_eq!(layers, 1, "fraction {fraction}, angle {angle}");
+        }
+    }
+}
+
+#[test]
 fn a_second_indicator_starts_at_zero_while_its_neighbor_keeps_rotating() {
     let ctx = Context::default();
     for (time, n) in [(8., 1), (8.2, 2), (8.4, 2)] {
@@ -133,6 +184,44 @@ fn indeterminate_ring_rotation_and_sweep_have_separate_periods() {
                 < 0.001
         );
     }
+}
+
+#[test]
+fn transparent_motion_keeps_its_phase_without_scheduling_invisible_frames() {
+    let ctx = Context::default();
+    let bar = |color| {
+        ProgressIndicator::indeterminate()
+            .width(200.)
+            .squircle_enabled(false)
+            .background_color(Color32::BLUE)
+            .foreground_color(color)
+    };
+    let requested = || {
+        ctx.repaint_causes()
+            .iter()
+            .any(|c| c.file.ends_with("progress.rs"))
+    };
+    frame(&ctx, 0., || bar(Color32::TRANSPARENT));
+    let (_, hidden) = frame(&ctx, 0.2, || bar(Color32::TRANSPARENT));
+    assert!(!requested());
+    let fills = hidden
+        .iter()
+        .filter_map(|entry| match &entry.shape {
+            Shape::Path(path) => Some(path.fill),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(fills, [Color32::BLUE]);
+    let (_, visible) = frame(&ctx, 0.625, || bar(Color32::RED));
+    assert!(visible.iter().any(|entry| matches!(&entry.shape,
+        Shape::Path(path) if path.fill == Color32::RED && Rect::from_points(&path.points).left() == 100.)));
+    frame(&ctx, 0.65, || bar(Color32::RED));
+    assert!(requested());
+    // A centered dot has zero orbit and no animated pixels.
+    for time in [0.7, 0.8] {
+        frame(&ctx, time, || InfiniteProgressIndicator::new().size(10.));
+    }
+    assert!(!requested());
 }
 
 #[test]

@@ -6,9 +6,9 @@ use std::ops::RangeInclusive;
 
 use crate::{
     controls::{
-        SliderFeedback, SliderHapticEffect, SliderPointer, SliderPoints, SliderResponse,
-        SliderScale as Scale, paint_slider_track, reading_rtl, slider_fraction, slider_hover,
-        slider_pointer, thumb_scale,
+        SliderColors, SliderFeedback, SliderHapticEffect, SliderPointer, SliderPoints,
+        SliderResponse, SliderScale as Scale, paint_slider_track, reading_rtl, slider_fraction,
+        slider_hover, slider_pointer, thumb_scale,
     },
     egui::{
         EventFilter, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo,
@@ -56,6 +56,7 @@ pub struct RangeSlider<'a> {
     show_key_points: bool,
     points: SliderPoints<'a>,
     haptic_effect: SliderHapticEffect,
+    colors: Option<SliderColors>,
 }
 
 impl<'a> RangeSlider<'a> {
@@ -83,6 +84,7 @@ impl<'a> RangeSlider<'a> {
             show_key_points: false,
             points: SliderPoints::default(),
             haptic_effect: SliderHapticEffect::default(),
+            colors: None,
         }
     }
 
@@ -134,6 +136,12 @@ impl<'a> RangeSlider<'a> {
     /// Set pointer feedback. Defaults to [`SliderHapticEffect::Edge`].
     pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
         self.haptic_effect = effect;
+        self
+    }
+
+    /// Override the track, both thumbs and the key point colors.
+    pub fn colors(mut self, colors: SliderColors) -> Self {
+        self.colors = Some(colors);
         self
     }
 }
@@ -429,7 +437,7 @@ impl RangeSlider<'_> {
             let right = physical[usize::from(!rtl)];
             let y = rect.center().y;
             let (fill, knob, foreground, background) =
-                paint_slider_track(ui, &layout, rect, enabled, active.is_some());
+                paint_slider_track(ui, &layout, rect, enabled, active.is_some(), self.colors);
             let selected = Rect::from_min_max(
                 pos2(left - radius, rect.top()),
                 pos2(right + radius, rect.bottom()),
@@ -437,6 +445,10 @@ impl RangeSlider<'_> {
             fill_squircle(painter, selected, radius, fill);
 
             if self.show_key_points && travel > 0.0 {
+                // RangeSliderTrack uses fixed-radius marks inside clipCapsule.
+                // Only a thin track needs to clip the dots at its sides and caps.
+                let clip = (radius < POINT_RADIUS * crate::geometry::DEFAULT_EXTENSION)
+                    .then(|| painter.add(egui::Shape::Noop));
                 self.points.ticks(
                     scale.min,
                     scale.max,
@@ -452,6 +464,10 @@ impl RangeSlider<'_> {
                         painter.circle_filled(pos2(x, y), POINT_RADIUS, color);
                     },
                 );
+                if let Some(first) = clip {
+                    let contour = crate::geometry::squircle_points(rect, radius);
+                    crate::material::clip::children(ui, first, rect, &contour, false);
+                }
             }
 
             // The two thumb hit regions can overlap. Kotlin evaluates both

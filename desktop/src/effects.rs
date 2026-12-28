@@ -8,7 +8,7 @@ use miuix::{
     SliderPreference, SmallTitle, SwitchPreference, geometry::squircle_points,
     typography::TextStyles,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -242,7 +242,6 @@ fn edge(index: usize, dark: bool) -> Option<EdgeStroke> {
 }
 pub struct Effects {
     settings: [Config; 3],
-    wallpaper: Option<TextureHandle>,
     black: Option<BlackMask>,
     blend: [usize; 3],
     stroke: usize,
@@ -269,7 +268,6 @@ impl Default for Effects {
                     ..Default::default()
                 },
             ],
-            wallpaper: None,
             black: None,
             blend: [5, 0, 1],
             stroke: 3,
@@ -279,6 +277,19 @@ impl Default for Effects {
         }
     }
 }
+// BlurBackground and the optional Glass wallpaper share the same image.
+// Keep a single slot while either page is mounted, even when the preview
+// scrolls away. egui drops it at the end of the first unused pass.
+#[derive(Default)]
+struct Wallpaper;
+type WallpaperSlot = Arc<OnceLock<TextureHandle>>;
+
+impl egui::cache::ComputerMut<(), WallpaperSlot> for Wallpaper {
+    fn compute(&mut self, (): ()) -> WallpaperSlot {
+        WallpaperSlot::default()
+    }
+}
+
 fn wallpaper(ctx: &Context) -> TextureHandle {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(include_bytes!(
         "../assets/blur_test.webp"
@@ -307,12 +318,28 @@ fn crop_uv(container_px: egui::Vec2, native: egui::Vec2) -> Rect {
     Rect::from_min_size((-origin / image).to_pos2(), size / image)
 }
 
+fn visible(ui: &Ui, rect: Rect) -> bool {
+    ui.is_visible() && rect.intersect(ui.clip_rect()).is_positive()
+}
+
 impl Effects {
     pub fn background(&mut self, ui: &Ui, rect: Rect) {
         if !rect.is_positive() || !rect.is_finite() {
             return;
         }
-        let tex = self.wallpaper.get_or_insert_with(|| wallpaper(ui.ctx()));
+        let slot = ui.memory_mut(|memory| {
+            memory
+                .caches
+                .cache::<egui::cache::FrameCache<WallpaperSlot, Wallpaper>>()
+                .get(())
+        });
+        // A measuring pass or an off-screen card still participates in
+        // layout. Defer the WebP decode and upload until there are pixels
+        // to draw, outside the egui memory lock.
+        if !visible(ui, rect) {
+            return;
+        }
+        let tex = slot.get_or_init(|| wallpaper(ui.ctx()));
         let uv = crop_uv(rect.size() * ui.pixels_per_point(), tex.size_vec2());
         let mut path = egui::epaint::tessellator::Path::default();
         path.add_line_loop(&squircle_points(rect, 16.));
@@ -352,14 +379,15 @@ impl Effects {
             let wide = window.x >= 840. || (window.x >= 600. && window.y < 1.2 * window.x);
             let colors = miuix::Colors::of(ui);
             let os3 = self.variant == 1;
-            let phase = self
-                .clock
-                .sample(ui, self.dynamic, ui.is_rect_visible(rect), os3);
-            Field::new(os3, wide, colors.dark, true, rect.size(), phase).paint_card(
-                ui,
-                rect,
-                colors.surface,
-            );
+            let show = visible(ui, rect);
+            let phase = self.clock.sample(ui, self.dynamic, show, os3);
+            if show {
+                Field::new(os3, wide, colors.dark, true, rect.size(), phase).paint_card(
+                    ui,
+                    rect,
+                    colors.surface,
+                );
+            }
         }
         let config = &mut self.settings[i];
         let mut area = if i == 0 {
@@ -374,7 +402,7 @@ impl Effects {
             self.blend[i]
         };
         let texture = TextureId::User(u64::MAX - 2 - i as u64);
-        let mask = (i == 2 && ui.is_rect_visible(area)).then(|| {
+        let mask = (i == 2 && visible(ui, area)).then(|| {
             // Compose's DstIn uses the glyphs only as coverage. The
             // background, without text, is the input to the Gaussian.
             const MESSAGE: &str = "Foreground Blur\nMiuix Demo";
@@ -420,7 +448,8 @@ impl Effects {
         });
         // A scrolled-out text mask must not leave a marker that can claim
         // the next page's foreground during a transition.
-        if ui.is_rect_visible(area) {
+        let show = visible(ui, area);
+        if show {
             Preview {
                 config: *config,
                 blend,
@@ -457,7 +486,7 @@ impl Effects {
                 )
                 .paint(ui, area);
         }
-        if i < 2 && ui.is_rect_visible(area) {
+        if i < 2 && show {
             let width = (area.width() - 12.).max(1.);
             let layout = |style: miuix::typography::TextStyle, text: &str, color| {
                 let mut job = style.layout_job(ui, text, color, width);

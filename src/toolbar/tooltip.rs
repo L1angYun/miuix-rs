@@ -289,7 +289,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         let initial = place(estimate);
         let layer = LayerId::new(Order::Tooltip, id);
         let active = state.open() && self.focusable;
-        let mut out = Area::new(id)
+        let measured = Area::new(id)
             .order(layer.order)
             .fixed_pos(initial.min)
             .default_size(estimate)
@@ -315,6 +315,12 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                     })
                     .inner
             });
+        let (inner, scroll) = measured.inner;
+        state.scroll = Some(scroll);
+        let mut out = InnerResponse {
+            inner,
+            response: measured.response,
+        };
         out.response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Other, active, "Tooltip"));
         state.size = out.response.rect.size().min(limit);
@@ -352,7 +358,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         colors: RichTooltipColors,
         content: impl FnOnce(&mut Ui, Color32) -> R,
         on_action: impl FnOnce(),
-    ) -> R {
+    ) -> (R, egui::Id) {
         use TooltipAnchorPosition::{Above, Below};
         let caret = self.caret && matches!(self.position, Above | Below);
         let caret_height = if caret { 8_f32.min(limit.y) } else { 0. };
@@ -444,7 +450,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             ));
         }
         ui.painter().set(bg, Shape::Vec(shapes));
-        result.inner
+        (result.inner, result.id)
     }
 }
 

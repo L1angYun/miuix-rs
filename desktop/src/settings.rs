@@ -381,6 +381,7 @@ impl Settings {
             let slider = ui.add(
                 Slider::new(&mut self.scale, 80.0..=110.0)
                     .key_points(scale::POINTS)
+                    .haptic_effect(miuix::SliderHapticEffect::Step)
                     .show_key_points(true)
                     .magnet_threshold(0.01),
             );

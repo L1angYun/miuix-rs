@@ -428,11 +428,19 @@ impl Progressive {
         self.last = Some((params, density));
     }
 
+    pub(super) fn image_pixels(&self) -> u64 {
+        self.images
+            .iter()
+            .map(|image| super::work::pixels(image.size))
+            .sum()
+    }
+
     pub fn draw(
         &self,
         pipeline: &wgpu::RenderPipeline,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
+        recorder: &mut impl super::work::Recorder,
     ) {
         for image in &self.images {
             let [w, h] = image.size;
@@ -442,6 +450,8 @@ impl Progressive {
                 &image.pass.bind,
                 &image.output,
                 [[0, 0, w, h]],
+                super::work::Filter::Progressive,
+                recorder,
             );
         }
         let [w, h] = layer.size;
@@ -452,6 +462,8 @@ impl Progressive {
             &resolve.bind,
             &layer.output,
             [[0, 0, w, h]],
+            super::work::Filter::Progressive,
+            recorder,
         );
     }
 }

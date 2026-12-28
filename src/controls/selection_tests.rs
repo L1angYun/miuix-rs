@@ -627,6 +627,105 @@ fn tick_path(shapes: &[Shape]) -> &[Pos2] {
 }
 
 #[test]
+fn controlled_checkbox_preserves_the_callers_state_through_activation() {
+    use crate::haptic::{HapticFeedbackType::*, take_haptic_events};
+    use ToggleableState::{Indeterminate, Off, On};
+
+    for (state, selected, kind) in [
+        (Indeterminate, None, SegmentTick),
+        (On, Some(true), ToggleOff),
+        (Off, Some(false), ToggleOn),
+    ] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let (hit, before) = run(&ctx, 0., vec![], |ui| ui.add(Checkbox::controlled(state)));
+        let p = hit.rect.center();
+        let mut activated = false;
+        let out = ctx.run(
+            RawInput {
+                time: Some(0.1),
+                events: vec![Event::PointerMoved(p), press(p, true), press(p, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let response = ui.add(Checkbox::controlled(state));
+                    activated |= response.clicked();
+                    assert!(!response.changed());
+                });
+            },
+        );
+        assert!(activated);
+        let info = out
+            .platform_output
+            .events
+            .iter()
+            .map(|e| e.widget_info())
+            .find(|info| info.typ == WidgetType::Checkbox)
+            .unwrap();
+        assert_eq!(info.selected, selected);
+        let feedback = take_haptic_events(&ctx);
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].kind, kind);
+        if state == Indeterminate {
+            let after = out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>();
+            assert_eq!(tick_path(&before), tick_path(&after));
+        }
+        let (disabled, _) = run(&ctx, 0.2, vec![press(p, true), press(p, false)], |ui| {
+            ui.add_enabled(false, Checkbox::controlled(state))
+        });
+        assert!(!disabled.clicked() && !disabled.changed());
+        assert!(take_haptic_events(&ctx).is_empty());
+    }
+}
+
+#[test]
+fn selection_color_overrides_are_local_and_keep_the_disabled_roles() {
+    let ctx = Context::default();
+    Colors::fixed(false).apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    for enabled in [false, true] {
+        let (_, shapes) = run(&ctx, f64::from(enabled), vec![], |ui| {
+            let defaults = CheckboxColors::of(ui);
+            let colors = CheckboxColors {
+                checked_foreground: Color32::RED,
+                checked_background: Color32::GREEN,
+                disabled_checked_foreground: Color32::BLUE,
+                disabled_checked_background: Color32::YELLOW,
+                ..defaults
+            };
+            ui.add_enabled(
+                enabled,
+                Checkbox::read_only(false)
+                    .indeterminate(true)
+                    .colors(colors),
+            );
+            assert_eq!(CheckboxColors::of(ui), defaults);
+            ui.add_enabled(
+                enabled,
+                RadioButton::read_only(true).colors(RadioButtonColors {
+                    selected: Color32::WHITE,
+                    disabled_selected: Color32::BLACK,
+                }),
+            )
+        });
+        let dots: Vec<_> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Circle(c) => Some(c.fill),
+                _ => None,
+            })
+            .collect();
+        let [bg, tick, radio] = if enabled {
+            [Color32::GREEN, Color32::RED, Color32::WHITE]
+        } else {
+            [Color32::YELLOW, Color32::BLUE, Color32::BLACK]
+        };
+        assert_eq!(dots, [bg, tick, tick, radio, radio]);
+    }
+}
+
+#[test]
 fn independent_trims_extend_once_then_retract_without_a_second_overshoot() {
     let ctx = Context::default();
     let draw = |time, mut on| run(&ctx, time, vec![], |ui| ui.add(Checkbox::new(&mut on))).1;
@@ -671,6 +770,119 @@ fn mixed_checkbox_enters_in_200_ms_and_leaves_in_150_ms() {
 }
 
 #[test]
+fn switch_colors_are_local_and_follow_commit_instead_of_drag_position() {
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let colors = SwitchColors {
+        checked_track: Color32::RED,
+        unchecked_track: Color32::BLUE,
+        disabled_checked_track: Color32::GREEN,
+        disabled_unchecked_track: Color32::YELLOW,
+        checked_thumb: Color32::WHITE,
+        unchecked_thumb: Color32::BLACK,
+        disabled_checked_thumb: Color32::from_gray(128),
+        disabled_unchecked_thumb: Color32::from_gray(64),
+    };
+    let mut frame = 0;
+    let mut draw = |events, enabled, passive, mut checked| {
+        frame += 1;
+        let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+            let switch = if passive {
+                Switch::read_only(checked)
+            } else {
+                Switch::new(&mut checked)
+            };
+            let hit = ui.add_enabled(enabled, switch.colors(colors));
+            assert_eq!(
+                SwitchColors::of(ui),
+                SwitchColors::from_palette(Palette::LIGHT)
+            );
+            hit
+        });
+        (hit.changed(), switch_fills(&shapes))
+    };
+    for passive in [true, false] {
+        for (enabled, checked, expected) in [
+            (false, false, [Color32::YELLOW, Color32::from_gray(64)]),
+            (false, true, [Color32::GREEN, Color32::from_gray(128)]),
+            (true, true, [Color32::RED, Color32::WHITE]),
+            (true, false, [Color32::BLUE, Color32::BLACK]),
+        ] {
+            assert_eq!(draw(vec![], enabled, passive, checked), (false, expected));
+        }
+    }
+    let start = pos2(14., 14.);
+    let end = pos2(35., 14.);
+    draw(
+        vec![Event::PointerMoved(start), press(start, true)],
+        true,
+        false,
+        false,
+    );
+    assert_eq!(
+        draw(vec![Event::PointerMoved(end)], true, false, false),
+        (false, [Color32::BLUE, Color32::BLACK])
+    );
+    assert_eq!(
+        draw(vec![press(end, false)], true, false, false),
+        (true, [Color32::RED, Color32::WHITE])
+    );
+}
+
+fn switch_fills(shapes: &[Shape]) -> [Color32; 2] {
+    let mut fills = shapes.iter().filter_map(|s| match s {
+        Shape::Path(p) if p.closed => Some(p.fill),
+        Shape::Circle(c) => Some(c.fill),
+        _ => None,
+    });
+    [fills.next().unwrap(), fills.next().unwrap()]
+}
+
+#[test]
+fn consecutive_theme_targets_keep_moving_both_switch_colors_then_settle() {
+    let ctx = Context::default();
+    let draw = |frame: u32, level| {
+        Palette {
+            checked: Color32::from_gray(level),
+            on_primary: Color32::from_white_alpha(level),
+            ..Palette::DARK
+        }
+        .apply(&ctx);
+        let (response, shapes) = run(&ctx, f64::from(frame) / 60., vec![], |ui| {
+            ui.add(Switch::read_only(true))
+        });
+        assert!(!response.changed());
+        assert!(crate::haptic::take_haptic_events(&ctx).is_empty());
+        switch_fills(&shapes)
+    };
+    let initial = draw(0, 40);
+    assert_eq!(
+        initial,
+        [Color32::from_gray(40), Color32::from_white_alpha(40)]
+    );
+    assert_eq!(draw(1, 60), initial);
+    for frame in 2..9 {
+        let level = 40 + frame as u8 * 20;
+        let [track, thumb] = draw(frame, level);
+        assert!((41..level).contains(&track.r()));
+        assert!((41..level).contains(&thumb.a()));
+    }
+    for frame in 9..90 {
+        draw(frame, 80);
+    }
+    assert_eq!(
+        draw(90, 80),
+        [Color32::from_gray(80), Color32::from_white_alpha(80)]
+    );
+    assert!(
+        !ctx.repaint_causes()
+            .iter()
+            .any(|cause| cause.file.ends_with("motion.rs"))
+    );
+}
+
+#[test]
 fn switch_and_checkbox_animate_when_only_the_enabled_state_changes() {
     for switch in [false, true] {
         let ctx = Context::default();
@@ -685,12 +897,7 @@ fn switch_and_checkbox_animate_when_only_the_enabled_state_changes() {
                     ui.add_enabled(enabled, Checkbox::new(&mut checked))
                 }
             });
-            let mut fills = shapes.iter().filter_map(|s| match s {
-                Shape::Path(p) if p.closed => Some(p.fill),
-                Shape::Circle(c) => Some(c.fill),
-                _ => None,
-            });
-            [fills.next().unwrap(), fills.next().unwrap()]
+            switch_fills(&shapes)
         };
         let before = draw(0., true);
         assert_eq!(before, [colors.checked, colors.on_primary]);

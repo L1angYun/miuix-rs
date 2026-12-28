@@ -27,6 +27,7 @@ use egui::{
 
 mod interaction;
 mod panel;
+mod resize;
 use interaction::{Edge, Gesture, PressTargets};
 
 const MARGIN: f32 = GlassNavigationRail::MARGIN;
@@ -240,9 +241,9 @@ fn row_content(
     collapsed_lead: f32,
     t: f32,
     label: Vec2,
-    badge: Vec2,
-    alpha: f32,
+    (badge, alpha): (Vec2, f32),
     rtl: bool,
+    (scale, native): (f32, bool),
 ) -> (Pos2, Pos2, Rect) {
     let lead = egui::lerp(collapsed_lead..=LABEL_START, t);
     let label_start = lead - (badge.x + BADGE_SPACING) * alpha * 0.5 * (1. - t);
@@ -251,22 +252,32 @@ fn row_content(
         row.center().y - label.y * 0.5,
     );
     let icon = pos2(relative_x(row, lead - 22., rtl), row.center().y);
-    let overlap = Badges::overlap(badge.x);
+    if badge == Vec2::ZERO {
+        return (text, icon, Rect::NOTHING);
+    }
+    let overlap = Badges::overlap(badge.x, scale);
     let collapsed = label_start + label.x + BADGE_SPACING * alpha - badge.x * (1. - alpha) * 0.5;
     let expanded = lead - 8. - overlap.x;
     let x = egui::lerp(collapsed..=expanded, t).clamp(
         BADGE_SPACING,
         (row.width() - badge.x - BADGE_SPACING).max(BADGE_SPACING),
     );
-    let y = egui::lerp(
-        ((row.height() - badge.y) * 0.5)..=((row.height() - 28.) * 0.5 - badge.y + overlap.y),
-        t,
-    )
-    .max(0.);
+    // Keep half-pixel ties until the local placement is rounded. Subtracting
+    // absolute dp edges first can move a 1.75x dot up one pixel.
+    let px = |dp: f32| if native { (dp * scale).round() } else { dp };
+    let height = px(row.height());
+    let collapsed_y = (height - px(badge.y)) * 0.5;
+    let expanded_y = (height - px(28.)) * 0.5 - px(badge.y) + px(overlap.y);
+    let y = egui::lerp(collapsed_y..=expanded_y, t).max(0.);
+    let origin = if native {
+        pos2(px(x) / scale, y.round() / scale)
+    } else {
+        pos2(x, y)
+    };
     (
         text,
         icon,
-        relative_rect(row, Rect::from_min_size(pos2(x, y), badge), rtl),
+        relative_rect(row, Rect::from_min_size(origin, badge), rtl),
     )
 }
 
@@ -349,16 +360,13 @@ fn secondary_alpha(t: f32) -> f32 {
 
 fn divider_bounds(
     panel: Rect,
-    slots: &[f32],
+    (primary, start, slot_width): (usize, f32, f32),
     item_width: f32,
     scroll: f32,
     t: f32,
     rtl: bool,
     snap: impl Fn(f32) -> f32,
 ) -> Rect {
-    let primary = slots.len() - 1;
-    let start = slots[primary - 1];
-    let slot_width = slots[primary] - start;
     let x = egui::lerp(start + CONTENT_PADDING..=MARGIN + CONTENT_PADDING, t);
     let width = egui::lerp(
         (slot_width - 2. * CONTENT_PADDING).max(0.)..=(item_width - 2. * CONTENT_PADDING).max(0.),
@@ -382,11 +390,12 @@ struct RailMeasurements {
     key: Option<egui::Id>,
     faces: Vec<std::sync::Weak<egui::epaint::text::FontData>>,
     widths: Vec<f32>,
+    badge_visible: Vec<bool>,
     badge_alpha: Vec<f32>,
     slots: Vec<f32>,
+    resize: resize::Capsule,
     viewport: f32,
     toggle: bool,
-    capsule_width: f32,
 }
 
 impl RailMeasurements {
@@ -439,6 +448,7 @@ impl RailMeasurements {
         if labels.len() < self.widths.len() {
             // A smaller destination list should not retain the old buffers.
             self.widths = Vec::new();
+            self.badge_visible = Vec::new();
             self.badge_alpha = Vec::new();
             self.slots = Vec::new();
         }
@@ -665,50 +675,73 @@ impl Widget for GlassNavigationRail<'_> {
             .as_mut()
             .map(|s| std::mem::take(&mut s.measurements))
             .unwrap_or_default();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let now = ui.input(|i| i.time);
+        let resumed = previous
+            .as_ref()
+            .is_some_and(|s| frame.wrapping_sub(s.frame) > 1);
         let mut resize_slots =
             measurements.measure(ui, &self.labels[..self.primary], &font, style, native)
                 || measurements.viewport != viewport.width()
-                || measurements.toggle != self.toggle;
+                || measurements.toggle != self.toggle
+                || resumed
+                || (!animate && measurements.resize.moving(now));
         let label_widths = &measurements.widths;
         let initialized = measurements.badge_alpha.len();
         measurements.badge_alpha.resize(self.primary, 0.);
-        let mut fading_badge = false;
+        measurements.badge_visible.resize(self.primary, false);
         for (index, alpha) in measurements.badge_alpha.iter_mut().enumerate() {
             let visible = self.badges.get(index).is_some();
+            resize_slots |= measurements.badge_visible[index] != visible;
+            measurements.badge_visible[index] = visible;
             // Register each initial value, then sample only changing badges.
             // egui bounds the resumed animation's first step by stable_dt.
             if index >= initialized || *alpha != f32::from(visible) {
-                let next = ui.ctx().animate_bool_with_time_and_easing(
+                *alpha = ui.ctx().animate_bool_with_time_and_easing(
                     id.with(("badge", index)),
                     visible,
                     if animate { 0.30 } else { 0. },
                     easing,
                 );
-                resize_slots |= next != *alpha;
-                *alpha = next;
-                fading_badge |= next != f32::from(visible);
             }
         }
         let badge_alpha = &measurements.badge_alpha;
-        // Both row placement and gestures sum individually rounded slot
-        // widths, while the capsule itself uses the total intrinsic width.
+        // Geometry follows the new badge reservation independently of its
+        // opacity. Don't restart a width tween on every frame of a fade.
         if resize_slots {
             measurements.viewport = viewport.width();
             measurements.toggle = self.toggle;
             let widths = label_widths
                 .iter()
-                .zip(badge_alpha)
-                .map(|(label, alpha)| label + BADGE_RESERVE * alpha);
-            measurements.capsule_width = collapsed_slots(
+                .zip(&measurements.badge_visible)
+                .map(|(label, &visible)| label + BADGE_RESERVE * f32::from(visible));
+            let width = collapsed_slots(
                 widths,
                 viewport.width(),
                 self.toggle,
                 snap,
                 &mut measurements.slots,
             );
+            measurements.resize.update(
+                ((viewport.width() - width) * 0.5, width),
+                &measurements.slots,
+                label_widths,
+                (scale, native),
+                now,
+                animate && !resumed,
+            );
         }
-        let collapsed_w = measurements.capsule_width;
+        let capsule = &measurements.resize;
+        let resizing = capsule.moving(now);
+        let (collapsed_start, collapsed_w) = capsule.panel(now);
         let slots = &measurements.slots;
+        let displayed_slot = |i: usize| {
+            if resizing {
+                capsule.slot(i, now)
+            } else {
+                (slots[i], slots[i + 1] - slots[i])
+            }
+        };
         let mut selected = (*self.selected < count).then_some(*self.selected);
         let mut state = previous.unwrap_or_else(|| {
             State::new(
@@ -736,9 +769,8 @@ impl Widget for GlassNavigationRail<'_> {
             }
         }
         let expanded = state.expanded;
-        let frame = ui.ctx().cumulative_frame_nr();
         let fresh = state.frame != frame;
-        let (dt, now) = ui.input(|i| (if fresh { i.stable_dt } else { 0. }, i.time));
+        let dt = if fresh { ui.input(|i| i.stable_dt) } else { 0. };
         let spring_dt = if animate { dt } else { f32::INFINITY };
         let target = f32::from(expanded);
         let expanding = expanded && !state.flight.expanded;
@@ -764,19 +796,10 @@ impl Widget for GlassNavigationRail<'_> {
         let item_width = (panel_w - 2. * MARGIN).max(0.);
         let width = egui::lerp(collapsed_w..=panel_w, morph);
         let height = egui::lerp(CAPSULE..=panel_h, state.height.value).max(CAPSULE);
-        let collapsed_start = (viewport.width() - collapsed_w) * 0.5;
         if self.id.is_some() {
             // The host's title follows the target obstruction, independently
             // of the capsule's animated width while badges appear or fade.
-            let target_width = if fading_badge {
-                let targets = label_widths.iter().enumerate().map(|(i, &label)| {
-                    label + BADGE_RESERVE * f32::from(self.badges.get(i).is_some())
-                });
-                capsule_size(targets, viewport.width(), self.toggle).0
-            } else {
-                collapsed_w
-            };
-            let start = (viewport.width() - target_width) * 0.5;
+            let (start, target_width) = capsule.target();
             let remeasure = ui.data_mut(|d| {
                 let key = id.with("rail.layout");
                 let previous = d.get_temp::<LayoutSample>(key);
@@ -836,6 +859,8 @@ impl Widget for GlassNavigationRail<'_> {
         let body = Rect::from_min_max(panel.min + vec2(0., HEADER * morph), panel.max);
         let max_scroll = (content_height(count, self.primary) - panel_h).max(0.);
         let settled = expanded && morph == 1. && state.rows.iter().all(|s| s.value == 1.);
+        // Hidden capsule transitions can be sampled on the next collapse.
+        moving |= resizing && !settled;
         let visible_count = if expanded {
             (self.primary..count)
                 .rfind(|&i| secondary_alpha(state.row_fraction(i, self.primary)) > 0.)
@@ -882,7 +907,7 @@ impl Widget for GlassNavigationRail<'_> {
         });
         // Removing the panel disposes its recognizer, even if the same id
         // returns later. Keep the retained expansion and scroll state.
-        if state.frame != u64::MAX && frame.wrapping_sub(state.frame) > 1 {
+        if resumed {
             state.drag = None;
             state.key = None;
             state.cancelled = true;
@@ -969,7 +994,8 @@ impl Widget for GlassNavigationRail<'_> {
                 continue;
             }
             let tab = i.min(self.primary - 1);
-            let from = Rect::from_min_max(pos2(slots[tab], 3.), pos2(slots[tab + 1], 41.));
+            let (start, width) = displayed_slot(tab);
+            let from = Rect::from_min_size(pos2(start, 3.), vec2(width, 38.));
             let to = Rect::from_min_size(
                 pos2(MARGIN, row_top(i, self.primary) - state.offset),
                 vec2(item_width, ROW),
@@ -1151,7 +1177,16 @@ impl Widget for GlassNavigationRail<'_> {
 
         if self.primary < count {
             let t = state.rows[self.primary].value.clamp(0., 1.);
-            let divider = divider_bounds(panel, slots, item_width, state.offset, t, rtl, snap);
+            let (start, width) = displayed_slot(self.primary - 1);
+            let divider = divider_bounds(
+                panel,
+                (self.primary, start, width),
+                item_width,
+                state.offset,
+                t,
+                rtl,
+                snap,
+            );
             let alpha = secondary_alpha(t);
             if alpha > 0. && divider.is_positive() && divider.intersects(painter.clip_rect()) {
                 let stroke = Stroke::new(0.5_f32, p.divider.gamma_multiply(alpha));
@@ -1253,14 +1288,18 @@ impl Widget for GlassNavigationRail<'_> {
             });
             let badge_size = badge.map_or(Vec2::ZERO, |badge| badge.size(ui));
             let slot = i.min(self.primary - 1);
-            let (collapsed_lead, text_w) = label_geometry(
-                slots[slot + 1] - slots[slot],
-                label_widths[slot],
-                item_width,
-                t,
-                primary,
-                native_scale,
-            );
+            let (collapsed_lead, text_w) = if resizing && primary && t < 1. {
+                capsule.label(slot, item_width, t, now)
+            } else {
+                label_geometry(
+                    slots[slot + 1] - slots[slot],
+                    label_widths[slot],
+                    item_width,
+                    t,
+                    primary,
+                    native_scale,
+                )
+            };
             let row_bg = painter.add(Shape::Noop);
             let row_painter = painter.with_clip_rect(row);
             let text = (!self.labels[i].is_empty()).then(|| {
@@ -1288,9 +1327,9 @@ impl Widget for GlassNavigationRail<'_> {
                 collapsed_lead,
                 t,
                 text.as_ref().map_or(Vec2::ZERO, |galley| galley.size()),
-                badge_size,
-                badge_visibility,
+                (badge_size, badge_visibility),
                 rtl,
+                (scale, native),
             );
             if let Some(icon) = icon {
                 let icon_rect = if native {
@@ -1655,7 +1694,8 @@ mod tests {
         for rtl in [false, true] {
             for size in [Vec2::splat(6.), Vec2::splat(16.)] {
                 let lead = (row.width() - text.x) * 0.5;
-                let (start, _, collapsed) = row_content(row, lead, 0., text, size, 1., rtl);
+                let (start, _, collapsed) =
+                    row_content(row, lead, 0., text, (size, 1.), rtl, (1., false));
                 let label = Rect::from_min_size(start, text);
                 let group = label.union(collapsed);
                 assert_eq!(group.center(), row.center());
@@ -1665,7 +1705,8 @@ mod tests {
                 } else {
                     assert_eq!(label.right() + 4., collapsed.left());
                 }
-                let (_, at, expanded) = row_content(row, lead, 1., text, size, 1., rtl);
+                let (_, at, expanded) =
+                    row_content(row, lead, 1., text, (size, 1.), rtl, (1., false));
                 let icon = Rect::from_center_size(at, Vec2::splat(28.));
                 let overlap = if size.x > 6. { 12. } else { 6. };
                 assert_eq!(
@@ -1680,7 +1721,8 @@ mod tests {
                     },
                     overlap
                 );
-                let (_, _, fading) = row_content(row, lead, 1., text, size, 0.5, rtl);
+                let (_, _, fading) =
+                    row_content(row, lead, 1., text, (size, 0.5), rtl, (1., false));
                 assert_eq!(expanded, fading);
             }
         }

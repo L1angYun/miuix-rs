@@ -3,6 +3,22 @@
 // Common Button.kt container for TextButton and a custom content row.
 use super::*;
 use crate::typography::{TextStyles, platform_dp, uses_platform_metrics};
+use egui::emath::GuiRounding;
+
+#[cfg(test)]
+mod tests;
+
+// Compose places surfaces on integer pixels. egui may re-round a measured
+// size on its logical grid, so align only the paint path, never the hit box.
+pub(super) fn surface_bounds(rect: Rect, density: f32, platform: bool) -> Rect {
+    if platform {
+        let aligned = rect.round_to_pixels(density);
+        if aligned.is_positive() {
+            return aligned;
+        }
+    }
+    rect
+}
 
 impl Button<'_> {
     /// Override the theme's button role for the built-in text label.
@@ -29,7 +45,8 @@ impl Button<'_> {
         let room =
             (width_or(self.width, available).min(available) - 2. * platform_dp(ui, 16.)).max(0.);
         let rtl = crate::controls::reading_rtl(ui);
-        let (rect, response) = self.allocate(ui, width, previous.y, bg);
+        let platform = uses_platform_metrics(ui);
+        let (rect, surface, response) = self.allocate(ui, width, previous.y, bg, platform);
         let center = rect.center();
         let left = if rtl {
             center.x + previous.x * 0.5 - room
@@ -64,7 +81,7 @@ impl Button<'_> {
             ui.data_mut(|d| d.insert_temp(key, measured));
             ui.ctx().request_discard("Miuix button row placement");
         }
-        crate::material::clip::surface(ui, slot, rect, &squircle_points(rect, 16.));
+        crate::material::clip::surface(ui, slot, surface, &squircle_points(surface, 16.));
         InnerResponse { response, inner }
     }
 
@@ -86,18 +103,30 @@ impl Button<'_> {
         width_or(self.width, natural).min(ui.available_width().max(1.))
     }
 
-    fn allocate(&self, ui: &mut Ui, width: f32, height: f32, bg: Color32) -> (Rect, Response) {
+    fn allocate(
+        &self,
+        ui: &mut Ui,
+        width: f32,
+        height: f32,
+        bg: Color32,
+        platform: bool,
+    ) -> (Rect, Rect, Response) {
         let h = platform_dp(ui, self.min_height).max(height + 2. * platform_dp(ui, 13.));
         let (rect, response) = ui.allocate_exact_size(vec2(width, h), Sense::click());
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
-        if ui.is_rect_visible(rect) {
-            fill_squircle(ui.painter(), rect, 16., bg);
-            paint_feedback(ui, &response, rect, 16.);
-            focus_ring(ui, &response, rect, 16.);
+        let surface = surface_bounds(rect, ui.pixels_per_point(), platform);
+        if ui.is_rect_visible(surface) {
+            fill_squircle(ui.painter(), surface, 16., bg);
+            paint_feedback(ui, &response, surface, 16.);
+            focus_ring(ui, &response, surface, 16.);
         }
-        (rect, response.on_hover_cursor(CursorIcon::PointingHand))
+        (
+            rect,
+            surface,
+            response.on_hover_cursor(CursorIcon::PointingHand),
+        )
     }
 }
 
@@ -109,7 +138,8 @@ impl Widget for Button<'_> {
         // line box. Custom roles use Text's font, tracking and line height
         // for both the intrinsic and the constrained measurement.
         let custom = style != TextStyles::default().button;
-        let measured = custom || uses_platform_metrics(ui);
+        let platform = uses_platform_metrics(ui);
+        let measured = custom || platform;
         let font = style.control_font_id(ui);
         let intrinsic = if custom {
             ui.painter()
@@ -142,7 +172,7 @@ impl Widget for Button<'_> {
         let height = wrapped.as_ref().map_or(line_height, |g| {
             (g.rows.len() as f32 * line_height).max(g.size().y)
         });
-        let (rect, mut response) = self.allocate(ui, width, height, bg);
+        let (rect, _, mut response) = self.allocate(ui, width, height, bg, platform);
         if !ui.is_rect_visible(rect) {
             return response;
         }

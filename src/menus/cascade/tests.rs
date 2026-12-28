@@ -11,6 +11,16 @@ use egui::{CentralPanel, Event, Frame, PointerButton, Pos2, RawInput, pos2};
 const PARENT: Index = (2, 1);
 const LEAF: Index = (2, 2);
 
+#[derive(Default)]
+struct BoundMenu {
+    open: bool,
+    controlled: bool,
+    events: std::cell::RefCell<Vec<Option<Activation>>>,
+    surfaces: std::cell::Cell<usize>,
+    requests: usize,
+    finished: usize,
+}
+
 struct Scene {
     ctx: Context,
     time: f64,
@@ -25,6 +35,7 @@ struct Scene {
     back: f32,
     behind: Option<Rect>,
     behind_clicks: usize,
+    bound: Option<BoundMenu>,
 }
 
 impl Scene {
@@ -45,7 +56,23 @@ impl Scene {
             back: 0.,
             behind: None,
             behind_clicks: 0,
+            bound: None,
         }
+    }
+
+    fn standalone() -> Self {
+        Self {
+            bound: Some(BoundMenu::default()),
+            ..Self::new()
+        }
+    }
+
+    fn assert_bound(&self, open: bool, requests: usize, finished: usize) {
+        let menu = self.bound.as_ref().unwrap();
+        assert_eq!(
+            (menu.open, menu.requests, menu.finished),
+            (open, requests, finished)
+        );
     }
 
     fn frame(&mut self, events: Vec<Event>) -> CascadingDropdownResponse {
@@ -85,7 +112,41 @@ impl Scene {
                     ui.add_space(40.);
                     ui.horizontal(|ui| {
                         ui.add_space(300.);
-                        let show = |ui: &mut Ui| {
+                        let mut show = |ui: &mut Ui| {
+                            if let Some(menu) = &mut self.bound {
+                                let anchor =
+                                    ui.add_enabled(self.enabled, egui::Button::new("Actions"));
+                                let popup =
+                                    crate::OverlayCascadingListPopup::new(&anchor, &entries);
+                                let popup = if menu.controlled {
+                                    popup.visible(menu.open).surface(|painter, rect, path| {
+                                        assert!(rect.is_positive() && path.len() >= 3);
+                                        menu.surfaces.set(menu.surfaces.get() + 1);
+                                        painter.add(Shape::convex_polygon(
+                                            path.to_vec(),
+                                            Color32::RED,
+                                            egui::Stroke::NONE,
+                                        ));
+                                    })
+                                } else {
+                                    popup.open(&mut menu.open)
+                                };
+                                return popup
+                                    .align(ListPopupAlign::TopEnd)
+                                    .margins(vec2(4., 12.))
+                                    .min_width(300.)
+                                    .enable_window_dim(false)
+                                    .window(self.window)
+                                    .collapse_on_selection(self.collapse)
+                                    .back_progress(self.back)
+                                    .on_item_click(|item| menu.events.borrow_mut().push(Some(item)))
+                                    .on_dismiss_request(|| {
+                                        menu.events.borrow_mut().push(None);
+                                        menu.requests += 1;
+                                    })
+                                    .on_dismiss_finished(|| menu.finished += 1)
+                                    .show(ui);
+                            }
                             IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
                                 .content_description("File actions")
                                 .collapse_on_selection(self.collapse)
@@ -184,6 +245,155 @@ impl Scene {
         assert_eq!(expanded.activated, None);
         assert_eq!(expanded.submenu, Some(PARENT));
         self.settle();
+    }
+}
+
+#[test]
+fn standalone_button_anchors_both_panels_and_host_back_pops_one_at_a_time() {
+    let mut s = Scene::standalone();
+    s.expand();
+    s.assert_bound(true, 0, 0);
+    let anchor = s.frame(vec![]).response;
+    let state = s
+        .ctx
+        .data(|d| d.get_temp::<State>(s.id.with("cascade")))
+        .unwrap();
+    let rect = state.primary.unwrap().rect;
+    assert_eq!(rect.width(), 300.);
+    assert!((rect.right() - (anchor.rect.right() - 4.)).abs() < 0.01);
+    assert!((rect.top() - (anchor.rect.bottom() + 12.)).abs() < 0.01);
+    assert!(state.child.unwrap().rect.width() >= rect.width());
+
+    s.back = 0.6;
+    assert_eq!(s.frame(vec![]).submenu, Some(PARENT));
+    assert!(CascadingListPopup::back(&anchor));
+    s.back = 0.;
+    let primary = s.frame(vec![]);
+    assert!(primary.expanded && primary.submenu.is_none());
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+    s.assert_bound(true, 0, 0);
+    assert!(CascadingListPopup::back(&anchor));
+    assert!(!s.frame(vec![]).expanded);
+    s.assert_bound(false, 1, 1);
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(anchor.id));
+    assert!(!CascadingListPopup::back(&anchor));
+}
+
+#[test]
+fn controlled_visibility_keeps_the_popup_live_until_the_caller_accepts_dismissal() {
+    let mut s = Scene::standalone();
+    let menu = s.bound.as_mut().unwrap();
+    menu.controlled = true;
+    menu.open = true;
+    assert!(s.frame(vec![]).expanded);
+    s.settle();
+    assert_eq!(s.click_row(s.id.with(PARENT)).submenu, Some(PARENT));
+    s.settle();
+    s.bound.as_ref().unwrap().surfaces.set(0);
+    s.frame(vec![]);
+    assert!(s.bound.as_ref().unwrap().surfaces.get() >= 2);
+    let chosen = s.click_row(s.child_id(2));
+    assert!(chosen.expanded && chosen.submenu.is_none());
+    assert_eq!(chosen.activated, Some((2, 1, Some(2))));
+    assert_eq!(
+        s.bound.as_ref().unwrap().events.take(),
+        [chosen.activated, None]
+    );
+    s.assert_bound(true, 1, 0);
+    assert!(s.key(Key::Escape).expanded);
+    s.assert_bound(true, 2, 0);
+    s.bound.as_mut().unwrap().open = false;
+    assert!(!s.frame(vec![]).expanded);
+    s.assert_bound(false, 2, 1);
+}
+
+#[test]
+fn standalone_reopen_cancels_exit_completion_and_owner_hide_only_finishes() {
+    let mut s = Scene::standalone();
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    s.window = true;
+    s.expand();
+    let chosen = s.click_row(s.child_id(2));
+    assert_eq!(chosen.activated, Some((2, 1, Some(2))));
+    assert!(!chosen.expanded && chosen.response.changed());
+    s.assert_bound(false, 1, 0);
+    assert!(take_window_popup(&s.ctx));
+    s.bound.as_mut().unwrap().open = true;
+    let resumed = s.frame(vec![]);
+    assert!(resumed.expanded && resumed.submenu.is_none());
+    s.settle();
+    s.assert_bound(true, 1, 0);
+    s.bound.as_mut().unwrap().open = false;
+    assert!(!s.frame(vec![]).expanded);
+    s.assert_bound(false, 1, 0);
+    s.settle();
+    s.assert_bound(false, 1, 1);
+    assert!(!take_window_popup(&s.ctx));
+    assert!(!present(&chosen.response));
+}
+
+#[test]
+fn standalone_persistent_choice_and_child_back_keep_the_primary_active() {
+    let mut s = Scene::standalone();
+    s.collapse = false;
+    s.enabled = false;
+    s.bound.as_mut().unwrap().open = true;
+    assert!(!s.frame(vec![]).expanded);
+    s.assert_bound(false, 0, 0);
+    s.enabled = true;
+    s.bound.as_mut().unwrap().open = true;
+    assert!(s.frame(vec![]).expanded);
+    s.settle();
+    assert_eq!(s.key(Key::Enter).submenu, Some(PARENT));
+    s.settle();
+    assert_eq!(s.key(Key::Enter).activated, Some((2, 1, Some(1))));
+    s.assert_bound(true, 0, 0);
+    assert_eq!(s.key(Key::BrowserBack).submenu, None);
+    s.assert_bound(true, 0, 0);
+    assert!(!s.click(pos2(24., 690.)).expanded);
+    s.assert_bound(false, 1, 1);
+}
+
+#[test]
+fn leaving_the_page_releases_both_cascade_panels_and_scrolls() {
+    let mut s = Scene::new();
+    s.expand();
+    let key = s.id.with("cascade");
+    let state = s.ctx.data(|d| d.get_temp::<State>(key)).unwrap();
+    let rows = [&state.primary, &state.child]
+        .map(|panel| std::sync::Arc::downgrade(&panel.as_ref().unwrap().rows.shapes));
+    let scrolls = [state.primary_scroll.unwrap(), state.child_scroll.unwrap()];
+    drop(state);
+    assert!(rows.iter().all(|rows| rows.upgrade().is_some()));
+    let _ = s.ctx.run(RawInput::default(), |_| {});
+    assert!(s.ctx.data(|d| d.get_temp::<State>(key)).is_none());
+    assert!(rows.iter().all(|rows| rows.upgrade().is_none()));
+    for id in scrolls {
+        assert!(egui::scroll_area::State::load(&s.ctx, id).is_none());
+    }
+}
+
+#[test]
+fn expanded_child_morph_targets_the_relaid_out_primary_row() {
+    use crate::typography::{TextStyle, TextStyles};
+    let mut s = Scene::new();
+    s.styles = Some(TextStyles::default());
+    s.expand();
+    let original = s.ctx.read_response(s.id.with(PARENT)).unwrap().rect;
+    for (scale, body) in [(1.5, 30.), (1.25, 34.), (1., 32.)] {
+        s.ctx.set_pixels_per_point(scale);
+        s.styles = Some(TextStyles {
+            body1: TextStyle::new(body),
+            ..Default::default()
+        });
+        s.settle();
+        let row = s.ctx.read_response(s.id.with(PARENT)).unwrap().rect;
+        assert_ne!(row, original);
+        let state = s
+            .ctx
+            .data(|d| d.get_temp::<State>(s.id.with("cascade")))
+            .unwrap();
+        assert_eq!(state.child_geometry.unwrap().0.anchor, row);
     }
 }
 
@@ -523,7 +733,12 @@ fn frozen_panels_fit_the_same_smaller_host_and_refresh_text_at_new_density() {
             frozen.child.as_ref().unwrap(),
         ] {
             assert!(host.expand(0.001).contains_rect(fit * panel.layout.rect));
-            panel.paint(&painter, 1., 1., 1., None, fit);
+            let motion = PanelMotion {
+                progress: 1.,
+                alpha: 1.,
+                fit,
+            };
+            panel.paint(&painter, motion, 1., None, None);
         }
     });
     assert_ne!(s.ctx.pixels_per_point(), old_density);

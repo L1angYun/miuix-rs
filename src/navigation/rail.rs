@@ -1,9 +1,98 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
+// Rust adaptation of the Apache-2.0 basic/NavigationRail.kt.
 
 use super::*;
 
 type Header<'a> = dyn FnOnce(&mut Ui) + 'a;
+
+/// Expansion endpoints, in the same order as NavigationRailValue in Compose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavigationRailValue {
+    #[default]
+    Collapsed,
+    Expanded,
+}
+
+/// Declarative expansion target for [NavigationRail]. The shared width
+/// and row spring belongs to the widget, so a new rail starts at rest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NavigationRailState {
+    expanded: bool,
+}
+
+impl NavigationRailState {
+    pub const fn new(initial_value: NavigationRailValue) -> Self {
+        Self {
+            expanded: matches!(initial_value, NavigationRailValue::Expanded),
+        }
+    }
+
+    pub const fn current_value(&self) -> NavigationRailValue {
+        if self.expanded {
+            NavigationRailValue::Expanded
+        } else {
+            NavigationRailValue::Collapsed
+        }
+    }
+
+    pub const fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn expand(&mut self) {
+        self.expanded = true;
+    }
+
+    pub fn collapse(&mut self) {
+        self.expanded = false;
+    }
+
+    pub fn toggle(&mut self) {
+        self.expanded = !self.expanded;
+    }
+
+    /// Save only the ordinal used by the Compose NavigationRailState saver.
+    pub const fn save(&self) -> i32 {
+        self.expanded as i32
+    }
+
+    /// Unknown ordinals restore a collapsed rail.
+    pub const fn restore(ordinal: i32) -> Self {
+        Self {
+            expanded: ordinal == 1,
+        }
+    }
+
+    /// Keep a rail's target under a stable key in egui memory. Persistence
+    /// across launches requires the host to save and restore that memory.
+    ///
+    /// ```
+    /// use miuix::{NavigationRail, NavigationRailState, NavigationRailValue};
+    /// fn sidebar(ctx: &egui::Context, selected: &mut usize) {
+    ///     NavigationRailState::remember(ctx, "main", NavigationRailValue::Collapsed, |state| {
+    ///         let _ = NavigationRail::new(selected, &["Home", "Library"])
+    ///             .state(state)
+    ///             .show_side_panel(ctx, "sidebar");
+    ///     });
+    /// }
+    /// ```
+    pub fn remember<R>(
+        ctx: &egui::Context,
+        id: impl Into<Id>,
+        initial_value: NavigationRailValue,
+        add: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let key = id.into().with("miuix.navigation_rail.state");
+        let saved = ctx.data_mut(|d| d.get_persisted::<i32>(key));
+        let mut state = saved.map_or_else(|| Self::new(initial_value), Self::restore);
+        let result = add(&mut state);
+        if saved != Some(state.save()) {
+            ctx.data_mut(|d| d.insert_persisted(key, state.save()));
+        }
+        result
+    }
+}
 
 pub(super) struct Options<'a> {
     expanded: bool,
@@ -43,6 +132,11 @@ impl<'a> Navigation<'a, true> {
     pub fn expanded_state(mut self, expanded: &'a mut bool) -> Self {
         self.rail.state = Some(expanded);
         self
+    }
+
+    /// Bind the built-in toggle to a caller-owned or remembered rail state.
+    pub fn state(self, state: &'a mut NavigationRailState) -> Self {
+        self.expanded_state(&mut state.expanded)
     }
 
     pub fn toggle_descriptions(mut self, expand: &'a str, collapse: &'a str) -> Self {
@@ -140,7 +234,10 @@ impl Options<'_> {
                 frame,
             };
             let spring = data.get_temp_mut_or_insert_with(id.with("rail-expand"), || rest);
-            if !animate || !dt.is_finite() {
+            // A removed expandable rail loses its animateFloatAsState.
+            // Reentering the layout (including a switch from the static
+            // variant) must use the current target on its first frame.
+            if !animate || !dt.is_finite() || frame.wrapping_sub(spring.frame) > 1 {
                 *spring = rest;
             } else if spring.frame != frame {
                 if spring.value != target || spring.velocity != 0. {
@@ -252,7 +349,13 @@ struct RailRow {
     caption: Caption,
     label_size: Vec2,
     label_start_px: f32,
+    layer: Option<LabelLayer>,
     height: f32,
+}
+
+struct LabelLayer {
+    scale: f32,
+    offset: Vec2,
 }
 
 // NavigationRailItemLabel measures at the expanded size. A centred layer
@@ -274,6 +377,48 @@ fn scaled_box(child: Vec2, scale: f32, max_width: f32) -> (Vec2, Vec2) {
 fn layer_start_px(width: f32, scaled_width: f32, scale: f32) -> f32 {
     let inset = ((scaled_width - width) * 0.5 + 0.5).floor();
     inset + width * (1.0 - scale) * 0.5
+}
+
+// NavigationRailItemLabel measures a 16sp child, then scales its layer.
+// Keep a fitting run's layout key constant throughout the spring instead
+// of shaping and rasterizing a fresh font size for every frame.
+fn moving_label(
+    ui: &Ui,
+    label: &str,
+    style: TextStyle,
+    max: f32,
+    scale: f32,
+) -> (Caption, Vec2, LabelLayer) {
+    let density = ui.pixels_per_point();
+    let limit = (max * density).round();
+    let child_limit = (limit / scale).round();
+    let intrinsic = style
+        .single_line_width(ui, label)
+        .map(|w| (w * density).round());
+    let constraint = if intrinsic.is_some_and(|w| w <= child_limit) {
+        f32::INFINITY
+    } else {
+        child_limit / density
+    };
+    let caption = Caption::layout(ui, label, style, constraint, false, true);
+    let width = if caption.galley.elided {
+        child_limit
+    } else {
+        intrinsic
+            .unwrap_or_else(|| (caption.size().x * density).ceil())
+            .min(child_limit)
+    };
+    let child = vec2(width, (style.line_height_for(ui) * density).round());
+    let (size, _) = scaled_box(child, scale, limit);
+    let start = vec2(
+        layer_start_px(child.x, size.x, scale),
+        layer_start_px(child.y, size.y, scale),
+    );
+    let layer = LabelLayer {
+        scale,
+        offset: start / density,
+    };
+    (caption, size / density, layer)
 }
 
 fn label_metrics(
@@ -323,6 +468,42 @@ impl RailRow {
         if color == Color32::TRANSPARENT || !painter.clip_rect().is_positive() {
             return;
         }
+        if let Some(layer) = &self.layer {
+            use egui::emath::{GuiRounding, TSTransform};
+
+            let origin =
+                (center - self.label_size * 0.5).round_to_pixels(painter.pixels_per_point());
+            let transform = TSTransform::new(
+                origin.to_vec2() * (1. - layer.scale) + layer.offset,
+                layer.scale,
+            );
+            let id = painter.layer_id();
+            let mut source = painter.clone();
+            // Atlas culling must see the clip in the child's coordinates.
+            source.set_clip_rect(transform.inverse() * painter.clip_rect());
+            let first = painter.ctx().graphics_mut(|g| g.entry(id).next_idx());
+            self.paint_caption(
+                &source,
+                origin + self.caption.galley.rect.center().to_vec2(),
+                Some(origin.x),
+                color,
+            );
+            painter.ctx().graphics_mut(|g| {
+                let list = g.entry(id);
+                list.transform_range(first, list.next_idx(), transform);
+            });
+        } else {
+            self.paint_caption(painter, center, left, color);
+        }
+    }
+
+    fn paint_caption(
+        &self,
+        painter: &Painter,
+        center: egui::Pos2,
+        left: Option<f32>,
+        color: Color32,
+    ) {
         let caption = &self.caption;
         if caption.platform
             && let Some(left) = left
@@ -402,6 +583,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         let label_sp = egui::lerp(12.0..=16., t);
         let label_style = Caption::rail_style(ui, label_sp * self.font_scale);
         let label_scale = if expandable { label_sp / 16.0 } else { 1. };
+        let moving = label_style.line_height_em.is_none() && t > 0. && t < 1.;
         let rows: Vec<_> = self
             .labels
             .iter()
@@ -413,6 +595,17 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                     column_width
                 };
                 let max = m.round(egui::lerp(column_width..=inline, t));
+                if moving {
+                    let (caption, label_size, layer) =
+                        moving_label(ui, label, expanded_label, max, label_scale);
+                    return RailRow {
+                        caption,
+                        label_size,
+                        label_start_px: 0.,
+                        layer: Some(layer),
+                        height: m.row_height(label_size.y, t),
+                    };
+                }
                 let mut caption = Caption::layout(ui, label, label_style, max, false, expandable);
                 let (label_size, label_start_px) =
                     label_metrics(ui, &mut caption, expanded_label, label_scale, max);
@@ -421,6 +614,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                     caption,
                     label_size,
                     label_start_px,
+                    layer: None,
                     height,
                 }
             })
@@ -593,6 +787,9 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
 }
 
 #[cfg(test)]
+mod state_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -637,6 +834,7 @@ mod tests {
                     label_size: caption.size(),
                     caption,
                     label_start_px: 0.,
+                    layer: None,
                     height: 56.,
                 };
                 for (center, phase) in [(56., 0.), (56.5, 0.), (56., 0.375), (56., -0.125)] {

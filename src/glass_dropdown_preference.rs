@@ -382,6 +382,13 @@ impl<'a> GlassDropdownPreference<'a> {
             popup.show(&[])
         };
         let expanded = enabled && Popup::is_id_open(ctx, id);
+        if !was_open && expanded && response.clicked() {
+            crate::perform_haptic_feedback(
+                ctx,
+                response.id,
+                crate::HapticFeedbackType::ContextClick,
+            );
+        }
         let preview = GlassDropdownPopup::anchor_progress(ctx, id);
         if mounted != preview.is_some() {
             ctx.data_mut(|d| d.insert_temp(mounted_id, preview.is_some()));
@@ -546,6 +553,60 @@ mod tests {
     }
 
     #[test]
+    fn only_opening_the_preference_by_user_action_emits_a_context_click() {
+        use egui::{CentralPanel, Context, Event, Modifiers, PointerButton, RawInput};
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut index = 0;
+        let mut draw = |events| {
+            let mut row = None;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        row = Some(
+                            GlassDropdownPreference::new("Mode", &mut index, &["A", "B"]).show(ui),
+                        );
+                    });
+                },
+            );
+            (row.unwrap(), crate::take_haptic_events(&ctx))
+        };
+        let (row, requests) = draw(vec![]);
+        assert!(requests.is_empty());
+        let pos = row.response.rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(
+            draw(vec![Event::PointerMoved(pos), button(true)])
+                .1
+                .is_empty()
+        );
+        let (opened, requests) = draw(vec![button(false)]);
+        assert!(opened.expanded);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].source, row.response.id);
+        assert_eq!(requests[0].kind, crate::HapticFeedbackType::ContextClick);
+        assert!(draw(vec![]).1.is_empty());
+        let (closed, requests) = draw(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(!closed.expanded);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
     fn disabling_an_open_preference_dismisses_and_notifies_only_once() {
         let ctx = egui::Context::default();
         let mut state = Vec::new();
@@ -572,6 +633,7 @@ mod tests {
                     assert!(row.activated.is_none());
                 });
             });
+            assert!(crate::take_haptic_events(&ctx).is_empty());
         }
         assert_eq!(state, [true, false]);
         assert_eq!(selected, 1);

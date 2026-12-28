@@ -133,6 +133,38 @@ fn only_main_axis_padding_shortens_the_track() {
 }
 
 #[test]
+fn a_scrolled_thumb_sleeps_until_the_fade_deadline() {
+    for predicted_dt in [1. / 30., 1. / 60., 1. / 144.] {
+        let ctx = Context::default();
+        let delay = |time, mut offset| {
+            let input = RawInput {
+                time: Some(time),
+                predicted_dt,
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                let mut ui = Ui::new(ctx.clone(), Id::new("list"), egui::UiBuilder::new());
+                let mut adapter = ScrollOffsetAdapter::new(&mut offset, 1000., 200.);
+                let view = VerticalScrollBar::bounds(0., 0., 200., 120.);
+                VerticalScrollBar::new()
+                    .attach_adapter(&mut ui, Id::new("thumb"), view, &mut adapter)
+                    .unwrap();
+            });
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..4 {
+            delay(0., 0.);
+        }
+        assert_eq!(delay(0., 0.), Duration::MAX);
+        assert_eq!(delay(0., 20.), Duration::from_secs(1));
+        assert_eq!(delay(0.995, 20.), Duration::from_millis(5));
+        assert_eq!(delay(1., 20.), Duration::ZERO);
+        delay(1.5, 20.);
+        assert_eq!(delay(1.6, 20.), Duration::MAX);
+    }
+}
+
+#[test]
 fn enabling_fade_after_idle_starts_a_fresh_delay() {
     let mut s = Scene::default();
     let bar = VerticalScrollBar::new().thumb_color(Color32::WHITE);

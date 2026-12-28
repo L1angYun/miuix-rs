@@ -195,6 +195,7 @@ impl IconMenu<'_, false> {
                 .back_progress(self.back),
             self.root_scaffold || self.window,
         );
+        super::menu_feedback(&response, expanded, activated);
         if activated.is_some() {
             response.mark_changed();
             ui.ctx().request_repaint();
@@ -233,6 +234,8 @@ impl IconMenu<'_, true> {
             host,
             self.back,
         );
+        // Cascading lists only request feedback for the trigger in Miuix.
+        super::menu_feedback(&result.response, result.expanded, None);
         self.paint(ui, &result.response, result.expanded);
         result
     }
@@ -289,6 +292,65 @@ mod tests {
             Rect::from_center_size(center, Vec2::splat(24.))
         );
         assert!(mesh.vertices.iter().all(|v| v.color == tint));
+    }
+
+    #[test]
+    fn each_enabled_icon_trigger_requests_feedback_only_when_opening() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let items = [DropdownItem::new("Edit")];
+        let entries = [DropdownEntry::new(&items)];
+        for cascading in [false, true] {
+            for enabled in [false, true] {
+                let ctx = Context::default();
+                let draw = |events| {
+                    let mut trigger = None;
+                    let _ = ctx.run(
+                        RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().show(ctx, |ui| {
+                                trigger = Some(if cascading {
+                                    ui.add(
+                                        IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
+                                            .enabled(enabled),
+                                    )
+                                } else {
+                                    ui.add(
+                                        IconDropdownMenu::new(Symbol::Settings, &entries)
+                                            .enabled(enabled),
+                                    )
+                                });
+                            });
+                        },
+                    );
+                    trigger.unwrap()
+                };
+                let trigger = draw(vec![]);
+                let pos = trigger.rect.center();
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(vec![Event::PointerMoved(pos), button(true)]);
+                assert!(crate::take_haptic_events(&ctx).is_empty());
+                draw(vec![button(false)]);
+                let events = crate::take_haptic_events(&ctx);
+                if enabled {
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].source, trigger.id);
+                    assert_eq!(events[0].kind, crate::HapticFeedbackType::ContextClick);
+                } else {
+                    assert!(events.is_empty());
+                }
+                draw(vec![]);
+                assert!(crate::take_haptic_events(&ctx).is_empty());
+            }
+        }
     }
 
     #[test]

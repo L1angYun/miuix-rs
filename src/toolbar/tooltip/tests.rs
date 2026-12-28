@@ -68,6 +68,228 @@ fn label(out: &FullOutput, text: &str) -> Option<Pos2> {
 }
 
 #[test]
+fn a_late_wake_samples_the_actual_timeout_and_finishes_the_exit() {
+    let ctx = Context::default();
+    let state = TooltipState::new("timer");
+    let draw = |ui: &mut Ui| {
+        TooltipBox::new("Timer")
+            .state(state)
+            .attach(ui, &anchor(ui, 32.));
+    };
+    state.show_for(&ctx, Duration::from_secs(1));
+    frame(&ctx, 0., vec![], draw);
+    frame(&ctx, 0.7, vec![], draw);
+    frame(&ctx, 1.075, vec![], draw);
+    let motion = Runtime::load(&ctx, state.key(&ctx));
+    assert!(!state.is_open(&ctx) && state.is_visible(&ctx));
+    assert!((motion.alpha() - (1. - crate::easing::fast_out_slow_in(0.5))).abs() < 0.001);
+    frame(&ctx, 1.7, vec![], draw);
+    assert!(!state.is_visible(&ctx));
+    state.show(&ctx);
+    frame(&ctx, 2., vec![], draw);
+    frame(&ctx, 6., vec![], draw);
+    assert!(!state.is_visible(&ctx));
+}
+
+#[test]
+fn a_programmatic_timer_cannot_shorten_a_mouse_hover_on_the_same_anchor() {
+    let ctx = no_motion();
+    let state = TooltipState::new("hover priority");
+    let draw = |ui: &mut Ui| {
+        TooltipBox::new("Help")
+            .state(state)
+            .attach(ui, &anchor(ui, 32.));
+    };
+    frame(&ctx, 0., vec![], draw);
+    frame(&ctx, 0.1, vec![Event::PointerMoved(pos2(42., 118.))], draw);
+    state.show_for(&ctx, Duration::from_millis(20));
+    frame(&ctx, 0.2, vec![], draw);
+    frame(&ctx, 4., vec![], draw);
+    assert!(state.is_open(&ctx));
+    frame(&ctx, 4.1, vec![Event::PointerGone], draw);
+    assert!(!state.is_visible(&ctx));
+}
+
+#[test]
+fn pointer_exit_dismisses_only_transient_tooltips_and_allows_immediate_reentry() {
+    for persistent in [false, true] {
+        let ctx = no_motion();
+        let state = TooltipState::new("exit");
+        let draw = |ui: &mut Ui| {
+            TooltipBox::new("Help")
+                .persistent(persistent)
+                .state(state)
+                .attach(ui, &anchor(ui, 32.));
+        };
+        let enter = || Event::PointerMoved(pos2(42., 118.));
+        frame(&ctx, 0., vec![], draw);
+        frame(&ctx, 0.1, vec![enter()], draw);
+        assert!(state.is_open(&ctx));
+        frame(&ctx, 0.2, vec![Event::PointerGone], draw);
+        assert_eq!(state.is_visible(&ctx), persistent);
+        frame(&ctx, 0.3, vec![enter()], draw);
+        assert!(state.is_open(&ctx));
+    }
+}
+
+#[test]
+fn a_passive_anchor_supports_long_press_but_rejects_a_scroll_gesture() {
+    for drag in [false, true] {
+        let ctx = no_motion();
+        let state = TooltipState::new("image");
+        let rect = Rect::from_min_size(pos2(20., 110.), vec2(100., 35.));
+        let pos = rect.center();
+        let touch = |phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(7),
+            phase,
+            pos,
+            force: None,
+        };
+        let draw = |ui: &mut Ui| {
+            let anchor = ui.interact(rect, ui.id().with("image"), Sense::hover());
+            TooltipBox::new("Image").state(state).attach(ui, &anchor);
+        };
+        frame(&ctx, 0., vec![], draw);
+        frame(
+            &ctx,
+            0.1,
+            vec![
+                touch(TouchPhase::Start, pos),
+                Event::PointerMoved(pos),
+                pointer(pos, true),
+            ],
+            draw,
+        );
+        assert!(!state.is_visible(&ctx));
+        if drag {
+            let moved = pos + vec2(35., 0.);
+            frame(
+                &ctx,
+                0.2,
+                vec![touch(TouchPhase::Move, moved), Event::PointerMoved(moved)],
+                draw,
+            );
+        }
+        frame(&ctx, 1.2, vec![], draw);
+        assert_eq!(state.is_open(&ctx), !drag);
+        frame(
+            &ctx,
+            1.3,
+            vec![
+                touch(TouchPhase::End, pos),
+                pointer(pos, false),
+                Event::PointerGone,
+            ],
+            draw,
+        );
+        assert_eq!(state.is_open(&ctx), !drag);
+    }
+}
+
+#[test]
+fn rich_scroll_is_local_and_removed_on_dismissal_or_unmount() {
+    use egui::scroll_area::State as Scroll;
+    for unmount in [false, true] {
+        let ctx = no_motion();
+        let state = TooltipState::new("scroll");
+        let draw = |ui: &mut Ui| {
+            RichTooltipBox::new("")
+                .state(state)
+                .attach_with(ui, &anchor(ui, 120.), |ui| {
+                    ui.allocate_space(vec2(140., 520.));
+                });
+        };
+        state.show(&ctx);
+        frame(&ctx, 0., vec![], draw);
+        frame(&ctx, 0.1, vec![], draw);
+        let id = state.key(&ctx);
+        let runtime = Runtime::load(&ctx, id);
+        let scroll = runtime.scroll.unwrap();
+        let center = runtime.bounds.unwrap().center();
+        frame(
+            &ctx,
+            0.2,
+            vec![
+                Event::PointerMoved(center),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -40.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            draw,
+        );
+        assert!(Scroll::load(&ctx, scroll).unwrap().offset.y > 0.);
+        if unmount {
+            frame(&ctx, 0.3, vec![], |_| {});
+        } else {
+            state.dismiss(&ctx);
+            frame(&ctx, 0.3, vec![], draw);
+        }
+        assert!(!state.is_visible(&ctx));
+        assert!(ctx.data(|d| d.get_temp::<Runtime>(id)).is_none());
+        assert!(Scroll::load(&ctx, scroll).is_none());
+    }
+}
+
+#[test]
+fn manual_passes_release_an_unmounted_owner_and_expire_unclaimed_requests() {
+    let ctx = no_motion();
+    let first = TooltipState::new("removed");
+    let second = TooltipState::new("replacement");
+    let pass = |show: Option<TooltipState>| {
+        ctx.begin_pass(RawInput::default());
+        CentralPanel::default().show(&ctx, |ui| {
+            if let Some(state) = show {
+                TooltipBox::new("Help")
+                    .state(state)
+                    .attach(ui, &anchor(ui, 32.));
+            }
+        });
+        let _ = ctx.end_pass();
+    };
+    first.show(&ctx);
+    pass(Some(first));
+    assert!(first.is_open(&ctx));
+    second.show(&ctx);
+    pass(None);
+    assert!(!first.is_visible(&ctx));
+    pass(None);
+    pass(Some(second));
+    assert!(!second.is_visible(&ctx));
+    second.show(&ctx);
+    pass(Some(second));
+    assert!(second.is_open(&ctx));
+}
+
+#[test]
+fn dismissing_a_focused_rich_tooltip_hands_tab_focus_back_to_the_anchor() {
+    let ctx = no_motion();
+    let state = TooltipState::new("keyboard dismissal");
+    let draw = |ui: &mut Ui| {
+        let r = anchor(ui, 120.);
+        if ui.ctx().cumulative_frame_nr() == 0 {
+            r.request_focus();
+        }
+        RichTooltipBox::new("Help")
+            .state(state)
+            .action_text("Continue")
+            .attach(ui, &r);
+    };
+    frame(&ctx, 0., vec![], draw);
+    frame(&ctx, 0.1, vec![], draw);
+    frame(&ctx, 0.2, key(Key::Tab), draw);
+    assert!(state.is_open(&ctx));
+    state.dismiss(&ctx);
+    frame(&ctx, 0.3, vec![], draw);
+    frame(&ctx, 0.4, vec![], |ui| {
+        assert!(anchor(ui, 120.).has_focus());
+    });
+    assert!(!state.is_visible(&ctx));
+}
+
+#[test]
 fn competing_visible_overrides_have_one_owner_and_hidden_input_cannot_steal_it() {
     let ctx = no_motion();
     let a = TooltipState::new("a");

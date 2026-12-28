@@ -441,7 +441,8 @@ impl GlassFloatingToolbar {
     }
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         Frame::NONE.inner_margin(self.padding).show(ui, |ui| {
-            ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+            // Consume taps between actions without making the panel a tab stop.
+            ui.scope_builder(UiBuilder::new().sense(Sense::CLICK), |ui| {
                 self.surface.show(ui, content).inner
             })
             .inner
@@ -582,6 +583,52 @@ mod tests {
         assert_eq!(run(vec![click(280., false)], true), None);
         run(vec![click(280., true)], false);
         assert_eq!(run(vec![click(280., false)], false), None);
+    }
+
+    #[test]
+    fn toolbar_background_blocks_taps_but_not_child_buttons_or_the_outer_margin() {
+        let ctx = Context::default();
+        let frame = |events| {
+            let mut result = None;
+            let input = RawInput {
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let behind = ui.interact(ui.max_rect(), ui.id().with("behind"), Sense::CLICK);
+                    let bar = GlassFloatingToolbar::new().show(ui, |ui| {
+                        Frame::NONE.inner_margin(16).show(ui, |ui| {
+                            ui.add(crate::IconButton::symbol(Symbol::Edit, "Edit"))
+                        })
+                    });
+                    let surface = bar.inner.response.rect;
+                    let button = bar.inner.inner;
+                    let at = |left, right| pos2((left + right) * 0.5, button.rect.center().y);
+                    let margin = at(bar.response.rect.left(), surface.left());
+                    let background = at(surface.left(), button.rect.left());
+                    result = Some((
+                        [margin, background, button.rect.center()],
+                        (behind.clicked(), button.clicked()),
+                    ));
+                });
+            });
+            result.unwrap()
+        };
+        let [margin, background, button] = frame(vec![]).0;
+        let tap = |pos| {
+            let pointer = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), pointer(true)]);
+            frame(vec![pointer(false)]).1
+        };
+        assert_eq!(tap(margin), (true, false));
+        assert_eq!(tap(background), (false, false));
+        assert_eq!(tap(button), (false, true));
     }
 
     #[test]

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! egui's temporary data survives the widget. A page change can remove the
+//! entire menu without ever calling its closing or animation-finished path.
+
+use egui::{Context, Id, ViewportId};
+use std::sync::Arc;
+
+#[cfg(test)]
+mod tests;
+
+/// Viewports share a single IdTypeMap, even for identically named anchors.
+pub(crate) fn viewport_key(ctx: &Context, key: Id) -> Id {
+    match ctx.viewport_id() {
+        ViewportId::ROOT => key,
+        viewport => key.with(viewport),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    viewport: ViewportId,
+    key: Id,
+    pass: u64,
+    scrolls: [Option<Id>; 2],
+    release: fn(&Context, &Entry),
+}
+
+#[derive(Default, Clone)]
+struct Registry {
+    installed: bool,
+    watches_viewports: bool,
+    entries: Vec<Entry>,
+}
+
+fn release<T: Default + 'static>(ctx: &Context, entry: &Entry) {
+    // A normal exit has already removed its own state and scrolls. Drop
+    // recordings (including user paint callbacks) outside the memory lock.
+    let _retired = ctx.data_mut(|data| {
+        let state = data.remove_temp::<T>(entry.key)?;
+        for id in entry.scrolls.into_iter().flatten() {
+            data.remove::<egui::scroll_area::State>(id);
+        }
+        Some(state)
+    });
+}
+
+pub(crate) fn store_popup_state<T: Clone + Default + Send + Sync + 'static>(
+    ctx: &Context,
+    key: Id,
+    state: T,
+    scrolls: [Option<Id>; 2],
+) {
+    let viewport = ctx.viewport_id();
+    let entry = Entry {
+        viewport,
+        key,
+        pass: ctx.cumulative_pass_nr_for(viewport),
+        scrolls,
+        release: release::<T>,
+    };
+    let (install, watch_viewports) = ctx.data_mut(|data| {
+        data.insert_temp(key, state);
+        let registry = data.get_temp_mut_or_default::<Registry>(Id::NULL);
+        if let Some(previous) = registry.entries.iter_mut().find(|e| e.key == key) {
+            *previous = entry;
+        } else {
+            registry.entries.push(entry);
+        }
+        let install = !std::mem::replace(&mut registry.installed, true);
+        let watch = viewport != ViewportId::ROOT
+            && !std::mem::replace(&mut registry.watches_viewports, true);
+        (install, watch)
+    });
+    if watch_viewports {
+        // Inspect the root's input before it can create new immediate
+        // viewports that aren't yet in this frame's viewport list.
+        ctx.on_begin_pass("miuix::popup_viewports", Arc::new(begin_pass));
+    }
+    if install {
+        ctx.on_end_pass("miuix::popup_recordings", Arc::new(end_pass));
+    }
+}
+
+fn begin_pass(ctx: &Context) {
+    if ctx.viewport_id() == ViewportId::ROOT && ctx.current_pass_index() == 0 {
+        sweep(ctx, |entry| {
+            entry.viewport != ViewportId::ROOT
+                && !ctx.input(|i| i.raw.viewports.contains_key(&entry.viewport))
+        });
+    }
+}
+
+fn end_pass(ctx: &Context) {
+    if !ctx.will_discard() {
+        // Accept any pass from this frame, including an earlier sizing pass.
+        sweep(ctx, |entry| {
+            entry.viewport == ctx.viewport_id()
+                && ctx
+                    .cumulative_pass_nr_for(entry.viewport)
+                    .wrapping_sub(entry.pass)
+                    > ctx.current_pass_index() as u64
+        });
+    }
+}
+
+fn sweep(ctx: &Context, expired: impl Fn(&Entry) -> bool) {
+    let mut entries = ctx.data_mut(|data| {
+        std::mem::take(&mut data.get_temp_mut_or_default::<Registry>(Id::NULL).entries)
+    });
+    if entries.is_empty() {
+        return;
+    }
+    entries.retain(|entry| {
+        if expired(entry) {
+            (entry.release)(ctx, entry);
+            false
+        } else {
+            true
+        }
+    });
+    if !entries.is_empty() {
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<Registry>(Id::NULL).entries = entries);
+    }
+}

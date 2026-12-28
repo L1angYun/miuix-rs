@@ -7,11 +7,18 @@ use super::{Align, Color32, Layout, Preference, Rect, TextStyle, Ui, UiBuilder, 
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy)]
+pub(super) struct TrackLayout {
+    pub remaining_height: f32,
+    pub has_title: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Slots {
     header: f32,
     inset: f32,
     start: f32,
+    center: f32,
     end: f32,
 }
 
@@ -25,7 +32,6 @@ impl Preference<'_> {
         ui: &mut Ui,
         start: Option<impl FnOnce(&mut Ui)>,
         trailing: impl FnOnce(&mut Ui) -> R,
-        colors: (Color32, Color32),
         rtl: bool,
     ) -> R {
         let scale = ui.pixels_per_point();
@@ -46,32 +52,45 @@ impl Preference<'_> {
         };
         let top = dp(self.margin.top as f32);
         let bottom = dp(self.margin.bottom as f32);
-        let minimum = if self.above_track { 0. } else { dp(56.) };
+        // The track occupies the rest of BasicComponent's column in a sibling frame.
+        let minimum = (dp(56.) - self.above_track.map_or(0., |t| t.remaining_height)).max(0.);
+        let custom = self.content.is_some();
+        let has_title = !custom && self.above_track.is_none_or(|t| t.has_title);
         let gap = dp(8.);
-        // BasicComponent overrides only the sizes and the title's weight.
-        // Both labels inherit main's remaining attributes, including leading.
-        let styles = crate::typography::TextStyles::of(ui);
-        let label = |font_size| TextStyle {
-            font_size,
-            ..styles.main
-        };
-        // Scale the compact 24pt heading and 20pt summary with the text.
-        // An explicit line height overrides either host's default metrics.
-        let line = |mut style: TextStyle, size: f32, height: f32| {
-            if !platform && style.line_height_em.is_none() {
-                if style.font_size == size {
-                    return (style, height);
-                }
-                style = style.line_height(height / size);
-            }
-            (style, style.line_height_for(ui))
-        };
-        let (title_style, title_line) = line(label(styles.headline1.font_size).medium(), 17., 24.);
-        let (summary_style, summary_line) = line(label(styles.body2.font_size), 14., 20.);
-        let one_line = title_line + self.summary.map_or(0., |_| summary_line);
+        let (title_style, summary_style, colors) =
+            if has_title || (!custom && self.summary.is_some()) {
+                // BasicComponent overrides only the sizes and the title's weight.
+                // Both labels inherit main's remaining attributes, including leading.
+                let styles = crate::typography::TextStyles::of(ui);
+                let label = |font_size| TextStyle {
+                    font_size,
+                    ..styles.main
+                };
+                // Scale the compact 24pt heading and 20pt summary with the text.
+                // An explicit line height overrides either host's default metrics.
+                let line = |mut style: TextStyle, size: f32, height: f32| {
+                    if !platform && style.line_height_em.is_none() {
+                        if style.font_size == size {
+                            return (style, height);
+                        }
+                        style = style.line_height(height / size);
+                    }
+                    (style, style.line_height_for(ui))
+                };
+                let title_style =
+                    has_title.then(|| line(label(styles.headline1.font_size).medium(), 17., 24.));
+                let summary_style = self
+                    .summary
+                    .map(|_| line(label(styles.body2.font_size), 14., 20.));
+                (title_style, summary_style, self.label_colors(ui))
+            } else {
+                (None, None, (Color32::TRANSPARENT, Color32::TRANSPARENT))
+            };
+        let one_line = title_style.map_or(0., |(_, height)| height)
+            + summary_style.map_or(0., |(_, height)| height);
         // Controls can extend into the symmetric vertical inset, as on
         // the original 56/76pt rows, without changing the text baseline.
-        let allowance = if platform {
+        let allowance = if platform || !has_title {
             0.
         } else {
             2. * top.min(bottom).min(if self.bottom.is_some() {
@@ -104,6 +123,7 @@ impl Preference<'_> {
             header: one_line,
             inset: dp((row_height(one_line) - one_line) * 0.5),
             start: slot_height,
+            center: one_line,
             end: slot_height,
         });
         let slot_rect = |mut bounds: Rect, h: f32| {
@@ -120,15 +140,19 @@ impl Preference<'_> {
         let mut text = area;
         let mut start_height = 0.;
         let layout = |ltr: bool| {
-            let align = if platform { Align::Min } else { Align::Center };
+            let align = if platform || !has_title {
+                Align::Min
+            } else {
+                Align::Center
+            };
             if ltr {
                 Layout::left_to_right(align)
             } else {
                 Layout::right_to_left(align)
             }
         };
-        // In platform mode measure the intrinsic height of each slot.
-        // Compact mode centers controls within the fixed one-line span.
+        // Compact headers with a title center controls in the one-line span.
+        // Without a title, a slot may determine the entire header height.
         if let Some(start) = start {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -216,11 +240,32 @@ impl Preference<'_> {
             };
             (g, height, shift)
         };
-        let (title, next, shift) = measure(title_style, self.title, colors.0, title_line);
+        let title = title_style.map(|(style, height)| measure(style, self.title, colors.0, height));
         let summary = self
             .summary
-            .map(|s| measure(summary_style, s, colors.1, summary_line));
-        let center_height = dp(next + summary.as_ref().map_or(0., |(_, height, _)| *height));
+            .zip(summary_style)
+            .map(|(s, (style, height))| measure(style, s, colors.1, height));
+        let center_height = if let Some(content) = self.content.take() {
+            // Component.kt measures the center column with the width left by
+            // both actions. Only its vertical placement depends on the last pass.
+            let mut bounds = text;
+            bounds.min.y += prev.inset + place(prev.center, prev.header);
+            bounds.max.y = ui.max_rect().bottom().max(bounds.min.y);
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("preference.content")
+                    .max_rect(bounds)
+                    .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
+                    .ui_stack_info(crate::menus::direction_info(rtl)),
+            );
+            child.shrink_clip_rect(clip(text));
+            child.spacing_mut().item_spacing.y = 0.;
+            content(&mut child);
+            dp(child.min_size().y)
+        } else {
+            dp(title.as_ref().map_or(0., |(_, height, _)| *height)
+                + summary.as_ref().map_or(0., |(_, height, _)| *height))
+        };
         // Each placeable is centered by integer division inside the row.
         // Column's outer Arrangement.Center then rounds any extra room.
         let header = center_height.max(start_height.max(end_height) - allowance);
@@ -252,6 +297,7 @@ impl Preference<'_> {
         };
         if moved(prev.start, start_height)
             || moved(prev.end, end_height)
+            || (custom && moved(prev.center, center_height))
             || (bottom_action && (inset - prev.inset).abs() * scale >= 0.5)
         {
             ui.ctx()
@@ -264,25 +310,35 @@ impl Preference<'_> {
                     header,
                     inset,
                     start: start_height,
+                    center: center_height,
                     end: end_height,
                 },
             )
         });
         text.min.y += inset;
         text.max.y = text.min.y + header;
-        if text.is_positive() && ui.is_rect_visible(text) {
+        if !custom && text.is_positive() && ui.is_rect_visible(text) {
             let painter = ui.painter().with_clip_rect(text);
             let mut origin = egui::pos2(
                 if rtl { text.right() } else { text.left() },
                 text.top() + place(center_height, header),
             );
-            crate::typography::paint_galley(&painter, origin + shift, title, colors.0);
+            if let Some((g, height, shift)) = title {
+                crate::typography::paint_galley(&painter, origin + shift, g, colors.0);
+                origin.y += height;
+            }
             if let Some((g, _, shift)) = summary {
-                origin.y += next;
                 crate::typography::paint_galley(&painter, origin + shift, g, colors.1);
             }
         }
-        ui.set_min_size(vec2(width, height.max(minimum)));
+        // Only the leading half of the extra height belongs above a track.
+        // The enclosing slider frame reserves the other half below it.
+        let occupied = if self.above_track.is_some() {
+            height + inset
+        } else {
+            height.max(minimum)
+        };
+        ui.set_min_size(vec2(width, occupied));
         inner
     }
 }

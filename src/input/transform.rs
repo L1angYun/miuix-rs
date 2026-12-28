@@ -8,7 +8,7 @@ use egui::{
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
 };
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 mod grapheme;
 pub(crate) use grapheme::Buffer;
@@ -249,6 +249,56 @@ fn editing_key(event: &Event) -> bool {
     )
 }
 
+// TextEdit reads its events without removing them. If a change or keyboard
+// action moves focus later in this pass, the next field must not repeat the
+// insertion or the selection that preceded it. Keep unrelated app shortcuts.
+fn editor_event(event: &Event) -> bool {
+    match event {
+        Event::Copy => true,
+        Event::Key {
+            pressed: true,
+            key: Key::A,
+            modifiers,
+            ..
+        } => modifiers.command,
+        Event::Key {
+            pressed: true,
+            key:
+                Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End,
+            ..
+        } => true,
+        _ => mutates(event),
+    }
+}
+
+// Let egui handle unfiltered typing, paste and native history directly.
+// No model snapshot, speculative galley, pasted string clone or undo stack
+// is needed. Only the unrelated events survive the editor's dispatch.
+fn native_batch(events: &[Event], rules: &Rules<'_>, empty: bool) -> Option<Batch> {
+    let mut history = false;
+    for event in events {
+        match event {
+            Event::Text(text)
+                if rules.transform.is_none() && (!rules.single || !text.contains(['\r', '\n'])) => {
+            }
+            Event::Paste(_) if rules.transform.is_none() => {}
+            _ if history_action(event).is_some() => history = true,
+            _ if mutates(event) || editing_key(event) => return None,
+            _ => {}
+        }
+    }
+    Some(Batch {
+        original: events
+            .iter()
+            .filter(|e| !editor_event(e))
+            .cloned()
+            .collect(),
+        submit: false,
+        // The caller removes the hint if the restored value is nonempty.
+        clears_text: history && !empty,
+    })
+}
+
 fn candidate_key(event: &Event) -> bool {
     matches!(
         event,
@@ -266,8 +316,7 @@ fn candidate_key(event: &Event) -> bool {
     )
 }
 
-/// Temporarily filter this editor's events. Handled IME input and Enter
-/// presses must not reach a second editor focused later in the same pass.
+/// Temporarily filter this editor's events and return those to restore.
 pub(crate) fn filter(
     ui: &Ui,
     id: Id,
@@ -321,6 +370,13 @@ pub(crate) fn filter(
     {
         return None;
     }
+    if !rules.pending
+        && !rules.read_only
+        && !rules.checks_history()
+        && let Some(batch) = ui.input(|i| native_batch(&i.events, &rules, text.is_empty()))
+    {
+        return Some(batch);
+    }
     let events = if rules.pending {
         // Nothing is dispatched to the temporary editor, so avoid copying
         // the IME strings and allocating a second event list for it.
@@ -332,22 +388,6 @@ pub(crate) fn filter(
         .iter()
         .filter(|e| history_action(e).is_some())
         .count();
-    if shortcuts > 0
-        && !rules.read_only
-        && !rules.checks_history()
-        && events
-            .iter()
-            .all(|e| history_action(e).is_some() || !(mutates(e) || editing_key(e)))
-    {
-        // TextEditState::undoer() deep-clones every snapshot. Let TextEdit
-        // handle plain undo/redo in place. Prepare the hint in case it clears
-        // the text; the caller removes it if the resulting value is nonempty.
-        return Some(Batch {
-            original: events,
-            submit: false,
-            clears_text: !text.is_empty(),
-        });
-    }
     let ime = rules.pending
         || events.iter().any(|e| {
             matches!(
@@ -362,10 +402,10 @@ pub(crate) fn filter(
     // Never let clipboard commands, arrows or deletes act on it.
     if !rules.pending {
         let mut cursor = selection(&state, text);
-        let mut proposal = text.to_owned();
+        let mut proposal = Cow::Borrowed(text);
         let mut history = (shortcuts > 0 && !rules.read_only).then(|| {
             let mut history = state.undoer();
-            history.feed_state(ui.input(|i| i.time), &(cursor, proposal.clone()));
+            history.feed_state(ui.input(|i| i.time), &(cursor, proposal.to_string()));
             history
         });
         let mut keep = |event: &mut Event, filtered: &mut Vec<Event>| {
@@ -429,7 +469,7 @@ pub(crate) fn filter(
                 // save it for rollback if another shortcut might need it.
                 shortcuts -= 1;
                 let rollback = (shortcuts > 0 && rules.checks_history()).then(|| history.clone());
-                let current = (cursor, proposal.clone());
+                let current = (cursor, proposal.to_string());
                 let target = if redo {
                     history.redo(&current)
                 } else {
@@ -445,7 +485,7 @@ pub(crate) fn filter(
                     return false;
                 }
                 cursor = *range;
-                proposal.clone_from(next);
+                proposal = Cow::Owned(next.clone());
                 return true;
             }
             let (next, range) = match event {
@@ -463,7 +503,7 @@ pub(crate) fn filter(
                     if rules.accept.is_some_and(|accept| !accept(s)) {
                         return false;
                     }
-                    let mut next = proposal.clone();
+                    let mut next = proposal.to_string();
                     let mut end = next.delete_selected(&cursor);
                     if let Some(limit) = rules.limit
                         && next
@@ -490,11 +530,20 @@ pub(crate) fn filter(
                     (next, CCursorRange::one(end))
                 }
                 Event::Cut if !cursor.is_empty() => {
-                    let mut next = proposal.clone();
+                    let mut next = proposal.to_string();
                     let range = CCursorRange::one(next.delete_selected(&cursor));
                     (next, range)
                 }
-                Event::Key { pressed: true, .. } => {
+                Event::Key {
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    // A printable key normally precedes a separate Text event.
+                    // Only navigation and deletion need the previous galley.
+                    if !modifiers.ctrl && !editor_event(event) {
+                        return true;
+                    }
                     let galley = layout(&proposal);
                     let steps = grapheme::arrow_steps(&proposal, cursor, event);
                     for _ in 1..steps {
@@ -504,10 +553,10 @@ pub(crate) fn filter(
                     if cursor.on_event(ui.ctx().os(), event, &galley, id) || !mutates(event) {
                         return true;
                     }
-                    let mut next = proposal.clone();
+                    let mut next = proposal.to_string();
                     let mut range = cursor;
                     advance(ui, &galley, &mut next, &mut range, event);
-                    if next == proposal {
+                    if next.as_str() == proposal.as_ref() {
                         return false;
                     }
                     (next, range)
@@ -517,7 +566,7 @@ pub(crate) fn filter(
             if !accept(&next, range) {
                 return false;
             }
-            proposal = next;
+            proposal = Cow::Owned(next);
             cursor = range;
             true
         };
@@ -529,19 +578,18 @@ pub(crate) fn filter(
         clears_text = !text.is_empty() && proposal.is_empty();
     }
     let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
-    if !rules.read_only {
-        original.retain(|event| {
-            // Include the very first preedit and its correction keys, even
-            // when the preview was painted entirely on the shadow buffer.
-            if matches!(event, Event::Ime(_)) || (ime && (mutates(event) || candidate_key(event))) {
-                return false;
-            }
-            !matches!(event,
-                Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
-                if modifiers.is_none() || (!rules.single && *modifiers == Modifiers::SHIFT)
-            )
-        });
-    }
+    original.retain(|event| {
+        if editor_event(event) || (ime && candidate_key(event)) {
+            return false;
+        }
+        if rules.read_only {
+            return true;
+        }
+        !matches!(event,
+            Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+            if modifiers.is_none() || (!rules.single && *modifiers == Modifiers::SHIFT)
+        )
+    });
     Some(Batch {
         original,
         submit,

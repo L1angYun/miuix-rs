@@ -13,6 +13,7 @@ mod lifecycle;
 mod outline;
 mod renderer;
 mod source;
+mod transition;
 mod velocity;
 pub use cross_activity::*;
 pub use expand::*;
@@ -21,13 +22,18 @@ pub use outline::NavSourceShape;
 pub(crate) use renderer::mix as mix_oklab;
 pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
 pub use source::NavTransitionSource;
+pub use transition::{NavTransition, NavTransitionSpec};
 pub(crate) use velocity::GestureVelocity;
 mod driver;
 #[cfg(test)]
 mod gesture_tests;
 mod snapshot;
-pub use display::{NavDisplay, NavLayer, NavPredictiveBackSession, NavSwipeDirection};
-pub use driver::{NavDriver, NavPhase, nav_back_commit_decision};
+pub use display::{
+    NavDisplay, NavExpansionHost, NavLayer, NavPredictiveBackSession, NavSwipeDirection,
+};
+pub use driver::{
+    NavBackEvent, NavDriver, NavPhase, NavPredictiveBackStream, nav_back_commit_decision,
+};
 
 /// Destinations in root-to-current order. See [`NavController::try_save_state_with`]
 /// and [`NavController::try_restore_state_with`] for persistence.

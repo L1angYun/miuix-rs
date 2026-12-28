@@ -3,8 +3,9 @@
 // Adapted from Apache-2.0 ArrowPreference, SliderPreference,
 // DropdownArrowEndAction and GlassDropdownPreference.
 
+use super::EndActionColors;
 use crate::{
-    Colors, Symbol, Text, TextOverflow,
+    Symbol, Text, TextOverflow,
     surfaces::PreferenceAction,
     typography::{TextStyles, uses_platform_metrics},
 };
@@ -13,7 +14,7 @@ use egui::{Align, Color32, Direction, Rect, Sense, Shape, Ui, Vec2, vec2};
 /// The glass popup follows the entire selected value, including the gap
 /// and the arrow's layout box. The larger unbounded artwork is not an anchor.
 pub(crate) fn dropdown(ui: &mut Ui, value: &str) -> Rect {
-    group(ui, Some(Symbol::CallOutMenu), value, None, |_| ()).0
+    group(ui, Some(Symbol::CallOutMenu), value, None, None, |_| ()).0
 }
 
 pub(crate) fn dropdown_arrow(ui: &mut Ui, tint: Color32) -> egui::Response {
@@ -40,6 +41,7 @@ pub(super) fn preference<R>(
     ui: &mut Ui,
     arrow: bool,
     value: Option<&str>,
+    colors: Option<EndActionColors>,
     before_value: Option<PreferenceAction<'_>>,
     after_value: impl FnOnce(&mut Ui) -> R,
 ) -> R {
@@ -47,6 +49,7 @@ pub(super) fn preference<R>(
         ui,
         arrow.then_some(Symbol::Next),
         value.unwrap_or(""),
+        colors,
         before_value,
         after_value,
     )
@@ -60,14 +63,16 @@ fn group<R>(
     ui: &mut Ui,
     icon: Option<Symbol>,
     value: &str,
+    colors: Option<EndActionColors>,
     before_value: Option<PreferenceAction<'_>>,
     after_value: impl FnOnce(&mut Ui) -> R,
 ) -> (Rect, R) {
-    let colors = Colors::of(ui);
-    let tint = if crate::nav::paint_enabled(ui) {
-        colors.on_surface_variant_actions
+    let tint = if icon.is_some() || !value.is_empty() {
+        colors
+            .unwrap_or_else(|| EndActionColors::of(ui))
+            .resolve(crate::nav::paint_enabled(ui))
     } else {
-        colors.disabled_on_secondary_variant
+        Color32::TRANSPARENT
     };
     let platform = uses_platform_metrics(ui);
     let density = ui.pixels_per_point();
@@ -135,8 +140,9 @@ fn group<R>(
     let center = |mut slot: Rect| {
         if platform && ui.layout().vertical_align() == Align::Min {
             slot = center_in_row(slot, row, density);
-        } else if ui.layout().vertical_align() == Align::Center {
+        } else if ui.layout().vertical_align() != Align::Max {
             // A tall value can grow the row after the icon was allocated.
+            // Title-less compact headers also start at their intrinsic height.
             slot = slot.translate(vec2(0., row.center().y - slot.center().y));
         }
         slot

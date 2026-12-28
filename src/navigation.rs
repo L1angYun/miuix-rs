@@ -22,6 +22,7 @@ mod measure;
 pub(crate) use bars::{centered, docked_slot as weighted_slot};
 pub(crate) use measure::column_width;
 mod rail;
+pub use rail::{NavigationRailState, NavigationRailValue};
 #[cfg(test)]
 mod regression;
 

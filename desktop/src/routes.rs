@@ -4,6 +4,7 @@
 pub(crate) mod dialog_snapshots;
 mod expansion;
 pub(crate) mod header;
+mod link_rows;
 mod load_more;
 pub(crate) mod menu_snapshots;
 mod multi;
@@ -67,6 +68,7 @@ pub struct Routes {
     nav: NavController<&'static str>,
     display: NavDisplay<&'static str>,
     covered_home: Option<Box<egui::Memory>>,
+    link_sizes: crate::pages::catalog_metrics::Metrics,
     pages: HashMap<Id, Destination>,
     pub swipe_back: bool,
     pub style: usize,
@@ -92,6 +94,7 @@ impl Default for Routes {
             title_obstruction: None,
             display: NavDisplay::new("component-routes"),
             covered_home: None,
+            link_sizes: Default::default(),
             pages: HashMap::new(),
             swipe_back: true,
             style: 0,
@@ -226,6 +229,11 @@ impl Routes {
     }
 
     pub fn links(&mut self, ui: &mut Ui, search: &str, mut begin_item: impl FnMut(&Ui)) -> bool {
+        // Expansion needs the live source even while the home page is covered.
+        let reuse = search.is_empty() && self.style != 2 && link_rows::can_skip_layout(ui);
+        if reuse {
+            self.link_sizes.begin(ui);
+        }
         let mut any = false;
         for &(group, links) in GROUPS {
             let whole_group = search.is_empty() || group.to_lowercase().contains(search);
@@ -242,7 +250,11 @@ impl Routes {
             ui.add_space(12.);
             if group != "miuix-ui" {
                 begin_item(ui);
-                ui.add(SmallTitle::new(group).inset(16.));
+                if reuse {
+                    link_rows::heading(ui, &mut self.link_sizes, group);
+                } else {
+                    ui.add(SmallTitle::new(group).inset(16.));
+                }
             }
             Card::new().show(ui, |ui| {
                 while let Some((index, name)) = rows.next() {
@@ -264,13 +276,14 @@ impl Routes {
                     let (response, origin) = if self.style == 2 {
                         let top = if index == 0 { 16. } else { 0. };
                         let bottom = if rows.peek().is_none() { 16. } else { 0. };
-                        let (hit, source) = NavTransitionSource::capture(
+                        NavTransitionSource::capture_on_click(
                             ui,
                             NavSourceShape::Corners([top, top, bottom, bottom]),
                             Palette::of(ui).surface_container,
                             |ui| ui.add(row),
-                        );
-                        (hit, Some(source))
+                        )
+                    } else if reuse {
+                        (link_rows::link(ui, &mut self.link_sizes, name, row), None)
                     } else {
                         (ui.add(row), None)
                     };
@@ -381,7 +394,10 @@ impl Routes {
             .and_then(|layer| self.anchors.get(&layer.id))
             .cloned();
         if let Some(source) = &expansion {
-            source.request_live(ctx);
+            let progress = upper.as_ref().map_or(0., |layer| {
+                1. + self.display.driver().depth() - layer.index as f32
+            });
+            source.request_live_at(ctx, progress);
         }
         let depth = self.display.driver().depth();
         let cross = (self.style == 1 && expansion.is_none() && upper.is_some())

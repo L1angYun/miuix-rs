@@ -4,7 +4,7 @@
 
 //! A secondary glass panel that grows from a row in a primary menu.
 //!
-//! Save the row's screen-space bounds when it is activated. Keep the primary
+//! Pass the row's resting screen-space bounds while open. Keep the primary
 //! menu mounted in its stacked state while the secondary menu is open. Use a
 //! distinct, stable salt for each submenu. Call the secondary panel after the
 //! primary one, including during dismissal.
@@ -28,7 +28,7 @@ use crate::{
         OutsidePress, clear_transform, dismiss_layer, outside_release, popup_rows, release_targets,
         replay_layer, spring,
     },
-    list_popup::{RecordedRows, fit_recording, replay_rows},
+    list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_state, viewport_key},
 };
 use egui::{
     Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
@@ -340,7 +340,7 @@ impl<'a> GlassSecondaryPopup<'a> {
         open: &mut bool,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
-        let key = self.id.with("state");
+        let key = viewport_key(ctx, self.id.with("state"));
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<State>(key))
             .unwrap_or_default();
@@ -350,12 +350,17 @@ impl<'a> GlassSecondaryPopup<'a> {
             .map_or(screen, |bounds| screen.intersect(bounds));
         let allowed = host.is_positive() && host.size().min_elem() > self.safe_margin * 2.;
         let opening = *open && !state.motion.open;
-        if opening && (!allowed || !self.anchor.is_finite() || !self.anchor.is_positive()) {
+        let valid_anchor = self.anchor.is_finite() && self.anchor.is_positive();
+        if opening && (!allowed || !valid_anchor) {
             *open = false;
-        } else if opening {
+        } else if *open && valid_anchor {
+            // Reflow can move the primary row while this submenu is open.
+            // Keep its last valid resting bounds for the frozen exit.
             state.anchor = Some(self.anchor);
-            state.outside = OutsidePress::default();
-            state.previous_focus = ctx.memory(|m| m.focused());
+            if opening {
+                state.outside = OutsidePress::default();
+                state.previous_focus = ctx.memory(|m| m.focused());
+            }
         }
         let layer = LayerId::new(Order::Foreground, self.id);
         if !*open {
@@ -466,7 +471,8 @@ impl<'a> GlassSecondaryPopup<'a> {
         {
             ctx.request_repaint();
         }
-        ctx.data_mut(|d| d.insert_temp(key, state));
+        let scroll = state.picture.as_ref().map(|picture| picture.scroll);
+        store_popup_state(ctx, key, state, [scroll, None]);
         output
     }
 

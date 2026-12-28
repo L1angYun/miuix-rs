@@ -42,6 +42,7 @@ pub mod glass_popup;
 pub mod glass_press;
 pub mod glass_rail;
 pub mod glass_search;
+pub mod glass_style;
 pub mod haptic;
 pub mod icon;
 pub mod input;
@@ -71,11 +72,13 @@ pub use window::*;
 
 pub use appbar::TopAppBar;
 pub use backdrop::*;
+pub use geometry::{squircle_border, squircle_border_with_extension};
 pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
 pub use glass_popup::{
     GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassTransformPopup,
 };
+pub use glass_style::*;
 pub use haptic::{
     HapticEvent, HapticFeedbackType, ScrollBoundary, ScrollEndHaptic, perform_haptic_feedback,
     set_scroll_end_haptic, take_haptic_events, take_haptic_events_for,
@@ -106,8 +109,9 @@ pub use actions::{
 pub use color::{ColorPalette, ColorPicker, ColorSlider, HsvChannel, OkLabChannel, OkLchChannel};
 pub use color_space::*;
 pub use controls::{
-    Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider,
-    SliderHapticEffect, SliderResponse, Switch,
+    Checkbox, CheckboxColors, InfiniteProgressIndicator, ProgressIndicator, RadioButton,
+    RadioButtonColors, Slider, SliderColors, SliderHapticEffect, SliderResponse, Switch,
+    SwitchColors, ToggleableState,
 };
 pub use dialog::DialogResponse;
 pub use dismiss::*;
@@ -122,6 +126,7 @@ pub use menus::*;
 pub use nav::{NavBackStack, NavController};
 pub use navigation::{
     FloatingNavigationBar, NavigationBar, NavigationBarDisplayMode, NavigationRail,
+    NavigationRailState, NavigationRailValue,
 };
 pub use pager::*;
 pub use pickers::{NumberPicker, NumberPickerColors};
@@ -131,8 +136,9 @@ pub use ranges::*;
 pub use scaffold::*;
 pub use sheets::*;
 pub use surfaces::{
-    Badge, Button, Card, Dialog, Divider, HorizontalDivider, Preference, SmallTitle, Snackbar,
-    SnackbarEvent, SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow, VerticalDivider,
+    Badge, BasicComponentColors, Button, Card, Dialog, Divider, HorizontalDivider, Preference,
+    SmallTitle, Snackbar, SnackbarEvent, SnackbarHostState, SnackbarResponse, SnackbarResult,
+    TabRow, VerticalDivider,
 };
 pub use theme::*;
 pub use toolbar::*;

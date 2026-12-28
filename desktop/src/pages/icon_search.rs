@@ -377,7 +377,7 @@ impl Pages {
             let mut hit = None;
             let fallback = Palette::of(ui).on_background;
             ui.spacing_mut().item_spacing.y = 0.;
-            ui.add_space(top);
+            ui.add_space(miuix::typography::platform_dp(ui, top));
             self.search_rows.show(ui, count, |ui, i| {
                 let (title, icon) = if suggestions {
                     (SUGGESTIONS[i], None)
@@ -394,7 +394,12 @@ impl Pages {
                     hit = Some(i);
                 }
             });
-            ui.add_space(100.);
+            // IconPage applies pageBottomPadding to both result lists.
+            // The rail layout can have no bottom navigation at all.
+            ui.add_space(miuix::typography::platform_dp(
+                ui,
+                self.search_pager.result_bottom,
+            ));
             hit
         });
         self.search_offset = result.state.offset.y;
@@ -522,6 +527,39 @@ mod tests {
         assert_eq!(pages.query.capacity(), 0);
         assert_eq!(pages.last_query.capacity(), 0);
         assert_eq!(pages.search_rows.offsets.capacity(), 0);
+    }
+
+    #[test]
+    fn result_scroll_limit_tracks_the_host_bottom_navigation() {
+        let ctx = Context::default();
+        for glass in [false, true] {
+            let mut pages = Pages::default();
+            pages.icon_options(glass, false);
+            pages.toggle_search();
+            let mut draw = |bottom| {
+                pages.icon_search_insets(0., 0., bottom);
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(380., 96.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if let Some(id) = pages.search_rows.scroll {
+                            let mut state = egui::scroll_area::State::default();
+                            state.offset.y = 10_000.;
+                            state.store(ctx, id);
+                        }
+                        pages.search_results(ui, "VerticalSplit", 0.);
+                    });
+                });
+                pages.search_offset
+            };
+            draw(80.);
+            let first = draw(80.);
+            assert!(first > 0.);
+            assert_eq!(draw(112.) - first, 32.);
+            assert_eq!(draw(0.), 0.);
+        }
     }
 
     #[test]

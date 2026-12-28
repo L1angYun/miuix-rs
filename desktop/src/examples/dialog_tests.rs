@@ -104,15 +104,62 @@ impl Scene {
 }
 
 fn escape() -> Vec<Event> {
+    key(egui::Key::Escape)
+}
+
+fn key(key: egui::Key) -> Vec<Event> {
     [true, false]
         .map(|pressed| Event::Key {
-            key: egui::Key::Escape,
+            key,
             physical_key: None,
             pressed,
             repeat: false,
             modifiers: Default::default(),
         })
         .into()
+}
+
+#[test]
+fn immediate_dismissal_returns_keyboard_focus_after_the_example_unmounts() {
+    for (kind, window) in [
+        (Kind::Standard, false),
+        (Kind::Standard, true),
+        (Kind::Glass, false),
+    ] {
+        let mut scene = Scene::new();
+        let entry = scene.label(kind.description(window), 0);
+        let opener = (0..7)
+            .find_map(|_| {
+                scene.frame(key(egui::Key::Tab));
+                let id = scene.ctx.memory(|m| m.focused())?;
+                scene
+                    .ctx
+                    .read_response(id)?
+                    .rect
+                    .contains(entry)
+                    .then_some(id)
+            })
+            .expect("the dialog launcher is keyboard accessible");
+        for dismissal in ["Confirm", "Escape", "Backdrop"] {
+            scene.frame(key(egui::Key::Enter));
+            scene.settle();
+            assert!(scene.examples.dialog.active == Some((kind, window)));
+            assert_eq!(scene.window, window);
+            match dismissal {
+                "Confirm" => scene.click("Confirm", 0),
+                "Escape" => scene.frame(escape()),
+                _ => scene.click_at(entry),
+            }
+            assert!(scene.examples.dialog.active.is_none());
+            scene.assert_closed();
+            assert_eq!(
+                scene.ctx.memory(|m| m.focused()),
+                Some(opener),
+                "{dismissal} from {}",
+                kind.description(window)
+            );
+        }
+    }
 }
 
 #[test]

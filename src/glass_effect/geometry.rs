@@ -9,7 +9,7 @@ use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassShape {
     corners: [f32; 4],
-    extension: f32,
+    pub(super) extension: f32,
     absolute: bool,
 }
 
@@ -51,7 +51,7 @@ impl GlassShape {
         self
     }
 
-    fn radii(self, size: Vec2, rtl: bool) -> [f32; 4] {
+    pub(super) fn radii(self, size: Vec2, rtl: bool) -> [f32; 4] {
         let span = size.min_elem();
         let half = span * 0.5;
         // CornerBasedShape scales vertical pairs before GlassShape caps

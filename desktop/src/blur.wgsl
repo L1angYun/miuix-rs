@@ -7,7 +7,8 @@
 @group(0) @binding(1) var bilinear: sampler;
 struct BlurParams {
     // xy: sample step, z: sigma, w: light/dark glass (0/1), raw (2),
-    // progressive (3), isolated foreground (4), light/dark overlay glass (5/6).
+    // progressive (3), isolated foreground (4), light/dark overlay glass (5/6),
+    // precomposited docked or floating navigation (7).
     kernel: vec4f,
     // Original source region in normalized screen coordinates.
     region: vec4f,
@@ -21,7 +22,7 @@ struct BlurParams {
     demo: vec4f,
     // First and last sample centers of the recorded demo backdrop.
     bounds: vec4f,
-    // Third glass layer in straight sRGB. Zero alpha keeps the static blend.
+    // Glass layer or ordinary navigation tint in straight sRGB.
     tint: vec4f,
 }
 @group(0) @binding(2) var<uniform> params: BlurParams;
@@ -319,7 +320,26 @@ fn reduce_scene(v: Vertex) -> vec4f {
     // Shaders.kt DOWNSAMPLE_4X_SHADER uses ±1, DOWNSAMPLE_2X_SHADER
     // uses ±0.25. The latter also handles a fractional final reduction.
     let at = v.position.xy * kernel.xy;
-    let delta = vec2f(kernel.z) / vec2f(textureDimensions(source, 0));
+    let extent = vec2f(textureDimensions(source, 0));
+    if kernel.z == 0.25 {
+        // The runtime effect operates on the source grid before Skia rescales
+        // it. The two quarter-pixel reads give a [1,6,1]/8 tent. Fold that
+        // tent and the following bilinear resample into two reads per axis.
+        let uv = at * extent - 0.5;
+        let t = fract(uv);
+        let left = 7.0 - 6.0 * t;
+        let right = 1.0 + 6.0 * t;
+        let center = floor(uv) + 0.5;
+        let lo = (center - (1.0 - t) / left) / extent;
+        let hi = (center + 1.0 + t / right) / extent;
+        let w = right * 0.125;
+        let a = mix(textureSampleLevel(source, bilinear, lo, 0.0),
+                    textureSampleLevel(source, bilinear, vec2f(hi.x, lo.y), 0.0), w.x);
+        let b = mix(textureSampleLevel(source, bilinear, vec2f(lo.x, hi.y), 0.0),
+                    textureSampleLevel(source, bilinear, hi, 0.0), w.x);
+        return adjust(mix(a, b, w.y));
+    }
+    let delta = vec2f(kernel.z) / extent;
     let flip = vec2f(delta.x, -delta.y);
     let color = textureSampleLevel(source, bilinear, at - delta, 0.0)
               + textureSampleLevel(source, bilinear, at + flip, 0.0)
@@ -352,7 +372,15 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
             if color.a > 0.0039 && color.a < 0.996 {
                 color = vec4f(color.rgb / color.a, 1.0);
             }
-            if params.demo.w >= 5.0 && color.a > 0.0 {
+            if params.demo.w == 7.0 {
+                // Skiko resolves the normalized vertical pass into RGBA8
+                // before applying the SrcOver filter. The tinted layer is
+                // stored in RGBA8 again before upscaling and dithering.
+                color = floor(clamp(color, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5) / 255.0;
+                let opacity = params.tint.a;
+                let src = vec4f(params.tint.rgb * opacity, opacity);
+                color = floor((src + (1.0 - opacity) * color) * 255.0 + 0.5) / 255.0;
+            } else if params.demo.w >= 5.0 && color.a > 0.0 {
                 let rgb = material(color.rgb / color.a, params.demo.w == 5.0);
                 color = floor(vec4f(rgb * color.a, color.a) * 255.0 + 0.5) / 255.0;
             } else if params.demo.x != 0.0 {
@@ -377,6 +405,11 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
         // Transparent padding belongs to the blur, not the upsample.
         if stage == 6.0 { at = clamp(at, params.bounds.xy, params.bounds.zw); }
         color = textureSampleLevel(source, bilinear, at, 0.0);
+        if stage == 6.0 && params.controls.w > 0.0 {
+            // The noise layer gets the upscaled consumer via an RGBA8
+            // graphics layer, so dither must see a quantized sample.
+            color = floor(color * 255.0 + 0.5) / 255.0;
+        }
     } else {
         let at = clamp(uv, params.bounds.xy, params.bounds.zw);
         color = adjust(textureSampleLevel(source, bilinear, at, 0.0));

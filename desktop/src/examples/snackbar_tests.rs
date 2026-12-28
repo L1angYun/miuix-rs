@@ -102,6 +102,7 @@ fn snackbar_follows_the_route_without_rewrapping_or_accepting_input_during_back(
                     id: Id::new("snackbar-route"),
                     index: 1,
                     translation,
+                    translation_y: 0.,
                     opacity: 1.,
                     scrim: 0.,
                     interactive,

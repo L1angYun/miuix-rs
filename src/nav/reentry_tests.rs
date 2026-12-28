@@ -198,6 +198,7 @@ fn mirrored_entry_snap_uses_the_same_half_pixel_rule_as_the_upstream_slide() {
                     key: &2,
                     index: 1,
                     translation: 0.125,
+                    translation_y: 0.,
                     opacity: 1.,
                     scrim: 0.,
                     interactive: true,
@@ -254,7 +255,7 @@ fn reordering_routes_and_restoring_a_mixed_stack_keep_surviving_state() {
     );
     let rendered = h
         .display
-        .visible_layers(true)
+        .visible_layers(true, None)
         .map(|l| (*l.key, l.id, l.interactive))
         .collect::<Vec<_>>();
     assert_eq!(rendered, [(3, ids[2], false), (2, ids[1], true)]);

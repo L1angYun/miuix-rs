@@ -68,6 +68,7 @@ details{margin-top:22px}summary{cursor:pointer}code{font:13px ui-monospace,monos
 <div id="motion" hidden>
 <p id="timeline"></p>
 <details id="exceptions" hidden><summary>查看逐帧差异</summary><pre id="differences"></pre></details>
+<!--GESTURE_TIMELINE-->
 <div id="stages" role="group" aria-label="采样时刻"></div>
 <p id="selection" aria-live="polite"></p>
 </div>
@@ -99,7 +100,7 @@ const gesture=payload.gesture;
 const routes=payload.routes===true;
 const originalRail=payload.wide&&payload.rail==="original";
 const railLabel=payload.wide?(originalRail?"普通侧栏":"玻璃侧栏")+(payload.railExpanded?" · 展开":" · 收起"):"";
-let stage;
+let stage,inspectFrame;
 if(gesture){
   document.title="Miuix · "+payload.actionLabel;
   $("heading").textContent="底栏回放 · "+payload.actionLabel;
@@ -133,6 +134,7 @@ if(gesture){
     $("stages").append(el);
     button(el.id,()=>{stage=sample.stage});
   }
+  if(payload.trajectory)inspectFrame=connectTimeline();
 }
 $("bounds").hidden=$("cropNote").hidden=payload.items.every(e=>!e.bounds);
 if(originalRail){
@@ -189,6 +191,7 @@ async function refresh(){
     const same=item.match&&(!dx||item.deltaPixels===0)&&(!dy||item.deltaVerticalPixels===0);
     $("selection").textContent="选中页　Kotlin "+item.expected+" ／ Rust "+item.page+dx+dy;
     $("selection").setAttribute("data-error",String(!same));
+    if(inspectFrame)inspectFrame(item);
   }
   document.body.classList.toggle("dark",mode==="dark");
   $("bar").disabled=!item.bounds;

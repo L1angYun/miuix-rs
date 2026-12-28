@@ -1,0 +1,251 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from NavExpansionPreset.kt and NavDisplay.kt (Apache-2.0).
+
+use super::{NavDisplay, NavDriver, NavLayer, NavTransition, NavTransitionSource, Window};
+use crate::nav::{
+    NavExpansion, NavFilter, NavLifecycle, NavPhase, nav_expansion_container_color,
+    nav_is_returning,
+};
+use egui::{Color32, Context, Id, Rect, Ui};
+use std::collections::HashMap;
+
+/// Retained trigger recordings for one [NavDisplay::show_with_expansion].
+/// Keep this alongside its display. A recording follows its entry instance,
+/// including an interrupted exit, and is released when that instance unloads.
+pub struct NavExpansionHost<K> {
+    pub filter: NavFilter,
+    pub squircle: bool,
+    pending: Option<(K, usize, NavTransitionSource)>,
+    anchors: HashMap<Id, (K, NavTransitionSource)>,
+    lifecycle: NavLifecycle,
+}
+
+impl<K: Clone + PartialEq> NavExpansionHost<K> {
+    pub fn new(filter: NavFilter, squircle: bool) -> Self {
+        Self {
+            filter,
+            squircle,
+            pending: None,
+            anchors: HashMap::new(),
+            lifecycle: NavLifecycle::default(),
+        }
+    }
+
+    pub(super) fn remember(&mut self, target: &K, len: usize, source: NavTransitionSource) {
+        self.pending = Some((target.clone(), len, source));
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        display: &NavDisplay<K>,
+        window: Window,
+        background: Color32,
+    ) -> Option<(usize, Id)> {
+        // Content identity may survive replacement of the actual route.
+        // Only the old payload owned its recording and return decision.
+        self.anchors.retain(|id, (target, _)| {
+            display.entry_for(*id).is_some_and(|entry| {
+                entry.key == *target
+                    && entry
+                        .transition
+                        .or(display.transition)
+                        .is_some_and(super::NavTransitionSpec::needs_source)
+            })
+        });
+        self.lifecycle.retain(|id| self.anchors.contains_key(&id));
+        if let Some((target, len, source)) = self.pending.take()
+            && display.live == len
+            && let Some(entry) = display.entries.get(len - 1)
+            && entry.key == target
+            && entry
+                .transition
+                .or(display.transition)
+                .is_some_and(super::NavTransitionSpec::needs_source)
+            && source.bounds.is_live_visible
+        {
+            self.anchors.insert(entry.id, (target, source));
+        }
+        if self.anchors.is_empty() {
+            return None;
+        }
+        let top = display.entries.get(window.end.checked_sub(1)?)?;
+        if display.driver().phase() == NavPhase::Idle {
+            // A cancelled return must not lock in stale geometry on the
+            // next attempt. No live recording is needed behind a resting page.
+            self.lifecycle.remove(top.id);
+        }
+        if display.resolve(top.transition) != NavTransition::Expansion
+            || !self.is_bound(top.id, background)
+        {
+            return None;
+        }
+        Some((top.index, top.id))
+    }
+
+    pub(super) fn is_bound(&self, id: Id, background: Color32) -> bool {
+        self.anchors.get(&id).is_some_and(|(_, source)| {
+            nav_expansion_container_color(Some(background), Some(source.color)).is_some()
+        })
+    }
+
+    pub(super) fn request_live(&self, ctx: &Context, id: Id, progress: f32) {
+        if let Some((_, source)) = self.anchors.get(&id) {
+            source.request_live_at(ctx, progress);
+        }
+    }
+
+    pub(super) fn show<R>(
+        &mut self,
+        layer: &NavLayer<'_, K>,
+        driver: &NavDriver,
+        ui: &mut Ui,
+        bounds: Rect,
+        background: Color32,
+        content: impl FnOnce(&mut Ui) -> Option<R>,
+    ) -> Option<R> {
+        if driver.phase() == NavPhase::Idle {
+            return layer.show(ui, bounds, background, content);
+        }
+        let (_, source) = self.anchors.get(&layer.id)?;
+        let live = source.live(ui.ctx());
+        let frame = source.frame(
+            &mut self.lifecycle,
+            layer.id,
+            bounds,
+            1. + driver.depth() - layer.index as f32,
+            nav_is_returning(layer.removing, driver.phase(), false),
+            live.as_ref(),
+        )?;
+        if !frame.source_in_place()
+            && let Some(active) = &live
+        {
+            active.hide(ui.ctx());
+        }
+        NavExpansion {
+            source: live.as_ref().unwrap_or(source),
+            frame,
+            squircle: self.squircle,
+            filter: self.filter,
+        }
+        .show(layer, ui, background, content)
+        .flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nav::{NavController, NavSourceShape};
+    use egui::{RawInput, Sense, UiBuilder, pos2, vec2};
+
+    #[test]
+    fn adopted_route_arguments_release_the_previous_recording() {
+        let ctx = Context::default();
+        let mut display =
+            NavDisplay::new_with_content_identity("adopt", |a: &(usize, &str), b| a.0 == b.0);
+        display.transition = Some(NavTransition::Expansion.into());
+        let mut host = NavExpansionHost::new(|_, _, _, _| {}, true);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            let mut ui = Ui::new(ctx.clone(), Id::new("list"), UiBuilder::new());
+            let (_, source) =
+                NavTransitionSource::capture(&mut ui, NavSourceShape::Circle, Color32::RED, |ui| {
+                    let r = Rect::from_min_size(pos2(20., 50.), vec2(140., 36.));
+                    ui.painter().rect_filled(r, 18., Color32::RED);
+                    ui.interact(r, Id::new("details"), Sense::click())
+                });
+            let root = (0, "root");
+            let old = (1, "old");
+            display.reconcile(&[root, old], 0.);
+            let id = display.current_id().unwrap();
+            host.remember(&old, 2, source);
+            assert_eq!(
+                host.prepare(&display, display.window(true), Color32::WHITE),
+                Some((1, id))
+            );
+            display.reconcile(&[root, (1, "new")], 0.1);
+            assert_eq!(display.current_id(), Some(id));
+            assert_eq!(
+                host.prepare(&display, display.window(true), Color32::WHITE),
+                None
+            );
+            assert!(host.anchors.is_empty());
+        });
+    }
+
+    #[test]
+    fn bound_source_stays_with_its_entry_uses_live_return_bounds_and_unloads() {
+        let ctx = Context::default();
+        let mut display = NavDisplay::new("bound-expansion");
+        display.transition = Some(NavTransition::Expansion.into());
+        let mut host = NavExpansionHost::new(|_, _, _, _| {}, true);
+        let mut nav = NavController::new(0);
+        let viewport = Rect::from_min_size(pos2(0., 0.), vec2(400., 760.));
+        let run = |time,
+                   target_y,
+                   display: &mut NavDisplay<i32>,
+                   host: &mut NavExpansionHost<i32>,
+                   nav: &mut NavController<i32>| {
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let mut ui = Ui::new(
+                        ctx.clone(),
+                        Id::new("panel"),
+                        UiBuilder::new().max_rect(viewport),
+                    );
+                    display.show_with_expansion(
+                        &mut ui,
+                        nav,
+                        Color32::WHITE,
+                        host,
+                        |ui, key, nav| {
+                            if *key != 0 {
+                                return None;
+                            }
+                            // With expansion bound, the covered page never parallaxes.
+                            assert_eq!(ui.max_rect().min, viewport.min);
+                            let rect = Rect::from_min_size(pos2(55., target_y), vec2(200., 50.));
+                            let (_, source) = NavTransitionSource::capture(
+                                ui,
+                                NavSourceShape::Circle,
+                                Color32::RED,
+                                |ui| {
+                                    ui.painter().rect_filled(rect, 0., Color32::RED);
+                                    ui.interact(rect, Id::new("source"), Sense::click())
+                                },
+                            );
+                            if time == 0. && nav.current() == Some(&0) {
+                                nav.push(1);
+                                return Some(source);
+                            }
+                            None
+                        },
+                    );
+                },
+            );
+        };
+        run(0., 120., &mut display, &mut host, &mut nav);
+        run(0.01, 120., &mut display, &mut host, &mut nav);
+        run(0.1, 120., &mut display, &mut host, &mut nav);
+        let id = display.current_id().unwrap();
+        assert_eq!(host.anchors[&id].1.bounds.full.top(), 120.);
+        run(0.7, 120., &mut display, &mut host, &mut nav);
+        assert!(nav.pop());
+        run(0.8, 240., &mut display, &mut host, &mut nav);
+        run(0.9, 310., &mut display, &mut host, &mut nav);
+        let anchor = host.anchors[&id].1.anchor;
+        let last = host
+            .lifecycle
+            .return_bounds(id, anchor, true, None)
+            .unwrap();
+        assert_eq!(last.full.top(), 310.);
+        run(1.5, 310., &mut display, &mut host, &mut nav);
+        assert!(host.anchors.is_empty());
+        assert!(host.lifecycle.state(id).is_none());
+    }
+}

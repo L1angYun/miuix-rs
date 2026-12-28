@@ -33,6 +33,7 @@ fn upper(removing: bool) -> NavLayer<'static, ()> {
         id: Id::new("detail"),
         index: 1,
         translation: 0.,
+        translation_y: 0.,
         opacity: 1.,
         scrim: 0.,
         interactive: !removing,

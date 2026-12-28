@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Switch.kt, Checkbox.kt and RadioButton.kt interaction and motion.
 use super::*;
+use crate::color_space::{OkLab, Rgb};
 use crate::{motion::spring_with, nav::mix_oklab};
-use egui::Id;
+use egui::{Id, Rgba};
 
 #[derive(Clone, Copy)]
 struct Grab {
@@ -96,7 +97,12 @@ pub(super) fn hit(ui: &mut Ui, size: Vec2, interactive: bool) -> Response {
     }
 }
 
-pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> Response {
+pub(super) fn show_switch(
+    ui: &mut Ui,
+    value: CheckValue<'_>,
+    reverse: bool,
+    colors: Option<SwitchColors>,
+) -> Response {
     const TRAVEL: f32 = 21.;
     let size = vec2(
         crate::typography::platform_dp(ui, 49.),
@@ -227,20 +233,14 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
             || hit.is_pointer_button_down_on()
             || (hit.hovered() && !ui.input(|i| i.any_touches())));
     let scale = thumb_scale(ui, id.with("thumb_scale"), active);
-    let colors = Palette::of(ui);
-    let track = selection_fill(&colors, hit.enabled(), f32::from(checked));
-    let thumb = match (hit.enabled(), checked) {
-        (true, true) => colors.on_primary,
-        (true, false) => colors.on_secondary,
-        (false, true) => colors.disabled_on_primary,
-        (false, false) => colors.disabled_on_secondary,
-    };
+    let colors = colors.unwrap_or_else(|| SwitchColors::of(ui));
+    let (track, thumb) = colors.pair(hit.enabled(), checked);
     let bg = color_spring(ui, id.with("track_color"), track, 0.99, 438.6);
     let fg = color_spring(ui, id.with("thumb_color"), thumb, 1., 1500.);
     fill_squircle(ui.painter(), rect, 14., bg);
     ui.painter()
         .circle_filled(center(position), diameter * 0.5 * scale, fg);
-    focus(ui, &hit, colors.primary);
+    focus(ui, &hit, colors.checked_track);
     if interactive {
         hit.on_hover_cursor(CursorIcon::PointingHand)
     } else {
@@ -250,42 +250,66 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
 
 #[derive(Clone, Copy)]
 struct Tint {
-    from: Color32,
-    to: Color32,
-    current: Color32,
+    target: Color32,
+    // Only animated colors need the converted Oklab target.
+    channels: Option<[f32; 4]>,
+}
+
+fn channels(color: Color32) -> [f32; 4] {
+    // Like the navigation color interpolator, supply linear RGB to the
+    // picker's matrix. Keep straight alpha and normalized Oklab coordinates.
+    let [r, g, b, alpha] = Rgba::from(color).to_rgba_unmultiplied();
+    let lab = OkLab::from(Rgb::new(r, g, b));
+    [lab.l / 100., lab.a / 250., lab.b / 250., alpha]
 }
 
 fn color_spring(ui: &Ui, id: Id, target: Color32, damping: f32, stiffness: f32) -> Color32 {
-    let Some(mut tint) = ui.data(|d| d.get_temp::<Tint>(id)) else {
-        ui.data_mut(|d| {
-            d.insert_temp(
+    let rest = Tint {
+        target,
+        channels: None,
+    };
+    let tint = ui.data_mut(|data| *data.get_temp_mut_or(id, rest));
+    if tint.channels.is_none() && tint.target == target {
+        return target;
+    }
+    if ui.style().animation_time <= 0. {
+        ui.data_mut(|data| data.insert_temp(id, rest));
+        return target;
+    }
+    // Retarget moving channels without resetting their velocity. A scalar
+    // spring reset to zero on each color change freezes a continuous theme
+    // transition until the host stops supplying new colors.
+    if tint.channels.is_none() {
+        for (i, value) in channels(tint.target).into_iter().enumerate() {
+            snap(ui, id.with(i), value);
+        }
+    }
+    let goal = tint
+        .channels
+        .filter(|_| tint.target == target)
+        .unwrap_or_else(|| channels(target));
+    let sample = std::array::from_fn(|i| spring_with(ui, id.with(i), goal[i], damping, stiffness));
+    if sample == goal {
+        ui.data_mut(|data| data.insert_temp(id, rest));
+        return target;
+    }
+    if tint.target != target {
+        ui.data_mut(|data| {
+            data.insert_temp(
                 id,
                 Tint {
-                    from: target,
-                    to: target,
-                    current: target,
+                    target,
+                    channels: Some(goal),
                 },
             )
         });
-        return target;
-    };
-    if tint.from == target && tint.to == target {
-        return target;
     }
-    if target != tint.to {
-        tint.from = tint.current;
-        tint.to = target;
-        snap(ui, id, 0.);
+    if tint.channels.is_none() {
+        return tint.target;
     }
-    let f = spring_with(ui, id, 1., damping, stiffness);
-    if f == 1. {
-        tint.from = target;
-        tint.current = target;
-    } else {
-        tint.current = mix_oklab(tint.from, tint.to, f);
-    }
-    ui.data_mut(|d| d.insert_temp(id, tint));
-    tint.current
+    let [l, a, b, alpha] = sample;
+    let rgb = Rgb::from(OkLab::new(l * 100., a * 250., b * 250.).with_alpha(alpha));
+    Rgba::from_rgba_unmultiplied(rgb.r, rgb.g, rgb.b, rgb.alpha).into()
 }
 
 #[derive(Clone, Copy)]
@@ -422,17 +446,10 @@ pub(super) fn gravitation(ui: &Ui, id: Id, mixed: bool) -> f32 {
 pub(super) fn check_colors(
     ui: &Ui,
     hit: &Response,
-    colors: &Palette,
+    colors: CheckboxColors,
     on: bool,
 ) -> (Color32, Color32) {
-    let bg = selection_fill(colors, hit.enabled(), f32::from(on));
-    let fg = if !hit.enabled() {
-        colors.disabled_on_primary
-    } else if on {
-        colors.on_primary
-    } else {
-        colors.secondary
-    };
+    let (bg, fg) = colors.pair(hit.enabled(), on);
     let color = |key: &str, target| {
         animate(ui, hit.id.with(key), target, 0.3, |a, b, t| {
             mix_oklab(a, b, ease(t))

@@ -162,16 +162,17 @@ impl<'a> GlassTransformPopup<'a> {
         self.menu.show_with(options, measure, content)
     }
 
-    pub(crate) fn secondary_visuals(trigger: &Response) -> (f32, f32) {
-        let id = egui::Popup::default_response_id(trigger).with("miuix.glass.reveal");
+    pub(crate) fn secondary_visuals(trigger: &Response, source: Rect) -> (f32, f32, Rect) {
+        let id = super::reveal_key(&trigger.ctx, egui::Popup::default_response_id(trigger));
         trigger
             .ctx
             .data(|d| d.get_temp::<super::Reveal>(id))
-            .and_then(|state| state.transform)
-            .map_or((0., 0.), |motion| {
+            .and_then(|state| state.transform.zip(state.picture))
+            .map_or((0., 0., source), |(motion, picture)| {
                 (
                     motion.size.clamp(0., 1.),
                     motion.secondary.popup_fraction(motion.arrow),
+                    super::row_transform(picture.area, picture.replay) * source,
                 )
             })
     }
@@ -385,7 +386,7 @@ impl Options<'_> {
         preview: f32,
     ) -> Rect {
         let start = origin(popup.anchor);
-        let end = picture.replay_area(popup);
+        let end = picture.replay;
         if !start.is_positive() || !end.is_positive() {
             return end;
         }

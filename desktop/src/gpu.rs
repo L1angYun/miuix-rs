@@ -14,6 +14,8 @@ mod blur;
 
 pub const OVERLAY_GLASS: egui::TextureId = blur::OVERLAY;
 pub const NAV_BLUR: egui::TextureId = blur::NAV;
+pub const NAV_FLOATING: egui::TextureId = blur::FLOATING_NAV;
+pub const NAV_DOCKED: egui::TextureId = blur::DOCKED_NAV;
 pub const NAV_GLASS: egui::TextureId = blur::GLASS_NAV;
 
 fn marker(rect: egui::Rect, boundary: blur::Boundary) -> egui::Shape {
@@ -420,6 +422,17 @@ impl Gpu {
         ctx: &egui::Context,
         output: egui::FullOutput,
     ) {
+        self.paint_with(texture, size, ctx, output, &mut ());
+    }
+
+    fn paint_with(
+        &mut self,
+        texture: &wgpu::Texture,
+        size: [u32; 2],
+        ctx: &egui::Context,
+        output: egui::FullOutput,
+        recorder: &mut impl blur::work::Recorder,
+    ) {
         let screen = ScreenDescriptor {
             size_in_pixels: size,
             pixels_per_point: output.pixels_per_point,
@@ -479,8 +492,7 @@ impl Gpu {
                 &self.queue,
                 &mut self.renderer,
                 &mut jobs,
-                config,
-                overlay,
+                blur::FrameEffects::new(config, overlay, scheme, dark),
             );
             Some((scene, captures))
         } else {
@@ -498,7 +510,7 @@ impl Gpu {
                     renderer: &Renderer,
                     view: &wgpu::TextureView,
                     jobs: &[egui::ClippedPrimitive],
-                    clear: wgpu::Color| {
+                    load: wgpu::LoadOp<wgpu::Color>| {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Miuix"),
@@ -506,7 +518,7 @@ impl Gpu {
                         view,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(clear),
+                            load,
                             store: wgpu::StoreOp::Store,
                         },
                     })],
@@ -517,23 +529,34 @@ impl Gpu {
         };
         if let Some((scene, captures)) = filters {
             let blur = self.blur.as_ref().expect("prepared blur");
-            for capture in captures {
+            // Only mesh prefixes in this same frame can be extended. A callback
+            // can change the framebuffer or draw outside its declared bounds.
+            let mesh_only = !blur.full_region
+                && jobs
+                    .iter()
+                    .all(|j| matches!(&j.primitive, egui::epaint::Primitive::Mesh(_)));
+            let count = captures.len();
+            let mut rendered = None;
+            let mut clips = Vec::new();
+            for (i, capture) in captures.into_iter().enumerate() {
                 if let Some(start) = capture.isolated_from {
+                    rendered = None;
                     // egui-wgpu indexes its shared buffers from the first mesh.
                     // Empty scissors preserve these indices without replaying
                     // the page into the bar's transparent render target.
-                    let clips: Vec<_> = jobs[..start]
-                        .iter_mut()
-                        .map(|job| std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO))
-                        .collect();
+                    clips.extend(
+                        jobs[..start]
+                            .iter_mut()
+                            .map(|job| std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO)),
+                    );
                     draw(
                         &mut encoder,
                         &self.renderer,
                         capture.direct.as_ref().unwrap_or(&scene),
                         &jobs[..capture.index],
-                        wgpu::Color::TRANSPARENT,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     );
-                    for (job, clip) in jobs.iter_mut().zip(clips) {
+                    for (job, clip) in jobs.iter_mut().zip(clips.drain(..)) {
                         job.clip_rect = clip;
                     }
                     // Later captures and the final render see only the filtered quad.
@@ -541,16 +564,48 @@ impl Gpu {
                         job.clip_rect = egui::Rect::ZERO;
                     }
                 } else {
-                    draw(
-                        &mut encoder,
-                        &self.renderer,
-                        &scene,
-                        &jobs[..capture.index],
-                        wgpu::Color::WHITE,
-                    );
+                    // A scrim can refer to an earlier page. Restart in that case.
+                    let previous = rendered.filter(|&end| end <= capture.index);
+                    recorder.scene(capture.index, previous);
+                    if previous != Some(capture.index) {
+                        let load = if let Some(end) = previous {
+                            clips.extend(jobs[..end].iter_mut().map(|job| {
+                                std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO)
+                            }));
+                            wgpu::LoadOp::Load
+                        } else {
+                            if mesh_only
+                                && i + 1 == count
+                                && let Some(area) = blur.scene_clip(&capture)
+                            {
+                                // The final capture cannot invalidate a later full-scene read.
+                                clips.extend(jobs[..capture.index].iter_mut().map(|job| {
+                                    let clip = job.clip_rect.intersect(area);
+                                    let clip = if clip.is_positive() {
+                                        clip
+                                    } else {
+                                        egui::Rect::ZERO
+                                    };
+                                    std::mem::replace(&mut job.clip_rect, clip)
+                                }));
+                            }
+                            wgpu::LoadOp::Clear(wgpu::Color::WHITE)
+                        };
+                        draw(
+                            &mut encoder,
+                            &self.renderer,
+                            &scene,
+                            &jobs[..capture.index],
+                            load,
+                        );
+                        for (job, clip) in jobs.iter_mut().zip(clips.drain(..)) {
+                            job.clip_rect = clip;
+                        }
+                    }
+                    rendered = mesh_only.then_some(capture.index);
                 }
                 if capture.direct.is_none() {
-                    blur.apply(&mut encoder, &mut jobs, capture);
+                    blur.apply(&mut encoder, &mut jobs, capture, recorder);
                 }
             }
         }
@@ -560,7 +615,7 @@ impl Gpu {
             &self.renderer,
             &view,
             &jobs,
-            wgpu::Color::WHITE,
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
         );
         commands.push(encoder.finish());
         self.queue.submit(commands);
@@ -662,6 +717,47 @@ impl Gpu {
 mod tests {
     use super::*;
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn sequential_nav_captures_equal_full_prefix_redraws() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(257., 193.));
+        let uv = egui::emath::RectTransform::from_to(
+            screen,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        );
+        let mut draw = |full, isolated, count| {
+            gpu.blur
+                .get_or_insert_with(|| blur::Blur::new(&gpu.device))
+                .full_region = full;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    p.rect_filled(screen, 0., Color32::BLUE);
+                    for y in [17., 55., 92.].into_iter().take(count) {
+                        let area = Rect::from_min_size(pos2(19., y), vec2(193., 66.));
+                        let slot = p.add(egui::Shape::Noop);
+                        p.rect_filled(area, 0., Color32::from_rgba_unmultiplied(230, 10, 100, 127));
+                        if isolated && y == 55. {
+                            popup_filter(&p, slot, area, 0.5, 12.);
+                        }
+                        p.image(NAV_BLUR, area, uv.transform_rect(area), Color32::WHITE);
+                    }
+                },
+            );
+            gpu.readback([257, 193], &ctx, output)
+        };
+        for (isolated, count) in [(false, 1), (false, 3), (true, 3)] {
+            assert!(draw(false, isolated, count)? == draw(true, isolated, count)?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn navigation_fan_handles_asymmetric_notches_and_both_windings() {

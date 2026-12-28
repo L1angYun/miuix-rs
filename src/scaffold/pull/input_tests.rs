@@ -21,11 +21,16 @@ fn button(y: f32, pressed: bool) -> Event {
 }
 
 fn frame(ctx: &Context, events: Vec<Event>) -> PullToRefreshState {
+    frame_at(ctx, events, None)
+}
+
+fn frame_at(ctx: &Context, events: Vec<Event>, time: Option<f64>) -> PullToRefreshState {
     let mut state = PullToRefreshState::default();
     let _ = ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
             events,
+            time,
             ..Default::default()
         },
         |ctx| {
@@ -69,6 +74,58 @@ fn hover_after_release_cannot_reverse_the_fling_or_arm_refresh() {
 }
 
 #[test]
+fn stationary_up_keeps_the_same_fling_with_hover_or_touch_departure() {
+    let run = |after| {
+        let ctx = Context::default();
+        press(&ctx, 300.);
+        frame(&ctx, vec![Event::PointerMoved(at(260.))]);
+        frame(&ctx, vec![Event::PointerMoved(at(220.))]);
+        let mut events = vec![button(220., false)];
+        events.extend(after);
+        let release = frame(&ctx, events);
+        assert_eq!(release.offset, 80.);
+        assert!(release.velocity < 0.);
+        (release.velocity, frame(&ctx, vec![]).offset)
+    };
+    let clean = run(Vec::<Event>::new());
+    assert_eq!(run(vec![Event::PointerMoved(at(510.))]), clean);
+    assert_eq!(run(vec![Event::PointerGone]), clean);
+}
+
+#[test]
+fn a_two_sample_touch_fling_includes_the_last_move_before_pointer_gone() {
+    let ctx = Context::default();
+    press(&ctx, 300.);
+    let state = frame(
+        &ctx,
+        vec![
+            Event::PointerMoved(at(260.)),
+            button(260., false),
+            Event::PointerGone,
+        ],
+    );
+    assert_eq!(state.offset, 40.);
+    assert!((state.velocity + 2400.).abs() < 0.01);
+    assert!(frame(&ctx, vec![]).offset > state.offset);
+}
+
+#[test]
+fn upward_fling_survives_a_header_reversal_on_the_release_frame() {
+    let ctx = Context::default();
+    press(&ctx, 200.);
+    let armed = frame(&ctx, vec![Event::PointerMoved(at(280.))]);
+    assert_eq!(armed.phase, RefreshState::ThresholdReached);
+    let released = frame(
+        &ctx,
+        vec![Event::PointerMoved(at(180.)), button(180., false)],
+    );
+    assert_eq!(released.phase, RefreshState::Idle);
+    assert_eq!(released.offset, 0.);
+    assert!(released.velocity < 0.);
+    assert!(frame(&ctx, vec![]).offset > 0.);
+}
+
+#[test]
 fn a_batched_reversal_spends_one_move_on_the_header_then_scrolls() {
     let ctx = Context::default();
     set_scroll_end_haptic(&ctx, false);
@@ -92,6 +149,53 @@ fn a_batched_reversal_spends_one_move_on_the_header_then_scrolls() {
     assert!(take_haptic_events(&ctx).is_empty());
     frame(&ctx, vec![Event::PointerMoved(at(280.))]);
     assert_eq!(take_haptic_events(&ctx), requests);
+}
+
+#[test]
+fn a_near_miss_does_not_bounce_or_emit_a_haptic_on_slower_displays() {
+    for hz in [60, 240] {
+        let ctx = Context::default();
+        let draw = |time, events| frame_at(&ctx, events, Some(time));
+        draw(0., vec![]);
+        draw(
+            0.01,
+            vec![Event::PointerMoved(at(300.)), button(300., true)],
+        );
+        draw(0.05, vec![Event::PointerMoved(at(252.))]);
+        let mut state = draw(
+            0.09,
+            vec![Event::PointerMoved(at(204.)), button(204., false)],
+        );
+        assert_eq!(state.offset, 96.);
+        assert!((state.velocity + 1200.).abs() < 0.01);
+        for tick in 1..=hz {
+            state = draw(0.09 + f64::from(tick) / f64::from(hz), vec![]);
+            assert!(take_haptic_events(&ctx).is_empty());
+            assert_eq!(state.overscroll_offset(), 0.);
+        }
+        assert_eq!(state.velocity, 0.);
+        assert!((state.offset - 245.625).abs() < 0.002);
+    }
+}
+
+#[test]
+fn refresh_spring_and_completion_share_one_sample_across_layout_passes() {
+    let ctx = Context::default();
+    for active in [true, true, false, false] {
+        let mut samples = Vec::new();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let mut refreshing = active;
+                let out = PullToRefresh::new(&mut refreshing).show(ui, |_| ());
+                samples.push((out.state.phase, out.state.drag_offset));
+                if samples.len() == 1 {
+                    ctx.request_discard("repeat refresh layout");
+                }
+            });
+        });
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0], samples[1]);
+    }
 }
 
 #[test]

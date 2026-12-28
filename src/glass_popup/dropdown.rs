@@ -39,7 +39,8 @@ pub struct GlassDropdownPopup<'a> {
 impl<'a> GlassDropdownPopup<'a> {
     /// While mounted, the anchor value follows the predictive-back fraction.
     pub(crate) fn anchor_progress(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
-        ctx.data(|d| d.get_temp::<super::Reveal>(id.with("miuix.glass.reveal")))
+        let key = super::reveal_key(ctx, id);
+        ctx.data(|d| d.get_temp::<super::Reveal>(key))
             .map(|s| s.back.progress().clamp(0., 1.))
     }
 
@@ -157,6 +158,13 @@ impl<'a> GlassDropdownPopup<'a> {
                         .inner;
                     if selected.is_none() && response.enabled() && response.clicked() {
                         selected = Some((group, i));
+                        // GlassDropdownEntries.kt confirms the action before
+                        // the item callback, even when the selection is unchanged.
+                        crate::perform_haptic_feedback(
+                            ui.ctx(),
+                            response.id,
+                            crate::HapticFeedbackType::Confirm,
+                        );
                         if let Some(click) = item_click.take() {
                             click((group, i));
                         }
@@ -558,9 +566,16 @@ mod tests {
         let second = top + vec2(0., 90.);
         frame(Some((first, true)));
         assert_eq!(frame(Some((first, false))).0, None);
+        assert!(crate::take_haptic_events(&ctx).is_empty());
         frame(Some((second, true)));
+        assert!(crate::take_haptic_events(&ctx).is_empty());
         let (activated, _) = frame(Some((second, false)));
         assert_eq!(activated, Some((2, 0)));
         assert!(Popup::is_any_open(&ctx));
+        let feedback = crate::take_haptic_events(&ctx);
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].kind, crate::HapticFeedbackType::Confirm);
+        frame(None);
+        assert!(crate::take_haptic_events(&ctx).is_empty());
     }
 }

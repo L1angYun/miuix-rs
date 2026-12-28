@@ -788,9 +788,9 @@ fn halfway_labels_icons_and_badges_fly_from_the_unexpanded_slot() {
                 lead,
                 0.5,
                 vec2(60., 18.),
-                Vec2::splat(badge),
-                alpha,
+                (Vec2::splat(badge), alpha),
                 rtl,
+                (1., false),
             );
             assert_eq!(x(at.x + if rtl { 60. } else { 0. }), start);
             assert_eq!(x(icon.x), 10.5);
@@ -836,7 +836,15 @@ fn divider_flies_from_the_last_slot_and_compensates_for_scroll() {
             (0.5, 91., 83.125, 129.),
             (1., 24., 144.25, 202.),
         ] {
-            let rect = divider_bounds(panel, &slots, 226., 20., t, rtl, |value| value);
+            let rect = divider_bounds(
+                panel,
+                (2, slots[1], slots[2] - slots[1]),
+                226.,
+                20.,
+                t,
+                rtl,
+                |value| value,
+            );
             let start = if rtl {
                 panel.right() - rect.right()
             } else {

@@ -54,9 +54,7 @@ impl Input {
         let scale = valid_scale(scale);
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                let px = pos2(position.x as f32, position.y as f32);
-                self.cursor_px = Some(px);
-                self.raw.events.push(Event::PointerMoved(px / scale));
+                self.cursor_moved(pos2(position.x as f32, position.y as f32), scale);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_px = None;
@@ -81,10 +79,13 @@ impl Input {
                     }
                     return false;
                 };
-                self.button(px / scale, button, *state == ElementState::Pressed);
+                return self.button(px / scale, button, *state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } => self.wheel(*delta, scale),
-            WindowEvent::ModifiersChanged(state) => self.raw.modifiers = modifiers(*state),
+            WindowEvent::ModifiersChanged(state) => {
+                let next = modifiers(*state);
+                return std::mem::replace(&mut self.raw.modifiers, next) != next;
+            }
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
@@ -121,7 +122,7 @@ impl Input {
             WindowEvent::ReceivedImeText(text) => {
                 // Fallback when IMM is unavailable. A handled native result
                 // does not re-enter Tao's END composition path.
-                self.text(text);
+                return self.text(text);
             }
             WindowEvent::Focused(focused) => {
                 self.raw.focused = *focused;
@@ -270,14 +271,15 @@ impl Input {
         self.clipboard.as_mut()
     }
 
-    fn text(&mut self, text: &str) {
+    fn text(&mut self, text: &str) -> bool {
         let m = self.raw.modifiers;
         // Allow AltGr (Ctrl+Alt) as well as macOS Option characters.
         if m.mac_cmd || (m.ctrl && !m.alt) || text.is_empty() || text.chars().any(char::is_control)
         {
-            return;
+            return false;
         }
         self.raw.events.push(Event::Text(text.to_owned()));
+        true
     }
 
     fn key(&mut self, key: Key, physical_key: Option<Key>, pressed: bool, repeat: bool) {
@@ -332,9 +334,25 @@ impl Input {
         });
     }
 
-    fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+    fn cursor_moved(&mut self, px: Pos2, scale: f32) {
+        self.cursor_px = Some(px);
+        let pos = px / scale;
+        // egui samples hover velocity once per frame. A burst of adjacent
+        // hover reports only needs its final position. During a drag, an
+        // intermediate excursion can cross the slop threshold or a slider stop.
+        if self.pressed.is_empty()
+            && self.primary_touch.is_none()
+            && let Some(Event::PointerMoved(last)) = self.raw.events.last_mut()
+        {
+            *last = pos;
+        } else {
+            self.raw.events.push(Event::PointerMoved(pos));
+        }
+    }
+
+    fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) -> bool {
         if self.pressed.contains(&button) == pressed {
-            return;
+            return false;
         }
         if pressed {
             self.pressed.push(button);
@@ -347,6 +365,7 @@ impl Input {
             pressed,
             modifiers: self.raw.modifiers,
         });
+        true
     }
 
     fn cancel_buttons(&mut self) {
@@ -485,11 +504,55 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_hover_reports_collapse_without_crossing_wheel_or_text_input() {
+        let mut input = Input::default();
+        for x in 1..=1024 {
+            input.cursor_moved(pos2(x as f32, 80.), 2.);
+        }
+        input.wheel(MouseScrollDelta::LineDelta(0., 1.), 2.);
+        input.cursor_moved(pos2(200., 100.), 2.);
+        input.cursor_moved(pos2(240., 100.), 2.);
+        assert!(input.handle(&WindowEvent::ReceivedImeText("文".into()), 2.));
+        input.cursor_moved(pos2(42., 24.), 2.);
+        assert_eq!(input.cursor_px, Some(pos2(42., 24.)));
+        let frame = input.take([1200, 800], 2., 1.);
+        assert_eq!(frame.events.len(), 5);
+        assert_eq!(frame.events[0], Event::PointerMoved(pos2(512., 40.)));
+        assert!(matches!(frame.events[1], Event::MouseWheel { .. }));
+        assert_eq!(frame.events[2], Event::PointerMoved(pos2(120., 50.)));
+        assert_eq!(frame.events[3], Event::Text("文".into()));
+        assert_eq!(frame.events[4], Event::PointerMoved(pos2(21., 12.)));
+    }
+
+    #[test]
+    fn a_drag_returning_to_its_origin_in_one_frame_still_cancels_the_click() {
+        for drag in [false, true] {
+            let mut input = Input::default();
+            let start = pos2(50., 60.);
+            input.cursor_moved(start, 1.);
+            assert!(input.button(start, PointerButton::Primary, true));
+            assert!(!input.button(start, PointerButton::Primary, true));
+            if drag {
+                input.cursor_moved(start + vec2(90., 0.), 1.);
+                input.cursor_moved(start, 1.);
+            }
+            assert!(input.button(start, PointerButton::Primary, false));
+            assert!(!input.button(start, PointerButton::Primary, false));
+            let ctx = egui::Context::default();
+            let _ = ctx.run(input.take([400, 300], 1., 1.), |ctx| {
+                assert_eq!(ctx.input(|i| i.pointer.any_click()), !drag);
+            });
+        }
+    }
+
+    #[test]
     fn scale_and_frame_lifetime() {
         let mut input = Input::default();
-        input.handle(&WindowEvent::ModifiersChanged(ModifiersState::SHIFT), 1.5);
-        input.handle(&WindowEvent::ReceivedImeText("澎湃".into()), 1.5);
-        input.handle(&WindowEvent::ReceivedImeText("\r".into()), 1.5);
+        let shift = WindowEvent::ModifiersChanged(ModifiersState::SHIFT);
+        assert!(input.handle(&shift, 1.5));
+        assert!(!input.handle(&shift, 1.5));
+        assert!(input.handle(&WindowEvent::ReceivedImeText("澎湃".into()), 1.5));
+        assert!(!input.handle(&WindowEvent::ReceivedImeText("\r".into()), 1.5));
         let frame = input.take([1200, 900], 1.5, 0.25);
         assert_eq!(frame.screen_rect.unwrap().size(), vec2(800.0, 600.0));
         assert_eq!(frame.viewport().native_pixels_per_point, Some(1.5));

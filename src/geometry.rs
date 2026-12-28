@@ -7,15 +7,22 @@
 
 //! Miuix continuous corners, sampled directly for egui's convex polygon renderer.
 
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_2};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
+
+mod border;
+mod corner;
+pub use border::{squircle_border, squircle_border_with_extension};
 
 /// The default corner spans up to 110% of the requested circular radius.
 pub const DEFAULT_EXTENSION: f32 = 1.1;
 
 /// Paint a solid Miuix surface. The radius is in egui points.
 pub fn fill_squircle(painter: &Painter, rect: Rect, radius: f32, color: Color32) {
-    if painter.is_visible() && painter.clip_rect().intersects(rect) {
+    if color != Color32::TRANSPARENT
+        && rect.is_positive()
+        && painter.is_visible()
+        && painter.clip_rect().intersects(rect)
+    {
         painter.add(squircle_shape(rect, radius, color));
     }
 }
@@ -57,40 +64,7 @@ pub fn squircle_points_with_extension(rect: Rect, radius: f32, extension: f32) -
         extension.clamp(1.0, 2.0)
     };
 
-    // Limit the x/y spans separately so a long capsule can still have smooth
-    // tips. A circle with no spare room on either axis remains a circle.
-    let axis = |half_extent: f32| {
-        let span = (r * extension).min(r + 0.5 * (half_extent - r)) as f64;
-        let diagonal = (1.0 - FRAC_1_SQRT_2) * r as f64;
-        let exponent = -LN_2 / (-diagonal / span).ln_1p();
-        (span, 2.0 / exponent)
-    };
-    let (sx, power_x) = axis(half.x);
-    let (sy, power_y) = axis(half.y);
-
-    // qx^ex + qy^ey = 1. Sampling with sine and cosine avoids a derivative
-    // singularity at the tangents. Always include the 45° anchor. The number
-    // of segments grows with sqrt(radius) to keep chord error nearly constant.
-    let steps = 2 * ((r * extension).sqrt() * 1.5).ceil().clamp(3.0, 96.0) as usize;
-    let stride = steps + 1;
-    let mut path = vec![Pos2::ZERO; 4 * stride];
-    for i in 0..=steps {
-        let (x, y) = match i {
-            0 => (sx as f32, 0.0),
-            n if n == steps => (0.0, sy as f32),
-            _ => {
-                let (sin, cos) = (FRAC_PI_2 * i as f64 / steps as f64).sin_cos();
-                (
-                    (sx * (1.0 - sin.powf(power_x))) as f32,
-                    (sy * (1.0 - cos.powf(power_y))) as f32,
-                )
-            }
-        };
-        path[i] = pos2(rect.right() - x, rect.top() + y);
-        path[2 * stride - 1 - i] = pos2(rect.right() - x, rect.bottom() - y);
-        path[2 * stride + i] = pos2(rect.left() + x, rect.bottom() - y);
-        path[4 * stride - 1 - i] = pos2(rect.left() + x, rect.top() + y);
-    }
+    let mut path = corner::contour(rect, half, r, extension);
     trim_rounded_vertices(&mut path);
     path
 }
@@ -99,22 +73,25 @@ pub fn squircle_points_with_extension(rect: Rect, radius: f32, extension: f32) -
 // may also collapse tiny segments or reverse their winding. Keep the clockwise
 // hull in-place, beginning at the leftmost point of the top edge.
 fn trim_rounded_vertices(path: &mut Vec<Pos2>) {
-    let top = path[0].y;
-    let start = path
-        .iter()
-        .rposition(|p| p.y != top)
-        .map_or(0, |i| (i + 1) % path.len());
-    path.rotate_left(start);
     let mut used = 0;
     for i in 0..=path.len() {
-        let point = path[i % path.len()];
+        let point = if i == path.len() { path[0] } else { path[i] };
         if used > 0 && point == path[used - 1] {
             continue;
         }
         while used >= 2 {
             let ab = path[used - 1] - path[used - 2];
             let bc = point - path[used - 1];
-            if ab.x * bc.y > ab.y * bc.x {
+            let lhs = ab.x * bc.y;
+            let rhs = ab.y * bc.x;
+            // Tiny coordinates can underflow both products to zero. At the
+            // other extreme both can overflow to infinity. Resolve these
+            // ties before discarding a genuinely convex point.
+            if lhs > rhs
+                || (lhs == rhs
+                    && !lhs.is_normal()
+                    && f64::from(ab.x) * f64::from(bc.y) > f64::from(ab.y) * f64::from(bc.x))
+            {
                 break;
             }
             used -= 1;
@@ -130,7 +107,8 @@ fn trim_rounded_vertices(path: &mut Vec<Pos2>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::vec2;
+    use egui::{Vec2, pos2, vec2};
+    use std::f64::consts::FRAC_1_SQRT_2;
 
     #[test]
     fn extended_tangent_and_circular_diagonal_are_preserved() {
@@ -165,6 +143,21 @@ mod tests {
                         assert!(a.x * b.y > a.y * b.x, "{rect:?}, r={r}, vertex {i}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn winding_survives_underflow_and_overflow_of_f32_cross_products() {
+        for side in [1e-24_f32, 1e30] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(side));
+            let points = squircle_points(rect, side * 0.25);
+            let n = points.len();
+            assert!(n >= 8);
+            for i in 0..n {
+                let a = points[(i + 1) % n] - points[i];
+                let b = points[(i + 2) % n] - points[(i + 1) % n];
+                assert!(f64::from(a.x) * f64::from(b.y) > f64::from(a.y) * f64::from(b.x));
             }
         }
     }

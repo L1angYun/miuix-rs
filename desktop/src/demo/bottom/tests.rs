@@ -127,7 +127,7 @@ fn dock_uses_its_own_top_reveal_without_stretching_the_floating_bar() {
         .iter()
         .find_map(|s| match &s.primitive {
             egui::epaint::Primitive::Mesh(m)
-                if m.texture_id == crate::gpu::NAV_BLUR && m.calc_bounds().width() > 400. =>
+                if m.texture_id == crate::gpu::NAV_DOCKED && m.calc_bounds().width() > 400. =>
             {
                 Some(s.clip_rect)
             }

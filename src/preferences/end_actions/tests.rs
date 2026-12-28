@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    ArrowPreference, GlassDropdownPreference, SliderPreference, SpinnerPreference,
+    ArrowPreference, Colors, GlassDropdownPreference, SliderPreference, SpinnerPreference,
     typography::{FontWeight, set_platform_metrics},
 };
 use egui::{
@@ -116,7 +116,7 @@ fn clipped_end_actions_keep_anchor_and_custom_geometry_without_painting() {
                         ));
                     }
                     let arrow = slot.next_auto_id();
-                    bounds = group(&mut slot, Some(icon), "First\nSecond", None, |ui| {
+                    bounds = group(&mut slot, Some(icon), "First\nSecond", None, None, |ui| {
                         ui.allocate_space(vec2(18., 24.)).1
                     });
                     assert!(slot.ctx().read_response(arrow).is_none());

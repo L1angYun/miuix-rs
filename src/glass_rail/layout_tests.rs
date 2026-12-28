@@ -90,6 +90,9 @@ fn frame(
 #[test]
 fn overlay_measurement_is_per_id_and_reflows_only_when_the_start_changes() {
     let ctx = context();
+    // Check the final physical projection on the same pass as the target.
+    // Animated changes are exercised separately with a controlled clock.
+    ctx.style_mut(|style| style.animation_time = 0.);
     let id = Id::new("page");
     let other = Id::new("other");
     let (side, _) = frame(&ctx, id, true, 1280., 1.);
@@ -137,8 +140,15 @@ fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
                     let (lead, _) = label_geometry(slot, label, item, t, true, Some(scale));
                     let row =
                         Rect::from_min_size(pos2(edge, 0.), vec2(egui::lerp(slot..=item, t), ROW));
-                    let (at, _, _) =
-                        row_content(row, lead, t, vec2(label, 18.), Vec2::ZERO, 0., rtl);
+                    let (at, _, _) = row_content(
+                        row,
+                        lead,
+                        t,
+                        vec2(label, 18.),
+                        (Vec2::ZERO, 0.),
+                        rtl,
+                        (scale, true),
+                    );
                     let start = if rtl {
                         row.right() - at.x - label
                     } else {
@@ -154,6 +164,178 @@ fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
     // keep their fractional insets, even when the gap is odd.
     assert_eq!(label_geometry(40., 76., item, 0., true, Some(scale)).0, 0.);
     assert_eq!(label_geometry(79., 44., item, 0., true, None).0, 17.5);
+}
+
+#[test]
+fn rounded_dots_and_counts_use_their_own_icon_overlaps_in_both_directions() {
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.] {
+        let px = |dp: f32| (dp * scale).round();
+        let row = Rect::from_min_size(pos2(0., 76.), vec2(220., px(ROW) / scale));
+        for rtl in [false, true] {
+            for (size, horizontal, vertical) in [(6., 6., 6.), (16., 12., 14.)] {
+                let badge = Vec2::splat(px(size) / scale);
+                let (_, _, bounds) = row_content(
+                    row,
+                    12.,
+                    1.,
+                    vec2(44., 20.),
+                    (badge, 1.),
+                    rtl,
+                    (scale, true),
+                );
+                let start = if rtl {
+                    row.right() - bounds.right()
+                } else {
+                    bounds.left()
+                };
+                let end = px(CONTENT_PADDING) + px(28.);
+                assert_eq!(px(start), end - px(horizontal));
+                let top = (px(ROW) - px(28.)) * 0.5 - px(size) + px(vertical);
+                assert_eq!(px(bounds.top() - row.top()), top.round());
+            }
+        }
+    }
+}
+
+struct ResizeSample {
+    panel: Rect,
+    second: Rect,
+    start: f32,
+    width: f32,
+    selected: usize,
+}
+
+fn resize_frame(
+    ctx: &Context,
+    time: f64,
+    (pixels, scale): (f32, f32),
+    labels: &[&str],
+    events: Vec<egui::Event>,
+) -> ResizeSample {
+    let id = Id::new("resizing rail");
+    let mut input = RawInput {
+        time: Some(time),
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(pixels, 768.) / scale)),
+        events,
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    let mut result = None;
+    let _ = ctx.run(input, |ctx| {
+        // The host queries the target before the overlay paints, potentially
+        // causing an egui retry. The tween must not advance on that retry.
+        let start = GlassNavigationRail::collapsed_start(ctx, id);
+        let width = GlassNavigationRail::collapsed_width(ctx, id);
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                let mut selected = usize::MAX;
+                let mut expanded = false;
+                let hit = ui.add(
+                    GlassNavigationRail::new(&mut selected, labels, &[])
+                        .id(id)
+                        .expanded(&mut expanded)
+                        .overlay(true),
+                );
+                if !ctx.will_discard() {
+                    result = Some(ResizeSample {
+                        panel: hit.rect,
+                        second: ctx.read_response(id.with(1_usize)).unwrap().rect,
+                        start: start.unwrap(),
+                        width: width.unwrap(),
+                        selected,
+                    });
+                }
+            });
+    });
+    result.unwrap()
+}
+
+#[test]
+fn ordinary_captions_and_window_start_retarget_without_restarting_the_width_clock() {
+    let ctx = context();
+    let short = ["Home", "Icon"];
+    let long = ["Home and library", "Icon"];
+    let sample =
+        |time, width, labels: &[&str]| resize_frame(&ctx, time, (width, 1.), labels, vec![]);
+    let initial = sample(0., 900., &short);
+    let changed = sample(0.1, 900., &long);
+    assert_eq!(changed.panel, initial.panel);
+    assert_eq!(changed.second, initial.second);
+    assert!(changed.width > initial.width);
+    assert!(changed.start < initial.start);
+    let half = sample(0.25, 900., &long);
+    let width = egui::lerp(initial.width..=changed.width, easing(0.5));
+    assert_eq!(half.panel.width(), width.round());
+    assert_eq!(half.panel.left(), ((900. - width) * 0.5).round());
+    let retargeted = sample(0.25, 1000., &long);
+    assert_eq!(retargeted.panel, half.panel);
+    assert_eq!(retargeted.start, changed.start + 50.);
+    let full = sample(0.41, 1000., &long);
+    assert_eq!(full.panel.width(), changed.width.round());
+    assert!(full.panel.left() > half.panel.left() && full.panel.left() < full.start);
+    let settled = sample(0.56, 1000., &long);
+    assert_eq!(settled.panel.left(), settled.start.round());
+    assert!(half.second.left() > initial.second.left());
+    assert!(half.second.left() < settled.second.left());
+}
+
+#[test]
+fn long_cjk_labels_animate_the_capped_width_in_dp_and_the_slots_in_pixels() {
+    let ctx = context();
+    let labels = ["这是一个需要省略显示的超长中文导航项目名称"; 4];
+    let sample = |time, scale| resize_frame(&ctx, time, (1024., scale), &labels, vec![]);
+    let initial = sample(0., 1.25);
+    let changed = sample(0.1, 1.5);
+    for (frame, scale) in [(&initial, 1.25), (&changed, 1.5)] {
+        assert!((frame.width - (1024. / scale - 162.)).abs() < 0.51);
+        assert_eq!(frame.start, 81.);
+    }
+    assert!((changed.panel.width() * 1.5 - (initial.width * 1.5).round()).abs() < 0.001);
+    let px = |sample: &ResizeSample, scale: f32| (sample.second.width() * scale).round();
+    assert_eq!(px(&initial, 1.25), px(&changed, 1.5));
+    let half = sample(0.25, 1.5);
+    let end = sample(0.41, 1.5);
+    let width = egui::lerp(initial.width..=changed.width, easing(0.5));
+    assert!((half.panel.width() * 1.5 - (width * 1.5).round()).abs() < 0.001);
+    let slot = egui::lerp(px(&initial, 1.25)..=px(&end, 1.5), easing(0.5));
+    assert_eq!(px(&half, 1.5), slot.round());
+    assert!((end.panel.width() - end.width).abs() < 0.51);
+    let interrupted = sample(0.5, 1.25);
+    assert!((interrupted.panel.width() - end.width).abs() < 0.51);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let reduced = sample(0.52, 1.25);
+    assert_eq!(reduced.panel, initial.panel);
+    assert_eq!(reduced.second, initial.second);
+}
+
+#[test]
+fn a_press_uses_the_animated_slot_and_stays_with_that_item_as_it_moves() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = context();
+    let short = ["I", "Icon"];
+    let long = ["A much longer first destination label", "Icon"];
+    let sample =
+        |time, labels: &[&str], events| resize_frame(&ctx, time, (960., 1.), labels, events);
+    let initial = sample(0., &short, vec![]);
+    let changed = sample(0.1, &long, vec![]);
+    let pos = initial.second.center();
+    assert!(changed.second.contains(pos));
+    let press = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let down = sample(0.11, &long, vec![Event::PointerMoved(pos), press(true)]);
+    assert_eq!(down.selected, usize::MAX);
+    let up = sample(0.41, &long, vec![press(false)]);
+    assert!(!up.second.contains(pos));
+    assert_eq!(up.selected, 1);
 }
 
 #[test]
@@ -241,6 +423,7 @@ fn icon_only_rows_keep_the_native_half_dp_divider_between_sections() {
 #[test]
 fn nested_toggle_boxes_round_the_hit_target_and_odd_icon_independently() {
     let ctx = context();
+    ctx.style_mut(|style| style.animation_time = 0.);
     let id = Id::new("capsule");
     for scale in [1.25, 1.5, 1.75, 2.] {
         let (sample, out) = frame(&ctx, id, false, 1024., scale);

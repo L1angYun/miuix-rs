@@ -218,7 +218,7 @@ impl Demo {
                 );
                 self.catalog.icon_options(s.glass_top, s.blur);
                 self.catalog
-                    .icon_search_insets(safe_top, layout.search_top());
+                    .icon_search_insets(safe_top, layout.search_top(), height);
                 self.catalog
                     .retain_pager_resources(self.pager.position(), colors);
                 // Keep the navigation controls' auto IDs independent of how
@@ -486,7 +486,12 @@ mod tests {
                     .into_iter()
                     .find_map(|j| match j.primitive {
                         egui::epaint::Primitive::Mesh(m)
-                            if m.texture_id == crate::gpu::NAV_BLUR =>
+                            if m.texture_id
+                                == (if style == "original" {
+                                    crate::gpu::NAV_FLOATING
+                                } else {
+                                    crate::gpu::NAV_DOCKED
+                                }) =>
                         {
                             Some(m.calc_bounds())
                         }

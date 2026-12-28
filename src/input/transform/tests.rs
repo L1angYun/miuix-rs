@@ -84,6 +84,61 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
+fn plain_character_key_and_paste_do_not_request_a_speculative_layout_or_retain_the_payload() {
+    let ctx = Context::default();
+    let id = Id::new("typing");
+    let value = "文字".repeat(4096);
+    let events = vec![
+        key(Key::A, Modifiers::NONE),
+        Event::Text("a".into()),
+        Event::Paste(value.clone()),
+        key(Key::F2, Modifiers::NONE),
+    ];
+    let _ = ctx.run(
+        RawInput {
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                if ctx.current_pass_index() != 0 {
+                    return;
+                }
+                ctx.memory_mut(|m| m.request_focus(id));
+                let rules = Rules {
+                    read_only: false,
+                    password: false,
+                    pending: false,
+                    margin: egui::Margin::ZERO,
+                    single: true,
+                    enter_inserts: false,
+                    char_limit: usize::MAX,
+                    limit: None,
+                    accept: None,
+                    edit: None,
+                    transform: None,
+                };
+                let batch =
+                    filter(ui, id, &value, rules, |_| panic!("unexpected text layout")).unwrap();
+                assert!(!batch.submit && !batch.clears_text);
+                assert!(batch.original.iter().all(|event| !editor_event(event)));
+                assert!(
+                    batch
+                        .original
+                        .iter()
+                        .any(|e| matches!(e, Event::Key { key: Key::F2, .. }))
+                );
+                assert!(ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Paste(s) if s == &value))
+                }));
+            });
+        },
+    );
+}
+
+#[test]
 fn exact_paste_changes_once_and_oversize_paste_changes_nothing() {
     let mut editor = Editor::new("");
     editor.frame(vec![Event::Paste("a".repeat(20))], true);

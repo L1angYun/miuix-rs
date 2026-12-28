@@ -7,7 +7,7 @@
 use super::{GlassNavigationBar, ICON, INSET, OVERHANG, centered};
 use crate::{
     navigation::weighted_slot,
-    typography::{TextStyle, mask::platform_label},
+    typography::{FontWeight, TextStyle, TextStyles, mask::platform_label},
 };
 use egui::{
     Align, Align2, Color32, FontId, Galley, Painter, Pos2, Rect, Ui, Vec2,
@@ -30,6 +30,8 @@ struct Key<'a> {
     width: u32,
     start: u32,
     size: u32,
+    weight: FontWeight,
+    line_height: Option<u32>,
     platform: bool,
     rtl: bool,
 }
@@ -46,6 +48,7 @@ struct Measured {
     _atlas: Weak<Mutex<TextureAtlas>>,
     items: Vec<Item>,
     height: f32,
+    tracked_caption: bool,
 }
 
 impl ComputerMut<Key<'_>, Row> for Rows {
@@ -90,6 +93,16 @@ impl Row {
         let density = ui.pixels_per_point();
         let rtl = ui.layout().prefer_right_to_left();
         let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        // GlassBarItemContent copies the themed footnote2 and replaces
+        // only its font size. Icon-only rows have no typography dependency.
+        let style = if bar.labels.iter().all(|label| label.is_empty()) {
+            TextStyle::new(size)
+        } else {
+            TextStyle {
+                font_size: size,
+                ..TextStyles::of(ui).footnote2
+            }
+        };
         let key = Key {
             atlas: Arc::as_ptr(&atlas) as usize,
             labels: bar.labels,
@@ -99,6 +112,8 @@ impl Row {
             // Only mobile cell widths depend on snapped absolute edges.
             start: if platform { 0 } else { start.to_bits() },
             size: size.to_bits(),
+            weight: style.font_weight,
+            line_height: style.line_height_em.map(f32::to_bits),
             platform,
             rtl,
         };
@@ -109,7 +124,9 @@ impl Row {
             let slot = (width - 2. * INSET).max(0.) / count as f32;
             let pixels = |value: f32| (value * density).round() / density;
             let edge = |k: usize| pixels(start + k as f32 * slot);
-            let style = TextStyle::new(size);
+            // The compact mask has a fixed face and line box. Custom
+            // styles use the same measured galley for layout and painting.
+            let tracked_caption = !platform && style == TextStyle::new(size);
             let items: Vec<_> = bar
                 .labels
                 .iter()
@@ -136,7 +153,7 @@ impl Row {
                         edge(column + 1) - edge(column)
                     };
                     let text_width = (cell_width - 2. * pixels(OVERHANG)).max(1.);
-                    let mut job = if platform {
+                    let mut job = if !tracked_caption {
                         style.layout_job(ui, label, Color32::PLACEHOLDER, text_width)
                     } else {
                         let mut job = egui::text::LayoutJob::simple(
@@ -152,9 +169,13 @@ impl Row {
                     job.halign = Align::Center;
                     job.wrap.max_rows = 2;
                     let galley = ui.painter().layout_job(job);
-                    item.width = if platform {
+                    item.width = if !tracked_caption {
                         item.offset = style.galley_offset(ui, &galley);
-                        crate::navigation::column_width(ui, &galley)
+                        if platform {
+                            crate::navigation::column_width(ui, &galley)
+                        } else {
+                            pixels(galley.size().x)
+                        }
                     } else {
                         pixels(mobile_width(ui, &galley, size))
                     };
@@ -174,6 +195,7 @@ impl Row {
                 _atlas: Arc::downgrade(&atlas),
                 items,
                 height,
+                tracked_caption,
             }
         });
         row
@@ -185,6 +207,10 @@ impl Row {
 
     pub(super) fn height(&self) -> f32 {
         self.0.get().expect("row measured").height
+    }
+
+    pub(super) fn tracked_caption(&self) -> bool {
+        self.0.get().expect("row measured").tracked_caption
     }
 }
 
@@ -230,8 +256,13 @@ pub(super) fn label(
     offset: Vec2,
     bounds: Rect,
     color: Color32,
+    platform: bool,
 ) {
     let origin = pos2(bounds.center().x - g.rect.center().x, bounds.top()) + offset;
+    if !platform {
+        crate::typography::paint_galley(painter, origin, g.clone(), color);
+        return;
+    }
     if let Some(row) = g.rows.first()
         && let Some(first) = row.glyphs.first()
         && platform_label(
@@ -250,6 +281,81 @@ pub(super) fn label(
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Frame, RawInput, Shape, vec2};
+
+    #[test]
+    fn captions_inherit_footnote_weight_and_line_height_but_keep_the_bar_size() {
+        for platform in [false, true] {
+            let ctx = Context::default();
+            crate::typography::set_platform_metrics(&ctx, platform);
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.families.insert(
+                FontWeight::Bold.family(),
+                fonts.families[&egui::FontFamily::Proportional].clone(),
+            );
+            ctx.set_fonts(fonts);
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    for (scale, expected) in [(1., 11.), (1.6, 16.)] {
+                        let mut index = 0;
+                        let bar = GlassNavigationBar::new(&mut index, &["Home"])
+                            .icons(&["H"])
+                            .font_scale(scale)
+                            .capsule_max_width(240.)
+                            .min_height(0.);
+                        let measure = |ui: &mut Ui, footnote2| {
+                            TextStyles {
+                                footnote2,
+                                ..Default::default()
+                            }
+                            .scope(ui, |ui| bar.measure(ui).row)
+                            .inner
+                        };
+                        let style = TextStyle::new(36.);
+                        let regular = measure(ui, style);
+                        let bold = measure(ui, style.bold());
+                        let tall = measure(ui, style.bold().line_height(2.));
+                        assert!(!Arc::ptr_eq(&regular.0, &bold.0));
+                        assert!(!Arc::ptr_eq(&bold.0, &tall.0));
+                        let caption = tall.items()[0].caption.as_ref().unwrap();
+                        let format = &caption.job.sections[0].format;
+                        assert_eq!(
+                            format.font_id,
+                            FontId::new(expected, FontWeight::Bold.family())
+                        );
+                        assert_eq!(format.line_height, Some(2. * expected));
+                        assert_eq!(tall.height(), 25. + 12. + 2. * expected);
+                        assert!(!tall.tracked_caption());
+                        let restored = measure(ui, TextStyle::new(9.));
+                        assert!(Arc::ptr_eq(&regular.0, &restored.0));
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn clipped_slots_leave_glyph_layout_lazy_until_visible() {
+        let ctx = Context::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 180.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut index = 0;
+                let first = GlassNavigationBar::new(&mut index, &["", ""]).icons(&["A", "B"]);
+                let row = first.measure(ui).row;
+                let clip = ui.clip_rect();
+                ui.set_clip_rect(Rect::from_min_size(clip.min, clip.size() * 0.4));
+                ui.add(first);
+                assert!(row.items()[0].glyph.get().is_some());
+                assert!(row.items()[1].glyph.get().is_none());
+                ui.set_clip_rect(clip);
+                ui.add(GlassNavigationBar::new(&mut index, &["", ""]).icons(&["A", "B"]));
+                assert!(row.items()[1].glyph.get().is_some());
+            });
+        });
+    }
 
     #[test]
     fn measurement_and_selection_share_one_row_until_the_bar_leaves() {

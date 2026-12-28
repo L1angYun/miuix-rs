@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Apache-2.0 BlurEffect.kt, BackdropEffects.kt and DrawBackdropModifier.kt.
 
-//! Fixed Gaussian for foreground text and ordinary navigation. The backdrop
+//! Fixed Gaussian for foreground text, inset texture previews and navigation. The backdrop
 //! can be reduced. Optional text coverage and the final composite stay at
 //! physical resolution. Each layer holds only its current recording levels.
 
@@ -28,6 +28,36 @@ fn level(sigma: f32, longest: f32) -> f32 {
     } else {
         scale
     }
+}
+
+// BlurSection.kt draws the effect inside a larger LayerBackdrop. Require a
+// proper subregion on the physical pixel grid, independent of any scissor.
+// A first recording at half size or smaller keeps the reduced images and
+// both Gaussian targets below the cost of a full-size horizontal target.
+pub(super) fn inset_region(
+    mesh: &egui::Mesh,
+    recording: egui::Rect,
+    screen: [u32; 2],
+    density: f32,
+    sigma: f32,
+) -> Option<egui::Rect> {
+    let pixels = egui::vec2(screen[0] as f32, screen[1] as f32);
+    let physical = |rect: egui::Rect, scale: egui::Vec2| {
+        egui::Rect::from_min_max(
+            (rect.min.to_vec2() * scale).round().to_pos2(),
+            (rect.max.to_vec2() * scale).round().to_pos2(),
+        )
+    };
+    let page = physical(recording, egui::Vec2::splat(density));
+    let region = super::navigation_region(mesh, screen);
+    let inset = physical(region, pixels);
+    (inset.is_positive()
+        && page.contains_rect(inset)
+        && page != inset
+        && page.width() <= pixels.x
+        && page.height() <= pixels.y
+        && level(sigma, inset.size().max_elem()) >= 2.)
+        .then_some(region)
 }
 
 // Seven (offset, weight) pairs followed by the center weight and pair count.
@@ -260,7 +290,9 @@ impl Foreground {
 
     pub fn prepare(&mut self, rec: Recording<'_>, mut params: Params) {
         let screen = rec.screen.map(|n| n as f32);
-        if rec.mask.is_none() {
+        // The texture preview has no coverage mask, but its marker still
+        // supplies the only valid sampling bounds (demo.w = 1).
+        if rec.mask.is_none() && params[19] == 0. {
             navigation_bounds(&mut params, screen);
         }
         // A foreground preview supplies its own recording rectangle. The
@@ -269,9 +301,9 @@ impl Foreground {
         self.configure(&rec, params[2], size);
         let plan = self.plan.as_ref().expect("foreground plan");
         self.scissors.clear();
-        let glass = params[3] >= 5.;
-        let centers =
-            glass.then(|| glass_demand(&mut self.scissors, &plan.steps, &params, screen, origin));
+        let clipped_material = params[3] >= 5.;
+        let centers = clipped_material
+            .then(|| glass_demand(&mut self.scissors, &plan.steps, &params, screen, origin));
         let mut passes = self.passes.iter_mut();
         let mut previous = rec.screen;
         let mut covered = 1.;
@@ -304,7 +336,7 @@ impl Foreground {
                 p[3] = 2. + axis as f32;
                 if axis == 1 {
                     p[16..18].copy_from_slice(&params[16..18]);
-                    if glass {
+                    if clipped_material {
                         p[19] = params[3]; // reserve kernel.w for the vertical stage
                         p[8] = params[8];
                         p[24..].copy_from_slice(&params[24..]);
@@ -329,6 +361,32 @@ impl Foreground {
         passes.next().unwrap().update(rec.queue, resolve);
     }
 
+    // First reduction clamps all samples to these texel centers. Keep a one-pixel
+    // bilinear guard and retain the edge texel for translated, offscreen inputs.
+    pub(super) fn scene_clip(&self, screen: [u32; 2], density: f32) -> Option<egui::Rect> {
+        let p = self.passes.first()?.uploaded.as_ref()?;
+        if p[3] != 0. {
+            return None; // direct resolve
+        }
+        let side = egui::vec2(screen[0] as f32, screen[1] as f32);
+        let one = egui::Vec2::splat(1.);
+        let lo = (egui::vec2(p[20], p[21]) * side).floor() - one;
+        let hi = (egui::vec2(p[22], p[23]) * side).ceil() + one;
+        let lo = lo.max(egui::Vec2::ZERO).min(side - one);
+        let hi = hi.min(side).max(lo + one);
+        Some(egui::Rect::from_min_max(
+            (lo / density).to_pos2(),
+            (hi / density).to_pos2(),
+        ))
+    }
+
+    pub(super) fn image_pixels(&self) -> u64 {
+        self.images
+            .iter()
+            .map(|(_, size)| super::work::pixels(*size))
+            .sum()
+    }
+
     pub fn draw(
         &self,
         pipeline: &wgpu::RenderPipeline,
@@ -336,10 +394,19 @@ impl Foreground {
         layer: &Layer,
         ink: Option<egui::Rect>,
         screen: [u32; 2],
+        recorder: &mut impl super::work::Recorder,
     ) {
         for (n, (pass, (view, [w, h]))) in self.passes.iter().zip(&self.images).enumerate() {
             let area = self.scissors.get(n).copied().unwrap_or([0, 0, *w, *h]);
-            Blur::draw_pass(pipeline, encoder, &pass.bind, view, [area]);
+            Blur::draw_pass(
+                pipeline,
+                encoder,
+                &pass.bind,
+                view,
+                [area],
+                super::work::Filter::Fixed,
+                recorder,
+            );
         }
         let [w, h] = layer.size;
         let mut crop = [0, 0, w, h];
@@ -356,7 +423,15 @@ impl Foreground {
             }
         }
         let resolve = self.passes.last().expect("foreground resolve");
-        Blur::draw_pass(pipeline, encoder, &resolve.bind, &layer.output, [crop]);
+        Blur::draw_pass(
+            pipeline,
+            encoder,
+            &resolve.bind,
+            &layer.output,
+            [crop],
+            super::work::Filter::Fixed,
+            recorder,
+        );
     }
 }
 
@@ -367,3 +442,7 @@ mod tests;
 #[cfg(test)]
 #[path = "nav_tests.rs"]
 mod nav_tests;
+
+#[cfg(test)]
+#[path = "inset_tests.rs"]
+mod inset_tests;

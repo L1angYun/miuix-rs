@@ -4,7 +4,8 @@
 
 use super::{PointerButton, PullToRefreshState, RefreshState, Response, Ui, damping};
 use crate::haptic::{HapticFeedbackType, perform_haptic_feedback};
-use egui::{Event, Pos2};
+use crate::nav::GestureVelocity;
+use egui::{Event, Id, Pos2};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Gesture {
@@ -109,8 +110,18 @@ impl Edge {
 }
 
 impl PullToRefreshState {
+    pub(super) fn cancel_gesture(&mut self, ui: &Ui, id: Id) -> bool {
+        if self.gesture.take().is_none() {
+            return false;
+        }
+        ui.data_mut(|d| d.remove::<GestureVelocity>(id));
+        true
+    }
+
     fn release(&mut self, velocity: f32, density: f32) {
-        if self.phase != RefreshState::Idle || self.drag_offset < 0. {
+        // PullToRefresh.onPreFling checks the phase. A reversal can leave
+        // a negative signed offset, but the header is already idle.
+        if self.phase != RefreshState::Idle {
             return;
         }
         // onPreFling consumes all outward velocity, and only part of a
@@ -126,23 +137,42 @@ impl PullToRefreshState {
         }
     }
 
+    // Return the velocity still available to nested post-fling at the edge.
     fn coast(&mut self, dt: f32, max: f32, density: f32) -> Option<f32> {
+        const DECAY: f32 = 8.;
+        const STOP: f32 = 3.;
         self.edge.advance(dt, density);
-        if self.velocity.abs() <= 3. {
+        let speed = self.velocity.abs();
+        if speed <= STOP {
             self.velocity = 0.;
             return None;
         }
-        let next = self.offset - self.velocity * dt;
-        self.offset = next.clamp(0., max);
-        if self.offset != next {
-            // Hand remaining post-fling velocity to the spring exactly once.
-            // A fling reaching the top must never arm a refresh.
-            self.edge.start(self.velocity / 1.53333, density);
+        // Integrate the exponential decay up to the earlier of the frame
+        // end and the stop threshold. Using v * dt overtravels at low Hz
+        // and can turn a near miss into a spurious boundary haptic.
+        let next = (speed * (-DECAY * dt).exp()).max(STOP);
+        let distance = (speed - next) / DECAY;
+        self.haptic
+            .on_pre_scroll(distance.copysign(self.velocity) * density);
+        self.offset = self.offset.clamp(0., max);
+        let boundary = if self.velocity > 0. { 0. } else { max };
+        let available = (self.offset - boundary).abs();
+        if distance > available {
+            // For dv/dt = -k v the speed lost over distance x is k x.
+            // Transfer only the remainder at contact, once, to the spring.
+            let remaining = (speed - DECAY * available).copysign(self.velocity);
+            self.offset = boundary;
+            self.edge.start(remaining / 1.53333, density);
             self.velocity = 0.;
-        } else {
-            self.velocity *= (-8. * dt).exp();
+            return Some(remaining);
         }
-        Some(self.offset)
+        self.offset = (self.offset - distance.copysign(self.velocity)).clamp(0., max);
+        self.velocity = if next > STOP {
+            next.copysign(self.velocity)
+        } else {
+            0.
+        };
+        None
     }
 
     pub(super) fn update_scroll(
@@ -167,15 +197,12 @@ impl PullToRefreshState {
         {
             return None;
         }
-        let frame = ui.ctx().cumulative_frame_nr();
-        if self.frame.replace(frame) == Some(frame) {
-            return None;
-        }
         let density = ui.pixels_per_point();
         let animate = ui.style().animation_time > 0.;
         let max = (self.content_height - drag.rect.height()).max(0.);
-        let (dt, cancelled, interrupt) = ui.input(|i| {
+        let (now, dt, cancelled, interrupt) = ui.input(|i| {
             (
+                i.time,
                 i.stable_dt.clamp(0., 0.05),
                 !i.focused
                     || i.events.iter().any(|event| {
@@ -218,11 +245,9 @@ impl PullToRefreshState {
                 self.offset = self.offset.clamp(0., max);
                 // Nested pre-scroll consumes each reversal separately. Stop
                 // at primary UP even when a hover move shares its input batch.
-                let velocity = ui.input(|input| {
+                ui.input(|input| {
                     let mut started = !drag.drag_started() || !input.pointer.primary_pressed();
-                    let before = gesture.last.y;
-                    let scale = local.map_or(1., |t| t.scaling);
-                    for (index, event) in input.events.iter().enumerate() {
+                    for event in &input.events {
                         let (pos, up) = match event {
                             Event::PointerButton {
                                 button: PointerButton::Primary,
@@ -247,24 +272,26 @@ impl PullToRefreshState {
                             self.haptic.on_pre_scroll(dy * density);
                         }
                         if up {
-                            // egui averages through the last hover position.
-                            // A later pointer event cannot seed this fling.
-                            if input.events[index + 1..].iter().any(|event| {
-                                matches!(
-                                    event,
-                                    Event::PointerMoved(_) | Event::PointerButton { .. }
-                                )
-                            }) {
-                                return if dt > 0. {
-                                    (gesture.last.y - before) / dt
-                                } else {
-                                    0.
-                                };
-                            }
                             break;
                         }
                     }
-                    input.pointer.velocity().y * scale
+                });
+                // Track the owned contact through UP. egui can omit the
+                // last touch position on PointerGone or include later hover.
+                // Use one local sample per frame, fitting only on release.
+                let velocity = ui.data_mut(|data| {
+                    let samples = data.get_temp_mut_or_default::<GestureVelocity>(drag.id);
+                    if drag.drag_started() {
+                        *samples = GestureVelocity::default();
+                    }
+                    samples.add(now, gesture.last.y);
+                    if released {
+                        let velocity = samples.velocity().unwrap_or_default();
+                        data.remove::<GestureVelocity>(drag.id);
+                        velocity
+                    } else {
+                        0.
+                    }
                 });
                 if gesture.vertical {
                     self.edge.offset = gesture.edge.signum() * damping(gesture.edge.abs(), range);
@@ -296,7 +323,7 @@ impl PullToRefreshState {
             }
         } else {
             // A missing pointer is a cancellation, never an armed release.
-            if (self.gesture.take().is_some() || cancelled)
+            if (self.cancel_gesture(ui, drag.id) || cancelled)
                 && self.phase == RefreshState::ThresholdReached
             {
                 self.phase = RefreshState::Pulling;
@@ -307,10 +334,12 @@ impl PullToRefreshState {
                 self.haptic.begin_fling(0.);
             }
             if animate && !cancelled {
-                let velocity = self.velocity;
-                self.haptic.on_pre_scroll(velocity * dt * density);
-                scroll_to = self.coast(dt, max, density);
-                if scroll_to.is_some() && self.velocity == 0. {
+                let moving = self.velocity != 0.;
+                let remaining = self.coast(dt, max, density);
+                if moving {
+                    scroll_to = Some(self.offset);
+                }
+                if let Some(velocity) = remaining {
                     self.haptic.finish_overscroll(ui.ctx(), drag.id, velocity);
                 }
             }
@@ -360,9 +389,11 @@ mod tests {
                 velocity,
                 ..Default::default()
             };
-            assert_eq!(state.coast(0.016, 100., 1.), Some(end));
+            let remaining = velocity.signum() * (1000. - 8. * 2.);
+            assert_eq!(state.coast(0.016, 100., 1.), Some(remaining));
+            assert_eq!(state.offset, end);
             assert_eq!(state.velocity, 0.);
-            assert_eq!(state.edge.velocity, velocity / 1.53333);
+            assert_eq!(state.edge.velocity, remaining / 1.53333);
             assert_eq!(state.coast(0.016, 100., 1.), None);
             assert!(state.edge.offset * velocity > 0.);
             for _ in 0..80 {
@@ -372,6 +403,38 @@ mod tests {
             assert_eq!(state.edge.offset, 0.);
             assert_eq!(state.edge.velocity, 0.);
             assert_eq!(state.phase, RefreshState::Idle);
+        }
+    }
+
+    #[test]
+    fn fling_range_and_boundary_velocity_are_independent_of_frame_rate() {
+        for hz in [30, 60, 90, 120, 144, 240] {
+            for direction in [-1., 1.] {
+                for range in [100., 128.] {
+                    let mut state = PullToRefreshState {
+                        offset: if direction > 0. { range } else { 0. },
+                        velocity: direction * 1000.,
+                        ..Default::default()
+                    };
+                    let impacts: Vec<_> = (0..hz)
+                        .filter_map(|_| state.coast(1. / hz as f32, range, 1.))
+                        .collect();
+                    let distance = if direction > 0. {
+                        range - state.offset
+                    } else {
+                        state.offset
+                    };
+                    assert_eq!(state.velocity, 0.);
+                    if range == 100. {
+                        assert_eq!(distance, range);
+                        assert_eq!(impacts.len(), 1);
+                        assert!((impacts[0] - direction * 200.).abs() < 0.002);
+                    } else {
+                        assert!(impacts.is_empty());
+                        assert!((distance - (1000. - 3.) / 8.).abs() < 0.001);
+                    }
+                }
+            }
         }
     }
 

@@ -19,6 +19,7 @@ struct Scene {
     wrap: bool,
     remeasure: bool,
     pitch: f32,
+    range: RangeInclusive<i32>,
 }
 
 impl Scene {
@@ -36,6 +37,7 @@ impl Scene {
             wrap: false,
             remeasure: false,
             pitch: 40.,
+            range: 0..=10,
         };
         scene.frame(vec![]);
         scene
@@ -58,7 +60,7 @@ impl Scene {
                     let before = self.value;
                     let response = ui.add_enabled(
                         self.enabled,
-                        NumberPicker::new(&mut self.value, 0..=10)
+                        NumberPicker::new(&mut self.value, self.range.clone())
                             .width(160.)
                             .wrap_around(self.wrap)
                             .item_height(self.pitch),
@@ -274,6 +276,51 @@ fn rolling_while_holding_an_interrupted_fling_does_not_commit_a_second_click_on_
 }
 
 #[test]
+fn fractional_trackpad_packets_do_not_restart_an_existing_snap() {
+    for (start, wrap, target) in [(5, false, 6), (10, true, 0)] {
+        let mut s = Scene::new(start);
+        s.wrap = wrap;
+        s.idle(1);
+        s.wheel(-5., 8);
+        assert_eq!(s.changes, [target]);
+        assert!((s.y(target) - s.pitch).abs() < 0.01);
+        for _ in 0..3 {
+            s.wheel(-0.25, 1);
+        }
+        // After 50 ms the original spring is at (1 + 1) / e.
+        assert!((s.y(target) - s.pitch * 2. / std::f32::consts::E).abs() < 0.01);
+        for _ in 3..20 {
+            s.wheel(-0.25, 1);
+        }
+        assert!(s.y(target).abs() < 0.01);
+        assert_eq!(s.changes, [target]);
+        assert_eq!(s.ticks, 0);
+    }
+}
+
+#[test]
+fn a_half_row_release_commits_at_the_float_spring_threshold() {
+    for (start, wrap, target) in [(5, false, 6), (10, true, 0)] {
+        let mut s = Scene::new(start);
+        s.wrap = wrap;
+        s.idle(1);
+        let end = s.drag(-s.pitch / 2.);
+        s.idle(12);
+        s.frame(vec![button(end, false)]);
+        // A critically damped spring from 0.5 rows reaches 0.01 at
+        // 292 ms. At 60 Hz the first settled frame is number 18.
+        s.idle(17);
+        assert!(s.changes.is_empty());
+        assert!(s.y(target) > 0.);
+        s.idle(1);
+        assert_eq!(s.changes, [target]);
+        assert!(s.y(target).abs() < 0.01);
+        s.assert_rest(target, &[target]);
+        assert_eq!(s.ticks, 1);
+    }
+}
+
+#[test]
 fn a_smoothed_wheel_tail_is_not_a_new_wheel_gesture_during_a_tap() {
     let mut s = Scene::new(5);
     s.wheel(-40., 1);
@@ -295,6 +342,47 @@ fn losing_a_hold_during_a_fling_settles_the_preview_before_committing() {
     s.frame(vec![Event::PointerMoved(outside), button(outside, false)]);
     assert!(s.changes.is_empty());
     s.assert_rest(6, &[6]);
+}
+
+#[test]
+fn changing_month_drops_the_day_preview_and_clamps_the_bound_only_once() {
+    // A leap February followed by a non-leap year, then a longer month.
+    // Each new range must invalidate the pending motion in the same UI slot.
+    let mut s = Scene::new(5);
+    s.value = 31;
+    s.range = 1..=31;
+    s.idle(1);
+    s.flick(48.);
+    assert!((s.y(30) - 8.).abs() < 0.01);
+    s.range = 1..=29;
+    s.idle(1);
+    assert_eq!(s.value, 29);
+    assert!(s.y(29).abs() < 0.01);
+    let end = s.drag(80.);
+    s.range = 1..=28;
+    s.idle(1);
+    s.frame(vec![button(end, false)]);
+    s.range = 1..=31;
+    s.assert_rest(28, &[29, 28]);
+}
+
+#[test]
+fn closing_a_minute_picker_drops_its_wrapping_fling_before_reopening() {
+    use egui::cache::CacheTrait;
+    let mut s = Scene::new(5);
+    s.value = 59;
+    s.range = 0..=59;
+    s.wrap = true;
+    s.idle(1);
+    let cached = |ctx: &Context| ctx.memory_mut(|m| m.caches.cache::<Wheels>().len());
+    assert_eq!(cached(&s.ctx), 0);
+    s.flick(-48.);
+    assert!((s.y(0) + 8.).abs() < 0.01);
+    assert_eq!(cached(&s.ctx), 1);
+    let _ = s.ctx.run(RawInput::default(), |_| {});
+    assert_eq!(cached(&s.ctx), 0);
+    s.assert_rest(59, &[]);
+    assert_eq!(s.ticks, 1);
 }
 
 #[test]

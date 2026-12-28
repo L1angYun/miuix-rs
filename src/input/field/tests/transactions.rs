@@ -512,28 +512,34 @@ fn shift_left_and_paste_in_one_batch_validate_the_entire_emoji_selection() {
 
 #[test]
 fn scalar_truncation_keeps_whole_clusters_and_empty_results_preserve_selection() {
-    let ctx = Context::default();
-    let mut text = String::new();
-    let mut run = |events| {
-        let (response, _) = frame(&ctx, events, |ui| {
-            ui.add(GlassTextField::new(&mut text).char_limit(3))
-        });
-        let selection = TextEdit::load_state(&ctx, response.id)
-            .unwrap()
-            .cursor
-            .char_range();
-        (response, text.clone(), selection)
-    };
-    run(vec![]).0.request_focus();
-    let (r, value, _) = run(vec![Event::Paste("a👩‍💻".into())]);
-    assert!(r.changed());
-    assert_eq!(value, "a");
-    let selected = run(key(Key::A, Modifiers::COMMAND)).2;
-    let (r, value, selection) = run(vec![Event::Paste("👨‍👩‍👧‍👦".into())]);
-    assert!(!r.changed());
-    assert_eq!(value, "a");
-    assert_eq!(selection, selected);
-    let (r, value, _) = run(vec![Event::Ime(ImeEvent::Commit("👩‍💻".into()))]);
-    assert!(r.changed());
-    assert_eq!(value, "👩‍💻");
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let mut text = String::new();
+        let mut run = |events| {
+            let (response, _) = frame(&ctx, events, |ui| {
+                if glass {
+                    ui.add(GlassTextField::new(&mut text).char_limit(3))
+                } else {
+                    ui.add(TextField::new(&mut text).char_limit(3))
+                }
+            });
+            let selection = TextEdit::load_state(&ctx, response.id)
+                .unwrap()
+                .cursor
+                .char_range();
+            (response, text.clone(), selection)
+        };
+        run(vec![]).0.request_focus();
+        let (r, value, _) = run(vec![Event::Paste("a👩‍💻".into())]);
+        assert!(r.changed());
+        assert_eq!(value, "a");
+        let selected = run(key(Key::A, Modifiers::COMMAND)).2;
+        let (r, value, selection) = run(vec![Event::Paste("👨‍👩‍👧‍👦".into())]);
+        assert!(!r.changed());
+        assert_eq!(value, "a");
+        assert_eq!(selection, selected);
+        let (r, value, _) = run(vec![Event::Ime(ImeEvent::Commit("👩‍💻".into()))]);
+        assert!(r.changed());
+        assert_eq!(value, "👩‍💻");
+    }
 }

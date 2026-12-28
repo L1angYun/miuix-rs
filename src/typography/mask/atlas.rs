@@ -116,6 +116,8 @@ struct Atlas {
 }
 
 const MAX_LINES: usize = 128;
+const MAX_LINE_GLYPHS: usize = 256;
+const LINE_PASSES: u8 = 2;
 
 struct Prepared {
     source: Weak<Galley>,
@@ -124,9 +126,51 @@ struct Prepared {
     // A clipped mesh is only reusable at this exact origin and scissor.
     partial_clip: Option<Rect>,
     mesh: Arc<Mesh>,
+    translated: Option<Translated>,
     color: Color32,
     scale: f32,
     pass: u64,
+}
+
+// Keep just the latest offset of a prepared line, never a mesh per scroll
+// position. Both meshes share the same page and retire with their line.
+struct Translated {
+    baseline: Pos2,
+    mesh: Arc<Mesh>,
+    pass: u64,
+}
+
+impl Prepared {
+    fn mesh_at(&mut self, baseline: Pos2, opacity: f32) -> Arc<Mesh> {
+        if self.baseline == baseline {
+            return self.mesh.clone();
+        }
+        let mut shifted = self.translated.take().unwrap_or_else(|| Translated {
+            baseline: self.baseline,
+            mesh: self.mesh.clone(),
+            pass: self.pass,
+        });
+        if shifted.baseline != baseline {
+            let delta = (baseline - self.baseline) / self.scale;
+            // Reuse the buffers when the previous frame released them.
+            // Recorded meshes stay immutable. Always start at the original
+            // vertices to avoid accumulating fractional-point roundoff.
+            let moved = Arc::make_mut(&mut shifted.mesh);
+            for (dst, src) in moved.vertices.iter_mut().zip(&self.mesh.vertices) {
+                dst.pos = src.pos + delta;
+            }
+            shifted.baseline = baseline;
+        }
+        if opacity < 1. {
+            // Painter mutates vertex colors for fades. Leave it ownership
+            // so an animated translation doesn't trigger a second copy.
+            return shifted.mesh;
+        }
+        shifted.pass = self.pass;
+        let mesh = shifted.mesh.clone();
+        self.translated = Some(shifted);
+        mesh
+    }
 }
 
 impl Atlas {
@@ -134,12 +178,16 @@ impl Atlas {
         &mut self,
         line: &Arc<Galley>,
         face: &Weak<FontData>,
-        baseline: Pos2,
         color: Color32,
-        density: f32,
-        clip: Rect,
+        at: Placement,
+        opacity: f32,
     ) -> Option<Arc<Mesh>> {
         let entry = self.lines.get_mut(&(Arc::as_ptr(line) as usize))?;
+        let Placement {
+            pen: baseline,
+            density,
+            clip,
+        } = at;
         if !entry.face.ptr_eq(face)
             || entry.face.strong_count() == 0
             || entry.color != color
@@ -157,13 +205,7 @@ impl Atlas {
             .find(|p| p.image.id() == entry.mesh.texture_id)?;
         page.last_use = self.pass;
         entry.pass = self.pass;
-        let mut mesh = entry.mesh.clone();
-        if entry.baseline != baseline {
-            // Keep the cached vertices immutable. Repeated translations of
-            // fractional logical units otherwise slowly move a glyph.
-            Arc::make_mut(&mut mesh).translate((baseline - entry.baseline) / density);
-        }
-        Some(mesh)
+        Some(entry.mesh_at(baseline, opacity))
     }
 
     fn finish_pass(&mut self) {
@@ -171,9 +213,16 @@ impl Atlas {
             page.flush();
         }
         self.lines.retain(|_, line| {
+            if line
+                .translated
+                .as_ref()
+                .is_some_and(|m| m.pass != self.pass)
+            {
+                line.translated = None;
+            }
             line.source.strong_count() > 0
                 && line.face.strong_count() > 0
-                && self.pass.wrapping_sub(line.pass) < 2
+                && self.pass.wrapping_sub(line.pass) < u64::from(LINE_PASSES)
         });
         self.pass = self.pass.wrapping_add(1);
     }
@@ -193,7 +242,9 @@ const GRACE_PASSES: u8 = 120;
 
 impl egui::cache::CacheTrait for Pool {
     fn update(&mut self) {
-        if self.idle == 0 {
+        // Age out CPU meshes even when drawing stops. Texture pages retain
+        // their longer grace period for scrolling back into view.
+        if self.idle <= LINE_PASSES {
             let mut atlas = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
             atlas.finish_pass();
         }
@@ -528,7 +579,7 @@ pub(in crate::typography) fn paint(
         return None;
     }
     let atlas = shared(ctx);
-    let anchor = if line.rows.len() == 1 && line.rows[0].glyphs.len() <= 256 {
+    let anchor = if line.rows.len() == 1 && line.rows[0].glyphs.len() <= MAX_LINE_GLYPHS {
         let row = &line.rows[0];
         row.glyphs.first().map(|first| {
             let at = (origin + row.pos.to_vec2() + first.pos.to_vec2()) * density;
@@ -541,10 +592,15 @@ pub(in crate::typography) fn paint(
         None
     };
     if let Some(base) = anchor {
+        let at = Placement {
+            pen: base,
+            density,
+            clip,
+        };
         let prepared = atlas
             .lock()
             .ok()?
-            .reuse(line, &metrics.data, base, color, density, clip);
+            .reuse(line, &metrics.data, color, at, painter.opacity());
         if let Some(mesh) = prepared {
             crate::typography::labels::record(&mesh, line);
             painter.add(egui::Shape::Mesh(mesh));
@@ -622,6 +678,7 @@ pub(in crate::typography) fn paint(
                 source: Arc::downgrade(line),
                 face: metrics.data,
                 mesh: mesh.clone(),
+                translated: None,
                 baseline,
                 partial_clip,
                 scale: density,

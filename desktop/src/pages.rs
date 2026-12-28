@@ -8,22 +8,25 @@ use egui::{
     WidgetInfo, WidgetType, emath::GuiRounding, vec2,
 };
 use miuix::{
-    Card, Divider, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
+    Card, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
     geometry::{fill_squircle, squircle_points},
     symbols::SymbolWeights,
 };
 
+pub(crate) mod catalog_metrics;
 mod icon_catalog;
 #[cfg(test)]
 mod icon_interaction;
 mod icon_labels;
 mod icon_search;
 mod icon_search_pager;
+mod type_samples;
 pub(crate) use icon_search::header_capture as search_header_capture;
 
 pub struct Pages {
     weight: f32,
     retained_colors: Option<miuix::Colors>,
+    sample_sizes: catalog_metrics::Metrics,
     preview: Option<IconPreview>,
     icons: Vec<Symbol>,
     icon_labels: icon_labels::Labels,
@@ -48,6 +51,7 @@ impl Default for Pages {
         Self {
             weight: 330.0,
             retained_colors: None,
+            sample_sizes: Default::default(),
             preview: None,
             icons,
             icon_sections,
@@ -93,6 +97,9 @@ impl Pages {
         } else {
             self.retained_colors = None;
         }
+        if (position - 3.).abs() >= 2. {
+            self.sample_sizes = Default::default();
+        }
     }
 
     pub(crate) fn icon_overlay_active(&self) -> bool {
@@ -130,7 +137,7 @@ impl Pages {
                         .get_or_insert_with(|| miuix::Colors::of(ui));
                     colors(ui, *scheme);
                 }
-                3 => typography(ui),
+                3 => type_samples::show(ui, &mut self.sample_sizes),
                 _ => {}
             }
             copied
@@ -284,6 +291,11 @@ impl Pages {
                             icon_action(ui, cell, egui::Id::new(("icon.cell", icon)), name);
                         let held = mouse_hold(&response);
                         if response.secondary_clicked() || held == Hold::Triggered {
+                            miuix::perform_haptic_feedback(
+                                ui.ctx(),
+                                response.id,
+                                miuix::HapticFeedbackType::LongPress,
+                            );
                             copy_icon(ui.ctx(), *icon, copied);
                         } else if response.clicked() && held != Hold::Consumed {
                             self.preview = Some(IconPreview {
@@ -875,152 +887,6 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
     }
 }
 
-fn typography(ui: &mut Ui) {
-    use miuix::typography::{FontWeight, TextStyle, TextStyles};
-
-    let scale = TextStyles::default();
-    let entries = scale.entries();
-    let p = Palette::of(ui);
-    let summary = miuix::Colors::of(ui).on_surface_variant_summary;
-    let density = ui.pixels_per_point();
-    let physical = |dp: f32| (dp * density).round() / density;
-    let gap = physical(2.);
-    let native = miuix::typography::uses_platform_metrics(ui);
-    let spacing = |dp: f32| if native { physical(dp) } else { dp };
-    let row_padding = spacing(10.);
-    let line_box = |ui: &Ui, style: TextStyle, galley: &egui::Galley| {
-        style.line_height_for(ui) * galley.rows.len() as f32
-    };
-    for (title, styles) in [
-        ("Title Styles", &entries[..4]),
-        ("Headline Styles", &entries[4..6]),
-        ("Body Styles", &entries[6..12]),
-        ("Footnote Styles", &entries[12..]),
-        ("All Styles Overview", &entries[..]),
-    ] {
-        catalog_title(ui, title);
-        inset(ui, |ui| {
-            Card::new().show(ui, |ui| {
-                Frame::NONE
-                    .inner_margin(Margin::symmetric(16, 0))
-                    .show(ui, |ui| {
-                        for (index, &(name, style)) in styles.iter().enumerate() {
-                            if index > 0 {
-                                ui.add_space(gap);
-                                ui.add(Divider);
-                                // The mobile sample snaps each spacer even when
-                                // the host leaves ordinary dp sizes fractional.
-                                let stroke = Divider::THICKNESS;
-                                ui.add_space(gap + physical(stroke) - spacing(stroke));
-                            }
-                            let width = ui.available_width().max(1.0);
-                            let mut detail = format!("{}sp", style.font_size);
-                            if style.font_weight == FontWeight::Bold {
-                                detail.push_str(" / Bold");
-                            }
-                            if let Some(em) = style.line_height_em {
-                                detail.push_str(&format!(" / lineHeight {em}em"));
-                            }
-                            let layout = |s: TextStyle, text: &str, fg, max_width| {
-                                ui.painter()
-                                    .layout_job(s.layout_job(ui, text, fg, max_width))
-                            };
-                            // The unweighted description is measured before the weighted name.
-                            let info = layout(scale.footnote2, &detail, summary, width);
-                            let info_width = if info.rows.len() == 1 {
-                                scale
-                                    .footnote2
-                                    .single_line_width(ui, &detail)
-                                    .unwrap_or(info.size().x)
-                            } else {
-                                info.size().x
-                            };
-                            let label = layout(
-                                scale.footnote1,
-                                name,
-                                p.on_surface,
-                                (width - info_width).max(1.),
-                            );
-                            let heading = line_box(ui, scale.footnote1, &label).max(line_box(
-                                ui,
-                                scale.footnote2,
-                                &info,
-                            ));
-                            let before_samples = row_padding + heading + spacing(8.);
-                            let samples = [
-                                ("天地玄黄 宇宙洪荒", p.on_surface),
-                                ("The Quick Brown Fox Jumps", p.on_surface),
-                                ("0123456789 !@#$%&", summary),
-                            ]
-                            .map(|(text, fg)| (style.layout_galley(ui, text, fg, width), fg));
-                            // Accumulate nominal line boxes, including wrapped
-                            // lines, before snapping individual glyph baselines.
-                            let height = before_samples
-                                + (samples.len() - 1) as f32 * gap
-                                + row_padding
-                                + samples
-                                    .iter()
-                                    .map(|(g, _)| line_box(ui, style, g))
-                                    .sum::<f32>();
-                            let (rect, _) =
-                                ui.allocate_exact_size(vec2(width, height), Sense::hover());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            let painter = ui.painter().with_clip_rect(rect);
-                            let id = ui.id().with((title, name));
-                            let start = rect.min + vec2(0., row_padding);
-                            let name_width = (width - info_width).max(0.);
-                            let name_box = Rect::from_min_size(start, vec2(name_width, heading));
-                            let detail_box = Rect::from_min_size(
-                                name_box.right_top(),
-                                vec2(width - name_width, heading),
-                            );
-                            catalog_label(ui, id.with("name"), name_box, name);
-                            catalog_label(ui, id.with("description"), detail_box, &detail);
-                            let heading_offset = |s: TextStyle, g: &egui::Galley| {
-                                row_padding
-                                    + spacing((heading - line_box(ui, s, g)) * 0.5)
-                                    + s.galley_offset(ui, g).y
-                            };
-                            miuix::typography::paint_galley(
-                                &painter,
-                                rect.left_top() + vec2(0., heading_offset(scale.footnote1, &label)),
-                                label,
-                                p.on_surface,
-                            );
-                            miuix::typography::paint_galley(
-                                &painter,
-                                rect.right_top()
-                                    + vec2(-info_width, heading_offset(scale.footnote2, &info)),
-                                info,
-                                summary,
-                            );
-                            let mut pos = rect.min + vec2(0., before_samples);
-                            for (i, (sample, color)) in samples.into_iter().enumerate() {
-                                let height = line_box(ui, style, &sample);
-                                catalog_label(
-                                    ui,
-                                    id.with(i),
-                                    Rect::from_min_size(pos, vec2(width, height)),
-                                    sample.text(),
-                                );
-                                miuix::typography::paint_galley(
-                                    &painter,
-                                    pos + style.galley_offset(ui, &sample),
-                                    sample,
-                                    color,
-                                );
-                                pos.y += height + gap;
-                            }
-                        }
-                    });
-            });
-        });
-        ui.add_space(12.0);
-    }
-}
-
 #[cfg(test)]
 mod icon_tests {
     use super::*;
@@ -1180,8 +1046,13 @@ mod icon_tests {
         frame(&ctx, &mut pages, vec![]);
         let notice = click(&ctx, &mut pages, cell, PointerButton::Secondary);
         assert_eq!(notice.as_deref(), Some("Copied \"Abstract\""));
+        let requests = miuix::take_haptic_events(&ctx);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].source, cell);
+        assert_eq!(requests[0].kind, miuix::HapticFeedbackType::LongPress);
         assert!(pages.preview.is_none());
         click(&ctx, &mut pages, cell, PointerButton::Primary);
+        assert!(miuix::take_haptic_events(&ctx).is_empty());
         assert_eq!(pages.preview.as_ref().unwrap().weight, 412.0);
         frame(&ctx, &mut pages, vec![]);
         frame(&ctx, &mut pages, vec![]);
@@ -1196,6 +1067,8 @@ mod icon_tests {
             PointerButton::Primary,
         );
         assert_eq!(notice.as_deref(), Some("Copied \"Abstract\""));
+        // The explicit desktop copy button did not perform a long press.
+        assert!(miuix::take_haptic_events(&ctx).is_empty());
         frame(
             &ctx,
             &mut pages,

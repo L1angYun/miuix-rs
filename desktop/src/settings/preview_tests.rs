@@ -321,6 +321,46 @@ fn global_scale_slider_and_dialog_handle_their_own_clicks() {
 }
 
 #[test]
+fn global_scale_requests_one_tick_at_an_interior_key_point() {
+    let ctx = Context::default();
+    let mut settings = Settings::new(false);
+    let mut draw = |events| {
+        frame(&ctx, 420., 1., events, |ui| {
+            settings.scale_preference(ui);
+        })
+    };
+    let output = draw(vec![]);
+    let track = output
+        .shapes
+        .iter()
+        .filter_map(|item| {
+            let Shape::Path(path) = &item.shape else {
+                return None;
+            };
+            let rect = Rect::from_points(&path.points);
+            ((rect.height() - 28.).abs() < 0.01).then_some(rect)
+        })
+        .max_by(|a, b| a.width().total_cmp(&b.width()))
+        .unwrap();
+    let pos = track.left_center() + vec2(14. + (track.width() - 28.) / 3., 0.);
+    for pressed in [true, false] {
+        draw(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(settings.applied_scale, 90.);
+    let requests = miuix::take_haptic_events(&ctx);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, miuix::HapticFeedbackType::TextHandleMove);
+}
+
+#[test]
 fn changing_visible_preferences_keeps_the_next_row_stable_and_clickable() {
     exercise_setting_changes(Context::default());
     exercise_setting_changes(platform_context());

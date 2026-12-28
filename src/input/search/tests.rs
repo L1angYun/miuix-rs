@@ -3,8 +3,10 @@
 use super::*;
 use egui::{CentralPanel, Context, Event, FullOutput, ImeEvent, Pos2, RawInput, Shape};
 
+mod back;
 mod hint;
 mod ime;
+mod slots;
 
 fn frame(
     ctx: &Context,

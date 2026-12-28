@@ -19,13 +19,19 @@ fn floating_stroke(dark: bool) -> crate::EdgeStroke {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BarBackdrop {
+    Raw(TextureId),
+    Material(TextureId),
+}
+
 pub(super) struct Options {
     align: Align,
     outside: f32,
     radius: f32,
     shadow: bool,
     colors: Option<[Color32; 2]>,
-    blur: Option<TextureId>,
+    blur: Option<BarBackdrop>,
     caption_motion: OnceCell<Id>,
 }
 
@@ -93,7 +99,15 @@ impl<const F: bool> Navigation<'_, false, F> {
     /// A transparent background leaves this theme tint intact. Other explicit
     /// colors customize the tint as well as the fallback fill.
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
-        self.bar.blur = Some(texture);
+        self.bar.blur = Some(BarBackdrop::Raw(texture));
+        self
+    }
+
+    /// Supply a screen-space backdrop that already includes the surface tint.
+    /// The Skiko pipeline blends at the last blur level, then upscales and
+    /// dithers. Keep the edge stroke and shadow above the finished result.
+    pub fn material_texture(mut self, texture: TextureId) -> Self {
+        self.bar.blur = Some(BarBackdrop::Material(texture));
         self
     }
 
@@ -422,25 +436,28 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             p.page_surface
         };
         let fill = self.color.unwrap_or(default);
-        if let Some(texture) = self.bar.blur {
-            // AppContent makes the flat background transparent, but copies
-            // the theme color with a fixed alpha into the blur material.
-            let tint = self
-                .color
-                .filter(|color| *color != Color32::TRANSPARENT)
-                .unwrap_or_else(|| default.to_opaque())
-                .gamma_multiply(if F { 0.6 } else { 0.8 });
-            // AppContent applies its tint inside textureBlur, then adds the
-            // Middle edge stroke. Drawing the shadow before this texture would
-            // include its solid interior in the captured background.
-            crate::GlassSurface::new()
+        if let Some(backdrop) = self.bar.blur {
+            let surface = crate::GlassSurface::new()
                 .corner_radius(radius)
                 .shadow(false)
                 .edge_stroke(F.then(|| floating_stroke(p.dark)))
-                .material([crate::GlassColorLayer::SrcOver(tint)])
-                .fill(fill)
-                .backdrop_texture(texture)
-                .paint(ui, inner);
+                .fill(fill);
+            // AppContent blends its tint inside textureBlur. Only a raw
+            // backdrop needs a separate layer. Both paths add the edge last.
+            match backdrop {
+                BarBackdrop::Raw(texture) => {
+                    let tint = self
+                        .color
+                        .filter(|color| *color != Color32::TRANSPARENT)
+                        .unwrap_or_else(|| default.to_opaque())
+                        .gamma_multiply(if F { 0.6 } else { 0.8 });
+                    surface
+                        .material([crate::GlassColorLayer::SrcOver(tint)])
+                        .backdrop_texture(texture)
+                }
+                BarBackdrop::Material(texture) => surface.backdrop_texture(texture),
+            }
+            .paint(ui, inner);
             if F && self.bar.shadow {
                 blur_shadow::paint(ui, inner, radius, true);
             }

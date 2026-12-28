@@ -4,16 +4,18 @@
 
 use super::{Pages, icon_action, keyboard_back};
 use egui::{
-    Align, Align2, Color32, Context, Frame, Id, Layout, Margin, Modal, PointerButton, Rect, Sense,
-    TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, Context, Frame, Galley, Id, Layout, Margin, Modal, PointerButton, Rect,
+    Sense, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use miuix::{
     Colors, SearchClearButton, Symbol,
     geometry::fill_squircle,
-    typography::{TextStyle, TextStyles, paint_galley, platform_dp},
+    typography::{TextStyle, TextStyles, paint_galley, platform_dp, uses_platform_metrics},
 };
+use std::sync::Arc;
 
-const HEIGHT: f32 = 45.;
+const MIN_HEIGHT: f32 = 45.;
+const ICON_SLOT: f32 = 44.;
 const MARGIN: f32 = 12.;
 const BOTTOM: f32 = 6.;
 const COLLAPSED_TITLE: f32 = 56.;
@@ -30,11 +32,101 @@ struct Viewport {
 pub(super) struct SearchPager {
     viewport: Option<Viewport>,
     search_insets: Option<(f32, f32)>,
+    pub(super) result_bottom: f32,
     pub(super) layer: Option<(u64, egui::LayerId)>,
     pub(super) opaque: Option<Rect>,
+    launcher: Option<FieldLayout>,
     inline_top: Option<f32>,
     padding: f32,
     motion: Option<Motion>,
+}
+
+// SearchBarFake and InputField share a minimum height, not a fixed height.
+// Measure the weighted label slot once, before reserving the pinned bar.
+struct FieldLayout {
+    metrics: (f32, TextStyle, f32, bool),
+    font: egui::FontId,
+    height: f32,
+    leading: f32,
+    trailing: f32,
+    hint: Option<(TextStyle, Arc<Galley>)>,
+}
+
+impl FieldLayout {
+    fn metrics(ui: &Ui, main: TextStyle, width: f32) -> (f32, TextStyle, f32, bool) {
+        (
+            width,
+            main,
+            ui.pixels_per_point(),
+            uses_platform_metrics(ui),
+        )
+    }
+
+    fn measure(ui: &Ui, main: TextStyle, width: f32, clear: bool, hint: bool) -> Self {
+        let slot = platform_dp(ui, ICON_SLOT).min(if clear { width * 0.5 } else { width });
+        let trailing = if clear { slot } else { 0. };
+        let available = width - slot - trailing;
+        let style = main.medium();
+        let font = style.font_id(ui);
+        let mut height = platform_dp(ui, MIN_HEIGHT)
+            .max(style.line_height_for(ui))
+            .max(ui.fonts(|fonts| fonts.row_height(&font)));
+        let hint = (hint && available > 0.).then(|| {
+            let label = TextStyle {
+                font_size: 17.,
+                ..style
+            };
+            let ink = Colors::of(ui).on_surface_container_high;
+            let text = label.layout_galley(ui, TITLE, ink, available);
+            height = height.max(text.size().y);
+            (label, text)
+        });
+        Self {
+            metrics: Self::metrics(ui, main, width),
+            font,
+            height,
+            leading: slot,
+            trailing,
+            hint,
+        }
+    }
+
+    fn dp(&self, value: f32) -> f32 {
+        let (_, _, scale, native) = self.metrics;
+        if native {
+            (value * scale).round() / scale
+        } else {
+            value
+        }
+    }
+
+    fn collapsed_height(&self) -> f32 {
+        self.height + 2. * self.dp(BOTTOM)
+    }
+
+    fn text(&self, mut rect: Rect) -> Rect {
+        rect.min.x += self.leading;
+        rect.max.x = (rect.max.x - self.trailing).max(rect.min.x);
+        rect
+    }
+
+    // Preserve both glyphs when the cancel label leaves less than two
+    // 44dp slots. Their outer and inner padding shrink in the same 16:8 ratio.
+    fn icon(&self, rect: Rect, trailing: bool) -> Rect {
+        let slot = if trailing {
+            self.trailing
+        } else {
+            self.leading
+        };
+        let size = self.dp(20.).min(slot);
+        let inset = (slot - size) * (16. / 24.) + size * 0.5;
+        let center = if trailing {
+            rect.right_center() - vec2(inset, 0.)
+        } else {
+            rect.left_center() + vec2(inset, 0.)
+        };
+        Rect::from_center_size(center, Vec2::splat(size))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -114,19 +206,19 @@ impl SearchPager {
     }
 
     pub(super) fn grid_clearance(&self, glass: bool) -> f32 {
-        match self.viewport {
-            Some(v) if v.header > 0. => {
-                v.inset + 72. + if glass { 0. } else { HEIGHT + 2. * BOTTOM }
-            }
-            _ => 72.,
-        }
+        let Some(v) = self.viewport.filter(|v| v.header > 0.) else {
+            return 72.;
+        };
+        let launcher = self.launcher.as_ref().filter(|_| !glass);
+        v.inset + 72. + launcher.map_or(0., FieldLayout::collapsed_height)
     }
 }
 
 impl Pages {
     /// The top bar's minimum padding is independent of the host safe area.
-    pub(crate) fn icon_search_insets(&mut self, safe_top: f32, search_top: f32) {
+    pub(crate) fn icon_search_insets(&mut self, safe_top: f32, search_top: f32, bottom: f32) {
         self.search_pager.search_insets = Some((safe_top, search_top));
+        self.search_pager.result_bottom = bottom.max(0.);
     }
 
     pub(crate) fn icon_search_layer(&self, ctx: &Context) -> Option<egui::LayerId> {
@@ -152,7 +244,8 @@ impl Pages {
         let offset = scroll_y.clamp(0., travel);
         let fraction = if travel > 0. { offset / travel } else { 1. };
         let origin = v.bounds.min + vec2(0., v.header - offset);
-        let height = MARGIN * (1. - fraction) + HEIGHT + 2. * BOTTOM;
+        let launcher = self.search_pager.launcher.as_ref()?;
+        let height = launcher.dp(MARGIN * (1. - fraction)) + launcher.collapsed_height();
         Some(Rect::from_min_size(origin, vec2(v.bounds.width(), height)))
     }
 
@@ -164,11 +257,34 @@ impl Pages {
     }
 
     pub(super) fn reserve_icon_search_bar(&mut self, ui: &mut Ui) {
-        let height = MARGIN + HEIGHT + 2. * BOTTOM;
-        if let Some(v) = self.search_pager.viewport {
-            if v.header > 0. {
-                ui.add_space(height);
-            }
+        if self.search_pager.viewport.is_some_and(|v| v.header <= 0.) {
+            self.search_pager.launcher = None;
+            return;
+        }
+        let available = self
+            .search_pager
+            .viewport
+            .map_or_else(|| ui.available_width(), |v| v.bounds.width());
+        let margin = platform_dp(ui, MARGIN);
+        let width = (available - 2. * margin).max(0.);
+        let main = TextStyles::of(ui).main;
+        // The invisible launcher still reserves its grid space during search.
+        // Reuse only its dimensions and release the hidden label's galley.
+        let hidden = self.searching || self.search_pager.motion.is_some();
+        let cached = self
+            .search_pager
+            .launcher
+            .as_ref()
+            .filter(|layout| hidden && layout.metrics == FieldLayout::metrics(ui, main, width));
+        let collapsed = if let Some(layout) = cached {
+            layout.collapsed_height()
+        } else {
+            let layout = FieldLayout::measure(ui, main, width, false, true);
+            self.search_pager.launcher.insert(layout).collapsed_height()
+        };
+        let height = margin + collapsed;
+        if self.search_pager.viewport.is_some() {
+            ui.add_space(height);
         } else {
             // A standalone catalog has no host app bar.
             let (rect, _) =
@@ -180,12 +296,17 @@ impl Pages {
     fn search_launcher(&mut self, ui: &mut Ui, outer: Rect) {
         // The launcher is measured after the overlay. Crossing the compact
         // breakpoint can change its padding while the field is already open.
-        let padding = (outer.height() - HEIGHT - 2. * BOTTOM).clamp(0., MARGIN);
+        let Some(launcher) = self.search_pager.launcher.as_mut() else {
+            return;
+        };
+        let margin = launcher.dp(MARGIN).min(outer.width() * 0.5);
+        let padding = (outer.height() - launcher.collapsed_height()).clamp(0., launcher.dp(MARGIN));
         let changed = self.search_pager.padding != padding
             || self.search_pager.inline_top != Some(outer.top());
         self.search_pager.inline_top = Some(outer.top());
         self.search_pager.padding = padding;
         if self.searching || self.search_pager.motion.is_some() {
+            launcher.hint = None;
             if changed {
                 ui.ctx()
                     .request_discard("Reflow the open icon search from its new launcher");
@@ -196,13 +317,12 @@ impl Pages {
             return;
         }
         let rect = Rect::from_min_size(
-            outer.min + vec2(MARGIN, padding),
-            vec2((outer.width() - 2. * MARGIN).max(1.), HEIGHT),
+            outer.min + vec2(margin, padding),
+            vec2((outer.width() - 2. * margin).max(0.), launcher.height),
         );
         let colors = Colors::of(ui);
         ui.painter().rect_filled(outer, 0., colors.surface);
-        capsule(ui, rect, colors);
-        search_hint(ui, rect, colors, TextStyles::of(ui).main);
+        capsule(ui, rect, colors, launcher);
         // The collapsed input is decorative. Its parent is the only tab stop.
         let launch = icon_action(ui, outer, Id::new("icon.search.launch"), TITLE);
         if launch.clicked() && self.preview.is_none() {
@@ -287,34 +407,56 @@ impl Pages {
                         || ui.input(|i| i.pointer.button_pressed(PointerButton::Extra1)));
                 let main = TextStyles::of(ui).main;
                 let action = main.bold();
-                let cancel = action.layout_galley(ui, "Cancel", colors.primary, f32::INFINITY);
-                let text_width = action
-                    .single_line_width(ui, "Cancel")
-                    .unwrap_or(cancel.size().x);
-                let start_padding = platform_dp(ui, 4.);
-                let cancel_width = text_width + start_padding + platform_dp(ui, 16.);
-                let field_width =
-                    (bounds.width() - 2. * MARGIN - sample.cancel * cancel_width).max(1.);
-                let rect = Rect::from_min_size(
-                    pos2(bounds.left() + MARGIN, top),
-                    vec2(field_width, HEIGHT),
+                // SuperSearchBar measures Cancel first and gives the rest to
+                // the padded input. Neither child gets an unbounded width.
+                let start_padding = platform_dp(ui, 4.).min(bounds.width());
+                let end_padding = platform_dp(ui, 16.).min(bounds.width() - start_padding);
+                let available = (bounds.width() - start_padding - end_padding).max(0.);
+                let cancel = action.layout_galley(ui, "Cancel", colors.primary, available);
+                let text_width = if cancel.rows.len() == 1 {
+                    action
+                        .single_line_width(ui, "Cancel")
+                        .unwrap_or(cancel.size().x)
+                } else {
+                    cancel.size().x
+                }
+                .min(available);
+                let cancel_width = text_width + start_padding + end_padding;
+                let remaining = (bounds.width() - sample.cancel * cancel_width).max(0.);
+                let margin = platform_dp(ui, MARGIN).min(remaining * 0.5);
+                let field_width = remaining - 2. * margin;
+                let mut query = std::mem::take(&mut self.query);
+                let visibility = ctx.animate_bool_with_time(
+                    edit_id.with("clear"),
+                    !query.is_empty(),
+                    if animate { 0.15 } else { 0. },
                 );
-                let bottom = rect.bottom() + BOTTOM;
+                let mut field = FieldLayout::measure(
+                    ui,
+                    main,
+                    field_width,
+                    !query.is_empty() || visibility > 0.,
+                    !self.searching && query.is_empty(),
+                );
+                let row_height = field.height.max(cancel.size().y);
+                let top = bounds.top() + field.dp(top - bounds.top());
+                let rect = Rect::from_min_size(
+                    pos2(
+                        bounds.left() + margin,
+                        top + (row_height - field.height) * 0.5,
+                    ),
+                    vec2(field_width, field.height),
+                );
+                let bottom = top + row_height + field.dp(BOTTOM);
                 let band = Rect::from_min_max(
                     pos2(bounds.left(), top - padding),
                     pos2(bounds.right(), bottom),
                 );
                 ui.painter().rect_filled(band, 0., colors.surface);
-                capsule(ui, rect, colors);
+                capsule(ui, rect, colors, &mut field);
                 if motion.focus_pending && !ui.is_sizing_pass() && topmost {
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     motion.focus_pending = false;
-                }
-                let mut query = std::mem::take(&mut self.query);
-                // InputField draws its label outside the fading editable
-                // value. Restore it as soon as an empty search collapses.
-                if !self.searching && query.is_empty() {
-                    search_hint(ui, rect, colors, main);
                 }
                 let text_alpha = if self.searching {
                     1.
@@ -322,7 +464,9 @@ impl Pages {
                     // InputField waits 100ms before fading an uncleared value.
                     1. - ease(((now - motion.start) as f32 - 0.1) / 0.2, 0.4)
                 };
-                editor(ui, rect, edit_id, &mut query, colors, main, text_alpha);
+                editor(
+                    ui, rect, edit_id, &mut query, &field, visibility, text_alpha,
+                );
                 let button = Rect::from_center_size(
                     pos2(
                         bounds.right()
@@ -333,12 +477,13 @@ impl Pages {
                     ),
                     vec2(text_width, cancel.size().y),
                 );
-                if ui.is_rect_visible(button) {
+                if button.is_positive() && ui.is_rect_visible(button) {
                     let origin = button.min + action.galley_offset(ui, &cancel);
                     paint_galley(ui.painter(), origin, cancel, colors.primary);
                 }
-                let cancel =
-                    ready && icon_action(ui, button, id.with("cancel"), "Cancel").clicked();
+                let cancel = ready
+                    && button.is_positive()
+                    && icon_action(ui, button, id.with("cancel"), "Cancel").clicked();
                 if ready || results_alpha > 0. {
                     let area = Rect::from_min_max(
                         pos2(bounds.left(), bottom.min(bounds.bottom())),
@@ -370,25 +515,10 @@ impl Pages {
     }
 }
 
-fn search_hint(ui: &Ui, rect: Rect, colors: Colors, main: TextStyle) {
-    let mut slot = rect;
-    slot.min.x += platform_dp(ui, 44.);
-    if !slot.is_positive() || !ui.is_rect_visible(slot) {
+fn capsule(ui: &Ui, rect: Rect, colors: Colors, layout: &mut FieldLayout) {
+    if !rect.is_positive() || !ui.is_rect_visible(rect) {
         return;
     }
-    let style = TextStyle {
-        font_size: 17.,
-        ..main
-    }
-    .medium();
-    let ink = colors.on_surface_container_high;
-    let text = style.layout_galley(ui, TITLE, ink, slot.width());
-    let origin =
-        slot.left_center() - vec2(0., text.size().y * 0.5) + style.galley_offset(ui, &text);
-    paint_galley(&ui.painter_at(slot), origin, text, ink);
-}
-
-fn capsule(ui: &Ui, rect: Rect, colors: Colors) {
     let painter = ui.painter_at(rect);
     fill_squircle(
         &painter,
@@ -396,11 +526,15 @@ fn capsule(ui: &Ui, rect: Rect, colors: Colors) {
         rect.height() * 0.5,
         colors.surface_container_high,
     );
-    Symbol::Search.paint(
-        &painter,
-        Rect::from_center_size(rect.left_center() + vec2(26., 0.), Vec2::splat(20.)),
-        colors.on_surface_container_high,
-    );
+    let ink = colors.on_surface_container_high;
+    Symbol::Search.paint(&painter, layout.icon(rect, false), ink);
+    // Restore the label independently of the editable value's exit fade.
+    if let Some((style, text)) = layout.hint.take() {
+        let slot = layout.text(rect);
+        let origin =
+            slot.left_center() - vec2(0., text.size().y * 0.5) + style.galley_offset(ui, &text);
+        paint_galley(&ui.painter_at(slot), origin, text, ink);
+    }
 }
 
 fn editor(
@@ -408,68 +542,66 @@ fn editor(
     rect: Rect,
     id: Id,
     query: &mut String,
-    colors: Colors,
-    main: TextStyle,
+    layout: &FieldLayout,
+    visibility: f32,
     alpha: f32,
 ) {
-    let show_clear = |text: &str| !text.is_empty() && rect.width() >= 96.;
-    let clear = show_clear(query);
-    let visibility = ui.ctx().animate_bool_with_time(
-        id.with("clear"),
-        clear,
-        if ui.style().animation_time > 0. {
-            0.15
-        } else {
-            0.
-        },
+    let colors = Colors::of(ui);
+    let was_empty = query.is_empty();
+    let pad = ui.interact(
+        rect,
+        id.with("pad"),
+        Sense::click() - Sense::focusable_noninteractive(),
     );
-    let mut area = rect;
-    if clear || visibility > 0. {
-        area.max.x -= 44.;
-    }
     let mut edit = ui.new_child(
         UiBuilder::new()
             .id_salt(id)
-            .max_rect(area)
+            .max_rect(rect)
             .layout(Layout::top_down(Align::Min)),
     );
-    edit.shrink_clip_rect(area);
+    // TextEdit enforces a minimum line width. Keep its paint and hit target
+    // inside the flexible slot even when the two icons consume all the space.
+    edit.shrink_clip_rect(layout.text(rect).expand(1.).intersect(rect));
     edit.multiply_opacity(alpha);
     edit.visuals_mut().text_cursor.stroke.color = colors.primary;
     let response = edit.add(
         TextEdit::singleline(query)
             .id(id)
-            .font(main.medium().font_id(&edit))
+            .font(layout.font.clone())
             .interactive(ui.is_enabled())
             .return_key(None)
             .text_color(colors.on_surface)
             .frame(false)
             .vertical_align(Align::Center)
             .desired_width(f32::INFINITY)
-            .min_size(vec2(0., HEIGHT))
+            .min_size(vec2(0., rect.height()))
             .margin(Margin {
-                left: 44,
-                right: if clear { 0 } else { 16 },
+                left: layout.leading.round() as i8,
+                right: layout.trailing.round() as i8,
                 top: 0,
                 bottom: 0,
             }),
     );
+    if pad.clicked() {
+        response.request_focus();
+    }
     // Filtering and editor painting already see the live text in this pass.
     // Only a clear-button visibility change needs another layout pass.
-    if response.changed() && clear != show_clear(query) {
+    if response.changed() && was_empty != query.is_empty() {
         ui.ctx().request_repaint();
     }
-    if visibility > 0. {
+    if visibility > 0. && layout.trailing > 0. {
+        let icon = layout.icon(rect, true);
         let target = Rect::from_center_size(
-            rect.right_center() - vec2(26., 0.),
-            Vec2::splat(44. * visibility),
+            icon.center(),
+            vec2(icon.width(), layout.dp(ICON_SLOT).min(rect.height())) * visibility,
         );
         let mut clear_ui = ui.new_child(
             UiBuilder::new()
                 .id_salt(id.with("clear-button"))
                 .max_rect(target),
         );
-        if !clear {
+        if query.is_empty() {
             clear_ui.disable();
         }
         clear_ui.set_opacity(ui.opacity() * visibility * alpha);
@@ -492,6 +624,116 @@ fn editor(
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, Popup, RawInput};
+
+    fn desktop_context() -> Context {
+        let ctx = Context::default();
+        // Desktop metrics also require the regular Miuix family. Register the
+        // bundled egui stack so this test never depends on an installed MiSans.
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(miuix::typography::FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        miuix::typography::set_platform_metrics(&ctx, true);
+        ctx
+    }
+
+    fn scaled_input(width: f32, events: Vec<Event>) -> RawInput {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.))),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.75);
+        input
+    }
+
+    #[test]
+    fn narrow_input_keeps_clear_separate_from_cancel_and_restores_focus() {
+        let ctx = desktop_context();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        pages.query.push_str("Search");
+        let frame = |pages: &mut Pages, width, events| {
+            let _ = ctx.run(scaled_input(width, events), |ctx| {
+                pages.show_icon_search(ctx);
+            });
+        };
+        let pager = Id::new("icon.search.pager");
+        let editor = pager.with("query");
+        frame(&mut pages, 380., vec![]);
+        frame(&mut pages, 380., vec![]);
+        let cancel_width = ctx
+            .read_response(pager.with("cancel"))
+            .unwrap()
+            .rect
+            .width();
+        let width = 92. + 2. * MARGIN + 4. + cancel_width + 16.;
+        frame(&mut pages, width, vec![]);
+        let field = ctx.read_response(editor.with("pad")).unwrap().rect;
+        assert!((field.width() - 92.).abs() < 0.01);
+        assert!(field.right() < ctx.read_response(pager.with("cancel")).unwrap().rect.left());
+        let pos = field.right_center() - vec2(26., 0.);
+        frame(&mut pages, width, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                &mut pages,
+                width,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(pages.query.is_empty() && pages.searching);
+        assert!(ctx.memory(|m| m.has_focus(editor)));
+    }
+
+    #[test]
+    fn pinned_slot_remeasures_the_hidden_launcher_for_larger_text() {
+        let ctx = desktop_context();
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        let mut draw = |main| {
+            TextStyles {
+                main,
+                ..Default::default()
+            }
+            .apply(&ctx);
+            let _ = ctx.run(scaled_input(380., vec![]), |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert_eq!(ui.pixels_per_point(), 1.75);
+                        assert!(uses_platform_metrics(ui));
+                        pages.icon_viewport(ui.max_rect(), 16., 108.);
+                        pages.reserve_icon_search_bar(ui);
+                        pages.icon_search_bar(ui, 100.);
+                    });
+            });
+            let slot = pages.icon_search_rect(100.).unwrap();
+            assert!(
+                (pages.search_pager.grid_clearance(false) - 16. - 72. - slot.height()).abs()
+                    < 0.001
+            );
+            slot.height()
+        };
+        let normal = draw(TextStyles::default().main);
+        assert_eq!((normal * 1.75).round(), 79. + 2. * 11.);
+        let large = draw(TextStyle::new(48.).line_height(1.5));
+        assert!(large >= 72. + 2. * BOTTOM);
+        assert_eq!(draw(TextStyles::default().main), normal);
+    }
 
     fn escape(pressed: bool) -> Event {
         Event::Key {

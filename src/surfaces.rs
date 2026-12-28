@@ -259,12 +259,63 @@ pub(crate) use badge::BadgeStyle;
 
 pub(crate) type PreferenceAction<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 
+/// Enabled and disabled ink for one BasicComponent label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasicComponentColors {
+    pub color: Color32,
+    pub disabled_color: Color32,
+}
+
+impl BasicComponentColors {
+    pub const fn new(color: Color32, disabled_color: Color32) -> Self {
+        Self {
+            color,
+            disabled_color,
+        }
+    }
+
+    /// Resolve the title roles in the current theme.
+    pub fn title(ui: &Ui) -> Self {
+        Self::defaults(ui).0
+    }
+
+    /// Resolve the summary roles in the current theme.
+    pub fn summary(ui: &Ui) -> Self {
+        Self::defaults(ui).1
+    }
+
+    pub(crate) fn defaults(ui: &Ui) -> (Self, Self) {
+        let (title, summary, disabled) = if let Some(c) = Colors::installed(ui) {
+            (
+                c.on_background,
+                c.on_surface_variant_summary,
+                c.disabled_on_secondary_variant,
+            )
+        } else {
+            let p = Palette::of(ui);
+            (p.on_surface, p.foreground_variant, p.disabled_text)
+        };
+        (Self::new(title, disabled), Self::new(summary, disabled))
+    }
+
+    pub const fn resolve(self, enabled: bool) -> Color32 {
+        if enabled {
+            self.color
+        } else {
+            self.disabled_color
+        }
+    }
+}
+
 /// A settings row with optional leading, trailing and bottom content.
 pub struct Preference<'a> {
     pub(crate) title: &'a str,
     pub(crate) margin: Margin,
-    above_track: bool,
+    above_track: Option<measured::TrackLayout>,
     summary: Option<&'a str>,
+    title_color: Option<BasicComponentColors>,
+    summary_color: Option<BasicComponentColors>,
+    content: Option<PreferenceAction<'a>>,
     clickable: bool,
     held: bool,
     pub(crate) accent: bool,
@@ -277,8 +328,11 @@ impl<'a> Preference<'a> {
         Self {
             title,
             margin: Margin::same(16),
-            above_track: false,
+            above_track: None,
             summary: None,
+            title_color: None,
+            summary_color: None,
+            content: None,
             clickable: false,
             held: false,
             accent: false,
@@ -290,6 +344,44 @@ impl<'a> Preference<'a> {
     pub fn summary(mut self, summary: &'a str) -> Self {
         self.summary = Some(summary);
         self
+    }
+
+    /// Replace the title and summary with a column between the action slots.
+    /// The title passed to [`Self::new`] still names the row for accessibility.
+    pub fn content(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.content = Some(Box::new(content));
+        self
+    }
+
+    /// Override only the built-in title's enabled and disabled colors.
+    pub fn title_color(mut self, colors: BasicComponentColors) -> Self {
+        self.title_color = Some(colors);
+        self
+    }
+
+    /// Override only the built-in summary's enabled and disabled colors.
+    pub fn summary_color(mut self, colors: BasicComponentColors) -> Self {
+        self.summary_color = Some(colors);
+        self
+    }
+
+    fn label_colors(&self, ui: &Ui) -> (Color32, Color32) {
+        let enabled = crate::nav::paint_enabled(ui);
+        if let (Some(title), Some(summary)) = (self.title_color, self.summary_color) {
+            return (title.resolve(enabled), summary.resolve(enabled));
+        }
+        if self.accent && enabled {
+            let accent = Palette::of(ui).primary;
+            return (
+                self.title_color.map_or(accent, |c| c.color),
+                self.summary_color.map_or(accent, |c| c.color),
+            );
+        }
+        let (title, summary) = BasicComponentColors::defaults(ui);
+        (
+            self.title_color.unwrap_or(title).resolve(enabled),
+            self.summary_color.unwrap_or(summary).resolve(enabled),
+        )
     }
 
     /// Content padding in logical points. Negative insets are treated as zero.
@@ -305,9 +397,12 @@ impl<'a> Preference<'a> {
 
     /// A slider is the bottom action of this component. Its own frame
     /// applies the final bottom inset after the track.
-    pub(crate) fn above_track(mut self) -> Self {
+    pub(crate) fn above_track(mut self, height: f32, has_title: bool) -> Self {
+        self.above_track = Some(measured::TrackLayout {
+            remaining_height: height + f32::from(self.margin.bottom),
+            has_title,
+        });
         self.margin.bottom = if self.bottom.is_some() { 0 } else { 8 };
-        self.above_track = true;
         self
     }
 
@@ -360,38 +455,16 @@ impl<'a> Preference<'a> {
         } else {
             Sense::hover()
         };
-        let (title_color, summary_color) = match Colors::installed(ui) {
-            _ if self.accent && crate::nav::paint_enabled(ui) => {
-                let accent = Palette::of(ui).primary;
-                (accent, accent)
-            }
-            Some(c) if crate::nav::paint_enabled(ui) => {
-                (c.on_background, c.on_surface_variant_summary)
-            }
-            Some(c) => (
-                c.disabled_on_secondary_variant,
-                c.disabled_on_secondary_variant,
-            ),
-            None => {
-                let p = Palette::of(ui);
-                if crate::nav::paint_enabled(ui) {
-                    (p.on_surface, p.foreground_variant)
-                } else {
-                    (p.disabled_text, p.disabled_text)
-                }
-            }
-        };
-        let bg = ui.painter().add(Shape::Noop);
+        let bg = (self.clickable || self.held).then(|| ui.painter().add(Shape::Noop));
         let rtl = crate::controls::reading_rtl(ui);
         let builder = UiBuilder::new()
             .sense(sense)
             .layout(Layout::top_down(Align::Min));
-        let mut result = ui.scope_builder(builder, |ui| {
-            self.measured_slots(ui, start, trailing, (title_color, summary_color), rtl)
-        });
+        let mut result =
+            ui.scope_builder(builder, |ui| self.measured_slots(ui, start, trailing, rtl));
         crate::controls::cancel_press(ui, &mut result.response);
         let response = &result.response;
-        if self.clickable || self.held {
+        if let Some(bg) = bg {
             let tint = feedback_with_hold(ui, response, self.held);
             if tint.a() > 0 {
                 ui.painter()

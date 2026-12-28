@@ -10,6 +10,70 @@ fn field(ui: &mut Ui, id: Id, text: &mut String, glass: bool) -> Response {
     }
 }
 
+#[test]
+fn typing_and_selection_are_consumed_before_an_on_change_focus_transfer() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let (a, b) = (Id::new("sender"), Id::new("receiver"));
+        let mut first = "替换".to_owned();
+        let mut second = "保留".to_owned();
+        frame(&ctx, vec![], |ui| field(ui, a, &mut first, glass))
+            .0
+            .request_focus();
+        let mut events = key(Key::A, Modifiers::COMMAND);
+        events.extend(key(Key::N, Modifiers::NONE));
+        events.push(Event::Text("您".into()));
+        events.push(Event::Paste("好\n呀".into()));
+        events.extend(key(Key::F2, Modifiers::NONE));
+        let (next, _) = frame(&ctx, events, |ui| {
+            if field(ui, a, &mut first, glass).changed() {
+                ui.memory_mut(|m| m.request_focus(b));
+            }
+            field(ui, b, &mut second, !glass)
+        });
+        assert_eq!(first, "您好 呀");
+        assert_eq!(second, "保留");
+        assert!(next.has_focus() && !next.changed());
+        assert!(ctx.input(|i| i.key_pressed(Key::F2)));
+        frame(&ctx, vec![Event::Text("！".into())], |ui| {
+            field(ui, b, &mut second, !glass)
+        });
+        assert_eq!(second, "保留！");
+    }
+}
+
+#[test]
+fn a_vetoed_paste_and_select_all_do_not_follow_the_keyboard_action() {
+    let ctx = Context::default();
+    let (a, b) = (Id::new("first"), Id::new("second"));
+    let mut first = "旧".to_owned();
+    let mut second = "新".to_owned();
+    frame(&ctx, vec![], |ui| field(ui, a, &mut first, false))
+        .0
+        .request_focus();
+    let mut events = key(Key::A, Modifiers::COMMAND);
+    events.push(Event::Paste("过长".into()));
+    events.extend(enter());
+    let (next, _) = frame(&ctx, events, |ui| {
+        let result = ui.add(
+            TextField::new(&mut first)
+                .id(a)
+                .single_line(true)
+                .max_length_reject(1)
+                .on_keyboard_action(|| ctx.memory_mut(|m| m.request_focus(b))),
+        );
+        assert!(!result.changed());
+        field(ui, b, &mut second, false)
+    });
+    assert!(next.has_focus() && !next.changed());
+    assert_eq!(first, "旧");
+    assert_eq!(second, "新");
+    frame(&ctx, vec![Event::Text("字".into())], |ui| {
+        field(ui, b, &mut second, false)
+    });
+    assert_eq!(second, "新字");
+}
+
 fn mark() -> Vec<Event> {
     vec![
         Event::Ime(ImeEvent::Enabled),

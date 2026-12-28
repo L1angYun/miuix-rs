@@ -59,19 +59,23 @@ impl NavTransitionSource {
                 source.min.to_vec2() - self.bounds.full.min.to_vec2() * factor,
                 factor,
             );
-        let outline: Vec<_> = self
-            .shape
-            .outline(self.bounds.full, squircle)
-            .into_iter()
-            .map(|p| transform * p)
-            .collect();
+        let visible = painter.clip_rect().intersect(frame.bounds);
+        if !visible.is_positive() {
+            return;
+        }
+        let mut outline = self.shape.outline(self.bounds.full, squircle);
+        for point in &mut outline {
+            *point = transform * *point;
+        }
         let start = painter.add(Shape::Noop);
         for command in self.recording.iter() {
+            let clip = visible.intersect(transform * command.clip_rect);
+            if !clip.is_positive() {
+                continue;
+            }
             let mut shape = command.shape.clone();
             shape.transform(transform);
-            painter
-                .with_clip_rect(transform * command.clip_rect)
-                .add(shape);
+            painter.with_clip_rect(clip).add(shape);
         }
         filter(painter, start, &outline, 1.);
     }
@@ -114,6 +118,7 @@ impl NavExpansion<'_> {
         let mut page = NavLayer {
             scrim: 0.,
             translation: 0.,
+            translation_y: 0.,
             opacity: 1.,
             ..*layer
         };
@@ -137,8 +142,13 @@ impl NavExpansion<'_> {
         // Avoid leaving full-window hit targets on a scaled partial page.
         page.interactive = false;
         let body = painter.add(Shape::Noop);
-        let result = page.show(ui, viewport, color, content);
-        nav_transform_group(&painter, body, frame.page_transform());
+        let transform = frame.page_transform();
+        // Transform the ancestor's clip back into page coordinates before
+        // culling widgets. Applying the window clip twice loses content
+        // moving into view inside a partially visible nested display.
+        let clip = transform.inverse() * painter.clip_rect().intersect(frame.bounds);
+        let result = page.show_clipped(ui, viewport, color, painter.layer_id(), clip, content);
+        nav_transform_group(&painter, body, transform);
         if frame.page_alpha < 1. {
             (self.filter)(
                 &painter,
@@ -163,6 +173,9 @@ impl NavExpansion<'_> {
 
 /// Transform the commands and the associated clips as one unit.
 pub fn nav_transform_group(painter: &Painter, start: ShapeIdx, transform: TSTransform) {
+    if transform == TSTransform::IDENTITY {
+        return;
+    }
     painter.ctx().graphics_mut(|g| {
         let list = g.entry(painter.layer_id());
         list.transform_range(start, list.next_idx(), transform);

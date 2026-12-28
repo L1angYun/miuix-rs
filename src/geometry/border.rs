@@ -1,0 +1,381 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Adapted from the Apache-2.0 SquircleBorder.kt and SquircleInnerStroke.skiko.kt.
+
+use super::{DEFAULT_EXTENSION, squircle_points_with_extension};
+use egui::{
+    Color32, Mesh, Painter, Pos2, Rect, Shape,
+    cache::ComputerMut,
+    epaint::{ColorMode, PathStroke},
+    pos2,
+};
+use std::{collections::VecDeque, hash::Hash, sync::Arc};
+
+/// Paint a border inside a Miuix continuous corner. Dimensions are in points.
+///
+/// The stroke can be a `(width, color)` pair, an [`egui::Stroke`], or a
+/// [`PathStroke::new_uv`] brush. Placement is always inside. A nonpositive
+/// width hides the border, including at the end of a width animation.
+///
+/// ```
+/// # fn example(painter: &egui::Painter, rect: egui::Rect) {
+/// miuix::geometry::squircle_border(painter, rect, 16., (1.5, egui::Color32::WHITE));
+/// # }
+/// ```
+pub fn squircle_border(painter: &Painter, rect: Rect, radius: f32, stroke: impl Into<PathStroke>) {
+    squircle_border_with_extension(painter, rect, radius, DEFAULT_EXTENSION, stroke);
+}
+
+/// Like [`squircle_border`], with a corner span from 1 (circular) to 2.
+///
+/// The brush receives the original rectangle and vertex positions in painter
+/// coordinates. It is sampled on each paint, so it can reflect live state.
+/// Widths at least as large as the shorter side are ignored, as in Miuix.
+pub fn squircle_border_with_extension(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    extension: f32,
+    stroke: impl Into<PathStroke>,
+) {
+    if !painter.is_visible()
+        || !rect.is_finite()
+        || !rect.size().is_finite()
+        || !rect.intersect(painter.clip_rect()).is_positive()
+    {
+        return;
+    }
+    let PathStroke { width, color, .. } = stroke.into();
+    let side = rect.size().min_elem();
+    if !(width > 0. && width < side) {
+        return;
+    }
+    let ink = match &color {
+        ColorMode::Solid(c) if c.a() == 0 => return,
+        ColorMode::Solid(c) => *c,
+        ColorMode::UV(_) => Color32::WHITE,
+    };
+    let extension = if extension.is_nan() {
+        DEFAULT_EXTENSION
+    } else {
+        extension.clamp(1., 2.)
+    };
+    // SquirclePath.kt caps infinite radii before converting to pixels. For
+    // a circular stroke the centre path becomes square at radius <= width/2.
+    let radius = if radius > 0. {
+        radius.min(1_048_576.).min(0.5 * side)
+    } else {
+        0.
+    };
+    let radius = if extension == 1. && radius <= width * 0.5 {
+        0.
+    } else {
+        radius
+    };
+    let feather = painter.ctx().tessellation_options(|options| {
+        if options.feathering {
+            options.feathering_size_in_pixels
+        } else {
+            0.
+        }
+    }) / painter.pixels_per_point();
+    let key = Key {
+        rect,
+        radius,
+        extension,
+        width,
+        feather,
+        ink,
+    };
+    let mut mesh = crate::presented::get::<_, Builder, _>(painter.ctx(), key);
+    if mesh.indices.is_empty() {
+        return;
+    }
+    // Never store user callbacks in the cache or invoke them under the
+    // context lock. Solid borders reuse the same allocation across frames.
+    if let ColorMode::UV(brush) = color {
+        for vertex in &mut Arc::make_mut(&mut mesh).vertices {
+            let coverage = vertex.color.a();
+            if coverage != 0 {
+                vertex.color = brush(rect, vertex.pos).gamma_multiply_u8(coverage);
+            }
+        }
+    }
+    painter.add(Shape::Mesh(mesh));
+}
+
+#[derive(Clone, Copy)]
+struct Key {
+    rect: Rect,
+    radius: f32,
+    extension: f32,
+    width: f32,
+    feather: f32,
+    ink: Color32,
+}
+
+impl Hash for Key {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.ink.hash(state);
+        [
+            self.rect.min.x,
+            self.rect.min.y,
+            self.rect.max.x,
+            self.rect.max.y,
+            self.radius,
+            self.extension,
+            self.width,
+            self.feather,
+        ]
+        .map(f32::to_bits)
+        .hash(state);
+    }
+}
+
+// The frame cache already reuses finished meshes at rest. Keep just the
+// most recent local contour and inset positions for scrolling, tint and
+// width animations. They expire with the frame cache when no border is used.
+#[derive(Default)]
+struct Builder {
+    last: Option<Key>,
+    faces: Vec<Face>,
+    active: VecDeque<usize>,
+    offsets: Vec<Pos2>,
+    solid: std::ops::Range<usize>,
+    opacity: f32,
+    fill: bool,
+}
+
+impl ComputerMut<Key, Arc<Mesh>> for Builder {
+    fn compute(&mut self, key: Key) -> Arc<Mesh> {
+        let same_outline = self.last.is_some_and(|old| {
+            old.rect.size() == key.rect.size()
+                && old.radius == key.radius
+                && old.extension == key.extension
+        });
+        if !same_outline {
+            let points = squircle_points_with_extension(
+                Rect::from_center_size(Pos2::ZERO, key.rect.size()),
+                key.radius,
+                key.extension,
+            );
+            self.faces.clear();
+            self.faces.extend(
+                points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(&a, &b)| Face::new(a, b)),
+            );
+        }
+        if !same_outline
+            || self
+                .last
+                .is_none_or(|old| old.width != key.width || old.feather != key.feather)
+        {
+            if self.prepare(key).is_none() {
+                self.last = None;
+                return Arc::default();
+            }
+            self.last = Some(key);
+        }
+        Arc::new(self.paint(key))
+    }
+}
+
+// Each face of the convex contour bounds a half-plane n·p <= distance.
+// Insetting the stroke subtracts the same width from every distance. Work
+// near the origin in f64 so nearly parallel tangents meet reliably.
+#[derive(Clone, Copy)]
+struct Face {
+    x: f64,
+    y: f64,
+    distance: f64,
+}
+
+impl Face {
+    fn new(a: Pos2, b: Pos2) -> Self {
+        let x = f64::from(b.y) - f64::from(a.y);
+        let y = f64::from(a.x) - f64::from(b.x);
+        let length = (x * x + y * y).sqrt();
+        let (x, y) = (x / length, y / length);
+        Self {
+            x,
+            y,
+            distance: x * f64::from(a.x) + y * f64::from(a.y),
+        }
+    }
+
+    fn cross(self, other: Self) -> f64 {
+        self.x * other.y - self.y * other.x
+    }
+
+    fn intersection(self, other: Self, depth: f64) -> Option<Pos2> {
+        let det = self.cross(other);
+        if det <= 0. {
+            return None;
+        }
+        let a = self.distance - depth;
+        let b = other.distance - depth;
+        let p = pos2(
+            ((a * other.y - b * self.y) / det) as f32,
+            ((b * self.x - a * other.x) / det) as f32,
+        );
+        p.is_finite().then_some(p)
+    }
+}
+
+// The inside of a double-width stroke is the outer shape minus its
+// erosion. A simple miter at each vertex folds over when the stroke is wider
+// than a local corner. Drop a face once its neighbours meet inside it.
+// The faces are already in angular order, so each enters/leaves once.
+fn inset(faces: &[Face], depth: f64, active: &mut VecDeque<usize>) {
+    let redundant = |i: usize, j: usize, k: usize| {
+        let (a, b, c) = (faces[i], faces[j], faces[k]);
+        a.cross(b) * (c.distance - depth)
+            + b.cross(c) * (a.distance - depth)
+            + c.cross(a) * (b.distance - depth)
+            <= 0.
+    };
+    active.clear();
+    for i in 0..faces.len() {
+        while active.len() >= 2 {
+            let n = active.len();
+            if !redundant(active[n - 2], active[n - 1], i) {
+                break;
+            }
+            active.pop_back();
+        }
+        active.push_back(i);
+    }
+    while active.len() >= 3 {
+        let n = active.len();
+        if redundant(active[n - 1], active[0], active[1]) {
+            active.pop_front();
+        } else if redundant(active[n - 2], active[n - 1], active[0]) {
+            active.pop_back();
+        } else {
+            break;
+        }
+    }
+}
+
+impl Builder {
+    fn prepare(&mut self, key: Key) -> Option<()> {
+        let n = self.faces.len();
+        if n < 3 {
+            return None;
+        }
+        let faces = &self.faces;
+        let limit = faces.iter().map(|f| f.distance).reduce(f64::min)?;
+        if limit <= 0. {
+            return None;
+        }
+        let active = &mut self.active;
+        let offsets = &mut self.offsets;
+        offsets.clear();
+        let width = f64::from(key.width);
+        let feather = f64::from(key.feather).min(limit);
+        let fill = width >= limit;
+        let rings = 1
+            + usize::from(!fill && width > feather)
+            + usize::from(feather > 0.)
+            + usize::from(!fill && feather > 0.);
+        offsets.reserve_exact(n * rings);
+        let mut ring = |depth: f64| {
+            let depth = depth.min(limit.next_down());
+            if depth <= 0. {
+                // Expanding a strictly convex contour cannot collapse a face.
+                active.clear();
+                active.extend(0..n);
+            } else {
+                inset(faces, depth, active);
+            }
+            let count = active.len();
+            if count < 3 {
+                return None;
+            }
+            let join = |i: usize| {
+                faces[active[(i + count - 1) % count]].intersection(faces[active[i]], depth)
+            };
+            let mut k = 0;
+            let mut p = join(k)?;
+            let base = offsets.len();
+            for i in 0..n {
+                // A collapsed face's two vertices meet at a single join.
+                offsets.push(p);
+                if i == active[k] && i + 1 < n {
+                    k = (k + 1) % count;
+                    p = join(k)?;
+                }
+            }
+            Some(base)
+        };
+        let half = feather.min(width) * 0.5;
+        self.opacity = if width < feather {
+            (width / feather) as f32
+        } else {
+            1.
+        };
+        if feather > 0. {
+            ring(half - feather)?;
+        }
+        let start = ring(half)?;
+        let end = if !fill && width > feather {
+            ring(width - half)?
+        } else {
+            start
+        };
+        self.solid = start..end + n;
+        self.fill = fill;
+        if !fill && feather > 0. {
+            ring(width - half + feather)?;
+        }
+        Some(())
+    }
+
+    fn paint(&self, key: Key) -> Mesh {
+        let center = key.rect.min + key.rect.size() * 0.5;
+        let ink = if self.opacity < 1. {
+            key.ink.gamma_multiply(self.opacity)
+        } else {
+            key.ink
+        };
+        let mut mesh = Mesh::default();
+        let n = self.faces.len();
+        mesh.reserve_vertices(self.offsets.len());
+        mesh.reserve_triangles(2 * (self.offsets.len() - n) + n * usize::from(self.fill));
+        for (i, p) in self.offsets.iter().enumerate() {
+            // Always place from local coordinates, never by moving the prior frame.
+            let color = if self.solid.contains(&i) {
+                ink
+            } else {
+                Color32::TRANSPARENT
+            };
+            mesh.colored_vertex(center + p.to_vec2(), color);
+        }
+        for base in (n..self.offsets.len()).step_by(n) {
+            for i in 0..n {
+                let a = base + i;
+                let b = base + if i + 1 == n { 0 } else { i + 1 };
+                // Wide strokes collapse whole runs of short corner segments.
+                if self.offsets[a - n] != self.offsets[b - n] {
+                    mesh.add_triangle((a - n) as u32, (b - n) as u32, b as u32);
+                }
+                if self.offsets[a] != self.offsets[b] {
+                    mesh.add_triangle((a - n) as u32, b as u32, a as u32);
+                }
+            }
+        }
+        if self.fill {
+            let start = self.solid.start as u32;
+            for i in 2..n as u32 {
+                mesh.add_triangle(start, start + i - 1, start + i);
+            }
+        }
+        mesh
+    }
+}
+
+#[cfg(test)]
+mod tests;

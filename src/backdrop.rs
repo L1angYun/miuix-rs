@@ -6,8 +6,8 @@
 //! The source and consumer may be on different layers of the same viewport. Place
 //! consumers after the recording. They can use the software renderer below, or
 //! give a host renderer the commands and effect parameters via [LayerBackdrop::sample].
-//! The software renderer filters a padded crop and uploads a screen-sized
-//! texture. For large animated surfaces, a native renderer can consume
+//! The software renderer can return a tightly clipped [BackdropRegion] or
+//! upload a screen-sized texture. For large animated surfaces, a native renderer can consume
 //! [BackdropSample::primitives] directly and reuse its own render targets.
 //!
 //! ```
@@ -34,12 +34,14 @@ mod blend;
 mod colors;
 mod effects;
 mod level;
+mod pipeline;
 mod software;
 #[cfg(test)]
 mod tests;
 
 pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};
+pub use pipeline::{BackdropPipeline, BackdropRegion};
 
 use egui::{
     Color32, Context, Id, LayerId, Rect, Shape, Ui, ViewportId, emath::TSTransform,
@@ -134,6 +136,12 @@ impl LayerBackdrop {
             background: None,
             recording: Arc::default(),
         }
+    }
+
+    /// Stable source identity retained across recordings. This is the same
+    /// key exposed as [BackdropSample::source_id], independent of the pass.
+    pub fn id(&self) -> Id {
+        self.id
     }
 
     /// Fill the layer before drawing its content. With a custom underlay the

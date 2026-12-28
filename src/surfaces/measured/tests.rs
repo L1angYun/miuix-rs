@@ -78,6 +78,50 @@ fn text<'a>(out: &'a FullOutput, value: &str) -> (Rect, &'a egui::Galley) {
 }
 
 #[test]
+fn custom_center_uses_the_remaining_width_and_tracks_the_tallest_slot() {
+    for rtl in [false, true] {
+        let ctx = context();
+        let draw = |height| {
+            frame(&ctx, 400., 1., rtl, |ui| {
+                let mut leading = Rect::NOTHING;
+                let mut center = Rect::NOTHING;
+                let mut footer = Rect::NOTHING;
+                let row = Preference::new("Accessible")
+                    .summary("Replaced")
+                    .start_action(|ui| leading = action(ui, 28., height))
+                    .content(|ui| {
+                        let w = ui.available_width();
+                        let a = action(ui, w, 14.);
+                        let b = action(ui, w, 20.);
+                        assert_eq!(a.bottom(), b.top());
+                        center = a.union(b);
+                    })
+                    .bottom_action(|ui| footer = action(ui, 10., 10.))
+                    .show(ui, |ui| action(ui, 54., 12.));
+                (row.response.rect, leading, center, row.inner, footer)
+            })
+        };
+        for height in [60., 18.] {
+            draw(height);
+            let ((row, leading, center, trailing, footer), out) = draw(height);
+            stable(&out);
+            assert!(!out.shapes.iter().any(|s| matches!(s.shape, Shape::Text(_))));
+            assert_eq!(center.height(), 34.);
+            assert_eq!(center.center().y, leading.center().y);
+            assert_eq!(center.center().y, trailing.center().y);
+            let (left, right) = if rtl {
+                (trailing, leading)
+            } else {
+                (leading, trailing)
+            };
+            assert_eq!(center.left() - left.right(), 8.);
+            assert_eq!(right.left() - center.right(), 8.);
+            assert_eq!(footer.top(), row.top() + 16. + height.max(34.) + 8.);
+        }
+    }
+}
+
+#[test]
 fn identical_sibling_titles_keep_independent_slots_and_settle_after_a_resize() {
     let ctx = context();
     for scale in [1., 1.25, 1.75, 2.] {

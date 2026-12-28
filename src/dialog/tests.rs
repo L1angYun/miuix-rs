@@ -691,6 +691,72 @@ fn long_content_scrolls_inside_the_panel_and_reopening_resets_the_viewport() {
 }
 
 #[test]
+fn synchronous_close_needs_no_hidden_call_and_does_not_steal_focus() {
+    #[derive(Clone, Copy)]
+    enum Next {
+        Idle,
+        Disabled,
+        Replaced,
+        Refocused,
+    }
+    for next in [Next::Idle, Next::Disabled, Next::Replaced, Next::Refocused] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = false;
+        let mut finished = false;
+        let mut frame = |step, events| {
+            let mut ids = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let enabled = step < 3 || !matches!(next, Next::Disabled);
+                        let first = ui.add_enabled(enabled, egui::Button::new("Open"));
+                        let other = ui.button("Other");
+                        ids = Some((first.id, other.id));
+                        if step == 0 {
+                            first.request_focus();
+                            open = true;
+                        } else if step == 3 && matches!(next, Next::Refocused) {
+                            other.request_focus();
+                        }
+                    });
+                    if !finished {
+                        let result = Dialog::new("First").show_open(ctx, &mut open, |ui| {
+                            let action = ui.button("Action");
+                            if step == 1 {
+                                action.request_focus();
+                            }
+                        });
+                        finished = result.finished;
+                    } else if matches!(next, Next::Replaced) {
+                        let mut replacement = true;
+                        Dialog::new("Replacement").show_open(ctx, &mut replacement, |_| {});
+                    }
+                },
+            );
+            (ids.unwrap(), finished)
+        };
+        let ((trigger, other), _) = frame(0, vec![]);
+        frame(1, vec![]);
+        assert!(frame(2, key(Key::Escape)).1);
+        for step in 3..=4 {
+            frame(step, vec![]);
+            let expected = match next {
+                Next::Idle => Some(trigger),
+                Next::Refocused => Some(other),
+                Next::Disabled | Next::Replaced => None,
+            };
+            assert_eq!(ctx.memory(|m| m.focused()), expected);
+        }
+    }
+}
+
+#[test]
 fn back_releases_only_the_focused_child_and_returns_focus_to_the_opener() {
     for animate in [false, true] {
         let ctx = Context::default();

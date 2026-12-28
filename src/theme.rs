@@ -6,8 +6,10 @@
 
 use egui::{Color32, Context, Id, Ui, Visuals};
 mod scheme;
+mod scope;
 pub use crate::typography::TextStyles;
 pub use scheme::*;
+use scope::Scheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -132,10 +134,10 @@ impl Palette {
 
     /// Install once on startup and again when the theme changes.
     pub fn apply(self, ctx: &Context) {
-        self.install(ctx);
-        ctx.data_mut(|d| d.remove::<Colors>(Id::new("miuix.colors")));
+        self.install(ctx, None);
     }
-    fn install(self, ctx: &Context) {
+
+    fn visuals(self) -> Visuals {
         let mut v = if self.dark {
             Visuals::dark()
         } else {
@@ -149,12 +151,43 @@ impl Palette {
         v.extreme_bg_color = self.secondary_variant;
         v.selection.bg_fill = self.primary.gamma_multiply(0.28);
         v.hyperlink_color = self.primary;
-        ctx.set_visuals(v);
-        ctx.data_mut(|d| d.insert_temp(Id::new("miuix.palette"), self));
+        v
+    }
+
+    fn install(self, ctx: &Context, scheme: Option<Scheme>) {
+        // A controller may be resolved every pass. Keep the shared egui style
+        // and the stored role tables intact when there was no change.
+        let visuals = self.visuals();
+        let changed_visuals = ctx.style().visuals != visuals;
+        if changed_visuals {
+            ctx.set_visuals(visuals);
+        }
+        let changed_roles = ctx.data_mut(|d| {
+            let palette_id = Id::new("miuix.palette");
+            let scheme_id = Scheme::id();
+            if d.get_temp::<Self>(palette_id) == Some(self)
+                && d.get_temp::<Scheme>(scheme_id) == scheme
+            {
+                return false;
+            }
+            d.insert_temp(palette_id, self);
+            if let Some(scheme) = scheme {
+                d.insert_temp(scheme_id, scheme);
+            } else {
+                d.remove::<Scheme>(scheme_id);
+            }
+            true
+        });
+        if changed_visuals || changed_roles {
+            ctx.request_repaint();
+        }
     }
 
     /// When no custom palette has been installed, follow egui's local visuals.
     pub fn of(ui: &Ui) -> Self {
+        if let Some(local) = Scheme::local(ui) {
+            return Self::from(local.colors);
+        }
         let dark = ui.visuals().dark_mode;
         ui.data(|d| d.get_temp::<Self>(Id::new("miuix.palette")))
             .filter(|p| p.dark == dark)

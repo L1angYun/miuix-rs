@@ -333,6 +333,104 @@ fn passive_choices_ignore_pointer_and_keyboard_but_keep_enabled_ink() {
 }
 
 #[test]
+fn controlled_checkbox_reports_both_targets_without_mutating_the_supplied_state() {
+    for location in [ChoiceLocation::Start, ChoiceLocation::End] {
+        let ctx = Context::default();
+        let draw = |events, enabled| {
+            frame(&ctx, events, |ui| {
+                ui.add_enabled(
+                    enabled,
+                    CheckboxPreference::controlled("Mode", ToggleableState::Indeterminate)
+                        .location(location),
+                )
+            })
+            .0
+        };
+        let row = draw(vec![], true);
+        let x = match location {
+            ChoiceLocation::Start => row.rect.left() + 29.,
+            ChoiceLocation::End => row.rect.right() - 29.,
+        };
+        for pos in [row.rect.center(), egui::pos2(x, row.rect.center().y)] {
+            for enabled in [true, false] {
+                draw(vec![], enabled);
+                draw(pointer(pos, true), enabled);
+                let hit = draw(pointer(pos, false), enabled);
+                assert_eq!(hit.clicked(), enabled);
+                assert!(!hit.changed());
+                if !enabled {
+                    assert!(crate::take_haptic_events(&ctx).is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn custom_content_keeps_child_clicks_separate_and_inherits_disablement() {
+    let ctx = Context::default();
+    let draw = |events, enabled| {
+        let mut child = None;
+        let (row, _) = frame(&ctx, events, |ui| {
+            ui.add_enabled(
+                enabled,
+                ArrowPreference::new("Accessible").content(|ui| {
+                    child = Some(ui.allocate_response(vec2(48., 32.), Sense::click()));
+                }),
+            )
+        });
+        (row, child.unwrap())
+    };
+    for enabled in [true, false] {
+        let (row, child) = draw(vec![], enabled);
+        assert_eq!(child.enabled(), enabled);
+        for (pos, inner) in [(child.rect.center(), true), (row.rect.center(), false)] {
+            draw(pointer(pos, true), enabled);
+            let (row, child) = draw(pointer(pos, false), enabled);
+            assert_eq!(child.clicked(), enabled && inner);
+            assert_eq!(row.clicked(), enabled && !inner);
+        }
+    }
+}
+
+#[test]
+fn radio_row_feedback_follows_the_live_selection_and_respects_passive_rows() {
+    use crate::HapticFeedbackType::{ToggleOff, ToggleOn};
+    let ctx = Context::default();
+    let draw = |events, selected, clickable, enabled| {
+        let (response, _) = frame(&ctx, events, |ui| {
+            ui.add_enabled(
+                enabled,
+                RadioButtonPreference::new("Mode", selected).clickable(clickable),
+            )
+        });
+        let events = crate::take_haptic_events(&ctx);
+        assert!(events.iter().all(|e| e.source == response.id));
+        (
+            response,
+            events.into_iter().map(|e| e.kind).collect::<Vec<_>>(),
+        )
+    };
+    let (row, idle) = draw(vec![], false, true, true);
+    assert!(idle.is_empty());
+    for pos in [row.rect.center(), row.rect.left_center() + vec2(29., 0.)] {
+        for selected in [false, true] {
+            assert!(draw(pointer(pos, true), !selected, true, true).1.is_empty());
+            let (hit, feedback) = draw(pointer(pos, false), selected, true, true);
+            assert!(hit.clicked());
+            assert_eq!(feedback, [if selected { ToggleOff } else { ToggleOn }]);
+        }
+    }
+    for (clickable, enabled) in [(true, false), (false, true)] {
+        draw(vec![], true, clickable, enabled);
+        for down in [true, false] {
+            let (hit, feedback) = draw(pointer(row.rect.center(), down), true, clickable, enabled);
+            assert!(!hit.clicked() && feedback.is_empty());
+        }
+    }
+}
+
+#[test]
 fn checkbox_release_uses_the_live_binding_and_drops_a_read_only_press() {
     let ctx = Context::default();
     let draw = |events, checked: &mut bool, read_only| {
@@ -525,6 +623,69 @@ fn custom_bottom_control_and_slider_drag_leave_the_heading_idle() {
     assert!((value - 0.5).abs() < 0.02);
     let (row, _, _) = draw(pointer(b, false));
     assert!(row.inner.drag_stopped() && !row.response.clicked());
+}
+
+#[test]
+fn untitled_slider_rows_omit_the_title_and_center_short_tracks_in_the_minimum_height() {
+    for platform in [false, true] {
+        for range in [false, true] {
+            for (margin, top, height) in [(16, 24., 68.), (0, 18., 56.)] {
+                let ctx = Context::default();
+                crate::typography::set_platform_metrics(&ctx, platform);
+                let (row, output) = frame(&ctx, vec![], |ui| {
+                    ui.scope(|ui| {
+                        if range {
+                            RangeSliderPreference::untitled(&mut [0., 1.], 0.0..=1.)
+                                .inside_margin(Margin::same(margin))
+                                .show(ui)
+                        } else {
+                            SliderPreference::untitled(&mut 0.5, 0.0..=1.)
+                                .inside_margin(Margin::same(margin))
+                                .show(ui)
+                        }
+                    })
+                });
+                let track = row.inner.inner.rect;
+                assert_eq!(track.top() - row.response.rect.top(), top);
+                assert_eq!(track.height(), 28.);
+                assert_eq!(row.response.rect.height(), height);
+                assert!(
+                    !output
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(s.shape, Shape::Text(_)))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn untitled_slider_keeps_summary_and_uses_the_tallest_action_above_the_track() {
+    for action in [false, true] {
+        let ctx = Context::default();
+        let (row, output) = frame(&ctx, vec![], |ui| {
+            let mut value = 0.5;
+            let mut row = SliderPreference::untitled(&mut value, 0.0..=1.).summary("Gain");
+            if action {
+                row = row.start_action(|ui| {
+                    ui.allocate_space(vec2(12., 36.));
+                });
+            }
+            row.show(ui)
+        });
+        let header = if action { 36. } else { 20. };
+        assert_eq!(
+            row.inner.rect.top() - row.response.rect.top(),
+            16. + header + 8.
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Gain") })
+        );
+    }
 }
 
 #[test]

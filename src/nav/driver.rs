@@ -7,9 +7,12 @@ use super::{
     CrossActivityGesture, CrossActivitySample, NAV_DURATION, settle_sample,
 };
 
+mod predictive;
+pub use predictive::{NavBackEvent, NavPredictiveBackStream};
+
 const STIFFNESS: f32 = 300.0;
 pub(super) const VISIBILITY_THRESHOLD: f32 = 0.0025;
-const MAX_PROGRESS: f32 = 0.999;
+pub(super) const MAX_PROGRESS: f32 = 0.999;
 
 /// Fling speed is measured in viewport widths per second, positive toward back.
 pub fn nav_back_commit_decision(progress: f32, velocity: f32) -> bool {
@@ -68,6 +71,7 @@ pub struct NavDriver {
     from: f32,
     seed: f32,
     started: f64,
+    sampled_elapsed: f32,
     curve: Curve,
     cross_activity: bool,
     release_velocity: f32,
@@ -84,6 +88,7 @@ impl NavDriver {
             from: depth,
             seed: 0.0,
             started: 0.0,
+            sampled_elapsed: -1.,
             curve: Curve::Tween,
             cross_activity: false,
             release_velocity: 0.0,
@@ -177,6 +182,12 @@ impl NavDriver {
             return;
         }
         let t = (now - self.started).max(0.0) as f32;
+        // Reconciliation, a second layout pass and an interrupting grab can
+        // sample the same frame. Reuse the already evaluated depth and slope.
+        if t == self.sampled_elapsed {
+            return;
+        }
+        self.sampled_elapsed = t;
         let distance = self.from - self.target;
         if let Curve::Spring { omega } = self.curve {
             // Exact critically damped spring. Velocity at t=0 is the release
@@ -216,6 +227,7 @@ impl NavDriver {
     fn settle(&mut self, now: f64, phase: NavPhase, target: f32, velocity: f32) {
         self.target = target;
         self.started = now;
+        self.sampled_elapsed = -1.;
         self.from = self.depth;
         self.phase = phase;
         let distance = self.from - target;
@@ -329,6 +341,33 @@ mod tests {
 
     fn sample(driver: &NavDriver, now: f64) -> CrossActivitySample {
         driver.cross_activity_sample(egui::vec2(400.0, 850.0), 1.75, now)
+    }
+
+    #[test]
+    fn repeated_samples_and_a_same_frame_retarget_preserve_the_new_clock() {
+        for cross in [false, true] {
+            let mut d = NavDriver::new(0);
+            d.set_cross_activity(cross);
+            d.animate_to(1, 0.);
+            d.advance(0.125);
+            let initial = (d.depth(), d.velocity());
+            d.advance(0.125);
+            assert_eq!((d.depth(), d.velocity()), initial);
+            assert!(d.begin_back(0.125));
+            d.predict_back(0.);
+            assert!((d.depth() - initial.0).abs() < 1e-6);
+            d.release_back(0.125, false, 0.);
+            let mut direct = d;
+            for frame in 1..=45 {
+                let time = 0.125 + frame as f64 / 360.;
+                d.advance(time);
+                d.advance(time);
+            }
+            direct.advance(0.25);
+            assert!(d.depth() > initial.0);
+            assert_eq!(d.depth(), direct.depth());
+            assert_eq!(d.velocity(), direct.velocity());
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from basic/TabRow.kt.
+use super::button::surface_bounds;
 use super::*;
 use egui::{ScrollArea, emath::GuiRounding, scroll_area::ScrollBarVisibility};
 
@@ -233,16 +234,19 @@ impl Widget for TabRow<'_> {
             ui.allocate_exact_size(vec2(layout.width, layout.height), Sense::hover());
         let id = response.id;
         let view = rect.shrink(layout.inset);
+        let platform = crate::typography::uses_platform_metrics(ui);
+        let density = ui.pixels_per_point();
+        let surface = surface_bounds(rect, density, platform);
         let paint = Colors::of(ui);
         if self.contour {
             fill_squircle(
                 ui.painter(),
-                rect,
+                surface,
                 layout.radius + layout.inset,
                 paint.surface,
             );
         } else {
-            ui.painter().rect_filled(rect, 0., paint.surface);
+            ui.painter().rect_filled(surface, 0., paint.surface);
         }
         let now = ui.input(|i| i.time);
         let old = ui
@@ -260,7 +264,7 @@ impl Widget for TabRow<'_> {
         row.style_mut().always_scroll_the_only_direction = false;
         let previous = *self.selected;
         let offset = state.offset;
-        let platform = crate::typography::uses_platform_metrics(ui);
+        let scrollable = layout.max_scroll() > 0.;
         let mut draw = |list: &mut Ui| {
             let (area, _) =
                 list.allocate_exact_size(vec2(layout.extent(), view.height()), Sense::hover());
@@ -269,6 +273,19 @@ impl Widget for TabRow<'_> {
                     area.min + vec2(layout.left(index), 0.),
                     vec2(layout.item, view.height()),
                 )
+            };
+            // Align the stationary edges before adding the indicator's fractional
+            // travel. A scrolling row owns its horizontal position throughout.
+            let strip = surface_bounds(area, density, platform);
+            let painted = |mut bounds: Rect| {
+                if platform {
+                    bounds.min.y = strip.top();
+                    bounds.max.y = strip.bottom();
+                    if !scrollable {
+                        bounds = bounds.translate(vec2(strip.left() - area.left(), 0.));
+                    }
+                }
+                bounds
             };
             let mut tabs = Vec::with_capacity(layout.count);
             for index in 0..layout.count {
@@ -289,7 +306,7 @@ impl Widget for TabRow<'_> {
             if *self.selected < layout.count {
                 fill_squircle(
                     list.painter(),
-                    segment(state.indicator),
+                    painted(segment(state.indicator)),
                     layout.radius,
                     paint.surface_container,
                 );
@@ -304,18 +321,19 @@ impl Widget for TabRow<'_> {
                         label,
                     )
                 });
+                let bounds = painted(tab.rect);
                 if !self.contour && !selected {
                     outline(
                         list,
-                        tab.rect.shrink(0.5),
+                        bounds.shrink(0.5),
                         layout.radius,
                         Stroke::new(1_f32, paint.outline),
                     );
                 }
                 if self.indication {
-                    paint_feedback(list, &tab, tab.rect, layout.radius);
+                    paint_feedback(list, &tab, bounds, layout.radius);
                 }
-                focus_ring(list, &tab, tab.rect, layout.radius);
+                focus_ring(list, &tab, bounds, layout.radius);
                 let color = if !tab.enabled() {
                     paint.disabled_on_surface
                 } else if selected {
@@ -348,7 +366,7 @@ impl Widget for TabRow<'_> {
                 response |= tab.on_hover_cursor(CursorIcon::PointingHand);
             }
         };
-        if layout.max_scroll() > 0. {
+        if scrollable {
             // ScrollArea normally learns its overflow after the first paint.
             // Register the surface in time for an immediate first-frame drag.
             if old.is_none() {

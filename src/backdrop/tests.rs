@@ -898,6 +898,17 @@ fn a_consumer_reads_past_its_own_edge_but_not_past_the_source() {
         let image = source.sample(ui, panel, &effects, |s| s.image()).unwrap();
         assert!(image[(24, 24)].r() > 60);
         assert_eq!(image[(46, 24)], Color32::BLACK);
+        // The scissor cannot remove the white source texels that contribute
+        // to the first dark column of this tile.
+        let pipeline = BackdropPipeline {
+            clip_rect: Rect::from_min_size(panel.min, vec2(3., 48.)),
+            ..Default::default()
+        };
+        let tile = source
+            .sample(ui, rect, &effects, |s| s.render_region(&pipeline, |_| None))
+            .unwrap();
+        assert_eq!(tile.image.size, [3, 48]);
+        assert!(tile.image[(0, 24)].r() > 0);
         source.record(ui, panel, |ui| {
             ui.painter().rect_filled(left, 0, Color32::WHITE);
         });
@@ -994,5 +1005,137 @@ fn font_atlas_is_rendered_and_only_overlapping_callbacks_need_a_host() {
             host.iter()
                 .any(|p| matches!(p.primitive, egui::epaint::Primitive::Callback(_)))
         );
+    });
+}
+
+#[test]
+fn isolated_children_blend_once_before_the_front_and_the_final_shape_clip() {
+    let red = Color32::from_rgba_unmultiplied(255, 0, 0, 128);
+    let half = Color32::from_white_alpha(128);
+    let source = LayerBackdrop::new(Id::new("layers")).background(red);
+    frame(&Context::default(), 1., |ui, rect| {
+        let band = |x, w| Rect::from_min_size(rect.min + vec2(x, 0.), vec2(w, 48.));
+        let fill = |bounds, color| ClippedShape {
+            clip_rect: rect,
+            shape: Shape::rect_filled(bounds, 0, color),
+        };
+        source.record(ui, band(0., 28.), |_| {});
+        let mask = [fill(
+            Rect::from_min_size(rect.min, vec2(48., 30.)),
+            Color32::WHITE,
+        )];
+        let pipeline = BackdropPipeline {
+            behind: &[fill(rect, Color32::BLUE)],
+            surface: &[fill(band(8., 12.), Color32::GREEN)],
+            content: &[fill(band(0., 24.), half), fill(band(12., 24.), half)],
+            content_blend: BlurBlendMode::DstIn,
+            front: &[fill(band(40., 8.), Color32::YELLOW)],
+            mask: Some(&mask),
+            ..Default::default()
+        };
+        let result = source
+            .sample(ui, rect, &BackdropEffects::new(), |sample| {
+                assert_eq!(sample.source_id, source.id());
+                sample.render_region(&pipeline, |_| None)
+            })
+            .unwrap();
+        assert_eq!(result.rect, rect);
+        let image = result.image;
+        assert_eq!(
+            image[(4, 16)],
+            Color32::BLUE.blend(red).gamma_multiply_u8(128)
+        );
+        assert_eq!(
+            image[(16, 16)],
+            Color32::GREEN.gamma_multiply_u8(half.blend(half).a())
+        );
+        assert_eq!(image[(32, 16)], Color32::BLUE.gamma_multiply_u8(128));
+        assert_eq!(image[(38, 16)], Color32::TRANSPARENT);
+        assert_eq!(image[(44, 16)], Color32::YELLOW);
+        assert_eq!(image[(44, 40)], Color32::TRANSPARENT);
+    });
+}
+
+#[test]
+fn a_clipped_region_preserves_the_full_ramp_and_snaps_to_physical_pixels() {
+    let source = LayerBackdrop::new(Id::new("gradient")).background(Color32::BLACK);
+    let effects = BackdropEffects::new()
+        .progressive_blur(Vec2::ZERO, ProgressiveBlur::LEFT)
+        .tint(Color32::RED);
+    frame(&Context::default(), 2., |ui, rect| {
+        source.record(ui, rect, |_| {});
+        let pipeline = BackdropPipeline {
+            clip_rect: Rect::from_min_size(rect.min + vec2(8.15, 9.35), vec2(10., 8.)),
+            ..Default::default()
+        };
+        let (screen, tile) = source
+            .sample(ui, rect, &effects, |sample| {
+                Some((sample.image()?, sample.render_region(&pipeline, |_| None)?))
+            })
+            .unwrap();
+        assert_eq!(tile.rect.min, rect.min + vec2(8., 9.5));
+        assert_eq!(tile.image.size, [20, 16]);
+        assert_ne!(screen[(16, 19)], screen[(35, 19)]);
+        for y in 0..16 {
+            for x in 0..20 {
+                assert_eq!(tile.image[(x, y)], screen[(x + 16, y + 19)]);
+            }
+        }
+    });
+}
+
+#[test]
+fn small_tiles_ignore_offscreen_resources_and_support_oversized_screens() {
+    let source = LayerBackdrop::new(Id::new("tile")).background(Color32::BLUE);
+    frame(&Context::default(), 1., |ui, rect| {
+        source.record(ui, rect, |_| {});
+        let left = Rect::from_min_size(rect.min, vec2(16., 48.));
+        let right = left.translate(vec2(32., 0.));
+        let content = [
+            ClippedShape {
+                clip_rect: left.shrink(4.),
+                shape: Shape::rect_filled(rect, 0, Color32::RED),
+            },
+            ClippedShape {
+                clip_rect: right,
+                shape: Shape::Callback(egui::PaintCallback {
+                    rect: right,
+                    callback: Arc::new(()),
+                }),
+            },
+        ];
+        let mut pipeline = BackdropPipeline {
+            clip_rect: left,
+            content: &content,
+            content_blend: BlurBlendMode::Src,
+            ..Default::default()
+        };
+        source
+            .sample(ui, rect, &BackdropEffects::new(), |sample| {
+                let limit = sample.ctx.input(|i| i.max_texture_side) as f32;
+                let sample = BackdropSample {
+                    screen_rect: Rect::from_min_size(rect.min, Vec2::splat(limit + 1.)),
+                    ..sample
+                };
+                assert!(sample.image().is_none());
+                let tile = sample.render_region(&pipeline, |_| None)?;
+                assert_eq!(tile.image.size, [16, 48]);
+                assert_eq!(tile.image[(8, 24)], Color32::RED);
+                assert_eq!(tile.image[(1, 24)], Color32::TRANSPARENT);
+                pipeline.content_blend = BlurBlendMode::DstOut;
+                let cutout = sample.render_region(&pipeline, |_| None)?;
+                assert_eq!(cutout.image[(8, 24)], Color32::TRANSPARENT);
+                assert_eq!(cutout.image[(1, 24)], Color32::BLUE);
+                pipeline.clip_rect = right;
+                assert!(sample.render_region(&pipeline, |_| None).is_none());
+                pipeline.clip_rect = left;
+                pipeline.clip_rect.min.x = f32::NAN;
+                assert!(sample.render_region(&pipeline, |_| None).is_none());
+                pipeline.clip_rect = left;
+                pipeline.content_blend = BlurBlendMode::MiBrightness;
+                assert!(sample.render_region(&pipeline, |_| None).is_none());
+                Some(())
+            })
+            .unwrap();
     });
 }

@@ -1,11 +1,11 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of miuix-nav's NavDisplay, NavPresentation, NavSwipeDismiss,
-// NavSwipeArbitrator, NavReconciler and MiuixDefault transition (Apache-2.0).
+// NavSwipeArbitrator, NavReconciler and NavTransitions (Apache-2.0).
 
 use super::{
-    CrossActivityEdge, GestureVelocity, NavController, NavDriver, NavPhase,
-    nav_back_commit_decision,
+    CrossActivityEdge, GestureVelocity, NavController, NavDriver, NavPhase, NavTransition,
+    NavTransitionSource, NavTransitionSpec, nav_back_commit_decision,
 };
 use egui::{
     Color32, Context, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense, TouchPhase, Ui,
@@ -17,24 +17,44 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+mod expansion;
+pub use expansion::NavExpansionHost;
+
+#[cfg(test)]
+mod presentation_tests;
 #[cfg(test)]
 #[path = "reentry_tests.rs"]
 mod reentry_tests;
+#[cfg(test)]
+mod transition_tests;
+
+#[derive(Clone, Copy)]
+struct Window {
+    start: usize,
+    end: usize,
+    depth: f32,
+    paint_depth: f32,
+}
 
 struct Entry<K> {
     key: K,
     id: Id,
+    // Keep the leaving route's override until the instance unloads.
+    transition: Option<NavTransitionSpec>,
     // Live entries are contiguous. An outgoing entry keeps its former
     // stack index even when a neighbour is revived at a lower position.
     index: usize,
 }
 
-/// One visible entry. The position is a fraction of the viewport width.
+/// One visible entry. Both offsets use the current viewport dimensions.
 pub struct NavLayer<'a, K> {
     pub key: &'a K,
     pub id: Id,
     pub index: usize,
+    /// Width fraction toward the trailing edge, mirrored for RTL.
     pub translation: f32,
+    /// Height fraction toward the physical bottom, independent of RTL.
+    pub translation_y: f32,
     pub opacity: f32,
     pub scrim: f32,
     /// True for the visible logical top when no uncommitted gesture owns it.
@@ -45,7 +65,39 @@ pub struct NavLayer<'a, K> {
     pub removing: bool,
 }
 
-impl<K> NavLayer<'_, K> {
+impl<'a, K> NavLayer<'a, K> {
+    /// A stationary, interactive page for hosts constructing their own layers.
+    pub fn new(key: &'a K, id: Id, index: usize) -> Self {
+        Self {
+            key,
+            id,
+            index,
+            translation: 0.,
+            translation_y: 0.,
+            opacity: 1.,
+            scrim: 0.,
+            interactive: true,
+            resumed: true,
+            removing: false,
+        }
+    }
+
+    /// Resolve the layout, paint and hit-test offset with one shared rounding rule.
+    pub fn offset(&self, ui: &Ui, viewport: Rect) -> Vec2 {
+        let sign = if ui.layout().prefer_right_to_left() {
+            -1.
+        } else {
+            1.
+        };
+        let mut x = sign * self.translation * viewport.width();
+        if self.translation > 0. {
+            // Kotlin's fastRoundToInt rounds half-pixel ties towards +∞.
+            let scale = ui.pixels_per_point();
+            x = (f64::from(x * scale) + 0.5).floor() as f32 / scale;
+        }
+        vec2(x, self.translation_y * viewport.height())
+    }
+
     /// Paint only this entry's subtree. Its clip, layout and widgets all use
     /// the same translated bounds, including nested scroll views.
     pub fn show<R>(
@@ -70,6 +122,19 @@ impl<K> NavLayer<'_, K> {
         layer: egui::LayerId,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> R {
+        let clip = ui.clip_rect().intersect(viewport);
+        self.show_clipped(ui, viewport, background, layer, clip, content)
+    }
+
+    pub(super) fn show_clipped<R>(
+        &self,
+        ui: &mut Ui,
+        viewport: Rect,
+        background: Color32,
+        layer: egui::LayerId,
+        clip: Rect,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
         if self.scrim > 0.0 {
             ui.painter().rect_filled(
                 viewport,
@@ -77,20 +142,7 @@ impl<K> NavLayer<'_, K> {
                 Color32::from_black_alpha((self.scrim * 255.0).round() as u8),
             );
         }
-        let sign = if ui.layout().prefer_right_to_left() {
-            -1.0
-        } else {
-            1.0
-        };
-        let x = sign * self.translation * viewport.width();
-        let x = if self.translation > 0.0 {
-            // Kotlin's fastRoundToInt rounds half-pixel ties towards +∞.
-            let scale = ui.pixels_per_point();
-            (f64::from(x * scale) + 0.5).floor() as f32 / scale
-        } else {
-            x
-        };
-        let rect = viewport.translate(vec2(x, 0.0));
+        let rect = viewport.translate(self.offset(ui, viewport));
         let mut builder = UiBuilder::new()
             .id_salt(self.id)
             .layer_id(layer)
@@ -100,7 +152,6 @@ impl<K> NavLayer<'_, K> {
                 builder.ui_stack_info(egui::UiStackInfo::default().with_tag(super::PAINT_ENABLED));
         }
         let mut page = ui.new_child(builder);
-        let clip = ui.clip_rect().intersect(viewport);
         let mut page_clip = clip.intersect(rect);
         if layer != ui.layer_id() {
             // A transformed child must not acquire a pointer outside its
@@ -113,7 +164,9 @@ impl<K> NavLayer<'_, K> {
                 .ctx()
                 .layer_transform_from_global(layer)
                 .unwrap_or_default();
-            page_clip = page_clip.intersect(local * (global * clip));
+            // Clip in the child's space once. Intersecting beforehand in
+            // parent coordinates can discard pixels that move into view.
+            page_clip = rect.intersect(local * (global * clip));
         }
         page.set_clip_rect(page_clip);
         if !self.removing {
@@ -133,7 +186,24 @@ impl<K> NavLayer<'_, K> {
         }
         page.multiply_opacity(self.opacity);
         page.painter().rect_filled(rect, 0.0, background);
-        content(&mut page)
+        if page.is_enabled() {
+            return content(&mut page);
+        }
+        // Response::request_focus is unconditional even on a disabled UI.
+        // A covered or leaving page must not steal focus from the live page.
+        let before = page.memory(|m| m.focused());
+        let result = content(&mut page);
+        page.memory_mut(|m| {
+            if let Some(next) = m.focused()
+                && Some(next) != before
+            {
+                m.surrender_focus(next);
+                if let Some(previous) = before {
+                    m.request_focus(previous);
+                }
+            }
+        });
+        result
     }
 }
 
@@ -256,12 +326,21 @@ pub struct NavDisplay<K> {
     indices: HashMap<Id, usize>,
     same_content: Option<fn(&K, &K) -> bool>,
     live: usize,
+    popping: bool,
+    // Only focus acquired inside this display belongs to its current entry.
+    focus_owner: Option<(Id, Id)>,
     driver: NavDriver,
     swipe: Option<Swipe>,
     edge: CrossActivityEdge,
     touch_delta_y: f32,
     /// Select the sample's 450 ms motion instead of the default navigation spring.
     pub cross_activity: bool,
+    /// Global visual and swipe policy. Leaving this unset preserves the
+    /// original horizontal slide and [Self::swipe_direction] behavior.
+    pub transition: Option<NavTransitionSpec>,
+    /// Optional per-destination override. None returned by the callback
+    /// inherits [Self::transition]. See [NavTransitionSpec] for an example.
+    pub entry_transition: Option<fn(&K) -> Option<NavTransitionSpec>>,
     /// Disable pointer-driven back without disabling keyboard or platform back.
     pub swipe_enabled: bool,
     /// Use RightToLeft for an RTL back swipe. A change during a swipe
@@ -283,11 +362,15 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             indices: HashMap::new(),
             same_content: None,
             live: 0,
+            popping: false,
+            focus_owner: None,
             driver: NavDriver::new(0),
             swipe: None,
             edge: CrossActivityEdge::Left,
             touch_delta_y: 0.,
             cross_activity: false,
+            transition: None,
+            entry_transition: None,
             swipe_enabled: true,
             swipe_direction: NavSwipeDirection::default(),
             system_back_enabled: true,
@@ -358,11 +441,67 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         self.indices.contains_key(&id)
     }
 
-    pub fn layers(&self) -> impl Iterator<Item = NavLayer<'_, K>> {
-        self.visible_layers(false)
+    /// Requested transition for a presented entry, including an exiting one.
+    /// Expansion still requires the host to supply a usable source.
+    pub fn transition_for(&self, id: Id) -> Option<NavTransition> {
+        Some(self.resolve(self.entry_for(id)?.transition))
     }
 
-    fn visible_layers(&self, keep_covered: bool) -> impl Iterator<Item = NavLayer<'_, K>> {
+    fn entry_for(&self, id: Id) -> Option<&Entry<K>> {
+        let &index = self.indices.get(&id)?;
+        if index < self.live {
+            return self.entries.get(index);
+        }
+        let at = self
+            .entries
+            .binary_search_by_key(&index, |e| e.index)
+            .ok()?;
+        Some(&self.entries[at])
+    }
+
+    fn resolve(&self, policy: Option<NavTransitionSpec>) -> NavTransition {
+        policy
+            .or(self.transition)
+            .unwrap_or_default()
+            .resolve(self.driver.phase(), self.popping)
+    }
+
+    /// Gesture ownership follows the logical top, even when a popped entry
+    /// is still drawing above it.
+    pub fn dismiss_direction(&self) -> Option<NavSwipeDirection> {
+        if !self.swipe_enabled || self.live < 2 {
+            return None;
+        }
+        self.entries[self.live - 1]
+            .transition
+            .or(self.transition)
+            .map_or(Some(self.swipe_direction), |spec| spec.swipe_dismiss)
+    }
+
+    /// Visible layers from bottom to top. Without a bound expansion source
+    /// the two sides of that boundary both fall back to the default slide.
+    pub fn layers(&self) -> impl Iterator<Item = NavLayer<'_, K>> {
+        self.visible_layers(false, None)
+    }
+
+    /// Supply the instance with a bound source and an opaque container.
+    /// The host renders that entry using [super::NavExpansion] instead of
+    /// the ordinary slide. Its covered neighbour stays fully opaque and still.
+    pub fn layers_with_expansion(&self, id: Id) -> impl Iterator<Item = NavLayer<'_, K>> {
+        self.visible_layers(false, Some(id))
+    }
+
+    fn visible_layers(
+        &self,
+        keep_covered: bool,
+        expansion: Option<Id>,
+    ) -> impl Iterator<Item = NavLayer<'_, K>> {
+        let window = self.window(keep_covered);
+        (window.start..window.end)
+            .map(move |at| self.layer_at(window, at, |id| Some(id) == expansion))
+    }
+
+    fn window(&self, keep_covered: bool) -> Window {
         let depth = self.driver.depth();
         // Reordering can move the old top down without leaving any surface
         // above it. Avoid parallax against a page that no longer exists.
@@ -373,46 +512,83 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         let mut start = end.saturating_sub(1);
         if start > 0 {
             let upper = self.entries[start].index;
+            let configured = self.transition.is_some()
+                || self.entry_transition.is_some()
+                || self.entries[self.live..]
+                    .iter()
+                    .any(|e| e.transition.is_some());
             // Compose the covered neighbour at d == 1 in the self-contained
             // host and on the first frame of a pop. A separate shell may
             // elide a fully covered page at rest.
-            if depth < upper as f32 || keep_covered || upper >= self.live {
+            if depth < upper as f32 || keep_covered || upper >= self.live || configured {
                 start -= 1;
             }
-        }
-        self.entries[start..end]
-            .iter()
-            .enumerate()
-            .map(move |(offset, entry)| {
-                let index = entry.index;
-                let d = paint_depth - index as f32;
-                // A revived route can leave a gap below an exiting page.
-                // Keep the nearest lower surface in place behind that page.
-                let covered = d.clamp(0.0, 1.0);
-                let removing = index >= self.live;
-                let dragging = self.driver.gesture_dragging();
-                NavLayer {
-                    key: &entry.key,
-                    id: entry.id,
-                    index,
-                    translation: if d <= 0.0 { -d } else { -0.25 * covered },
-                    opacity: 1.0 - 0.1 * covered,
-                    scrim: if offset > 0 {
-                        0.5 * (1.0 + d).min(1.)
-                    } else {
-                        0.0
-                    },
-                    interactive: index + 1 == self.live && !dragging,
-                    resumed: super::nav_max_lifecycle_for(depth - index as f32, removing, dragging)
-                        .resumed(),
-                    removing,
+            // Maximum across the global and all presented policies, even
+            // if the deepest branch is not the currently active one.
+            let modal = |spec: NavTransitionSpec| spec.opaque_depth() > 1;
+            if configured
+                && (self.transition.is_some_and(modal)
+                    || self.entries.iter().any(|e| e.transition.is_some_and(modal)))
+            {
+                while start > 0 && depth - self.entries[start - 1].index as f32 <= 2. {
+                    start -= 1;
                 }
-            })
+            }
+        }
+        Window {
+            start,
+            end,
+            depth,
+            paint_depth,
+        }
+    }
+
+    fn layer_at(
+        &self,
+        window: Window,
+        at: usize,
+        bound: impl FnOnce(Id) -> bool,
+    ) -> NavLayer<'_, K> {
+        let entry = &self.entries[at];
+        let index = entry.index;
+        let d = window.paint_depth - index as f32;
+        // The immediate upper entry governs coverage through its
+        // entire exit. A reorder can leave a gap at index + 1.
+        let owner = if d <= 0. {
+            Some(entry)
+        } else {
+            self.entries.get(at + 1).filter(|e| e.index == index + 1)
+        };
+        let mut transition = self.resolve(owner.and_then(|e| e.transition));
+        if transition == NavTransition::Expansion && owner.is_none_or(|e| !bound(e.id)) {
+            transition = NavTransition::MiuixDefault;
+        }
+        let (translation, translation_y, opacity) = transition.transform(d);
+        let removing = index >= self.live;
+        let dragging = self.driver.gesture_dragging();
+        NavLayer {
+            key: &entry.key,
+            id: entry.id,
+            index,
+            translation,
+            translation_y,
+            opacity,
+            scrim: if at > window.start && at + 1 == window.end {
+                0.5 * (1.0 + d).min(1.)
+            } else {
+                0.0
+            },
+            interactive: index + 1 == self.live && !dragging,
+            resumed: super::nav_max_lifecycle_for(window.depth - index as f32, removing, dragging)
+                .resumed(),
+            removing,
+        }
     }
 
     fn reconcile(&mut self, stack: &[K], now: f64) {
         let same = self.same_content.unwrap_or(K::eq);
         let refresh = |entry: &mut Entry<K>, key: &K| {
+            entry.transition = self.entry_transition.and_then(|resolve| resolve(key));
             if self.same_content.is_none() || entry.key != *key {
                 entry.key.clone_from(key);
             }
@@ -429,6 +605,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             return;
         }
         let first = self.live == 0;
+        self.popping = common == stack.len() && self.live > common;
         let replacing = self.live == stack.len();
         self.swipe = None;
         if stack.is_empty() {
@@ -460,6 +637,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     Entry {
                         key: key.clone(),
                         id: self.id.with(self.serial),
+                        transition: self.entry_transition.and_then(|resolve| resolve(key)),
                         index,
                     }
                 };
@@ -543,8 +721,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
 
     fn apply_prediction(&mut self, ctx: &Context, gesture: super::CrossActivityGesture) {
         let previous_depth = self.driver.depth();
-        let progress = Some(gesture.progress.clamp(0., 1.));
-        self.driver.predict_back(gesture.progress);
+        let travel = gesture.progress.clamp(0., super::driver::MAX_PROGRESS);
+        let progress = Some(travel);
+        self.driver.predict_back(travel);
         if self.driver.depth() != previous_depth
             || self.predictive_progress != progress
             || self.edge != gesture.edge
@@ -591,19 +770,28 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             return false;
         }
         let popped = commit && nav.pop();
+        if popped {
+            self.popping = true;
+        }
         self.live = nav.back_stack.len();
         self.driver.release_back(now, popped, velocity);
         popped
     }
 
-    fn pointer(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, now: f64) {
+    fn pointer(
+        &mut self,
+        ctx: &Context,
+        nav: &mut NavController<K>,
+        bounds: Rect,
+        now: f64,
+        direction: NavSwipeDirection,
+    ) {
         const SLOP: f32 = 8.0;
         if self.swipe.is_none() && !ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary))
         {
             return;
         }
         let handle = self.id.with("back");
-        let direction = self.swipe_direction;
         let axis = direction.axis();
         if self
             .swipe
@@ -749,12 +937,13 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     // change the retained prefix or its route arguments.
                     self.swipe = None;
                     self.live -= 1;
+                    self.popping = true;
                     self.driver.animate_to(self.live - 1, now);
                 }
-            } else if self.swipe_enabled
+            } else if let Some(direction) = self.dismiss_direction()
                 && (self.swipe.is_some() || self.driver.phase() != NavPhase::Gesture)
             {
-                self.pointer(ctx, nav, bounds, now);
+                self.pointer(ctx, nav, bounds, now, direction);
             } else if self.swipe.is_some() {
                 self.release(nav, now, false, 0.0);
             }
@@ -784,12 +973,22 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Dragging, springing back, or traversing intermediate pages in a
     /// multi-step change can leave no visible page ready to receive input.
     pub fn blocks_input(&self) -> bool {
-        self.live > 0 && !self.layers().any(|layer| layer.interactive)
+        self.blocks_in(self.window(false))
+    }
+
+    fn blocks_in(&self, window: Window) -> bool {
+        self.live > 0
+            && (self.driver.gesture_dragging()
+                || !(window.start..window.end).contains(&(self.live - 1)))
     }
 
     /// Catch presses only while the display has no interactive page.
     pub fn shield(&self, ui: &mut Ui, bounds: Rect) {
-        if self.blocks_input() {
+        self.shield_in(ui, bounds, self.window(false));
+    }
+
+    fn shield_in(&self, ui: &mut Ui, bounds: Rect, window: Window) {
+        if self.blocks_in(window) {
             ui.interact(
                 bounds,
                 self.id.with("shield"),
@@ -807,21 +1006,95 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         background: Color32,
         mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>),
     ) {
+        self.show_impl(ui, nav, background, None, |ui, key, nav| {
+            content(ui, key, nav);
+            None
+        });
+    }
+
+    /// Like [Self::show], with component expansion. Return the captured
+    /// [NavTransitionSource] from the page that just pushed a destination.
+    /// [NavTransitionSource::capture_on_click] skips recording unrelated
+    /// rows and can supply geometry alone after the source is covered.
+    /// Capture that anchor again on redraw so a return can follow live layout.
+    /// A missing source or translucent container falls back to the default slide.
+    pub fn show_with_expansion(
+        &mut self,
+        ui: &mut Ui,
+        nav: &mut NavController<K>,
+        background: Color32,
+        host: &mut NavExpansionHost<K>,
+        content: impl FnMut(&mut Ui, &K, &mut NavController<K>) -> Option<NavTransitionSource>,
+    ) {
+        self.show_impl(ui, nav, background, Some(host), content);
+    }
+
+    fn show_impl(
+        &mut self,
+        ui: &mut Ui,
+        nav: &mut NavController<K>,
+        background: Color32,
+        mut host: Option<&mut NavExpansionHost<K>>,
+        mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>) -> Option<NavTransitionSource>,
+    ) {
         let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-        let previous = self.current_id();
-        self.update(ui.ctx(), nav, bounds, ui.is_enabled());
-        if previous.is_some() && self.current_id() != previous && ui.is_enabled() {
-            // Clear the old page once, before the new page can request focus.
-            ui.memory_mut(|memory| {
-                if let Some(focused) = memory.focused() {
-                    memory.surrender_focus(focused);
-                }
+        let input_bounds = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .map_or(bounds, |transform| transform * bounds);
+        self.update(ui.ctx(), nav, input_bounds, ui.is_enabled());
+        let current = self.current_id();
+        if let Some((entry, widget)) = self.focus_owner
+            && (Some(entry) != current || !ui.is_enabled())
+        {
+            ui.memory_mut(|m| m.surrender_focus(widget));
+            self.focus_owner = None;
+        }
+        let before = ui.memory(|m| m.focused());
+        let window = self.window(true);
+        let expansion = host
+            .as_deref_mut()
+            .and_then(|h| h.prepare(self, window, background));
+        for at in window.start..window.end {
+            let layer = self.layer_at(window, at, |id| {
+                host.as_deref().is_some_and(|h| h.is_bound(id, background))
             });
+            // Multiple covered pages may reuse a trigger ID. Only the page
+            // directly beneath the expanding one can answer its live request.
+            if let Some((index, id)) = expansion
+                && layer.index + 1 == index
+                && let Some(host) = host.as_deref()
+                && self.driver.phase() != NavPhase::Idle
+            {
+                host.request_live(ui.ctx(), id, 1. + window.depth - index as f32);
+            }
+            let source = if expansion == Some((layer.index, layer.id))
+                && let Some(host) = host.as_deref_mut()
+            {
+                host.show(&layer, self.driver(), ui, bounds, background, |ui| {
+                    content(ui, layer.key, nav)
+                })
+            } else {
+                layer.show(ui, bounds, background, |ui| content(ui, layer.key, nav))
+            };
+            if let (Some(host), Some(source)) = (host.as_deref_mut(), source)
+                && layer.interactive
+                && nav.back_stack.len() > self.live
+                && let Some(target) = nav.current()
+            {
+                host.remember(target, nav.back_stack.len(), source);
+            }
         }
-        for layer in self.visible_layers(true) {
-            layer.show(ui, bounds, background, |ui| content(ui, layer.key, nav));
+        self.shield_in(ui, bounds, window);
+        let after = ui.memory(|m| m.focused());
+        if after != before && ui.is_enabled() {
+            self.focus_owner = current.zip(after);
+        } else if self
+            .focus_owner
+            .is_some_and(|(_, widget)| Some(widget) != after)
+        {
+            self.focus_owner = None;
         }
-        self.shield(ui, bounds);
         if nav.back_stack.len() != self.live
             || self
                 .entries

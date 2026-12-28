@@ -19,7 +19,7 @@ pub(crate) mod host;
 mod placement;
 mod rows;
 pub(crate) use cascade::popup_filter;
-pub use cascade::set_popup_filter;
+pub use cascade::{CascadingListPopup, OverlayCascadingListPopup, set_popup_filter};
 mod icon;
 mod morph;
 use crate::{Button, Colors, Dialog, ListPopup, ListPopupAlign, Preference, Symbol};
@@ -432,6 +432,7 @@ impl<'a> DropdownMenu<'a> {
                 self.root_scaffold || self.window,
             );
         }
+        menu_feedback(&response, expanded, activated);
         if let Some((_, i)) = activated {
             if let Some(selected) = self.selected {
                 if *selected != i {
@@ -448,6 +449,22 @@ impl<'a> DropdownMenu<'a> {
             activated,
             expanded,
         }
+    }
+}
+
+// The trigger owns the opening request. Activating an enabled row confirms
+// the choice even when it was already selected or the panel stays open.
+fn menu_feedback(response: &Response, expanded: bool, activated: Option<(usize, usize)>) {
+    use crate::{HapticFeedbackType, perform_haptic_feedback};
+    if !response.enabled() {
+        return;
+    }
+    if expanded && response.clicked() {
+        perform_haptic_feedback(&response.ctx, response.id, HapticFeedbackType::ContextClick);
+    }
+    if let Some(index) = activated {
+        let source = Popup::default_response_id(response).with(index);
+        perform_haptic_feedback(&response.ctx, source, HapticFeedbackType::Confirm);
     }
 }
 
@@ -903,9 +920,14 @@ mod tests {
             let row = frame(&ctx, &mut index, dialog, vec![]).response;
             let id = Popup::default_response_id(&row);
             assert!(click(&ctx, &mut index, dialog, row.rect.center()).expanded);
+            let opening = crate::take_haptic_events(&ctx);
+            assert_eq!(opening.len(), 1);
+            assert_eq!(opening[0].kind, crate::HapticFeedbackType::ContextClick);
+            assert_eq!(opening[0].source, row.id);
             // Both the dialog slide and popup reveal move the hit rectangles.
             for _ in 0..36 {
                 frame(&ctx, &mut index, dialog, vec![]);
+                assert!(crate::take_haptic_events(&ctx).is_empty());
             }
             let center = |i: usize| {
                 ctx.read_response(id.with((0usize, i)))
@@ -916,12 +938,39 @@ mod tests {
             let disabled = click(&ctx, &mut index, dialog, center(1));
             assert!(disabled.expanded);
             assert!(disabled.activated.is_none());
+            assert!(crate::take_haptic_events(&ctx).is_empty());
             assert_eq!(index, 0);
             let selected = click(&ctx, &mut index, dialog, center(2));
             assert_eq!(selected.activated, Some((0, 2)));
             assert!(!selected.expanded);
             assert!(selected.response.changed());
+            let feedback = crate::take_haptic_events(&ctx);
+            assert_eq!(feedback.len(), 1);
+            assert_eq!(feedback[0].kind, crate::HapticFeedbackType::Confirm);
+            assert_eq!(feedback[0].source, id.with((0usize, 2usize)));
             assert_eq!(index, 2);
+        }
+    }
+
+    #[test]
+    fn popup_and_dialog_confirm_reselecting_the_current_option() {
+        for dialog in [false, true] {
+            let ctx = Context::default();
+            let mut index = 0;
+            let trigger = frame(&ctx, &mut index, dialog, vec![]).response;
+            assert!(click(&ctx, &mut index, dialog, trigger.rect.center()).expanded);
+            for _ in 0..36 {
+                frame(&ctx, &mut index, dialog, vec![]);
+            }
+            let source = Popup::default_response_id(&trigger).with((0usize, 0usize));
+            let selected = ctx.read_response(source).unwrap();
+            let result = click(&ctx, &mut index, dialog, selected.rect.center());
+            assert_eq!(result.activated, Some((0, 0)));
+            assert!(!result.response.changed() && !result.expanded);
+            let feedback = crate::take_haptic_events(&ctx);
+            assert_eq!(feedback.len(), 1);
+            assert_eq!(feedback[0].source, source);
+            assert_eq!(feedback[0].kind, crate::HapticFeedbackType::Confirm);
         }
     }
 }

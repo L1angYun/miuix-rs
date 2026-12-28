@@ -67,12 +67,91 @@ struct State {
     motion: Motion,
     picture: Option<Picture>,
     scroll: Option<Id>,
+    opener: Option<Opener>,
 }
 
 #[derive(Clone, Copy)]
 struct Opener {
     id: Id,
     dialog: Option<LayerId>,
+}
+
+impl Opener {
+    fn restore(self, ctx: &Context) {
+        if ctx.memory(|m| m.focused().is_none())
+            && !ctx.input(|i| i.pointer.any_pressed())
+            && !Popup::is_any_open(ctx)
+            // read_response can still find a button from a just-closed
+            // parent. A second Back must not focus that hidden button.
+            && self.dialog.is_none_or(|parent| BackLayer::live(ctx, parent))
+            && let Some(response) = ctx.read_response(self.id)
+            && response.enabled()
+            && response.sense.is_focusable()
+        {
+            response.request_focus();
+            ctx.request_repaint();
+        }
+    }
+}
+
+// After a synchronous close the caller may immediately unmount the dialog.
+// egui still rejects focus below the previous modal during the next layout.
+// Restore after that layout, using one hook shared by all dialogs in a context.
+type PendingFocus = egui::mutex::Mutex<Vec<(egui::ViewportId, u64, Opener)>>;
+
+#[derive(Default)]
+struct FocusReturns(Option<Arc<PendingFocus>>);
+
+// Hooks live on the Context and must not follow a cloned Memory.
+impl Clone for FocusReturns {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl FocusReturns {
+    fn schedule(ctx: &Context, opener: Opener) {
+        let viewport = ctx.viewport_id();
+        let pass = ctx.cumulative_pass_nr();
+        let (pending, install) = ctx.data_mut(|data| {
+            let slot = &mut data.get_temp_mut_or_default::<Self>(Id::NULL).0;
+            let first = slot.is_none();
+            (slot.get_or_insert_default().clone(), first)
+        });
+        {
+            let mut queue = pending.lock();
+            queue.retain(|&(id, _, _)| id != viewport);
+            queue.push((viewport, pass, opener));
+        }
+        if install {
+            ctx.on_end_pass(
+                "miuix::dialog::focus",
+                Arc::new(move |ctx| Self::finish(ctx, &pending)),
+            );
+        }
+    }
+
+    fn finish(ctx: &Context, pending: &PendingFocus) {
+        if pending.lock().is_empty() {
+            return;
+        }
+        let viewport = ctx.viewport_id();
+        let pass = ctx.cumulative_pass_nr();
+        let next = ctx.input(|input| {
+            let mut queue = pending.lock();
+            queue.retain(|&(id, _, _)| id == viewport || input.raw.viewports.contains_key(&id));
+            let index = queue
+                .iter()
+                .position(|&(id, at, _)| id == viewport && at != pass)?;
+            Some(queue.swap_remove(index))
+        });
+        if let Some((_, at, opener)) = next
+            && at.wrapping_add(1) == pass
+            && BackLayer::top(ctx, Some(pass)) == opener.dialog
+        {
+            opener.restore(ctx);
+        }
+    }
 }
 
 // egui chooses its top modal before the content callback runs. A modal
@@ -115,25 +194,29 @@ impl BackLayer {
         })
     }
 
-    fn owns_back(self, ctx: &Context) -> bool {
+    fn top(ctx: &Context, pass: Option<u64>) -> Option<LayerId> {
         let key = Self::registry(ctx);
         ctx.memory(|memory| {
-            let layers = memory.data.get_temp::<Vec<Self>>(key).unwrap_or_default();
-            if let Some(top) = memory.top_modal_layer()
+            let layers = memory.data.get_temp::<Vec<Self>>(key)?;
+            if pass.is_none()
+                && let Some(top) = memory.top_modal_layer()
                 && !layers.iter().any(|entry| entry.layer == top)
             {
-                return false; // A different kind of modal has priority.
+                return None; // A different kind of modal has priority.
             }
             memory
                 .layer_ids()
                 .filter(|layer| {
-                    layers
-                        .iter()
-                        .any(|entry| entry.open && entry.layer == *layer)
+                    layers.iter().any(|entry| {
+                        entry.open && entry.layer == *layer && pass.is_none_or(|p| entry.pass == p)
+                    })
                 })
                 .last()
-                == Some(self.layer)
         })
+    }
+
+    fn owns_back(self, ctx: &Context) -> bool {
+        Self::top(ctx, None) == Some(self.layer)
     }
 }
 
@@ -555,6 +638,8 @@ impl<'a> Dialog<'a> {
 
     /// Drive the modal with caller-owned visibility. No content callback
     /// runs while the captured panel is exiting. Reopen to reverse the exit.
+    /// Once `response.finished` is true you may stop calling this method.
+    /// A synchronous dismissal returns keyboard focus after the next layout.
     pub fn show_open<R>(
         self,
         ctx: &Context,
@@ -568,55 +653,33 @@ impl<'a> Dialog<'a> {
             finished: false,
         };
         let key = self.id.with("miuix.dialog");
-        let focus_key = key.with("opener");
         let layer = LayerId::new(Order::Foreground, self.id);
-        let (stored, opener) = ctx.data_mut(|data| {
-            let stored = data.remove_temp::<State>(key);
-            let opener = if *open {
-                None
-            } else {
-                data.remove_temp::<Option<Opener>>(focus_key).flatten()
-            };
-            (stored, opener)
-        });
-        if !*open {
-            // egui restricts focus using the previous pass's modal layer.
-            // Restore it on the first pass without the modal, even when an
-            // immediate dismissal has already discarded the animation state.
-            if stored.as_ref().is_some_and(|s| s.motion.is_open()) {
-                release_focus(ctx, layer);
-            }
-            if let Some(opener) = opener
-                && ctx.memory(|m| m.focused().is_none())
-                && !ctx.input(|i| i.pointer.any_pressed())
-                // read_response can still find a button from a just-closed
-                // parent. A second Back must not focus that hidden button.
-                && opener.dialog.is_none_or(|parent| BackLayer::live(ctx, parent))
-                && let Some(response) = ctx.read_response(opener.id)
-                && response.enabled()
-                && response.sense.is_focusable()
-            {
-                response.request_focus();
-            }
-            if stored.is_none() {
-                return out;
-            }
-        } else if stored.as_ref().is_none_or(|s| !s.motion.is_open())
-            && let Some(id) = ctx.memory(|m| m.focused())
-            && let Some(response) = ctx.read_response(id)
-            && response.layer_id != layer
-        {
-            let opener = Opener {
-                id,
-                dialog: BackLayer::live(ctx, response.layer_id).then_some(response.layer_id),
-            };
-            ctx.data_mut(|d| d.insert_temp(focus_key, Some(opener)));
-            ctx.memory_mut(|m| m.surrender_focus(id));
+        let stored = ctx.data_mut(|data| data.remove_temp::<State>(key));
+        if !*open && stored.is_none() {
+            return out;
         }
         let mut state = stored.unwrap_or_else(|| State {
             motion: Motion::new(self.glass.is_some()),
             ..State::default()
         });
+        if !*open {
+            if state.motion.is_open() {
+                release_focus(ctx, layer);
+            }
+            if let Some(opener) = state.opener.take() {
+                opener.restore(ctx);
+            }
+        } else if !state.motion.is_open()
+            && let Some(id) = ctx.memory(|m| m.focused())
+            && let Some(response) = ctx.read_response(id)
+            && response.layer_id != layer
+        {
+            state.opener = Some(Opener {
+                id,
+                dialog: BackLayer::live(ctx, response.layer_id).then_some(response.layer_id),
+            });
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
         let b = Bounds::new(&self, ctx.screen_rect().size());
         let distance = state.picture.as_ref().map_or(b.height, |p| p.rect.height()) + b.bottom;
         let handler = BackLayer {
@@ -677,6 +740,9 @@ impl<'a> Dialog<'a> {
             }
         }
         if state.motion.finished() {
+            if let Some(opener) = state.opener {
+                FocusReturns::schedule(ctx, opener);
+            }
             if let Some(id) = state.scroll {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
             }

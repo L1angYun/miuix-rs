@@ -162,6 +162,7 @@ fn prepared_meshes_require_the_same_face_page_and_visible_range() {
             baseline: Pos2::ZERO,
             partial_clip: Some(clip),
             mesh: mesh.clone(),
+            translated: None,
             color: Color32::WHITE,
             scale: 1.25,
             pass: 0,
@@ -169,7 +170,12 @@ fn prepared_meshes_require_the_same_face_page_and_visible_range() {
         cache.lines.insert(key, prepared());
         cache.finish_pass();
         let reuse = |c: &mut Atlas, font: &Weak<FontData>, at, scissor| {
-            c.reuse(&line, font, at, Color32::WHITE, 1.25, scissor)
+            let at = Placement {
+                pen: at,
+                density: 1.25,
+                clip: scissor,
+            };
+            c.reuse(&line, font, Color32::WHITE, at, 1.)
         };
         assert!(reuse(&mut cache, &Arc::downgrade(&new_face), Pos2::ZERO, clip).is_none());
         assert!(reuse(&mut cache, &weak, Pos2::ZERO, Rect::EVERYTHING).is_none());
@@ -179,7 +185,12 @@ fn prepared_meshes_require_the_same_face_page_and_visible_range() {
         assert!(Arc::ptr_eq(&mesh, &hit));
         assert_eq!(cache.pages[0].last_use, cache.pass);
         cache.lines.get_mut(&key).unwrap().partial_clip = None;
-        assert!(reuse(&mut cache, &weak, pos2(1., 0.), Rect::EVERYTHING).is_some());
+        let shifted = reuse(&mut cache, &weak, pos2(1., 0.), Rect::EVERYTHING).unwrap();
+        cache.finish_pass();
+        let again = reuse(&mut cache, &weak, pos2(1., 0.), clip).unwrap();
+        assert!(Arc::ptr_eq(&shifted, &again));
+        let held = Arc::downgrade(&shifted);
+        drop((shifted, again));
         assert!(reuse(&mut cache, &weak, pos2(0.25, 0.), clip).is_none());
 
         drop(request);
@@ -187,6 +198,7 @@ fn prepared_meshes_require_the_same_face_page_and_visible_range() {
         assert!(reuse(&mut cache, &weak, Pos2::ZERO, clip).is_none());
         cache.finish_pass();
         assert!(cache.lines.is_empty());
+        assert!(held.upgrade().is_none());
 
         // Replacing a full page also releases its prepared line immediately.
         cache.lines.insert(
@@ -203,6 +215,86 @@ fn prepared_meshes_require_the_same_face_page_and_visible_range() {
         }
         assert_ne!(cache.pages[0].image.id(), mesh.texture_id);
         assert!(cache.lines.is_empty());
+    });
+}
+
+fn prepared_quad() -> Prepared {
+    let mut mesh = Mesh::with_texture(TextureId::Managed(1));
+    mesh.add_rect_with_uv(
+        Rect::from_min_size(pos2(-2., 5.) / 1.75, vec2(10., 13.) / 1.75),
+        Rect::from_min_size(pos2(0.125, 0.25), vec2(0.5, 0.5)),
+        Color32::RED,
+    );
+    Prepared {
+        source: Weak::new(),
+        face: Weak::new(),
+        baseline: pos2(14.25, 18.),
+        partial_clip: None,
+        mesh: Arc::new(mesh),
+        translated: None,
+        color: Color32::RED,
+        scale: 1.75,
+        pass: 0,
+    }
+}
+
+#[test]
+fn scrolling_reuses_buffers_without_drift_or_mutating_recorded_meshes() {
+    let mut line = prepared_quad();
+    let original = line.mesh.clone();
+    let offset = vec2(3., -9.);
+    let captured = line.mesh_at(line.baseline + offset, 1.);
+    let mut expected = (*original).clone();
+    expected.translate(offset / line.scale);
+    assert_eq!(captured.as_ref(), &expected);
+
+    let next = line.mesh_at(line.baseline + vec2(2., 1.), 1.);
+    assert!(!Arc::ptr_eq(&captured, &next));
+    let buffers = (next.vertices.as_ptr(), next.indices.as_ptr());
+    drop(next);
+    for n in -128..=128 {
+        let delta = vec2(2., n as f32);
+        let moved = line.mesh_at(line.baseline + delta, 1.);
+        assert_eq!((moved.vertices.as_ptr(), moved.indices.as_ptr()), buffers);
+        let mut reference = (*original).clone();
+        reference.translate(delta / line.scale);
+        assert_eq!(moved.as_ref(), &reference);
+    }
+    assert_eq!(captured.as_ref(), &expected);
+    assert!(Arc::ptr_eq(&line.mesh_at(line.baseline, 1.), &original));
+    let mut fading = line.mesh_at(line.baseline + offset, 0.5);
+    assert!(Arc::get_mut(&mut fading).is_some());
+    assert!(line.translated.is_none());
+}
+
+#[test]
+fn idle_pool_releases_translations_before_base_meshes_and_pages() {
+    use egui::cache::CacheTrait;
+
+    let ctx = Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let galley =
+            ctx.fonts(|f| f.layout_no_wrap("A".into(), egui::FontId::default(), Color32::WHITE));
+        let defs = egui::FontDefinitions::default();
+        let mut pool = Pool::default();
+        let mut line = prepared_quad();
+        line.source = Arc::downgrade(&galley);
+        line.face = Arc::downgrade(&defs.font_data["Hack"]);
+        let base = Arc::downgrade(&line.mesh);
+        let shifted = Arc::downgrade(&line.mesh_at(pos2(14.25, 40.), 1.));
+        pool.atlas
+            .lock()
+            .unwrap()
+            .lines
+            .insert(Arc::as_ptr(&galley) as usize, line);
+        pool.update();
+        assert!(shifted.upgrade().is_some());
+        pool.update();
+        assert!(shifted.upgrade().is_none());
+        assert!(base.upgrade().is_some());
+        pool.update();
+        assert!(base.upgrade().is_none());
+        assert_eq!(pool.len(), 1);
     });
 }
 

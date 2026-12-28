@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from NavTransitionSource.kt in compose-miuix-ui (Apache-2.0).
 
-use super::{NavExpandSourceBounds, NavLifecycle, NavSourceShape};
+use super::{
+    NavExpandSourceBounds, NavLifecycle, NavSourceShape, expand::SOURCE_COVER_END,
+    nav_expand_fraction, nav_expand_progress,
+};
 use egui::{
     Color32, Context, Id, LayerId, Rect, Response, Ui, ViewportId, emath::TSTransform,
     epaint::ClippedShape, layers::ShapeIdx,
@@ -31,7 +34,11 @@ pub struct NavTransitionSource {
 }
 
 // A single request and its optional answer, consumed together by live().
-type LiveRequest = (u64, Option<NavTransitionSource>);
+struct LiveRequest {
+    pass: u64,
+    record: bool,
+    answer: Option<NavTransitionSource>,
+}
 
 #[derive(Default)]
 struct LiveRequests {
@@ -80,15 +87,60 @@ impl NavTransitionSource {
     /// transition can find it again after a scroll or layout change.
     pub fn capture(
         ui: &mut Ui,
-        mut shape: NavSourceShape,
+        shape: NavSourceShape,
         color: Color32,
         content: impl FnOnce(&mut Ui) -> Response,
     ) -> (Response, Self) {
+        let (hit, source) = Self::capture_impl(ui, shape, color, true, content);
+        (
+            hit,
+            source.expect("unconditional navigation source capture"),
+        )
+    }
+
+    /// Return a recording only when the trigger is clicked. A pending live
+    /// request is answered internally, even on a disabled covered page.
+    /// Use this with [super::NavDisplay::show_with_expansion] when pushes
+    /// originate from clicks. Use [Self::capture] for programmatic triggers.
+    pub fn capture_on_click(
+        ui: &mut Ui,
+        shape: NavSourceShape,
+        color: Color32,
+        content: impl FnOnce(&mut Ui) -> Response,
+    ) -> (Response, Option<Self>) {
+        Self::capture_impl(ui, shape, color, false, content)
+    }
+
+    fn capture_impl(
+        ui: &mut Ui,
+        mut shape: NavSourceShape,
+        color: Color32,
+        always: bool,
+        content: impl FnOnce(&mut Ui) -> Response,
+    ) -> (Response, Option<Self>) {
         let layer = ui.layer_id();
         let ancestor = ui.clip_rect();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
         let hit = content(ui);
         let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let pass = ctx.cumulative_pass_nr();
+        let retain = always || hit.clicked();
+        let record = if retain {
+            true
+        } else {
+            let requested = requests(ctx, |state| {
+                state
+                    .pending
+                    .get(&(viewport, hit.id))
+                    .filter(|r| r.pass == pass && r.answer.is_none())
+                    .map(|r| r.record)
+            });
+            let Some(record) = requested else {
+                return (hit, None);
+            };
+            record
+        };
         let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
         if let NavSourceShape::Corners(radii) = &mut shape {
             for r in radii {
@@ -103,9 +155,11 @@ impl NavTransitionSource {
             });
         // A fully clipped trigger cannot supply a live placement. Avoid
         // cloning its path meshes, text and managed textures just to drop it.
-        let recording: Arc<[ClippedShape]> = if bounds.is_live_visible {
+        let mut end = start;
+        let recording: Arc<[ClippedShape]> = if bounds.is_live_visible && record {
             ctx.graphics_mut(|graphics| {
                 let list = graphics.entry(layer);
+                end = list.next_idx().0;
                 list.all_entries()
                     .skip(start)
                     .cloned()
@@ -120,6 +174,11 @@ impl NavTransitionSource {
                     .collect()
             })
         } else {
+            if bounds.is_live_visible {
+                // The opaque veil hides this source. Keep its placement and
+                // paint range, without copying commands or retaining textures.
+                end = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
+            }
             Arc::default()
         };
         let source = Self {
@@ -128,25 +187,30 @@ impl NavTransitionSource {
             color,
             bounds,
             layer,
-            range: start..start + recording.len(),
+            range: start..end,
             _textures: crate::icon::RecordedTextures::capture(ctx, &recording),
             owner: texture_owner(ctx),
             recording,
-            viewport: ctx.viewport_id(),
-            pass: ctx.cumulative_pass_nr(),
+            viewport,
+            pass,
         };
         if source.bounds.is_live_visible {
-            requests(ctx, |state| {
-                if let Some((pass, answer)) =
-                    state.pending.get_mut(&(source.viewport, source.anchor))
-                    && *pass == source.pass
-                    && answer.is_none()
+            let result = requests(ctx, |state| {
+                if let Some(request) = state.pending.get_mut(&(viewport, source.anchor))
+                    && request.pass == pass
+                    && request.answer.is_none()
                 {
-                    *answer = Some(source.clone());
+                    if !retain {
+                        request.answer = Some(source);
+                        return None;
+                    }
+                    request.answer = Some(source.clone());
                 }
+                retain.then_some(source)
             });
+            return (hit, result);
         }
-        (hit, source)
+        (hit, retain.then_some(source))
     }
 
     /// Suppress the original drawing during handoff without changing the
@@ -172,12 +236,31 @@ impl NavTransitionSource {
     /// capture of this anchor in the same pass may answer the request.
     /// A restored host may request a new recording in its own context.
     pub fn request_live(&self, ctx: &Context) {
+        self.request_live_for_frame(ctx, true);
+    }
+
+    /// Request the current placement for an expansion at raw driver progress
+    /// `1 + depth - index`. [Self::capture_on_click] only retains drawing
+    /// commands while the source can still show through the veil. Consume
+    /// the result with [Self::live] during this same pass.
+    pub fn request_live_at(&self, ctx: &Context, progress: f32) {
+        let progress = nav_expand_progress(progress);
+        let cover = nav_expand_fraction(progress, 0., SOURCE_COVER_END);
+        self.request_live_for_frame(ctx, progress > 0. && cover < 1.);
+    }
+
+    fn request_live_for_frame(&self, ctx: &Context, record: bool) {
         if self.viewport == ctx.viewport_id() {
             let pass = ctx.cumulative_pass_nr();
             let install = requests(ctx, |state| {
-                state
-                    .pending
-                    .insert((self.viewport, self.anchor), (pass, None));
+                state.pending.insert(
+                    (self.viewport, self.anchor),
+                    LiveRequest {
+                        pass,
+                        record,
+                        answer: None,
+                    },
+                );
                 !std::mem::replace(&mut state.installed, true)
             });
             if install {
@@ -193,11 +276,13 @@ impl NavTransitionSource {
         if self.viewport != ctx.viewport_id() {
             return None;
         }
-        let (pass, source) = requests(ctx, |state| {
+        let request = requests(ctx, |state| {
             state.pending.remove(&(self.viewport, self.anchor))
         })?;
-        source.filter(|s| {
-            pass == ctx.cumulative_pass_nr() && s.bounds.is_live_visible && s.belongs_to(ctx)
+        request.answer.filter(|s| {
+            request.pass == ctx.cumulative_pass_nr()
+                && s.bounds.is_live_visible
+                && s.belongs_to(ctx)
         })
     }
 }
@@ -219,7 +304,7 @@ fn source_clip(mut clip: Rect, ancestor: Rect, full: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{RawInput, Sense, Shape, UiBuilder, pos2, vec2};
+    use egui::{Pos2, RawInput, Sense, Shape, UiBuilder, pos2, vec2};
 
     fn pass<R>(ctx: &Context, mut draw: impl FnMut(&mut Ui) -> R) -> R {
         let mut output = None;
@@ -250,6 +335,97 @@ mod tests {
         assert_eq!(hit.id, source.anchor);
         assert_eq!(hit.rect, rect(y));
         source
+    }
+
+    #[test]
+    fn click_capture_skips_idle_rows_and_only_copies_a_visible_handoff() {
+        let ctx = Context::default();
+        let original = pass(&ctx, |ui| card(ui, "trigger", 10.));
+        // A route at index three uses the local progress for this step,
+        // including reverse travel and values within endpoint flattening.
+        for depth in [2., 2.001, 2.1, 2.23999, 2.24, 2.6, 3., 2.25, 2.12] {
+            let progress = 1. + depth - 3.;
+            let frame = crate::nav::NavExpandFrame::resolve(
+                Rect::from_min_size(Pos2::ZERO, vec2(400., 600.)),
+                rect(90.),
+                rect(90.),
+                progress,
+                8.,
+                0.,
+            )
+            .unwrap();
+            let record = frame.progress > 0. && frame.source_cover < 1.;
+            pass(&ctx, |ui| {
+                original.request_live_at(&ctx, progress);
+                ui.disable();
+                for name in ["other", "trigger"] {
+                    let (hit, output) = NavTransitionSource::capture_on_click(
+                        ui,
+                        NavSourceShape::Circle,
+                        Color32::RED,
+                        |ui| {
+                            let r = rect(90.);
+                            ui.painter().rect_filled(r, 8., Color32::RED);
+                            ui.interact(r, Id::new(name), Sense::click())
+                        },
+                    );
+                    assert!(!hit.clicked() && output.is_none());
+                }
+                let live = original.live(&ctx).unwrap();
+                assert_eq!(live.bounds.full, rect(90.));
+                assert_eq!(live.range.len(), 1);
+                assert_eq!(live.recording.len(), usize::from(record));
+                live.hide(&ctx);
+                ctx.graphics(|graphics| {
+                    let mut commands = graphics
+                        .get(ui.layer_id())
+                        .unwrap()
+                        .all_entries()
+                        .skip(live.range.start - 1);
+                    assert!(matches!(commands.next().unwrap().shape, Shape::Rect(_)));
+                    assert!(matches!(commands.next().unwrap().shape, Shape::Noop));
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn click_capture_returns_a_persistent_recording_for_the_activated_item() {
+        let ctx = Context::default();
+        let mut captured = None;
+        for click in [false, true] {
+            let mut input = RawInput::default();
+            if click {
+                input
+                    .events
+                    .extend([true, false].map(|pressed| egui::Event::PointerButton {
+                        pos: rect(90.).center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }));
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (hit, source) = NavTransitionSource::capture_on_click(
+                        ui,
+                        NavSourceShape::Circle,
+                        Color32::RED,
+                        |ui| {
+                            let r = rect(90.);
+                            ui.painter().rect_filled(r, 8., Color32::RED);
+                            ui.interact(r, Id::new("activate"), Sense::click())
+                        },
+                    );
+                    assert_eq!(source.is_some(), hit.clicked());
+                    if source.is_some() {
+                        captured = source;
+                    }
+                });
+            });
+            assert_eq!(captured.is_some(), click);
+        }
+        assert_eq!(captured.unwrap().recording.len(), 1);
     }
 
     #[test]

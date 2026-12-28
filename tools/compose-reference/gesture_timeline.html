@@ -1,0 +1,216 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<style>
+#track{--kt:#205ec8;--rs:#976100;--err:#b32b2b;margin:10px 0 16px;font-size:14px;font-variant-numeric:tabular-nums}
+.dark #track{--kt:#80b1ff;--rs:#ffc968;--err:#ff9a90}
+#track [data-error=true]{color:var(--err);font-weight:600}
+#track details{margin:6px 0}
+#track summary{padding:5px 0;font-weight:600}
+#track .line{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px}
+#track .sheet{background:var(--panel);padding:10px 14px;border-radius:16px}
+#track button,#track select{min-height:36px;font-size:14px;padding:5px 12px;max-width:100%}
+#track .legend{color:var(--sub);font-size:13px}
+#track .legend span::before{content:"";display:inline-block;width:22px;margin:0 6px 4px 0;border-top:3px solid var(--kt)}
+#track .legend .rs::before{border-top:2px dashed var(--rs)}
+#track .legend .err::before{width:3px;height:10px;margin-bottom:0;border:0;background:var(--err)}
+#track .plot{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;margin:8px 4px}
+#track .scale{display:flex;flex-direction:column;justify-content:space-between;text-align:right;color:var(--sub);font-size:12px}
+#track svg{width:100%;height:100px;cursor:crosshair;overflow:visible}
+#track svg *{vector-effect:non-scaling-stroke;fill:none}
+#track input{flex:1 1 64px;min-width:0;accent-color:var(--kt);cursor:pointer}
+#track .state{overflow-wrap:anywhere;margin:6px 0}
+#track .table{overflow:auto;max-height:22rem;overscroll-behavior:contain}
+#track table{width:100%;border-collapse:collapse;font-size:13px}
+#track th,#track td{padding:4px 6px;border-bottom:1px solid var(--tap);text-align:right}
+#track th{position:sticky;top:0;background:var(--panel)}
+#track tr[aria-current=true]{background:var(--tap)}
+#track td button{min-width:40px;padding:2px 6px}
+@media(max-width:580px){
+  #track .sheet{padding:8px}
+  #track .line{gap:5px 8px}
+  #track th,#track td{padding:4px 2px}
+  #track td span{display:block}
+  #track table{font-size:12px}
+}
+</style>
+<section id="track" aria-label="逐帧轨迹">
+<p id="runSummary"></p>
+<div id="jumpLine" class="line" hidden>
+  <label for="problem">定位差异</label><select id="problem"></select>
+</div>
+<details id="trackDetails" open>
+<summary id="sceneSummary"></summary>
+<div class="sheet">
+<div class="line legend"><strong id="axis"></strong><span>Kotlin</span><span class="rs">Rust</span><span class="err">差异帧</span></div>
+<div class="plot">
+  <div class="scale"><span id="high"></span><span id="low"></span></div>
+  <svg id="curve" role="img" viewBox="0 0 1000 100" preserveAspectRatio="none">
+    <path d="M0 5H1000 M0 46H1000 M0 87H1000" stroke="var(--tap)"/>
+    <polyline id="ktLine" stroke="var(--kt)" stroke-width="3"/>
+    <polyline id="rsLine" stroke="var(--rs)" stroke-width="2" stroke-dasharray="7 4"/>
+    <path id="errors" stroke="var(--err)" stroke-width="3"/>
+    <line id="cursor" y1="0" y2="100" stroke="var(--ink)" stroke-width="1.5"/>
+  </svg>
+</div>
+<div class="line">
+  <button id="backFrame" type="button">上一帧</button>
+  <input type="range" id="inspect" step="1" aria-label="选择轨迹帧">
+  <button id="nextFrame" type="button">下一帧</button>
+</div>
+<div class="state" id="state" aria-live="polite"></div>
+<div class="line"><p id="shotNote"></p><button id="nearShot" type="button"></button></div>
+<details id="states"><summary id="stateCount">逐帧状态表</summary>
+<p>每格依次为 Kotlin 和 Rust。差值按 Rust 减 Kotlin 计算，单位为物理像素。</p>
+<div class="table" tabindex="0" role="region" aria-label="逐帧状态表">
+  <table><thead><tr><th>帧</th><th>毫秒</th><th>选中页</th><th>横移</th><th id="bodyColumn">正文上移</th></tr></thead>
+  <tbody id="stateRows"></tbody></table>
+</div>
+</details>
+</div>
+</details>
+</section>
+<script>
+function connectTimeline(){
+  const {overall,failures,scenes}=payload.trajectory;
+  const vertical=payload.timeline.verticalFrames>0;
+  const mismatches=payload.timeline.mismatches;
+  const label=t=>$(t.mode).textContent+" · "+$("case"+t.key).textContent;
+  const bad=r=>r.expected!==r.page||r.deltaPixels!==0||(r.deltaVerticalPixels??0)!==0;
+  const ms=r=>(1000*r.frame/payload.fps).toFixed(2);
+  const delta=v=>v>0?"+"+v:String(v);
+  const axis=vertical?"正文上移":"分页横移";
+  const slider=$("inspect");
+  let track,shots,shown,pending,focus,chosen;
+  $("runSummary").textContent="全部动作 "+overall.frames+" 帧　·　"+overall.mismatchFrames+" 帧有差异"+
+    "　·　选中相同 "+overall.selectionMatches+"　·　横移相同 "+overall.positionMatches+
+    (overall.verticalFrames?"　·　正文位移相同 "+overall.verticalMatches+"/"+overall.verticalFrames:"");
+  $("runSummary").dataset.error=String(overall.mismatchFrames>0);
+  for(const [action,n] of Object.entries(failures)){
+    if(n)$("g-"+action).textContent+="（差异 "+n+" 帧）";
+  }
+  $("axis").textContent=axis+"（px）";
+  $("bodyColumn").hidden=!vertical;
+  function nearest(list,frame){
+    return list.reduce((a,b)=>Math.abs(a.frame-frame)<=Math.abs(b.frame-frame)?a:b);
+  }
+  function locate(scene,frame){
+    mode=scene.mode;
+    key=scene.key;
+    stage=nearest(payload.items.filter(i=>i.mode===mode&&i.key===key),frame).stage;
+    pending=frame;
+    $("trackDetails").open=true;
+    refresh();
+  }
+  if(mismatches.length){
+    $("jumpLine").hidden=false;
+    const select=$("problem");
+    select.add(new Option("选择场景和帧号",""));
+    mismatches.forEach((r,i)=>{
+      const t=scenes.find(s=>s.scene===r.scene);
+      const reason=[r.expected!==r.page?"选中不同":"",r.deltaPixels?"横移 "+delta(r.deltaPixels)+" px":"",
+                    r.deltaVerticalPixels?"正文 "+delta(r.deltaVerticalPixels)+" px":""].filter(Boolean);
+      // The case buttons are created after the gesture navigation.
+      const title=payload.items.find(e=>e.key===t.key).label;
+      select.add(new Option($(t.mode).textContent+" · "+title+" · "+r.frame+" 帧 · "+reason.join("，"),i));
+    });
+    select.onchange=()=>{
+      if(!select.value)return;
+      const row=mismatches[Number(select.value)];
+      locate(scenes.find(s=>s.scene===row.scene),row.frame);
+    };
+  }
+  function x(r){return (r.frame-slider.min)*1000/Math.max(1,slider.max-slider.min)}
+  function graph(rows){
+    const a=vertical?"expectedVerticalPixels":"expectedPixels";
+    const b=vertical?"verticalPixels":"pixels";
+    const values=rows.flatMap(r=>[r[a],r[b]]);
+    const hi=Math.max(0,...values),lo=Math.min(0,...values);
+    const points=k=>rows.map(r=>x(r)+","+(87-82*(r[k]-lo)/Math.max(1,hi-lo))).join(" ");
+    $("high").textContent=hi===lo?"":hi;
+    $("low").textContent=lo;
+    $("curve").setAttribute("aria-label",axis+"，第 "+slider.min+" 至 "+slider.max+" 帧，范围 "+lo+" 至 "+hi+" 像素");
+    $("ktLine").setAttribute("points",points(a));
+    $("rsLine").setAttribute("points",points(b));
+    $("errors").setAttribute("d",rows.filter(bad).map(r=>"M"+x(r)+" 92v8").join(" "));
+  }
+  function table(){
+    if(!$("states").open||$("stateRows").children.length)return;
+    for(const r of track.rows){
+      const tr=$("stateRows").insertRow();
+      tr.setAttribute("aria-current",String(r.frame===focus));
+      const btn=document.createElement("button");
+      btn.textContent=r.frame;
+      btn.onclick=()=>seek(r.frame);
+      tr.insertCell().append(btn);
+      tr.insertCell().textContent=ms(r);
+      function pair(a,b,d){
+        const cell=tr.insertCell();
+        cell.dataset.error=String(a!==b);
+        cell.textContent=a+" / ";
+        const after=document.createElement("span");
+        after.textContent=b+(d?" ("+delta(d)+")":"");
+        cell.append(after);
+      }
+      pair(r.expected,r.page);
+      pair(r.expectedPixels,r.pixels,r.deltaPixels);
+      if(vertical)pair(r.expectedVerticalPixels,r.verticalPixels,r.deltaVerticalPixels);
+    }
+  }
+  function seek(frame){
+    const index=frame-Number(slider.min);
+    const row=track.rows[index];
+    if(!row)return;
+    const cells=$("stateRows").rows;
+    cells[focus-slider.min]?.setAttribute("aria-current","false");
+    cells[index]?.setAttribute("aria-current","true");
+    focus=row.frame;
+    slider.value=focus;
+    slider.setAttribute("aria-valuetext","第 "+focus+" 帧，"+ms(row)+" 毫秒");
+    $("cursor").setAttribute("x1",x(row));
+    $("cursor").setAttribute("x2",x(row));
+    $("backFrame").disabled=index===0;
+    $("nextFrame").disabled=index===track.rows.length-1;
+    const error=mismatches.findIndex(r=>r.scene===track.scene&&r.frame===focus);
+    $("problem").value=error<0?"":String(error);
+    const coords=(name,a,b,d)=>"　·　"+name+" "+a+" / "+b+" px"+(d?"（差 "+delta(d)+" px）":"");
+    $("state").dataset.error=String(bad(row));
+    $("state").textContent="第 "+focus+" 帧 · "+ms(row)+" ms　"+(bad(row)?"有差异":"一致")+
+      "　·　Kotlin / Rust　选中 "+row.expected+" / "+row.page+
+      coords("横移",row.expectedPixels,row.pixels,row.deltaPixels)+
+      (vertical?coords("正文上移",row.expectedVerticalPixels,row.verticalPixels,row.deltaVerticalPixels):"");
+    chosen=nearest(shots,focus);
+    $("shotNote").textContent=(chosen.frame!==focus?"此帧未采集图片。":"")+"下方为第 "+shown+" 帧截图。";
+    $("nearShot").hidden=shown===chosen.frame;
+    $("nearShot").textContent="显示第 "+chosen.frame+" 帧截图";
+  }
+  $("states").ontoggle=table;
+  slider.oninput=()=>seek(Number(slider.value));
+  $("nearShot").onclick=()=>locate(track,focus);
+  $("backFrame").onclick=()=>seek(focus-1);
+  $("nextFrame").onclick=()=>seek(focus+1);
+  $("curve").onclick=e=>{
+    const bounds=$("curve").getBoundingClientRect();
+    seek(Number(slider.min)+Math.round((e.clientX-bounds.left)*(slider.max-slider.min)/bounds.width));
+  };
+  return item=>{
+    const next=scenes.find(t=>t.mode===mode&&t.key===key);
+    if(next===track&&shown===item.frame&&pending==null)return;
+    if(next!==track){
+      track=next;
+      shots=payload.items.filter(i=>i.mode===mode&&i.key===key);
+      const rows=track.rows;
+      slider.min=rows[0].frame;
+      slider.max=rows[rows.length-1].frame;
+      const wrong=rows.filter(bad).length;
+      $("sceneSummary").textContent=label(track)+" · "+rows.length+" 帧 · "+wrong+" 帧有差异";
+      $("sceneSummary").dataset.error=String(wrong>0);
+      $("stateCount").textContent="逐帧状态表（"+rows.length+" 帧）";
+      $("stateRows").replaceChildren();
+      graph(rows);
+    }
+    shown=item.frame;
+    seek(pending??shown);
+    pending=undefined;
+    table();
+  };
+}
+</script>

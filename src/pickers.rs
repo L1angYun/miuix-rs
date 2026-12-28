@@ -164,6 +164,14 @@ impl<'a> NumberPicker<'a> {
 }
 
 const FLING_STOP: f64 = 0.1; // rows per second
+// NumberPicker.kt uses spring<Float> without overriding the default
+// visibility threshold. Its Animatable works in rows, not pixels.
+const SNAP_THRESHOLD: f32 = 0.01;
+const WHEEL_TIMEOUT: f64 = 0.3;
+
+// A picker can disappear with a fling still in progress, e.g. when a
+// date/time dialog closes. Evict the preview if it isn't presented again.
+type Wheels = egui::cache::FramePublisher<egui::Id, Option<(egui::Id, PickerState)>>;
 
 #[derive(Clone, Copy, Default)]
 struct PickerState {
@@ -219,15 +227,19 @@ impl PickerState {
     }
 
     fn sample(&mut self, now: f64, animate: bool) -> f32 {
-        // Unit-mass critically damped spring, stiffness 400 as in NumberPicker.kt.
-        let t = (now - self.snap_start).max(0.) as f32 * 20.;
-        let remaining = self.from * (1. + t) * (-t).exp();
-        self.painted_offset = if !animate || remaining.abs() < 0.001 {
+        // FloatSpringSpec samples whole milliseconds of total play time.
+        // Unit mass, critical damping and stiffness 400 give omega = 20/s.
+        let mut remaining = 0.;
+        if animate && self.from != 0. {
+            let ns = ((now - self.snap_start) * 1e9).round() as u64;
+            let t = (ns / 1_000_000) as f32 * 0.02;
+            remaining = self.from * (1. + t) * (-t).exp();
+        }
+        if remaining.abs() <= SNAP_THRESHOLD {
             self.from = 0.;
-            0.
-        } else {
-            remaining
-        } - self.drag as f32;
+            remaining = 0.;
+        }
+        self.painted_offset = remaining - self.drag as f32;
         self.painted_offset
     }
 
@@ -258,11 +270,15 @@ fn nearest_row(position: f64) -> f64 {
 fn drag_velocity(ui: &Ui, id: egui::Id, pressed: bool, y: f32) -> f64 {
     let frame = ui.ctx().cumulative_frame_nr();
     let now = ui.input(|i| i.time);
+    // Only one wheel can own the primary pointer. Reuse its bounded history
+    // instead of retaining one allocation per picker ever visited.
+    let key = egui::Id::new(("miuix.number_picker.velocity", ui.ctx().viewport_id()));
     ui.data_mut(|data| {
-        let (last_frame, history) = data.get_temp_mut_or_insert_with(id, || {
-            (frame, egui::util::History::<f32>::new(2..1000, 0.1))
+        let (owner, last_frame, history) = data.get_temp_mut_or_insert_with(key, || {
+            (id, frame, egui::util::History::<f32>::new(2..1000, 0.1))
         });
-        if pressed {
+        if pressed || *owner != id {
+            *owner = id;
             history.clear();
         }
         if *last_frame != frame || history.is_empty() {
@@ -429,8 +445,8 @@ impl Widget for NumberPicker<'_> {
         let frame = ui.ctx().cumulative_frame_nr();
         let now = ui.input(|i| i.time);
         let animate = ui.style().animation_time > 0.;
-        let mut state = ui
-            .data(|data| data.get_temp::<(egui::Id, PickerState)>(id))
+        let previous = ui.memory_mut(|m| m.caches.cache::<Wheels>().get(&id).copied().flatten());
+        let mut state = previous
             .filter(|(key, _)| *key == config)
             .map_or_else(PickerState::default, |(_, state)| state);
         // As with Modifier.draggable(Vertical), capture the gesture on the
@@ -596,7 +612,7 @@ impl Widget for NumberPicker<'_> {
                         if input.raw_scroll_delta.y != 0. {
                             state.held = false;
                         }
-                        if input.time - state.last_wheel > 0.3 {
+                        if input.time - state.last_wheel > WHEEL_TIMEOUT {
                             state.input_points = 0.;
                         }
                         if defer || state.velocity != 0. {
@@ -636,8 +652,13 @@ impl Widget for NumberPicker<'_> {
                     defer = false;
                     // An animated row moves with the text. A tap on it
                     // must not select the next row as though it were still.
-                    let step = if value == before { 0. } else { direction };
-                    state.snap((state.painted_offset + step).clamp(-1., 1.), now);
+                    // A trackpad packet below the next step leaves an
+                    // existing spring running. Restarting it here would
+                    // freeze the labels until the scrolling tail ends.
+                    if value != before || state.from == 0. {
+                        let step = if value == before { 0. } else { direction };
+                        state.snap((state.painted_offset + step).clamp(-1., 1.), now);
+                    }
                 } else if state.held && !touch {
                     state.hold();
                 } else if state.velocity != 0. {
@@ -694,8 +715,13 @@ impl Widget for NumberPicker<'_> {
             });
         }
 
-        state.value = committed;
-        ui.data_mut(|data| data.insert_temp(id, (config, state)));
+        let wheel_pending = state.input_points != 0. && now - state.last_wheel <= WHEEL_TIMEOUT;
+        if state.held || settling || wheel_pending {
+            state.value = committed;
+            ui.memory_mut(|m| m.caches.cache::<Wheels>().set(id, Some((config, state))));
+        } else if previous.is_some() {
+            ui.memory_mut(|m| m.caches.cache::<Wheels>().set(id, None));
+        }
 
         if ui.is_rect_visible(rect) && rect.width() > 0.0 {
             let colors = self.colors.unwrap_or_else(|| NumberPickerColors::of(ui));
