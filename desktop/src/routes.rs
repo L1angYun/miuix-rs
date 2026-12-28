@@ -308,7 +308,11 @@ impl Routes {
         let depth = self.display.driver().depth();
         let cross = (self.style == 1 && expansion.is_none() && upper.is_some())
             .then(|| self.display.cross_activity_sample(ctx, screen));
-        let lower = cross.map(|s| s.frame_at_depth(depth.fract(), false));
+        // Home is entry zero. On the first pop frame its relative depth
+        // is exactly one, still parked behind the departing page.
+        let lower = cross
+            .filter(|_| home.is_some())
+            .map(|s| s.frame_at_depth(depth, false));
         let transform = match (home.as_ref(), lower) {
             (Some(_), Some(frame)) => frame.transform(screen),
             (Some(layer), _) if expansion.is_none() => {
@@ -345,11 +349,28 @@ impl Routes {
         if cross.is_some() {
             // AOSP moves both pages. Paint a stationary surface in the space
             // revealed by the drift, even if Home itself has a layer transform.
-            let bounds = transform.inverse() * screen;
+            // Include the stationary surface beneath a glass sidebar even
+            // when the moving Home layer is clipped to the content pane.
+            let backdrop = if has_home {
+                ctx.available_rect()
+            } else {
+                screen
+            };
+            let bounds = transform.inverse() * backdrop;
             egui::Painter::new(ctx.clone(), LayerId::background(), bounds)
                 .rect_filled(bounds, 0., p.surface);
         }
-        if has_home {
+        if lower.is_some() {
+            transition::show_cross_activity_home(
+                ctx,
+                screen,
+                depth,
+                transform,
+                self.corner_clip,
+                self.squircle,
+                || shell(self),
+            );
+        } else if has_home {
             shell(self);
         }
         let id = Id::new("component-viewport");
@@ -535,13 +556,11 @@ impl Destination {
     }
 
     fn navigation_page(&mut self, ui: &mut Ui, nav: &mut NavController<&'static str>) {
-        if let Some((steps, origin)) = navigation::continuous(ui) {
+        if let Some((steps, origin)) = navigation::continuous(ui, self.expand_rows) {
             if steps == 0 {
                 nav.pop_until(|route| !matches!(*route, "Navigation test" | "Expansion detail"));
             } else {
-                if self.expand_rows && steps == 1 {
-                    self.selected = Some(origin);
-                }
+                self.selected = origin;
                 for _ in 0..steps {
                     nav.push("Navigation test");
                 }

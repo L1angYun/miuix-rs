@@ -17,6 +17,7 @@ use egui::{
     Color32, ColorImage, CursorIcon, EventFilter, Id, Key, Mesh, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, pos2, vec2,
 };
+use std::sync::{Arc, OnceLock};
 
 pub(super) const PITCH: f32 = 38.;
 pub(super) const HEIGHT: f32 = 26.;
@@ -36,6 +37,17 @@ pub enum ColorSpace {
     OkHsv,
     OkLab,
     OkLch,
+}
+
+type StopKey = (ColorSpace, usize, [u32; 3]);
+
+#[derive(Default)]
+struct Gradients;
+
+impl egui::cache::ComputerMut<StopKey, Arc<[Color32]>> for Gradients {
+    fn compute(&mut self, (space, channel, bits): StopKey) -> Arc<[Color32]> {
+        space.gradient(channel, bits.map(f32::from_bits)).into()
+    }
 }
 
 impl ColorSpace {
@@ -77,6 +89,21 @@ impl ColorSpace {
             Self::OkLab => OkLab::new(x * 100., (y - 0.5) * 150., (z - 0.5) * 150.).to_color(),
             Self::OkLch => OkLch::new(y * 100., z * 100., x * 360.).to_color(),
         }
+    }
+
+    // Match ColorPicker.kt's remember dependencies. Dragging a thumb never
+    // changes its own gradient. In particular, neither HSV hue ramp depends
+    // on any channel, and the saturation ramp is independent of brightness.
+    fn stops(self, ctx: &egui::Context, channel: usize, mut values: [f32; 3]) -> Arc<[Color32]> {
+        values[channel] = 0.;
+        if matches!(self, Self::Hsv | Self::OkHsv) {
+            match channel {
+                0 => values = [0.; 3],
+                1 => values[2] = 1.,
+                _ => {}
+            }
+        }
+        crate::presented::get::<_, Gradients, _>(ctx, (self, channel, values.map(f32::to_bits)))
     }
 
     fn gradient(self, channel: usize, mut values: [f32; 3]) -> Vec<Color32> {
@@ -167,27 +194,26 @@ pub(super) fn show(
     let before = *color;
     let mut selection = Selection::read(before, space, ui.data(|d| d.get_temp(id)));
     let old_channels = selection.channels;
-    let mut tracks = Vec::with_capacity(3);
-    for (i, name) in space.names().into_iter().enumerate() {
+    let names = space.names();
+    let tracks: [_; 3] = std::array::from_fn(|i| {
         let y = pitch * (i as f32 + f32::from(show_preview));
         let area = Rect::from_min_size(rect.min + vec2(0., y), vec2(width, track_height));
-        let hit = interact(
+        interact(
             ui,
             id.with((space, i)),
             area,
             &mut selection.channels[i],
-            name,
-        );
-        tracks.push((area, hit));
-    }
+            names[i],
+        )
+    });
     if old_channels != selection.channels {
         selection.base = space.color(selection.channels);
         *color = with_alpha(selection.base, before.a());
     }
-    for (i, (area, hit)) in tracks.into_iter().enumerate() {
-        if ui.is_rect_visible(area) {
-            let stops = space.gradient(i, selection.channels);
-            paint(ui, &hit, &stops, selection.channels[i]);
+    for (i, (hit, dragging)) in tracks.into_iter().enumerate() {
+        if ui.is_rect_visible(hit.rect) {
+            let stops = space.stops(ui.ctx(), i, selection.channels);
+            paint(ui, &hit, &stops, selection.channels[i], dragging);
         }
         response |= hit;
     }
@@ -223,6 +249,27 @@ pub(super) fn solid(ui: &Ui, id: Id, color: Color32) -> Color32 {
         .unwrap_or_else(|| with_alpha(color, 255))
 }
 
+#[derive(Clone, Copy, Hash)]
+pub(super) enum ImageKey {
+    Checkerboard,
+    Palette((usize, usize, bool)),
+}
+
+#[derive(Default)]
+struct Textures;
+
+type TextureSlot = Arc<OnceLock<TextureHandle>>;
+
+impl egui::cache::ComputerMut<ImageKey, TextureSlot> for Textures {
+    fn compute(&mut self, _: ImageKey) -> TextureSlot {
+        TextureSlot::default()
+    }
+}
+
+pub(super) fn visible_texture(ui: &Ui, key: ImageKey) -> TextureSlot {
+    crate::presented::get::<TextureSlot, Textures, _>(ui.ctx(), key)
+}
+
 pub(super) fn alpha_slider(
     ui: &Ui,
     id: Id,
@@ -233,30 +280,23 @@ pub(super) fn alpha_slider(
     rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
     let mut alpha = old;
-    let hit = interact(ui, id, rect, &mut alpha, "Alpha");
+    let (hit, dragging) = interact(ui, id, rect, &mut alpha, "Alpha");
     if alpha != old {
         *color = with_alpha(base, (255. * alpha).round() as u8);
     }
     if ui.is_rect_visible(rect) {
-        let checker_id = Id::new("miuix::color::checkerboard");
-        let checker = ui
-            .data(|d| d.get_temp::<TextureHandle>(checker_id))
-            .unwrap_or_else(|| {
-                let light = Color32::from_gray(0xcc);
-                let dark = Color32::from_gray(0xaa);
-                let image = ColorImage::new([2, 2], vec![light, dark, dark, light]);
-                let handle = ui.ctx().load_texture(
-                    "Transparency grid",
-                    image,
-                    TextureOptions::NEAREST_REPEAT,
-                );
-                ui.data_mut(|d| d.insert_temp(checker_id, handle.clone()));
-                handle
-            });
-        texture(ui, rect, CAP, &checker, |pos| {
+        let slot = visible_texture(ui, ImageKey::Checkerboard);
+        let checker = slot.get_or_init(|| {
+            let light = Color32::from_gray(0xcc);
+            let dark = Color32::from_gray(0xaa);
+            let image = ColorImage::new([2, 2], vec![light, dark, dark, light]);
+            ui.ctx()
+                .load_texture("Transparency grid", image, TextureOptions::NEAREST_REPEAT)
+        });
+        texture(ui, rect, CAP, checker, |pos| {
             ((pos - rect.min) / 6.).to_pos2()
         });
-        paint(ui, &hit, &[Color32::TRANSPARENT, base], alpha);
+        paint(ui, &hit, &[Color32::TRANSPARENT, base], alpha, dragging);
     }
     hit
 }
@@ -285,13 +325,14 @@ pub(super) fn texture(
     ui.painter().add(mesh);
 }
 
-fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> Response {
+fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> (Response, bool) {
     let hit = ui
         .interact(rect, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::PointingHand);
     let rtl = ui.layout().prefer_right_to_left();
     let travel = rect.width() - HEIGHT;
     let gesture = slider_pointer(ui, &hit, false, || id.with(rtl));
+    let dragging = gesture.edit.as_ref().is_some_and(|p| !p.tap && !p.released);
     if hit.enabled() {
         let logical_x = |p: Pos2| {
             if rtl {
@@ -301,12 +342,17 @@ fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> Respons
             }
         };
         // Hit-test the visible thumb on down, including mid-animation.
-        let progress = ui
-            .data(|d| d.get_temp::<f32>(id.with("painted_progress")))
-            .unwrap_or(*value)
-            .clamp(0., 1.);
+        let progress = if gesture.pressed {
+            ui.data(|d| d.get_temp::<f32>(id.with("painted_progress")))
+                .unwrap_or(*value)
+        } else {
+            *value
+        }
+        .clamp(0., 1.);
         let thumb_x = gesture.grabbed(ui, id, CAP + travel * progress);
-        if let Some(pointer) = gesture.edit {
+        // A controlled picker can change externally during a drag. Only a
+        // new horizontal delta may override it, never an idle frame or up.
+        if let Some(pointer) = gesture.edit.filter(|p| p.moved) {
             hit.request_focus();
             let x = logical_x(if pointer.tap {
                 pointer.origin
@@ -346,16 +392,18 @@ fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> Respons
         }
     }
     hit.widget_info(|| WidgetInfo::slider(hit.enabled(), f64::from(*value), name));
-    hit
+    (hit, dragging)
 }
 
-fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32) {
+fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool) {
     let rect = hit.rect;
     let rtl = ui.layout().prefer_right_to_left();
     let travel = rect.width() - HEIGHT;
     let color_at = |i: usize| stops[if rtl { stops.len() - 1 - i } else { i }];
     // Constant endpoint caps flank the gradient's full thumb travel.
     let mut mesh = Mesh::default();
+    mesh.reserve_vertices(2 * stops.len());
+    mesh.reserve_triangles(2 * (stops.len() - 1));
     for i in 0..stops.len() {
         let x = rect.left() + CAP + travel * i as f32 / (stops.len() - 1) as f32;
         let color = color_at(i);
@@ -396,7 +444,7 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32) {
         );
     }
     let target = value.clamp(0., 1.);
-    let progress = slider_fraction(ui, hit.id.with("indicator"), target, hit.dragged());
+    let progress = slider_fraction(ui, hit.id.with("indicator"), target, dragging);
     ui.data_mut(|d| d.insert_temp(hit.id.with("painted_progress"), progress));
     let (x, y) = if crate::typography::uses_platform_metrics(ui) {
         let scale = ui.pixels_per_point();
@@ -414,6 +462,32 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32) {
     indicator(ui, center, 25.);
 }
 
+// Like PaletteGrid's normalized glow brush, the angular samples and their
+// topology are shared by every ring at a given tessellation density.
+#[derive(Default)]
+struct Glow;
+
+impl egui::cache::ComputerMut<u32, Mesh> for Glow {
+    fn compute(&mut self, segments: u32) -> Mesh {
+        let mut glow = Mesh::default();
+        glow.reserve_vertices(4 * segments as usize);
+        glow.reserve_triangles(6 * segments as usize);
+        for i in 0..segments {
+            let step = egui::Vec2::angled(std::f32::consts::TAU * i as f32 / segments as f32);
+            for (r, alpha) in [(0.08, 0), (0.16, 64), (0.4, 64), (0.48, 0)] {
+                glow.colored_vertex((step * r).to_pos2(), Color32::from_black_alpha(alpha));
+            }
+            for j in 0..3 {
+                let a = 4 * i + j;
+                let b = 4 * ((i + 1) % segments) + j;
+                glow.add_triangle(a, a + 1, b);
+                glow.add_triangle(b, a + 1, b + 1);
+            }
+        }
+        glow
+    }
+}
+
 pub(super) fn indicator(ui: &Ui, center: Pos2, scale: f32) {
     let scale = scale.clamp(0., 25.);
     if scale <= 0. {
@@ -421,22 +495,11 @@ pub(super) fn indicator(ui: &Ui, center: Pos2, scale: f32) {
     }
     // PaletteGrid normalizes the same 20dp ring and 2dp glow to a 25dp cell.
     // Both edges of the shadow use a linear radial gradient.
-    let mut glow = Mesh::default();
     let segments = (12. * (0.48 * scale * ui.pixels_per_point()).sqrt())
         .ceil()
         .clamp(16., 96.) as u32;
-    for i in 0..segments {
-        let step = egui::Vec2::angled(std::f32::consts::TAU * i as f32 / segments as f32) * scale;
-        for (r, alpha) in [(0.08, 0), (0.16, 64), (0.4, 64), (0.48, 0)] {
-            glow.colored_vertex(center + step * r, Color32::from_black_alpha(alpha));
-        }
-        for j in 0..3 {
-            let a = 4 * i + j;
-            let b = 4 * ((i + 1) % segments) + j;
-            glow.add_triangle(a, a + 1, b);
-            glow.add_triangle(b, a + 1, b + 1);
-        }
-    }
+    let mut glow = crate::presented::get::<Mesh, Glow, _>(ui.ctx(), segments);
+    glow.transform(egui::emath::TSTransform::new(center.to_vec2(), scale));
     ui.painter().add(glow);
     // epaint 0.32 tessellates circle strokes outside their radius. Use
     // the inner radius here instead of Compose's stroke centerline.
@@ -455,6 +518,39 @@ mod tests {
         typography::{FontWeight, set_platform_metrics},
     };
     use egui::{CentralPanel, Context, Event, Frame, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn gradient_cache_respects_channel_dependencies_and_releases_unused_stops() {
+        let ctx = Context::default();
+        let initial = [0.25, 0.50, 0.75];
+        let mut saved = Vec::new();
+        let _ = ctx.run(Default::default(), |ctx| {
+            for space in ColorSpace::ALL {
+                for channel in 0..3 {
+                    let a = space.stops(ctx, channel, initial);
+                    assert_eq!(&*a, space.gradient(channel, initial));
+                    let mut values = initial;
+                    values[channel] = 0.;
+                    if matches!(space, ColorSpace::Hsv | ColorSpace::OkHsv) {
+                        if channel == 0 {
+                            values = [0.; 3];
+                        } else if channel == 1 {
+                            values[2] = 0.;
+                        }
+                    }
+                    let b = space.stops(ctx, channel, values);
+                    assert!(Arc::ptr_eq(&a, &b));
+                    saved.push(Arc::downgrade(&a));
+                }
+            }
+            let a = ColorSpace::OkLch.stops(ctx, 0, initial);
+            let b = ColorSpace::OkLch.stops(ctx, 0, [initial[0], 0.25, initial[2]]);
+            assert_ne!(a, b);
+        });
+        assert!(saved.iter().all(|s| s.upgrade().is_some()));
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(saved.iter().all(|s| s.upgrade().is_none()));
+    }
 
     #[test]
     fn fractional_density_rounds_tracks_and_gaps_separately_and_keeps_ring_inside() {

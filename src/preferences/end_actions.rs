@@ -65,11 +65,20 @@ fn group<R>(
         .unwrap_or(ui.layout().main_dir == Direction::LeftToRight);
     let dropdown = icon == Some(Symbol::CallOutMenu);
     ui.spacing_mut().item_spacing.x = dp(8.);
+    // Decorative slots participate in layout and consume their usual auto
+    // ids, but the preference owns the hit target. Only an actual tooltip
+    // needs a separate interaction.
     let arrow = icon.map(|symbol| {
         let size = vec2(dp(10.).min(ui.available_width()), dp(16.));
-        let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
+        let (_, space) = ui.allocate_space(size);
+        let slot = ui.layout().align_size_within_rect(size, space);
         (symbol, slot)
     });
+    // Toggling the heading's click action must not move keyboard focus
+    // between controls in the slider's custom end content.
+    if arrow.is_none() {
+        ui.skip_ahead_auto_ids(1);
+    }
     if let Some(before) = before_value {
         // SliderPreference puts the value and custom actions in a separate
         // Row. Only the gap from that group to the chevron is eight dp.
@@ -92,12 +101,15 @@ fn group<R>(
         // wrapped lines before BasicComponent resolves the actual row height.
         let layout = text.layout(ui, vec2(width, f32::INFINITY));
         let size = vec2(dp(layout.size.x).min(width), dp(layout.size.y));
-        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-        if layout.has_visual_overflow() {
-            response.on_hover_text(value);
-        }
-        (rect, layout)
+        let (id, space) = ui.allocate_space(size);
+        let rect = ui.layout().align_size_within_rect(size, space);
+        (id, rect, layout)
     });
+    // Keep custom actions on the same ids when the bound value appears,
+    // disappears or is squeezed out. This reserves no visual space.
+    if text.is_none() {
+        ui.skip_ahead_auto_ids(1);
+    }
     let result = after_value(ui);
     let row = ui.min_rect();
     let center = |mut slot: Rect| {
@@ -127,11 +139,18 @@ fn group<R>(
             paint(ui, symbol, rect, tint, mirror);
         }
     }
-    if let Some((rect, layout)) = text {
+    if let Some((id, rect, layout)) = text {
         let rect = center(rect);
+        // A scrolled-out popup trigger still needs its measured anchor,
+        // but the clipped galley can stay out of the display list.
         anchor = anchor.union(rect);
-        ui.painter_at(rect)
-            .galley(rect.min + layout.offset, layout.galley, tint);
+        if ui.is_rect_visible(rect) {
+            if layout.has_visual_overflow() {
+                ui.interact(rect, id, Sense::hover()).on_hover_text(value);
+            }
+            ui.painter_at(rect)
+                .galley(rect.min + layout.offset, layout.galley, tint);
+        }
     }
     (anchor, result)
 }
@@ -157,18 +176,23 @@ fn fitted_image(slot: Rect, frame: Vec2, ratio: f32, scale: f32, mirror: bool) -
 }
 
 fn paint(ui: &Ui, symbol: Symbol, rect: Rect, tint: Color32, mirror: bool) {
-    let layer = ui.layer_id();
-    let start = mirror.then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
     // The Image is allowed to overhang the action's bounds, but never the
     // viewport of the containing preference (including any scrolling clip).
-    let mut painter = ui.painter().clone();
-    if let Some(viewport) = ui
+    let viewport = ui
         .stack()
         .tags()
         .get_downcast::<Rect>("miuix.preference.clip")
-    {
-        painter.set_clip_rect(*viewport);
+        .copied()
+        .unwrap_or_else(|| ui.clip_rect());
+    // Test the actual artwork against its parent clip before locking the
+    // graphics list for the RTL transform. The slot itself may be clipped.
+    if !viewport.intersects(rect) || !ui.painter().is_visible() {
+        return;
     }
+    let mut painter = ui.painter().clone();
+    painter.set_clip_rect(viewport);
+    let layer = ui.layer_id();
+    let start = mirror.then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
     symbol.paint_weighted(&painter, rect, tint, 250.);
     if let Some(index) = start {
         // Mirror just the Next image. Keep the original texture and its

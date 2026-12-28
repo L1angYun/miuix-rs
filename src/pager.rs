@@ -4,9 +4,10 @@
 
 //! Horizontal page selection and fling settling for bottom bars and rails.
 
+use crate::nav::GestureVelocity;
 use egui::{
     Context, Event, InputState, MouseWheelUnit, Pos2, Rect, TouchDeviceId, TouchId, TouchPhase,
-    Vec2, util::History,
+    Vec2,
 };
 
 pub const PAGER_STIFFNESS: f32 = 322.2;
@@ -25,13 +26,13 @@ struct Drag {
     last: Pos2,
     accumulated: Vec2,
     acquired: bool,
-    history: History<f32>,
+    history: GestureVelocity,
 }
 
 #[derive(Clone, Debug)]
 struct Wheel {
     last: f64,
-    history: History<f32>,
+    history: GestureVelocity,
     single_velocity: f32,
     from: f32,
     to: f32,
@@ -245,7 +246,7 @@ impl PagerState {
                 }
             } else {
                 self.wheel = None;
-                let mut history = History::new(1..32, 0.1);
+                let mut history = GestureVelocity::default();
                 history.add(now, pos.x);
                 self.drag = Some(Drag {
                     id: finger,
@@ -282,7 +283,7 @@ impl PagerState {
             // keep the other contacts alive. Preserve displacement, never
             // the spatial jump or the previous finger's velocity.
             (drag.id, drag.last) = drag.other.remove(0);
-            drag.history = History::new(1..32, 0.1);
+            drag.history = GestureVelocity::default();
             drag.history.add(now, drag.last.x);
             return drag.acquired;
         }
@@ -380,7 +381,7 @@ impl PagerState {
         self.velocity = 0.;
         let wheel = self.wheel.get_or_insert_with(|| Wheel {
             last: now,
-            history: History::new(1..32, 0.1),
+            history: GestureVelocity::default(),
             single_velocity: 0.,
             from: self.position,
             to: next,
@@ -421,6 +422,17 @@ impl PagerState {
             self.wheel = None;
             self.position = self.target as f32;
             self.velocity = 0.;
+            return;
+        }
+        // Programmatic animations and idle pages have no contacts to
+        // arbitrate. Avoid looking up modal layers and per-frame ownership.
+        if self.drag.is_none()
+            && self.wheel.is_none()
+            && ctx.input(|i| {
+                i.raw_scroll_delta.x == 0.
+                    && !i.events.iter().any(|e| matches!(e, Event::Touch { .. }))
+            })
+        {
             return;
         }
         if mode.is_none()
@@ -615,6 +627,23 @@ impl PagerState {
         self.position = self.position.min(last as f32);
         let frame = ctx.cumulative_frame_nr();
         if self.frame != Some(frame) {
+            if self
+                .frame
+                .is_some_and(|last_frame| frame.wrapping_sub(last_frame) > 1)
+            {
+                // An omitted nested pager cannot observe UP, Cancel or the
+                // wheel timeout while its parent is offscreen. Restore the
+                // nearest selection without replaying that old fling.
+                if self.is_dragging() {
+                    self.target = self.position.round() as usize;
+                    self.position = self.target as f32;
+                    self.velocity = 0.;
+                    self.spring_remainder_ns = 0;
+                }
+                self.drag = None;
+                self.wheel = None;
+                self.horizontal_children.clear();
+            }
             self.frame = Some(frame);
             self.input(ctx, viewport, last, gesture, owner);
             self.horizontal_children.clear();

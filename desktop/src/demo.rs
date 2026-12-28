@@ -22,7 +22,7 @@ const ICONS: [Symbol; 5] = [
     Symbol::Book,
     Symbol::AppSettings,
 ];
-const BACKDROP: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
+pub(crate) const BACKDROP: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
 pub struct Demo {
     page: usize,
     readme: bool,
@@ -516,6 +516,71 @@ mod tests {
 mod layout_tests {
     use super::*;
     use egui::Pos2;
+
+    #[test]
+    fn cross_activity_keeps_home_glass_in_screen_space_and_releases_its_mask() {
+        use egui::epaint::Primitive;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 840.));
+        for enabled in [true, false] {
+            let ctx = Context::default();
+            let mut app = Demo::new(0, false, false);
+            app.transition_style(1);
+            app.settings.corner_clip = enabled;
+            app.settings.top = false;
+            let render = |app: &mut Demo, time| {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| app.show(ctx));
+                ctx.tessellate(out.shapes, out.pixels_per_point)
+            };
+            let glass = |jobs: Vec<egui::ClippedPrimitive>| {
+                let mut markers = 0;
+                for job in jobs {
+                    match job.primitive {
+                        Primitive::Callback(_) => markers += 1,
+                        Primitive::Mesh(m)
+                            if m.texture_id == BACKDROP
+                                && m.calc_bounds().width() > screen.width() * 0.5 =>
+                        {
+                            for v in &m.vertices {
+                                let sample = screen.min + v.uv.to_vec2() * screen.size();
+                                assert!(sample.distance(v.pos) < 0.001);
+                            }
+                            return (m.calc_bounds(), markers);
+                        }
+                        _ => {}
+                    }
+                }
+                panic!("missing Home glass navigation");
+            };
+            render(&mut app, 0.);
+            let (rest, before) = glass(render(&mut app, 0.02));
+            app.routes.open("Navigation test").unwrap();
+            render(&mut app, 0.04);
+            let (pushing, markers) = glass(render(&mut app, 0.15));
+            assert!(pushing.left() < rest.left());
+            assert_eq!(markers, before + usize::from(enabled));
+            render(&mut app, 0.65);
+            app.routes.return_to_main();
+            let (parked, _) = glass(render(&mut app, 0.70));
+            let drift = miuix::nav::CrossActivitySample::default()
+                .frame_at_depth(1., false)
+                .translation;
+            assert!((parked.min - rest.min - drift).length() < 0.001);
+            let (returning, markers) = glass(render(&mut app, 0.79));
+            assert!(parked.left() < returning.left() && returning.left() < rest.left());
+            assert_eq!(markers, before + usize::from(enabled));
+            assert_eq!(glass(render(&mut app, 1.30)), (rest, before));
+            assert!(
+                ctx.layer_transform_to_global(egui::LayerId::background())
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn glass_preserves_bottom_gap_with_wrapped_captions_and_sidebar_replaces_it_on_wide_screens() {
         for (width, height) in [

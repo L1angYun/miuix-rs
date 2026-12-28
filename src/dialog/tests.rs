@@ -72,6 +72,21 @@ fn entrance_uses_physical_pixels_and_keeps_its_initial_spring_after_resize() {
 }
 
 #[test]
+fn compact_entry_stays_opaque_when_resized_and_reduced_motion_stays_settled() {
+    for glass in [false, true] {
+        let mut m = Motion::new(glass);
+        m.update(0., true, false, 0., 180., true);
+        m.update(0.04, true, true, 0., 180., true);
+        assert!(m.position > 0. && m.position < 1.);
+        near(m.centered_alpha(), 1.);
+        m.update(0.05, true, true, 0., 180., false);
+        m.update(0.06, true, true, 0., 180., true);
+        near(m.dim, 1.);
+        assert!(!m.moving());
+    }
+}
+
+#[test]
 fn compact_exit_stops_one_point_from_the_edge_and_keeps_committed_back() {
     for (back, exit_ms) in [(0., 150.), (0.5, 40.)] {
         let mut m = Motion::default();
@@ -249,6 +264,31 @@ fn actual_panel_uses_the_client_origin_and_bottom_inset_in_both_layouts() {
 }
 
 #[test]
+fn live_reflow_and_frozen_exit_follow_the_current_viewport() {
+    let mut s = Scene::new(PHONE);
+    s.settle();
+    s.screen = Rect::from_min_size(pos2(40., 20.), DESKTOP);
+    let wide = s.idle(1.1).rect.unwrap();
+    near(wide.center().x, s.screen.center().x);
+    near(wide.center().y, s.screen.center().y - 6.);
+    near(wide.width(), 420.);
+    s.idle(1.2);
+    let calls = s.calls;
+    s.open = false;
+    s.idle(1.3);
+    s.screen = Rect::from_min_size(pos2(14., 36.), PHONE);
+    let narrow = s.idle(1.34);
+    let panel = narrow.rect.unwrap();
+    assert!(narrow.painted_body);
+    assert!((panel.center().x - s.screen.center().x).abs() < 0.1);
+    assert!((panel.width() - (PHONE.x - 24.)).abs() < 0.1);
+    assert!(panel.bottom() > s.screen.bottom() - 12.);
+    assert!(panel.top() < s.screen.bottom());
+    assert_eq!(s.calls, calls);
+    assert!(s.idle(1.6).finished);
+}
+
+#[test]
 fn cancelling_back_restores_the_panel_before_the_scrim() {
     let mut s = Scene::new(PHONE);
     let rest = s.settle();
@@ -269,6 +309,9 @@ fn cancelling_back_restores_the_panel_before_the_scrim() {
     let fading = s.idle(1.425);
     assert!((dim(&fading) - 0.8653).abs() < 0.02);
     assert_eq!(s.idle(1.5).dim, rest.dim);
+    s.idle(1.6);
+    s.idle(1.7);
+    assert!(!s.ctx.has_requested_repaint());
     assert!(s.open);
 }
 
@@ -345,6 +388,139 @@ fn reduced_motion_honors_dismiss_policy_and_explicit_close() {
             let hidden = s.idle(1.4);
             assert!(!hidden.finished && hidden.rect.is_none() && hidden.button.is_none());
         }
+    }
+}
+
+#[test]
+fn consecutive_back_events_visit_only_the_live_top_dialog() {
+    for animate in [false, true] {
+        let ctx = Context::default();
+        if !animate {
+            ctx.style_mut(|s| s.animation_time = 0.);
+        }
+        let mut open = [false; 3];
+        let mut frame = |time, add: Option<usize>, back: Option<Key>| {
+            if let Some(index) = add {
+                open[index] = true;
+            }
+            let mut dismissed = [false; 3];
+            let mut leftover = false;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                    events: back.map(key).unwrap_or_default(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    for (index, visible) in open.iter_mut().enumerate() {
+                        let body = |ui: &mut Ui| {
+                            let trigger = ui.button("Open");
+                            if add == Some(index + 1) {
+                                trigger.request_focus();
+                            }
+                        };
+                        let id = Id::new(("stack", index));
+                        let result = if index == 1 {
+                            Dialog::glass("").id(id).show(ctx, visible, body)
+                        } else {
+                            Dialog::new("").id(id).show_open(ctx, visible, body)
+                        };
+                        dismissed[index] |= result.dismiss_requested;
+                    }
+                    leftover |= back.is_some_and(|key| ctx.input(|i| i.key_pressed(key)));
+                },
+            );
+            (dismissed, leftover)
+        };
+        frame(0., Some(0), None);
+        frame(1., Some(1), None);
+        frame(2., Some(2), None);
+        // The previous egui modal can still be the middle layer after the
+        // last dialog's first sizing pass.
+        assert_eq!(
+            frame(3., None, Some(Key::Escape)),
+            ([false, false, true], false)
+        );
+        assert_eq!(
+            frame(3.016, None, Some(Key::BrowserBack)),
+            ([false, true, false], false)
+        );
+        assert_eq!(
+            frame(3.032, None, Some(Key::Escape)),
+            ([true, false, false], false)
+        );
+        assert!(ctx.memory(|memory| memory.focused().is_none()));
+        // The frozen panels are still visible with animation enabled.
+        assert_eq!(
+            frame(3.048, None, Some(Key::BrowserBack)),
+            ([false; 3], true)
+        );
+        assert_eq!(frame(4., None, Some(Key::Escape)), ([false; 3], true));
+        frame(4.1, None, None);
+        frame(4.2, None, None);
+        assert!(!ctx.has_requested_repaint());
+        let key = BackLayer::registry(&ctx);
+        assert!(ctx.data(|data| data.get_temp::<Vec<BackLayer>>(key).is_none()));
+    }
+}
+
+#[test]
+fn predictive_back_affects_only_the_top_dialog_and_yields_to_popups() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = [true; 2];
+    let mut frame = |progress, popup| {
+        let mut widths = [0.; 2];
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                events: if popup { key(Key::Escape) } else { vec![] },
+                ..Default::default()
+            },
+            |ctx| {
+                let id = Id::new("inner popup");
+                if popup {
+                    Popup::open_id(ctx, id);
+                }
+                let outer = Dialog::new("Parent").back_progress(progress).show_open(
+                    ctx,
+                    &mut open[0],
+                    |_| {},
+                );
+                let inner =
+                    Dialog::glass("Child")
+                        .back_progress(progress)
+                        .show(ctx, &mut open[1], |_| {
+                            if popup {
+                                Popup::close_id(ctx, id);
+                            }
+                        });
+                assert!(!outer.dismiss_requested && !inner.dismiss_requested);
+                widths = [outer.rect.unwrap().width(), inner.rect.unwrap().width()];
+            },
+        );
+        widths
+    };
+    frame(0., false);
+    let rest = frame(0., false);
+    let held = frame(0.5, false);
+    assert_eq!(held[0], rest[0]);
+    assert!((held[1] - rest[1] * 0.9).abs() < 0.1);
+    assert_eq!(frame(0.5, true), rest);
+}
+
+#[test]
+fn locked_top_dialog_consumes_back_until_explicitly_hidden() {
+    for back in [Key::Escape, Key::BrowserBack] {
+        let mut s = Scene::new(PHONE);
+        s.allow = false;
+        s.settle();
+        assert!(!s.frame(1.1, key(back)).requested);
+        assert!(s.open && !s.ctx.input(|i| i.key_pressed(back)));
+        s.open = false;
+        assert!(!s.frame(1.2, key(back)).requested);
+        assert!(s.ctx.input(|i| i.key_pressed(back)));
     }
 }
 

@@ -3,12 +3,82 @@
 // Adapted from IconPage.kt's search overlay and legacy results.
 
 use super::{Pages, icon_catalog, inset};
-use egui::{Context, ScrollArea, TextEdit, TextureId, Ui};
+use egui::{Context, Id, ScrollArea, TextEdit, TextureId, Ui, emath::GuiRounding};
 use miuix::{Card, GlassSearchOverlay, Icon, Palette, Preference, Symbol};
 
 const SUGGESTIONS: [&str; 3] = ["Alarm", "Search", "Settings"];
 const MATERIAL_THRESHOLD: f32 = GlassSearchOverlay::VERTICAL_PADDING + 4.;
 const RESULTS_ID: &str = "icon.results";
+const RESULT_PADDING: f32 = 4.;
+
+/// Unlike the icon grid, BasicComponent titles can wrap. Reserve one line
+/// for unvisited rows and retain actual heights only for this result list.
+/// Offsets allow a scrollbar jump without laying out the preceding titles.
+#[derive(Default)]
+pub(super) struct ResultRows {
+    scroll: Option<Id>,
+    block_press: bool,
+    metrics: Option<(f32, f32, bool, miuix::typography::TextStyle)>,
+    offsets: Vec<f32>,
+}
+
+impl ResultRows {
+    fn prepare(&mut self, ui: &Ui, count: usize) {
+        let density = ui.pixels_per_point();
+        let native = miuix::typography::uses_platform_metrics(ui);
+        let styles = miuix::typography::TextStyles::of(ui);
+        let title = miuix::typography::TextStyle {
+            font_size: styles.headline1.font_size,
+            ..styles.main
+        }
+        .medium();
+        let metrics = (ui.available_width(), density, native, title);
+        if self.metrics == Some(metrics) && self.offsets.len() == count + 1 {
+            return;
+        }
+        let dp = |v: f32| {
+            if native {
+                (v * density).round() / density
+            } else {
+                v
+            }
+        };
+        let line = dp(title.line_height_for(ui)).max(dp(24.));
+        let height = (2. * dp(16.) + line).max(dp(56.)).round_ui() + 2. * RESULT_PADDING;
+        self.offsets = (0..=count).map(|i| i as f32 * height).collect();
+        self.metrics = Some(metrics);
+    }
+
+    fn show(&mut self, ui: &mut Ui, count: usize, mut render: impl FnMut(&mut Ui, usize)) {
+        self.prepare(ui, count);
+        let clip = ui.clip_rect();
+        let origin = ui.cursor().top();
+        let first = self
+            .offsets
+            .partition_point(|&y| y <= clip.top() - origin)
+            .saturating_sub(1);
+        ui.add_space(self.offsets[first]);
+        // One push_id per row, even when the leading rows are virtualized.
+        ui.skip_ahead_auto_ids(first);
+        let mut end = first;
+        let mut delta = 0.;
+        while end < count && ui.cursor().top() < clip.bottom() && clip.is_positive() {
+            let top = ui.cursor().top();
+            render(ui, end);
+            let height = (ui.cursor().top() - top).round_ui();
+            let bottom = self.offsets[end] + height;
+            end += 1;
+            delta = bottom - self.offsets[end];
+            self.offsets[end] = bottom;
+        }
+        if delta != 0. {
+            for offset in &mut self.offsets[end + 1..] {
+                *offset += delta;
+            }
+        }
+        ui.add_space(self.offsets[count] - self.offsets[end]);
+    }
+}
 
 // The blur samples the entire results viewport. Its texture mesh limits the
 // top-to-bottom gradient to the search band, including any rail clearance.
@@ -37,9 +107,10 @@ pub(super) struct HeaderJump {
 
 impl Pages {
     pub(super) fn reset_query(&mut self) {
-        self.query.clear();
-        self.last_query.clear();
-        self.matches.clear();
+        self.query = String::new();
+        self.last_query = String::new();
+        self.matches = Vec::new();
+        self.search_rows = ResultRows::default();
         self.search_offset = 0.;
     }
 
@@ -129,7 +200,12 @@ impl Pages {
         } else {
             self.plain_search(ctx)
         };
-        if !overlay && !self.searching {
+        if !overlay
+            && !self.searching
+            && (self.search_rows.scroll.is_some()
+                || !self.query.is_empty()
+                || !self.last_query.is_empty())
+        {
             self.reset_query();
         }
         overlay
@@ -159,9 +235,6 @@ impl Pages {
         let mut query = std::mem::take(&mut self.query);
         let result = overlay.show(ctx, &mut open, &mut query, |ui, text| {
             self.search_pager.layer = Some((ctx.cumulative_pass_nr(), ui.layer_id()));
-            if super::keyboard_back(ui) {
-                ui.close();
-            }
             let area = bounds.intersect(ui.max_rect());
             let mut results = ui.new_child(egui::UiBuilder::new().max_rect(area));
             results.shrink_clip_rect(area);
@@ -215,51 +288,93 @@ impl Pages {
         if query != self.last_query {
             query.clone_into(&mut self.last_query);
             self.matches = icon_catalog::search(query);
-            // Replacing the search list cancels a previous fling or scroll
-            // animation as well as returning to the first result.
-            let id = ui.make_persistent_id(egui::Id::new(RESULTS_ID));
-            egui::scroll_area::State::default().store(ui.ctx(), id);
+            self.search_rows = ResultRows::default();
         }
         let suggestions = self.glass_top && query.trim().is_empty();
-        let empty = !suggestions && self.matches.is_empty();
+        let count = if suggestions {
+            SUGGESTIONS.len()
+        } else {
+            self.matches.len()
+        };
+        if count == 0 {
+            self.search_offset = 0.;
+            return None;
+        }
+        let id = ui.make_persistent_id(Id::new(RESULTS_ID));
+        let replaced = self.search_rows.scroll != Some(id);
+        if replaced {
+            // Closing and reopening with an empty query also replaces the
+            // list. Forget a previous fling, pending scroll and drag target.
+            egui::scroll_area::State::default().store(ui.ctx(), id);
+            self.search_rows.scroll = Some(id);
+        }
+        // Don't transfer an in-progress press or drag to the new list.
+        // Include the release frame, even after several query changes.
+        let previous_press = self.search_rows.block_press;
+        let blocked = replaced || previous_press;
+        self.search_rows.block_press = blocked && ui.input(|i| i.pointer.any_down());
+        let active = self.searching
+            && ui.is_enabled()
+            && ui.opacity() > 0.
+            && !previous_press
+            && !self.search_rows.block_press;
+        let source = if !active || blocked {
+            egui::scroll_area::ScrollSource::NONE
+        } else {
+            egui::scroll_area::ScrollSource::ALL
+        };
         let scroll = ScrollArea::vertical()
             .id_salt(RESULTS_ID)
+            .scroll_source(source)
             .auto_shrink([false, false]);
         let result = scroll.show(ui, |ui| {
-            let mut suggestion = None;
+            let mut hit = None;
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add_space(top);
-            if suggestions {
-                for title in SUGGESTIONS {
-                    if row(ui, title, None, self.weight) {
-                        suggestion = Some(title);
-                    }
+            self.search_rows.show(ui, count, |ui, i| {
+                let (title, icon) = if suggestions {
+                    (SUGGESTIONS[i], None)
+                } else {
+                    let symbol = self.matches[i];
+                    (symbol.name(), Some(symbol))
+                };
+                // Keep widget storage bounded by the row slots, not by the
+                // number of distinct queries typed over the page lifetime.
+                if ui
+                    .push_id(i, |ui| row(ui, title, icon, self.weight, active))
+                    .inner
+                {
+                    hit = Some(i);
                 }
-            } else {
-                for &icon in &self.matches {
-                    if row(ui, icon.name(), Some(icon), self.weight) {
-                        self.pending_icon = Some(icon);
-                        // IconPage delays the jump for 400ms to let search leave.
-                        self.jump_after = ui.input(|i| i.time) + 0.4;
-                        ui.close();
-                    }
-                }
-            }
+            });
             ui.add_space(100.);
-            suggestion
+            hit
         });
-        // Header and bottom insets alone may exceed a very short viewport.
-        self.search_offset = if empty { 0. } else { result.state.offset.y };
-        result.inner
+        self.search_offset = result.state.offset.y;
+        let index = result.inner?;
+        if !active || blocked {
+            return None;
+        }
+        if suggestions {
+            return Some(SUGGESTIONS[index]);
+        }
+        self.pending_icon = Some(self.matches[index]);
+        // IconPage delays the jump for 400ms to let search leave.
+        self.jump_after = ui.input(|i| i.time) + 0.4;
+        ui.close();
+        None
     }
 }
 
-fn row(ui: &mut Ui, title: &'static str, icon: Option<Symbol>, weight: f32) -> bool {
+fn row(ui: &mut Ui, title: &'static str, icon: Option<Symbol>, weight: f32, active: bool) -> bool {
     let mut clicked = false;
-    ui.add_space(4.);
+    ui.add_space(RESULT_PADDING);
     inset(ui, |ui| {
         Card::new().show(ui, |ui| {
-            let mut row = Preference::new(title).clickable();
+            let mut row = Preference::new(title);
+            if active {
+                row = row.clickable();
+            }
             if let Some(symbol) = icon {
                 row = row.start_action(move |ui| {
                     let tint = symbol
@@ -277,6 +392,69 @@ fn row(ui: &mut Ui, title: &'static str, icon: Option<Symbol>, weight: f32) -> b
             clicked = row.show(ui, |_| ()).response.clicked();
         });
     });
-    ui.add_space(4.);
+    ui.add_space(RESULT_PADDING);
     clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CentralPanel, Frame, Pos2, RawInput, Rect, scroll_area::ScrollBarVisibility, vec2};
+
+    #[test]
+    fn lazy_rows_keep_wrapped_heights_and_widget_ids_across_scroll() {
+        let ctx = Context::default();
+        let count = Symbol::ALL.len();
+        let mut rows = ResultRows::default();
+        let line = 56. + 2. * RESULT_PADDING;
+        let mut draw = |width, offset| {
+            let mut visible = Vec::new();
+            let mut extent = 0.;
+            // CentralPanel expands its minimum size to fill the screen before
+            // the callback. Resize the viewport itself, not its minimum width.
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 2. * line))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    visible.clear();
+                    ScrollArea::vertical()
+                        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                        .vertical_scroll_offset(offset)
+                        .show(ui, |ui| {
+                            assert_eq!(ui.available_width(), width);
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            let top = ui.cursor().top();
+                            rows.show(ui, count, |ui, i| {
+                                let wraps = i == 1 && ui.available_width() < 450.;
+                                let h = if wraps { line * 1.5 } else { line };
+                                let out = ui.push_id(i, |ui| ui.add_space(h));
+                                visible.push((i, out.response.id));
+                            });
+                            extent = ui.cursor().top() - top;
+                            // Allow the last result to align to the viewport top.
+                            ui.add_space(line);
+                        });
+                });
+            });
+            (visible, extent)
+        };
+        let (start, extent) = draw(400., 0.);
+        assert_eq!(start.len(), 2);
+        assert_eq!(extent, line * (count as f32 + 0.5));
+        let (next, scrolled) = draw(400., line);
+        assert_eq!(next[0], start[1]);
+        assert_eq!(scrolled, extent);
+        let (tail, jumped) = draw(400., extent - line);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0, count - 1);
+        assert_eq!(jumped, extent);
+        // An old wrap measurement cannot be reused after a width change.
+        let (wide_tail, resized) = draw(500., line * (count - 1) as f32);
+        assert_eq!(wide_tail, tail);
+        assert_eq!(resized, line * count as f32);
+        assert_eq!(draw(500., 0.).1, resized);
+        assert_eq!(draw(400., 0.).1, extent);
+    }
 }

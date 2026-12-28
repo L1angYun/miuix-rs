@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassNavigationBar.kt and GlassNavigationIndicator.kt (Apache-2.0).
 
-use super::{EDGE, Motion, Spring, TAU};
+use super::{EDGE, Motion, Spring};
 use egui::Ui;
+
+// Default FloatSpringSpec displacement, in the animated value's own units.
+const VISIBILITY_THRESHOLD: f32 = 0.01;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Timing {
     pub(super) changed: bool,
     pub(super) stationary: Option<[f32; 2]>,
-    running: bool,
-    edge_ns: u32,
+    running: [bool; 2],
+    edge_ns: [u32; 2],
     held: bool,
     pending_press: bool,
     press_ns: u32,
@@ -25,79 +28,70 @@ fn millis(remainder: &mut u32, dt: f32) -> f32 {
     (ns / 1_000_000) as f32 * 0.001
 }
 
-impl Spring {
-    fn feedback(&mut self, target: f32, spec: (f32, f32), dt: f32, threshold: f32) -> bool {
-        if !self.step(target, spec, dt) {
-            return false;
-        }
-        // For an underdamped spring Compose uses the envelope, not the
-        // instantaneous distance to the target, to decide when to snap.
-        let (damping, response) = spec;
-        let x = self.value - target;
-        let remaining = if damping < 1. {
-            let omega = TAU / response;
-            let y = (self.velocity / omega + damping * x) / (1. - damping * damping).sqrt();
-            x.hypot(y)
-        } else {
-            x.abs()
-        };
-        if remaining <= threshold {
-            *self = Self::at(target);
-            return false;
-        }
-        true
-    }
-}
-
 impl Motion {
-    fn step_edges(&mut self, dt: f32) -> bool {
-        let start = self.timing.changed && !self.timing.running;
-        if std::mem::take(&mut self.timing.changed) {
-            self.timing.edge_ns = 0;
+    fn step_edges(&mut self, dt: f32, density: f32) -> bool {
+        let changed = std::mem::take(&mut self.timing.changed);
+        if changed {
+            self.timing.edge_ns = [0; 2];
         }
-        // A fresh Animatable starts with a zero-time frame. Retargeting
-        // during a drag carries its velocity and last frame timestamp.
-        let step = if start {
-            0.
-        } else {
-            millis(&mut self.timing.edge_ns, dt)
-        };
-        let mut moving = false;
+        // Each edge has its own Animatable. One may have settled before
+        // the other is interrupted. Only a running edge carries its clock.
         for i in 0..2 {
-            moving |= self.edges[i].step(self.target[i], self.specs[i], step);
+            if !changed && !self.timing.running[i] {
+                continue;
+            }
+            let step = if changed && !self.timing.running[i] {
+                0.
+            } else {
+                millis(&mut self.timing.edge_ns[i], dt)
+            };
+            self.timing.running[i] = self.edges[i].step(
+                self.target[i],
+                self.specs[i],
+                step,
+                VISIBILITY_THRESHOLD / density,
+            );
         }
-        self.timing.running = moving;
-        moving
+        self.timing.running.contains(&true)
     }
 
-    fn step_press(&mut self, held: bool, scale: f32, dt: f32) -> bool {
-        // animate*AsState receives a target after composition. The next
-        // frame initializes that animation without advancing its value.
-        if self.timing.held != held {
+    fn step_press(&mut self, held: bool, pressed_scale: f32, dt: f32) -> bool {
+        // animate*AsState receives the new target after composition. Sample
+        // the previous animation on this frame, including a short release.
+        let was_held = self.timing.held;
+        let mut moving = std::mem::take(&mut self.timing.pending_press);
+        if !moving {
+            let step = millis(&mut self.timing.press_ns, dt);
+            let scale_spec = if was_held { (0.99, 0.15) } else { (0.99, 0.3) };
+            let fill_spec = if was_held { (1., 0.2) } else { (0.95, 0.35) };
+            moving = self.scale.step(
+                if was_held { pressed_scale } else { 1. },
+                scale_spec,
+                step,
+                VISIBILITY_THRESHOLD,
+            );
+            moving |= self.fill.step(
+                f32::from(was_held),
+                fill_spec,
+                step,
+                VISIBILITY_THRESHOLD / self.timing.fill_span.max(VISIBILITY_THRESHOLD),
+            );
+        }
+        if was_held != held {
+            // Press feedback restarts from the displayed values with a
+            // zero-time frame. A one-frame tap may already be at rest.
             self.timing.held = held;
-            self.timing.pending_press = true;
             self.timing.press_ns = 0;
-            self.scale.velocity = 0.;
-            self.fill.velocity = 0.;
-            return true;
+            self.scale = Spring::at(self.scale.value);
+            self.fill = Spring::at(self.fill.value);
+            let scale = if held { pressed_scale } else { 1. };
+            moving = self.scale.value != scale || self.fill.value != f32::from(held);
+            self.timing.pending_press = moving;
         }
-        if std::mem::take(&mut self.timing.pending_press) {
-            return true;
-        }
-        let step = millis(&mut self.timing.press_ns, dt);
-        let scale_spec = if held { (0.99, 0.15) } else { (0.99, 0.3) };
-        let fill_spec = if held { (1., 0.2) } else { (0.95, 0.35) };
-        let mut moving = self.scale.feedback(scale, scale_spec, step, 0.01);
-        moving |= self.fill.feedback(
-            f32::from(held),
-            fill_spec,
-            step,
-            0.01 / self.timing.fill_span.max(0.01),
-        );
         moving
     }
 
-    fn advance(&mut self, dt: f32, scale: f32, rest: [f32; 2]) -> bool {
+    fn advance(&mut self, dt: f32, pressed_scale: f32, rest: [f32; 2], density: f32) -> bool {
         let held = self.gesture.is_some();
         let release = !held && self.timing.held;
         // A mouse in a remeasured bar has zero delta on the next layout.
@@ -110,8 +104,8 @@ impl Motion {
         if !held && !release {
             self.aim(rest, false, None);
         }
-        let mut moving = self.step_edges(dt);
-        moving |= self.step_press(held, scale, dt);
+        let mut moving = self.step_edges(dt, density);
+        moving |= self.step_press(held, pressed_scale, dt);
         if release {
             // The final drag step belongs to the old pointer handler.
             // Commit the selected slot after that frame, using its velocity.
@@ -125,7 +119,7 @@ impl Motion {
     pub(super) fn animate(&mut self, ui: &Ui, min_height: f32, rest: [f32; 2]) {
         let frame = ui.ctx().cumulative_frame_nr();
         let held = self.gesture.is_some();
-        let scale = if held {
+        let pressed_scale = if held || self.timing.held {
             crate::glass_press_scale(min_height - 2. * EDGE, 1.)
         } else {
             1.
@@ -135,13 +129,20 @@ impl Motion {
                 self.aim(rest, false, None);
             }
             self.edges = self.target.map(Spring::at);
-            self.scale = Spring::at(scale);
+            self.scale = Spring::at(if held { pressed_scale } else { 1. });
             self.fill = Spring::at(f32::from(held));
             self.timing = Timing {
                 held,
                 ..Timing::default()
             };
-        } else if self.frame != frame && self.advance(ui.input(|i| i.stable_dt), scale, rest) {
+        } else if self.frame != frame
+            && self.advance(
+                ui.input(|i| i.stable_dt),
+                pressed_scale,
+                rest,
+                ui.pixels_per_point(),
+            )
+        {
             ui.ctx().request_repaint();
         }
         self.frame = frame;
@@ -233,6 +234,75 @@ mod tests {
     use super::ContentTween;
 
     #[test]
+    fn wide_bar_edges_stop_requesting_frames_even_at_high_refresh_rates() {
+        for (hz, density, left) in [(120, 1.75, 2560.), (240, 3.5, 16381.)] {
+            let mut state = Motion::new([3., 93.]);
+            let rest = [left, left + 90.];
+            let advance = |state: &mut Motion| state.advance(1. / hz as f32, 0.9, rest, density);
+            let mut frames = 0;
+            while advance(&mut state) {
+                frames += 1;
+                assert!(frames < 2 * hz, "still moving at {hz} Hz, target {left}");
+            }
+            assert!(frames > hz);
+            assert_eq!(state.edges.map(|edge| edge.value), rest);
+            assert_eq!(state.edges.map(|edge| edge.velocity), [0.; 2]);
+            assert!(!advance(&mut state));
+        }
+    }
+
+    #[test]
+    fn a_short_press_samples_the_last_down_frame_before_reversing() {
+        // Compose click trace, 60 Hz. Release arrives on frame 10 and
+        // the new animate*AsState transition initializes on frame 11.
+        let mut state = Motion::new([3., 93.]);
+        state.timing.fill_span = 35. / 255.;
+        for frame in 4..=25 {
+            let moving = state.step_press(frame < 10, 0.9, 1. / 60.);
+            assert_eq!(moving, frame < 24);
+            let (scale, alpha) = match frame {
+                10 | 11 => (0.9134019, 57.),
+                12 => (0.9173108, 56.),
+                15 => (0.9484103, 48.),
+                23 => (1., 34.),
+                24 => (1., 31.),
+                _ => continue,
+            };
+            assert!((state.scale.value - scale).abs() < 0.00002, "frame {frame}");
+            assert_eq!((31. + 35. * state.fill.value).round(), alpha);
+        }
+        assert!(state.step_press(true, 0.9, 1. / 60.));
+        assert!(!state.step_press(false, 0.9, 1. / 60.));
+        assert_eq!(state.scale.value, 1.);
+        assert_eq!(state.fill.value, 0.);
+    }
+
+    #[test]
+    fn retarget_only_carries_the_clock_of_an_unfinished_edge() {
+        // The leading and trailing edges in the Compose click trace reach
+        // their individual FloatSpringSpec durations on frames 58 and 67.
+        let density = 1.75;
+        let first = [5.25 / density, 144.35 / density];
+        let second = [126.85 / density, 265.95 / density];
+        let mut state = Motion::new(first);
+        for frame in 4..=67 {
+            let moving = state.advance(1. / 60., 0.9, second, density);
+            assert_eq!(moving, frame < 67);
+            assert_eq!(state.timing.running, [frame < 67, frame < 58]);
+            if frame == 58 {
+                let mut reversed = state;
+                assert!(reversed.advance(1. / 60., 0.9, first, density));
+                assert_ne!(reversed.edges[0].value, state.edges[0].value);
+                assert_eq!(reversed.edges[1].value, second[1]);
+                assert_eq!(reversed.edges[1].velocity, 0.);
+                assert!(reversed.advance(1. / 60., 0.9, first, density));
+                assert!(reversed.edges[1].value < second[1]);
+            }
+        }
+        assert_eq!(state.edges.map(|edge| edge.value), second);
+    }
+
+    #[test]
     fn content_fade_matches_compose_across_short_press_reversals() {
         let mut tabs = [ContentTween::still(0., 3); 3];
         for frame in 4..=27 {
@@ -297,11 +367,7 @@ mod tests {
                 22 => active = state.release(last, layout).unwrap(),
                 _ => {}
             }
-            state.advance(
-                1. / 60.,
-                if frame < 22 { 0.9 } else { 1. },
-                at_slot(active, layout.slot),
-            );
+            state.advance(1. / 60., 0.9, at_slot(active, layout.slot), scale);
             let expected = match frame {
                 9 => [5.25, 144.35, 0.923271],
                 15 => [23.787949, 212.86922, 0.9],

@@ -21,6 +21,9 @@ impl Spring {
     }
 
     pub fn step(&mut self, target: f32, response: f32, dt: f32) {
+        if dt <= 0. || !self.active(target) {
+            return;
+        }
         let w = TAU / response;
         let delta = self.value - target;
         let shift = (self.speed + w * delta) * dt;
@@ -136,8 +139,28 @@ pub(crate) fn compact(ui: &Ui, id: Id, visible: bool) -> f32 {
     unit(motion.value)
 }
 
+/// TopAppBarLayout and SmallTopAppBarLayout compare the remaining space
+/// with MinTitleWidth *after* rounding the individual constraints to pixels.
+pub(crate) fn obstruction_limit(
+    obstruction: Option<f32>,
+    leading: f32,
+    gap: f32,
+    scale: f32,
+) -> f32 {
+    let Some(edge) = obstruction else {
+        return f32::INFINITY;
+    };
+    let px = |points: f32| (points * scale).round();
+    let available = px(edge) - px(gap) - px(leading);
+    if available < px(48.) {
+        0.
+    } else {
+        available / scale
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct Obstruction {
+pub(crate) struct Obstruction {
     limit: f32,
     last_visible: f32,
     content_width: f32,
@@ -152,7 +175,7 @@ impl Obstruction {
     fn new(limit: f32, frame: u64) -> Self {
         Self {
             limit,
-            last_visible: if limit > 0. { limit } else { f32::INFINITY },
+            last_visible: limit,
             content_width: 0.,
             elided: false,
             clock: Clock::Measured(frame),
@@ -164,14 +187,14 @@ impl Obstruction {
 
     pub fn measure(ui: &Ui, normal_width: f32, limit: f32) -> Self {
         let frame = ui.ctx().cumulative_frame_nr();
+        if ui.style().animation_time <= 0. {
+            return Self::new(limit, frame);
+        }
         let now = ui.input(|i| i.time);
         let id = ui.id().with("title-obstruction");
         let mut this = ui
             .data(|data| data.get_temp::<Self>(id))
             .unwrap_or_else(|| Self::new(limit, frame));
-        if ui.style().animation_time <= 0. {
-            return Self::new(limit, frame);
-        }
         if limit != this.limit {
             this.clock = Clock::Measured(frame);
             if limit == 0. {
@@ -192,6 +215,11 @@ impl Obstruction {
             if limit > 0. {
                 this.last_visible = limit;
             }
+        }
+        // There is no previous layout to fade when the title is hidden on
+        // the first measure. Don't schedule a blur for an empty layer.
+        if this.last_visible == 0. {
+            return this;
         }
         let visible = f32::from(limit > 0.);
         let dt = this.clock.advance(frame, now);
@@ -219,6 +247,6 @@ impl Obstruction {
         self.content_width = width;
         self.elided = elided;
         let id = ui.id().with("title-obstruction");
-        ui.data_mut(|data| data.insert_temp(id, self));
+        ui.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || self) = self);
     }
 }

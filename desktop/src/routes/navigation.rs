@@ -21,36 +21,43 @@ pub(super) fn section<R>(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui) ->
     out.inner
 }
 
-/// The clicked row is the source of the next expansion. Keep laying out all
-/// siblings on the click frame so the scroll range and card bounds stay fixed.
-pub(super) fn continuous(ui: &mut Ui) -> Option<(usize, NavTransitionSource)> {
+type ContinuousAction = (usize, Option<NavTransitionSource>);
+
+/// Only the single push has a matching navTransitionSource in NavigateTestPage.
+/// Keep laying out all siblings on the click frame so card bounds stay fixed.
+pub(super) fn continuous(ui: &mut Ui, expand_rows: bool) -> Option<ContinuousAction> {
     section(ui, "Continuous depth", |ui| {
-        let color = Colors::of(ui).surface_container;
         let mut action = None;
-        for (steps, corners, title, summary) in [
+        for (steps, title, summary) in [
             (
                 1,
-                [16., 16., 0., 0.],
                 "Push another Navigation page",
                 "Single push (animatedTop N -> N+1)",
             ),
             (
                 3,
-                [0.; 4],
                 "Push three pages at once",
                 "Continuous multi-push (N -> N+3, one shared spring)",
             ),
             (
                 0,
-                [0., 0., 16., 16.],
                 "Pop all Navigation pages",
                 "Continuous multi-pop back to the entry",
             ),
         ] {
-            let (response, source) =
-                NavTransitionSource::capture(ui, NavSourceShape::Corners(corners), color, |ui| {
-                    row(ui, title, summary, false, Some(&[]))
-                });
+            let draw = |ui: &mut Ui| row(ui, title, summary, false, Some(&[]));
+            let (response, source) = if expand_rows && steps == 1 {
+                let color = Colors::of(ui).surface_container;
+                let (hit, source) = NavTransitionSource::capture(
+                    ui,
+                    NavSourceShape::Corners([16., 16., 0., 0.]),
+                    color,
+                    draw,
+                );
+                (hit, Some(source))
+            } else {
+                (draw(ui), None)
+            };
             if response.clicked() {
                 action = Some((steps, source));
             }
@@ -257,8 +264,9 @@ mod tests {
     fn frame(
         ctx: &Context,
         width: f32,
+        expand_rows: bool,
         events: Vec<Event>,
-    ) -> (Option<(usize, NavTransitionSource)>, egui::FullOutput) {
+    ) -> (Option<ContinuousAction>, egui::FullOutput) {
         let mut result = None;
         let output = ctx.run(
             RawInput {
@@ -269,7 +277,7 @@ mod tests {
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    result = continuous(ui);
+                    result = continuous(ui, expand_rows);
                     details(ui);
                 });
             },
@@ -278,14 +286,14 @@ mod tests {
     }
 
     #[test]
-    fn each_command_returns_its_own_full_width_anchor() {
+    fn only_single_push_in_expansion_mode_records_a_full_width_anchor() {
         let ctx = Context::default();
-        let (_, initial) = frame(&ctx, 390., vec![]);
-        let mut anchors = std::collections::HashSet::new();
-        for (title, expected, corners) in [
-            ("Push another Navigation page", 1, [16., 16., 0., 0.]),
-            ("Push three pages at once", 3, [0.; 4]),
-            ("Pop all Navigation pages", 0, [0., 0., 16., 16.]),
+        let (_, initial) = frame(&ctx, 390., false, vec![]);
+        for (title, expected, expand_rows) in [
+            ("Push another Navigation page", 1, false),
+            ("Push another Navigation page", 1, true),
+            ("Push three pages at once", 3, true),
+            ("Pop all Navigation pages", 0, true),
         ] {
             let pos = initial
                 .shapes
@@ -302,18 +310,27 @@ mod tests {
                 modifiers: Modifiers::NONE,
             };
             assert!(
-                frame(&ctx, 390., vec![Event::PointerMoved(pos), button(true)])
-                    .0
-                    .is_none()
+                frame(
+                    &ctx,
+                    390.,
+                    expand_rows,
+                    vec![Event::PointerMoved(pos), button(true)]
+                )
+                .0
+                .is_none()
             );
-            let (action, output) = frame(&ctx, 390., vec![button(false)]);
+            let (action, output) = frame(&ctx, 390., expand_rows, vec![button(false)]);
             let (steps, source) = action.unwrap();
             assert_eq!(steps, expected);
-            assert!(anchors.insert(source.anchor));
-            assert!(matches!(source.shape, NavSourceShape::Corners(radii) if radii == corners));
-            let rect = source.bounds.full;
-            assert_eq!((rect.left(), rect.right()), (12., 378.));
-            assert!(rect.contains(pos));
+            assert_eq!(source.is_some(), expand_rows && steps == 1);
+            if let Some(source) = source {
+                assert!(
+                    matches!(source.shape, NavSourceShape::Corners(r) if r == [16., 16., 0., 0.])
+                );
+                let rect = source.bounds.full;
+                assert_eq!((rect.left(), rect.right()), (12., 378.));
+                assert!(rect.contains(pos));
+            }
             assert!(
                 output
                     .shapes
@@ -325,7 +342,7 @@ mod tests {
 
     #[test]
     fn narrow_screen_keeps_every_action_and_wraps_long_text() {
-        let (_, output) = frame(&Context::default(), 320., vec![]);
+        let (_, output) = frame(&Context::default(), 320., false, vec![]);
         let mut starts = 0;
         let mut long_ends = 0;
         let mut pairs = 0;

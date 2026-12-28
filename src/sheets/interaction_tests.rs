@@ -9,6 +9,7 @@ struct Scene {
     open: bool,
     body: f32,
     keyboard: f32,
+    allow: bool,
 }
 
 fn button(pos: Pos2, pressed: bool) -> Event {
@@ -27,6 +28,7 @@ impl Scene {
             open: true,
             body,
             keyboard: 0.,
+            allow: true,
         };
         scene.ctx.style_mut(|s| s.animation_time = 0.);
         scene.frame(vec![]);
@@ -44,6 +46,7 @@ impl Scene {
         let _ = self.ctx.run(input, |ctx| {
             result = Some(
                 BottomSheet::new("probe")
+                    .allow_dismiss(self.allow)
                     .outside_margin(vec2(12., 20.))
                     .window_insets(40., self.keyboard)
                     .show(ctx, &mut self.open, |ui| ui.add_space(self.body)),
@@ -118,6 +121,7 @@ fn first_layout_above_the_keyboard_uses_measured_height_without_caching_it() {
         open: true,
         body: 216.,
         keyboard: 300.,
+        allow: true,
     };
     s.ctx.style_mut(|style| style.animation_time = 0.);
     s.frame(vec![]);
@@ -204,4 +208,73 @@ fn first_post_scroll_locks_eligibility_using_a_half_physical_pixel() {
     let mut upward = drag();
     assert_eq!(upward.nested_delta(-10., 0., 0., 1.), 0.);
     assert_eq!(upward.nested_delta(40., 0., 0., 1.), 0.);
+}
+
+#[test]
+fn default_body_releases_its_scroll_state_after_both_immediate_and_animated_exits() {
+    for duration in [0., 0.2] {
+        let mut s = Scene::new(1200.);
+        let scroll = s.state().scroll_area.unwrap();
+        let mut saved = egui::scroll_area::State::load(&s.ctx, scroll).unwrap();
+        saved.offset.y = 120.;
+        saved.store(&s.ctx, scroll);
+        s.frame(vec![]);
+        assert!(s.state().scroll_y > 0.);
+        s.ctx.style_mut(|style| style.animation_time = duration);
+        s.open = false;
+        assert!((0..80).any(|_| s.frame(vec![]).finished));
+        assert!(egui::scroll_area::State::load(&s.ctx, scroll).is_none());
+        s.open = true;
+        s.frame(vec![]);
+        assert_eq!(s.state().scroll_y, 0.);
+    }
+}
+
+#[test]
+fn nested_pre_scroll_can_restore_a_locked_sheet_but_cannot_pull_it_down() {
+    let mut s = Scene::new(1200.);
+    s.allow = false;
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    let mut state = s.state();
+    state.phase = Phase::Settling;
+    state.y = 40.;
+    let key = BottomSheet::new("probe").id.with("motion");
+    s.ctx.data_mut(|d| d.insert_temp(key, state));
+    let start = pos2(160., 350.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let remaining = s.state().y;
+    assert!(remaining > 0.);
+    s.frame(vec![Event::PointerMoved(start - vec2(0., 80.))]);
+    assert_eq!(s.state().y, 0.);
+    assert!((s.state().scroll_y - (80. - remaining)).abs() < 1.);
+    let end = start + vec2(0., 200.);
+    s.frame(vec![Event::PointerMoved(end)]);
+    s.frame(vec![button(end, false)]);
+    assert!(s.open);
+    assert_eq!(s.state().y, 0.);
+}
+
+#[test]
+fn horizontal_drag_does_not_pull_the_sheet_on_the_first_diagonal_move() {
+    let mut s = Scene::new(1200.);
+    let start = pos2(260., 320.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    for delta in [vec2(-2., 1.), vec2(-90., 28.), vec2(-170., 42.)] {
+        s.frame(vec![Event::PointerMoved(start + delta)]);
+        assert_eq!(s.state().y, 0.);
+    }
+    s.frame(vec![button(start + vec2(-170., 42.), false)]);
+    assert!(s.open);
+}
+
+#[test]
+fn nested_pull_past_the_window_dismisses_without_waiting_for_release() {
+    let mut s = Scene::new(1200.);
+    let start = pos2(160., 300.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let end = start + vec2(0., 820.);
+    let dismissed = s.frame(vec![Event::PointerMoved(end)]);
+    assert!(dismissed.dismiss_requested && dismissed.finished && !s.open);
+    let release = s.frame(vec![button(end, false)]);
+    assert!(!release.dismiss_requested && !release.finished);
 }

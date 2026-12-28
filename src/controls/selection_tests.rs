@@ -138,6 +138,39 @@ fn read_only_controls_leave_taps_to_the_row_and_keep_enabled_paint() {
 }
 
 #[test]
+fn read_only_indicators_sink_without_consuming_the_row_press() {
+    for radio in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let draw = |time, events| {
+            let (hit, shapes) = run(&ctx, time, events, |ui| {
+                let row = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                    if radio {
+                        ui.add(RadioButton::read_only(true))
+                    } else {
+                        ui.add(Checkbox::read_only(true))
+                    }
+                });
+                assert!(!row.inner.clicked() && !row.inner.has_focus());
+                row.response
+            });
+            let path = tick_path(&shapes);
+            (hit.clicked(), path[0].distance(path[1]))
+        };
+        let p = pos2(13., 13.);
+        let down = || vec![Event::PointerMoved(p), press(p, true)];
+        let (_, rest) = draw(0., vec![]);
+        let (clicked, held) = draw(0.01, down());
+        assert!(!clicked && (held / rest - 0.85).abs() < 0.001);
+        assert_eq!(draw(0.02, vec![]), (false, held));
+        assert_eq!(draw(0.03, vec![press(p, false)]), (true, rest));
+        assert_eq!(draw(0.04, down()), (false, held));
+        assert_eq!(draw(0.05, vec![Event::WindowFocused(false)]), (false, rest));
+        assert_eq!(draw(0.06, vec![]), (false, rest));
+    }
+}
+
+#[test]
 fn a_control_becoming_read_only_cannot_replay_a_pending_click() {
     for kind in 0..3 {
         let ctx = Context::default();
@@ -198,6 +231,49 @@ fn only_the_twenty_point_thumb_can_begin_a_horizontal_drag() {
         );
         assert!(checked);
     }
+}
+
+#[test]
+fn holding_a_switch_drag_stops_repainting_and_cancellation_returns_to_the_owner() {
+    let ctx = Context::default();
+    let draw = |frame: u32, events, mut checked| {
+        let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+            ui.add(Switch::new(&mut checked))
+        });
+        assert!(!hit.changed());
+        shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Circle(c) => Some(c.center),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let start = pos2(14., 14.);
+    let held = pos2(29., 14.);
+    assert_eq!(draw(0, vec![], false), start);
+    draw(
+        1,
+        vec![Event::PointerMoved(start), press(start, true)],
+        false,
+    );
+    assert_eq!(draw(2, vec![Event::PointerMoved(held)], false), held);
+    // The spring must not retarget on each idle frame, even when the
+    // controlled value changes while the pointer owns the thumb.
+    for frame in 3..90 {
+        assert_eq!(draw(frame, vec![], true), held);
+    }
+    assert!(
+        !ctx.repaint_causes()
+            .iter()
+            .any(|cause| cause.file.ends_with("motion.rs"))
+    );
+    draw(90, vec![Event::WindowFocused(false)], true);
+    draw(91, vec![press(held, false)], true);
+    for frame in 92..150 {
+        draw(frame, vec![], true);
+    }
+    assert_eq!(draw(150, vec![], true), pos2(35., 14.));
 }
 
 #[test]

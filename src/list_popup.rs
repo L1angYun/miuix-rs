@@ -32,11 +32,11 @@ pub(crate) use motion::{Motion, fade};
 use crate::{
     Colors, Palette,
     geometry::fill_squircle,
-    menus::{MenuLayout, MenuPlacement},
+    menus::{MenuLayout, MenuPlacement, host::Host},
 };
 use egui::{
     Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modifiers, Order, Popup,
-    PopupCloseBehavior, Rect, Response, ScrollArea, Sense, Shape, Ui, Vec2,
+    PopupCloseBehavior, Rect, Response, ScrollArea, Shape, Ui, Vec2,
     emath::{RectAlign, TSTransform},
     epaint::ClippedShape,
     layers::ShapeIdx,
@@ -136,6 +136,15 @@ impl<'a> ListPopup<'a> {
         self
     }
 
+    pub(crate) fn host(&self) -> Host {
+        Host::new(
+            &self.anchor.ctx,
+            Popup::default_response_id(self.anchor),
+            self.bounds,
+            self.window,
+        )
+    }
+
     pub fn enable_window_dim(mut self, enabled: bool) -> Self {
         self.dim = enabled;
         self
@@ -212,7 +221,8 @@ impl<'a> ListPopup<'a> {
     /// During the exit only the retained drawing is painted, so this returns `None`.
     pub fn show<R>(mut self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
         let ctx = &self.anchor.ctx;
-        let id = Popup::default_response_id(self.anchor);
+        let host = self.host();
+        let id = host.id;
         let key = id.with("miuix.list");
         let layer = LayerId::new(Order::Foreground, id);
         let mut state = ctx
@@ -220,48 +230,48 @@ impl<'a> ListPopup<'a> {
             .unwrap_or_default();
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
-        let was_open = Popup::is_id_open(ctx, id);
+        let was_open = host.is_open(ctx);
         let allowed = self.anchor.enabled() && self.bounds.is_positive();
         let external_close = self.open.as_deref() == Some(&false) && !self.anchor.clicked();
-        if !allowed || external_close {
-            Popup::close_id(ctx, id);
+        if !allowed || external_close || (was_open && self.anchor.clicked()) {
+            if was_open || state.motion.open {
+                host.close(ctx);
+            }
         } else if self.anchor.clicked() {
-            Popup::toggle_id(ctx, id);
+            Popup::open_id(ctx, id);
         } else if was_open {
-            let back = ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Escape)
-                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-            });
+            let back = host.takes_back(ctx)
+                && ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Escape)
+                        || i.consume_key(Modifiers::NONE, Key::BrowserBack)
+                });
             // The previous frame's reveal owns the current pointer event. A
             // click in another scaffold never reached this popup's backdrop.
-            let tap = ctx.input(|i| {
-                i.pointer
-                    .any_click()
-                    .then(|| i.pointer.interact_pos())
-                    .flatten()
-            });
-            let outside = tap.is_some_and(|p| {
-                self.bounds.contains(p)
-                    && state.picture.as_ref().is_some_and(|picture| {
-                        !picture.layout.reveal(state.motion.values().0).1.contains(p)
-                    })
+            let outside = host.tap(ctx).is_some_and(|p| {
+                state.picture.as_ref().is_some_and(|picture| {
+                    !picture.layout.reveal(state.motion.values().0).1.contains(p)
+                })
             });
             if back || outside {
-                Popup::close_id(ctx, id);
+                host.close(ctx);
                 if back {
                     self.anchor.request_focus();
                 }
             }
         } else if self.open.as_deref() == Some(&true) && !state.motion.open {
             Popup::open_id(ctx, id);
+        } else if state.motion.open {
+            host.close(ctx);
         }
 
         let mut response = None;
-        if Popup::is_id_open(ctx, id) {
+        if host.is_open(ctx) {
+            host.keep_open(ctx);
             state.motion.update(now, true, self.back, animate);
             response = self.layout(id, layer, &mut state, content);
+            host.consume_scroll(ctx);
         }
-        let live = Popup::is_id_open(ctx, id);
+        let live = host.is_open(ctx);
         if let Some(open) = self.open.as_deref_mut() {
             *open = live;
         }
@@ -352,7 +362,9 @@ impl<'a> ListPopup<'a> {
         let progress = state.motion.values().0;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
         let output = popup
-            .open_memory(None)
+            // The host controls back priority. An egui memory-backed popup
+            // would independently close every visible pane on Escape.
+            .open(true)
             .at_position(layout.rect.min)
             .align(RectAlign::BOTTOM_START)
             .align_alternatives(&[])
@@ -365,7 +377,7 @@ impl<'a> ListPopup<'a> {
                 let local = transform.inverse();
                 let host = local * self.bounds;
                 ui.set_clip_rect(host);
-                ui.interact(host, id.with("dismiss"), Sense::CLICK);
+                crate::menus::block_popup_background(ui, id, host);
                 // Scale the pointer coordinates with the drawing, and clip the
                 // row hit rectangles to the same directional reveal band.
                 ui.shrink_clip_rect(local * visible);
@@ -388,9 +400,18 @@ impl<'a> ListPopup<'a> {
                         content(ui)
                     });
                 paint_thumb(ui, &scroll, palette.on_surface, self.rtl);
-                (scroll.inner, scroll.id, palette.surface_container, dim)
+                (
+                    scroll.inner,
+                    scroll.id,
+                    palette.surface_container,
+                    dim,
+                    ui.will_parent_close(),
+                )
             })?;
-        let (inner, scroll, surface, dim) = output.inner;
+        let (inner, scroll, surface, dim, close) = output.inner;
+        if close {
+            self.host().close(ctx);
+        }
         let area = output.response.rect;
         if layout
             .rect
@@ -399,6 +420,10 @@ impl<'a> ListPopup<'a> {
             .max(layout.rect.max.distance(area.max))
             * ctx.pixels_per_point()
             > 1.
+            && state
+                .picture
+                .as_ref()
+                .is_none_or(|previous| previous.layout.rect != area)
         {
             ctx.request_repaint();
         }

@@ -12,6 +12,7 @@ pub(super) struct Options<'a> {
     expanded_width: f32,
     descriptions: [&'a str; 2],
     header: Option<Box<Header<'a>>>,
+    scroll_offset: Option<&'a mut f32>,
     panel_progress: Option<f32>,
 }
 
@@ -24,6 +25,7 @@ impl Default for Options<'_> {
             expanded_width: 240.,
             descriptions: ["Expand navigation rail", "Collapse navigation rail"],
             header: None,
+            scroll_offset: None,
             panel_progress: None,
         }
     }
@@ -52,6 +54,13 @@ impl<'a> Navigation<'a, true> {
     /// scrolls with the rail and gets 24 points of space below it.
     pub fn header(mut self, add: impl FnOnce(&mut Ui) + 'a) -> Self {
         self.rail.header = Some(Box::new(add));
+        self
+    }
+
+    /// Bind the vertical scroll position in points. The toggle, header and
+    /// destinations scroll together below the fixed status bar inset.
+    pub fn scroll_offset(mut self, offset: &'a mut f32) -> Self {
+        self.rail.scroll_offset = Some(offset);
         self
     }
 
@@ -84,7 +93,9 @@ impl<'a> Navigation<'a, true> {
         egui::SidePanel::left(id)
             .frame(egui::Frame::NONE)
             .resizable(false)
-            .exact_width(self.rail_width(t))
+            // The rail owns its divider, including when it is hidden.
+            .show_separator_line(false)
+            .exact_width(self.rail_width(t, Metrics::new(Some(ctx.pixels_per_point()))))
             .show(ctx, |ui| ui.add(self))
             .inner
     }
@@ -143,12 +154,14 @@ impl Options<'_> {
         progress.value.clamp(0., 1.)
     }
 
-    fn toggle(&mut self, ui: &mut Ui, id: Id, t: f32, rtl: bool) {
+    fn toggle(&mut self, ui: &mut Ui, id: Id, t: f32, rtl: bool, m: Metrics) {
         let Some(expanded) = &mut self.state else {
             return;
         };
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
-        let center = egui::lerp(self.min_width * 0.5..=40., t).min(row.width() * 0.5);
+        let button = m.round(56.);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), button), Sense::hover());
+        let center = m.round(egui::lerp((self.min_width - button) * 0.5..=12., t)) + button * 0.5;
+        let center = center.min(row.width() * 0.5);
         let at = pos2(
             if rtl {
                 row.right() - center
@@ -157,7 +170,7 @@ impl Options<'_> {
             },
             row.center().y,
         );
-        let rect = Rect::from_center_size(at, Vec2::splat(56.)).intersect(row);
+        let rect = Rect::from_center_size(at, Vec2::splat(button)).intersect(row);
         let mut hit = ui
             .interact(rect, id.with("expand"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -174,30 +187,119 @@ impl Options<'_> {
         if hit.enabled() && (pressed || hit.hovered() || hit.has_focus()) {
             ui.painter().circle_filled(
                 at,
-                28.,
+                button * 0.5,
                 color.gamma_multiply(if pressed { 0.1 } else { 0.06 }),
             );
         }
         Symbol::Sidebar.paint(
             ui.painter(),
-            Rect::from_center_size(at, Vec2::splat(28.)),
+            Rect::from_center_size(at, Vec2::splat(m.icon)),
             color,
         );
         if hit.clicked() {
             **expanded = !**expanded;
             ui.ctx().request_repaint();
         }
-        ui.add_space(RAIL_PADDING);
+        ui.add_space(m.padding);
+    }
+}
+
+// NavigationRail.kt rounds each dp constraint independently. Its morph
+// interpolates those measurements and rounds once per final coordinate.
+#[derive(Clone, Copy)]
+struct Metrics {
+    density: Option<f32>,
+    padding: f32,
+    margin: f32,
+    inset: f32,
+    icon: f32,
+    gap: f32,
+    inline_gap: f32,
+}
+
+impl Metrics {
+    fn new(density: Option<f32>) -> Self {
+        let dp = |v: f32| density.map_or(v, |d| (v * d).round() / d);
+        Self {
+            density,
+            padding: dp(RAIL_PADDING),
+            margin: dp(12.),
+            inset: dp(14.),
+            icon: dp(28.),
+            gap: dp(4.),
+            inline_gap: dp(16.),
+        }
+    }
+
+    fn round(self, v: f32) -> f32 {
+        self.density.map_or(v, |d| (v * d + 0.5).floor() / d)
+    }
+
+    fn row_height(self, label_height: f32, progress: f32) -> f32 {
+        let h = self.round(label_height);
+        let collapsed = 2. * self.margin + self.icon + 3. * self.gap + h;
+        let expanded = 2. * self.inset + h.max(self.icon);
+        self.round(egui::lerp(collapsed..=expanded, progress))
     }
 }
 
 struct RailRow {
     caption: Caption,
+    label_size: Vec2,
     height: f32,
 }
 
+// NavigationRailItemLabel measures at the expanded size. A centred layer
+// scales that placeable into a second, integer-sized box. The two widths
+// can have opposite parity, shifting the ink by half a pixel even when the
+// scaled box has the same width as a directly measured small caption.
+fn scaled_box(child: Vec2, scale: f32, max_width: f32) -> (Vec2, Vec2) {
+    let mut size = (child * scale).round();
+    size.x = size.x.min(max_width);
+    let inset = (size - child) * 0.5;
+    // Kotlin fastRoundToInt rounds a negative half toward positive infinity.
+    let shift = (inset + Vec2::splat(0.5)).floor() - inset;
+    (size, shift)
+}
+
+fn label_size(
+    ui: &Ui,
+    caption: &mut Caption,
+    expanded: TextStyle,
+    scale: f32,
+    max_width: f32,
+) -> Vec2 {
+    let size = caption.size();
+    let galley = &caption.galley;
+    if scale == 1.0 || !caption.platform || galley.rows.len() != 1 {
+        return size;
+    }
+    let density = ui.pixels_per_point();
+    let limit = (max_width * density).round();
+    let child_limit = (limit / scale).round();
+    let width = if galley.elided {
+        child_limit
+    } else if let Some(width) = expanded.single_line_width(ui, galley.text()) {
+        (width * density).round().min(child_limit)
+    } else {
+        return size;
+    };
+    let child = vec2(width, (expanded.line_height_for(ui) * density).round());
+    let (scaled, mut shift) = scaled_box(child, scale, limit);
+    // Draw the existing mask at its final scale, preserving the baseline
+    // relative to the expanded layer's centre without a second galley.
+    if let Some(first) = galley.rows[0].glyphs.first() {
+        let baseline = first.pos.y + galley.rows[0].pos.y;
+        let full = (baseline + expanded.galley_offset(ui, galley).y) * density - child.y * 0.5;
+        let small = (baseline + caption.offset.y - galley.rect.center().y) * density;
+        shift.y += full * scale - small;
+    }
+    caption.offset += shift / density;
+    scaled / density
+}
+
 impl<const V: bool, const F: bool> Navigation<'_, V, F> {
-    fn rail_width(&self, t: f32) -> f32 {
+    fn rail_width(&self, t: f32, m: Metrics) -> f32 {
         let min = self.rail.min_width;
         let max = self.rail.expanded_width.max(min);
         let inset = if self.insets.disabled {
@@ -205,8 +307,10 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             self.insets.start
         };
-        self.width
-            .unwrap_or(egui::lerp(min..=max, t) + inset + self.divider_size())
+        self.width.map_or_else(
+            || m.round(egui::lerp(min..=max, t)) + m.round(inset) + m.round(self.divider_size()),
+            |width| m.round(width),
+        )
     }
 
     pub(super) fn show_rail(&mut self, ui: &mut Ui) -> Response {
@@ -215,35 +319,45 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 .progress(ui.ctx(), ui.next_auto_id(), ui.style().animation_time > 0.)
         });
         let rtl = ui.layout().prefer_right_to_left();
-        let width = self.rail_width(t);
-        let divider = self.divider_size().min(width);
+        let desktop =
+            self.rail.panel_progress.is_some() || crate::typography::uses_platform_metrics(ui);
+        let m = Metrics::new(desktop.then(|| ui.pixels_per_point()));
+        let width = self.rail_width(t, m).min(ui.available_width().max(0.));
+        let divider = m.round(self.divider_size()).min(width);
         let (start, top, bottom) = if self.insets.disabled {
             (0., 0., 0.)
         } else {
             (
-                self.insets.start.min(width - divider),
-                self.insets.top,
-                self.insets.bottom,
+                m.round(self.insets.start).min(width - divider),
+                m.round(self.insets.top),
+                m.round(self.insets.bottom),
             )
         };
         let column_width = (width - divider - start).max(0.);
         let expandable = self.rail.state.is_some() || self.rail.expanded;
+        let expanded_label = TextStyle::new(16. * self.font_scale).medium();
+        let label_sp = egui::lerp(12.0..=16., t);
+        let label_scale = if expandable { label_sp / 16.0 } else { 1. };
         let rows: Vec<_> = self
             .labels
             .iter()
             .enumerate()
             .map(|(index, label)| {
                 let inline = if self.has_icon(index) {
-                    (column_width - 96.).max(0.)
+                    (column_width - 2. * (m.margin + m.inset) - m.icon - m.inline_gap).max(0.)
                 } else {
                     column_width
                 };
-                let max = egui::lerp(column_width..=inline, t);
-                let size = egui::lerp(12.0..=16., t) * self.font_scale;
-                let caption = Caption::new(ui, label, size, max, false, expandable);
-                let h = caption.size().y;
-                let height = egui::lerp((64. + h)..=(28. + h.max(28.)), t);
-                RailRow { caption, height }
+                let max = m.round(egui::lerp(column_width..=inline, t));
+                let size = label_sp * self.font_scale;
+                let mut caption = Caption::new(ui, label, size, max, false, expandable);
+                let label_size = label_size(ui, &mut caption, expanded_label, label_scale, max);
+                let height = m.row_height(label_size.y, t);
+                RailRow {
+                    caption,
+                    label_size,
+                    height,
+                }
             })
             .collect();
 
@@ -253,9 +367,13 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             height
         } else {
             top + bottom
-                + 2. * RAIL_PADDING
+                + 2. * m.padding
                 + content_height
-                + if self.rail.state.is_some() { 80. } else { 0. }
+                + if self.rail.state.is_some() {
+                    m.round(56.) + m.padding
+                } else {
+                    0.
+                }
         };
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let palette = Palette::of(ui);
@@ -268,9 +386,9 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             } else {
                 rect.right() - divider
             };
-            ui.painter().rect_filled(
+            crate::Divider::vertical().paint(
+                ui.painter(),
                 Rect::from_min_size(pos2(x, rect.top()), vec2(divider, height)),
-                0.,
                 palette.divider,
             );
         }
@@ -289,41 +407,47 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         );
         child.shrink_clip_rect(column);
         child.spacing_mut().item_spacing = Vec2::ZERO;
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("destinations")
             .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(&mut child, |ui| {
-                ui.add_space(RAIL_PADDING);
-                self.rail.toggle(ui, response.id, t, rtl);
-                if let Some(header) = self.rail.header.take() {
-                    header(ui);
-                    ui.add_space(RAIL_PADDING);
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        if let Some(&offset) = self.rail.scroll_offset.as_deref() {
+            area = area.vertical_scroll_offset(points(offset));
+        }
+        let output = area.show(&mut child, |ui| {
+            ui.add_space(m.padding);
+            self.rail.toggle(ui, response.id, t, rtl, m);
+            if let Some(header) = self.rail.header.take() {
+                header(ui);
+                ui.add_space(m.padding);
+            }
+            let (area, _) = ui.allocate_exact_size(
+                vec2(column_width, content_height + m.padding + bottom),
+                Sense::hover(),
+            );
+            let mut y = area.top();
+            let rects: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let rect =
+                        Rect::from_min_size(pos2(area.left(), y), vec2(column_width, row.height));
+                    y += row.height;
+                    rect
+                })
+                .collect();
+            for tab in self.tabs(ui, &mut response, &rects) {
+                if ui.is_rect_visible(tab.hit.rect) {
+                    self.paint_row(ui, &tab, &rows[tab.index], t, rtl, m);
                 }
-                let (area, _) = ui.allocate_exact_size(
-                    vec2(column_width, content_height + RAIL_PADDING + bottom),
-                    Sense::hover(),
-                );
-                let mut y = area.top();
-                let rects: Vec<_> = rows
-                    .iter()
-                    .map(|row| {
-                        let rect = Rect::from_min_size(
-                            pos2(area.left(), y),
-                            vec2(column_width, row.height),
-                        );
-                        y += row.height;
-                        rect
-                    })
-                    .collect();
-                for tab in self.tabs(ui, &mut response, &rects) {
-                    self.paint_row(ui, &tab, &rows[tab.index], t, rtl);
-                }
-            });
+            }
+        });
+        if let Some(offset) = self.rail.scroll_offset.as_deref_mut() {
+            *offset = output.state.offset.y;
+        }
         response.with_new_rect(rect)
     }
 
-    fn paint_row(&self, ui: &mut Ui, tab: &Tab, row: &RailRow, t: f32, rtl: bool) {
+    fn paint_row(&self, ui: &mut Ui, tab: &Tab, row: &RailRow, t: f32, rtl: bool, m: Metrics) {
         let cell = tab.hit.rect;
         let p = Palette::of(ui);
         let paint = ui.painter_at(cell);
@@ -340,17 +464,24 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             cell.width() * 0.5
         };
-        let icon_x = egui::lerp(center..=40., t);
-        let icon_y = egui::lerp(30.0..=(row.height * 0.5), t);
+        let half = m.icon * 0.5;
+        let icon_x = m.round(egui::lerp((center - half)..=(m.margin + m.inset), t)) + half;
+        let icon_y = m.round(egui::lerp(
+            (m.margin + m.gap)..=((row.height - m.icon) * 0.5),
+            t,
+        )) + half;
         let at = pos2(x(icon_x), cell.top() + icon_y);
         let has_icon = self.has_icon(tab.index);
         let indicator = if has_icon {
-            let w = egui::lerp(56.0..=(cell.width() - 24.).max(0.), t);
-            let start = egui::lerp((center - 28.)..=12., t);
-            Rect::from_center_size(
-                pos2(x(start + w * 0.5), at.y),
-                vec2(w, egui::lerp(36.0..=56., t)),
-            )
+            let w = m
+                .round(egui::lerp(
+                    (m.icon + m.inset * 2.)..=(cell.width() - 2. * m.margin),
+                    t,
+                ))
+                .max(0.);
+            let start = m.round(egui::lerp((center - half - m.inset)..=m.margin, t));
+            let vpad = m.round(egui::lerp(m.gap..=m.inset, t));
+            Rect::from_center_size(pos2(x(start + w * 0.5), at.y), vec2(w, m.icon + 2. * vpad))
         } else {
             cell.shrink2(vec2(12., 12. * (1. - t)))
         };
@@ -371,17 +502,65 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             self.paint_icon(
                 ui,
                 tab,
-                Rect::from_center_size(at, Vec2::splat(28.)),
+                Rect::from_center_size(at, Vec2::splat(m.icon)),
                 p.on_surface_container,
             );
-            let size = row.caption.size();
-            let left = egui::lerp((center - size.x * 0.5)..=70., t).max(0.);
-            let top = egui::lerp(52.0..=((row.height - size.y) * 0.5), t);
+            let mut size = row.label_size;
+            if row.caption.platform && (!expandable || t == 1.) {
+                size.x = column_width(ui, &row.caption.galley);
+            }
+            let inline = m.margin + m.inset + m.icon + m.inline_gap;
+            let left = m
+                .round(egui::lerp((center - size.x * 0.5)..=inline, t))
+                .max(0.);
+            let stacked = m.margin + m.icon + 3. * m.gap;
+            let top = m.round(egui::lerp(stacked..=((row.height - size.y) * 0.5), t));
             pos2(x(left + size.x * 0.5), cell.top() + top + size.y * 0.5)
         } else {
             cell.center()
         };
         row.caption.paint(&paint, label, p.on_surface_container);
         tab.focus(ui, if expandable { indicator } else { cell });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_label_uses_the_expanded_line_box_and_centred_child_origin() {
+        // An odd difference rounds the negative child inset toward zero.
+        for (width, expected_width, shift_x) in [
+            (56., 42., 0.),
+            (51., 38., 0.5),
+            (86., 65., 0.5),
+            (78., 59., 0.5),
+        ] {
+            let (size, shift) = scaled_box(vec2(width, 27.), 0.75, 100.);
+            assert_eq!(size, vec2(expected_width, 20.));
+            assert_eq!(shift, vec2(shift_x, 0.5));
+        }
+        let (size, shift) = scaled_box(vec2(72., 21.), 1., 72.);
+        assert_eq!(size, vec2(72., 21.));
+        assert_eq!(shift, Vec2::ZERO);
+    }
+
+    #[test]
+    fn row_pitch_counts_the_scaled_label_once_in_each_destination() {
+        let grid = Metrics::new(Some(1.25));
+        let (label, _) = scaled_box(vec2(51., 27.), 0.75, 100.);
+        let collapsed = grid.row_height(label.y / 1.25, 0.);
+        // Two outer paddings, icon, two indicator insets, spacing and text.
+        assert_eq!(collapsed * 1.25, 15. + 35. + 10. + 5. + 20. + 15.);
+        let wide = Metrics::new(Some(1.));
+        assert_eq!(wide.row_height(21., 1.), 14. + 28. + 14.);
+    }
+
+    #[test]
+    fn a_rounded_scaled_width_remains_inside_the_label_constraint() {
+        let (size, shift) = scaled_box(vec2(58., 25.), 0.75, 43.);
+        assert_eq!(size, vec2(43., 19.));
+        assert_eq!(shift, vec2(0.5, 0.));
     }
 }

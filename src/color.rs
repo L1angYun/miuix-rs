@@ -117,14 +117,15 @@ impl Widget for ColorPalette<'_> {
         let columns = (((width + PITCH - SIZE) / PITCH) as usize).clamp(1, self.colors.len());
         let rows = self.colors.len().div_ceil(columns);
         let mut size = vec2((columns - 1) as f32, (rows - 1) as f32) * PITCH + Vec2::splat(SIZE);
+        let channel_pitch = sliders::pitch(ui);
         if self.preview || self.alpha {
             size.x = size.x.max(52.);
-            size.y += sliders::PITCH * (f32::from(self.preview) + f32::from(self.alpha));
+            size.y += channel_pitch * (f32::from(self.preview) + f32::from(self.alpha));
         }
         let (rect, mut response) = ui.allocate_exact_size(size, Sense::hover());
         let palette = Palette::of(ui);
         let old = *self.selected;
-        let start = rect.min + vec2(0., sliders::PITCH * f32::from(self.preview));
+        let start = rect.min + vec2(0., channel_pitch * f32::from(self.preview));
         let memory = response.id.with("swatch_color");
         let mut base = sliders::solid(ui, memory, old);
         let mut items = Vec::with_capacity(self.colors.len());
@@ -662,6 +663,44 @@ mod tests {
         assert_eq!(draw(click(start)), (Color32::TRANSPARENT, false));
         assert_eq!(draw(click(pos2(247., 165.))), (red, true));
         assert_eq!(draw(click(start)), (red, false));
+    }
+
+    #[test]
+    fn a_stationary_channel_drag_and_release_leave_controlled_updates_intact() {
+        let ctx = Context::default();
+        let mut value = Color32::RED;
+        let mut step = |events, external: Option<Color32>| {
+            if let Some(next) = external {
+                value = next;
+            }
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.add(ColorPicker::new(&mut value).width(266.).show_preview(false));
+                        });
+                },
+            );
+            value
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let red = pos2(13., 13.);
+        let green = pos2(93., 13.);
+        step(vec![], None);
+        step(vec![Event::PointerMoved(red), button(red, true)], None);
+        assert_eq!(step(vec![Event::PointerMoved(green)], None), Color32::GREEN);
+        assert_eq!(step(vec![], Some(Color32::BLUE)), Color32::BLUE);
+        assert_eq!(step(vec![button(green, false)], None), Color32::BLUE);
     }
 
     #[test]

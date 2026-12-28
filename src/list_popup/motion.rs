@@ -63,6 +63,11 @@ impl Motion {
     pub fn update(&mut self, now: f64, open: bool, back: f32, animate: bool) {
         let mut dt = (now - self.last).clamp(0., 1.) as f32;
         self.last = now;
+        // A settled list or cascade can be repainted by its surrounding
+        // page. Keep its clock current without solving the springs again.
+        if open && self.open && self.back.x == back && !self.moving() {
+            return;
+        }
         if self.open != open {
             if open {
                 self.back = Spring::default();

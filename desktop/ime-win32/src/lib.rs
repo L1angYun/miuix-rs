@@ -15,14 +15,16 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
         Input::Ime::{
-            CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
-            HIMC, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW, ImmGetContext,
-            ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow,
+            CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR,
+            GCS_RESULTSTR, HIMC, ISC_SHOWUICOMPOSITIONWINDOW, ImmGetCompositionStringW,
+            ImmGetContext, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow,
+            ImmSetCompositionWindow, NI_COMPOSITIONSTR,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            DefWindowProcW, GetWindowThreadProcessId, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
-            WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KILLFOCUS, WM_NCDESTROY,
+            DefWindowProcW, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+            WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+            WM_KILLFOCUS, WM_NCDESTROY,
         },
     },
 };
@@ -41,6 +43,7 @@ struct State {
     caret: Cell<Option<[i32; 4]>>,
     composing: Cell<bool>,
     committed: Cell<bool>,
+    discarding: Cell<bool>,
     events: RefCell<Vec<Edit>>,
 }
 
@@ -88,6 +91,34 @@ impl WindowIme {
 
     pub fn take_events(&self) -> Vec<Edit> {
         self.state.events.take()
+    }
+
+    /// Move focus between editors sharing this HWND. Windows does not send
+    /// WM_KILLFOCUS for that transfer. Keep the subclass until the old END
+    /// so Tao cannot read its result again into the newly focused editor.
+    pub fn retarget(&self) {
+        self.state.caret.set(None);
+        self.state.events.borrow_mut().clear();
+        if !self.state.composing.replace(false) || !self.attached() {
+            return;
+        }
+        // Cancellation can synchronously re-enter the subclass.
+        self.state.discarding.set(true);
+        self.state.committed.set(false);
+        // The default HIMC may be shared by other windows on this thread.
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info has the required size and is writable for this call.
+        if unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) } != 0
+            && info.hwndFocus == self.hwnd
+            && let Some(imm) = Context::get(self.hwnd)
+        {
+            // SAFETY: this thread owns the focused HWND and holds the HIMC
+            // until the call completes. No Rust borrow crosses the callback.
+            unsafe { ImmNotifyIME(imm.1, NI_COMPOSITIONSTR, CPS_CANCEL, 0) };
+        }
     }
 
     fn attached(&self) -> bool {
@@ -198,7 +229,16 @@ fn position(hwnd: HWND, rect: [i32; 4]) {
 
 impl State {
     fn emit(&self, hwnd: HWND, event: Edit) {
-        self.events.borrow_mut().push(event);
+        let wake = {
+            let mut events = self.events.borrow_mut();
+            let wake = events.is_empty();
+            events.push(event);
+            wake
+        };
+        // The first queued edit already requested a paint for this batch.
+        if !wake {
+            return;
+        }
         // SAFETY: no memory is passed. Wake Tao even without keyboard events.
         unsafe {
             InvalidateRect(hwnd, null_mut(), 0);
@@ -252,6 +292,7 @@ unsafe extern "system" fn procedure(
             WM_NCDESTROY => detach(hwnd),
             WM_IME_SETCONTEXT => l &= !(ISC_SHOWUICOMPOSITIONWINDOW as isize),
             WM_IME_STARTCOMPOSITION => {
+                state.discarding.set(false);
                 state.composing.set(true);
                 state.committed.set(false);
                 if let Some(rect) = state.caret.get() {
@@ -259,6 +300,7 @@ unsafe extern "system" fn procedure(
                 }
                 state.emit(hwnd, Edit::Begin);
             }
+            WM_IME_COMPOSITION if state.discarding.get() => return 0,
             WM_IME_COMPOSITION if state.composing.get() && state.update(hwnd, l as u32) => {
                 // The inline editor owns the text. Default handling would
                 // also synthesize WM_IME_CHAR / WM_CHAR.
@@ -278,7 +320,7 @@ unsafe extern "system" fn procedure(
                     }
                     state.emit(hwnd, Edit::End);
                 }
-                if state.committed.replace(false) {
+                if state.discarding.replace(false) || state.committed.replace(false) {
                     // Tao 0.38 reads GCS_RESULTSTR again on END. Complete the
                     // system IME lifecycle without delivering a second commit.
                     // SAFETY: forwarding this original message on its HWND.

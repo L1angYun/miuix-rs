@@ -27,6 +27,7 @@ pub(super) struct SearchPager {
     viewport: Option<Viewport>,
     search_insets: Option<(f32, f32)>,
     pub(super) layer: Option<(u64, egui::LayerId)>,
+    pub(super) opaque: Option<Rect>,
     inline_top: Option<f32>,
     padding: f32,
     motion: Option<Motion>,
@@ -215,6 +216,7 @@ impl Pages {
     }
 
     pub(super) fn plain_search(&mut self, ctx: &Context) -> bool {
+        self.search_pager.opaque = None;
         if !self.searching && self.search_pager.motion.is_none() {
             return false;
         }
@@ -243,6 +245,7 @@ impl Pages {
         let density = ctx.pixels_per_point();
         let clearance = (search_top * density).round() / density;
         bounds.min.y += clearance.min(bounds.height());
+        self.search_pager.opaque = (sample.alpha >= 1.).then_some(bounds.intersect(screen));
         let padding = self.search_pager.padding;
         let end = safe_top + MARGIN;
         let start = self
@@ -353,7 +356,7 @@ impl Pages {
             ctx.memory_mut(|m| m.surrender_focus(edit_id));
             ctx.output_mut(|o| o.ime = None);
         }
-        if motion.focus_pending || !ready || !self.searching {
+        if (motion.focus_pending && topmost) || !ready || !self.searching {
             ctx.request_repaint();
         }
         self.search_pager.motion = Some(motion);

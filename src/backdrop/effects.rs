@@ -42,20 +42,45 @@ impl ProgressiveBlur {
     };
 
     /// Strength shared by blur radius and any immediately following tint.
+    /// Invalid geometry or non-finite parameters yield zero strength.
     pub fn strength(self, rect: Rect, point: Pos2) -> f32 {
-        self.ramp(rect)(point)
+        if !super::valid_area(rect) || !point.is_finite() {
+            return 0.;
+        }
+        self.checked()
+            .map_or(0., |gradient| gradient.ramp(rect)(point))
+    }
+
+    fn checked(mut self) -> Option<Self> {
+        if ![
+            self.angle,
+            self.start_fraction,
+            self.end_fraction,
+            self.curve,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+        {
+            return None;
+        }
+        self.curve = self.curve.clamp(0.05, 20.);
+        Some(self)
     }
 
     fn ramp(self, rect: Rect) -> impl Fn(Pos2) -> f32 {
+        // Fractions may extend outside the surface or reverse the band.
+        // Project in f64 so opposing, finite f32 endpoints cannot overflow
+        // the subtraction or feed NaN into a tint's alpha multiplier.
         let (sin, cos) = (self.angle as f64).to_radians().sin_cos();
-        let axis = vec2(cos as f32, sin as f32);
-        let extent = axis.abs().dot(rect.size());
-        let start = rect.center().to_vec2().dot(axis) + (self.start_fraction - 0.5) * extent;
-        let span = (self.end_fraction - self.start_fraction) * extent;
+        let project = move |p: Pos2| cos * p.x as f64 + sin * p.y as f64;
+        let extent = cos.abs() * rect.width() as f64 + sin.abs() * rect.height() as f64;
+        let center = 0.5 * (project(rect.min) + project(rect.max));
+        let start = center + (self.start_fraction as f64 - 0.5) * extent;
+        let span = (self.end_fraction as f64 - self.start_fraction as f64) * extent;
         let span = if span.abs() < 1e-3 { 1e-3 } else { span };
-        let curve = self.curve.clamp(0.05, 20.);
+        let curve = self.curve;
         move |point| {
-            let raw = ((point.to_vec2().dot(axis) - start) / span).clamp(0., 1.);
+            let raw = ((project(point) - start) / span).clamp(0., 1.) as f32;
             let u = if curve == 1. { raw } else { raw.powf(curve) };
             1. - u * u * (3. - 2. * u)
         }
@@ -122,15 +147,7 @@ impl BackdropEffects {
     /// The gradient stays anchored to the full consumer, even when clipped.
     /// A zero-radius progressive pass can still drive a fading tint.
     pub fn progressive_blur(mut self, radius: Vec2, gradient: ProgressiveBlur) -> Self {
-        if [
-            gradient.angle,
-            gradient.start_fraction,
-            gradient.end_fraction,
-            gradient.curve,
-        ]
-        .into_iter()
-        .all(f32::is_finite)
-        {
+        if let Some(gradient) = gradient.checked() {
             self.passes.push(BackdropEffect::Blur {
                 radius: clamped_radius(radius),
                 gradient: Some(gradient),
@@ -176,7 +193,8 @@ impl BackdropEffects {
     // The software renderer works on a padded crop, with the consumer rect
     // expressed in texels relative to that crop.
     pub(super) fn apply_region(&self, image: &mut ColorImage, density: f32, rect: Rect) {
-        if image.pixels.is_empty() || !density.is_finite() || density <= 0. {
+        if !valid_image(image) || !super::valid_area(rect) || !density.is_finite() || density <= 0.
+        {
             return;
         }
         let width = image.width();
@@ -225,7 +243,7 @@ impl BackdropEffects {
                 BackdropEffect::Blur { radius, gradient } => {
                     let sigma = *radius * density * SIGMA;
                     if gradient.is_some() {
-                        pad + (sigma * 2.).ceil()
+                        pad + vec2(progressive_reach(sigma.x), progressive_reach(sigma.y)).ceil()
                     } else {
                         pad + Level::new(sigma).padding()
                     }
@@ -241,6 +259,11 @@ fn clamped_radius(mut radius: Vec2) -> Vec2 {
         radius[axis] = if r.is_finite() { r.clamp(0., 100.) } else { 0. };
     }
     radius
+}
+
+pub(super) fn valid_image(image: &ColorImage) -> bool {
+    !image.pixels.is_empty()
+        && image.width().checked_mul(image.height()) == Some(image.pixels.len())
 }
 
 fn adjust(pixel: Color32, brightness: f32, contrast: f32, saturation: f32) -> Color32 {
@@ -265,10 +288,24 @@ fn center(index: usize, width: usize) -> Pos2 {
 
 const SIGMA: f32 = 0.45;
 
+// A 24-texel loop on the coarsest 16x level bounds support. Use exactly
+// the same threshold for allocating the crop and running the filter.
+fn progressive_reach(sigma: f32) -> f32 {
+    let radius = 2. * sigma - 1.;
+    if sigma.is_finite() && radius >= 0.5 {
+        radius.min(24. * 16.)
+    } else {
+        0.
+    }
+}
+
 /// Apply a separable Miuix backdrop blur in physical pixels. Non-positive
 /// radii disable their axis. Taps clamp at the image boundary. As in Miuix,
 /// the last pass recovers opaque RGB where the blurred source is translucent.
 pub fn blur_image(image: &mut ColorImage, radius_px: Vec2) {
+    if !valid_image(image) {
+        return;
+    }
     Level::new(radius_px * SIGMA).apply(image, |image, sigma| {
         filter(image, sigma, None::<&fn(Pos2) -> f32>);
     });
@@ -284,7 +321,7 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<&impl Fn(Pos2) -> f3
     let active = |axis: usize| {
         sigma[axis].is_finite()
             && if ramp.is_some() {
-                2. * sigma[axis] - 1. >= 0.5
+                progressive_reach(sigma[axis]) > 0.
             } else {
                 sigma[axis] > 0.5
             }
@@ -315,11 +352,17 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<&impl Fn(Pos2) -> f3
             weights.truncate(1 + count * 2);
             weights[0] = 1. - 2. * weights[1..].iter().sum::<f32>();
         }
+        // Horizontal rows in the common top/bottom ramps share the same
+        // kernel. Reuse it exactly, without quantizing diagonal gradients.
+        let mut previous_reach = -1.;
+        let max_reach = progressive_reach(sigma);
         for (index, pixel) in buffer.iter_mut().enumerate() {
             if let Some(ramp) = ramp {
-                // A 24-texel loop on the coarsest 16x level bounds support.
-                let reach = (2. * sigma - 1.).min(24. * 16.) * ramp(center(index, width));
-                kernel(&mut weights, 0.5 * (reach + 1.), reach);
+                let reach = max_reach * ramp(center(index, width));
+                if reach != previous_reach {
+                    kernel(&mut weights, 0.5 * (reach + 1.), reach);
+                    previous_reach = reach;
+                }
             }
             let position = (index / stride) % length;
             let mut rgba = image.pixels[index].to_array().map(f32::from);

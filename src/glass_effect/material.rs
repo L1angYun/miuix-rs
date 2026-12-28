@@ -136,7 +136,7 @@ impl GlassMaterial {
         map_rgb(backdrop, |rgb| self.blend_rgb(rgb, alpha))
     }
 
-    pub(super) fn blend_rgb(self, mut rgb: [f32; 3], alpha: f32) -> [f32; 3] {
+    fn blend_rgb(self, mut rgb: [f32; 3], alpha: f32) -> [f32; 3] {
         for layer in self.layers() {
             let [r, g, b, a] = layer.uniform(alpha);
             rgb = layer.mode.blend(rgb, [r, g, b], a);
@@ -190,6 +190,48 @@ impl GlassMaterial {
             Self::new(40.0, Layer::from_argb(0x33f9f9f9, Overlay))
                 .with_overlays(Layer::from_argb(0xb3ffffff, HardLight), None)
         }
+    }
+}
+
+// GlassPipeline builds the two color effects once, outside the fragment
+// shader. Keep their uniforms on the stack for the lifetime of one CPU pass.
+pub(super) struct ColorPass {
+    layers: [(GlassColorBlendMode, [f32; 4]); 6],
+    count: usize,
+}
+
+impl ColorPass {
+    pub(super) fn new(
+        underlay: Option<GlassMaterial>,
+        material: GlassMaterial,
+        alpha: f32,
+    ) -> Self {
+        let mut pass = Self {
+            layers: [(GlassColorBlendMode::SrcOver, [0.0; 4]); 6],
+            count: 0,
+        };
+        for (material, opacity) in [(underlay, 1.0), (Some(material), alpha)] {
+            let Some(material) = material else { continue };
+            for layer in material.layers() {
+                let uniform = layer.uniform(opacity);
+                if uniform[3] > 0.0 {
+                    pass.layers[pass.count] = (layer.mode, uniform);
+                    pass.count += 1;
+                }
+            }
+        }
+        pass
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub(super) fn apply(&self, mut rgb: [f32; 3]) -> [f32; 3] {
+        for &(mode, [r, g, b, amount]) in &self.layers[..self.count] {
+            rgb = mode.blend(rgb, [r, g, b], amount);
+        }
+        rgb
     }
 }
 
@@ -257,4 +299,19 @@ fn set_luminosity(rgb: [f32; 3], target: f32) -> [f32; 3] {
         c = c.map(|v| l + (v - l) * (1.0 - l) / (high - l).max(0.0001));
     }
     c
+}
+
+#[test]
+fn prepared_pass_matches_both_ordered_materials_during_a_fade() {
+    for dark in [false, true] {
+        let underlay = GlassMaterial::pured_thin_glass(dark);
+        let primary = GlassMaterial::popup_view_glass(!dark);
+        for alpha in [0.0, 0.25, 0.875, 1.0] {
+            let pass = ColorPass::new(Some(underlay), primary, alpha);
+            for rgb in [[0.0; 3], [1.0; 3], [0.12, 0.88, 0.37], [0.99, 0.01, 0.64]] {
+                let base = underlay.blend_rgb(rgb, 1.0);
+                assert_eq!(pass.apply(rgb), primary.blend_rgb(base, alpha));
+            }
+        }
+    }
 }

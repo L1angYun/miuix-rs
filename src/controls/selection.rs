@@ -8,6 +8,7 @@ use egui::Id;
 #[derive(Clone, Copy)]
 struct Grab {
     start: f32,
+    position: f32,
     reverse: bool,
 }
 
@@ -111,7 +112,14 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
     let id = hit.id;
     let mut checked = old;
     let position_id = id.with("switch_position");
-    let mut position = spring(ui, position_id, f32::from(old));
+    let grab_id = id.with("switch_grab");
+    let previous = ui.data(|d| d.get_temp::<Grab>(grab_id));
+    // While dragging, the finger owns the thumb. Advancing the spring
+    // toward the bound value here would schedule another frame forever.
+    let mut position = previous.map_or_else(
+        || spring(ui, position_id, f32::from(old)),
+        |grab| grab.position,
+    );
     let density = ui.pixels_per_point();
     let diameter = (20. * density).round() / density;
     let center = |fraction: f32| {
@@ -142,29 +150,28 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
     } else {
         None
     };
-    let grab_id = id.with("switch_grab");
     let cancelled = cancel_press(ui, &mut hit);
     let mut tracking = false;
     if let Some(g) = drag {
-        if g.started {
-            ui.data_mut(|d| {
-                d.insert_temp(
-                    grab_id,
-                    Grab {
-                        start: unit(position),
-                        reverse,
-                    },
-                )
-            });
-        }
-        if let Some(grab) = ui
-            .data(|d| d.get_temp::<Grab>(grab_id))
-            .filter(|g| g.reverse == reverse)
-        {
+        let grab = if g.started {
+            Some(Grab {
+                start: unit(position),
+                position,
+                reverse,
+            })
+        } else {
+            previous.filter(|g| g.reverse == reverse)
+        };
+        if let Some(grab) = grab {
             // Keep the unclamped displacement so overdrag must be unwound.
             let delta = (g.pos.x - g.origin.x) / TRAVEL;
             position = unit(grab.start + if reverse { -delta } else { delta });
-            snap(ui, position_id, position);
+            if g.started || position != grab.position {
+                snap(ui, position_id, position);
+                if !g.released {
+                    ui.data_mut(|d| d.insert_temp(grab_id, Grab { position, ..grab }));
+                }
+            }
             if g.released {
                 checked = position >= 0.5;
                 ui.ctx().request_repaint();
@@ -176,8 +183,11 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
         checked = !old;
     }
     if !tracking {
-        ui.data_mut(|d| d.remove::<Grab>(grab_id));
-        if ui.style().animation_time <= 0. {
+        if previous.is_some() {
+            ui.data_mut(|d| d.remove::<Grab>(grab_id));
+            position = spring(ui, position_id, f32::from(checked));
+        }
+        if position != f32::from(checked) && ui.style().animation_time <= 0. {
             position = f32::from(checked);
             snap(ui, position_id, position);
         }
@@ -190,16 +200,15 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
         ui.ctx().request_repaint();
     }
     hit.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, hit.enabled(), checked, ""));
+    if !ui.is_rect_visible(rect) {
+        return hit;
+    }
     let active = hit.enabled()
         && !cancelled
-        && (tracking || hit.is_pointer_button_down_on() || hit.hovered());
-    let scale = spring_with(
-        ui,
-        id.with("thumb_scale"),
-        if active { 1.127 } else { 1. },
-        0.6,
-        987.,
-    );
+        && (tracking
+            || hit.is_pointer_button_down_on()
+            || (hit.hovered() && !ui.input(|i| i.any_touches())));
+    let scale = thumb_scale(ui, id.with("thumb_scale"), active);
     let colors = Palette::of(ui);
     let track = selection_fill(&colors, hit.enabled(), f32::from(checked));
     let thumb = match (hit.enabled(), checked) {
@@ -229,18 +238,34 @@ struct Tint {
 }
 
 fn color_spring(ui: &Ui, id: Id, target: Color32, damping: f32, stiffness: f32) -> Color32 {
-    let mut tint = ui.data(|d| d.get_temp::<Tint>(id)).unwrap_or(Tint {
-        from: target,
-        to: target,
-        current: target,
-    });
+    let Some(mut tint) = ui.data(|d| d.get_temp::<Tint>(id)) else {
+        ui.data_mut(|d| {
+            d.insert_temp(
+                id,
+                Tint {
+                    from: target,
+                    to: target,
+                    current: target,
+                },
+            )
+        });
+        return target;
+    };
+    if tint.from == target && tint.to == target {
+        return target;
+    }
     if target != tint.to {
         tint.from = tint.current;
         tint.to = target;
         snap(ui, id, 0.);
     }
     let f = spring_with(ui, id, 1., damping, stiffness);
-    tint.current = mix_oklab(tint.from, tint.to, f);
+    if f == 1. {
+        tint.from = target;
+        tint.current = target;
+    } else {
+        tint.current = mix_oklab(tint.from, tint.to, f);
+    }
     ui.data_mut(|d| d.insert_temp(id, tint));
     tint.current
 }
@@ -321,8 +346,39 @@ fn tween(ui: &Ui, id: Id, on: bool, duration: f32) -> f32 {
     })
 }
 
+// Checkbox and RadioButton install pressable even when their parent owns
+// the click. Observe that press without adding another tap or focus target.
+fn check_pressed(ui: &Ui, hit: &Response) -> bool {
+    if !hit.enabled() {
+        return false;
+    }
+    if hit.sense.senses_click() {
+        return hit.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+    }
+    if !hit.contains_pointer() {
+        return false;
+    }
+    let Some(started) = ui.input(|i| {
+        (i.pointer.primary_down() && !pointer_cancelled(i)).then(|| i.pointer.primary_pressed())
+    }) else {
+        return false;
+    };
+    let id = hit.id.with("passive-press");
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data_mut(|data| {
+        let held = started
+            || data
+                .get_temp::<u64>(id)
+                .is_some_and(|last| frame.saturating_sub(last) <= 1);
+        if held {
+            data.insert_temp(id, frame);
+        }
+        held
+    })
+}
+
 pub(super) fn sink_size(ui: &Ui, hit: &Response) -> f32 {
-    let pressed = hit.enabled() && hit.is_pointer_button_down_on();
+    let pressed = check_pressed(ui, hit);
     crate::typography::platform_dp(ui, 26.)
         * spring_with(
             ui,

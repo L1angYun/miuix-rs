@@ -24,11 +24,14 @@
 
 use crate::{
     GlassSurface, Palette,
-    glass_popup::{dismiss_layer, outside_release, popup_rows, spring},
+    glass_popup::{
+        OutsidePress, clear_transform, dismiss_layer, outside_release, popup_rows, release_targets,
+        replay_layer, spring, take_rows,
+    },
 };
 use egui::{
     Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
-    Shape, Ui, Vec2, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx, pos2, vec2,
+    Ui, Vec2, emath::TSTransform, epaint::ClippedShape, pos2, vec2,
 };
 use std::{hash::Hash, sync::Arc};
 
@@ -86,6 +89,12 @@ impl Motion {
         if self.open != open {
             self.open = open;
             dt = 0.;
+            if open {
+                // A committed Back fraction belongs only to the old exit.
+                // On reversal the independent bounds spring keeps its velocity.
+                self.back = 0.;
+                self.back_velocity = 0.;
+            }
         }
         let goal = f32::from(open);
         if !animate {
@@ -104,7 +113,7 @@ impl Motion {
             0.95,
             response,
         );
-        if back > 0. {
+        if open && back > 0. {
             self.back = back;
             self.back_velocity = 0.;
         } else if open {
@@ -135,7 +144,7 @@ struct State {
     anchor: Option<Rect>,
     frame: Option<Rect>,
     previous_focus: Option<Id>,
-    outside: bool,
+    outside: OutsidePress,
 }
 
 impl State {
@@ -278,6 +287,20 @@ impl<'a> GlassSecondaryPopup<'a> {
         )
     }
 
+    // Both the overlay and the panel are children of the menu-visibility
+    // layer. Its origin is the toolbar button in window coordinates.
+    fn parent_transform(&self, anchor: Rect) -> TSTransform {
+        let Some((_, trigger, progress)) = self.primary else {
+            return TSTransform::IDENTITY;
+        };
+        if !trigger.is_positive() || !trigger.is_finite() {
+            return TSTransform::IDENTITY;
+        }
+        let closed_scale = (trigger.width() / anchor.width()).clamp(0., 1.);
+        let scale = egui::lerp(closed_scale..=1., progress);
+        TSTransform::new(trigger.center().to_vec2() * (1. - scale), scale)
+    }
+
     /// Return live content while open. During dismissal only a retained display
     /// list is replayed, so the parent can immediately accept the next press.
     pub fn show<R>(
@@ -300,11 +323,14 @@ impl<'a> GlassSecondaryPopup<'a> {
             *open = false;
         } else if opening {
             state.anchor = Some(self.anchor);
-            state.outside = false;
+            state.outside = OutsidePress::default();
             state.previous_focus = ctx.memory(|m| m.focused());
         }
-        let anchor = state.anchor?;
         let layer = LayerId::new(Order::Foreground, self.id);
+        if !*open {
+            clear_transform(ctx, layer);
+        }
+        let anchor = state.anchor?;
         let was_open = state.motion.open;
         let mut requested = false;
         if *open && was_open {
@@ -316,6 +342,7 @@ impl<'a> GlassSecondaryPopup<'a> {
         }
         if requested || !allowed {
             *open = false;
+            clear_transform(ctx, layer);
         }
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
@@ -327,12 +354,12 @@ impl<'a> GlassSecondaryPopup<'a> {
                 *open = false;
                 requested = true;
                 state.motion.update(now, false, self.back, animate);
-                ctx.request_discard("Release secondary popup targets");
+                release_targets(ctx, layer);
             }
             output = Some(result);
         }
         if !*open && (was_open || requested) {
-            state.outside = false;
+            state.outside = OutsidePress::default();
             if let Some(focused) = ctx.memory(|m| m.focused())
                 && ctx
                     .read_response(focused)
@@ -349,7 +376,7 @@ impl<'a> GlassSecondaryPopup<'a> {
                 }
             }
         }
-        if !*open && state.motion.progress == 0. {
+        if !*open && state.motion.progress == 0. && state.motion.velocity == 0. {
             if let Some(picture) = state.picture {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
             }
@@ -360,21 +387,20 @@ impl<'a> GlassSecondaryPopup<'a> {
         }
         if let Some(picture) = &state.picture {
             let clip = self.clip(anchor, picture.settled, state.motion.fraction());
-            state.frame = Some(clip);
+            let transform = self.parent_transform(anchor);
+            state.frame = Some(transform * clip);
             // The independent clip returns to the row. Closing both levels
             // also scales and fades it around the original toolbar icon.
-            let (transform, alpha) = if let Some((id, trigger, progress)) = self.primary {
-                ctx.set_sublayer(LayerId::new(Order::Foreground, id), layer);
-                let closed_scale = (trigger.width() / anchor.width()).clamp(0., 1.);
-                let scale = egui::lerp(closed_scale..=1., progress);
-                (
-                    TSTransform::new(trigger.center().to_vec2() * (1. - scale), scale),
-                    progress,
-                )
+            let (parent, alpha) = if let Some((id, _, progress)) = self.primary {
+                let parent = LayerId::new(Order::Foreground, id);
+                ctx.set_sublayer(parent, layer);
+                (parent, progress)
             } else {
-                (TSTransform::IDENTITY, 1.)
+                (layer, 1.)
             };
-            let mut painter = ctx.layer_painter(layer).with_clip_rect(host);
+            let mut painter = ctx
+                .layer_painter(replay_layer(ctx, parent))
+                .with_clip_rect(host);
             painter.set_opacity(alpha);
             picture.paint(
                 &painter,
@@ -418,6 +444,9 @@ impl<'a> GlassSecondaryPopup<'a> {
             )
         };
         let frame = self.clip(anchor, place(height), state.motion.fraction());
+        let transform = self.parent_transform(anchor);
+        ctx.set_transform_layer(layer, transform);
+        let local_host = transform.inverse() * host;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
         let mut area = Area::new(self.id)
             .order(Order::Foreground)
@@ -428,9 +457,9 @@ impl<'a> GlassSecondaryPopup<'a> {
             .default_size(size)
             .fixed_pos(frame.min)
             .show(ctx, |ui| {
-                ui.set_clip_rect(host);
-                dismiss_layer(ui, self.id, host);
-                ui.set_clip_rect(frame.intersect(host));
+                ui.set_clip_rect(local_host);
+                dismiss_layer(ui, self.id, local_host);
+                ui.set_clip_rect(frame.intersect(local_host));
                 ui.set_opacity(1.);
                 ui.set_width(size.x);
                 let palette = Palette::of(ui);
@@ -440,9 +469,14 @@ impl<'a> GlassSecondaryPopup<'a> {
         let (inner, scroll, palette) = area.inner;
         let settled = place(area.response.rect.height().min(size.y));
         let actual = self.clip(anchor, settled, state.motion.fraction());
-        if actual.min.distance(frame.min) > 0.5 || (actual.height() - frame.height()).abs() > 0.5 {
+        let tolerance = 0.5 / ctx.pixels_per_point();
+        if actual.min.distance(frame.min) > tolerance
+            || (actual.height() - frame.height()).abs() > tolerance
+        {
             ctx.request_discard("Align secondary menu to its measured rows");
-            ctx.request_repaint();
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
         }
         let rows = take_rows(ctx, layer, start);
         state.picture = Some(Picture {
@@ -454,31 +488,12 @@ impl<'a> GlassSecondaryPopup<'a> {
             scroll,
         });
         area.response.rect = actual;
-        area.response.interact_rect = actual.intersect(host);
+        area.response.interact_rect = actual.intersect(local_host);
         InnerResponse {
             inner,
             response: area.response,
         }
     }
-}
-
-fn take_rows(ctx: &Context, layer: LayerId, start: usize) -> Arc<[ClippedShape]> {
-    ctx.graphics_mut(|graphics| {
-        let list = graphics.entry(layer);
-        let mut rows = Vec::new();
-        for i in start..list.next_idx().0 {
-            list.mutate_shape(ShapeIdx(i), |item| {
-                let shape = std::mem::replace(&mut item.shape, Shape::Noop);
-                if !matches!(shape, Shape::Noop) {
-                    rows.push(ClippedShape {
-                        clip_rect: item.clip_rect,
-                        shape,
-                    });
-                }
-            });
-        }
-        rows.into()
-    })
 }
 
 impl Picture {

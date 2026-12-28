@@ -99,6 +99,7 @@ pub(crate) use menu_options;
 struct Picture {
     area: Rect,
     palette: Palette,
+    scroll: Id,
     rows: Arc<[ClippedShape]>,
     _textures: crate::icon::RecordedTextures,
 }
@@ -107,7 +108,7 @@ struct Picture {
 struct Reveal {
     picture: Option<Picture>,
     frame: Option<Rect>,
-    outside: bool,
+    outside: OutsidePress,
     last: Option<f64>,
     progress: f32,
     speed: f32,
@@ -190,24 +191,34 @@ impl Reveal {
     }
 }
 
-// Both surfaces own an outside gesture from the initial down until its
-// release. A drag may cross into the panel. Cancelled touches never dismiss.
+// A drag may cross into the panel. The native host also emits Touch events
+// for other contacts; only cancellation of the original down ends this grab.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct OutsidePress {
+    down: bool,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+
+impl OutsidePress {
+    fn cancelled_by(self, event: &Event) -> bool {
+        matches!(*event,
+            Event::Touch { device_id, id, phase: TouchPhase::Cancel, .. }
+                if self.touch.is_none_or(|t| t == (device_id, id))
+        )
+    }
+}
+
 pub(crate) fn outside_release(
-    outside: &mut bool,
+    outside: &mut OutsidePress,
     events: &[Event],
     host: Rect,
     frame: Option<Rect>,
 ) -> bool {
-    if events.iter().any(|e| {
-        matches!(
-            e,
-            Event::Touch {
-                phase: TouchPhase::Cancel,
-                ..
-            } | Event::WindowFocused(false)
-        )
-    }) {
-        *outside = false;
+    if events
+        .iter()
+        .any(|e| matches!(e, Event::WindowFocused(false)))
+    {
+        *outside = OutsidePress::default();
         return false;
     }
     for event in events {
@@ -218,14 +229,30 @@ pub(crate) fn outside_release(
                 button: PointerButton::Primary,
                 ..
             } => {
-                *outside = host.contains(pos) && frame.is_some_and(|r| !r.contains(pos));
+                outside.down = host.contains(pos) && frame.is_some_and(|r| !r.contains(pos));
+                outside.touch = events.iter().find_map(|event| match *event {
+                    Event::Touch {
+                        device_id,
+                        id,
+                        phase: TouchPhase::Start,
+                        pos: start,
+                        ..
+                    } if start == pos => Some((device_id, id)),
+                    _ => None,
+                });
             }
             Event::PointerButton {
                 pressed: false,
                 button: PointerButton::Primary,
                 ..
-            } if std::mem::take(outside) => return true,
-            Event::PointerGone => *outside = false,
+            } if outside.down => {
+                let press = std::mem::take(outside);
+                // A cancelled contact may have produced a synthetic pointer up
+                // before the native cancel in the same batch.
+                return !events.iter().any(|e| press.cancelled_by(e));
+            }
+            Event::PointerGone => *outside = OutsidePress::default(),
+            _ if outside.cancelled_by(event) => *outside = OutsidePress::default(),
             _ => {}
         }
     }
@@ -264,6 +291,28 @@ pub(crate) fn popup_rows<R>(
     (scroll.inner, scroll.id)
 }
 
+// Move the display list out of the input layer. The retained copy lives only
+// through this opening and its exit, including any interrupted dismissal.
+pub(crate) fn take_rows(ctx: &Context, layer: LayerId, start: usize) -> Arc<[ClippedShape]> {
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        let end = list.next_idx().0;
+        let mut rows = Vec::with_capacity(end - start);
+        for i in start..end {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
+                let shape = std::mem::replace(&mut item.shape, egui::Shape::Noop);
+                if !matches!(shape, egui::Shape::Noop) {
+                    rows.push(ClippedShape {
+                        clip_rect: item.clip_rect,
+                        shape,
+                    });
+                }
+            });
+        }
+        rows.into()
+    })
+}
+
 pub(crate) fn spring(
     value: &mut f32,
     velocity: &mut f32,
@@ -272,6 +321,9 @@ pub(crate) fn spring(
     damping: f32,
     response: f32,
 ) {
+    if dt <= 0. || (*value == goal && *velocity == 0.) {
+        return;
+    }
     let w = TAU / response;
     let k = damping * w;
     let freq = (w * w - k * k).sqrt();
@@ -289,7 +341,7 @@ pub(crate) fn spring(
 
 // Keep the aligned edge and vertical pivot stationary, including when a
 // tall panel has to overlap the anchor. Preserve the spring's overshoot.
-fn direction_frame(anchor: Rect, area: Rect, align: Align, t: f32) -> Rect {
+fn direction_frame(anchor: Rect, area: Rect, align: Align, align_top: bool, t: f32) -> Rect {
     let t = t.max(0.);
     let width = area.width() * (0.15 + 0.85 * t);
     let height = width * egui::lerp(0.2..=area.height() / area.width().max(0.01), t);
@@ -301,12 +353,49 @@ fn direction_frame(anchor: Rect, area: Rect, align: Align, t: f32) -> Rect {
     let pivot = if anchor.top() > area.top() && anchor.bottom() < area.bottom() {
         (anchor.center().y - area.top()) / area.height()
     } else {
-        f32::from(anchor.center().y > area.center().y)
+        f32::from(!align_top)
     };
     Rect::from_min_size(
         pos2(x, area.top() + (area.height() - height) * pivot),
         vec2(width, height),
     )
+}
+
+// Compose scales the row layer around its top-left corner and clips it to
+// the panel. Hit testing must follow that same transform during a reveal.
+fn row_transform(area: Rect, frame: Rect) -> TSTransform {
+    if area == frame || !area.is_positive() || !frame.is_positive() {
+        return TSTransform::IDENTITY;
+    }
+    let scale = frame.width() / area.width();
+    TSTransform::new(frame.min.to_vec2() - area.min.to_vec2() * scale, scale)
+}
+
+// Both panels draw here, in host coordinates and primary-then-secondary
+// order, independently of the transforms on their interactive layers.
+pub(crate) fn replay_layer(ctx: &Context, parent: LayerId) -> LayerId {
+    let replay = LayerId::new(parent.order, parent.id.with("glass.replay"));
+    ctx.set_sublayer(parent, replay);
+    replay
+}
+
+// ui.close() can arrive after the whole area has registered its widgets.
+// On a single-pass host move just that hit map away for the next pointer
+// down. The exit picture stays in window coordinates.
+pub(crate) fn release_targets(ctx: &Context, layer: LayerId) {
+    ctx.request_discard("Release dismissed glass popup targets");
+    if !ctx.will_discard() {
+        let shift = TSTransform::from_translation(vec2(ctx.screen_rect().width() * 2., 0.));
+        let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
+        ctx.set_transform_layer(layer, shift * transform);
+        ctx.request_repaint();
+    }
+}
+
+pub(crate) fn clear_transform(ctx: &Context, layer: LayerId) {
+    if ctx.layer_transform_to_global(layer).is_some() {
+        ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+    }
 }
 
 impl Picture {
@@ -322,21 +411,11 @@ impl Picture {
         }
         let alpha = motion.back.popup_fraction(motion.alpha);
         let t = motion.back.popup_fraction(motion.progress).max(0.);
-        let rect = if popup.dropdown {
-            dropdown::arc_frame(
-                popup.origin(),
-                self.area,
-                popup.edge() == Align::Min,
-                t,
-                motion.back.popup_fraction(motion.position),
-            )
-        } else {
-            direction_frame(popup.origin(), self.area, popup.edge(), t)
-        };
+        let rect = popup.frame(self.area, motion);
         if popup.dropdown && (alpha <= 0. || (motion.open && t <= 0.1)) {
             return rect;
         }
-        let mut paint = ctx.layer_painter(layer);
+        let mut paint = ctx.layer_painter(layer).with_clip_rect(popup.host());
         // Only the dropdown fades the entire panel. The directional menu
         // reveals a solid surface and fades its contents independently.
         if popup.dropdown {
@@ -347,13 +426,7 @@ impl Picture {
             .corner_radius(egui::lerp(4.0..=popup.radius, t));
         paint.add(glass.popup_face(&paint, self.palette, rect));
         paint.set_opacity(alpha);
-        let scale = if popup.dropdown {
-            0.69 + 0.31 * t
-        } else {
-            0.15 + 0.85 * t
-        };
-        let offset = rect.min.to_vec2() - self.area.min.to_vec2() * scale;
-        let transform = TSTransform::new(offset, scale);
+        let transform = row_transform(self.area, rect);
         // Sample the texture again at the current panel bounds. Scale
         // only the row display list, including the scroll thumb.
         for row in self.rows.iter() {
@@ -438,6 +511,33 @@ impl<'a> GlassPopup<'a> {
         self.value_anchor
             .unwrap_or_else(|| transform::origin(self.anchor))
     }
+    fn frame(&self, area: Rect, motion: &Reveal) -> Rect {
+        if !area.is_positive() {
+            return area;
+        }
+        let anchor = self.origin();
+        if let Some(transform) = &motion.transform {
+            return transform.frame(anchor, area, motion.back.progress());
+        }
+        let t = motion.back.popup_fraction(motion.progress).max(0.);
+        let position = motion.back.popup_fraction(motion.position);
+        if t == 1. && (!self.dropdown || position == 1.) {
+            return area;
+        }
+        let align_top = transform::align_top(anchor, self.host(), area.height());
+        if self.dropdown {
+            dropdown::arc_frame(
+                anchor,
+                area,
+                self.edge() == Align::Min,
+                align_top,
+                t,
+                position,
+            )
+        } else {
+            direction_frame(anchor, area, self.edge(), align_top, t)
+        }
+    }
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.surface = surface;
         self
@@ -496,7 +596,7 @@ impl<'a> GlassPopup<'a> {
                         outside_release(&mut state.outside, &i.events, host, state.frame)
                     })));
         if !interactive || dismiss {
-            state.outside = false;
+            state.outside = OutsidePress::default();
         }
         if let Some(open) = options.open {
             if open {
@@ -513,6 +613,9 @@ impl<'a> GlassPopup<'a> {
             Popup::open_id(ctx, id);
         }
         let open = Popup::is_id_open(ctx, id);
+        if !open || stacked || !host.is_positive() {
+            clear_transform(ctx, layer);
+        }
         if !open && !state.has_opened {
             return None;
         }
@@ -543,7 +646,7 @@ impl<'a> GlassPopup<'a> {
             let available = (host.size() - vec2(24., 24.)).max(egui::Vec2::splat(1.));
             let height = available.y.min(416.);
             let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-            let mut colors = None;
+            let mut captured = None;
             let mut panel = Popup::from_response(self.anchor);
             let expected = panel.get_expected_size().unwrap_or_default();
             let width = self
@@ -554,6 +657,9 @@ impl<'a> GlassPopup<'a> {
             let origin = self.origin().translate(vec2(0., gap));
             let placement = |size| transform::place(origin, host, size, self.edge(), false);
             let bounds = placement(vec2(width, expected.y.min(height)));
+            let visible = self.frame(bounds, &state);
+            let transform = row_transform(bounds, visible);
+            ctx.set_transform_layer(layer, transform);
             // All glass menus overlap the anchor at the chosen edge. egui's
             // default alternatives would instead move the panel beside it.
             panel = panel
@@ -573,22 +679,29 @@ impl<'a> GlassPopup<'a> {
                 .width(width)
                 .close_behavior(PopupCloseBehavior::IgnoreClicks)
                 .show(|ui| {
-                    ui.set_clip_rect(host);
-                    dismiss_layer(ui, id, host);
+                    let local = transform.inverse();
+                    let local_host = local * host;
+                    ui.set_clip_rect(local_host);
+                    dismiss_layer(ui, id, local_host);
+                    if visible.is_positive() {
+                        ui.shrink_clip_rect(local * visible);
+                    }
                     ui.set_opacity(1.);
-                    colors = Some(Palette::of(ui));
+                    let palette = Palette::of(ui);
                     let layout = |ui: &mut Ui| {
                         let width = self.width.unwrap_or_else(|| measure(ui).clamp(200., 288.));
                         ui.set_width(width.min(available.x));
-                        popup_rows(ui, height, self.padding, self.rtl, content).0
+                        popup_rows(ui, height, self.padding, self.rtl, content)
                     };
-                    if let Some(styles) = options.text_styles {
+                    let (inner, scroll) = if let Some(styles) = options.text_styles {
                         styles.scope(ui, layout).inner
                     } else {
                         layout(ui)
-                    }
+                    };
+                    captured = Some((palette, scroll));
+                    inner
                 });
-            if let (Some(r), Some(palette)) = (&response, colors) {
+            if let (Some(r), Some((palette, scroll))) = (&response, captured) {
                 // egui registers the expected Area before measuring the rows.
                 // Rebuild even when only its bottom or trailing edge moved,
                 // so the old hit map cannot cover a newly exposed control.
@@ -599,18 +712,11 @@ impl<'a> GlassPopup<'a> {
                 {
                     ctx.request_discard("Align measured glass popup to its anchor");
                 }
-                let rows = ctx.graphics_mut(|g| {
-                    let list = g.entry(layer);
-                    let shapes: Arc<[ClippedShape]> =
-                        list.all_entries().skip(start).cloned().collect();
-                    for idx in start..list.next_idx().0 {
-                        list.reset_shape(egui::layers::ShapeIdx(idx));
-                    }
-                    shapes
-                });
+                let rows = take_rows(ctx, layer, start);
                 state.picture = Some(Picture {
                     area: r.response.rect,
                     palette,
+                    scroll,
                     _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
                     rows,
                 });
@@ -632,10 +738,7 @@ impl<'a> GlassPopup<'a> {
         let live = options.open.unwrap_or_else(|| Popup::is_id_open(ctx, id));
         if !live {
             if open {
-                // A custom row can dismiss during layout, after its entire
-                // subtree joined egui's hit map. Rebuild this frame with
-                // only the picture, before the next pointer-down is tested.
-                ctx.request_discard("Remove dismissed glass popup targets");
+                release_targets(ctx, layer);
             }
             state.update(now, false, animate);
             if let Some(focused) = ctx.memory(|m| m.focused())
@@ -652,6 +755,9 @@ impl<'a> GlassPopup<'a> {
         // Controlled dismissal may only become visible on the next pass.
         state.restore_focus = live && back;
         if !live && state.collapsed() {
+            if let Some(picture) = state.picture.take() {
+                ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
+            }
             // State was removed before layout. Do not reinsert the latch,
             // even if the completion callback requests another layout pass.
             if state.has_opened
@@ -665,7 +771,7 @@ impl<'a> GlassPopup<'a> {
             return response;
         }
         if let Some(picture) = &state.picture {
-            state.frame = Some(picture.paint(ctx, layer, &self, &state));
+            state.frame = Some(picture.paint(ctx, replay_layer(ctx, layer), &self, &state));
         }
         if let Some(motion) = &state.transform {
             if !live || !motion.settled() || state.back.is_recovering() {
@@ -676,7 +782,7 @@ impl<'a> GlassPopup<'a> {
             || state.alpha < 1.
             || state.progress != 1.
             || state.speed != 0.
-            || (self.dropdown && state.position != 1.)
+            || (self.dropdown && (state.position != 1. || state.travel != 0.))
         {
             ctx.request_repaint();
         }
@@ -694,15 +800,32 @@ mod tests {
     fn reveal_keeps_the_aligned_edge_and_the_overlapping_anchor_pivot() {
         let full = Rect::from_min_size(pos2(10., 80.), vec2(200., 100.));
         let above = Rect::from_min_size(pos2(190., 40.), vec2(20., 20.));
-        let tiny = direction_frame(above, full, Align::Max, 0.);
+        let tiny = direction_frame(above, full, Align::Max, true, 0.);
         assert_eq!(tiny.right_top(), full.right_top());
         assert!((tiny.height() - 6.).abs() < 0.01);
         let overlap = Rect::from_center_size(full.center(), vec2(20., 20.));
         assert_eq!(
-            direction_frame(overlap, full, Align::Center, 0.5).center(),
+            direction_frame(overlap, full, Align::Center, true, 0.5).center(),
             full.center()
         );
-        assert!(direction_frame(above, full, Align::Min, 1.02).width() > full.width());
+        assert!(direction_frame(above, full, Align::Min, true, 1.02).width() > full.width());
+    }
+
+    #[test]
+    fn a_short_panel_keeps_the_chosen_edge_even_inside_a_taller_trigger() {
+        let host = Rect::from_min_size(Pos2::ZERO, vec2(400., 600.));
+        let anchor = Rect::from_min_size(pos2(40., 140.), vec2(180., 92.));
+        let full = transform::place(anchor, host, vec2(200., 64.), Align::Min, false);
+        let top = transform::align_top(anchor, host, full.height());
+        assert!(anchor.center().y > full.center().y);
+        assert_eq!(
+            direction_frame(anchor, full, Align::Min, top, 0.).top(),
+            anchor.top()
+        );
+        assert_eq!(
+            dropdown::arc_frame(anchor, full, true, top, 0., 0.).top(),
+            anchor.top()
+        );
     }
 
     #[test]
@@ -724,16 +847,20 @@ mod tests {
 
     #[test]
     fn outside_exit_replays_rows_without_stealing_the_next_press() {
-        assert_exit(false);
+        assert_exit(false, false);
     }
 
     #[test]
     fn selected_exit_releases_the_whole_menu_including_its_scroll_target() {
-        assert_exit(true);
+        assert_exit(true, false);
+        assert_exit(true, true);
     }
 
-    fn assert_exit(select: bool) {
+    fn assert_exit(select: bool, single_pass: bool) {
         let ctx = Context::default();
+        if single_pass {
+            ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        }
         let mut time = 0.;
         let mut under_clicks = 0;
         let mut calls = 0;

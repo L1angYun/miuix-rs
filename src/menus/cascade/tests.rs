@@ -178,6 +178,53 @@ impl Scene {
 }
 
 #[test]
+fn closing_a_submenu_then_its_parent_releases_their_scroll_states() {
+    let mut scene = Scene::new();
+    scene.expand();
+    let state = scene
+        .ctx
+        .data(|d| d.get_temp::<State>(scene.id.with("cascade")))
+        .unwrap();
+    let primary = state.primary_scroll.unwrap();
+    let child = state.child_scroll.unwrap();
+    let stored = |ctx: &Context, id| egui::scroll_area::State::load(ctx, id).is_some();
+    assert!(stored(&scene.ctx, primary) && stored(&scene.ctx, child));
+    scene.key(Key::Escape);
+    assert!(stored(&scene.ctx, primary));
+    assert!(!stored(&scene.ctx, child));
+    scene.key(Key::Escape);
+    assert!(!stored(&scene.ctx, primary));
+}
+
+#[test]
+fn stationary_primary_and_submenu_stop_requesting_frames() {
+    for animate in [false, true] {
+        let mut scene = Scene::new();
+        if animate {
+            scene.ctx.style_mut(|style| style.animation_time = 0.2);
+        }
+        scene.open();
+        for child in [false, true] {
+            if child {
+                scene.click_row(scene.id.with(PARENT));
+            }
+            scene.frame(vec![Event::PointerGone]);
+            scene.settle();
+            for _ in 0..4 {
+                let menu = scene.frame(vec![]);
+                assert!(menu.expanded);
+                assert_eq!(menu.submenu.is_some(), child);
+            }
+            assert!(
+                !scene.ctx.has_requested_repaint(),
+                "idle cascade, animated={animate}, child={child}: {:?}",
+                scene.ctx.repaint_causes()
+            );
+        }
+    }
+}
+
+#[test]
 fn choosing_a_child_keeps_original_indices_and_ignores_disabled_options() {
     let mut s = Scene::new();
     s.open();

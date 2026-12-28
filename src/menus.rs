@@ -15,6 +15,7 @@
 //! ```
 
 mod cascade;
+pub(crate) mod host;
 mod placement;
 mod rows;
 pub(crate) use cascade::popup_filter;
@@ -404,8 +405,8 @@ impl<'a> DropdownMenu<'a> {
 
 /// Register behind the rows on the popup layer. The dismissing tap belongs to
 /// this popup and must not also click a control underneath it. No keyboard focus.
-pub(crate) fn block_popup_background(ui: &Ui, id: Id) {
-    ui.interact(ui.ctx().screen_rect(), id.with("dismiss"), Sense::CLICK);
+pub(crate) fn block_popup_background(ui: &Ui, id: Id, bounds: Rect) {
+    ui.interact(bounds, id.with("dismiss"), Sense::CLICK | Sense::DRAG);
 }
 
 fn popup_activation(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) -> Option<(usize, usize)> {
@@ -635,18 +636,19 @@ fn show_options(
 ) -> (bool, Option<(usize, usize)>) {
     let ctx = &response.ctx;
     let id = Popup::default_response_id(response);
-    let open = Popup::is_id_open(ctx, id);
-    let mut activated = None;
-    let pending = id.with("miuix.focus");
-    if response.clicked() && !open {
-        ctx.data_mut(|d| d.insert_temp(pending, true));
-    }
     let rtl = menu_rtl(ui);
     let mut popup = popup.align(ListPopupAlign::End).rtl(rtl);
     let mut visible = ctx.screen_rect();
     if !root_scaffold && let Some(bounds) = scaffold_bounds(ui) {
         visible = bounds;
         popup = popup.bounds(visible);
+    }
+    let host = popup.host();
+    let open = host.is_open(ctx);
+    let mut activated = None;
+    let pending = id.with("miuix.focus");
+    if response.clicked() && !open {
+        ctx.data_mut(|d| d.insert_temp(pending, true));
     }
     if open || response.clicked() {
         popup = popup.measured_size(popup_size(ui, rows, visible.width().max(0.)));
@@ -667,7 +669,7 @@ fn show_options(
             response.request_focus();
         }
     }
-    (Popup::is_id_open(ctx, id), activated)
+    (host.is_open(ctx), activated)
 }
 
 #[cfg(test)]

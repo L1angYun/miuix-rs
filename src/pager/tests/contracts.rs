@@ -30,6 +30,72 @@ fn cancel_settles_to_nearest_page_without_inheriting_the_swipe_velocity() {
 }
 
 #[test]
+fn fast_reverse_fling_wins_over_the_initial_motion_and_nearest_page() {
+    for reversed in [false, true] {
+        let mut s = Scene::new();
+        s.pager.set_layout_direction(reversed, false);
+        s.frame(0., finger(TouchPhase::Start, 350.));
+        for (i, x) in [230., 120., 58., 108.].into_iter().enumerate() {
+            s.frame((i + 1) as f64 * 0.016, finger(TouchPhase::Move, x));
+        }
+        assert_eq!(s.pager.position().round(), if reversed { 0. } else { 2. });
+        assert_eq!(s.frame(0.08, finger(TouchPhase::End, 108.)), 1);
+        assert_eq!(s.pager.velocity > 0., reversed);
+    }
+}
+
+#[test]
+fn a_trackpad_reversal_can_undo_a_fling_before_the_wheel_timeout() {
+    let mut s = Scene::new();
+    for (i, dx) in [-80., -160., -100., 70.].into_iter().enumerate() {
+        s.frame(
+            i as f64 * 0.016,
+            wheel(vec2(dx, 0.), MouseWheelUnit::Point, Modifiers::NONE),
+        );
+    }
+    assert!(s.pager.position() > 1.5);
+    assert_eq!(s.frame(0.11, vec![]), 1);
+    assert!(!s.pager.is_dragging());
+}
+
+#[test]
+fn restoring_a_hidden_pager_discards_stale_contacts_wheel_and_child_bounds() {
+    for touch in [false, true] {
+        let mut s = Scene::new();
+        if touch {
+            s.frame(0., finger(TouchPhase::Start, 350.));
+            s.frame(0.02, finger(TouchPhase::Move, 70.));
+        } else {
+            s.frame(
+                0.02,
+                wheel(vec2(-90., 0.), MouseWheelUnit::Point, Modifiers::NONE),
+            );
+        }
+        assert!(s.pager.is_dragging());
+        let nearest = s.pager.position().round() as usize;
+        s.pager.register_horizontal_child(s.viewport);
+        let _ = s.ctx.run(
+            RawInput {
+                time: Some(0.04),
+                events: if touch {
+                    finger(TouchPhase::End, 70.)
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+            |_| {},
+        );
+        assert_eq!(s.frame(1., finger(TouchPhase::Start, 50.)), nearest);
+        assert!(!s.pager.is_dragging());
+        assert_eq!(s.pager.position(), nearest as f32);
+        s.frame(1.03, finger(TouchPhase::Move, 340.));
+        assert!(s.pager.is_dragging());
+        assert_eq!(s.frame(1.06, finger(TouchPhase::End, 340.)), nearest - 1);
+    }
+}
+
+#[test]
 fn takeover_waits_for_horizontal_slop_and_keeps_only_the_excess() {
     let mut s = Scene::new();
     s.ctx.options_mut(|o| o.input_options.max_click_dist = 8.);

@@ -70,6 +70,16 @@ fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
+fn touch(id: u64, pos: Pos2, phase: egui::TouchPhase) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    }
+}
+
 fn key(key: Key, pressed: bool) -> Event {
     Event::Key {
         key,
@@ -399,28 +409,78 @@ fn a_press_started_during_collapse_uses_the_settled_slot_for_later_motion() {
 }
 
 #[test]
+fn native_holds_can_cancel_and_restart_without_a_mouse_echo() {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    for rtl in [false, true] {
+        let mut s = Scene::new(false, rtl);
+        let (_, out) = s.frame(vec![]);
+        let home = label_rect(&out, "Home").unwrap().center();
+        let other = label_rect(&out, "Library").unwrap().center();
+        s.frame(vec![touch(1, home, Start)]);
+        s.frame(vec![touch(1, other, Move)]);
+        let (r, _) = s.frame(vec![touch(1, other, Cancel), touch(2, home, Start)]);
+        assert!(!r.changed() && !r.clicked());
+        s.frame(vec![touch(2, other, Move)]);
+        let (r, _) = s.frame(vec![
+            key(Key::Escape, true),
+            touch(2, other, End),
+            touch(3, home, Start),
+        ]);
+        assert!(!r.changed() && !r.clicked());
+        s.frame(vec![key(Key::Escape, false)]);
+        for _ in 0..40 {
+            assert!(!s.frame(vec![]).0.clicked());
+        }
+        s.frame(vec![touch(3, other, Move)]);
+        s.frame(vec![touch(3, home, Move), touch(3, other, Move)]);
+        assert_eq!(s.selected, 0);
+        let (r, _) = s.frame(vec![touch(3, other, End)]);
+        assert!(r.changed() && r.clicked());
+        assert_eq!(s.selected, 1);
+    }
+}
+
+#[test]
+fn moving_the_parent_layer_cannot_drag_a_stationary_contact() {
+    use egui::TouchPhase::{End, Move, Start};
+    for rtl in [false, true] {
+        let mut s = Scene::new(false, rtl);
+        let (panel, out) = s.frame(vec![]);
+        let pos = library(&out);
+        let home = label_rect(&out, "Home").unwrap().center();
+        s.frame(vec![touch(1, pos, Start)]);
+        let translation = egui::emath::TSTransform::from_translation(pos - home);
+        s.ctx.set_transform_layer(panel.layer_id, translation);
+        s.frame(vec![touch(1, pos, Move)]);
+        let (r, _) = s.frame(vec![touch(1, pos, End)]);
+        assert!(r.changed());
+        assert_eq!(s.selected, 1);
+    }
+}
+
+#[test]
 fn contact_owns_the_gesture_until_its_own_release_or_cancel() {
     for cancel_owner in [false, true] {
         let mut s = Scene::new(false, false);
         let (_, out) = s.frame(vec![]);
         let pos = library(&out);
-        let touch = |id, phase| Event::Touch {
-            device_id: egui::TouchDeviceId(1),
-            id: egui::TouchId(id),
-            phase,
-            pos,
-            force: None,
-        };
         s.frame(vec![
             Event::PointerMoved(pos),
             button(pos, true),
-            touch(1, egui::TouchPhase::Start),
+            touch(1, pos, egui::TouchPhase::Start),
         ]);
         s.frame(vec![
-            touch(2, egui::TouchPhase::Start),
-            touch(if cancel_owner { 1 } else { 2 }, egui::TouchPhase::Cancel),
+            touch(2, pos, egui::TouchPhase::Start),
+            touch(
+                if cancel_owner { 1 } else { 2 },
+                pos,
+                egui::TouchPhase::Cancel,
+            ),
         ]);
-        let (r, _) = s.frame(vec![button(pos, false), touch(1, egui::TouchPhase::End)]);
+        let (r, _) = s.frame(vec![
+            button(pos, false),
+            touch(1, pos, egui::TouchPhase::End),
+        ]);
         assert_eq!(r.clicked(), !cancel_owner);
         assert_eq!(r.changed(), !cancel_owner);
         assert_eq!(s.selected, usize::from(!cancel_owner));
@@ -748,6 +808,25 @@ fn halfway_labels_icons_and_badges_fly_from_the_unexpanded_slot() {
 }
 
 #[test]
+fn hidden_capsule_springs_preserve_interruptions_without_requesting_repaints() {
+    let mut hidden = State::new(true, Some(0), 2, 2, &[0., 80., 170.]);
+    let mut visible = hidden.clone();
+    let aim = [80., 170.];
+    let dt = 1. / 32.;
+    assert!(!hidden.step_indicator(aim, None, false, dt, 0.));
+    for frame in 0..3 {
+        assert!(visible.step_indicator(aim, None, true, dt, frame as f64 / 32.));
+    }
+    assert!(hidden.step_indicator(aim, None, true, dt, 2. / 32.));
+    for (a, b) in hidden.indicator.iter().zip(&visible.indicator) {
+        assert!((a.value() - b.value()).abs() < 0.001);
+    }
+    assert!(!hidden.step_indicator(aim, None, false, dt, 3. / 32.));
+    assert!(!hidden.step_indicator(aim, None, true, dt, 3.));
+    assert_eq!(hidden.indicator.map(|edge| edge.value()), aim);
+}
+
+#[test]
 fn divider_flies_from_the_last_slot_and_compensates_for_scroll() {
     let panel = Rect::from_min_size(pos2(30., 10.), vec2(250., 500.));
     let slots = [52., 146., 226.];
@@ -757,7 +836,7 @@ fn divider_flies_from_the_last_slot_and_compensates_for_scroll() {
             (0.5, 91., 83.125, 129.),
             (1., 24., 144.25, 202.),
         ] {
-            let rect = divider_bounds(panel, &slots, 226., 20., t, rtl);
+            let rect = divider_bounds(panel, &slots, 226., 20., t, rtl, |value| value);
             let start = if rtl {
                 panel.right() - rect.right()
             } else {

@@ -147,7 +147,7 @@ impl Classic {
         if !window {
             panel = panel.dim_color(colors.window_dimming.to_opaque().gamma_multiply(0.2));
         }
-        panel.show(ui.ctx(), &mut self.open, |ui| {
+        let result = panel.show(ui.ctx(), &mut self.open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add(SmallTitle::new("Settings").inset(16.));
             settings_card(ui, |ui| {
@@ -175,6 +175,11 @@ impl Classic {
                 ui.add(SwitchPreference::new("SwitchPref", &mut settings.checked));
             });
         });
+        if result.finished {
+            // BottomSheetContent remembers this field inside its lazy list.
+            // The switches and dropdown live outside the dismissed content.
+            self.text = String::new();
+        }
     }
 }
 
@@ -350,6 +355,7 @@ fn glass_action(ui: &mut Ui, symbol: Symbol, label: &str) {
     ui.add_space(12.);
     let button = GlassIconButton::new(symbol, label)
         .backdrop_texture(OVERLAY_GLASS)
+        .surface_alpha(GlassBottomSheet::header_material_progress(ui))
         .content_color(Colors::of(ui).on_surface);
     if ui.add(button).clicked() {
         ui.close();

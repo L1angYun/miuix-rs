@@ -77,16 +77,16 @@ impl Text<'_> {
             self.max_lines
         };
         let mut removed = None;
-        let mut galley = if self.runs.len() == 1
+        let plain = self.runs.len() == 1
+            && self.runs[0].format.is_none()
+            && matches!(self.runs[0].action, Action::None)
             && self.family.is_none()
             && !self.italic
             && self.spacing == 0.
             && !self.underline
             && !self.strikethrough
-            && self.align == Align::LEFT
-            && !self.justify
-            && max_rows == usize::MAX
-        {
+            && !self.justify;
+        let mut galley = if plain && self.align == Align::LEFT && max_rows == usize::MAX {
             // Keep the same MiSans tracking and wrapped stem adjustment as the
             // typography samples on the common, unannotated path.
             style.layout_galley(ui, &self.runs[0].text, color, wrap_width)
@@ -102,7 +102,14 @@ impl Text<'_> {
         };
 
         let tall = galley.size().y > bounds.y;
-        let wide = galley.size().x > bounds.x;
+        // The last atlas glyph can be off by a pixel, moving every earlier
+        // item in a trailing row. Round the shaped advance once instead.
+        let intrinsic = if plain && !galley.elided && galley.rows.len() == 1 {
+            style.single_line_width(ui, &self.runs[0].text)
+        } else {
+            None
+        };
+        let wide = intrinsic.unwrap_or(galley.size().x) > bounds.x;
         let too_many = galley.elided;
         if edge && (wide || too_many) {
             let middle = self.overflow == TextOverflow::MiddleEllipsis;
@@ -127,7 +134,10 @@ impl Text<'_> {
         let width = if self.width.is_some() && bounds.x.is_finite() {
             bounds.x
         } else {
-            galley.size().x.min(bounds.x)
+            intrinsic
+                .filter(|_| removed.is_none() && !galley.elided)
+                .unwrap_or(galley.size().x)
+                .min(bounds.x)
         };
         let height = galley.size().y.max(line_height * self.min_lines as f32);
         let mut offset = if self.family.is_some() {

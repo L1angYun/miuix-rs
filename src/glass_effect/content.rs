@@ -4,7 +4,8 @@
 
 use crate::backdrop::{BackdropEffects, BackdropSample};
 use egui::{
-    Color32, ColorImage, Rect, Shape, TextureId, Ui, epaint::ClippedShape, layers::ShapeIdx,
+    Color32, ColorImage, Rect, Shape, TextureId, Ui, emath::TSTransform, epaint::ClippedShape,
+    layers::ShapeIdx,
 };
 
 /// Isolated destination and source for [super::GlassEffect::content_blend_with].
@@ -21,9 +22,47 @@ impl GlassContentLayers<'_> {
     /// draw commands return `None`, leaving the normal source-over path intact.
     pub fn dst_in<'t>(
         &self,
-        texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
+        mut texture: impl FnMut(TextureId) -> Option<&'t ColorImage>,
     ) -> Option<ColorImage> {
-        self.blend(texture, |dst, src| dst.gamma_multiply_u8(src.a()))
+        let mask = |dst: Color32, src: Color32| dst.gamma_multiply_u8(src.a());
+        if self.surface.screen_rect != self.content.screen_rect
+            || self.surface.source_rect != self.content.source_rect
+            || self.surface.pixels_per_point != self.content.pixels_per_point
+        {
+            return self.blend(texture, mask);
+        }
+
+        // DstIn cannot create coverage outside the destination. Render the
+        // mask only over the common clip, avoiding a second screen-sized
+        // image. Match the pixel grid used by BackdropSample::image_with.
+        let mut surface = self.surface.image_with(&mut texture)?;
+        let density = self.surface.pixels_per_point;
+        let screen = self.surface.screen_rect;
+        let to_pixels = TSTransform::new(-screen.min.to_vec2() * density, density);
+        let screen_pixels =
+            Rect::from_min_size(egui::Pos2::ZERO, (screen.size() * density).round());
+        let clip = (to_pixels * self.surface.source_rect).intersect(screen_pixels);
+        let origin = clip.min.round();
+        let end = clip.max.round();
+        let content = BackdropSample {
+            screen_rect: to_pixels.inverse() * Rect::from_min_max(origin, end),
+            ..self.content
+        }
+        .image_with(texture)?;
+        let x = origin.x as usize;
+        let y = origin.y as usize;
+        let width = surface.width();
+        let extent = end - origin;
+        if content.size != [extent.x as usize, extent.y as usize] {
+            return None;
+        }
+        for (i, row) in content.pixels.chunks_exact(content.width()).enumerate() {
+            let start = (y + i) * width + x;
+            for (dst, &src) in surface.pixels[start..start + row.len()].iter_mut().zip(row) {
+                *dst = mask(*dst, src);
+            }
+        }
+        Some(surface)
     }
 
     /// Blend two software-rendered layers once per pixel, after overlapping
@@ -35,6 +74,9 @@ impl GlassContentLayers<'_> {
     ) -> Option<ColorImage> {
         let mut surface = self.surface.image_with(&mut texture)?;
         let content = self.content.image_with(texture)?;
+        if surface.size != content.size {
+            return None;
+        }
         for (dst, src) in surface.pixels.iter_mut().zip(content.pixels) {
             *dst = combine(*dst, src);
         }
@@ -107,4 +149,41 @@ pub(super) fn composite(
         ((rect.max - screen_rect.min) / screen_rect.size()).to_pos2(),
     );
     Some(Shape::image(texture, rect, uv, Color32::WHITE))
+}
+
+#[test]
+fn cropped_dst_in_matches_a_screen_mask_at_fractional_panel_bounds() {
+    use super::GlassEffect;
+    use egui::{CentralPanel, Context, Frame, RawInput, pos2, vec2};
+    let screen = Rect::from_min_size(pos2(12.0, 24.0), vec2(96.0, 76.0));
+    let panel = Rect::from_min_size(pos2(31.25, 39.75), vec2(51.0, 34.5));
+    let mut called = false;
+    let _ = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                GlassEffect::new()
+                    .fill(Color32::BLUE)
+                    .content_blend_with(|layers| {
+                        let actual = layers.dst_in(|_| None).expect("cropped mask");
+                        let full = layers
+                            .blend(|_| None, |d, s| d.gamma_multiply_u8(s.a()))
+                            .expect("reference mask");
+                        assert_eq!(actual.size, full.size);
+                        assert_eq!(actual.pixels, full.pixels);
+                        assert!(actual.pixels.iter().any(|p| p.a() > 0));
+                        called = true;
+                        Some(TextureId::User(4))
+                    })
+                    .paint_with(ui, panel, |p| {
+                        p.rect_filled(panel.shrink(3.0), 5.0, Color32::from_white_alpha(120));
+                        p.circle_filled(panel.center(), 12.0, Color32::from_white_alpha(180));
+                    });
+            });
+        },
+    );
+    assert!(called);
 }

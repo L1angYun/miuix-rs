@@ -4,6 +4,29 @@
 
 use miuix::Symbol;
 
+pub(super) struct Section {
+    pub label: String,
+    pub range: std::ops::Range<usize>,
+}
+
+// The generated catalog never changes. Keep the section boundaries alongside
+// the sorted symbols, independent of the number of columns or scroll offset.
+pub(super) fn grid() -> (Vec<Symbol>, Vec<Section>) {
+    let mut icons = Symbol::ALL.to_vec();
+    icons.sort_by_key(|&s| (super::icon_initial(s), s.name()));
+    let mut start = 0;
+    let sections = icons
+        .chunk_by(|a, b| super::icon_initial(*a) == super::icon_initial(*b))
+        .map(|group| {
+            let label = super::icon_initial(group[0]).to_string();
+            let range = start..start + group.len();
+            start = range.end;
+            Section { label, range }
+        })
+        .collect();
+    (icons, sections)
+}
+
 // Names are ASCII identifiers. Inspect every occurrence (including overlaps)
 // because a later one may be at the beginning of a word.
 fn rank(name: &str, query: &str) -> Option<usize> {

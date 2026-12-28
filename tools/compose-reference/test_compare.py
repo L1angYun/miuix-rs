@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from capture import CASES, REVISION, ROUTES, record
+from capture import CASES, RAIL_CASES, REVISION, ROUTES, record
 from compare import check_pair, load_manifest, main, measure, read, region
 
 
@@ -50,6 +50,83 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(region("-docked", 720, 1563, 1.75), (0, 1460, 720, 1563))
         for key in ROUTES:
             self.assertIsNone(region(key, 720, 1563, 1.75), key)
+
+    def test_legacy_rail_defaults_to_glass_and_never_matches_original(self):
+        for routes in (False, True):
+            legacy = dict(width=1024, height=768, density=1.25, frame=5, routes=routes)
+            glass = dict(legacy, rail="glass")
+            original = dict(legacy, rail="original")
+            self.assertTrue(check_pair(legacy, glass))
+            self.assertTrue(check_pair(original, original))
+            for left, right in [(legacy, original), (original, legacy), (original, glass)]:
+                with self.subTest(routes=routes, left=left), self.assertRaisesRegex(ValueError, "rail"):
+                    check_pair(left, right)
+            for invalid in (None, False, 1, "docked", ["original"]):
+                bad = dict(legacy, rail=invalid)
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "rail"):
+                    check_pair(bad, bad)
+
+    def test_original_rail_region_tracks_density_and_expansion(self):
+        for width, height, density, pixels in [
+            (1024, 768, 1.25, 100),
+            (1280, 800, 1, 240),
+            (1799, 1024, 1.5, 120),
+            (1800, 1024, 1.5, 360),
+            (1200, 840, 1.00625, 81),
+        ]:
+            for key in ("-home", "6", "-Dialog"):
+                with self.subTest(width=width, density=density, key=key):
+                    self.assertIsNone(region(key, width, height, density))
+                    self.assertEqual(region(key, width, height, density, "original"), (0, 0, pixels, height))
+
+    def test_original_rail_report_measures_only_the_left_column_and_keeps_all_pages(self):
+        for routes, cases, name, width, pixels in [
+            (False, RAIL_CASES, "comparison-original", 600, 80),
+            (True, ROUTES, "routes-original", 1200, 240),
+        ]:
+            dest = self.path / name
+            for engine in ("compose", "rust"):
+                def draw(folder):
+                    image = Image.new("RGB", (width, 4), "black")
+                    if engine == "rust":
+                        image.paste((60, 0, 0), (0, 0, pixels, 4))
+                    for mode in ("light", "dark"):
+                        for key in cases:
+                            image.save(folder / f"{mode}{key}.png")
+
+                record(dest / engine, (width, 4, 1), 5, engine,
+                       REVISION if engine == "compose" else "a" * 64, draw, routes, "original")
+            metrics, page = dest / "metrics.json", dest / "offline.html"
+            direct = ["--reference", str(dest / "compose"), "--rust", str(dest / "rust")]
+            with patch("compare.TARGET", self.path), redirect_stdout(StringIO()) as output:
+                main(["--rail=original", "--json", str(metrics)] + (["--routes"] if routes else []))
+                main([*direct, "--html", str(page)])
+                with self.assertRaisesRegex(ValueError, "--rail=glass"):
+                    main([*direct, "--rail=glass"])
+            self.assertIn("Rail RGB MAE", output.getvalue())
+            data = json.loads(metrics.read_text(encoding="utf-8"))
+            self.assertEqual((data["wide"], data["rail"], data["railExpanded"]), (True, "original", width >= 1200))
+            self.assertEqual([item["key"] for item in data["items"]], list(cases) * 2)
+            if not routes:
+                self.assertEqual(data["items"][0]["label"], "首页")
+            html = page.read_text(encoding="utf-8")
+            payload = json.loads(re.search(r"const payload\s*=\s*([^\n]+);", html)[1])
+            for row in payload["items"]:
+                self.assertEqual(row["bounds"], [0, 0, pixels, 4])
+                self.assertEqual(row["nav"], 20)
+                self.assertAlmostEqual(row["mae"], 20 * pixels / width)
+                for field, engine in (("a", "compose"), ("b", "rust")):
+                    path = dest / engine / (row["mode"] + row["key"] + ".png")
+                    self.assertEqual(base64.b64decode(row.pop(field).split(",")[1]), path.read_bytes())
+            self.assertEqual(payload, data)
+            # Main captures have distinct keys. Route names are shared, so
+            # their manifest flag must independently prevent mixed comparisons.
+            manifest = dest / "rust" / "manifest.json"
+            info = json.loads(manifest.read_text(encoding="utf-8"))
+            del info["rail"]
+            manifest.write_text(json.dumps(info), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "rail" if routes else "manifest entries"):
+                main(direct)
 
     def test_interrupted_overwrite_invalidates_the_old_manifest(self):
         def fail(folder):
@@ -141,6 +218,7 @@ class CompareTest(unittest.TestCase):
         manifest = dest / "compose" / "manifest.json"
         info = json.loads(manifest.read_text(encoding="utf-8"))
         del info["routes"]
+        del info["rail"]
         manifest.write_text(json.dumps(info), encoding="utf-8")
         metrics = dest / "metrics.json"
         with patch("compare.TARGET", self.path), redirect_stdout(StringIO()) as output:
@@ -150,6 +228,7 @@ class CompareTest(unittest.TestCase):
         self.assertIn("Bar RGB MAE", output.getvalue())
         data = json.loads(metrics.read_text(encoding="utf-8"))
         self.assertFalse(data["routes"])
+        self.assertEqual(data["rail"], "glass")
         self.assertEqual([row["key"] for row in data["items"]], list(CASES) * 2)
 
     def test_detects_wrong_source_and_mixed_screenshots(self):

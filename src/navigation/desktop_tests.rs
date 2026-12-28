@@ -125,6 +125,103 @@ fn docked_bar_uses_native_descent_only_for_platform_hosts() {
 }
 
 #[test]
+fn docked_divider_draws_its_fringe_beyond_the_rounded_layout_height() {
+    let ctx = context();
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        palette.apply(&ctx);
+        let mut selected = 0;
+        let out = frame(&ctx, true, |ui| {
+            let bar = NavigationBar::new(&mut selected, &["Home"])
+                .mode(crate::NavigationBarDisplayMode::IconOnly)
+                .icons(&["X"]);
+            let ppp = ui.pixels_per_point();
+            assert_eq!((bar.height(ui) * ppp).round(), 1. + (56. * ppp).round());
+            ui.add(bar);
+        });
+        let divider = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) if mesh.vertices.first()?.color == palette.divider => Some(mesh),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(divider.vertices.len(), 8);
+        assert_eq!(divider.calc_bounds().top(), 0.);
+        assert!((divider.calc_bounds().height() * out.pixels_per_point - 2.).abs() < 1e-4);
+        assert!(
+            divider.vertices[..4]
+                .iter()
+                .all(|v| v.color == palette.divider)
+        );
+        assert!(
+            divider.vertices[4..]
+                .iter()
+                .all(|v| v.color == palette.divider.gamma_multiply(0.25))
+        );
+    }
+}
+
+#[test]
+fn rail_rounds_individual_constraints_and_places_the_icon_on_the_pixel_grid() {
+    for expanded in [false, true] {
+        let ctx = context();
+        let mut selected = 0;
+        frame(&ctx, true, |ui| {
+            let icon = Cell::new(Rect::NOTHING);
+            let response = ui.add(
+                crate::NavigationRail::new(&mut selected, &["Item"])
+                    .expanded(expanded)
+                    .icon_painter(|_, _, rect, _, _| icon.set(rect)),
+            );
+            let d = ui.pixels_per_point();
+            let bounds = icon.get();
+            let offset = (bounds.min - response.rect.min) * d;
+            // At 1.75x the icon is 49 px, the margins 21 px and insets 25 px.
+            assert!((bounds.width() * d - 49.).abs() < 0.05);
+            assert!((offset.x - 46.).abs() < 0.05, "{offset:?}");
+            let y = if expanded { 67. } else { 70. };
+            assert!((offset.y - y).abs() < 0.05, "{offset:?}");
+            let width = if expanded { 421. } else { 141. };
+            assert!((response.rect.width() * d - width).abs() < 0.05);
+        });
+    }
+}
+
+#[test]
+fn rail_scroll_binding_moves_the_column_below_the_inset_and_reports_clamping() {
+    let ctx = context();
+    let mut selected = 0;
+    let mut offset = 0.;
+    let mut draw = |offset: &mut f32| {
+        let first = Cell::new(None);
+        frame(&ctx, true, |ui| {
+            let rail = crate::NavigationRail::new(&mut selected, &["One", "Two", "Three", "Four"])
+                .top_inset(8.)
+                .scroll_offset(offset)
+                .icon_painter(|_, i, rect, _, _| {
+                    if i == 0 {
+                        first.set(Some(rect.top()));
+                    }
+                });
+            assert!(!ui.add(rail).changed());
+        });
+        first.get()
+    };
+    let start = draw(&mut offset).unwrap();
+    offset = 16.;
+    let scrolled = draw(&mut offset).unwrap();
+    assert!((start - scrolled - 16.).abs() < 0.05);
+    assert_eq!(offset, 16.);
+    offset = 1000.;
+    draw(&mut offset);
+    assert!(offset > 16. && offset < 1000.);
+    offset = f32::NAN;
+    assert_eq!(draw(&mut offset), Some(start));
+    assert_eq!(offset, 0.);
+}
+
+#[test]
 fn transparent_bar_fill_keeps_the_theme_blur_tint_in_both_modes() {
     let ctx = context();
     let texture = TextureId::User(81);

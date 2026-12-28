@@ -21,16 +21,17 @@ impl PressTargets {
         )
     }
 
-    fn accepts(&self, ui: &Ui, global: Pos2) -> bool {
+    fn accepts(&self, ui: &Ui, global: Pos2, contact: Option<Contact>) -> bool {
         if self.0.iter().any(|(_, hit)| {
             hit.is_pointer_button_down_on() || hit.clicked_by(egui::PointerButton::Primary)
         }) {
             return true;
         }
-        // A complete drag between two frames gives egui neither a click
-        // nor a captured widget. Don't replay it through a covering layer.
-        ui.input(|i| i.pointer.primary_released())
-            && ui.ctx().interaction_snapshot(|s| s.clicked.is_none())
+        // Native touches without mouse echoes and complete drags between
+        // frames have no captured widget. Still respect covering layers.
+        ui.input(|i| {
+            i.pointer.primary_released() || (contact.is_some() && !i.pointer.primary_down())
+        }) && ui.ctx().interaction_snapshot(|s| s.clicked.is_none())
             && ui.ctx().layer_id_at(global).is_some_and(|layer| {
                 layer == ui.layer_id()
                     || ui.memory(|m| m.areas().parent_layer(ui.layer_id()) == Some(layer))
@@ -73,19 +74,24 @@ impl State {
         rows: &[Rect],
         rtl: bool,
     ) -> Option<usize> {
+        // Slot widths can change without any pointer events. Keep a held
+        // tap and its preview attached to the pressed destination.
+        if let Some(drag) = &mut self.drag {
+            drag.sync_press(slots);
+        }
         let to_local = ui
             .ctx()
             .layer_transform_from_global(ui.layer_id())
             .unwrap_or_default();
         let mut committed = None;
         for (_, (global, phase, contact)) in ui.input(crate::glass::navigation_events) {
-            let pos = to_local * global;
             match phase {
                 TouchPhase::Start => {
                     let Some(targets) = targets else { continue };
-                    if self.drag.is_some() || !targets.accepts(ui, global) {
+                    if self.drag.is_some() || !targets.accepts(ui, global, contact) {
                         continue;
                     }
+                    let pos = to_local * global;
                     let Some((index, row)) = targets.slot(pos, rtl) else {
                         continue;
                     };
@@ -100,12 +106,12 @@ impl State {
                         contact,
                         density: ui.pixels_per_point(),
                         content_start: slots[0],
-                        origin: pos,
+                        previous_global: global,
+                        movement: Vec2::ZERO,
                         horizontal: !self.expanded,
                         dragging: false,
                         rtl,
                         index,
-                        last_x: pos.x,
                         grab,
                         position: slots[index] + grab,
                         edges: [slots[index], slots[index + 1]],
@@ -123,14 +129,14 @@ impl State {
                 _ if self.drag.is_none_or(|g| g.contact != contact) => continue,
                 TouchPhase::Move => {
                     if let Some(drag) = &mut self.drag
-                        && !drag.update(pos, false, slots, rows)
+                        && !drag.update(global, to_local.scaling, false, slots, rows)
                     {
                         self.drag = None;
                     }
                 }
                 TouchPhase::End => {
                     if let Some(mut drag) = self.drag.take() {
-                        drag.update(pos, true, slots, rows);
+                        drag.update(global, to_local.scaling, true, slots, rows);
                         committed = Some(drag.index);
                     }
                 }
@@ -145,14 +151,14 @@ pub(super) struct Gesture {
     contact: Option<Contact>,
     density: f32,
     content_start: f32,
-    origin: Pos2,
+    previous_global: Pos2,
+    movement: Vec2,
     pub(super) horizontal: bool,
     dragging: bool,
     rtl: bool,
     pub(super) index: usize,
     grab: f32,
     position: f32,
-    last_x: f32,
     pub(super) edges: [f32; 2],
     following: bool,
     moving_right: bool,
@@ -165,13 +171,41 @@ impl Gesture {
         self.rtl != rtl || self.density != density || self.content_start != start
     }
 
-    fn update(&mut self, pos: Pos2, release: bool, slots: &[f32], rows: &[Rect]) -> bool {
-        let delta = pos - self.origin;
+    fn sync_press(&mut self, slots: &[f32]) {
+        if !self.horizontal || self.dragging {
+            return;
+        }
+        let edges = [slots[self.index], slots[self.index + 1]];
+        if edges != self.edges {
+            // Before crossing slop, edges describe the original slot.
+            // Rebase the grab point, preserving any real movement so far.
+            let motion = self.position - (self.edges[0] + self.grab);
+            let fraction = self.grab / (self.edges[1] - self.edges[0]).max(1.);
+            self.grab = fraction * (edges[1] - edges[0]);
+            self.position = edges[0] + self.grab + motion;
+            self.edges = edges;
+        }
+    }
+
+    fn update(
+        &mut self,
+        global: Pos2,
+        to_local: f32,
+        release: bool,
+        slots: &[f32],
+        rows: &[Rect],
+    ) -> bool {
+        // Both samples belong to the current layer in Compose. A moving
+        // parent must not consume touch slop or drag a stationary finger.
+        let delta = (global - self.previous_global) * to_local;
+        self.previous_global = global;
+        self.movement += delta;
         if !release && !self.dragging {
-            if delta.y.abs() > TOUCH_SLOP && delta.y.abs() > delta.x.abs() {
+            let motion = self.movement.abs();
+            if motion.y > TOUCH_SLOP && motion.y > motion.x {
                 return false;
             }
-            if delta.x.abs() > TOUCH_SLOP {
+            if motion.x > TOUCH_SLOP {
                 if !self.horizontal {
                     return false;
                 }
@@ -184,11 +218,12 @@ impl Gesture {
         // Integrate pointer deltas in logical slot coordinates, even if
         // badge changes or morphing move the slot under a stationary finger.
         let scale = (slots[self.index + 1] - slots[self.index]) / rows[self.index].width().max(1.);
-        let dx = (pos.x - self.last_x) * scale * if self.rtl { -1. } else { 1. };
-        self.last_x = pos.x;
+        let dx = delta.x * scale * if self.rtl { -1. } else { 1. };
         self.position += dx;
         if release {
-            if self.dragging || delta.x != 0. {
+            // An unmoved tap belongs to the down hit. Only an actual
+            // horizontal displacement can retarget it, including on up.
+            if self.dragging || self.movement.x != 0. {
                 self.index = slot_at(slots, self.position);
             }
         } else if self.dragging {
@@ -265,9 +300,13 @@ impl Edge {
                 (0.75, 0.5)
             };
         }
+        self.advance(dt)
+    }
+
+    pub(super) fn advance(&mut self, dt: f32) -> bool {
         let (damping, period) = self.spec;
         self.spring
-            .step(target, std::f32::consts::TAU / period, damping, dt)
+            .step(self.target, std::f32::consts::TAU / period, damping, dt)
     }
 }
 
@@ -275,35 +314,68 @@ impl Edge {
 mod tests {
     use super::*;
 
+    fn second_slot_press(rtl: bool, x: f32) -> Gesture {
+        Gesture {
+            contact: None,
+            density: 2.,
+            content_start: 0.,
+            previous_global: pos2(if rtl { 300. - x } else { x }, 0.),
+            movement: Vec2::ZERO,
+            horizontal: true,
+            dragging: false,
+            rtl,
+            index: 1,
+            grab: x - 100.,
+            position: x,
+            edges: [100., 200.],
+            following: false,
+            moving_right: false,
+        }
+    }
+
+    #[test]
+    fn preceding_badge_preserves_the_hold_but_real_motion_can_cancel_or_retarget() {
+        let slots = [0., 132., 232., 332.];
+        let mut rows = [Rect::from_min_size(Pos2::ZERO, vec2(100., 38.)); 3];
+        rows[0].max.x = 132.;
+        for rtl in [false, true] {
+            let mut g = second_slot_press(rtl, 104.);
+            let down = g.previous_global;
+            let sign = if rtl { -1. } else { 1. };
+            g.sync_press(&slots);
+            assert_eq!(g.edges, [132., 232.]);
+            assert_eq!(g.position, 136.);
+
+            let mut jitter = g;
+            assert!(jitter.update(down + vec2(sign, 0.), 1., true, &slots, &rows));
+            assert_eq!(jitter.index, 1);
+            let mut swipe = g;
+            assert!(!swipe.update(down + vec2(0., 20.), 1., false, &slots, &rows));
+
+            let left = down - vec2(20. * sign, 0.);
+            assert!(g.update(left, 1., false, &slots, &rows));
+            assert_eq!(g.index, 0);
+            assert!(g.update(down, 1., true, &slots, &rows));
+            assert_eq!(g.index, 1);
+        }
+    }
+
     #[test]
     fn drag_trail_resets_on_vertical_motion_and_reversal_leads_with_the_pointer() {
         for rtl in [false, true] {
             let slots = [0., 100., 200., 300.];
             let rows = [Rect::from_min_size(Pos2::ZERO, vec2(100., 38.)); 3];
             let point = |x, y| pos2(if rtl { 300. - x } else { x }, y);
-            let mut g = Gesture {
-                contact: None,
-                density: 2.,
-                content_start: 0.,
-                origin: point(150., 0.),
-                horizontal: true,
-                dragging: false,
-                rtl,
-                index: 1,
-                grab: 50.,
-                position: 150.,
-                last_x: 150.,
-                edges: [100., 200.],
-                following: false,
-                moving_right: false,
-            };
-            assert!(g.update(point(170., 0.), false, &slots, &rows));
+            let mut g = second_slot_press(rtl, 150.);
+            assert!(g.update(point(150., 0.), 0.5, false, &slots, &rows));
+            assert!(!g.dragging);
+            assert!(g.update(point(170., 0.), 1., false, &slots, &rows));
             assert_eq!(g.edges, [90., 220.]); // 60 physical pixels at 2x.
-            assert!(g.update(point(170., 12.), false, &slots, &rows));
+            assert!(g.update(point(170., 12.), 1., false, &slots, &rows));
             assert_eq!(g.edges, [120., 220.]);
-            assert!(g.update(point(220., 12.), false, &slots, &rows));
+            assert!(g.update(point(220., 12.), 1., false, &slots, &rows));
             assert_eq!(g.edges, [170., 270.]);
-            assert!(g.update(point(190., 12.), false, &slots, &rows));
+            assert!(g.update(point(190., 12.), 1., false, &slots, &rows));
             // Both springs still lag to the left of their targets. After
             // reversing across a slot the logical left edge must lead.
             let mut left = Edge::at(100.);

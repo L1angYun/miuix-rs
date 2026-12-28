@@ -127,19 +127,24 @@ fn client_position(
 }
 
 /// Tao on Windows suppresses repeated WM_MOUSEMOVE coordinates per HWND,
-/// even after CursorLeft or a focus change. A stationary click can arrive
-/// without the move that normally supplies Input with its position.
+/// even after CursorLeft or a focus change. A stationary click or wheel
+/// event can arrive without the move that supplies its scroll target.
 #[allow(deprecated)] // Tao still requires a modifiers field on CursorMoved.
 pub(super) fn recover_cursor(
     event: &WindowEvent<'_>,
     window: &Window,
 ) -> Option<WindowEvent<'static>> {
-    let WindowEvent::MouseInput {
+    let (WindowEvent::MouseInput {
         device_id,
         state: ElementState::Pressed,
         modifiers,
         ..
-    } = event
+    }
+    | WindowEvent::MouseWheel {
+        device_id,
+        modifiers,
+        ..
+    }) = event
     else {
         return None;
     };

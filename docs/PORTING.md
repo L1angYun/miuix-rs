@@ -2,7 +2,7 @@
 
 基准为 [compose-miuix-ui/miuix 的 b461048](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553)。行为参考该提交的 Kotlin 源码，视觉基准采用[从源码构建的 Compose Desktop 同帧截图](DESKTOP.md)，并另测同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
 
-[逐项记录](ITERATIONS.md)包含 90 组复现、修正和回归检查。最近一批覆盖三种导航栏、宽屏侧栏和标题、文字排版、搜索、输入、控件交互及同帧对照。
+[逐项记录](ITERATIONS.md)按问题列出复现、修正和回归检查。最近一批覆盖三种导航栏、宽屏侧栏和标题、文字排版、搜索、输入、控件交互及同帧对照。
 
 ## 默认导航
 
@@ -131,7 +131,7 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 | Home | 1.71 | 1.81 | 3.28 | 3.29 |
 | Icon | 8.15 | 7.06 | 4.78 | 4.42 |
 | Color | 3.65 | 49.39 | 4.52 | 50.69 |
-| TextStyle | 5.17 | 4.61 | 3.83 | 3.59 |
+| TextStyle | 5.87 | 5.12 | 3.79 | 3.55 |
 | Settings | 5.61 | 6.23 | 2.99 | 3.00 |
 | Theme Settings | 10.49 | 11.78 | — | — |
 | About | 12.20 | 11.03 | — | — |

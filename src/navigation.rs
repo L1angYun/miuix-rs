@@ -25,7 +25,7 @@ mod rail;
 #[cfg(test)]
 mod regression;
 
-const DIVIDER: f32 = 0.75;
+const DIVIDER: f32 = crate::Divider::THICKNESS;
 const RAIL_PADDING: f32 = 24.;
 const FLOATING_HEIGHT: f32 = 52.;
 
@@ -380,14 +380,12 @@ struct Caption {
 
 impl Caption {
     fn new(ui: &Ui, label: &str, size: f32, width: f32, bold: bool, single: bool) -> Self {
-        Self::layout(
-            ui,
-            label,
-            TextStyle::new(size).line_height(14. / 12.),
-            width,
-            bold,
-            single,
-        )
+        // Rail items keep medium weight in both selection states.
+        let mut style = TextStyle::new(size).medium();
+        if !crate::typography::uses_platform_metrics(ui) {
+            style = style.line_height(14. / 12.);
+        }
+        Self::layout(ui, label, style, width, bold, single)
     }
 
     fn layout(
@@ -418,13 +416,7 @@ impl Caption {
                 .sections
                 .first()
                 .is_some_and(|s| s.format.font_id.family == egui::FontFamily::Proportional);
-        let mut offset = style.galley_offset(ui, &galley);
-        if platform && !galley.elided && galley.rows.len() == 1 {
-            // Column positions the whole Text composable at an integer
-            // pixel before TextAlign.Center centers its fractional ink.
-            let extra = (width - column_width(ui, &galley)).max(0.);
-            offset.x += centered(extra, ui.pixels_per_point()) - extra * 0.5;
-        }
+        let offset = style.galley_offset(ui, &galley);
         Self {
             offset,
             galley,

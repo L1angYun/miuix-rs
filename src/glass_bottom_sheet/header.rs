@@ -14,23 +14,13 @@ impl Decoration {
         ui: &Ui,
         header: Rect,
         radius: f32,
-        offset: f32,
+        t: f32,
         [marker, texture, slot]: [ShapeIdx; 3],
     ) {
-        let duration = if ui.style().animation_time > 0. {
-            0.1
-        } else {
-            0.
-        };
-        let density = ui.pixels_per_point();
-        let t = ui.ctx().animate_bool_with_time(
-            ui.id().with("sheet-header"),
-            offset * density > 0.5,
-            duration,
-        );
         if t <= 0.001 || !header.is_positive() {
             return;
         }
+        let density = ui.pixels_per_point();
         let mut band = header;
         let overhang =
             (GlassBottomSheetDefaults::PROGRESSIVE_BLUR_OVERHANG * density).round() / density;

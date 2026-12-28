@@ -26,6 +26,9 @@ struct BlurParams {
 }
 @group(0) @binding(2) var<uniform> params: BlurParams;
 @group(0) @binding(3) var coverage: texture_2d<f32>;
+// Only the foreground entry point binds this extra uniform. Two symmetric
+// pairs per vector; the last zw are the center weight and active pair count.
+@group(0) @binding(4) var<uniform> folded: array<vec4f, 4>;
 
 struct Vertex {
     @builtin(position) position: vec4f,
@@ -302,6 +305,69 @@ fn finish(color: vec4f, xy: vec2f, mask: f32, strength: f32) -> vec4f {
         result *= mask;
     }
     return result;
+}
+
+// DrawBackdropModifier.kt reduces only the recorded scene. Never convolve
+// or interpolate the sharp coverage together with those reduced images.
+@fragment
+fn foreground(v: Vertex) -> @location(0) vec4f {
+    let kernel = params.kernel;
+    let stage = kernel.w;
+    if stage == 0.0 {
+        // The first recording uses hardware bilinear filtering. Restrict it
+        // to actual pixel centers so an odd edge cannot gather a neighbor.
+        let at = params.ramp.xy + v.position.xy * kernel.xy;
+        return adjust(textureSampleLevel(source, bilinear, clamp(at, params.bounds.xy, params.bounds.zw), 0.0));
+    }
+    if stage == 1.0 {
+        // Shaders.kt DOWNSAMPLE_4X_SHADER uses ±1, DOWNSAMPLE_2X_SHADER
+        // uses ±0.25. The latter also handles a fractional final reduction.
+        let at = v.position.xy * kernel.xy;
+        let delta = vec2f(kernel.z) / vec2f(textureDimensions(source, 0));
+        let flip = vec2f(delta.x, -delta.y);
+        let color = textureSampleLevel(source, bilinear, at - delta, 0.0)
+                  + textureSampleLevel(source, bilinear, at + flip, 0.0)
+                  + textureSampleLevel(source, bilinear, at - flip, 0.0)
+                  + textureSampleLevel(source, bilinear, at + delta, 0.0);
+        // Only the last recording step has non-identity color controls.
+        return adjust(color * 0.25);
+    }
+    if stage == 2.0 || stage == 3.0 {
+        // Every pair uses the weighted centroid of two adjacent texels,
+        // including the single last tap of an odd-radius kernel.
+        let at = v.position.xy / vec2f(textureDimensions(source, 0));
+        var color = textureSampleLevel(source, bilinear, at, 0.0) * folded[3].z;
+        for (var i = 0u; i < u32(folded[3].w); i++) {
+            let packed = folded[i / 2u];
+            let pair = select(packed.xy, packed.zw, (i & 1u) != 0u);
+            let delta = kernel.xy * pair.x;
+            color += (textureSampleLevel(source, bilinear, at + delta, 0.0) +
+                      textureSampleLevel(source, bilinear, at - delta, 0.0)) * pair.y;
+        }
+        if stage == 3.0 {
+            if color.a > 0.0039 && color.a < 0.996 {
+                color = vec4f(color.rgb / color.a, 1.0);
+            }
+            if params.demo.x != 0.0 {
+                color = vec4f(demo_blend(color.rgb), color.a);
+            }
+        }
+        return color;
+    }
+    // The original scale, not the ratio of rounded dimensions, sets the
+    // upsample phase. Noise and DstIn stay at the full output resolution.
+    let uv = mix(params.region.xy, params.region.zw, v.uv);
+    let mask = textureSampleLevel(coverage, bilinear, uv, 0.0).a;
+    if params.demo.z == 2.0 && mask == 0.0 { return vec4f(0.0); }
+    var color: vec4f;
+    if stage == 4.0 {
+        let at = (uv - params.ramp.xy) * params.ramp.zw;
+        color = textureSampleLevel(source, bilinear, at, 0.0);
+    } else {
+        let at = clamp(uv, params.bounds.xy, params.bounds.zw);
+        color = adjust(textureSampleLevel(source, bilinear, at, 0.0));
+    }
+    return finish(color, v.position.xy, mask, 1.0);
 }
 
 @fragment

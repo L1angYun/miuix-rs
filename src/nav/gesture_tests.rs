@@ -361,6 +361,62 @@ fn reversing_a_swipe_beyond_halfway_never_resumes_the_covered_entry() {
 }
 
 #[test]
+fn quick_reversal_inside_the_velocity_window_cancels_in_either_direction() {
+    for direction in [
+        NavSwipeDirection::LeftToRight,
+        NavSwipeDirection::RightToLeft,
+    ] {
+        let mut h = Host::new();
+        h.display.swipe_direction = direction;
+        let x = |p| {
+            if direction == NavSwipeDirection::LeftToRight {
+                p
+            } else {
+                400. - p
+            }
+        };
+        h.frame(0., vec![button(x(10.), true)]);
+        for (i, p) in [110., 220., 310., 268.].into_iter().enumerate() {
+            h.frame(
+                (i + 1) as f64 * 0.016,
+                vec![Event::PointerMoved(pos2(x(p), 200.))],
+            );
+        }
+        // The down and all moves are still in the same 100 ms window.
+        // Total displacement is strongly forward, but release is backward.
+        assert_eq!(h.display.driver().progress(), 0.625);
+        h.frame(0.080, vec![button(x(268.), false)]);
+        assert_cancel_stays_paused(h);
+    }
+}
+
+#[test]
+fn restoring_a_nested_display_after_a_missed_lift_keeps_its_stack_and_state() {
+    let mut h = Host::new();
+    h.frame(0., vec![button(10., true)]);
+    let top = h.display.current_id();
+    h.frame(0.05, vec![Event::PointerMoved(pos2(318., 200.))]);
+    assert!(h.display.blocks_input());
+    // The enclosing page is the only one being rendered on release.
+    let _ = h.ctx.run(
+        RawInput {
+            time: Some(0.08),
+            events: vec![button(318., false)],
+            ..Default::default()
+        },
+        |_| {},
+    );
+    h.frame(1., vec![Event::PointerMoved(pos2(360., 200.))]);
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert_eq!(h.display.current_id(), top);
+    assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+    assert_eq!(h.display.driver().depth(), 1.);
+    assert!(!h.display.blocks_input());
+    h.frame(1.1, vec![key_down(Key::Escape)]);
+    assert_eq!(h.nav.back_stack, [1]);
+}
+
+#[test]
 fn denied_predictive_back_keeps_the_pointer_release_path() {
     for (x, phase) in [(118., NavPhase::Cancel), (318., NavPhase::Commit)] {
         let mut h = Host::new();

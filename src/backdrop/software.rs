@@ -2,7 +2,7 @@
 
 //! Optional offscreen renderer for ordinary egui meshes and the font atlas.
 
-use super::BackdropSample;
+use super::{BackdropSample, effects::valid_image, valid_area, valid_transform};
 use egui::{
     Color32, ColorImage, Mesh, Pos2, Rect, TextureHandle, TextureId, TextureOptions, Vec2,
     emath::TSTransform,
@@ -37,6 +37,15 @@ impl BackdropSample<'_> {
     ) -> Option<ColorImage> {
         let density = self.pixels_per_point;
         let screen = self.screen_rect;
+        if !density.is_finite()
+            || density <= 0.
+            || !valid_area(screen)
+            || !valid_area(self.rect)
+            || !valid_area(self.source_rect)
+            || !valid_transform(self.to_consumer)
+        {
+            return None;
+        }
         let size = (screen.size() * density).round();
         let limit = self.ctx.input(|i| i.max_texture_side);
         if !size.is_finite() || size.min_elem() < 1. || size.max_elem() > limit as f32 {
@@ -47,7 +56,7 @@ impl BackdropSample<'_> {
         let to_pixels = TSTransform::new(-screen.min.to_vec2() * density, density);
         let surface = to_pixels * self.rect;
         let input = (to_pixels * self.source_rect).intersect(screen_px);
-        if !input.intersect(surface).is_positive() {
+        if !valid_area(surface) || !input.intersect(surface).is_positive() {
             return None;
         }
         // One extra texel for bilinear interpolation and contour feathering.
@@ -63,18 +72,20 @@ impl BackdropSample<'_> {
             ColorImage::filled([extent.x as usize, extent.y as usize], Color32::TRANSPARENT);
         let atlas = self.ctx.fonts(|f| f.texture_atlas());
         let bounds = Rect::from_min_size(Pos2::ZERO, extent);
-        for command in self.primitives() {
+        for command in self.primitives_in(Some(to_crop.inverse() * bounds)) {
             let mapped = to_crop * command.clip_rect;
             let clip = Rect::from_min_max(mapped.min.round(), mapped.max.round()).intersect(bounds);
             if !clip.is_positive() {
                 continue;
             }
             let mesh = match command.primitive {
-                Primitive::Callback(cb) if !(to_crop * cb.rect).intersects(clip) => continue,
+                Primitive::Callback(cb) if !(to_crop * cb.rect).intersect(clip).is_positive() => {
+                    continue;
+                }
                 Primitive::Callback(_) => return None,
                 Primitive::Mesh(mesh) => mesh,
             };
-            if !(to_crop * mesh.calc_bounds()).intersects(clip) {
+            if !(to_crop * mesh.calc_bounds()).intersect(clip).is_positive() {
                 continue;
             }
             if mesh.texture_id == TextureId::default() {
@@ -86,6 +97,9 @@ impl BackdropSample<'_> {
 
         self.effects
             .apply_region(&mut region, density, surface.translate(-origin));
+        if origin == Vec2::ZERO && extent == size {
+            return Some(region);
+        }
         let mut image =
             ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
         for (y, row) in region.pixels.chunks_exact(region.width()).enumerate() {
@@ -103,10 +117,7 @@ fn draw(
     transform: TSTransform,
     image: &ColorImage,
 ) -> Option<()> {
-    if !mesh.is_valid()
-        || image.pixels.is_empty()
-        || image.width().checked_mul(image.height()) != Some(image.pixels.len())
-    {
+    if !mesh.is_valid() || !valid_image(image) {
         return None;
     }
     for indices in mesh.triangles() {

@@ -347,6 +347,7 @@ impl<'a> Scaffold<'a> {
 
 #[cfg(test)]
 mod floating_tests;
+mod pull;
 mod scrollbar;
 pub use scrollbar::*;
 
@@ -377,9 +378,13 @@ pub struct PullToRefreshState {
     pub pull_progress: f32,
     /// Progress relative to a full-height finger drag, after damping.
     pub full_drag_progress: f32,
+    /// Damped refresh pull in points. A reversal may briefly cross below zero.
     pub drag_offset: f32,
-    origin: Option<(egui::Pos2, f32)>,
+    gesture: Option<pull::Gesture>,
+    edge: pull::Edge,
+    frame: Option<u64>,
     offset: f32,
+    content_height: f32,
     velocity: f32,
     spring_velocity: f32,
     spring_time: Option<f64>,
@@ -388,17 +393,26 @@ pub struct PullToRefreshState {
 }
 
 impl PullToRefreshState {
+    /// Visual list displacement at a scroll boundary, in points. A negative
+    /// value means the end was pulled upward. This never changes the logical
+    /// scroll position or contributes to refresh progress.
+    pub fn overscroll_offset(&self) -> f32 {
+        self.edge.offset
+    }
+
     // SpringUtils.kt SpringEngine, with no initial velocity. The threshold is
     // one physical pixel, even though our scroll positions are logical points.
     fn settle(&mut self, ui: &Ui, target: f32, time: f64) -> bool {
         if let Some(last) = self.spring_time.replace(time)
             && time > last
         {
-            let dt = ((time - last) as f32).clamp(0.001, 0.016);
-            let omega = std::f32::consts::TAU / 0.4;
-            self.spring_velocity = self.spring_velocity * (1. - 2. * omega * dt)
-                + omega * omega * (target - self.drag_offset) * dt;
-            self.drag_offset += dt * self.spring_velocity;
+            pull::step(
+                &mut self.drag_offset,
+                &mut self.spring_velocity,
+                target,
+                (time - last) as f32,
+                false,
+            );
         }
         if ui.style().animation_time <= 0.
             || (self.drag_offset - target).abs() * ui.pixels_per_point() < 1.
@@ -506,14 +520,21 @@ impl<'a> PullToRefresh<'a> {
         let mut state = ui
             .data(|d| d.get_temp::<PullToRefreshState>(id))
             .unwrap_or_default();
-        let (time, dt) = ui.input(|i| (i.time, i.stable_dt.clamp(0., 0.05)));
+        let time = ui.input(|i| i.time);
         let height = ui.ctx().screen_rect().height().max(1.);
         let full = height / 3.;
         let rest = height / 24.;
         let trigger = full * self.threshold;
         let animation = ui.style().animation_time > 0.;
         let mut requested = false;
-        if *self.refreshing {
+        // A programmatic request waits for an in-flight pull to resolve.
+        // An armed release joins an existing refresh without re-emitting it.
+        if *self.refreshing
+            && !matches!(
+                state.phase,
+                RefreshState::Pulling | RefreshState::ThresholdReached
+            )
+        {
             if state.phase != RefreshState::Refreshing {
                 state.spring_velocity = 0.;
                 state.spring_time = None;
@@ -522,7 +543,8 @@ impl<'a> PullToRefresh<'a> {
                 state.drag_offset = rest;
             }
             state.phase = RefreshState::Refreshing;
-            state.origin = None;
+            state.gesture = None;
+            state.edge = Default::default();
             state.velocity = 0.;
         } else if state.phase == RefreshState::Refreshing {
             state.phase = RefreshState::RefreshComplete;
@@ -542,87 +564,14 @@ impl<'a> PullToRefresh<'a> {
             id.with("drag"),
             if busy { Sense::hover() } else { Sense::drag() },
         );
-        let mut scroll_to = None;
-        let mut pulling = false;
-        let cancelled = ui.input(|i| {
-            !i.focused
-                || i.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Touch {
-                            phase: egui::TouchPhase::Cancel,
-                            ..
-                        } | egui::Event::WindowFocused(false)
-                    )
-                })
-        });
-        if !busy
-            && ui.is_enabled()
-            && !cancelled
-            && (drag.dragged_by(PointerButton::Primary)
-                || drag.drag_stopped_by(PointerButton::Primary))
-        {
-            if drag.drag_started() {
-                state.velocity = 0.;
-                state.spring_time = None;
-                state.spring_velocity = 0.;
-                // Invert damping to catch a returning header without a jump.
-                let touch = height * (1. - (1. - 3. * state.drag_offset / height).max(0.).cbrt());
-                state.origin = ui.input(|i| i.pointer.press_origin()).map(|pos| {
-                    let local = ui
-                        .ctx()
-                        .layer_transform_from_global(drag.layer_id)
-                        .map_or(pos, |t| t * pos);
-                    (local, state.offset - touch)
-                });
+        let scroll_to = if busy {
+            if ui.is_enabled() && ui.rect_contains_pointer(rect) {
+                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
             }
-            if let Some((origin, initial)) = state.origin
-                && let Some(pointer) = drag.interact_pointer_pos()
-            {
-                let delta = pointer - origin;
-                let travel = delta.y - initial;
-                scroll_to = Some((-travel).max(0.));
-                if travel > 0. && (initial < 0. || delta.y > delta.x.abs()) {
-                    state.drag_offset = damping(travel, height);
-                    state.phase = if state.drag_offset >= trigger {
-                        RefreshState::ThresholdReached
-                    } else {
-                        RefreshState::Pulling
-                    };
-                    pulling = !drag.drag_stopped();
-                } else {
-                    state.phase = RefreshState::Idle;
-                    state.drag_offset = 0.;
-                }
-                if drag.drag_stopped() {
-                    if travel < 0. && animation {
-                        state.velocity = -ui.input(|i| i.pointer.velocity().y);
-                    }
-                    state.origin = None;
-                }
-            }
-        } else if !busy {
-            // Loss of the pointer is not a release. A cancelled or interrupted
-            // pull can only rebound, even if it crossed the threshold.
-            if (state.origin.take().is_some() || cancelled || !ui.is_enabled())
-                && state.phase == RefreshState::ThresholdReached
-            {
-                state.phase = RefreshState::Pulling;
-                state.spring_velocity = 0.;
-            }
-            if !ui.is_enabled()
-                || cancelled
-                || !animation
-                || ui.input(|i| i.pointer.any_pressed() || i.smooth_scroll_delta.y != 0.)
-            {
-                state.velocity = 0.;
-            }
-            if state.velocity.abs() > 3. {
-                scroll_to = Some((state.offset + state.velocity * dt).max(0.));
-                state.velocity *= (-8. * dt).exp();
-                ui.ctx().request_repaint();
-            }
-        }
+            None
+        } else {
+            state.update_scroll(ui, &drag, height, trigger)
+        };
         if state.phase == RefreshState::RefreshComplete {
             let progress = if animation {
                 ((time - state.completed) / 0.2).clamp(0., 1.) as f32
@@ -637,23 +586,30 @@ impl<'a> PullToRefresh<'a> {
             } else {
                 ui.ctx().request_repaint();
             }
-        } else if !pulling {
+        } else if state.gesture.is_none() && state.phase != RefreshState::Idle {
             let armed = state.phase == RefreshState::ThresholdReached;
-            let target = if *self.refreshing || armed { rest } else { 0. };
-            if state.settle(ui, target, time) && !*self.refreshing {
+            let target = if state.phase == RefreshState::Refreshing || armed {
+                rest
+            } else {
+                0.
+            };
+            if state.settle(ui, target, time) && state.phase != RefreshState::Refreshing {
                 if armed {
                     state.phase = RefreshState::Refreshing;
+                    requested = !*self.refreshing;
                     *self.refreshing = true;
-                    requested = true;
                 } else {
                     state.phase = RefreshState::Idle;
                 }
             }
         }
-        state.pull_progress = (state.drag_offset / rest.max(trigger)).min(1.);
-        state.full_drag_progress = (state.drag_offset / full).min(1.);
+        if *self.refreshing && state.phase == RefreshState::Idle {
+            ui.ctx().request_repaint();
+        }
+        state.pull_progress = (state.drag_offset / rest.max(trigger)).clamp(0., 1.);
+        state.full_drag_progress = (state.drag_offset / full).clamp(0., 1.);
         let visible = if trigger > 0. {
-            (state.drag_offset / rest.min(trigger)).min(1.)
+            (state.drag_offset / rest.min(trigger)).clamp(0., 1.)
         } else if state.drag_offset > 0. {
             1.
         } else {
@@ -661,16 +617,24 @@ impl<'a> PullToRefresh<'a> {
         };
         let stretch = (state.drag_offset - rest).max(0.);
         let header = extent(56. * visible + stretch, rect.height());
-        if header > 0. {
+        if header > 0. && self.top_padding < rect.height() {
             let bounds = Rect::from_min_size(
-                rect.min + vec2(0., self.top_padding.min(rect.height())),
+                rect.min + vec2(0., self.top_padding),
                 vec2(rect.width(), header),
             );
-            self.indicator(ui, bounds, &state, visible, rest, time);
+            self.indicator(ui, bounds.intersect(rect), &state, visible, rest, time);
         }
         let locked = state.phase != RefreshState::Idle;
         let view = Rect::from_min_max(rect.min + vec2(0., header), rect.max);
-        let scroll = slot(ui, id.with("list"), view, |ui| {
+        // Overscroll.kt translates only the child. The viewport, scroll range
+        // and thumb stay in place, including while rows are being appended.
+        let density = ui.pixels_per_point();
+        let shift = vec2(
+            0.,
+            (state.edge.offset * density).round_ties_even() / density,
+        );
+        let mut scroll = slot(ui, id.with("list"), view.translate(shift), |ui| {
+            ui.shrink_clip_rect(view);
             let source = if locked {
                 ScrollSource::NONE
             } else {
@@ -680,17 +644,18 @@ impl<'a> PullToRefresh<'a> {
             if let Some(offset) = scroll_to {
                 area = area.vertical_scroll_offset(offset);
             }
-            let mut out = area.show(ui, |ui| content(ui, state));
-            if let Some(bar) = self.bar {
-                bar.interactive(bar.interactive && !locked)
-                    .attach(ui, &mut out);
-            }
-            out
+            area.show(ui, |ui| content(ui, state))
         });
+        scroll.inner_rect = scroll.inner_rect.translate(-shift);
+        if let Some(bar) = self.bar {
+            bar.interactive(bar.interactive && !locked)
+                .attach(ui, &mut scroll);
+        }
         if scroll_to.is_some_and(|y| (scroll.state.offset.y - y).abs() > 0.5) {
             state.velocity = 0.;
         }
         state.offset = scroll.state.offset.y;
+        state.content_height = scroll.content_size.y;
         ui.data_mut(|d| d.insert_temp(id, state));
         PullToRefreshOutput {
             scroll,
@@ -708,6 +673,9 @@ impl<'a> PullToRefresh<'a> {
         rest: f32,
         time: f64,
     ) {
+        if !ui.is_rect_visible(bounds) {
+            return;
+        }
         let painter = ui.painter().with_clip_rect(bounds);
         let center = bounds.center_top() + vec2(0., 20. / 1.8);
         let width = 20. / 11.;
@@ -1092,6 +1060,148 @@ mod tests {
             draw(true);
         }
         assert_eq!(draw(true).drag_offset, 25.);
+    }
+
+    #[test]
+    fn reversing_a_pull_consumes_the_crossing_delta_once_even_at_zero_threshold() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |events| {
+            frame(&ctx, events, |ui| {
+                let mut flag = false;
+                PullToRefresh::new(&mut flag)
+                    .scroll_bar(None)
+                    .refresh_threshold(0.)
+                    .show(ui, |ui| ui.set_min_height(1000.))
+            })
+        };
+        let start = pos2(100., 200.);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        let armed = draw(vec![Event::PointerMoved(start + vec2(0., 80.))]);
+        assert_eq!(armed.state.phase, RefreshState::ThresholdReached);
+        let crossed = draw(vec![Event::PointerMoved(start - vec2(0., 20.))]);
+        assert_eq!(crossed.state.phase, RefreshState::Idle);
+        assert_eq!(crossed.state.drag_offset, -damping(20., 600.));
+        assert_eq!(crossed.state.pull_progress, 0.);
+        assert_eq!(crossed.state.full_drag_progress, 0.);
+        assert_eq!(crossed.scroll.state.offset.y, 0.);
+        assert_eq!(crossed.state.overscroll_offset(), 0.);
+        let end = start - vec2(0., 80.);
+        let scrolling = draw(vec![Event::PointerMoved(end)]);
+        assert_eq!(scrolling.scroll.state.offset.y, 60.);
+        assert!(!draw(vec![button(end, false)]).refresh_requested);
+    }
+
+    #[test]
+    fn end_drag_moves_only_the_content_and_rebounds_once_per_frame() {
+        let ctx = Context::default();
+        let draw = |events, repeat: bool| {
+            let mut samples = Vec::new();
+            let out = frame(&ctx, events, |ui| {
+                let mut flag = false;
+                let out = PullToRefresh::new(&mut flag)
+                    .scroll_bar(None)
+                    .show(ui, |ui| {
+                        ui.set_min_height(680.);
+                        ui.min_rect().top()
+                    });
+                samples.push(out.state.overscroll_offset());
+                if repeat && samples.len() == 1 {
+                    ui.ctx().request_discard("repeat layout during rebound");
+                }
+                out
+            });
+            if repeat {
+                assert_eq!(samples.len(), 2);
+                assert_eq!(samples[0], samples[1]);
+            }
+            assert_eq!(out.state.phase, RefreshState::Idle);
+            assert_eq!(out.state.full_drag_progress, 0.);
+            assert!(!out.refresh_requested);
+            out
+        };
+        let start = pos2(100., 400.);
+        let end = start - vec2(0., 160.);
+        let initial = draw(vec![], false);
+        draw(vec![Event::PointerMoved(start), button(start, true)], false);
+        let held = draw(vec![Event::PointerMoved(end)], false);
+        let stretch = -damping(80., 600.);
+        assert_eq!(held.state.overscroll_offset(), stretch);
+        assert_eq!(held.scroll.inner_rect, initial.scroll.inner_rect);
+        assert_eq!(held.scroll.state.offset.y, 80.);
+        assert_eq!(
+            held.scroll.inner,
+            initial.scroll.inner - 80. + stretch.round()
+        );
+        for _ in 0..10 {
+            draw(vec![], false);
+        }
+        draw(vec![button(end, false)], false);
+        let rebounding = draw(vec![], true);
+        assert!((stretch..0.).contains(&rebounding.state.overscroll_offset()));
+        for _ in 0..80 {
+            draw(vec![], false);
+        }
+        let idle = draw(vec![], false);
+        assert_eq!(idle.state.overscroll_offset(), 0.);
+        assert_eq!(idle.scroll.state.offset.y, 80.);
+        assert!(!ctx.has_requested_repaint());
+    }
+
+    #[test]
+    fn external_refresh_during_a_pull_joins_the_armed_release() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |events, mut flag| {
+            frame(&ctx, events, |ui| {
+                PullToRefresh::new(&mut flag).show(ui, |_| ())
+            })
+        };
+        let start = pos2(100., 200.);
+        let end = start + vec2(0., 100.);
+        draw(vec![], false);
+        draw(vec![Event::PointerMoved(start), button(start, true)], false);
+        draw(vec![Event::PointerMoved(end)], false);
+        let holding = draw(vec![], true);
+        assert_eq!(holding.state.phase, RefreshState::ThresholdReached);
+        let joined = draw(vec![button(end, false)], true);
+        assert_eq!(joined.state.phase, RefreshState::Refreshing);
+        assert!(!joined.refresh_requested);
+    }
+
+    #[test]
+    fn wheel_never_stretches_and_a_clipped_settled_spinner_stops_repainting() {
+        let ctx = Context::default();
+        let draw = |events, mut flag| {
+            frame(&ctx, events, |ui| {
+                if flag {
+                    ui.shrink_clip_rect(Rect::from_min_max(pos2(0., 100.), pos2(400., 600.)));
+                }
+                PullToRefresh::new(&mut flag)
+                    .scroll_bar(None)
+                    .show(ui, |_| ())
+            })
+        };
+        draw(vec![], false);
+        let wheel = draw(
+            vec![
+                Event::PointerMoved(pos2(40., 100.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 80.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            false,
+        );
+        assert_eq!(wheel.state.phase, RefreshState::Idle);
+        assert_eq!(wheel.state.overscroll_offset(), 0.);
+        for _ in 0..80 {
+            draw(vec![], true);
+        }
+        assert_eq!(draw(vec![], true).state.phase, RefreshState::Refreshing);
+        assert!(!ctx.has_requested_repaint());
     }
 
     #[test]

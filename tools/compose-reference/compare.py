@@ -8,7 +8,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from capture import REVISION, ROUTES, TARGET, digest
+from capture import (RAILS, REVISION, ROUTES, TARGET, capture_folder, capture_keys, digest,
+                     validate_rail, wide_layout)
 
 CASES = {
     "-glass": "玻璃悬浮栏",
@@ -34,7 +35,16 @@ def embed(path):
     return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
-def region(key, width, height, density):
+def expanded_rail(width, density):
+    return width / density >= 1200  # AdaptiveUtils.shouldExpandNavigationRail
+
+
+def region(key, width, height, density, rail="glass"):
+    if rail == "original" and wide_layout(width, height, density):
+        # AppContent places the persistent rail before the page, even for
+        # secondary routes. NavigationRailDefaults uses 80 / 240 dp.
+        dp = 240 if expanded_rail(width, density) else 80
+        return (0, 0, int(dp * density + .5), height)
     # Bounds measured in Compose's 720x1563, 1.75x, small-screen output.
     # Include the rounded corners or divider. Do not warp to match Rust.
     if key not in CASES or key in {"5", "6"} or (width, height, density) != (720, 1563, 1.75):
@@ -46,12 +56,12 @@ def region(key, width, height, density):
     return (42, 1431, 678, 1526)
 
 
-def measure(reference, rust, key, density):
+def measure(reference, rust, key, density, rail="glass"):
     if reference.shape != rust.shape:
         raise ValueError(f"Different input sizes: {reference.shape}, {rust.shape}")
     h, w, _ = reference.shape
     diff = np.abs(reference - rust)
-    crop = region(key, w, h, density)
+    crop = region(key, w, h, density, rail)
     scores = {
         "size": [w, h], "mae": float(diff.mean()),
         "percent": float(100 * (diff.max(axis=-1) > 16).mean()),
@@ -71,13 +81,21 @@ def is_routes(info):
     return routes
 
 
+def rail_style(info):
+    # Legacy captures used AppState's glass default. The old "-original"
+    # image suffix selected a bottom bar, never a navigation rail.
+    rail = info.get("rail", "glass")
+    validate_rail(rail, (info["width"], info["height"], info["density"]))
+    return rail
+
+
 def load_manifest(directory, engine):
     info = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if not isinstance(info, dict) or not isinstance(info.get("sha256"), dict):
         raise ValueError(f"Malformed capture manifest in {directory}")
     if info.get("engine") != engine or (engine == "compose" and info.get("revision") != REVISION):
         raise ValueError(f"Unexpected engine or version in {directory}")
-    cases = ROUTES if is_routes(info) else CASES
+    cases = capture_keys(is_routes(info), rail_style(info))
     expected = {mode + key + ".png" for mode in ("light", "dark") for key in cases}
     different = expected ^ info["sha256"].keys()
     if different:
@@ -95,45 +113,58 @@ def check_pair(compose, rust):
     for field in ("width", "height", "density", "frame"):
         if compose[field] != rust[field]:
             raise ValueError(f"Different {field}: {compose[field]} vs {rust[field]}")
+    if rail_style(compose) != rail_style(rust):
+        raise ValueError("Different rail styles: cannot compare glass and original navigation rails")
     w, h, density = (compose[k] for k in ("width", "height", "density"))
-    return w / density >= 840 or (w / density >= 600 and h / w < 1.2)
+    return wide_layout(w, h, density)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--routes", action="store_true", help="use the secondary pages under target/routes")
+    parser.add_argument("--rail", choices=RAILS, help="require captures of this navigation rail style")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--rust", type=Path)
     parser.add_argument("--html", type=Path)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
-    default = TARGET / ("routes" if args.routes else "comparison")
+    default = TARGET / capture_folder(args.routes, args.rail)
     args.reference = args.reference or default / "compose"
     args.rust = args.rust or default / "rust"
     upstream = load_manifest(args.reference, "compose")
     port = load_manifest(args.rust, "rust")
     wide = check_pair(upstream, port)
     routes = is_routes(upstream)
+    rail = rail_style(upstream)
+    if args.rail and args.rail != rail:
+        raise ValueError(f"--rail={args.rail} requested, captures use --rail={rail}")
     if args.routes and not routes:
         raise ValueError("--routes requires secondary page captures")
-    cases = ROUTES if routes else CASES
+    if routes:
+        cases = ROUTES
+    elif rail == "original":
+        cases = {key: "首页" if key == "-home" else CASES[key] for key in capture_keys(False, rail)}
+    else:
+        cases = CASES
+    nav_label = "Rail" if rail == "original" else ("" if routes or wide else "Bar")
     column = max(18, max(map(len, cases)) + len("light") + 1)
     results = []
-    print(f"{'Scene':<{column}} Whole RGB MAE    >16%" + ("" if routes else "   Bar RGB MAE"))
+    print(f"{'Scene':<{column}} Whole RGB MAE    >16%" + (f"   {nav_label} RGB MAE" if nav_label else ""))
     for mode in ("light", "dark"):
         for key, label in cases.items():
             name = mode + key
             a, b = (folder / (name + ".png") for folder in (args.reference, args.rust))
-            scores = measure(read(a), read(b), key, port["density"])
+            scores = measure(read(a), read(b), key, port["density"], rail)
             if scores["size"] != [port["width"], port["height"]]:
                 raise ValueError(f"Wrong PNG dimensions: {name}")
             row = {"key": key, "label": label, "mode": mode, **scores}
             nav = f"{row['nav']:8.3f}" if row["nav"] is not None else "       -"
             print(f"{name:<{column}} {row['mae']:12.3f} {row['percent']:7.2f}" +
-                  ("" if routes else f" {nav:>13}"))
+                  (f" {nav:>13}" if nav_label else ""))
             results.append(row)
     data = {"upstream": REVISION, "rust": port["revision"], "frame": port["frame"],
-            "density": port["density"], "wide": wide, "routes": routes, "items": results}
+            "density": port["density"], "wide": wide, "routes": routes, "rail": rail,
+            "railExpanded": expanded_rail(port["width"], port["density"]), "items": results}
     if args.json:
         args.json.parent.mkdir(exist_ok=True, parents=True)
         args.json.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")

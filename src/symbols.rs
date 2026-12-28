@@ -9,10 +9,7 @@
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use egui::{
     Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
-    Vec2,
-    cache::{ComputerMut, FrameCache},
-    emath::GuiRounding,
-    pos2, vec2,
+    Vec2, cache::ComputerMut, emath::GuiRounding, pos2, vec2,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -216,12 +213,7 @@ impl Symbol {
             weight.to_bits(),
             max,
         );
-        let slot = ctx.memory_mut(|memory| {
-            memory
-                .caches
-                .cache::<FrameCache<MaskSlot, MaskSlots>>()
-                .get(key)
-        });
+        let slot = crate::presented::get::<MaskSlot, MaskSlots, _>(ctx, key);
         // Rasterization and load_texture must run outside the context lock.
         let (texture, footprint) = slot.get_or_init(|| {
             let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max);
@@ -472,6 +464,33 @@ mod tests {
             }
             assert_eq!(runs, 3);
         }
+    }
+
+    #[test]
+    fn measuring_pass_does_not_evict_presented_masks() {
+        let ctx = Context::default();
+        let mask = |ctx: &Context| {
+            Symbol::Settings
+                .mask(ctx, [24; 2], Vec2::splat(24.0), REGULAR, 4096)
+                .0
+        };
+        let mut first = None;
+        let _ = ctx.run(Default::default(), |ctx| first = Some(mask(ctx)));
+        let mut presented = None;
+        let output = ctx.run(Default::default(), |ctx| {
+            if ctx.current_pass_index() == 0 {
+                ctx.request_discard("a child consumed part of the wheel delta");
+            } else {
+                presented = Some(mask(ctx));
+            }
+        });
+        assert_eq!(output.platform_output.num_completed_passes, 2);
+        assert_eq!(first, presented);
+        assert!(output.textures_delta.set.is_empty());
+        assert!(output.textures_delta.free.is_empty());
+
+        let hidden = ctx.run(Default::default(), |_| {});
+        assert!(hidden.textures_delta.free.contains(&first.unwrap()));
     }
 
     #[test]

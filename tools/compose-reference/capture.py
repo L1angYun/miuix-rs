@@ -18,6 +18,9 @@ BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])
 
 
 CASES = ("-glass", "-original", "-docked", "1", "2", "3", "4", "5", "6")
+RAILS = ("glass", "original")
+# The ordinary rail replaces all three bottom bars. Capture Home just once.
+RAIL_CASES = ("-home", *(key for key in CASES if not key.startswith("-")))
 ROUTES = {
     "-PullToRefresh": "PullToRefresh",
     "-Dialog": "Dialog",
@@ -43,19 +46,43 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def record(dest, size, frame, engine, revision, draw, routes=False):
+def wide_layout(width, height, density):
+    # AdaptiveUtils.kt: shouldShowSplitPane, including landscape medium windows.
+    return width / density >= 840 or (width / density >= 600 and height / width < 1.2)
+
+
+def validate_rail(rail, size):
+    if rail not in RAILS:
+        raise ValueError(f"Unknown rail style: {rail!r}")
+    if rail == "original" and not wide_layout(*size):
+        raise ValueError("--rail=original requires a --size with a visible navigation rail "
+                         "(width >= 840 dp, or >= 600 dp with height/width < 1.2)")
+
+
+def capture_keys(routes, rail):
+    if routes:
+        return ROUTES
+    return RAIL_CASES if rail == "original" else CASES
+
+
+def capture_folder(routes, rail):
+    return ("routes" if routes else "comparison") + ("-original" if rail == "original" else "")
+
+
+def record(dest, size, frame, engine, revision, draw, routes=False, rail="glass"):
     """Write the manifest only after every expected image has been produced."""
+    validate_rail(rail, size)
     dest.mkdir(parents=True, exist_ok=True)
     manifest = dest / "manifest.json"
     manifest.unlink(missing_ok=True)
-    cases = ROUTES if routes else CASES
+    cases = capture_keys(routes, rail)
     names = [mode + key + ".png" for mode in ("light", "dark") for key in cases]
     with TemporaryDirectory(dir=dest) as tmp:
         fresh = Path(tmp)
         draw(fresh)
         hashes = {n: digest(fresh / n) for n in names}
         info = dict(engine=engine, revision=revision, width=size[0], height=size[1],
-                    density=size[2], frame=frame, routes=routes, sha256=hashes)
+                    density=size[2], frame=frame, routes=routes, rail=rail, sha256=hashes)
         for n in names:
             (fresh / n).replace(dest / n)
         result = fresh / manifest.name
@@ -143,29 +170,31 @@ def compile_reference(build, gradle, offline):
         ":example:shared:referenceRuntime", cwd=build, env=env)
 
 
-def capture_reference(build, dest, size, frame, routes=False):
+def capture_reference(build, dest, size, frame, routes=False, rail="glass"):
     app = build / "example/shared"
     java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe" if "JAVA_HOME" in os.environ else "java"
     dest.mkdir(parents=True, exist_ok=True)
     keys = [name[1:] for name in ROUTES] if routes else []
-    run(java, "@reference.args", dest.resolve(), *size, frame, *keys, cwd=app)
+    run(java, "@reference.args", dest.resolve(), *size, frame, f"--rail={rail}", *keys, cwd=app)
 
 
-def capture_rust(binary, dest, size, frame, routes=False):
+def capture_rust(binary, dest, size, frame, routes=False, rail="glass"):
     dest.mkdir(parents=True, exist_ok=True)
     viewport = f"--viewport={size[0]}x{size[1]}@{size[2]}"
     for mode in ("light", "dark"):
-        for suffix in (ROUTES if routes else CASES):
+        for suffix in capture_keys(routes, rail):
             if routes:
                 case = "--route=" + ROUTES[suffix]
+            elif suffix == "-home":
+                case = "--page=0"
             else:
                 case = "--bar=" + suffix[1:] if suffix.startswith("-") else "--page=" + suffix
             flags = ["--dark"] if mode == "dark" else []
             run(binary, "--snapshot", dest / f"{mode}{suffix}.png", viewport,
-                f"--snapshot-time={frame / 60}", "--fixed-theme", case, *flags)
+                f"--snapshot-time={frame / 60}", "--fixed-theme", f"--rail={rail}", case, *flags)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, help="checkout at the pinned upstream revision")
     parser.add_argument("--gradle", type=Path, help="use a local Gradle 9.9.4 instead of the wrapper")
@@ -173,12 +202,14 @@ def main():
     parser.add_argument("--reuse", action="store_true", help="reuse the prepared Kotlin clone")
     parser.add_argument("--rust", type=Path, help="path to the Rust desktop executable")
     parser.add_argument("--routes", action="store_true", help="compare all 17 Home destinations")
+    parser.add_argument("--rail", choices=RAILS, default="glass",
+                        help="navigation rail style for medium and wide layouts (default: glass)")
     parser.add_argument("--frame", type=int, default=5, help="60 Hz frame number, starting at zero")
     parser.add_argument("--size", nargs=3, metavar=("WIDTH", "HEIGHT", "DENSITY"),
                         default=["720", "1563", "1.75"])
     parser.add_argument("--output", type=Path)
-    args = parser.parse_args()
-    args.output = args.output or TARGET / ("routes" if args.routes else "comparison")
+    args = parser.parse_args(argv)
+    args.output = args.output or TARGET / capture_folder(args.routes, args.rail)
     if not args.source and not args.reuse and not args.rust:
         parser.error("Specify --source, --reuse or --rust.")
     width, height, density = int(args.size[0]), int(args.size[1]), float(args.size[2])
@@ -188,6 +219,10 @@ def main():
     if not 0 <= args.frame <= 3600:
         parser.error("Frame must be in 0..3600.")
     size = (width, height, density)
+    try:
+        validate_rail(args.rail, size)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.source and not args.reuse:
         prepare(args.source.resolve(), BUILD)
     if args.source or args.reuse:
@@ -199,12 +234,14 @@ def main():
             compile_reference(BUILD, args.gradle.resolve() if args.gradle else None, args.offline)
         dest = args.output / "compose"
         record(dest, size, args.frame, "compose", REVISION,
-               lambda tmp: capture_reference(BUILD, tmp, size, args.frame, args.routes), args.routes)
+               lambda tmp: capture_reference(BUILD, tmp, size, args.frame, args.routes, args.rail),
+               args.routes, args.rail)
     if args.rust:
         dest = args.output / "rust"
         binary = args.rust.resolve()
         record(dest, size, args.frame, "rust", digest(binary),
-               lambda tmp: capture_rust(binary, tmp, size, args.frame, args.routes), args.routes)
+               lambda tmp: capture_rust(binary, tmp, size, args.frame, args.routes, args.rail),
+               args.routes, args.rail)
 
 
 if __name__ == "__main__":

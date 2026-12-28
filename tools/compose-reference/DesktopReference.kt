@@ -43,10 +43,17 @@ fun main(args: Array<String>) {
     val height = args[2].toInt()
     val density = Density(args[3].toFloat())
     val last = args.getOrNull(4)?.toInt()?.also { require(it in 0..3600) } ?: 5
+    // Leave the original positional route list valid for direct invocations.
+    val railOption = args.getOrNull(5)?.takeIf { it.startsWith("--rail=") }
+    val rail = railOption?.substringAfter('=') ?: "glass"
+    require(rail == "glass" || rail == "original") { "Unknown navigation rail: $rail" }
+    val routes = args.drop(if (railOption == null) 5 else 6)
+    val cases = routes.ifEmpty {
+        if (rail == "original") listOf("home") else listOf("glass", "original", "docked")
+    }
     for (color in listOf("light", "dark")) {
-        val routes = args.drop(5)
-        for (key in routes.ifEmpty { listOf("glass", "original", "docked") }) {
-            val mode = if (routes.isEmpty()) key else "glass"
+        for (key in cases) {
+            val mode = if (routes.isEmpty() && key != "home") key else "glass"
             referenceRoute = if (routes.isEmpty()) null else destination(key)
             val pages = if (referenceRoute == null && mode == "glass") 0..6 else 0..0
             for (page in pages) {
@@ -54,6 +61,7 @@ fun main(args: Array<String>) {
                 val prefix = if (page == 0) "$color-$key" else "$color$page"
                 val initial = AppState(
                     colorMode = if (color == "dark") 2 else 1,
+                    navigationRailStyle = if (rail == "original") 0 else 1,
                     useFloatingNavigationBar = mode != "docked",
                     floatingNavigationBarStyle = if (mode == "glass") 1 else 0,
                 )

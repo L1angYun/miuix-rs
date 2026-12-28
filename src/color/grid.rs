@@ -6,9 +6,9 @@ use super::{Hsv, sliders, with_alpha};
 use crate::Palette;
 use egui::{
     Color32, ColorImage, CursorIcon, EventFilter, Key, PointerButton, Rect, Response, Sense,
-    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, WidgetType, pos2, vec2,
+    Stroke, StrokeKind, TextureOptions, Ui, WidgetInfo, WidgetType, pos2, vec2,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
 pub(super) struct Grid {
@@ -29,13 +29,105 @@ impl Default for Grid {
     }
 }
 
-#[derive(Clone)]
+type Dimensions = (usize, usize, bool);
+
+// Keyboard selection and the alpha track can still need the swatches when
+// the grid scrolls off screen. Age its GPU texture independently.
+type PaletteSlot = Arc<OnceLock<Vec<Color32>>>;
+
+#[derive(Default)]
+struct Palettes;
+
+impl egui::cache::ComputerMut<Dimensions, PaletteSlot> for Palettes {
+    fn compute(&mut self, _: Dimensions) -> PaletteSlot {
+        PaletteSlot::default()
+    }
+}
+
+#[derive(Clone, Copy)]
 struct GridState {
-    dimensions: (usize, usize, bool),
-    colors: Arc<[Color32]>,
-    texture: TextureHandle,
+    dimensions: Dimensions,
     selected: usize,
     last: Color32,
+    press: Option<GridPress>,
+}
+
+#[derive(Clone, Copy)]
+struct GridPress {
+    frame: u64,
+    rtl: bool,
+    cell: usize,
+}
+
+// PaletteGrid selects on down and on transitions to another cell while
+// pressed. A release can carry an unrelated coordinate, and a controlled
+// picker may receive an external color while the pointer is stationary.
+fn pointer_selection(
+    grid: &Response,
+    press: &mut Option<GridPress>,
+    rtl: bool,
+    cell: impl Fn(egui::Pos2) -> usize,
+) -> Option<usize> {
+    let mut held = press.take();
+    let captured = grid.is_pointer_button_down_on() || grid.dragged_by(PointerButton::Primary);
+    let acquired = captured || grid.clicked_by(PointerButton::Primary);
+    if !grid.enabled() || (!acquired && held.is_none()) {
+        return None;
+    }
+    let ctx = &grid.ctx;
+    let frame = ctx.cumulative_frame_nr();
+    held = held.filter(|p| p.rtl == rtl && frame.saturating_sub(p.frame) <= 1);
+    let transform = ctx.layer_transform_from_global(grid.layer_id);
+    let index_at = |pos| cell(transform.map_or(pos, |t| t * pos));
+    ctx.input(|input| {
+        if !input.focused
+            || input.key_pressed(Key::Escape)
+            || (!captured && !input.pointer.primary_released())
+            || input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::WindowFocused(false)
+                        | egui::Event::Touch {
+                            phase: egui::TouchPhase::Cancel,
+                            ..
+                        }
+                )
+            })
+        {
+            return None;
+        }
+        let mut selected = None;
+        for event in &input.events {
+            match event {
+                egui::Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed,
+                    pos,
+                    ..
+                } => {
+                    held = (*pressed && acquired).then(|| {
+                        let cell = index_at(*pos);
+                        selected = Some(cell);
+                        GridPress { frame, rtl, cell }
+                    });
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(p) = &mut held {
+                        let next = index_at(*pos);
+                        if next != p.cell {
+                            p.cell = next;
+                            selected = Some(next);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if captured && input.pointer.primary_down() {
+            *press = held.map(|p| GridPress { frame, ..p });
+        }
+        selected
+    })
 }
 
 impl Grid {
@@ -46,8 +138,9 @@ impl Grid {
     fn swatches(self) -> Vec<Color32> {
         let value = if self.rows == 1 { 100. } else { 220. / 3. };
         let middle = self.rows / 2;
+        let hue_step = 360. / self.hues as f32;
         let base: Vec<_> = (0..self.hues)
-            .map(|i| Hsv::new(360. * i as f32 / self.hues as f32, 100., value).to_color())
+            .map(|i| Hsv::new((i as f32 * hue_step) % 360., 100., value).to_color())
             .collect();
         let mut colors = Vec::with_capacity(self.rows * self.columns());
         for row in 0..self.rows {
@@ -128,28 +221,19 @@ impl Grid {
         let id = response.id.with("miuix_palette");
         let dimensions = (self.rows, self.hues, self.gray);
         let old = *color;
+        let slot = crate::presented::get::<PaletteSlot, Palettes, _>(ui.ctx(), dimensions);
+        let colors = slot.get_or_init(|| self.swatches());
         let mut state = ui
             .data(|d| d.get_temp::<GridState>(id))
             .filter(|s| s.dimensions == dimensions)
-            .unwrap_or_else(|| {
-                let colors = self.swatches();
-                // One texel per cell and a single antialiased contour. This
-                // keeps the interior seam-free at fractional zoom factors.
-                let image = ColorImage::new([cols, self.rows], colors.clone());
-                let texture =
-                    ui.ctx()
-                        .load_texture("Miuix palette", image, TextureOptions::NEAREST);
-                let selected = self.nearest(old, &colors);
-                GridState {
-                    dimensions,
-                    colors: colors.into(),
-                    texture,
-                    selected,
-                    last: old,
-                }
+            .unwrap_or_else(|| GridState {
+                dimensions,
+                selected: self.nearest(old, colors),
+                last: old,
+                press: None,
             });
-        if state.last != old && with_alpha(state.colors[state.selected], old.a()) != old {
-            state.selected = self.nearest(old, &state.colors);
+        if state.last != old && with_alpha(colors[state.selected], old.a()) != old {
+            state.selected = self.nearest(old, colors);
         }
         let rtl = ui.layout().prefer_right_to_left();
         let mirror = |column: usize| if rtl { cols - 1 - column } else { column };
@@ -158,18 +242,16 @@ impl Grid {
             .on_hover_cursor(CursorIcon::Crosshair);
         let mut index = state.selected;
         let mut pick = false;
+        let pointer = pointer_selection(&grid, &mut state.press, rtl, |pos| {
+            let p = (pos - area.min) * density;
+            let column = cell_at(p.x, pixels[0], cols);
+            let row = cell_at(p.y, pixels[1], self.rows);
+            row * cols + mirror(column)
+        });
         if grid.enabled() {
-            if (grid.clicked_by(PointerButton::Primary)
-                || grid.dragged_by(PointerButton::Primary)
-                || grid.drag_stopped_by(PointerButton::Primary)
-                || (grid.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())))
-                && let Some(pos) = grid.interact_pointer_pos()
-            {
+            if let Some(next) = pointer {
                 grid.request_focus();
-                let p = (pos - area.min) * density;
-                let column = cell_at(p.x, pixels[0], cols);
-                let row = cell_at(p.y, pixels[1], self.rows);
-                index = row * cols + mirror(column);
+                index = next;
                 pick = true;
             }
             if grid.has_focus() {
@@ -199,7 +281,7 @@ impl Grid {
                         index = 0;
                         pick = true;
                     } else if input.key_pressed(Key::End) {
-                        index = state.colors.len() - 1;
+                        index = colors.len() - 1;
                         pick = true;
                     }
                     pick |= input.key_pressed(Key::Enter) || input.key_pressed(Key::Space);
@@ -207,7 +289,7 @@ impl Grid {
             }
         }
         state.selected = index;
-        let base = state.colors[index];
+        let base = colors[index];
         if pick {
             *color = with_alpha(base, old.a());
         }
@@ -223,8 +305,16 @@ impl Grid {
             )
         });
         if ui.is_rect_visible(area) {
+            // One texel per cell and a single antialiased contour. Upload
+            // outside egui's memory lock and only for a visible grid.
+            let upload = sliders::visible_texture(ui, sliders::ImageKey::Palette(dimensions));
+            let texture = upload.get_or_init(|| {
+                let image = ColorImage::new([cols, self.rows], colors.clone());
+                ui.ctx()
+                    .load_texture("Miuix palette", image, TextureOptions::NEAREST)
+            });
             let bias = vec2(sample_bias(cols), sample_bias(self.rows));
-            sliders::texture(ui, area, self.radius, &state.texture, |p| {
+            sliders::texture(ui, area, self.radius, texture, |p| {
                 let uv = ((p - area.min) * density + bias) / vec2(pixels[0], pixels[1]);
                 pos2(if rtl { 1. - uv.x } else { uv.x }, uv.y)
             });
@@ -277,6 +367,115 @@ fn cell_at(position: f32, extent: f32, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColorPalette;
+    use egui::{CentralPanel, Context, Event, Frame, Modifiers, RawInput, TextureId};
+
+    fn draw(
+        ctx: &Context,
+        color: &mut Color32,
+        events: Vec<Event>,
+        count: usize,
+    ) -> egui::FullOutput {
+        ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    for _ in 0..count {
+                        ui.add(ColorPalette::grid(color).width(260.).show_preview(false));
+                    }
+                });
+            },
+        )
+    }
+
+    #[test]
+    fn identical_grids_share_uploads_until_the_last_picker_leaves() {
+        let ctx = Context::default();
+        let mut color = Color32::BLUE;
+        let uploads = |output: egui::FullOutput| {
+            output
+                .textures_delta
+                .set
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|&id| id != TextureId::Managed(0))
+                .collect::<Vec<_>>()
+        };
+        let ids = uploads(draw(&ctx, &mut color, vec![], 2));
+        assert_eq!(ids.len(), 2, "one palette and one checkerboard");
+        assert!(uploads(draw(&ctx, &mut color, vec![], 1)).is_empty());
+        let manager = ctx.tex_manager();
+        assert!(ids.iter().all(|&id| manager.read().meta(id).is_some()));
+        // Keep the widget mounted and clip its paint, as in a scrolled list.
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_clip_rect(Rect::NOTHING);
+                ui.add(
+                    ColorPalette::grid(&mut color)
+                        .width(260.)
+                        .show_preview(false),
+                );
+            });
+        });
+        assert!(ids.iter().all(|&id| manager.read().meta(id).is_none()));
+    }
+
+    #[test]
+    fn only_pressed_cell_transitions_select_even_when_events_are_batched() {
+        let ctx = Context::default();
+        let mut color = Color32::BLUE;
+        let red = Color32::from_rgb(187, 0, 0);
+        let green = Color32::from_rgb(0, 187, 0);
+        let a = pos2(10., 70.);
+        let b = pos2(90., 70.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let mut step = |events, external: Option<Color32>| {
+            if let Some(next) = external {
+                color = next;
+            }
+            draw(&ctx, &mut color, events, 1);
+            color
+        };
+        step(vec![], None);
+        let down = || vec![Event::PointerMoved(a), button(a, true)];
+        assert_eq!(step(down(), None), red);
+        // A controlled update is not undone by idle frames or a small
+        // movement inside the same cell. Releasing does not select again.
+        assert_eq!(step(vec![], Some(green)), green);
+        assert_eq!(
+            step(vec![Event::PointerMoved(a + vec2(1., 0.))], None),
+            green
+        );
+        assert_eq!(step(vec![button(a, false)], None), green);
+
+        assert_eq!(step(down(), None), red);
+        assert_eq!(
+            step(vec![Event::PointerMoved(b), button(a, false)], None),
+            green
+        );
+
+        assert_eq!(step(down(), None), red);
+        step(
+            vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(2),
+                phase: egui::TouchPhase::Cancel,
+                pos: a,
+                force: None,
+            }],
+            None,
+        );
+        assert_eq!(step(vec![Event::PointerMoved(b)], None), red);
+        assert_eq!(step(vec![button(b, false)], None), red);
+    }
 
     #[test]
     fn colors_match_the_center_row_and_gray_column() {

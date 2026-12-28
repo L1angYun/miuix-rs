@@ -25,12 +25,14 @@ pub struct Pages {
     retained_colors: Option<miuix::Colors>,
     preview: Option<IconPreview>,
     icons: Vec<Symbol>,
+    icon_sections: Vec<icon_catalog::Section>,
     glass_top: bool,
     blur_icons: bool,
     searching: bool,
     query: String,
     last_query: String,
     matches: Vec<Symbol>,
+    search_rows: icon_search::ResultRows,
     search_offset: f32,
     search_pager: icon_search_pager::SearchPager,
     pending_icon: Option<Symbol>,
@@ -40,21 +42,20 @@ pub struct Pages {
 
 impl Default for Pages {
     fn default() -> Self {
+        let (icons, icon_sections) = icon_catalog::grid();
         Self {
             weight: 330.0,
             retained_colors: None,
             preview: None,
-            icons: {
-                let mut sorted = Symbol::ALL.to_vec();
-                sorted.sort_by_key(|s| (icon_initial(*s), s.name()));
-                sorted
-            },
+            icons,
+            icon_sections,
             glass_top: true,
             blur_icons: true,
             searching: false,
             query: String::new(),
             last_query: String::new(),
             matches: Vec::new(),
+            search_rows: Default::default(),
             search_offset: 0.,
             search_pager: Default::default(),
             pending_icon: None,
@@ -189,25 +190,41 @@ impl Pages {
                 );
             });
         });
-        // Keep the complete grid under search. Wait for the overlay exit,
-        // then resolve the target against this frame's column count.
+        // Keep the complete scroll extent under search, including when a
+        // fully opaque search layer covers the viewport. The pending jump
+        // still needs the destination's exact size at this frame's width.
         let target = self.take_search_target(ui.ctx(), overlay);
         let label_style = styles.footnote2;
-        for section in self
-            .icons
-            .chunk_by(|a, b| icon_initial(*a) == icon_initial(*b))
-        {
-            ui.add(SmallTitle::new(&icon_initial(section[0]).to_string()));
+        let covered = self.search_pager.opaque;
+        let visible = |ui: &Ui, size: Vec2| {
+            let rect = Rect::from_min_size(ui.next_widget_position(), size);
+            ui.opacity() > 0.
+                && ui.is_rect_visible(rect)
+                && !covered.is_some_and(|r| r.contains_rect(rect.intersect(ui.clip_rect())))
+        };
+        let mut grid_layout = None;
+        let mut heading = None;
+        for group in &self.icon_sections {
+            let section = &self.icons[group.range.clone()];
+            // Every heading is a single initial in the same typeface.
+            if let Some(size) = heading
+                && !visible(ui, size)
+            {
+                ui.allocate_space(size);
+            } else {
+                heading = Some(ui.add(SmallTitle::new(&group.label)).rect.size());
+            }
             inset(ui, |ui| {
+                let layout = grid_layout.get_or_insert_with(|| IconGrid::measure(ui, label_style));
+                let size = vec2(ui.available_width(), layout.height(section.len()));
+                let destination = target.and_then(|s| section.iter().position(|&icon| icon == s));
+                if destination.is_none() && !visible(ui, size) {
+                    ui.allocate_space(size);
+                    return;
+                }
                 Card::new().show(ui, |ui| {
-                    let layout = IconGrid::measure(ui, label_style);
-                    let (grid, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), layout.height(section.len())),
-                        Sense::hover(),
-                    );
-                    if let Some(symbol) = target
-                        && let Some(i) = section.iter().position(|s| *s == symbol)
-                    {
+                    let (grid, _) = ui.allocate_exact_size(size, Sense::hover());
+                    if let Some(i) = destination {
                         let mut destination = layout.cell(grid, i);
                         destination.min.y -= self.search_pager.grid_clearance(self.glass_top);
                         ui.scroll_to_rect(destination, Some(Align::Min));
@@ -215,7 +232,8 @@ impl Pages {
                     if !ui.is_rect_visible(grid) {
                         return;
                     }
-                    for (i, icon) in section.iter().enumerate() {
+                    for i in layout.visible_cells(grid, ui.clip_rect(), section.len()) {
+                        let icon = &section[i];
                         let cell = layout.cell(grid, i);
                         if !ui.is_rect_visible(cell) {
                             continue;
@@ -254,11 +272,11 @@ impl Pages {
                             + vec2(0., snap(10.) + snap(28.) + snap(6.))
                             + label_style.galley_offset(ui, &label);
                         ui.painter_at(cell).galley(pos, label, muted);
-                        let response =
-                            icon_action(ui, cell, egui::Id::new(("icon.cell", icon)), name);
                         if overlay || self.preview.is_some() {
                             continue;
                         }
+                        let response =
+                            icon_action(ui, cell, egui::Id::new(("icon.cell", icon)), name);
                         let held = mouse_hold(&response);
                         if response.secondary_clicked() || held == Hold::Triggered {
                             copy_icon(ui.ctx(), *icon, copied);
@@ -270,7 +288,9 @@ impl Pages {
                             });
                         }
                         if !response.is_pointer_button_down_on() {
-                            response.on_hover_text(format!("{name} · Right-click to copy"));
+                            response.on_hover_ui(|ui| {
+                                ui.label(format!("{name} · Right-click to copy"));
+                            });
                         }
                     }
                 });
@@ -334,6 +354,17 @@ impl IconGrid {
         2. * self.inset.y
             + rows as f32 * self.cell_height
             + rows.saturating_sub(1) as f32 * self.gap
+    }
+
+    fn visible_cells(&self, grid: Rect, clip: Rect, count: usize) -> std::ops::Range<usize> {
+        let top = grid.top() + self.inset.y;
+        let row = |y: f32| ((y - top) / (self.cell_height + self.gap)) as usize;
+        let first = row(clip.top()).saturating_mul(self.columns).min(count);
+        let end = row(clip.bottom())
+            .saturating_add(1)
+            .saturating_mul(self.columns)
+            .min(count);
+        first..end
     }
 
     fn cell(&self, grid: Rect, index: usize) -> Rect {
@@ -849,8 +880,7 @@ fn typography(ui: &mut Ui) {
                             if index > 0 {
                                 ui.add_space(gap);
                                 ui.add(Divider);
-                                // Compose rounds each divider independently.
-                                ui.add_space(gap + physical(0.75) - 0.75);
+                                ui.add_space(gap);
                             }
                             let width = ui.available_width().max(1.0);
                             let mut detail = format!("{}sp", style.font_size);
@@ -960,6 +990,39 @@ mod icon_tests {
         let mut expected = Symbol::ALL.to_vec();
         expected.sort_by_key(|&icon| (icon_initial(icon), icon.name()));
         assert_eq!(pages.icons, expected);
+        let mut start = 0;
+        for section in &pages.icon_sections {
+            assert_eq!(section.range.start, start);
+            assert!(!section.range.is_empty());
+            assert!(
+                pages.icons[section.range.clone()]
+                    .iter()
+                    .all(|&s| icon_initial(s).to_string() == section.label)
+            );
+            start = section.range.end;
+        }
+        assert_eq!(start, expected.len());
+    }
+
+    #[test]
+    fn visible_cells_match_full_scan_including_partial_rows_and_empty_slots() {
+        let count = 103;
+        for (width, density) in [(256., 1.), (380., 1.75), (910., 1.25)] {
+            let layout = IconGrid::new(width, density, 13.);
+            let grid =
+                Rect::from_min_size(egui::pos2(0., -215.), vec2(width, layout.height(count)));
+            for row in [0, 1, 3, count / layout.columns] {
+                let first = layout.cell(grid, row * layout.columns);
+                let clip = Rect::from_min_size(first.center(), vec2(width, 101.));
+                let shown = |&i: &usize| clip.intersects(layout.cell(grid, i));
+                let range = layout.visible_cells(grid, clip, count);
+                assert!(range.len() <= layout.columns * 3);
+                assert_eq!(
+                    range.filter(shown).collect::<Vec<_>>(),
+                    (0..count).filter(shown).collect::<Vec<_>>()
+                );
+            }
+        }
     }
 
     #[test]

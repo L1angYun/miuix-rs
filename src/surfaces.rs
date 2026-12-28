@@ -57,9 +57,13 @@ fn measured_label(ui: &Ui, rect: Rect, label: &str, style: TextStyle, color: Col
         style.single_line_width(ui, label)
     }
     .unwrap_or_else(|| (g.size().x * d - 0.001).ceil() / d);
+    let center = |outer: f32, inner: f32| {
+        let spare = (outer * d).round() - (inner * d).round();
+        (spare * 0.5 + 0.5).floor() / d
+    };
     let offset = vec2(
-        ((rect.width() - width) * d * 0.5 + 0.001).round() / d,
-        ((rect.height() - g.size().y) * d * 0.5 + 0.001).round() / d,
+        center(rect.width(), width),
+        center(rect.height(), g.size().y),
     );
     let pos = rect.min + offset + style.galley_offset(ui, &g);
     ui.painter_at(rect).galley(pos, g, color);
@@ -176,22 +180,8 @@ mod button;
 mod card;
 pub use card::Card;
 
-/// A horizontal 0.75-point divider. Use `ui.add(Divider)` between rows.
-#[derive(Clone, Copy, Default)]
-pub struct Divider;
-
-impl Widget for Divider {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 0.75), Sense::hover());
-        ui.painter().hline(
-            rect.x_range(),
-            rect.center().y,
-            Stroke::new(0.75_f32, Palette::of(ui).divider),
-        );
-        response
-    }
-}
+mod divider;
+pub use divider::{Divider, HorizontalDivider, VerticalDivider};
 
 /// Section caption for a settings group, with Miuix's standard 28 × 8 inset.
 #[must_use = "add the title with ui.add(...)"]

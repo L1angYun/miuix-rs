@@ -249,9 +249,13 @@ fn text_style_dividers_follow_measured_glyph_rows_with_independent_spacing() {
         let dividers = out
             .shapes
             .iter()
-            .filter_map(|s| match s.shape {
-                Shape::LineSegment { points: [a, b], .. } if a.y == b.y && b.x - a.x > 250. => {
-                    Some(a.y)
+            .filter_map(|s| match &s.shape {
+                // The last fractional pixel is a second strip in the same
+                // mesh. Spacing is measured between the leading edges.
+                Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::default() => {
+                    let bounds = mesh.calc_bounds();
+                    (bounds.width() > 250. && px(bounds.height()) == (0.75_f32 * density).ceil())
+                        .then_some(bounds.top())
                 }
                 _ => None,
             })

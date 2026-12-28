@@ -130,6 +130,7 @@ impl Motion {
         if !animate {
             self.position = f32::from(open);
             self.dim = self.position;
+            self.dim_from = self.dim;
             self.velocity = 0.;
             self.back = back;
             self.back_dim = back;
@@ -216,6 +217,15 @@ impl Motion {
     pub fn scale(self, longer_px: f32) -> f32 {
         let start = (1. - 60. / longer_px.max(1.)).max(0.8);
         (start + (1. - start) * self.position) * (1. - 0.2 * self.back)
+    }
+    pub fn centered_alpha(self) -> f32 {
+        // Compact entry snaps alphaProgress to one. Crossing the breakpoint
+        // during that slide only changes the transform, not the alpha track.
+        if self.centered_at_start {
+            self.position.clamp(0., 1.)
+        } else {
+            1.
+        }
     }
     pub fn slide(self, distance: f32, ppp: f32) -> f32 {
         ((1. - self.position + self.back) * distance * ppp).round() / ppp

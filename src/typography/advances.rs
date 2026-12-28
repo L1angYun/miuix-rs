@@ -3,7 +3,7 @@
 
 use egui::{
     Ui,
-    cache::{ComputerMut, FrameCache},
+    cache::ComputerMut,
     epaint::text::FontData,
     text::{LayoutJob, TextFormat},
 };
@@ -96,10 +96,7 @@ fn shaped(ui: &Ui, font: &egui::FontId, text: &str) -> Option<Run> {
         return None;
     }
     let face = super::face_metrics(ui.ctx(), font)?.data.upgrade()?;
-    ui.memory_mut(|memory| {
-        let cache = memory.caches.cache::<FrameCache<Layout, Shaper>>();
-        cache.get(Key { font: &face, text }).run
-    })
+    crate::presented::get::<Layout, Shaper, _>(ui.ctx(), Key { font: &face, text }).run
 }
 
 pub(super) fn single_line_width(ui: &Ui, font: &egui::FontId, text: &str) -> Option<f32> {

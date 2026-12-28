@@ -9,11 +9,8 @@ use crate::Palette;
 use crate::{Symbol, symbols::SymbolWeights};
 use egui::{
     Color32, ColorImage, Context, Painter, Rect, Response, Sense, Shape, TextureHandle, TextureId,
-    TextureOptions, Ui, Vec2, Widget, WidgetInfo, WidgetType,
-    cache::{ComputerMut, FrameCache},
-    epaint::ClippedShape,
-    load::SizedTexture,
-    vec2,
+    TextureOptions, Ui, Vec2, Widget, WidgetInfo, WidgetType, cache::ComputerMut,
+    epaint::ClippedShape, load::SizedTexture, vec2,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -256,13 +253,10 @@ fn bitmap_texture(ui: &Ui, bitmap: &ColorImage, mask: bool) -> Option<TextureId>
     {
         return None;
     }
-    let slot = ui.memory_mut(|memory| {
-        memory.caches.cache::<FrameCache<Slot, BitmapSlots>>().get((
-            bitmap.size,
-            bitmap.pixels.as_slice(),
-            mask,
-        ))
-    });
+    let slot = crate::presented::get::<Slot, BitmapSlots, _>(
+        ui.ctx(),
+        (bitmap.size, bitmap.pixels.as_slice(), mask),
+    );
     let handle = slot.get_or_init(|| {
         let mut image = bitmap.clone();
         if mask {

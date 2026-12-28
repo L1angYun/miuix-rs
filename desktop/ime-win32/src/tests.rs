@@ -121,6 +121,48 @@ fn only_handled_compositions_bypass_the_second_tao_commit() {
 }
 
 #[test]
+fn switching_editors_swallows_only_the_previous_ime_tail() {
+    let window = MessageWindow::new();
+    let other = MessageWindow::new();
+    // SAFETY: both the fallback and the bridge belong to this test thread.
+    assert_ne!(
+        unsafe { SetWindowSubclass(window.0, Some(fallback), 2, 0) },
+        0
+    );
+    let ime = WindowIme::attach(window.0 as isize).unwrap();
+    let peer = WindowIme::attach(other.0 as isize).unwrap();
+    other.send(WM_IME_STARTCOMPOSITION);
+    for committed in [false, true] {
+        window.send(WM_IME_STARTCOMPOSITION);
+        ime.state.emit(window.0, Edit::Preedit("ni".into()));
+        if committed {
+            ime.state.commit(window.0, "你".into());
+        }
+        let batch = ime.take_events();
+        assert_eq!(batch.len(), if committed { 3 } else { 2 });
+        // The click was processed in the same native window. No KILLFOCUS
+        // intervenes between the two editors, and END can arrive later.
+        ime.retarget();
+        window.send(WM_IME_COMPOSITION);
+        assert_ne!(window.send(WM_IME_ENDCOMPOSITION), 47);
+        assert!(ime.take_events().is_empty());
+        assert_eq!(window.send(WM_IME_ENDCOMPOSITION), 47);
+        window.send(WM_IME_STARTCOMPOSITION);
+        ime.state.commit(window.0, "新".into());
+        assert_ne!(window.send(WM_IME_ENDCOMPOSITION), 47);
+        assert!(ime.take_events() == [Edit::Begin, Edit::Commit("新".into()), Edit::End]);
+    }
+    other.send(WM_IME_COMPOSITION);
+    other.send(WM_KILLFOCUS);
+    assert!(peer.take_events() == [Edit::Begin, Edit::Preedit(String::new()), Edit::End]);
+    drop(ime);
+    // SAFETY: remove the fallback before its private HWND is destroyed.
+    unsafe {
+        RemoveWindowSubclass(window.0, Some(fallback), 2);
+    }
+}
+
+#[test]
 fn private_imm_context_is_acquired_and_released_on_its_window_thread() {
     use windows_sys::Win32::UI::Input::Ime::{
         ImmAssociateContext, ImmCreateContext, ImmDestroyContext,

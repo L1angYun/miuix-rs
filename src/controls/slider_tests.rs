@@ -39,6 +39,103 @@ fn tap(pos: Pos2) -> Vec<Event> {
     events
 }
 
+fn drawn_thumbs(output: FullOutput) -> Vec<(Pos2, f32)> {
+    output
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            Shape::Circle(c)
+                if c.fill != Color32::TRANSPARENT && (9.0..12.0).contains(&c.radius) =>
+            {
+                Some((c.center, c.radius))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_held_thumb_stays_pressed_across_external_updates_until_cancellation() {
+    for kind in 0..3 {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let at = |v: f32| {
+            if kind == 1 {
+                pos2(14., 214. - v * 200.)
+            } else {
+                pos2(14. + v * 200., 14.)
+            }
+        };
+        let draw = |events, supplied| {
+            let mut values = [supplied, 0.9];
+            let output = frame(&ctx, events, |ui| {
+                let out = if kind == 2 {
+                    RangeSlider::new(&mut values, 0.0..=1.).width(228.).show(ui)
+                } else {
+                    let slider = Slider::new(&mut values[0], 0.0..=1.).width(228.);
+                    if kind == 1 { slider.vertical() } else { slider }.show(ui)
+                };
+                assert!(!out.response.changed() && !out.finished && !out.response.clicked());
+            });
+            assert_eq!(values, [supplied, 0.9]);
+            let thumbs = drawn_thumbs(output);
+            let radius = thumbs
+                .iter()
+                .find(|(c, _)| c.distance(at(supplied)) < 0.01)
+                .unwrap()
+                .1;
+            radius > 11.
+        };
+        let p = at(0.25);
+        assert!(!draw(vec![], 0.25));
+        assert!(draw(press(p), 0.25));
+        // No hover at the new center. The down event still owns this thumb.
+        assert!(draw(vec![], 0.5));
+        assert!(!draw(
+            vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel,
+                pos: p,
+                force: None,
+            }],
+            0.25
+        ));
+        assert!(!draw(vec![button(p, false)], 0.25));
+        assert!(!draw(vec![], 0.25));
+        assert!(draw(vec![Event::PointerMoved(p + vec2(1., 1.))], 0.25));
+    }
+}
+
+#[test]
+fn overlapping_range_thumbs_share_mouse_hover_but_only_one_owns_a_touch() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let p = pos2(114., 14.);
+    let draw = |events| {
+        let mut values = [0.45, 0.55];
+        let output = frame(&ctx, events, |ui| {
+            ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+        });
+        let mut thumbs = drawn_thumbs(output);
+        thumbs.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+        assert_eq!(thumbs.len(), 2);
+        [thumbs[0].1 > 11., thumbs[1].1 > 11.]
+    };
+    assert_eq!(draw(vec![]), [false, false]);
+    assert_eq!(draw(vec![Event::PointerMoved(p)]), [true, true]);
+    let mut down = press(p);
+    down.push(Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Start,
+        pos: p,
+        force: None,
+    });
+    assert_eq!(draw(down), [true, false]);
+    assert_eq!(draw(vec![]), [true, false]);
+}
+
 #[test]
 fn controlled_drag_keeps_the_original_grab_and_dispatches_each_stop_once() {
     for kind in 0..3 {

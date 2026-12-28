@@ -305,10 +305,14 @@ impl<'a> GlassTopAppBar<'a> {
     pub fn expanded_height(&self, ui: &Ui) -> f32 {
         let large = self.large(ui);
         let width = ui.available_width();
+        let scale = ui.pixels_per_point();
         let padding = Self::HORIZONTAL_PADDING
-            .round_to_pixels(ui.pixels_per_point())
+            .round_to_pixels(scale)
             .min(width / 6.);
-        let remaining = width - 2. * (padding + GAP.round_to_pixels(ui.pixels_per_point()));
+        let gap = GAP.round_to_pixels(scale);
+        let inset = padding + gap;
+        let limit = alignment::obstruction_limit(self.obstruction, inset, gap, scale);
+        let remaining = (width - 2. * inset).min(limit);
         let compact_extra = if remaining > 0. {
             let group = Titles::layout(ui, self.title, self.subtitle, remaining, false);
             self.compact_extra(ui, &group)
@@ -324,9 +328,11 @@ impl<'a> GlassTopAppBar<'a> {
     }
 
     fn fixed_height(&self, ui: &Ui) -> f32 {
-        self.top
-            + platform_dp(ui, ROW)
-            + platform_dp(ui, if self.subtitle.is_empty() { 4. } else { 8. })
+        self.top + platform_dp(ui, ROW) + self.bottom_padding(ui)
+    }
+
+    fn bottom_padding(&self, ui: &Ui) -> f32 {
+        platform_dp(ui, if self.subtitle.is_empty() { 4. } else { 8. })
     }
 
     fn floating(&self, expansion: f32, density: f32) -> bool {
@@ -370,12 +376,19 @@ impl<'a> GlassTopAppBar<'a> {
             let id = ui.id();
             let start = ui.available_rect_before_wrap().min;
             let width = ui.available_width().max(0.);
-            let large = self.large(ui);
+            // An explicit full collapse needs neither a large galley nor its
+            // metrics unless list overlap is still derived from scroll_offset.
+            let full =
+                self.fraction == Some(1.) && (self.offset.is_none() || self.scrolled.is_some());
+            let large = if full { None } else { self.large(ui) };
             let expansion = large.as_ref().map_or(0., Titles::height);
             let fraction = self
                 .fraction
                 .unwrap_or_else(|| unit(self.offset.unwrap_or(0.) / expansion.max(1.)));
-            let height = self.fixed_height(ui) + platform_dp(ui, expansion * (1. - fraction));
+            let visible = large
+                .as_ref()
+                .map_or(0., |g| g.visible_height(ui, fraction));
+            let height = self.fixed_height(ui) + visible;
             let rect = Rect::from_min_size(start, vec2(width, height)).round_ui();
             let floating = self.floating(expansion, ui.pixels_per_point());
             let animate = ui.style().animation_time > 0.;
@@ -410,7 +423,7 @@ impl<'a> GlassTopAppBar<'a> {
             let density = ui.pixels_per_point();
             let px = |points: f32| (points * density).round() / density;
             let padding = px(Self::HORIZONTAL_PADDING).min(width / 6.);
-            let row = Rect::from_min_size(start + vec2(0., self.top), vec2(width, ROW));
+            let row = Rect::from_min_size(start + vec2(0., self.top), vec2(width, px(ROW)));
             // Measure in logical start/end coordinates, then place each slot
             // relative to the header (which may be inset from the viewport).
             let place = |bounds: Rect| {
@@ -444,14 +457,16 @@ impl<'a> GlassTopAppBar<'a> {
             // when its content is empty. The title gap is additional.
             let gap = px(GAP);
             let inset = |w: f32| padding + px(w) + gap;
+            let leading = inset(nav);
             let mut bounds = rect;
-            bounds.min.x += inset(nav);
+            bounds.min.x += leading;
             bounds.max.x -= inset(end);
-            let limit = self.obstruction.map_or(f32::INFINITY, |x| {
-                let available = px(x) - gap - inset(nav);
-                if available < px(48.) { 0. } else { available }
-            });
-            let rect = self.titles(ui, rect, place(bounds), limit, large, fraction);
+            let limit = alignment::obstruction_limit(self.obstruction, leading, gap, density);
+            // A wrapped compact subtitle may extend the initial rectangle.
+            // The bottom slot and the enclosing Ui must share a grid edge.
+            let rect = self
+                .titles(ui, rect, place(bounds), limit, large, fraction)
+                .round_ui();
             let height = rect.height();
             let mut bottom_ui = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
                 Rect::from_min_max(

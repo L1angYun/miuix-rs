@@ -62,3 +62,53 @@ fn window_checks_run_during_backoff_without_reacquiring_the_surface() {
     view.timed_out(second_timeout, frame);
     assert_eq!(view.next, Some(second_timeout + Duration::from_millis(33)));
 }
+
+#[test]
+fn stale_retry_keeps_atlas_updates_but_replaces_dpi_and_ime_output() {
+    use egui::{Color32, ColorImage, FullOutput, Rect, TextureId, TextureOptions};
+    let upload = |id| {
+        (
+            TextureId::Managed(id),
+            egui::epaint::ImageDelta::full(
+                ColorImage::filled([1, 1], Color32::WHITE),
+                TextureOptions::LINEAR,
+            ),
+        )
+    };
+    let mut previous = FullOutput {
+        pixels_per_point: 1.25,
+        ..Default::default()
+    };
+    previous.platform_output.ime = Some(egui::output::IMEOutput {
+        rect: Rect::EVERYTHING,
+        cursor_rect: Rect::ZERO,
+    });
+    previous.textures_delta.set.push(upload(1));
+    previous.textures_delta.free.push(TextureId::Managed(2));
+    let mut view = Repaint::default();
+    let now = Instant::now();
+    view.timed_out(now, (previous, true));
+    view.invalidate_layout();
+    assert!(view.wait_for_retry(now));
+    let retry = view.pending.take().unwrap();
+    assert!(retry.stale);
+    let mut current = FullOutput {
+        pixels_per_point: 2.,
+        ..Default::default()
+    };
+    current.textures_delta.set.push(upload(3));
+    current.textures_delta.free.push(TextureId::Managed(4));
+    let (out, popup) = retry.refresh((current, false));
+    assert!(!popup);
+    assert_eq!(out.pixels_per_point, 2.);
+    assert!(out.platform_output.ime.is_none());
+    let textures = out.textures_delta;
+    assert_eq!(
+        textures.set.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [TextureId::Managed(1), TextureId::Managed(3)]
+    );
+    assert_eq!(
+        textures.free,
+        [TextureId::Managed(2), TextureId::Managed(4)]
+    );
+}

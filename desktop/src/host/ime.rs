@@ -97,7 +97,13 @@ impl Bridge {
             return;
         };
         let mut active = SESSIONS.with(|s| s[self.0].take());
-        if active.as_ref().is_none_or(|(owner, _)| *owner != key) {
+        if let Some((owner, ime)) = active.as_mut().filter(|(owner, _)| owner.0 == popup) {
+            if *owner != key {
+                input.reset_ime();
+                ime.retarget();
+                *owner = key;
+            }
+        } else {
             drop(active);
             input.reset_ime();
             // If either access fails, the regular Tao commit events still work.

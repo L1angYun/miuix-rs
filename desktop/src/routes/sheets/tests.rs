@@ -191,6 +191,24 @@ fn separate_window_and_overlay_share_options_but_keep_local_dismiss_settings() {
 }
 
 #[test]
+fn classic_draft_lives_through_an_interrupted_exit_only() {
+    let mut s = Scene::new();
+    s.click("Standard overlay sheet");
+    s.demo.overlay.text = "Draft".into();
+    s.ctx.style_mut(|style| style.animation_time = 0.2);
+    s.demo.overlay.open = false;
+    s.frame(vec![]);
+    s.demo.overlay.open = true;
+    s.settle();
+    assert_eq!(s.demo.overlay.text, "Draft");
+    s.demo.overlay.open = false;
+    for _ in 0..80 {
+        s.frame(vec![]);
+    }
+    assert!(s.demo.overlay.text.is_empty());
+}
+
+#[test]
 fn half_sheet_is_content_sized_and_more_settings_closes_it() {
     let mut s = Scene::new();
     s.click("Half GlassBottomSheet");
@@ -220,9 +238,11 @@ fn full_sheet_pins_tabs_and_restores_each_pages_scroll_before_done() {
     let header = s.label("Shortcuts");
     let item = s.label("Sheet item 2");
     assert!(sheet_blur(&s).is_none());
+    assert_eq!(header_button_surfaces(&s), 0);
     s.scroll(180.);
     let blur = sheet_blur(&s).expect("a scrolled glass header needs a scoped blur");
     assert_eq!((blur.radius, blur.direction, blur.curve), (20., 0, 1.));
+    assert_eq!(header_button_surfaces(&s), 2);
     assert!(s.demo.glass.offsets[0] > 100.);
     let offset = s.demo.glass.offsets[0];
     assert!(s.label("Sheet item 2").y < item.y - 100.);
@@ -231,6 +251,7 @@ fn full_sheet_pins_tabs_and_restores_each_pages_scroll_before_done() {
     assert_eq!(s.demo.glass.tab, 1);
     assert_eq!(s.demo.glass.offsets[1], 0.);
     assert!(sheet_blur(&s).is_none());
+    assert_eq!(header_button_surfaces(&s), 0);
     assert!(s.label("Shortcut 1").y > header.y);
     s.scroll(80.);
     assert!(s.demo.glass.offsets[1] > 40.);
@@ -240,6 +261,21 @@ fn full_sheet_pins_tabs_and_restores_each_pages_scroll_before_done() {
     s.scroll(3000.);
     s.click("Done");
     assert!(!s.demo.full);
+}
+
+fn header_button_surfaces(scene: &Scene) -> usize {
+    fn count(shape: &Shape) -> usize {
+        match shape {
+            Shape::Vec(children) => children.iter().map(count).sum(),
+            Shape::Mesh(mesh) if mesh.texture_id == OVERLAY_GLASS => {
+                let size = mesh.calc_bounds().size();
+                let side = GlassBottomSheetDefaults::BUTTON_SIZE;
+                usize::from((size.x - side).abs() < 2. && (size.y - side).abs() < 2.)
+            }
+            _ => 0,
+        }
+    }
+    scene.output.shapes.iter().map(|s| count(&s.shape)).sum()
 }
 
 fn sheet_blur(scene: &Scene) -> Option<crate::effects::Config> {

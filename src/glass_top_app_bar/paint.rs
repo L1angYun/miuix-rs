@@ -39,9 +39,11 @@ struct TitleLayer {
 
 impl GlassTopAppBar<'_> {
     pub(super) fn large(&self, ui: &Ui) -> Option<Titles> {
+        if !self.expandable {
+            return None;
+        }
         let width = ui.available_width() - 2. * platform_dp(ui, TITLE_INSET);
-        (self.expandable && width > 0.)
-            .then(|| Titles::layout(ui, self.large_title, self.subtitle, width, true))
+        (width > 0.).then(|| Titles::layout(ui, self.large_title, self.subtitle, width, true))
     }
 
     pub(super) fn titles(
@@ -73,9 +75,9 @@ impl GlassTopAppBar<'_> {
             let centered = self.obstruction.is_none() && group.can_center(ui, bar, bounds);
             let align = alignment::position(ui, ui.id().with("center"), centered, false);
             let top = group.compact_top(ui, ROW);
-            let extra = self.compact_extra(ui, &group);
-            bar.max.y = bar.bottom().max(bar.top() + self.fixed_height(ui) + extra);
-            if obstruction.alpha() > 0.001 {
+            let bottom = bar.top() + self.top + top + group.height() + self.bottom_padding(ui);
+            bar.max.y = bar.bottom().max(bottom);
+            if compact > 0. && obstruction.alpha() > 0.001 {
                 self.paint_text(
                     ui,
                     group,
@@ -94,6 +96,7 @@ impl GlassTopAppBar<'_> {
             }
         } else {
             obstruction.remember(ui, 0., false);
+            alignment::position(ui, ui.id().with("center"), false, false);
         }
         if let Some(group) = large.filter(|_| fade < 1.) {
             let y = bar.top() + self.top + group.expanded_top(ui, fraction);

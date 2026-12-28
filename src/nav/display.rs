@@ -3,12 +3,15 @@
 // Rust adaptation of miuix-nav's NavDisplay, NavPresentation, NavSwipeDismiss,
 // NavSwipeArbitrator, NavReconciler and MiuixDefault transition (Apache-2.0).
 
-use super::{CrossActivityEdge, NavController, NavDriver, NavPhase, nav_back_commit_decision};
+use super::{
+    CrossActivityEdge, GestureVelocity, NavController, NavDriver, NavPhase,
+    nav_back_commit_decision,
+};
 use egui::{
     Color32, Context, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense, TouchPhase, Ui,
     UiBuilder, Vec2, vec2,
 };
-use std::{collections::VecDeque, hash::Hash};
+use std::hash::Hash;
 
 #[cfg(test)]
 #[path = "reentry_tests.rs"]
@@ -170,28 +173,9 @@ struct Swipe {
     origin: Pos2,
     direction: NavSwipeDirection,
     extent: f32,
-    history: VecDeque<(f64, f32)>,
-}
-
-impl Swipe {
-    fn sample(&mut self, t: f64, travel: f32) -> f32 {
-        // Keep only recent movement. Pausing before release is a stationary
-        // release, even after a fast initial swipe.
-        while self.history.front().is_some_and(|(time, _)| t - time > 0.1) {
-            self.history.pop_front();
-        }
-        if self.history.back().is_some_and(|(time, _)| *time == t) {
-            self.history.pop_back();
-        }
-        self.history.push_back((t, travel));
-        let (first, start) = self.history[0];
-        let dt = (t - first) as f32;
-        if dt > 0.001 {
-            (travel - start) / (dt * self.extent)
-        } else {
-            0.0
-        }
-    }
+    frame: u64,
+    last_seen: f64,
+    history: GestureVelocity,
 }
 
 /// Stateful presenter for a NavController. Keep one instance per stack.
@@ -490,6 +474,10 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
 
     fn pointer(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, now: f64) {
         const SLOP: f32 = 8.0;
+        if self.swipe.is_none() && !ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary))
+        {
+            return;
+        }
         let handle = self.id.with("back");
         let direction = self.swipe_direction;
         let axis = direction.axis();
@@ -500,6 +488,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         {
             self.release(nav, now, false, 0.);
         }
+        let frame = ctx.cumulative_frame_nr();
         // Horizontal child controls own their drags. A vertical ScrollArea
         // captures a drag-only response on down, before the axis is known.
         let child_drag = ctx
@@ -532,11 +521,15 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         pressed: true,
                         ..
                     } if bounds.contains(pos) && self.swipe.is_none() && !child_drag => {
+                        let mut history = GestureVelocity::default();
+                        history.add(now, 0.);
                         self.swipe = Some(Swipe {
                             origin: pos,
                             direction,
                             extent: bounds.size().dot(axis).abs().max(1.0),
-                            history: VecDeque::from([(now, 0.)]),
+                            frame,
+                            last_seen: now,
+                            history,
                         });
                     }
                     Event::PointerMoved(pos) => {
@@ -545,7 +538,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         };
                         let delta = pos - swipe.origin;
                         let travel = delta.dot(axis);
-                        swipe.sample(now, travel);
+                        swipe.history.add(now, travel);
                         if self.driver.phase() != NavPhase::Gesture {
                             if child_drag
                                 || travel < -SLOP
@@ -577,7 +570,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         }
                         // Only pressed movement drives progress and touch Y.
                         // The lift contributes to velocity, never a final jump.
-                        let velocity = swipe.sample(now, (pos - swipe.origin).dot(axis));
+                        swipe.history.add(now, (pos - swipe.origin).dot(axis));
+                        let velocity = swipe.history.velocity().unwrap_or_default() / swipe.extent;
                         let commit = nav_back_commit_decision(self.driver.progress(), velocity);
                         self.release(nav, now, commit, velocity);
                     }
@@ -598,6 +592,19 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     pub fn update(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, input: bool) {
         let now = ctx.input(|i| i.time);
         self.driver.set_cross_activity(self.cross_activity);
+        if let Some(swipe) = &mut self.swipe {
+            let frame = ctx.cumulative_frame_nr();
+            if frame.wrapping_sub(swipe.frame) > 1 {
+                // A nested display may miss UP entirely while offscreen.
+                // Run the cancellation from its last visible instant so a
+                // long absence doesn't start a fresh spring on return.
+                self.driver.release_back(swipe.last_seen, false, 0.);
+                self.swipe = None;
+            } else {
+                swipe.frame = frame;
+                swipe.last_seen = now;
+            }
+        }
         self.driver.advance(now);
         self.reconcile(&nav.back_stack, now);
         let enabled = input

@@ -386,9 +386,10 @@ impl Widget for NumberPicker<'_> {
         let width = self.width.min(ui.available_width().max(0.0));
         let width = if width.is_finite() { width } else { 112. };
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), sense);
-        let id = response
-            .id
-            .with(("number_picker", lo, hi, wheel.wrap, pitch.to_bits(), half));
+        // A date picker can change its range every time the month changes.
+        // Keep one state slot per wheel, invalidating its preview in place.
+        let id = response.id.with("number_picker");
+        let config = id.with((lo, hi, wheel.wrap, pitch.to_bits(), half));
         let mut value = if empty {
             *self.value
         } else {
@@ -398,8 +399,16 @@ impl Widget for NumberPicker<'_> {
         let frame = ui.ctx().cumulative_frame_nr();
         let now = ui.input(|i| i.time);
         let animate = ui.style().animation_time > 0.;
-        let mut state = ui.data_mut(|data| data.get_temp::<PickerState>(id).unwrap_or_default());
-        let (pressed, down, released, cancelled) = ui.input(|i| {
+        let mut state = ui
+            .data(|data| data.get_temp::<(egui::Id, PickerState)>(id))
+            .filter(|(key, _)| *key == config)
+            .map_or_else(PickerState::default, |(_, state)| state);
+        // As with Modifier.draggable(Vertical), capture the gesture on the
+        // first vertical movement past slop. The helper also preserves the
+        // last movement when it and pointer-up arrive in the same packet.
+        let gesture = crate::controls::slider_pointer(ui, &response, true, || config);
+        let drag = gesture.edit.filter(|p| !p.tap);
+        let (pressed, down, cancelled) = ui.input(|i| {
             let cancel = !i.focused
                 || (state.held && i.key_pressed(Key::Escape))
                 || i.events.iter().any(|event| {
@@ -414,23 +423,19 @@ impl Widget for NumberPicker<'_> {
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
-                i.pointer.primary_released(),
                 cancel,
             )
         });
         // A parent can take pointer capture or call stop_dragging without
         // a matching release. Its velocity must not launch our preview.
-        let cancelled = cancelled
-            || (state.last_y.is_some()
-                && !response.dragged()
-                && !(released && response.drag_stopped()));
+        let cancelled = cancelled || (state.last_y.is_some() && drag.is_none());
         if !active || state.value != bound || cancelled || frame.wrapping_sub(state.frame) > 1 {
             state = PickerState::default();
         }
         state.frame = frame;
         let owns_press = state.held || (pressed && response.is_pointer_button_down_on());
-        let dragging = owns_press && down && response.dragged();
-        let stopped = owns_press && released && response.drag_stopped();
+        let drag = drag.filter(|_| owns_press);
+        let dragging = drag.as_ref().is_some_and(|p| !p.released);
         let clicked = (owns_press || pressed) && response.clicked_by(egui::PointerButton::Primary);
         state.held = active
             && !cancelled
@@ -448,7 +453,7 @@ impl Widget for NumberPicker<'_> {
                 CursorIcon::Grab
             });
 
-            if clicked || (dragging && response.drag_started()) {
+            if clicked || drag.as_ref().is_some_and(|p| p.started) {
                 response.request_focus();
             }
             if response.has_focus() {
@@ -463,24 +468,25 @@ impl Widget for NumberPicker<'_> {
                 });
             }
 
-            if dragging || stopped {
+            if let Some(pointer) = drag {
                 defer = true;
-                if response.drag_started() || state.last_y.is_none() {
+                if pointer.started || state.last_y.is_none() {
                     state.hold();
+                    state.last_y = Some(pointer.origin.y);
                 }
-                let (origin, pointer) =
-                    ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()));
-                if response.drag_started() {
-                    state.last_y = origin.map(|p| p.y);
-                }
-                if let Some(pos) = pointer {
-                    let previous = state.last_y.replace(pos.y).unwrap_or(pos.y);
-                    let rows = f64::from(previous - pos.y) / f64::from(pitch);
-                    value = wheel.advance(value, rows, &mut state.drag);
-                }
-                if stopped {
+                let previous = state
+                    .last_y
+                    .replace(pointer.pos.y)
+                    .unwrap_or(pointer.origin.y);
+                let rows = f64::from(previous - pointer.pos.y) / f64::from(pitch);
+                value = wheel.advance(value, rows, &mut state.drag);
+                if pointer.released {
+                    let scale = ui
+                        .ctx()
+                        .layer_transform_from_global(response.layer_id)
+                        .map_or(1., |transform| transform.scaling);
                     let velocity =
-                        -f64::from(ui.input(|i| i.pointer.velocity().y)) / f64::from(pitch);
+                        -f64::from(ui.input(|i| i.pointer.velocity().y) * scale) / f64::from(pitch);
                     if ui.style().animation_time > 0.
                         && velocity.is_finite()
                         && velocity.abs() > FLING_STOP
@@ -610,7 +616,7 @@ impl Widget for NumberPicker<'_> {
         }
 
         state.value = committed;
-        ui.data_mut(|data| data.insert_temp(id, state));
+        ui.data_mut(|data| data.insert_temp(id, (config, state)));
 
         if ui.is_rect_visible(rect) && rect.width() > 0.0 {
             let colors = self.colors.unwrap_or_else(|| NumberPickerColors::of(ui));
@@ -664,13 +670,14 @@ impl Widget for NumberPicker<'_> {
                 let normalized = distance / span;
                 let color = colors.sample(enabled, normalized);
                 let text = self.text(number);
-                // Measure and ellipsize before applying the graphics-layer scale.
-                let mut job = style.layout_job(ui, &text, color, width);
+                // The color and scale are graphics-layer properties. A
+                // changing fade should not invalidate egui's text layout.
+                let mut job = style.layout_job(ui, &text, colors.selected, width);
                 job.halign = Align::Center;
                 job.wrap = egui::text::TextWrapping::truncate_at_width(width);
                 let galley = painter.layout_job(job);
                 let pos = center + vec2(0.0, row * pitch);
-                let mut shape = egui::Shape::galley(
+                let mut shape = egui::Shape::galley_with_override_text_color(
                     egui::Pos2::ZERO - galley.rect.center().to_vec2(),
                     galley,
                     color,
@@ -790,6 +797,7 @@ mod tests {
             for (i, text) in texts.iter().enumerate() {
                 let offset = i as f32 - (count / 2) as f32;
                 let t = offset.abs() / (count as f32 * 0.5);
+                assert_eq!(text.override_text_color, Some(colors.sample(true, t)));
                 let scale = text.galley.rect.height() / center.galley.rect.height();
                 assert!((scale - (1. - t * 0.2)).abs() < 0.001);
                 let origin = text.pos + text.galley.rect.center().to_vec2();

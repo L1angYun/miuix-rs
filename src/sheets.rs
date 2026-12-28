@@ -16,6 +16,10 @@ use egui::{
 };
 use std::{f32::consts::TAU, hash::Hash};
 
+mod header;
+use header::HeaderMotion;
+pub(crate) use header::material_progress;
+
 /// The standard sheet travels the viewport height. The launcher variant
 /// travels just its own measured height and has a firmer rebound.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,12 +57,13 @@ pub(crate) struct SheetPaint {
 pub(crate) trait SheetDecoration {
     fn panel(&self, ui: &mut Ui, surface: SheetPaint);
     fn overlay_header(&self) -> bool;
+    fn header_scrolled(&self, ui: &Ui, scroll_y: f32) -> bool;
     fn header(
         &self,
         ui: &Ui,
         header: Rect,
         radius: f32,
-        scroll_y: f32,
+        mask: f32,
         slots: [egui::layers::ShapeIdx; 3],
     );
 }
@@ -305,6 +310,21 @@ impl<'a> BottomSheet<'a> {
         };
         let key = self.id.with("motion");
         let layer = LayerId::new(Order::Foreground, self.id);
+        let previous = ctx.data(|d| d.get_temp::<State>(key));
+        if previous.is_none() {
+            // A synchronous dismissal still drew the modal on its final
+            // pass. egui drops focus behind that layer on the next pass.
+            let focus = key.with("focus");
+            if let Some((pass, target)) = ctx.data(|d| d.get_temp::<(u64, Id)>(focus)) {
+                ctx.data_mut(|d| d.remove::<(u64, Id)>(focus));
+                if pass == ctx.cumulative_pass_nr() {
+                    restore_focus(ctx, layer, target);
+                }
+            }
+            if !*open {
+                return result;
+            }
+        }
         let screen = ctx.screen_rect();
         let keyboard = if self.ime_padding {
             self.insets.y.min((screen.height() - 1.).max(0.))
@@ -313,26 +333,11 @@ impl<'a> BottomSheet<'a> {
         };
         let window_h = (screen.height() - keyboard).max(1.);
         let animate = ctx.style().animation_time > 0.;
-        let mut state = match ctx.data(|d| d.get_temp::<State>(key)) {
-            Some(state) => state,
-            None => {
-                // A synchronous dismissal still drew the modal on its final
-                // pass. egui drops focus behind that layer on the next pass.
-                if let Some((pass, target)) =
-                    ctx.data(|d| d.get_temp::<(u64, Id)>(key.with("focus")))
-                    && pass == ctx.cumulative_pass_nr()
-                {
-                    ctx.data_mut(|d| d.remove::<(u64, Id)>(key.with("focus")));
-                    restore_focus(ctx, layer, target);
-                }
-                if !*open {
-                    return result;
-                }
-                let mut state = State::new(window_h);
-                state.previous_focus = ctx.memory(|m| m.focused());
-                state
-            }
-        };
+        let mut state = previous.unwrap_or_else(|| {
+            let mut state = State::new(window_h);
+            state.previous_focus = ctx.memory(|m| m.focused());
+            state
+        });
         if *open && state.phase == Phase::Closing {
             state.begin(Phase::Opening);
         } else if !*open && state.phase != Phase::Closing {
@@ -375,7 +380,7 @@ impl<'a> BottomSheet<'a> {
                 result.dismiss_requested = true;
                 *open = false;
             }
-            ctx.data_mut(|d| d.remove::<State>(key));
+            self.clear_session(ctx, key, &state);
             if let Some(target) = state.previous_focus {
                 restore_focus(ctx, layer, target);
             }
@@ -432,11 +437,11 @@ impl<'a> BottomSheet<'a> {
                 let mut column = ui.new_child(UiBuilder::new().max_rect(bounds));
                 column.set_width(bounds.width());
                 if overlay.is_none() {
-                    self.header(&mut column, handle_id, p);
+                    self.header(&mut column, handle_id, p, &mut state.header, false);
                 }
                 let available = column.available_rect_before_wrap();
                 let height = (available.height() - bottom).max(1.);
-                if self.nested && self.dismissible {
+                if self.nested && (self.dismissible || state.y > 0.) {
                     // Register first so the body's own controls have priority.
                     column.interact(available, body_id, Sense::drag());
                 }
@@ -452,7 +457,7 @@ impl<'a> BottomSheet<'a> {
                 if let Some(offset) = state.body_offset {
                     // The sheet consumed part of this pointer delta. Forward
                     // only the remainder and avoid a second drag or fling.
-                    if let Some(id) = state.scroll_drag {
+                    if let Some(id) = state.scroll_drag() {
                         column.interact(available, id, Sense::drag());
                     }
                     area = area.vertical_scroll_offset(offset).scroll_source(
@@ -480,20 +485,23 @@ impl<'a> BottomSheet<'a> {
                     }
                 });
                 state.scroll_y = scroll.state.offset.y;
-                state.scroll_drag = Some(scroll.id.with("area"));
+                state.scroll_area = Some(scroll.id);
                 let mut h = (column.min_rect().height() + bottom).min(max_h);
                 if let Some(overlay) = overlay {
                     // Paint over the body and shield it from clicks through the header.
                     // Keep callbacks and meshes with different textures out of
                     // the same Shape::Vec for egui's parallel tessellator.
                     let slots = std::array::from_fn(|_| ui.painter().add(Shape::Noop));
+                    let scrolled = overlay.header_scrolled(ui, state.scroll_y);
+                    let (mask, info) = state.header.overlay(ui, scrolled);
                     let mut header = ui.new_child(
                         UiBuilder::new()
                             .id_salt("header")
+                            .ui_stack_info(info)
                             .max_rect(bounds)
                             .sense(Sense::click_and_drag()),
                     );
-                    self.header(&mut header, handle_id, p);
+                    self.header(&mut header, handle_id, p, &mut state.header, true);
                     let measured = header.min_rect().height().min(max_h);
                     if (measured - state.header_h).abs() > 0.1 {
                         state.header_h = measured;
@@ -502,7 +510,7 @@ impl<'a> BottomSheet<'a> {
                     h = h.max(measured);
                     ui.set_height(h);
                     let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
-                    overlay.header(ui, band, self.radius, state.scroll_y, slots);
+                    overlay.header(ui, band, self.radius, mask, slots);
                 }
                 ui.set_height(h);
                 let mut surface = ui.min_rect();
@@ -565,7 +573,7 @@ impl<'a> BottomSheet<'a> {
         result.inner = Some(modal.inner);
         if !*open && !animate {
             result.finished = true;
-            ctx.data_mut(|d| d.remove::<State>(key));
+            self.clear_session(ctx, key, &state);
             if let Some(target) = state.previous_focus {
                 let pass = ctx.cumulative_pass_nr().wrapping_add(1);
                 ctx.data_mut(|d| d.insert_temp(key.with("focus"), (pass, target)));
@@ -580,33 +588,49 @@ impl<'a> BottomSheet<'a> {
         result
     }
 
-    fn header(&mut self, ui: &mut Ui, id: Id, p: Colors) {
+    fn clear_session(&self, ctx: &Context, key: Id, state: &State) {
+        ctx.data_mut(|d| {
+            d.remove::<State>(key);
+            // The default body belongs to the dismissed content. Explicit
+            // pager keys keep their caller-owned scroll positions on reopen.
+            if self.body_scroll_id.is_none()
+                && let Some(id) = state.scroll_area
+            {
+                d.remove::<egui::scroll_area::State>(id);
+            }
+        });
+    }
+
+    fn header(&mut self, ui: &mut Ui, id: Id, p: Colors, motion: &mut HeaderMotion, overlay: bool) {
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.;
-        self.title_and_handle(ui, id, p);
+        self.title_and_handle(ui, id, p, motion, overlay);
         ui.spacing_mut().item_spacing.y = spacing;
         if let Some(content) = self.below.take() {
             content(ui);
         }
     }
 
-    fn title_and_handle(&mut self, ui: &mut Ui, id: Id, p: Colors) {
+    fn title_and_handle(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        p: Colors,
+        motion: &mut HeaderMotion,
+        overlay: bool,
+    ) {
         let (_, strip) = ui.allocate_space(vec2(ui.available_width(), 24.));
         let handle = ui
             .interact(strip, id, Sense::drag())
-            .on_hover_cursor(CursorIcon::Grab);
+            .on_hover_cursor(CursorIcon::PointingHand);
         let held = handle.is_pointer_button_down_on();
-        let duration = if ui.style().animation_time <= 0. {
-            0.
-        } else if held {
-            0.10
-        } else {
-            0.15
-        };
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(id.with("press"), held, duration);
-        let size = vec2((45. + 10. * t).min(strip.width()), 4. * (1. + 0.15 * t));
+        let t = motion.press(ui, held);
+        let density = ui.pixels_per_point();
+        let pixels = |dp: f32| (dp * density).round() / density;
+        let size = vec2(
+            pixels(45. + 10. * t).min(strip.width()),
+            pixels(4.) * (1. + 0.15 * t),
+        );
         let color = self.handle.unwrap_or(p.on_surface_variant_summary);
         fill_squircle(
             ui.painter(),
@@ -621,13 +645,9 @@ impl<'a> BottomSheet<'a> {
         }
         ui.add_space(6.);
         let height = if self.start.is_some() || self.end.is_some() {
-            if self.motion == SheetMotion::Glass {
-                44.
-            } else {
-                40.
-            }
+            if overlay { 44. } else { 40. }
         } else {
-            22.
+            pixels(TextStyles::of(ui).title4.medium().line_height_for(ui))
         };
         let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
         let mut inset = 0.0_f32;
@@ -735,11 +755,12 @@ struct State {
     /// Last natural height, independent of IME and overscroll.
     natural_height: Option<f32>,
     measured: f32,
+    header: HeaderMotion,
     header_h: f32,
     back_from: f32,
     scroll_y: f32,
     body_offset: Option<f32>,
-    scroll_drag: Option<Id>,
+    scroll_area: Option<Id>,
     drag: Option<Drag>,
     dim_start: f32,
     dim: f32,
@@ -756,11 +777,12 @@ impl State {
             velocity: 0.,
             natural_height: None,
             measured: height,
+            header: HeaderMotion::default(),
             header_h: 24.,
             back_from: 0.,
             scroll_y: 0.,
             body_offset: None,
-            scroll_drag: None,
+            scroll_area: None,
             drag: None,
             dim_start: 0.,
             dim: 0.,
@@ -771,6 +793,10 @@ impl State {
     // A sheet opened over an existing keyboard has no unrestricted measurement yet.
     fn height(&self) -> f32 {
         self.natural_height.unwrap_or(self.measured)
+    }
+
+    fn scroll_drag(&self) -> Option<Id> {
+        self.scroll_area.map(|id| id.with("area"))
     }
 
     fn begin(&mut self, phase: Phase) {
@@ -802,7 +828,7 @@ impl State {
         self.phase.closing()
             || self.dim < 1.
             || (self.phase != Phase::Back
-                && self.drag.is_none()
+                && self.drag.is_none_or(|d| d.pending)
                 && (self.y != 0. || self.velocity != 0.))
     }
 
@@ -835,8 +861,8 @@ impl State {
         if let (Some(id), Some(start)) = (ctx.drag_started_id(), origin)
             && down
         {
-            let from_body = id == body || Some(id) == self.scroll_drag;
-            if id == handle || (from_body && allow && nested) {
+            let from_body = id == body || Some(id) == self.scroll_drag();
+            if id == handle || (from_body && nested && (allow || self.y > 0.)) {
                 self.drag = Some(Drag {
                     last: start.y,
                     body: from_body,
@@ -848,10 +874,38 @@ impl State {
         let Some(mut drag) = self.drag.take() else {
             return false;
         };
-        if drag.body && (!nested || !allow) {
-            return false;
+        if drag.body {
+            if !nested || (down && ctx.dragged_id().is_none()) {
+                return false;
+            }
+            if !allow {
+                // A locked panel can still be returning from a damped handle
+                // pull. Pre-scroll restores it, but post-scroll cannot pull it.
+                drag.can_pull = Some(false);
+            }
         }
         if let Some(pos) = position {
+            if drag.pending
+                && let Some(start) = origin
+            {
+                let movement = (pos - start).abs();
+                let slop = ctx.options(|o| o.input_options.max_click_dist);
+                if movement.x.max(movement.y) <= slop {
+                    // A drag-only ScrollArea can take the press immediately.
+                    // Wait for the axis before handing any delta to the sheet.
+                    self.body_offset = Some(self.scroll_y);
+                    if down {
+                        self.drag = Some(drag);
+                    }
+                    return false;
+                }
+                if movement.x > movement.y {
+                    // The pager handles this swipe after the sheet has laid
+                    // out the body. Do not apply the first vertical wobble.
+                    self.body_offset = Some(self.scroll_y);
+                    return false;
+                }
+            }
             let mut delta = pos.y - drag.last;
             drag.last = pos.y;
             if drag.body && delta != 0. {
@@ -874,6 +928,11 @@ impl State {
                 self.y = drag_offset(self.y, delta, allow);
                 if drag.body {
                     self.y = self.y.max(0.);
+                    if allow && self.y > ctx.screen_rect().height() {
+                        // Post-scroll beyond the window completes dismissal
+                        // even if the finger hasn't been released yet.
+                        return true;
+                    }
                 }
             }
         }
@@ -932,6 +991,9 @@ impl State {
         if !animate {
             self.y = target;
             self.velocity = 0.;
+            return;
+        }
+        if self.y == target && self.velocity == 0. {
             return;
         }
         let (damping, response) = match self.phase {

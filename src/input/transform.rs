@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 mod grapheme;
 pub(crate) use grapheme::Buffer;
+mod query;
+pub(crate) use query::{cancel_query_escape, edit_query, reset_query};
 
 pub(crate) type EditCheck<'a> = dyn Fn(&str, CCursorRange, &str, CCursorRange) -> bool + 'a;
 
@@ -60,6 +62,16 @@ fn selection(state: &TextEditState, text: &str) -> CCursorRange {
 /// Use a temporary native editor for preedit, so even a long composition
 /// cannot create a checkpoint containing partially typed phonetic input.
 pub(crate) fn preview(ui: &Ui, id: Id, text: &str, active: bool) -> Option<Preview> {
+    preview_with_mode(ui, id, text, active, false)
+}
+
+fn preview_with_mode(
+    ui: &Ui,
+    id: Id,
+    text: &str,
+    active: bool,
+    single_line: bool,
+) -> Option<Preview> {
     let key = id.with("marked-input");
     if !active || !ui.memory(|m| m.has_focus(id)) || !ui.input(|i| i.focused) {
         ui.data_mut(|d| d.remove::<Mark>(key));
@@ -68,6 +80,13 @@ pub(crate) fn preview(ui: &Ui, id: Id, text: &str, active: bool) -> Option<Previ
     let pending = ui.data_mut(|d| d.remove_temp::<Mark>(key));
     let mark = ui.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
+            Event::Ime(ImeEvent::Preedit(s)) if single_line && s.contains(['\r', '\n']) => {
+                Some(if matches!(s.as_str(), "\r" | "\n") {
+                    String::new()
+                } else {
+                    s.replace(['\r', '\n'], " ")
+                })
+            }
             Event::Ime(ImeEvent::Preedit(s)) => Some(s.clone()),
             Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled)
             | Event::PointerButton { pressed: true, .. }
@@ -88,11 +107,15 @@ pub(crate) fn preview(ui: &Ui, id: Id, text: &str, active: bool) -> Option<Previ
     }
     let state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     let range = selection(&state, text);
+    let pending = pending.filter(|p| {
+        p.base
+            .as_ref()
+            .is_none_or(|(s, r)| s == text && *r == range)
+    });
     let mut pending = if let Some(mark) = mark {
-        let pending = Mark {
-            base: None,
-            text: mark,
-        };
+        // Keep one copy of the original query through successive updates.
+        let mut pending = pending.unwrap_or_default();
+        pending.text = mark;
         // A commit can be followed by the next preedit in the same OS batch.
         // Apply the commit first, then anchor the new mark to its actual result.
         if ui.input(|i| {
@@ -103,17 +126,14 @@ pub(crate) fn preview(ui: &Ui, id: Id, text: &str, active: bool) -> Option<Previ
                 )
             })
         }) {
+            pending.base = None;
             ui.data_mut(|d| d.insert_temp(key, pending));
             ui.ctx().request_repaint();
             return None;
         }
         pending
     } else {
-        pending.filter(|p| {
-            p.base
-                .as_ref()
-                .is_none_or(|(s, r)| s == text && *r == range)
-        })?
+        pending?
     };
     pending.base.get_or_insert_with(|| (text.into(), range));
     let mut display = text.to_owned();
@@ -152,7 +172,7 @@ fn mutates(event: &Event) -> bool {
 // Egui applies the previous frame's horizontal scroll or alignment offset
 // before handling a pointer press. TextEditState keeps this value private.
 pub(crate) fn remember_offset(ui: &Ui, id: Id, x: f32) {
-    ui.data_mut(|d| d.insert_temp(id.with("editor-offset"), x));
+    ui.data_mut(|d| *d.get_temp_mut_or_default::<f32>(id.with("editor-offset")) = x);
 }
 
 fn editing_key(event: &Event) -> bool {
@@ -207,7 +227,13 @@ pub(crate) fn filter(
     if !focused {
         return None;
     }
-    let events = ui.input(|i| i.events.clone());
+    let events = if rules.pending {
+        // Nothing is dispatched to the temporary editor, so avoid copying
+        // the IME strings and allocating a second event list for it.
+        Vec::new()
+    } else {
+        ui.input(|i| i.events.clone())
+    };
     let ime = rules.pending
         || events.iter().any(|e| {
             matches!(

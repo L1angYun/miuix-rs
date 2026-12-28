@@ -9,6 +9,10 @@ use egui::{ClippedPrimitive, Rect, TextureId, epaint::Primitive};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use wgpu::{TextureFormat, TextureView, util::DeviceExt};
 
+#[path = "blur/foreground.rs"]
+mod foreground;
+use foreground::{Foreground, Recording};
+
 const BACKDROP: TextureId = TextureId::User(u64::MAX - 1);
 const TEXTURE: TextureId = TextureId::User(u64::MAX - 2);
 const PROGRESSIVE: TextureId = TextureId::User(u64::MAX - 3);
@@ -219,11 +223,65 @@ struct Layer {
     output: TextureView,
     mask: Option<TextureView>,
     id: TextureId,
-    passes: [(wgpu::BindGroup, wgpu::Buffer); 2],
+    passes: LayerFilters,
+}
+
+enum LayerFilters {
+    Screen(Box<[FilterPass; 2]>),
+    Foreground(Foreground),
+}
+
+struct FilterPass {
+    bind: wgpu::BindGroup,
+    buffer: wgpu::Buffer,
+    uploaded: Option<Params>,
+    #[cfg(test)]
+    uploads: usize,
+}
+
+impl FilterPass {
+    fn new(
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        sampler: &wgpu::Sampler,
+        source: &TextureView,
+        mask: Option<&TextureView>,
+        weights: Option<&wgpu::Buffer>,
+    ) -> Self {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Blur region parameters"),
+            size: size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = bind_pass(device, pipeline, sampler, source, &buffer, mask, weights);
+        Self {
+            bind,
+            buffer,
+            uploaded: None,
+            #[cfg(test)]
+            uploads: 0,
+        }
+    }
+
+    fn update(&mut self, queue: &wgpu::Queue, params: Params) {
+        // A moving scene does not change the kernel. Track each pass separately
+        // and invalidate with its buffer, including after layer slot reuse.
+        if self.uploaded != Some(params) {
+            queue.write_buffer(&self.buffer, 0, params.map(f32::to_ne_bytes).as_flattened());
+            self.uploaded = Some(params);
+            #[cfg(test)]
+            {
+                self.uploads += 1;
+            }
+        }
+    }
 }
 
 pub(super) struct Blur {
     pipeline: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    foreground_pipeline: Option<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     targets: Option<Targets>,
     // The benchmark can alternate between the original rectangular work
@@ -300,8 +358,17 @@ impl SharedGlass {
             &targets.source,
             &uniforms[0],
             None,
+            None,
         );
-        let vertical = bind_pass(device, pipeline, sampler, &intermediate, &uniforms[1], None);
+        let vertical = bind_pass(
+            device,
+            pipeline,
+            sampler,
+            &intermediate,
+            &uniforms[1],
+            None,
+            None,
+        );
         let id = renderer.register_native_texture(device, &glass, wgpu::FilterMode::Linear);
         Self {
             passes: [(horizontal, intermediate), (vertical, glass)],
@@ -332,20 +399,23 @@ impl SharedGlass {
 }
 
 impl Blur {
-    pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("blur.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Glass backdrop"),
+    fn pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        fragment: &str,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(fragment),
             layout: None,
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: shader,
                 entry_point: None,
                 buffers: &[],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: None,
+                module: shader,
+                entry_point: Some(fragment),
                 targets: &[Some(TextureFormat::Rgba8Unorm.into())],
                 compilation_options: Default::default(),
             }),
@@ -354,7 +424,12 @@ impl Blur {
             depth_stencil: None,
             multiview: None,
             cache: None,
-        });
+        })
+    }
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("blur.wgsl"));
+        let pipeline = Self::pipeline(device, &shader, "gaussian");
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -362,6 +437,8 @@ impl Blur {
         });
         Self {
             pipeline,
+            shader,
+            foreground_pipeline: None,
             sampler,
             targets: None,
             full_region: false,
@@ -438,6 +515,7 @@ impl Blur {
         separate_regions(jobs);
         let t = self.targets.as_mut().expect("prepared blur targets");
         let mut captures = Vec::new();
+        let mut needs_scratch = false;
         let mut glass = false;
         let mut count = 0;
         let mut page_end = None;
@@ -593,13 +671,18 @@ impl Blur {
             } else {
                 config
             };
-            let sigma = if let Some((_, radius)) = isolated {
+            let mut sigma = if let Some((_, radius)) = isolated {
                 radius * RADIUS_TO_SIGMA
             } else if popup || inline {
                 material.sigma()
             } else {
                 config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
             } * t.density;
+            // BlurEffect.kt omits the fixed Gaussian when variance <= 0.25.
+            // A progressive ramp has its own independent radius threshold.
+            if demo.is_some() && !progressive && sigma <= 0.5 {
+                sigma = 0.;
+            }
             let ramp = progressive.then(|| progressive_ramp(mesh, t.density, config));
             let reach = if progressive {
                 (2. * sigma - 1.).max(0.)
@@ -634,9 +717,7 @@ impl Blur {
             let extent = std::array::from_fn(|i| {
                 ((size[i] * t.size[i] as f32).round() as u32).clamp(1, t.size[i])
             });
-            let scratch = t
-                .scratch
-                .get_or_insert_with(|| blur_image(device, "Blur horizontal scratch", t.size));
+            needs_scratch |= mask_start.is_none();
             if t.layers
                 .get(count)
                 .is_some_and(|l| l.mask.is_some() != mask_start.is_some())
@@ -655,23 +736,16 @@ impl Blur {
                 });
                 let id =
                     renderer.register_native_texture(device, &output, wgpu::FilterMode::Linear);
-                let passes = [&t.source, &*scratch].map(|source| {
-                    let params = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("Blur region parameters"),
-                        size: size_of::<Params>() as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
+                let passes = if mask.is_some() {
+                    LayerFilters::Foreground(Foreground::new(device))
+                } else {
+                    let scratch = t.scratch.get_or_insert_with(|| {
+                        blur_image(device, "Blur horizontal scratch", t.size)
                     });
-                    let pass = bind_pass(
-                        device,
-                        &self.pipeline,
-                        &self.sampler,
-                        source,
-                        &params,
-                        mask.as_ref(),
-                    );
-                    (pass, params)
-                });
+                    LayerFilters::Screen(Box::new([&t.source, &*scratch].map(|source| {
+                        FilterPass::new(device, &self.pipeline, &self.sampler, source, None, None)
+                    })))
+                };
                 t.layers.push(Layer {
                     region,
                     size: extent,
@@ -756,10 +830,31 @@ impl Blur {
             } else if popup || inline {
                 params[24..].copy_from_slice(&material.tint(dialog));
             }
-            for (axis, (_, buffer)) in layer.passes.iter().enumerate() {
-                params[axis] = 1.0 / t.size[axis] as f32;
-                queue.write_buffer(buffer, 0, params.map(f32::to_ne_bytes).as_flattened());
-                params[axis] = 0.;
+            match &mut layer.passes {
+                LayerFilters::Screen(passes) => {
+                    for (axis, pass) in passes.iter_mut().enumerate() {
+                        params[axis] = 1.0 / t.size[axis] as f32;
+                        pass.update(queue, params);
+                        params[axis] = 0.;
+                    }
+                }
+                LayerFilters::Foreground(filter) => {
+                    let pipeline = self
+                        .foreground_pipeline
+                        .get_or_insert_with(|| Self::pipeline(device, &self.shader, "foreground"));
+                    filter.prepare(
+                        Recording {
+                            device,
+                            queue,
+                            pipeline,
+                            sampler: &self.sampler,
+                            source: &t.source,
+                            mask: layer.mask.as_ref().expect("foreground coverage"),
+                            screen: t.size,
+                        },
+                        params,
+                    );
+                }
             }
             for vertex in &mut mesh.vertices {
                 vertex.uv = ((vertex.uv - region.min) / region.size()).to_pos2();
@@ -784,7 +879,7 @@ impl Blur {
         for (_, id) in t.groups.drain(groups..) {
             renderer.free_texture(&id);
         }
-        if count == 0 {
+        if !needs_scratch {
             t.scratch = None;
         }
         if glass {
@@ -814,19 +909,34 @@ impl Blur {
         let t = self.targets.as_ref().expect("prepared glass targets");
         if let Some(filter) = capture.layer {
             let layer = &t.layers[filter.index];
-            let scratch = t.scratch.as_ref().expect("prepared blur scratch");
-            self.draw_pass(
-                encoder,
-                &layer.passes[0].0,
-                scratch,
-                [filter.horizontal_scissor(layer.region, t.size)],
-            );
-            self.draw_pass(
-                encoder,
-                &layer.passes[1].0,
-                &layer.output,
-                [[0, 0, layer.size[0], layer.size[1]]],
-            );
+            match &layer.passes {
+                LayerFilters::Screen(passes) => {
+                    let scratch = t.scratch.as_ref().expect("prepared blur scratch");
+                    Self::draw_pass(
+                        &self.pipeline,
+                        encoder,
+                        &passes[0].bind,
+                        scratch,
+                        [filter.horizontal_scissor(layer.region, t.size)],
+                    );
+                    Self::draw_pass(
+                        &self.pipeline,
+                        encoder,
+                        &passes[1].bind,
+                        &layer.output,
+                        [[0, 0, layer.size[0], layer.size[1]]],
+                    );
+                }
+                LayerFilters::Foreground(levels) => levels.draw(
+                    self.foreground_pipeline
+                        .as_ref()
+                        .expect("foreground pipeline"),
+                    encoder,
+                    layer,
+                    filter.ink,
+                    t.size,
+                ),
+            }
             return;
         }
         let shared = t.shared.as_ref().expect("prepared glass");
@@ -847,12 +957,18 @@ impl Blur {
             } else {
                 0
             };
-            self.draw_pass(encoder, bind, target, bands.scissors(padding));
+            Self::draw_pass(
+                &self.pipeline,
+                encoder,
+                bind,
+                target,
+                bands.scissors(padding),
+            );
         }
     }
 
     fn draw_pass(
-        &self,
+        pipeline: &wgpu::RenderPipeline,
         encoder: &mut wgpu::CommandEncoder,
         bind: &wgpu::BindGroup,
         target: &TextureView,
@@ -867,7 +983,7 @@ impl Blur {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bind, &[]);
         // Keep all bands in a single pass. A new render pass would clear the
         // previous bands, and a viewport change would rebase the screen UVs.
@@ -1095,28 +1211,38 @@ fn bind_pass(
     view: &TextureView,
     buffer: &wgpu::Buffer,
     mask: Option<&TextureView>,
+    weights: Option<&wgpu::Buffer>,
 ) -> wgpu::BindGroup {
+    let entries = [
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 2,
+            resource: buffer.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(mask.unwrap_or(view)),
+        },
+        wgpu::BindGroupEntry {
+            binding: 4,
+            resource: weights.unwrap_or(buffer).as_entire_binding(),
+        },
+    ];
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Blur pass"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(mask.unwrap_or(view)),
-            },
-        ],
+        entries: if weights.is_some() {
+            &entries
+        } else {
+            &entries[..4]
+        },
     })
 }
 

@@ -3,8 +3,8 @@
 // Adapted from CascadingListPopupLayout.kt and CascadingMorphContent.kt.
 
 use super::{
-    CascadingDropdownResponse, Items, MenuLayout, MenuPlacement, Row, focus_start, morph::Morph,
-    popup_activation, request_window, rows::*,
+    CascadingDropdownResponse, Items, MenuLayout, MenuPlacement, Row, focus_start, host::Host,
+    morph::Morph, popup_activation, request_window, rows::*,
 };
 use crate::{
     Colors,
@@ -39,6 +39,8 @@ struct State {
     back_on_child: Option<bool>,
     primary: Option<Panel>,
     child: Option<Panel>,
+    primary_scroll: Option<Id>,
+    child_scroll: Option<Id>,
     child_geometry: Option<(super::CascadingMenuLayout, bool, bool)>,
 }
 #[derive(Clone)]
@@ -88,8 +90,7 @@ impl Panel {
 
     fn paint(
         &self,
-        ctx: &Context,
-        layer: LayerId,
+        painter: &egui::Painter,
         progress: f32,
         alpha: f32,
         scale: f32,
@@ -105,7 +106,6 @@ impl Panel {
         if !rect.is_positive() {
             return;
         }
-        let painter = ctx.layer_painter(layer);
         let radii = self.radius.map(|v| v * transform.scaling);
         let path = NavSourceShape::Corners(radii).outline(rect, true);
         if path.len() < 3 {
@@ -123,7 +123,7 @@ impl Panel {
                 .as_shape(rect, px(16.)),
             );
         }
-        let filter = popup_filter(ctx);
+        let filter = popup_filter(painter.ctx());
         let mut painter = painter.with_clip_rect(rect);
         let start = painter.add(Shape::Noop);
         if filter.is_none() {
@@ -170,7 +170,7 @@ fn panel<R>(
     rtl: bool,
     active: bool,
     content: impl FnOnce(&mut Ui) -> R,
-) -> R {
+) -> (R, Id) {
     let mut panel = root.new_child(
         UiBuilder::new()
             .max_rect(rect)
@@ -202,7 +202,7 @@ fn panel<R>(
             content(ui)
         });
     paint_thumb(&panel, &scroll, Colors::of(&panel).on_surface, rtl);
-    scroll.inner
+    (scroll.inner, scroll.id)
 }
 
 fn start(ui: &Ui) -> ShapeIdx {
@@ -210,6 +210,14 @@ fn start(ui: &Ui) -> ShapeIdx {
 }
 
 impl State {
+    fn release_child(&mut self, ctx: &Context) {
+        self.child = None;
+        self.child_geometry = None;
+        if let Some(id) = self.child_scroll.take() {
+            ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+        }
+    }
+
     fn collapse(&mut self, ctx: &Context, id: Id) {
         if let Some(index) = self.open.take() {
             ctx.memory_mut(|m| m.request_focus(id.with(index)));
@@ -236,7 +244,7 @@ impl State {
             focus_start(ui.ctx(), id, rows);
             self.focus_pending = false;
         }
-        let selected = panel(
+        let (selected, scroll) = panel(
             ui,
             id,
             rect,
@@ -245,6 +253,7 @@ impl State {
             ui.is_enabled() && self.open.is_none(),
             |ui| draw_primary(ui, id, rows, self.open, arrow),
         );
+        self.primary_scroll = Some(scroll);
         self.primary = Some(Panel::capture(ui, begin, layout, rect, [16.; 4], fill));
 
         let sub = id.with("children");
@@ -255,6 +264,9 @@ impl State {
             if row.item.children.is_empty() {
                 activated = Some((index.0, index.1, None));
             } else {
+                if self.displayed != Some(index) {
+                    self.release_child(ui.ctx());
+                }
                 self.anchor = ui.ctx().read_response(id.with(index)).map(|r| r.rect);
                 self.open = Some(index);
                 self.displayed = Some(index);
@@ -291,7 +303,7 @@ impl State {
             self.child_geometry = Some((data, first, last));
             let frame = data.morph(t, first, last);
             let begin = start(ui);
-            let (header, picked) = panel(
+            let ((header, picked), scroll) = panel(
                 ui,
                 sub,
                 frame.content,
@@ -312,6 +324,7 @@ impl State {
                     (header, draw_children(ui, sub, &children))
                 },
             );
+            self.child_scroll = Some(scroll);
             let radius = [
                 frame.top_radius,
                 frame.top_radius,
@@ -344,19 +357,29 @@ pub(super) fn present(anchor: &Response) -> bool {
 pub(super) fn show(
     ui: &Ui,
     mut response: Response,
-    rows: &[Row<'_>],
+    items: Items<'_>,
     collapse: bool,
     max_height: f32,
-    window: bool,
+    host: Host,
     back: f32,
 ) -> CascadingDropdownResponse {
     let ctx = ui.ctx();
-    let id = Popup::default_response_id(&response);
+    let id = host.id;
     let layer = LayerId::new(Order::Foreground, id);
     let state_key = id.with("cascade");
-    let mut state = ctx
-        .data_mut(|d| d.remove_temp::<State>(state_key))
-        .unwrap_or_default();
+    let stored = ctx.data_mut(|d| d.remove_temp::<State>(state_key));
+    let was_open = host.is_open(ctx);
+    if stored.is_none() && !was_open && !response.clicked() {
+        return CascadingDropdownResponse {
+            response,
+            expanded: false,
+            activated: None,
+            submenu: None,
+        };
+    }
+    let mut state = stored.unwrap_or_default();
+    let rows: Vec<_> = items.rows(None).collect();
+    let rows = rows.as_slice();
     let rtl = super::menu_rtl(ui);
     let now = ctx.input(|i| i.time);
     let animate = ctx.style().animation_time > 0.;
@@ -368,27 +391,27 @@ pub(super) fn show(
         false
     };
     let morph_back = if child_back { back } else { 0. };
-    if !response.enabled() || rows.is_empty() {
-        Popup::close_id(ctx, id);
-    } else if response.clicked() {
-        Popup::toggle_id(ctx, id);
-        if Popup::is_id_open(ctx, id) {
-            state.focus_pending = true;
+    if !response.enabled()
+        || rows.is_empty()
+        || !host.bounds.is_positive()
+        || (was_open && response.clicked())
+    {
+        if was_open || state.motion.open {
+            host.close(ctx);
         }
-    } else if Popup::is_id_open(ctx, id) {
+    } else if response.clicked() {
+        Popup::open_id(ctx, id);
+        state.focus_pending = true;
+    } else if was_open {
         let has_child = state.open.is_some();
         let reverse = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
-        let dismiss = ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::Escape)
-                || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                || (has_child && i.consume_key(Modifiers::NONE, reverse))
-        });
-        let click = ctx.input(|i| {
-            i.pointer
-                .any_click()
-                .then(|| i.pointer.interact_pos())
-                .flatten()
-        });
+        let dismiss = host.takes_back(ctx)
+            && ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Escape)
+                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
+                    || (has_child && i.consume_key(Modifiers::NONE, reverse))
+            });
+        let click = host.tap(ctx);
         let top = if has_child {
             &state.child
         } else {
@@ -400,7 +423,7 @@ pub(super) fn show(
             if has_child {
                 state.collapse(ctx, id);
             } else {
-                Popup::close_id(ctx, id);
+                host.close(ctx);
             }
         } else if collapse {
             // Release the live hit targets on this pass, before registering
@@ -419,12 +442,14 @@ pub(super) fn show(
                 });
             }
             if activated.is_some() {
-                Popup::close_id(ctx, id);
+                host.close(ctx);
             }
         }
+    } else if state.motion.open {
+        host.close(ctx);
     }
 
-    let mut expanded = Popup::is_id_open(ctx, id);
+    let mut expanded = host.is_open(ctx);
     if state.displayed.is_some_and(|key| {
         !rows
             .iter()
@@ -432,7 +457,7 @@ pub(super) fn show(
     }) {
         state.displayed = None;
         state.open = None;
-        state.child = None;
+        state.release_child(ctx);
         state.morph = Morph::default();
     }
     if !expanded {
@@ -444,16 +469,17 @@ pub(super) fn show(
     if state.open.is_none() && state.morph.collapsed() {
         state.anchor = None;
         state.displayed = None;
-        state.child = None;
+        state.release_child(ctx);
     }
-    let screen = ctx.screen_rect();
+    let screen = host.bounds;
     if expanded {
-        Popup::open_id(ctx, id);
+        host.keep_open(ctx);
         let placement = MenuPlacement::from_response(&response)
+            .bounds(screen)
             .cascading(true)
             .max_height(max_height)
             .rtl(rtl)
-            .constrain_height_to_viewport(window);
+            .constrain_height_to_viewport(host.window);
         let before = state.open;
         let selected = Area::new(id)
             .order(Order::Foreground)
@@ -466,10 +492,11 @@ pub(super) fn show(
             .show(ctx, |ui| {
                 ui.set_min_size(screen.size());
                 ui.set_clip_rect(screen);
-                super::block_popup_background(ui, id);
+                super::block_popup_background(ui, id, screen);
                 state.layout(ui, &response, placement, rtl, rows)
             })
             .inner;
+        host.consume_scroll(ctx);
         if before != state.open {
             state
                 .morph
@@ -479,7 +506,7 @@ pub(super) fn show(
             activated = Some(choice);
             if collapse {
                 expanded = false;
-                Popup::close_id(ctx, id);
+                host.close(ctx);
             }
         }
     }
@@ -511,36 +538,34 @@ pub(super) fn show(
     state.motion.update(now, expanded, entering_back, animate);
     let submenu = state.open.filter(|_| expanded);
     if !state.motion.finished() {
-        if window {
+        if host.window {
             request_window(ctx);
         }
         let colors = Colors::of(ui);
         let (progress, alpha, dim) = state.motion.values();
         let (fraction, _) = state.morph.values();
-        ctx.layer_painter(layer)
-            .rect_filled(screen, 0., colors.window_dimming.gamma_multiply(dim));
+        let painter = ctx.layer_painter(layer).with_clip_rect(screen);
+        painter.rect_filled(screen, 0., colors.window_dimming.gamma_multiply(dim));
         if let Some(panel) = &state.primary {
             let mask = if submenu.is_some() {
                 colors.window_dimming.gamma_multiply(0.5 * fraction)
             } else {
                 Color32::TRANSPARENT
             };
-            panel.paint(
-                ctx,
-                layer,
-                progress,
-                alpha,
-                1. - 0.05 * fraction,
-                Some(mask),
-            );
+            panel.paint(&painter, progress, alpha, 1. - 0.05 * fraction, Some(mask));
         }
         if let Some(panel) = &state.child {
-            panel.paint(ctx, layer, progress, alpha, 1., None);
+            panel.paint(&painter, progress, alpha, 1., None);
         }
         if state.motion.moving() || state.morph.moving() {
             ctx.request_repaint();
         }
         ctx.data_mut(|d| d.insert_temp(state_key, state));
+    } else {
+        state.release_child(ctx);
+        if let Some(id) = state.primary_scroll {
+            ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+        }
     }
     if activated.is_some() {
         response.mark_changed();

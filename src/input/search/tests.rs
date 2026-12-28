@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{CentralPanel, Context, FullOutput, Pos2, RawInput, Shape};
+use egui::{CentralPanel, Context, Event, FullOutput, ImeEvent, Pos2, RawInput, Shape};
+
+mod ime;
 
 fn frame(
     ctx: &Context,

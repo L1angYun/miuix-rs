@@ -1,0 +1,140 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from Scaffold.kt and MiuixPopupUtils.kt (Apache-2.0).
+
+//! egui tracks just one open popup per viewport. Keep the newest one in
+//! that slot for back handling, while independent Scaffold hosts stay live.
+
+use egui::{Context, Id, LayerId, Order, Popup, Pos2, Rect, Vec2};
+
+type Locals = Vec<(Id, u64)>;
+
+fn registry(ctx: &Context) -> Id {
+    Id::new(("miuix.local.popups", ctx.viewport_id()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Host {
+    pub id: Id,
+    pub bounds: Rect,
+    pub window: bool,
+    local: bool,
+}
+
+impl Host {
+    pub fn new(ctx: &Context, id: Id, bounds: Rect, window: bool) -> Self {
+        Self {
+            id,
+            bounds,
+            window,
+            local: !window && bounds != ctx.screen_rect(),
+        }
+    }
+
+    pub fn is_open(self, ctx: &Context) -> bool {
+        if Popup::is_id_open(ctx, self.id) {
+            return true;
+        }
+        if !self.local || !Popup::is_any_open(ctx) {
+            return false;
+        }
+        let pass = ctx.cumulative_pass_nr();
+        let key = registry(ctx);
+        ctx.data(|d| {
+            d.get_temp::<Locals>(key).is_some_and(|stack| {
+                stack
+                    .iter()
+                    .any(|&(id, seen)| id == self.id && pass.wrapping_sub(seen) <= 1)
+            })
+        })
+    }
+
+    pub fn keep_open(self, ctx: &Context) {
+        let current = Popup::is_id_open(ctx, self.id);
+        if self.local {
+            let pass = ctx.cumulative_pass_nr();
+            let key = registry(ctx);
+            ctx.data_mut(|d| {
+                let stack = d.get_temp_mut_or_default::<Locals>(key);
+                stack.retain(|&(_, seen)| pass.wrapping_sub(seen) <= 1);
+                if current && stack.last().is_none_or(|&(id, _)| id != self.id) {
+                    stack.retain(|&(id, _)| id != self.id);
+                    stack.push((self.id, pass));
+                } else if let Some((_, seen)) = stack.iter_mut().find(|(id, _)| *id == self.id) {
+                    *seen = pass;
+                }
+            });
+        }
+        if current {
+            Popup::open_id(ctx, self.id);
+        }
+    }
+
+    pub fn close(self, ctx: &Context) {
+        let current = Popup::is_id_open(ctx, self.id);
+        let pass = ctx.cumulative_pass_nr();
+        let key = registry(ctx);
+        let previous = ctx.data_mut(|d| {
+            let mut stack = d.remove_temp::<Locals>(key)?;
+            stack.retain(|&(id, seen)| id != self.id && pass.wrapping_sub(seen) <= 1);
+            let &(previous, _) = stack.last()?;
+            d.insert_temp(key, stack);
+            Some(previous)
+        });
+        if current {
+            Popup::close_id(ctx, self.id);
+            if let Some(previous) = previous {
+                Popup::open_id(ctx, previous);
+            }
+        }
+    }
+
+    pub fn takes_back(self, ctx: &Context) -> bool {
+        Popup::is_id_open(ctx, self.id)
+            && ctx.memory(|m| m.allows_interaction(LayerId::new(Order::Foreground, self.id)))
+    }
+
+    // Use the layer that actually received the tap, even if the upper
+    // popup was just dismissed earlier in this same pass.
+    pub fn tap(self, ctx: &Context) -> Option<Pos2> {
+        let pos = ctx.input(|i| {
+            i.pointer
+                .any_click()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        })?;
+        if !self.bounds.contains(pos) {
+            return None;
+        }
+        let target = ctx
+            .interaction_snapshot(|i| i.clicked)
+            .and_then(|id| ctx.read_response(id));
+        let owns = match target {
+            Some(hit) => hit.layer_id == LayerId::new(Order::Foreground, self.id),
+            None => self.takes_back(ctx),
+        };
+        owns.then_some(pos)
+    }
+
+    // Let the menu scroll first, then consume the remainder over its host.
+    // An adjacent Scaffold must still be able to scroll its own content.
+    pub fn consume_scroll(self, ctx: &Context) {
+        let Some(pos) = ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .filter(|_| i.smooth_scroll_delta != Vec2::ZERO)
+        }) else {
+            return;
+        };
+        if self.bounds.contains(pos)
+            && !ctx
+                .layer_id_at(pos)
+                .is_some_and(|layer| layer.order >= Order::Foreground && layer.id != self.id)
+        {
+            ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

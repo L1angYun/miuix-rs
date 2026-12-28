@@ -172,6 +172,38 @@ impl Scene {
 }
 
 #[test]
+fn a_stable_difference_between_measured_and_actual_height_does_not_poll() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    let mut actual = 0.;
+    let estimate = vec2(200., 100.);
+    for _ in 0..8 {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.button("Open");
+                    let list = ListPopup::new(&anchor)
+                        .open(&mut open)
+                        .measured_size(estimate)
+                        .show(|ui| {
+                            ui.allocate_space(vec2(ui.available_width(), 56.));
+                        })
+                        .unwrap();
+                    actual = list.response.rect.height();
+                });
+            },
+        );
+    }
+    assert!(open && actual < estimate.y);
+    assert!(!ctx.has_requested_repaint(), "{:?}", ctx.repaint_causes());
+}
+
+#[test]
 fn a_single_pass_releases_the_entire_dismissed_layer() {
     for animate in [false, true] {
         let mut s = Scene::opened(160.);

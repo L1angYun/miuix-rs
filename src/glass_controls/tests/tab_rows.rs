@@ -17,6 +17,8 @@ struct Tabs {
     selected: usize,
     rtl: bool,
     animate: bool,
+    enabled: bool,
+    clip: Option<Rect>,
     dynamic: Option<bool>,
     slop: Option<f32>,
     changed: bool,
@@ -33,6 +35,8 @@ impl Tabs {
             width: 360.,
             selected: 0,
             animate: false,
+            enabled: true,
+            clip: None,
             dynamic: None,
             slop: None,
             changed: false,
@@ -51,6 +55,12 @@ impl Tabs {
             }
             let align = if self.rtl { Align::Max } else { Align::Min };
             ui.with_layout(Layout::top_down(align), |ui| {
+                if !self.enabled {
+                    ui.disable();
+                }
+                if let Some(clip) = self.clip {
+                    ui.shrink_clip_rect(clip);
+                }
                 let mut tabs = GlassTabRow::new(&mut self.selected, &["One", "Two", "Three"])
                     .on_select(|index| self.selections.push(index))
                     .scrollable(matches!(self.mode, Mode::Scroll))
@@ -207,6 +217,38 @@ fn plain_pills_only_select_clicks_and_scroll_drags_do_not_select() {
     let released = scroll.up(start);
     assert_eq!((scroll.selected, scroll.changed), (0, false));
     assert!(text(&released, "Two").visual_bounding_rect().center().x < down.x - 20.);
+}
+
+#[test]
+fn disabling_during_a_press_discards_that_activation_only() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let mut tabs = Tabs::new(mode, false);
+        let pos = text_slot(&tabs.run(vec![]), "Two").center();
+        tabs.down(pos);
+        tabs.enabled = false;
+        tabs.run(vec![]);
+        tabs.enabled = true;
+        tabs.up(pos);
+        assert_eq!(tabs.selected, 0, "{mode:?}");
+        assert!(!tabs.clicked && !tabs.changed && tabs.selections.is_empty());
+        tabs.down(pos);
+        tabs.up(pos);
+        assert_eq!(tabs.selected, 1, "{mode:?}");
+        assert_eq!(tabs.selections, [1]);
+    }
+}
+
+#[test]
+fn releasing_on_a_pill_hidden_by_its_parent_does_not_click_it() {
+    for mode in [Mode::Pills, Mode::Scroll] {
+        let mut tabs = Tabs::new(mode, false);
+        let pos = text_slot(&tabs.run(vec![]), "Two").center();
+        tabs.down(pos);
+        tabs.clip = Some(Rect::from_min_max(Pos2::ZERO, pos2(pos.x - 1., 60.)));
+        tabs.up(pos);
+        assert_eq!(tabs.selected, 0, "{mode:?}");
+        assert!(!tabs.clicked && !tabs.changed && tabs.selections.is_empty());
+    }
 }
 
 #[test]
@@ -405,6 +447,70 @@ fn content_uses_the_navigation_tween_and_restarts_from_the_displayed_tint() {
     tabs.run(vec![]);
     tabs.animate = false;
     assert_eq!(ink(&tabs.run(vec![])), colors.on_surface_variant_summary);
+}
+
+#[test]
+fn interrupting_a_segmented_press_restarts_a_full_navigation_tween() {
+    let mut tabs = Tabs::new(Mode::Segmented, false);
+    tabs.animate = true;
+    tabs.dynamic = Some(false);
+    let initial = tabs.run(vec![]);
+    let pos = text_slot(&initial, "Two").center();
+    let ink = text(&initial, "Two").fallback_color;
+    let pressed = tabs.down(pos);
+    assert_eq!(text(&pressed, "Two").fallback_color, ink);
+    let start = tabs.ctx.input(|i| i.time);
+    for _ in 0..3 {
+        tabs.run(vec![]);
+    }
+    let released = tabs.up(pos);
+    let end = tabs.ctx.input(|i| i.time);
+    let amount = crate::glass::nav_content(((end - start) / 0.15) as f32);
+    let faded = |a: f32| ink.gamma_multiply(1. - a * 0.4);
+    assert_eq!(text(&released, "Two").fallback_color, faded(amount));
+    for _ in 0..4 {
+        let out = tabs.run(vec![]);
+        let t = tabs.ctx.input(|i| (i.time - end) / 0.15);
+        let current = egui::lerp(amount..=0., crate::glass::nav_content(t as f32));
+        assert_eq!(text(&out, "Two").fallback_color, faded(current));
+    }
+}
+
+#[test]
+fn returning_after_unmount_starts_with_the_current_color() {
+    let mut tabs = Tabs::new(Mode::Pills, false);
+    let colors = crate::Colors::fixed(false);
+    colors.apply(&tabs.ctx);
+    tabs.animate = true;
+    tabs.run(vec![]);
+    tabs.selected = 1;
+    tabs.run(vec![]);
+    frame(&tabs.ctx, vec![], |_| {});
+    let out = tabs.run(vec![]);
+    assert_eq!(text(&out, "Two").fallback_color, colors.on_primary);
+    assert_eq!(
+        text(&out, "One").fallback_color,
+        colors.on_surface_variant_summary
+    );
+}
+
+#[test]
+fn settled_rows_stop_requesting_repaints() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let mut tabs = Tabs::new(mode, false);
+        tabs.animate = true;
+        tabs.run(vec![]);
+        tabs.selected = 2;
+        tabs.run(vec![]);
+        assert!(tabs.ctx.has_requested_repaint(), "{mode:?}");
+        for _ in 0..150 {
+            tabs.run(vec![]);
+            if !tabs.ctx.has_requested_repaint() {
+                break;
+            }
+        }
+        assert!(!tabs.ctx.has_requested_repaint(), "{mode:?}");
+    }
 }
 
 #[test]

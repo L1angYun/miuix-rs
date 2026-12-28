@@ -280,6 +280,41 @@ fn centered_inset(outer: f32, inner: f32, native_scale: Option<f32>) -> f32 {
     }
 }
 
+fn native_row_top(row: Rect, height: f32, primary: bool, scale: f32) -> f32 {
+    // The primary Layout uses integer division, while the secondary
+    // Row uses Alignment.CenterVertically. They differ for odd margins.
+    let spare = (row.height() * scale).round() - (height * scale).round();
+    let top = if primary {
+        (spare * 0.5).floor()
+    } else {
+        (spare * 0.5).round()
+    };
+    row.top() + top / scale
+}
+
+fn native_icon_bounds(
+    row: Rect,
+    collapsed_lead: f32,
+    t: f32,
+    primary: bool,
+    rtl: bool,
+    scale: f32,
+) -> Rect {
+    let padding = (CONTENT_PADDING * scale).round();
+    let mut start = padding;
+    if primary {
+        // Compose places an inner row relative to the animated slot.
+        // Its (often negative) offset rounds halfway toward positive infinity.
+        let column = ((LABEL_START - CONTENT_PADDING) * scale).round();
+        let source = (collapsed_lead * scale).round() - padding - column;
+        start += (source * (1. - t) + 0.5).floor();
+    }
+    let size = (28. * scale).round() / scale;
+    let top = native_row_top(row, size, primary, scale);
+    let left = relative_x(row, start / scale + if rtl { size } else { 0. }, rtl);
+    Rect::from_min_size(pos2(left, top), Vec2::splat(size))
+}
+
 // Secondary destinations retain their full icon column even while only part
 // of the row is visible. Primary labels start in the *original* slot, not
 // in the rectangle that is already halfway to the expanded width.
@@ -318,6 +353,7 @@ fn divider_bounds(
     scroll: f32,
     t: f32,
     rtl: bool,
+    snap: impl Fn(f32) -> f32,
 ) -> Rect {
     let primary = slots.len() - 1;
     let start = slots[primary - 1];
@@ -333,7 +369,7 @@ fn divider_bounds(
     );
     relative_rect(
         panel,
-        Rect::from_min_size(pos2(x, y), vec2(width, 0.5)),
+        Rect::from_min_size(pos2(snap(x), snap(y)), vec2(snap(width), 0.5)),
         rtl,
     )
 }
@@ -536,6 +572,9 @@ impl Widget for GlassNavigationRail<'_> {
         let label_widths: Vec<_> = self.labels[..self.primary]
             .iter()
             .map(|label| {
+                if label.is_empty() {
+                    return 0.;
+                }
                 if native {
                     if let Some(width) = style.single_line_width(ui, label) {
                         return width;
@@ -562,15 +601,19 @@ impl Widget for GlassNavigationRail<'_> {
         // widths, while the capsule itself uses the total intrinsic width.
         let (collapsed_w, slots) = collapsed_slots(&widths, viewport.width(), self.toggle, snap);
         let mut selected = (*self.selected < count).then_some(*self.selected);
-        let mut state = ui.data(|d| d.get_temp::<State>(id)).unwrap_or_else(|| {
-            State::new(
-                self.expanded.as_deref().copied().unwrap_or(true),
-                selected,
-                count,
-                self.primary,
-                &slots,
-            )
-        });
+        // Move the row springs and badge buffers out for the duration of
+        // the frame instead of cloning each allocation on every repaint.
+        let mut state = ui
+            .data_mut(|d| d.get_temp_mut_or_default::<Option<State>>(id).take())
+            .unwrap_or_else(|| {
+                State::new(
+                    self.expanded.as_deref().copied().unwrap_or(true),
+                    selected,
+                    count,
+                    self.primary,
+                    &slots,
+                )
+            });
         if let Some(expanded) = self.expanded.as_deref() {
             state.expanded = *expanded;
         }
@@ -590,7 +633,7 @@ impl Widget for GlassNavigationRail<'_> {
         let expanded = state.expanded;
         let frame = ui.ctx().cumulative_frame_nr();
         let fresh = state.frame != frame;
-        let dt = if fresh { ui.input(|i| i.stable_dt) } else { 0. };
+        let (dt, now) = ui.input(|i| (if fresh { i.stable_dt } else { 0. }, i.time));
         let spring_dt = if animate { dt } else { f32::INFINITY };
         let target = f32::from(expanded);
         let expanding = expanded && !state.flight.expanded;
@@ -728,15 +771,24 @@ impl Widget for GlassNavigationRail<'_> {
         let mut rows = Vec::with_capacity(count);
         let mut hits = Vec::with_capacity(count);
         let drag_rows = !expanded || max_scroll == 0.;
-        let (cancel, press, down) = ui.input(|i| {
+        let (cancel, escape, press, down) = ui.input(|i| {
             (
-                i.key_pressed(Key::Escape)
-                    || !i.focused
+                !i.focused
                     || (i.pointer.primary_down() && !i.pointer.has_pointer())
                     || i.events
                         .iter()
                         .any(|e| matches!(e, egui::Event::WindowFocused(false))),
-                i.pointer.primary_pressed(),
+                i.key_pressed(Key::Escape),
+                i.pointer.primary_pressed()
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::Touch {
+                                phase: egui::TouchPhase::Start,
+                                ..
+                            }
+                        )
+                    }),
                 i.pointer.primary_down(),
             )
         });
@@ -756,15 +808,18 @@ impl Widget for GlassNavigationRail<'_> {
         if press {
             state.cancelled = false;
         }
-        if cancel && (state.drag.is_some() || down) {
+        // When a new press shares the frame with Escape, navigation_events
+        // handles the cancellation in order, before or after the new down.
+        if (cancel || (escape && !press)) && (state.drag.is_some() || down) {
             state.cancelled = true;
         }
         // Move focus and reveal it before making any hit or paint rectangles.
-        if cancel || focus != state.key.map(|(owner, _)| owner) {
+        if cancel || escape || focus != state.key.map(|(owner, _)| owner) {
             state.key = None;
         }
         if let Some(from) = focus
             && !cancel
+            && !escape
             && fresh
         {
             let (prev, next) = if expanded {
@@ -840,7 +895,7 @@ impl Widget for GlassNavigationRail<'_> {
             let mut hit = ui
                 .interact(row, id.with(i), sense)
                 .on_hover_cursor(CursorIcon::PointingHand);
-            if hit.enabled() && !cancel {
+            if hit.enabled() && !cancel && !escape {
                 let mut activated = false;
                 if hit.has_focus() {
                     ui.memory_mut(|m| {
@@ -918,9 +973,8 @@ impl Widget for GlassNavigationRail<'_> {
             .filter(|&i| i < self.primary)
             .unwrap_or(state.last_primary);
         let aim = horizontal_drag.map_or([slots[tab], slots[tab + 1]], |d| d.edges);
-        for (i, edge) in state.indicator.iter_mut().enumerate() {
-            moving |= edge.step(aim[i], i == 1, horizontal_drag, spring_dt);
-        }
+        let fraction = active.map_or(1., |i| state.row_fraction(i, self.primary));
+        moving |= state.step_indicator(aim, horizontal_drag, fraction < 1., spring_dt, now);
         let painter = ui.painter_at(body);
         if let Some(active) = active {
             let held = horizontal_drag.is_some();
@@ -940,7 +994,6 @@ impl Widget for GlassNavigationRail<'_> {
                 damping,
                 spring_dt,
             );
-            let fraction = state.row_fraction(active, self.primary);
             let start = state.indicator[0]
                 .value()
                 .clamp(slots[0], slots[self.primary]);
@@ -986,14 +1039,20 @@ impl Widget for GlassNavigationRail<'_> {
 
         if self.primary < count {
             let t = state.rows[self.primary].value.clamp(0., 1.);
-            let divider = divider_bounds(panel, &slots, item_width, state.offset, t, rtl);
+            let divider = divider_bounds(panel, &slots, item_width, state.offset, t, rtl, snap);
             let alpha = secondary_alpha(t);
-            if alpha > 0. && divider.is_positive() {
-                painter.hline(
-                    divider.x_range(),
-                    divider.center().y,
-                    Stroke::new(0.5_f32, p.divider.gamma_multiply(alpha)),
-                );
+            if alpha > 0. && divider.is_positive() && divider.intersects(painter.clip_rect()) {
+                let stroke = Stroke::new(0.5_f32, p.divider.gamma_multiply(alpha));
+                if native {
+                    // Compose rounds the canvas origin, then strokes at half
+                    // thickness. A LineSegment would snap the center again.
+                    painter.add(Shape::line(
+                        vec![divider.left_center(), divider.right_center()],
+                        stroke,
+                    ));
+                } else {
+                    painter.hline(divider.x_range(), divider.center().y, stroke);
+                }
             }
         }
         for (i, (row, hit)) in rows.into_iter().zip(hits).enumerate() {
@@ -1004,7 +1063,7 @@ impl Widget for GlassNavigationRail<'_> {
             let t = state.row_fraction(i, self.primary);
             let primary = i < self.primary;
             let visibility = if primary { 1. } else { secondary_alpha(t) };
-            if visibility == 0. || !row.intersects(body) || !row.is_positive() {
+            if visibility == 0. || !row.intersects(painter.clip_rect()) || !row.is_positive() {
                 continue;
             }
             if let Some(mut hit) = hit {
@@ -1049,6 +1108,14 @@ impl Widget for GlassNavigationRail<'_> {
                 }
                 response |= hit;
             }
+            let icon = self
+                .icons
+                .get(i)
+                .filter(|_| !primary || state.flight.icons > 0.);
+            let badge_visibility = badge_alpha.get(i).copied().unwrap_or(0.);
+            if self.labels[i].is_empty() && icon.is_none() && badge_visibility == 0. {
+                continue;
+            }
             let tween = |name, enabled| {
                 ui.ctx().animate_bool_with_time_and_easing(
                     id.with((name, i)),
@@ -1065,7 +1132,6 @@ impl Widget for GlassNavigationRail<'_> {
             let press = tween("row-press", horizontal_drag.is_some_and(|g| g.index == i));
             let opacity = visibility * (1. - 0.4 * press);
             let color = tint.gamma_multiply(opacity);
-            let badge_visibility = badge_alpha.get(i).copied().unwrap_or(0.);
             let badge = (badge_visibility > 0.).then(|| {
                 state.badge_text[i]
                     .as_deref()
@@ -1084,44 +1150,40 @@ impl Widget for GlassNavigationRail<'_> {
             );
             let row_bg = painter.add(Shape::Noop);
             let row_painter = painter.with_clip_rect(row);
-            let mut job = if native {
-                let mut job = style.layout_job(ui, self.labels[i], color, text_w);
-                job.round_output_to_gui = false;
-                job.break_on_newline = false;
-                job
-            } else {
-                egui::text::LayoutJob::simple_singleline(self.labels[i].into(), font.clone(), color)
-            };
-            job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
-            let text = row_painter.layout_job(job);
+            let text = (!self.labels[i].is_empty()).then(|| {
+                let mut job = if native {
+                    let mut job = style.layout_job(ui, self.labels[i], color, text_w);
+                    job.round_output_to_gui = false;
+                    job.break_on_newline = false;
+                    job
+                } else {
+                    egui::text::LayoutJob::simple_singleline(
+                        self.labels[i].into(),
+                        font.clone(),
+                        color,
+                    )
+                };
+                job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
+                row_painter.layout_job(job)
+            });
             let (mut at, icon_center, bounds) = row_content(
                 row,
                 collapsed_lead,
                 t,
-                text.size(),
+                text.as_ref().map_or(Vec2::ZERO, |galley| galley.size()),
                 badge_size,
                 badge_visibility,
                 rtl,
             );
-            if native {
-                // Primary items use integer division in Layout. The
-                // secondary Row uses Alignment.CenterVertically instead.
-                let spare =
-                    (row.height() * scale).round() - (style.line_height_for(ui) * scale).round();
-                let top = if primary {
-                    (spare * 0.5).floor()
+            if let Some(icon) = icon {
+                let icon_rect = if native {
+                    native_icon_bounds(row, collapsed_lead, t, primary, rtl, scale)
                 } else {
-                    (spare * 0.5).round()
+                    Rect::from_center_size(icon_center, Vec2::splat(28.))
                 };
-                at.y = row.top() + top / scale;
-                at += style.galley_offset(ui, &text);
-            }
-            if let Some(icon) = self.icons.get(i)
-                && (!primary || state.flight.icons > 0.)
-            {
                 icon.paint(
                     &row_painter,
-                    Rect::from_center_size(icon_center, Vec2::splat(28.)),
+                    icon_rect,
                     if primary {
                         color.gamma_multiply(state.flight.icons)
                     } else {
@@ -1129,7 +1191,13 @@ impl Widget for GlassNavigationRail<'_> {
                     },
                 );
             }
-            row_painter.galley(at, text, color);
+            if let Some(text) = text {
+                if native {
+                    at.y = native_row_top(row, style.line_height_for(ui), primary, scale);
+                    at += style.galley_offset(ui, &text);
+                }
+                row_painter.galley(at, text, color);
+            }
             if let Some(badge) = badge {
                 let original_alpha = ui.opacity();
                 let clip = ui.clip_rect();
@@ -1229,7 +1297,7 @@ impl Widget for GlassNavigationRail<'_> {
             ui.ctx().request_repaint();
         }
         state.frame = frame;
-        ui.data_mut(|d| d.insert_temp(id, state));
+        ui.data_mut(|d| *d.get_temp_mut_or_default::<Option<State>>(id) = Some(state));
         response.with_new_rect(reserved)
     }
 }
@@ -1263,6 +1331,7 @@ struct State {
     flight: Flight,
     toggle: Spring,
     indicator: [Edge; 2],
+    hidden_indicator_time: Option<f64>,
     scale: Spring,
     fill: Spring,
     offset: f32,
@@ -1297,6 +1366,7 @@ impl State {
             flight: Flight::at(expanded),
             toggle: fraction,
             indicator: [Edge::at(slots[main]), Edge::at(slots[main + 1])],
+            hidden_indicator_time: None,
             scale: Spring::at(1.),
             fill: Spring::at(0.),
             offset: 0.,
@@ -1327,6 +1397,7 @@ impl State {
             }
             let tab = self.last_primary;
             self.indicator = [Edge::at(slots[tab]), Edge::at(slots[tab + 1])];
+            self.hidden_indicator_time = None;
         }
         true
     }
@@ -1336,6 +1407,34 @@ impl State {
         self.rows[index + usize::from(index >= primary)]
             .value
             .clamp(0., 1.)
+    }
+
+    fn step_indicator(
+        &mut self,
+        aim: [f32; 2],
+        drag: Option<Gesture>,
+        visible: bool,
+        dt: f32,
+        now: f64,
+    ) -> bool {
+        // The expanded indicator uses the row bounds exclusively. Don't
+        // wake an idle window for its hidden capsule springs. On the next
+        // frame, integrate the idle interval before applying any new target.
+        let idle = self
+            .hidden_indicator_time
+            .take()
+            .map_or(0., |last| (now - last) as f32 - dt);
+        let mut moving = false;
+        for (i, edge) in self.indicator.iter_mut().enumerate() {
+            if idle > 0. {
+                edge.advance(idle);
+            }
+            moving |= edge.step(aim[i], i == 1, drag, dt);
+        }
+        if moving && !visible {
+            self.hidden_indicator_time = Some(now);
+        }
+        moving && visible
     }
 
     fn reveal(&mut self, index: usize, primary: usize, panel_h: f32, max: f32) {

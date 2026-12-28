@@ -27,6 +27,193 @@ fn frame(ctx: &Context, density: f32, mut run: impl FnMut(&mut Ui, Rect)) {
 }
 
 #[test]
+fn invalid_captures_drop_the_previous_recording_but_still_run_content() {
+    let source = LayerBackdrop::new(Id::new("invalid")).background(Color32::RED);
+    frame(&Context::default(), 1., |ui, rect| {
+        let effects = BackdropEffects::new();
+        let sampled = |ui: &Ui| source.sample(ui, rect, &effects, |_| Some(()));
+        let mut nan = rect;
+        nan.min.x = f32::NAN;
+        for invalid in [nan, Rect::NOTHING, rect.translate(vec2(rect.width(), 0.))] {
+            source.record(ui, rect, |_| {});
+            assert!(sampled(ui).is_some());
+            let underlay = std::iter::once_with(|| -> Shape { panic!("invisible underlay") });
+            assert_eq!(
+                source.record_with_underlay(ui, invalid, underlay, |_| 42),
+                42
+            );
+            assert!(sampled(ui).is_none());
+        }
+        source.record(ui, rect, |_| {});
+        ui.set_opacity(0.);
+        assert!(sampled(ui).is_none());
+        source.record(ui, rect, |_| {});
+        ui.set_opacity(1.);
+        assert!(sampled(ui).is_none());
+    });
+}
+
+#[test]
+fn repeated_recording_guards_lazy_underlays_and_releases_resources_at_pass_end() {
+    let source = LayerBackdrop::new(Id::new("reuse"));
+    let effects = BackdropEffects::new();
+    let resource = Arc::new(());
+    let ctx = Context::default();
+    for _ in 0..2 {
+        frame(&ctx, 1., |ui, rect| {
+            let probe = ui.new_child(UiBuilder::new());
+            source.record(ui, rect, |ui| {
+                ui.painter().rect_filled(rect, 0, Color32::RED);
+            });
+            let underlay = std::iter::once_with(|| {
+                // The previous recording must be inaccessible even while
+                // constructing the new sampled-only background.
+                assert!(
+                    source
+                        .sample(&probe, rect, &effects, |_| Some(()))
+                        .is_none()
+                );
+                Shape::rect_filled(rect, 0, Color32::BLUE)
+            });
+            source.record_with_underlay(ui, rect, underlay, |_| {});
+            let image = source.sample(ui, rect, &effects, |s| s.image()).unwrap();
+            assert_eq!(image[(24, 24)], Color32::BLUE);
+            let marker = Shape::Callback(egui::PaintCallback {
+                rect,
+                callback: resource.clone(),
+            });
+            source.record_with_underlay(ui, rect, [marker], |_| {});
+            assert_eq!(Arc::strong_count(&resource), 2);
+            assert_eq!(
+                source.sample(ui, rect, &effects, |s| Some(s.shapes.len())),
+                Some(1)
+            );
+        });
+        // The owner is still alive and there may never be another frame.
+        assert_eq!(Arc::strong_count(&resource), 1);
+    }
+}
+
+#[test]
+fn only_the_common_visible_region_of_both_transformed_layers_can_sample() {
+    let source = LayerBackdrop::new(Id::new("scaled"));
+    let effects = BackdropEffects::new();
+    let ctx = Context::default();
+    frame(&ctx, 1., |ui, rect| {
+        let a = LayerId::new(egui::Order::Middle, Id::new("source"));
+        let b = LayerId::new(egui::Order::Foreground, Id::new("consumer"));
+        let mut producer = ui.new_child(UiBuilder::new().layer_id(a));
+        let mut consumer = ui.new_child(UiBuilder::new().layer_id(b));
+        let src = TSTransform::new(vec2(5., -6.), 1.5);
+        let dst = TSTransform::new(vec2(-30., -40.), 2.);
+        ctx.set_transform_layer(a, src);
+        ctx.set_transform_layer(b, dst);
+        let shape = rect.shrink(20.).translate(vec2(-14., -14.));
+        source.record(&mut producer, shape, |ui| {
+            ui.painter().rect_filled(shape, 0, Color32::BLUE);
+        });
+        let image = source
+            .sample(&consumer, rect, &effects, |sample| {
+                assert_eq!(sample.to_consumer, dst.inverse() * src);
+                assert_eq!(sample.source_rect.center(), pos2(32.5, 39.5));
+                sample.image()
+            })
+            .unwrap();
+        assert_eq!(image[(22, 19)], Color32::BLUE);
+        // Both intersect the panel but the clip excludes the whole source.
+        consumer.set_clip_rect(Rect::from_min_size(rect.min, Vec2::splat(10.)));
+        assert!(
+            source
+                .sample(&consumer, rect, &effects, |_| Some(()))
+                .is_none()
+        );
+        consumer.set_clip_rect(rect);
+        ctx.set_transform_layer(a, TSTransform::from_translation(vec2(100., 0.)));
+        ctx.set_transform_layer(b, TSTransform::from_translation(vec2(100., 0.)));
+        assert!(
+            source
+                .sample(&consumer, rect, &effects, |_| Some(()))
+                .is_none()
+        );
+    });
+}
+
+#[test]
+fn invalid_parameters_never_reach_a_shader_or_poison_the_next_tint() {
+    let area = Rect::from_min_size(Pos2::ZERO, vec2(32., 32.));
+    let invalid = ProgressiveBlur {
+        angle: f32::NAN,
+        ..ProgressiveBlur::TOP
+    };
+    assert_eq!(invalid.strength(area, area.center()), 0.);
+    assert_eq!(
+        ProgressiveBlur::TOP.strength(Rect::NOTHING, area.center()),
+        0.
+    );
+    let chain = BackdropEffects::new()
+        .progressive_blur(Vec2::splat(3.), invalid)
+        .color_controls(0., f32::INFINITY, 1.)
+        .noise_dither(f32::NAN)
+        .blur(vec2(f32::NAN, -1.));
+    assert!(chain.passes().is_empty());
+    assert_eq!(chain.noise_coefficient(), 0.);
+
+    let gradient = ProgressiveBlur {
+        start_fraction: f32::MAX,
+        end_fraction: -f32::MAX,
+        curve: 1.,
+        ..ProgressiveBlur::LEFT
+    };
+    assert_eq!(gradient.strength(area, area.center()), 0.5);
+    let mut image = ColorImage::filled([4, 4], Color32::BLACK);
+    chain
+        .progressive_blur(Vec2::ZERO, gradient)
+        .tint(Color32::RED)
+        .apply(&mut image, 1.);
+    assert!(image.pixels.iter().all(|p| p.r() == 128));
+    let steep = BackdropEffects::new().progressive_blur(
+        Vec2::ZERO,
+        ProgressiveBlur {
+            curve: 21.,
+            ..ProgressiveBlur::TOP
+        },
+    );
+    let BackdropEffect::Blur {
+        gradient: Some(gradient),
+        ..
+    } = steep.passes()[0]
+    else {
+        panic!("missing gradient")
+    };
+    assert_eq!(gradient.curve, 20.);
+}
+
+#[test]
+fn padding_tracks_active_filter_axes_and_box_prefilter() {
+    let pad = |x, y| BackdropEffects::new().blur(vec2(x, y)).padding(1.);
+    assert_eq!(pad(1., 0.), Vec2::ZERO);
+    assert_eq!(pad(40., 0.).y, 0.);
+    let prefiltered = pad(40., 2.);
+    assert!(prefiltered.x > 0.);
+    assert_eq!(prefiltered.y, prefiltered.x);
+    let gradient = BackdropEffects::new().progressive_blur(vec2(1., 10.), ProgressiveBlur::TOP);
+    assert_eq!(gradient.padding(1.), vec2(0., 8.));
+}
+
+#[test]
+fn incomplete_host_image_is_ignored_by_direct_blur_and_chained_effects() {
+    let mut image = ColorImage::filled([2, 2], Color32::RED);
+    image.pixels.pop();
+    let initial = image.clone();
+    blur_image(&mut image, Vec2::splat(20.));
+    BackdropEffects::new()
+        .tint(Color32::GREEN)
+        .blur(Vec2::splat(3.))
+        .apply(&mut image, 1.);
+    assert_eq!(image, initial);
+}
+
+#[test]
 fn underlay_and_background_are_sampled_without_repainting_content() {
     let source = LayerBackdrop::new(Id::new("content")).background(Color32::GREEN);
     let effects = BackdropEffects::new();

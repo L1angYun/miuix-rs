@@ -53,6 +53,7 @@ pub mod navigation;
 pub mod pager;
 pub mod pickers;
 pub mod preferences;
+mod presented;
 pub mod press_feedback;
 pub mod ranges;
 pub mod scaffold;
@@ -124,8 +125,8 @@ pub use ranges::*;
 pub use scaffold::*;
 pub use sheets::*;
 pub use surfaces::{
-    Badge, Button, Card, Dialog, Divider, Preference, SmallTitle, Snackbar, SnackbarEvent,
-    SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow,
+    Badge, Button, Card, Dialog, Divider, HorizontalDivider, Preference, SmallTitle, Snackbar,
+    SnackbarEvent, SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow, VerticalDivider,
 };
 pub use theme::*;
 pub use toolbar::*;

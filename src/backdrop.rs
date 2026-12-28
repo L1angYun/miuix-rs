@@ -42,7 +42,15 @@ use egui::{
     Color32, Context, Id, LayerId, Rect, Shape, Ui, ViewportId, emath::TSTransform,
     epaint::ClippedShape,
 };
-use std::cell::RefCell;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+
+fn valid_area(rect: Rect) -> bool {
+    rect.is_positive() && rect.is_finite() && rect.size().is_finite()
+}
+
+fn valid_transform(transform: TSTransform) -> bool {
+    transform.scaling.is_finite() && transform.scaling > 0. && transform.translation.is_finite()
+}
 
 struct Recording {
     ctx: Context,
@@ -53,13 +61,67 @@ struct Recording {
     shapes: Vec<ClippedShape>,
 }
 
+impl Recording {
+    fn belongs_to(&self, ctx: &Context, viewport: ViewportId, pass: u64) -> bool {
+        &self.ctx == ctx && self.viewport == viewport && self.pass == pass
+    }
+}
+
+// A live source may outlast its viewport. Drop retained meshes, callback
+// resources and the Context at the end of the recording pass even when the
+// source never draws again. The hook holds only weak references to sources.
+type Slot = Mutex<Option<Recording>>;
+type Pending = Vec<Weak<Slot>>;
+
+fn enter(slot: &Slot) -> Option<MutexGuard<'_, Option<Recording>>> {
+    match slot.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::WouldBlock) => None,
+        // A panic in the caller's content closure leaves an empty slot.
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+    }
+}
+
+fn release_after_pass(ctx: &Context, viewport: ViewportId, slot: &Arc<Slot>) {
+    let key = Id::new("miuix.backdrop.release");
+    let install = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Pending>(key.with(viewport))
+            .push(Arc::downgrade(slot));
+        !std::mem::replace(d.get_temp_mut_or_default::<bool>(key), true)
+    });
+    if install {
+        ctx.on_end_pass(
+            "miuix.backdrop",
+            Arc::new(move |ctx| {
+                let viewport = ctx.viewport_id();
+                let Some(pending) = ctx.data_mut(|d| d.remove_temp::<Pending>(key.with(viewport)))
+                else {
+                    return;
+                };
+                let pass = ctx.cumulative_pass_nr();
+                // Release user-owned paint callbacks outside egui's data lock.
+                for weak in pending {
+                    if let Some(slot) = weak.upgrade()
+                        && let Some(mut guard) = enter(&slot)
+                        && guard
+                            .as_ref()
+                            .is_some_and(|s| s.belongs_to(ctx, viewport, pass))
+                    {
+                        *guard = None;
+                    }
+                }
+            }),
+        );
+    }
+}
+
 /// A reusable source, identified by a stable ID for host caches. Use one instance
-/// per source. Recordings are replaced on each call to [Self::record], expire
-/// at the end of the egui pass and are released when replaced or dropped.
+/// per source. A recording is released on replacement, when its source is
+/// dropped or at the end of the egui pass, whichever comes first.
 pub struct LayerBackdrop {
     id: Id,
     background: Option<Color32>,
-    recording: RefCell<Option<Recording>>,
+    recording: Arc<Slot>,
 }
 
 impl LayerBackdrop {
@@ -67,7 +129,7 @@ impl LayerBackdrop {
         Self {
             id,
             background: None,
-            recording: RefCell::new(None),
+            recording: Arc::default(),
         }
     }
 
@@ -82,7 +144,7 @@ impl LayerBackdrop {
     /// recording respects both the supplied local bounds and nested clip rects.
     /// Separate windows and popups on other layers are excluded.
     pub fn record<R>(&self, ui: &mut Ui, bounds: Rect, content: impl FnOnce(&mut Ui) -> R) -> R {
-        self.capture(ui, bounds, None, content)
+        self.capture(ui, bounds, None::<std::iter::Empty<Shape>>, content)
     }
 
     /// As [Self::record], with an additional sampled-only underlay. Shapes are
@@ -94,37 +156,52 @@ impl LayerBackdrop {
         underlay: impl IntoIterator<Item = Shape>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> R {
-        self.capture(ui, bounds, Some(underlay.into_iter().collect()), content)
+        self.capture(ui, bounds, Some(underlay), content)
     }
 
     fn capture<R>(
         &self,
         ui: &mut Ui,
         bounds: Rect,
-        underlay: Option<Vec<Shape>>,
+        underlay: Option<impl IntoIterator<Item = Shape>>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> R {
         // Keep this borrow through user code. Sampling this source (also
         // through nested recordings) fails closed, even on a second recording
         // in the same pass. A panic releases the guard without a stale frame.
-        let Ok(mut slot) = self.recording.try_borrow_mut() else {
+        let Some(mut slot) = enter(&self.recording) else {
             return content(ui);
         };
-        *slot = None;
+        let previous = slot.take();
+        // Rect::intersect can discard a NaN endpoint via min/max. Validate
+        // before clipping, and run content even for a detached capture.
+        if !bounds.is_positive() || !ui.clip_rect().is_positive() {
+            return content(ui);
+        }
         let bounds = bounds.intersect(ui.clip_rect());
-        if !ui.is_visible() || !bounds.is_positive() || !bounds.is_finite() {
+        if !ui.is_visible() || ui.opacity() <= 0. || !valid_area(bounds) {
             return content(ui);
         }
 
+        let viewport = ui.ctx().viewport_id();
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut shapes =
+            if let Some(mut prior) = previous.filter(|s| s.belongs_to(ui.ctx(), viewport, pass)) {
+                prior.shapes.clear();
+                prior.shapes
+            } else {
+                release_after_pass(ui.ctx(), viewport, &self.recording);
+                Vec::new()
+            };
         let layer = ui.layer_id();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
-        let mut shapes = Vec::new();
         if let Some(underlay) = underlay {
             let background = self.background.map(|bg| Shape::rect_filled(bounds, 0, bg));
             shapes.extend(
                 background
                     .into_iter()
                     .chain(underlay)
+                    .filter(|shape| !matches!(shape, Shape::Noop))
                     .map(|shape| ClippedShape {
                         clip_rect: bounds,
                         shape,
@@ -138,6 +215,9 @@ impl LayerBackdrop {
         ctx.graphics(|g| {
             if let Some(list) = g.get(layer) {
                 shapes.extend(list.all_entries().skip(start).filter_map(|entry| {
+                    if !entry.clip_rect.is_positive() {
+                        return None;
+                    }
                     let clip_rect = entry.clip_rect.intersect(bounds);
                     (clip_rect.is_positive() && !matches!(entry.shape, Shape::Noop)).then(|| {
                         ClippedShape {
@@ -150,8 +230,8 @@ impl LayerBackdrop {
         });
         *slot = Some(Recording {
             ctx: ctx.clone(),
-            viewport: ctx.viewport_id(),
-            pass: ctx.cumulative_pass_nr(),
+            viewport,
+            pass,
             layer,
             bounds,
             shapes,
@@ -171,29 +251,48 @@ impl LayerBackdrop {
         effects: &BackdropEffects,
         render: impl FnOnce(BackdropSample<'_>) -> Option<R>,
     ) -> Option<R> {
-        let slot = self.recording.try_borrow_mut().ok()?;
+        let slot = enter(&self.recording)?;
         let source = slot.as_ref()?;
         let ctx = ui.ctx();
-        if &source.ctx != ctx
-            || source.viewport != ctx.viewport_id()
-            || source.pass != ctx.cumulative_pass_nr()
+        if !source.belongs_to(ctx, ctx.viewport_id(), ctx.cumulative_pass_nr())
             || source.shapes.is_empty()
-            || !rect.is_finite()
-            || !rect.is_positive()
-            || !ui.is_rect_visible(rect)
+            || !valid_area(rect)
+            || !ui.clip_rect().is_positive()
+            || !ui.is_visible()
+            || ui.opacity() <= 0.
         {
             return None;
         }
         // Resolve both layers at sample time. Do not snap fractional scrolling
         // offsets to the pixel grid, even if the host downsamples the image.
-        let to_consumer = ctx
-            .layer_transform_from_global(ui.layer_id())
-            .unwrap_or_default()
-            * ctx
-                .layer_transform_to_global(source.layer)
-                .unwrap_or_default();
+        let consumer = ctx
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        if !valid_transform(consumer) {
+            return None;
+        }
+        let to_consumer = if source.layer == ui.layer_id() {
+            TSTransform::IDENTITY
+        } else {
+            consumer.inverse()
+                * ctx
+                    .layer_transform_to_global(source.layer)
+                    .unwrap_or_default()
+        };
+        if !valid_transform(to_consumer) {
+            return None;
+        }
         let source_rect = to_consumer * source.bounds;
-        if !source_rect.is_finite() || !source_rect.intersect(rect).is_positive() {
+        // All three local regions must overlap at once. Checking the panel
+        // against the clip and source separately can admit a hidden source.
+        let visible = source_rect.intersect(rect).intersect(ui.clip_rect());
+        let screen_rect = ctx.screen_rect();
+        let global = consumer * visible;
+        if !valid_area(source_rect)
+            || !valid_area(global)
+            || !valid_area(screen_rect)
+            || !global.intersect(screen_rect).is_positive()
+        {
             return None;
         }
         render(BackdropSample {
@@ -203,7 +302,7 @@ impl LayerBackdrop {
             to_consumer,
             source_rect,
             rect,
-            screen_rect: ctx.screen_rect(),
+            screen_rect,
             pixels_per_point: ui.pixels_per_point(),
             effects,
         })
@@ -232,12 +331,49 @@ pub struct BackdropSample<'a> {
 impl BackdropSample<'_> {
     /// Ready-to-render meshes, transformed and clipped in consumer coordinates.
     pub fn primitives(&self) -> Vec<egui::ClippedPrimitive> {
-        let mut shapes = self.shapes.to_vec();
-        if self.to_consumer != TSTransform::IDENTITY {
-            for entry in &mut shapes {
-                entry.shape.transform(self.to_consumer);
-                entry.clip_rect = self.to_consumer * entry.clip_rect;
-            }
+        self.primitives_in(None)
+    }
+
+    fn primitives_in(&self, crop: Option<Rect>) -> Vec<egui::ClippedPrimitive> {
+        if !valid_transform(self.to_consumer)
+            || !self.pixels_per_point.is_finite()
+            || self.pixels_per_point <= 0.
+        {
+            return Vec::new();
+        }
+        // Avoid copying or tessellating an entire scrolling page per panel.
+        // Include the feather around paths, but keep exact clips for callbacks.
+        let shapes = self
+            .shapes
+            .iter()
+            .filter_map(|entry| {
+                let clip_rect = self.to_consumer * entry.clip_rect;
+                if !clip_rect.is_positive() || matches!(entry.shape, Shape::Noop) {
+                    return None;
+                }
+                if let Some(crop) = crop {
+                    let visible = clip_rect.intersect(crop);
+                    if !visible.is_positive() {
+                        return None;
+                    }
+                    let bounds = self.to_consumer * entry.shape.visual_bounding_rect();
+                    if !bounds
+                        .expand(self.pixels_per_point.recip())
+                        .intersect(visible)
+                        .is_positive()
+                    {
+                        return None;
+                    }
+                }
+                let mut shape = entry.shape.clone();
+                if self.to_consumer != TSTransform::IDENTITY {
+                    shape.transform(self.to_consumer);
+                }
+                Some(ClippedShape { shape, clip_rect })
+            })
+            .collect::<Vec<_>>();
+        if shapes.is_empty() {
+            return Vec::new();
         }
         self.ctx.tessellate(shapes, self.pixels_per_point)
     }

@@ -551,6 +551,10 @@ fn surface(
 struct Spring {
     value: f32,
     velocity: f32,
+    // Preserve the part of the displacement lost when adding a large
+    // absolute coordinate for painting. A subpixel spring can otherwise
+    // land on the same rounded position and velocity every frame.
+    residual: f32,
 }
 
 impl Spring {
@@ -558,12 +562,19 @@ impl Spring {
         Self {
             value,
             velocity: 0.,
+            residual: 0.,
         }
     }
 
     // Analytical damped response, retaining velocity when a gesture reverses.
-    fn step(&mut self, target: f32, (damping, response): (f32, f32), dt: f32) -> bool {
-        let x = self.value - target;
+    fn step(
+        &mut self,
+        target: f32,
+        (damping, response): (f32, f32),
+        dt: f32,
+        threshold: f32,
+    ) -> bool {
+        let x = (self.value - target) + self.residual;
         let v = self.velocity;
         if x == 0. && v == 0. {
             return false;
@@ -578,9 +589,19 @@ impl Spring {
             let (s, c) = (frequency * dt).sin_cos();
             (s / frequency, c)
         };
-        self.value = target + envelope * (x * c + (v + decay * x) * s);
+        let offset = envelope * (x * c + (v + decay * x) * s);
+        self.value = target + offset;
+        self.residual = offset - (self.value - target);
         self.velocity = envelope * (v * c - (omega * omega * x + decay * v) * s);
-        if (self.value - target).abs() < 0.001 && self.velocity.abs() < 0.001 * omega {
+        // Compose estimates the remaining amplitude of an underdamped
+        // spring. Crossing the target at speed does not end the animation.
+        let settled = if damping < 1. {
+            let y = (self.velocity + decay * offset) / frequency;
+            offset * offset + y * y <= threshold * threshold
+        } else {
+            offset.abs() <= threshold && self.velocity.abs() <= threshold * omega
+        };
+        if settled {
             *self = Self::at(target);
             return false;
         }
@@ -1995,13 +2016,13 @@ mod tests {
         let mut state = Motion::new([3., 95.]);
         state.aim([85., 177.], false, None);
         assert_eq!(state.specs, [TRAIL, LEAD]);
-        assert!(state.edges[0].step(85., TRAIL, 0.05));
+        assert!(state.edges[0].step(85., TRAIL, 0.05, 0.01));
         let old = state.edges[0].value;
         state.aim([3., 95.], false, None);
         assert_eq!(state.specs, [LEAD, TRAIL]);
-        state.edges[0].step(3., LEAD, 0.001);
+        state.edges[0].step(3., LEAD, 0.001, 0.01);
         assert!(state.edges[0].value > old);
-        assert!(!state.edges[0].step(3., FOLLOW, 1.));
+        assert!(!state.edges[0].step(3., FOLLOW, 1., 0.01));
         assert_eq!(state.edges[0].value, 3.);
     }
 

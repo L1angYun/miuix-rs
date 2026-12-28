@@ -93,6 +93,52 @@ fn dropdown_anchor_wraps_all_selected_lines_and_centers_the_unbounded_icon() {
 }
 
 #[test]
+fn clipped_end_actions_keep_anchor_and_custom_geometry_without_painting() {
+    for rtl in [false, true] {
+        for icon in [Symbol::Next, Symbol::CallOutMenu] {
+            let draw = |clipped: bool| {
+                let mut bounds = (Rect::NOTHING, Rect::NOTHING);
+                let output = frame(true, 1.25, 360., rtl, |ui| {
+                    let layout = if rtl {
+                        Layout::left_to_right(Align::Min)
+                    } else {
+                        Layout::right_to_left(Align::Min)
+                    };
+                    let mut slot = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(360., 20.)))
+                            .layout(layout),
+                    );
+                    if clipped {
+                        slot.shrink_clip_rect(Rect::from_min_size(
+                            egui::pos2(0., 400.),
+                            vec2(360., 120.),
+                        ));
+                    }
+                    let arrow = slot.next_auto_id();
+                    bounds = group(&mut slot, Some(icon), "First\nSecond", None, |ui| {
+                        ui.allocate_space(vec2(18., 24.)).1
+                    });
+                    assert!(slot.ctx().read_response(arrow).is_none());
+                });
+                (bounds, output)
+            };
+            let (visible, output) = draw(false);
+            assert!(image(&output).calc_bounds().is_positive());
+            assert_eq!(label(&output, "First\nSecond").0.rows.len(), 2);
+            let (hidden, output) = draw(true);
+            assert_eq!(hidden, visible);
+            assert!(
+                !output
+                    .shapes
+                    .iter()
+                    .any(|s| { matches!(s.shape, Shape::Text(_) | Shape::Mesh(_)) })
+            );
+        }
+    }
+}
+
+#[test]
 fn empty_or_constrained_values_do_not_reserve_a_phantom_gap() {
     for (value, width) in [("", 200.), ("Long", 7.), ("Narrow", 0.)] {
         frame(true, 1.75, 340., false, |ui| {

@@ -215,6 +215,9 @@ impl Widget for RadioButton {
 }
 
 pub(crate) fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, radio: bool) {
+    if !ui.is_rect_visible(response.rect) {
+        return;
+    }
     let colors = Palette::of(ui);
     let id = response.id;
     let center = response.rect.center();
@@ -434,6 +437,8 @@ pub(crate) struct SliderPointer {
 #[derive(Default)]
 pub(crate) struct SliderGesture {
     pub pressed: bool,
+    pub pending: Option<Pos2>,
+    pub cancelled: bool,
     pub edit: Option<SliderPointer>,
     pub finished: bool,
 }
@@ -445,7 +450,7 @@ impl SliderGesture {
         let id = id.with("slider-down-value");
         if self.pressed {
             ui.data_mut(|d| d.insert_temp(id, current));
-        } else if self.edit.is_some() {
+        } else if self.pending.is_some() || self.edit.is_some() {
             return ui.data(|d| d.get_temp(id)).unwrap_or(current);
         }
         current
@@ -467,18 +472,38 @@ impl SliderGesture {
         if pointer.tap {
             return current != candidate;
         }
+        if !pointer.moved {
+            return false;
+        }
         let id = id.with("slider-last-value");
         ui.data_mut(|data| {
             let last = data.get_temp_mut_or(id, current);
             if pointer.started {
                 *last = current;
             }
-            let changed = pointer.moved && *last != candidate;
+            let changed = *last != candidate;
             if changed {
                 *last = candidate;
             }
             changed
         })
+    }
+
+    pub fn clear_values<T: Send + Sync + 'static>(&self, ui: &Ui, id: Id) {
+        if self.finished || self.cancelled {
+            ui.data_mut(|d| {
+                d.remove::<T>(id.with("slider-down-value"));
+                d.remove::<T>(id.with("slider-last-value"));
+            });
+        }
+    }
+
+    pub fn filter_click(&self, response: &mut Response) {
+        // egui can synthesize a click one frame after Touch::Cancel.
+        if self.edit.as_ref().is_none_or(|p| !p.tap) && response.clicked_by(PointerButton::Primary)
+        {
+            response.flags.remove(egui::response::Flags::CLICKED);
+        }
     }
 }
 
@@ -502,6 +527,35 @@ pub(crate) fn slider_fraction(ui: &Ui, id: egui::Id, target: f32, dragging: bool
 
 pub(crate) fn thumb_scale(ui: &Ui, id: egui::Id, expanded: bool) -> f32 {
     crate::motion::spring_with(ui, id, if expanded { 1.127 } else { 1. }, 0.6, 987.)
+}
+
+// Slider.kt resets mouse hover on release and ignores touch locations.
+// egui retains a hover position after release, even on an idle frame.
+pub(crate) fn slider_hover(ui: &Ui, id: Id, pos: Option<Pos2>, cancelled: bool) -> Option<Pos2> {
+    let pos = pos?;
+    let key = id.with("slider-release");
+    if cancelled || ui.input(|i| i.pointer.any_released() || pointer_cancelled(i)) {
+        ui.data_mut(|d| d.insert_temp(key, pos));
+        return None;
+    }
+    if ui.input(|i| i.any_touches()) {
+        return None;
+    }
+    if let Some(released) = ui.data(|d| d.get_temp::<Pos2>(key)) {
+        let moved = ui.input(|i| {
+            i.pointer.primary_pressed()
+                || (!i.pointer.primary_down()
+                    && (pos != released
+                        || i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::PointerMoved(_)))))
+        });
+        if !moved {
+            return None;
+        }
+        ui.data_mut(|d| d.remove::<Pos2>(key));
+    }
+    Some(pos)
 }
 
 fn pointer_cancelled(input: &egui::InputState) -> bool {
@@ -547,6 +601,8 @@ pub(crate) fn slider_pointer(
         // Losing a not-yet-accepted press to a scroll container is different.
         SliderGesture {
             pressed: false,
+            pending: None,
+            cancelled: press.is_some(),
             edit: None,
             finished: press.is_some_and(|press| press.accepted),
         }
@@ -636,8 +692,7 @@ pub(crate) fn slider_pointer(
             (delta.x, delta.y)
         };
         if cross >= slop && cross > along {
-            ui.data_mut(|d| d.remove::<SliderPress>(id));
-            return SliderGesture::default();
+            return interrupt(Some(press));
         }
         press.accepted = along >= slop && along > 0.;
     }
@@ -658,6 +713,8 @@ pub(crate) fn slider_pointer(
     });
     SliderGesture {
         pressed: down.is_some(),
+        pending: (!press.accepted && !released).then_some(press.origin),
+        cancelled: false,
         edit: (press.accepted || released).then_some(SliderPointer {
             origin: press.origin,
             pos,
@@ -909,13 +966,18 @@ impl Slider<'_> {
         let gesture = slider_pointer(ui, &response, self.vertical, || {
             self.points.gesture_key(self.scale(), reverse)
         });
+        gesture.filter_click(&mut response);
         let pointer = gesture.edit.as_ref();
         let dragging = pointer.is_some_and(|p| !p.tap && !p.released);
+        let mut pressing = false;
         if enabled {
             let (a, b) = (*self.range.start(), *self.range.end());
             let current_value = self.value.clamp(a.min(b), a.max(b));
             let grabbed = gesture.grabbed(ui, response.id, current_value);
-            let edit = if let Some(pointer) = pointer {
+            pressing = gesture.pending.is_some_and(|origin| {
+                track.near(origin, unit(self.scale().fraction(grabbed) as f32))
+            });
+            let edit = if let Some(pointer) = pointer.filter(|p| p.moved) {
                 if pointer.started {
                     response.request_focus();
                 }
@@ -937,8 +999,10 @@ impl Slider<'_> {
                 gesture
                     .dispatch(ui, response.id, current_value, value)
                     .then_some(value)
-            } else {
+            } else if pointer.is_none() {
                 self.keyboard(ui, &response, reverse)
+            } else {
+                None
             };
             if let Some(value) = edit
                 && current_value != value
@@ -947,19 +1011,22 @@ impl Slider<'_> {
                 response.mark_changed();
             }
         }
+        gesture.clear_values::<f32>(ui, response.id);
         response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*self.value), ""));
-        let colors = Palette::of(ui);
+        let finished = gesture.finished || (pointer.is_none() && response.changed());
+        if !ui.is_rect_visible(rect) {
+            return SliderResponse { response, finished };
+        }
         let id = response.id.with("slider_fraction");
         let target = if valid { self.fraction() } else { 0.0 };
         let fraction = slider_fraction(ui, id, target, dragging);
         let center = track.point(fraction);
-        let over_thumb = response
-            .hover_pos()
+        let over_thumb = slider_hover(ui, response.id, response.hover_pos(), gesture.cancelled)
             .is_some_and(|pos| track.near(pos, fraction));
         let scale = thumb_scale(
             ui,
             response.id.with("thumb_scale"),
-            enabled && (dragging || over_thumb),
+            enabled && (pressing || dragging || over_thumb),
         );
         let (fill, thumb, selected, unselected) =
             paint_slider_track(ui, &response, rect, enabled, dragging);
@@ -983,16 +1050,13 @@ impl Slider<'_> {
             );
         }
         painter.circle_filled(center, track.radius * 0.72 * scale, thumb);
-        focus(ui, &response, colors.primary);
+        focus(ui, &response, fill);
         let response = if enabled {
             response.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             response
         };
-        SliderResponse {
-            finished: gesture.finished || (pointer.is_none() && response.changed()),
-            response,
-        }
+        SliderResponse { finished, response }
     }
 }
 

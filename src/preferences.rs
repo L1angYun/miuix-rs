@@ -417,6 +417,7 @@ pub struct SliderSetting<'a, S> {
     row: Preference<'a>,
     end: Option<PreferenceAction<'a>>,
     slider: S,
+    track_height: f32,
     value: Option<&'a str>,
     clickable: bool,
 }
@@ -448,13 +449,7 @@ pub type SliderPreference<'a> = SliderSetting<'a, Slider<'a>>;
 pub type RangeSliderPreference<'a> = SliderSetting<'a, RangeSlider<'a>>;
 impl<'a> SliderSetting<'a, Slider<'a>> {
     pub fn new(title: &'a str, value: &'a mut f32, range: RangeInclusive<f32>) -> Self {
-        Self {
-            row: Preference::new(title),
-            end: None,
-            slider: Slider::new(value, range),
-            value: None,
-            clickable: false,
-        }
+        Self::from_track(title, Slider::new(value, range))
     }
 
     /// Set the number of intermediate stops, excluding both endpoints.
@@ -481,9 +476,8 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
     }
 
     /// Set the track thickness in logical points.
-    pub fn thickness(mut self, thickness: f32) -> Self {
-        self.slider = self.slider.thickness(thickness);
-        self
+    pub fn thickness(self, thickness: f32) -> Self {
+        self.with_track_height(thickness, Slider::thickness)
     }
 
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
@@ -498,13 +492,7 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
 }
 impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     pub fn new(title: &'a str, value: &'a mut [f32; 2], range: RangeInclusive<f32>) -> Self {
-        Self {
-            row: Preference::new(title),
-            end: None,
-            slider: RangeSlider::new(value, range),
-            value: None,
-            clickable: false,
-        }
+        Self::from_track(title, RangeSlider::new(value, range))
     }
 
     /// Set the number of intermediate stops, excluding both endpoints.
@@ -531,9 +519,8 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     }
 
     /// Set the range track thickness in logical points.
-    pub fn thickness(mut self, thickness: f32) -> Self {
-        self.slider = self.slider.thickness(thickness);
-        self
+    pub fn thickness(self, thickness: f32) -> Self {
+        self.with_track_height(thickness, RangeSlider::thickness)
     }
 
     /// Report one edit completion even if the active thumb changed during the drag.
@@ -543,6 +530,25 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
 }
 impl<'a, S: Widget> SliderSetting<'a, S> {
     row_options!();
+
+    fn from_track(title: &'a str, slider: S) -> Self {
+        Self {
+            row: Preference::new(title),
+            end: None,
+            slider,
+            track_height: 28.,
+            value: None,
+            clickable: false,
+        }
+    }
+
+    fn with_track_height(mut self, height: f32, apply: impl FnOnce(S, f32) -> S) -> Self {
+        if height.is_finite() && height > 0. {
+            self.track_height = height;
+            self.slider = apply(self.slider, height);
+        }
+        self
+    }
 
     pub fn value_text(mut self, value: &'a str) -> Self {
         self.value = Some(value);
@@ -570,9 +576,16 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let margin = self.row.margin;
                 let header = self.row.above_track().show(ui, |ui| {
-                    end_actions::preference(ui, self.clickable, self.value, self.end, |_| ());
+                    if self.clickable || self.value.is_some() || self.end.is_some() {
+                        end_actions::preference(ui, self.clickable, self.value, self.end, |_| ());
+                    }
                 });
-                let side = ((ui.available_width() - 29.) * 0.5).max(0.) as i8;
+                // Leave room for both round caps and some thumb travel.
+                // Preserve asymmetric insets when they fit, shrinking the
+                // larger one first on narrow rows.
+                let budget = (ui.available_width() - self.track_height - 1.).max(0.);
+                let smaller = f32::from(margin.left.min(margin.right));
+                let side = (budget - smaller.min(budget * 0.5)) as i8;
                 let slider = Frame::NONE
                     .inner_margin(Margin {
                         left: margin.left.min(side),
@@ -811,8 +824,10 @@ mod tests {
             assert!(changed.clicked() && changed.changed() && state);
             let (changed, _, state) = draw(click(check.rect.center()));
             assert!(changed.changed() && !state);
-            assert!(draw(click(slot(radio.rect))).1.clicked());
-            assert!(draw(click(radio.rect.center())).1.clicked());
+            for target in [slot(radio.rect), radio.rect.center()] {
+                let repeat = draw(click(target)).1;
+                assert!(repeat.clicked() && !repeat.changed());
+            }
         }
     }
 

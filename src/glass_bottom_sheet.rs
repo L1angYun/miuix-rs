@@ -90,6 +90,13 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
+    /// Opacity of a floating action's glass, stroke and shadow. Use with
+    /// `GlassIconButton::surface_alpha` inside a header slot to keep its icon
+    /// visible while the material fades. Outside a progressive header this is 1.
+    pub fn header_material_progress(ui: &Ui) -> f32 {
+        crate::sheets::material_progress(ui)
+    }
+
     /// Replace all material settings including the corner radius.
     pub fn surface(mut self, surface: GlassBottomSheetSurface) -> Self {
         self.sheet = self.sheet.corner_radius(surface.radius);
@@ -252,7 +259,11 @@ impl SheetDecoration for Decoration {
         self.overlay
     }
 
-    fn header(&self, ui: &Ui, header: Rect, radius: f32, scroll_y: f32, slots: [ShapeIdx; 3]) {
-        self.paint_band(ui, header, radius, self.offset.unwrap_or(scroll_y), slots);
+    fn header_scrolled(&self, ui: &Ui, scroll_y: f32) -> bool {
+        self.offset.unwrap_or(scroll_y) * ui.pixels_per_point() > 0.5
+    }
+
+    fn header(&self, ui: &Ui, header: Rect, radius: f32, mask: f32, slots: [ShapeIdx; 3]) {
+        self.paint_band(ui, header, radius, mask, slots);
     }
 }

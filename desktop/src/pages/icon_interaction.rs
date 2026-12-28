@@ -82,6 +82,58 @@ fn glass_suggestion_fills_and_refocuses_the_editor_at_the_end() {
 }
 
 #[test]
+fn opaque_search_suspends_grid_labels_and_hits_until_dismissal() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let mut pages = Pages::default();
+        pages.icon_options(glass, true);
+        let visible = settle(&ctx, &mut pages);
+        let first = label(&visible, "Abstract").unwrap();
+        let id = Id::new(("icon.cell", Symbol::Abstract));
+        assert!(ctx.read_response(id).is_some());
+        pages.toggle_search();
+        let open = settle(&ctx, &mut pages);
+        assert!(label(&open, "Abstract").is_none());
+        assert!(ctx.read_response(id).is_none());
+        pages.toggle_search();
+        let restored = settle(&ctx, &mut pages);
+        assert_eq!(label(&restored, "Abstract"), Some(first));
+        assert!(ctx.read_response(id).is_some());
+    }
+}
+
+#[test]
+fn replacing_a_result_list_during_a_press_cannot_select_the_new_first_hit() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(glass, false);
+        pages.toggle_search();
+        settle(&ctx, &mut pages);
+        frame(&ctx, &mut pages, vec![Event::Text("A".into())]);
+        let list = frame(&ctx, &mut pages, vec![]);
+        let pos = label(&list, pages.matches[0].name()).unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut pages, vec![Event::PointerMoved(pos)]);
+        frame(&ctx, &mut pages, vec![button(true)]);
+        pages.query = "Search".into();
+        frame(&ctx, &mut pages, vec![]);
+        frame(&ctx, &mut pages, vec![button(false)]);
+        assert_eq!(pages.matches.first(), Some(&Symbol::Search));
+        assert!(pages.searching && pages.pending_icon.is_none());
+        let ready = frame(&ctx, &mut pages, vec![]);
+        click(&ctx, &mut pages, label(&ready, "Search").unwrap());
+        assert_eq!(pages.pending_icon, Some(Symbol::Search));
+    }
+}
+
+#[test]
 fn selecting_search_hit_jumps_to_full_grid_after_dismissal() {
     for glass in [true, false] {
         let ctx = Context::default();

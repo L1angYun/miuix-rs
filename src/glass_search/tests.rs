@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{Pos2, RawInput, epaint::Primitive};
+use egui::{ImeEvent, Pos2, RawInput, epaint::Primitive};
+
+mod ime;
 
 fn raw(events: Vec<Event>) -> RawInput {
     RawInput {

@@ -1,0 +1,319 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from basic/PullToRefresh.kt and utils/{Overscroll,SpringUtils}.kt (Apache-2.0).
+
+use super::{PointerButton, PullToRefreshState, RefreshState, Response, Ui, damping};
+use egui::Pos2;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Gesture {
+    last: Pos2,
+    vertical: bool,
+    // Keep finger distances while held. The inverse loses precision near
+    // full stretch, so use it only when catching a running spring.
+    pull: f32,
+    edge: f32,
+}
+
+fn touch(offset: f32, range: f32) -> f32 {
+    let t = (1. - 3. * f64::from(offset.abs()) / f64::from(range)).max(0.);
+    offset.signum() * range * (1. - t.cbrt()) as f32
+}
+
+impl Gesture {
+    fn shift(&mut self, mut delta: f32, offset: &mut f32, max: f32, range: f32) {
+        // An exposed header takes the entire reversing pre-scroll event.
+        // Its signed offset can cross zero without scrolling the list twice.
+        if self.pull > 0. && delta < 0. {
+            self.pull = (self.pull + delta).clamp(-range, range);
+            return;
+        }
+        if delta < 0. {
+            self.pull = 0.;
+        }
+        if self.edge * delta < 0. {
+            let undo = delta.signum() * self.edge.abs().min(delta.abs());
+            self.edge += undo;
+            delta -= undo;
+        }
+        let next = (*offset - delta).clamp(0., max);
+        let used = *offset - next;
+        *offset = next;
+        // Newly appended rows can consume motion in the same direction as
+        // the old stretch. Unwind that stale displacement as they scroll in.
+        if self.edge * used > 0. {
+            self.edge -= used.signum() * used.abs().min(self.edge.abs());
+        }
+        let available = delta - used;
+        if available > 0. && next == 0. {
+            self.pull = (self.pull + available).min(range);
+        } else if available < 0. && next == max {
+            self.edge = (self.edge + available).max(-range);
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(super) struct Edge {
+    pub(super) offset: f32,
+    velocity: f32,
+    slow: bool,
+}
+
+// SpringEngine integrates velocity before position, stops on crossing the
+// target and chooses its period from the *initial* physical velocity.
+pub(super) fn step(position: &mut f32, velocity: &mut f32, target: f32, dt: f32, slow: bool) {
+    let dt = dt.clamp(0.001, 0.016);
+    let omega = std::f32::consts::TAU / if slow { 0.55 } else { 0.4 };
+    *velocity = *velocity * (1. - 2. * omega * dt) + omega * omega * (target - *position) * dt;
+    let next = *position + *velocity * dt;
+    *position = if (next - target) * (*position - target) < 0. {
+        target
+    } else {
+        next
+    };
+}
+
+impl Edge {
+    fn active(&self) -> bool {
+        self.offset != 0. || self.velocity != 0.
+    }
+
+    fn start(&mut self, velocity: f32, density: f32) {
+        self.velocity = velocity;
+        self.slow = velocity.abs() * density > 5000.;
+    }
+
+    fn advance(&mut self, dt: f32, density: f32) {
+        if self.active() {
+            step(&mut self.offset, &mut self.velocity, 0., dt, self.slow);
+            if self.offset.abs() * density < 1. {
+                *self = Self::default();
+            }
+        }
+    }
+}
+
+impl PullToRefreshState {
+    fn release(&mut self, velocity: f32, density: f32) {
+        if self.phase != RefreshState::Idle || self.drag_offset < 0. {
+            return;
+        }
+        // onPreFling consumes all outward velocity, and only part of a
+        // reversal. The remaining velocity belongs to the scrollable.
+        self.velocity = velocity;
+        if self.edge.offset.abs() * density > 1. {
+            self.edge.start(velocity, density);
+            self.velocity = if velocity * self.edge.offset < 0. {
+                velocity - velocity / 2.13333
+            } else {
+                0.
+            };
+        }
+    }
+
+    fn coast(&mut self, dt: f32, max: f32, density: f32) -> Option<f32> {
+        self.edge.advance(dt, density);
+        if self.velocity.abs() <= 3. {
+            self.velocity = 0.;
+            return None;
+        }
+        let next = self.offset - self.velocity * dt;
+        self.offset = next.clamp(0., max);
+        if self.offset != next {
+            // Hand remaining post-fling velocity to the spring exactly once.
+            // A fling reaching the top must never arm a refresh.
+            self.edge.start(self.velocity / 1.53333, density);
+            self.velocity = 0.;
+        } else {
+            self.velocity *= (-8. * dt).exp();
+        }
+        Some(self.offset)
+    }
+
+    pub(super) fn update_scroll(
+        &mut self,
+        ui: &Ui,
+        drag: &Response,
+        range: f32,
+        trigger: f32,
+    ) -> Option<f32> {
+        if self.gesture.is_none()
+            && self.phase == RefreshState::Idle
+            && self.velocity == 0.
+            && !self.edge.active()
+            && !drag.drag_started()
+        {
+            return None;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        if self.frame.replace(frame) == Some(frame) {
+            return None;
+        }
+        let density = ui.pixels_per_point();
+        let animate = ui.style().animation_time > 0.;
+        let max = (self.content_height - drag.rect.height()).max(0.);
+        let (dt, cancelled, interrupt) = ui.input(|i| {
+            (
+                i.stable_dt.clamp(0., 0.05),
+                !i.focused
+                    || i.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Touch {
+                                phase: egui::TouchPhase::Cancel,
+                                ..
+                            } | egui::Event::WindowFocused(false)
+                        )
+                    }),
+                i.pointer.any_pressed() || i.smooth_scroll_delta.y != 0.,
+            )
+        });
+        let cancelled = cancelled || !ui.is_enabled();
+        let released = drag.drag_stopped_by(PointerButton::Primary);
+        let mut scroll_to = None;
+        if !cancelled
+            && (drag.dragged_by(PointerButton::Primary) || released)
+            && let Some(pointer) = drag.interact_pointer_pos()
+        {
+            let local = ui.ctx().layer_transform_from_global(drag.layer_id);
+            if drag.drag_started()
+                && let Some(pos) = ui.input(|i| i.pointer.press_origin())
+            {
+                self.velocity = 0.;
+                self.spring_time = None;
+                self.spring_velocity = 0.;
+                self.edge.velocity = 0.;
+                self.gesture = Some(Gesture {
+                    last: local.map_or(pos, |t| t * pos),
+                    vertical: self.drag_offset != 0. || self.edge.offset != 0.,
+                    pull: touch(self.drag_offset, range),
+                    edge: touch(self.edge.offset, range),
+                });
+            }
+            if let Some(gesture) = &mut self.gesture {
+                let delta = pointer - gesture.last;
+                gesture.vertical |= delta.y.abs() > delta.x.abs();
+                if gesture.vertical {
+                    gesture.last = pointer;
+                    self.offset = self.offset.clamp(0., max);
+                    gesture.shift(delta.y, &mut self.offset, max, range);
+                    self.edge.offset = gesture.edge.signum() * damping(gesture.edge.abs(), range);
+                    self.drag_offset = gesture.pull.signum() * damping(gesture.pull.abs(), range);
+                    self.phase = if self.drag_offset <= 0. {
+                        RefreshState::Idle
+                    } else if self.drag_offset >= trigger {
+                        RefreshState::ThresholdReached
+                    } else {
+                        RefreshState::Pulling
+                    };
+                    scroll_to = Some(self.offset);
+                }
+                if released {
+                    let vertical = gesture.vertical;
+                    self.gesture = None;
+                    if animate && vertical {
+                        let scale = local.map_or(1., |t| t.scaling);
+                        self.release(ui.input(|i| i.pointer.velocity().y) * scale, density);
+                    }
+                }
+            }
+        } else {
+            // A missing pointer is a cancellation, never an armed release.
+            if (self.gesture.take().is_some() || cancelled)
+                && self.phase == RefreshState::ThresholdReached
+            {
+                self.phase = RefreshState::Pulling;
+                self.spring_velocity = 0.;
+            }
+            if interrupt {
+                self.velocity = 0.;
+            }
+            if animate && !cancelled {
+                scroll_to = self.coast(dt, max, density);
+            }
+        }
+        if self.gesture.is_none() {
+            self.drag_offset = self.drag_offset.max(0.);
+            if cancelled || !animate {
+                self.velocity = 0.;
+                self.edge = Edge::default();
+            } else if self.velocity != 0. || self.edge.active() {
+                ui.ctx().request_repaint();
+            }
+        }
+        scroll_to
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_and_reversal_preserve_only_unconsumed_velocity() {
+        let mut state = PullToRefreshState::default();
+        state.edge.offset = -40.;
+        state.release(-3000., 2.);
+        assert!(state.edge.slow);
+        assert_eq!(state.velocity, 0.);
+        assert_eq!(state.edge.velocity, -3000.);
+        state.release(1200., 2.);
+        assert!(!state.edge.slow);
+        assert_eq!(state.edge.velocity, 1200.);
+        assert!((state.velocity - (1200. - 1200. / 2.13333)).abs() < 0.001);
+        for _ in 0..80 {
+            state.edge.advance(0.016, 2.);
+            assert!(state.edge.offset <= 0.);
+        }
+        assert_eq!(state.edge.offset, 0.);
+        assert_eq!(state.edge.velocity, 0.);
+    }
+
+    #[test]
+    fn either_fling_boundary_stops_the_list_and_settles_without_a_refresh() {
+        for (start, velocity, end) in [(2., 1000., 0.), (98., -1000., 100.)] {
+            let mut state = PullToRefreshState {
+                offset: start,
+                velocity,
+                ..Default::default()
+            };
+            assert_eq!(state.coast(0.016, 100., 1.), Some(end));
+            assert_eq!(state.velocity, 0.);
+            assert_eq!(state.edge.velocity, velocity / 1.53333);
+            assert_eq!(state.coast(0.016, 100., 1.), None);
+            assert!(state.edge.offset * velocity > 0.);
+            for _ in 0..80 {
+                assert_eq!(state.coast(0.016, 100., 1.), None);
+            }
+            assert_eq!(state.offset, end);
+            assert_eq!(state.edge.offset, 0.);
+            assert_eq!(state.edge.velocity, 0.);
+            assert_eq!(state.phase, RefreshState::Idle);
+        }
+    }
+
+    #[test]
+    fn regrab_unwinds_raw_stretch_before_scrolling_and_after_growth() {
+        let mut gesture = Gesture {
+            last: Pos2::ZERO,
+            vertical: true,
+            edge: touch(-damping(60., 600.), 600.),
+            pull: 0.,
+        };
+        let mut offset = 80.;
+        gesture.shift(40., &mut offset, 80., 600.);
+        assert_eq!(offset, 80.);
+        assert!((gesture.edge + 20.).abs() < 0.001);
+        gesture.shift(30., &mut offset, 80., 600.);
+        assert!((offset - 70.).abs() < 0.001);
+        assert_eq!(gesture.edge, 0.);
+        gesture.shift(-1000., &mut offset, 80., 600.);
+        assert_eq!(gesture.edge, -600.);
+        gesture.shift(50., &mut offset, 80., 600.);
+        assert_eq!(gesture.edge, -550.);
+        gesture.shift(-100., &mut offset, 200., 600.);
+        assert_eq!(offset, 180.);
+        assert_eq!(gesture.edge, -450.);
+    }
+}

@@ -1,4 +1,5 @@
 /target/
+/dist/
 **/gen/schemas/
 **/.DS_Store
 *.pdb

@@ -4,6 +4,7 @@
 
 use super::{
     CLEAR_DIAMETER, CLEAR_END, CLEAR_WIDTH, SEARCH_HEIGHT, SearchClearButton, paint_clear,
+    transform::{cancel_query_escape, edit_query, reset_query},
 };
 use crate::{
     Colors, SearchEscape, Symbol,
@@ -11,8 +12,8 @@ use crate::{
     typography::{TextStyle, TextStyles},
 };
 use egui::{
-    Align, Color32, Event, Id, ImeEvent, Key, Layout, Margin, Modifiers, PointerButton, Popup,
-    Rect, Response, Sense, TextEdit, Ui, UiBuilder, Vec2, Widget, WidgetInfo, vec2,
+    Align, Color32, Id, Key, Layout, Margin, Modifiers, PointerButton, Popup, Rect, Response,
+    Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo, vec2,
 };
 
 #[cfg(test)]
@@ -139,7 +140,6 @@ struct State {
     expanded: bool,
     focus_pending: bool,
     had_focus: bool,
-    composing: bool,
     closing: Option<f64>,
     escape: SearchEscape,
     content_height: f32,
@@ -203,27 +203,6 @@ impl State {
                             || i.pointer.button_pressed(PointerButton::Extra1))
                 }))
     }
-
-    // IME confirmation and the following Enter can arrive in one batch.
-    // Neither that Enter nor one activating a focused clear button submits.
-    fn composing(&mut self, ui: &Ui, focused: bool) -> bool {
-        if !focused {
-            self.composing = false;
-            return false;
-        }
-        let mut composing = self.composing;
-        ui.input(|i| {
-            for event in &i.events {
-                match event {
-                    Event::Ime(ImeEvent::Preedit(text)) => self.composing = !text.is_empty(),
-                    Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => self.composing = false,
-                    _ => {}
-                }
-                composing |= self.composing || matches!(event, Event::Ime(ImeEvent::Commit(_)));
-            }
-        });
-        composing
-    }
 }
 
 // Keep the two glyphs for as long as possible before shrinking them. Split
@@ -258,7 +237,7 @@ fn clear_value(query: &mut String, response: &mut Response, hint: &str) {
         query.clear();
         response.mark_changed();
     }
-    TextEdit::store_state(&response.ctx, response.id, Default::default());
+    reset_query(&response.ctx, response.id);
     response.ctx.request_repaint();
 }
 
@@ -283,6 +262,9 @@ impl SearchBar<'_> {
         let previous = ui
             .data(|d| d.get_temp::<State>(key))
             .filter(|state| frame.wrapping_sub(state.frame) <= 1);
+        if previous.is_none() {
+            reset_query(ui.ctx(), edit_id);
+        }
         let mut state = previous.unwrap_or_default();
         state.frame = frame;
         let enabled = self.enabled && ui.is_enabled();
@@ -303,8 +285,8 @@ impl SearchBar<'_> {
             ui.memory_mut(|m| m.request_focus(edit_id));
             state.focus_pending = false;
         }
+        cancel_query_escape(ui.ctx(), edit_id);
         let back = state.back(ui, enabled);
-        let composing = state.composing(ui, ui.memory(|m| m.has_focus(edit_id)));
         let empty = self.query.is_empty();
         let (alpha, finish) = state.cleanup(ui, now, empty);
         if finish {
@@ -396,26 +378,28 @@ impl SearchBar<'_> {
         visuals.selection.stroke.color = colors.primary;
         visuals.text_cursor.stroke.color = colors.primary;
         edit.multiply_opacity(alpha);
-        let mut response = edit.add(
-            TextEdit::singleline(self.query)
-                .id(edit_id)
-                .frame(false)
-                .hint_text(
-                    egui::RichText::new(if wrapped.is_some() { "" } else { hint })
-                        .font(label_font)
-                        .color(tint),
-                )
-                .font(font)
-                .text_color(foreground)
-                .interactive(enabled)
-                .margin(Margin::ZERO)
-                .min_size(vec2(0., height))
-                .desired_width(f32::INFINITY)
-                .vertical_align(Align::Center)
-                .horizontal_align(if rtl { Align::Max } else { Align::Min })
-                .return_key(None),
+        let (mut response, submitted, preediting) = edit_query(
+            &mut edit,
+            edit_id,
+            self.query,
+            enabled,
+            Margin::ZERO,
+            font,
+            |editor| {
+                editor
+                    .hint_text(
+                        egui::RichText::new(if wrapped.is_some() { "" } else { hint })
+                            .font(label_font)
+                            .color(tint),
+                    )
+                    .text_color(foreground)
+                    .min_size(vec2(0., height))
+                    .vertical_align(Align::Center)
+                    .horizontal_align(if rtl { Align::Max } else { Align::Min })
+            },
         );
-        if self.query.is_empty()
+        if !preediting
+            && self.query.is_empty()
             && let Some(label) = wrapped
         {
             let align = if rtl {
@@ -434,10 +418,6 @@ impl SearchBar<'_> {
         if enabled && pad.clicked() {
             response.request_focus();
         }
-        let submitted = enabled
-            && !composing
-            && response.has_focus()
-            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // Keep the action and suggestion IDs stable on the first keystroke.
         // The editor can add text on the very frame the pointer targets Cancel.
         let (target, clear_opacity) = if empty && !self.query.is_empty() {
@@ -462,7 +442,6 @@ impl SearchBar<'_> {
                 .show_at(&button_ui, clear_id, target, target.center(), clear_opacity);
             if clear.clicked() {
                 clear_value(self.query, &mut response, self.hint);
-                state.composing = false;
                 response.request_focus();
             }
             response |= clear.clone();

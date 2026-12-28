@@ -5,6 +5,79 @@
 use super::*;
 use miuix::nav::{CrossActivitySample, NavDriver};
 
+// AppContent uses NavCornerClipMode.All for CrossActivity. Both moving
+// layers expose their corners, including the page revealed by a back swipe.
+fn cross_activity_radius(enabled: bool, relative_depth: f32, scale: f32) -> f32 {
+    if enabled && relative_depth != 0. && relative_depth.abs() < 1. {
+        32. * scale
+    } else {
+        0.
+    }
+}
+
+// The shell uses egui's layer transform for both painting and hit testing.
+// It moves mesh vertices, but screen-space glass samples need the same move.
+fn align_home_glass(shape: &mut egui::Shape, screen: egui::Rect, transform: TSTransform) {
+    match shape {
+        egui::Shape::Mesh(mesh)
+            if matches!(
+                mesh.texture_id,
+                crate::demo::BACKDROP | crate::gpu::NAV_BLUR
+            ) =>
+        {
+            for vertex in &mut std::sync::Arc::make_mut(mesh).vertices {
+                vertex.uv = ((transform * vertex.pos - screen.min) / screen.size()).to_pos2();
+            }
+        }
+        egui::Shape::Vec(shapes) => {
+            for child in shapes {
+                align_home_glass(child, screen, transform);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn show_cross_activity_home(
+    ctx: &Context,
+    viewport: egui::Rect,
+    depth: f32,
+    transform: TSTransform,
+    corner_clip: bool,
+    squircle: bool,
+    shell: impl FnOnce(),
+) {
+    let radius = cross_activity_radius(corner_clip, depth, transform.scaling);
+    let layer = LayerId::background();
+    let painter = egui::Painter::new(ctx.clone(), layer, viewport);
+    // Leave the stationary backdrop and persistent rail outside this group.
+    let start = if radius > 0. {
+        painter.add(egui::Shape::Noop)
+    } else {
+        ctx.graphics_mut(|g| g.entry(layer).next_idx())
+    };
+    shell();
+    let screen = ctx.screen_rect();
+    if transform != TSTransform::IDENTITY && screen.is_positive() {
+        let clip = viewport.intersect(transform.inverse() * viewport);
+        ctx.graphics_mut(|graphics| {
+            let list = graphics.entry(layer);
+            for i in start.0..list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
+                    item.clip_rect = item.clip_rect.intersect(clip);
+                    align_home_glass(&mut item.shape, screen, transform);
+                });
+            }
+        });
+    }
+    if radius > 0. {
+        // Navigation masks are in window coordinates. The shell's commands
+        // stay on their original layer and render directly into the group.
+        let outline = NavSourceShape::Corners([radius; 4]).outline(transform * viewport, squircle);
+        crate::gpu::nav_filter(&painter, start, &outline, 1.);
+    }
+}
+
 pub(crate) struct Transition<'a> {
     pub(crate) screen: egui::Rect,
     pub(crate) palette: Palette,
@@ -57,7 +130,8 @@ impl Transition<'_> {
                 effect.show(&layer, host, p.page_surface, |ui| content(ui, &layer));
             }
         } else if let Some(sample) = self.cross {
-            let frame = sample.frame_at_depth(depth - layer.index as f32, layer.removing);
+            let relative_depth = depth - layer.index as f32;
+            let frame = sample.frame_at_depth(relative_depth, layer.removing);
             if is_upper && self.dim {
                 let amount = if p.dark { 0.8 } else { 0.2 };
                 let alpha = sample.frame_at_depth(depth.fract(), false).scrim * amount;
@@ -74,11 +148,7 @@ impl Transition<'_> {
             layer.show(host, screen, p.page_surface, |ui| content(ui, &layer));
             let transform = frame.transform(screen);
             nav_transform_group(host.painter(), start, transform);
-            let radius = if self.corner_clip && is_upper {
-                32. * frame.scale
-            } else {
-                0.
-            };
+            let radius = cross_activity_radius(self.corner_clip, relative_depth, frame.scale);
             let outline =
                 NavSourceShape::Corners([radius; 4]).outline(transform * screen, self.squircle);
             crate::gpu::nav_filter(host.painter(), start, &outline, frame.opacity);
@@ -88,6 +158,75 @@ impl Transition<'_> {
                 layer.opacity = 1.;
             }
             layer.show(host, screen, p.page_surface, |ui| content(ui, &layer));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_scale_moves_backdrop_samples_but_preserves_icon_uvs() {
+        use egui::{Rect, Shape, TextureId, pos2};
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(960., 640.));
+        let pane = Rect::from_min_max(pos2(180., 0.), screen.max);
+        let transform = miuix::nav::CrossActivityFrame {
+            scale: 0.9,
+            translation: vec2(-48., 6.),
+            ..Default::default()
+        }
+        .transform(pane);
+        let mut shapes = Shape::Vec(
+            [
+                crate::demo::BACKDROP,
+                crate::gpu::NAV_BLUR,
+                TextureId::Managed(1),
+            ]
+            .map(|id| {
+                Shape::image(
+                    id,
+                    pane,
+                    Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                    egui::Color32::WHITE,
+                )
+            })
+            .into(),
+        );
+        align_home_glass(&mut shapes, screen, transform);
+        let Shape::Vec(items) = shapes else {
+            unreachable!()
+        };
+        for shape in items {
+            let Shape::Mesh(mesh) = shape else {
+                panic!("expected image")
+            };
+            for vertex in &mesh.vertices {
+                if mesh.texture_id == TextureId::Managed(1) {
+                    assert_eq!(pane.min + vertex.uv.to_vec2() * pane.size(), vertex.pos);
+                } else {
+                    let sample = screen.min + vertex.uv.to_vec2() * screen.size();
+                    assert!(sample.distance(transform * vertex.pos) < 0.001);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cross_activity_rounds_both_moving_layers_but_neither_settled_layer() {
+        let mut driver = NavDriver::new(2);
+        driver.set_cross_activity(true);
+        assert!(driver.begin_back(0.));
+        for progress in [0.125, 0.5, 0.875] {
+            driver.predict_back(progress);
+            for index in [1., 2.] {
+                let d = driver.depth() - index;
+                assert_eq!(cross_activity_radius(true, d, 0.9375), 30.);
+                assert_eq!(cross_activity_radius(false, d, 0.9375), 0.);
+            }
+        }
+        for d in [-2., -1., 0., 1., 2.] {
+            assert_eq!(cross_activity_radius(true, d, 1.), 0.);
         }
     }
 }

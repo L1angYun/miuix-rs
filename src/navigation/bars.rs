@@ -326,25 +326,19 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         if !crate::typography::uses_platform_metrics(ui) {
             style = style.line_height(14. / 12.);
         }
-        Some(Caption::layout(
-            ui,
-            self.labels[index],
-            style,
-            width,
-            selected,
-            F,
-        ))
+        let mut caption = Caption::layout(ui, self.labels[index], style, width, selected, F);
+        if caption.platform && !caption.galley.elided && caption.galley.rows.len() == 1 {
+            // Column positions the whole Text composable at an integer
+            // pixel before TextAlign.Center centers its fractional ink.
+            let extra = (width - column_width(ui, &caption.galley)).max(0.);
+            caption.offset.x += centered(extra, ui.pixels_per_point()) - extra * 0.5;
+        }
+        Some(caption)
     }
 
     fn bar_surface(&self, ui: &Ui, rect: Rect, id: Id) {
         let p = Palette::of(ui);
-        // HorizontalDivider draws a 0.75 dp stroke, even when its canvas
-        // height rounds to a different number of physical pixels.
-        let divider = if F {
-            self.bar_divider(ui)
-        } else {
-            self.divider_size()
-        };
+        let divider = self.bar_divider(ui);
         let radius = if F { self.bar.radius } else { 0. };
         let inner = if F { rect.shrink(divider) } else { rect };
         // Compose installs the gesture consumer inside the floating row's
@@ -416,11 +410,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             ui.painter().rect_filled(rect, 0., fill);
         }
         if !F && self.divider {
-            ui.painter_at(rect).rect_filled(
-                Rect::from_min_size(rect.min, vec2(rect.width(), divider)),
-                0.,
-                p.divider,
-            );
+            crate::Divider::horizontal().paint(&ui.painter_at(rect), rect, p.divider);
         }
     }
 

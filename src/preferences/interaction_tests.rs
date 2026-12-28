@@ -145,6 +145,49 @@ fn auxiliary_clicks_do_not_toggle_the_switch() {
 }
 
 #[test]
+fn optional_value_and_chevron_preserve_focus_on_custom_actions() {
+    for slider in [false, true] {
+        let ctx = Context::default();
+        let draw = |events, decorated| {
+            frame(&ctx, events, |ui| {
+                let action =
+                    |ui: &mut Ui| ui.allocate_exact_size(Vec2::splat(24.), Sense::click()).1;
+                if slider {
+                    let mut target = None;
+                    let mut volume = 0.5;
+                    let mut row = SliderPreference::new("Volume", &mut volume, 0.0..=1.)
+                        .end_actions(|ui| target = Some(action(ui)));
+                    if decorated {
+                        row = row.clickable();
+                    }
+                    let result = row.show_with_finished(ui);
+                    assert!(!result.inner.finished && !result.inner.response.changed());
+                    (result.response, target.unwrap())
+                } else {
+                    let mut row = ArrowPreference::new("Language");
+                    if decorated {
+                        row = row.value_text("English");
+                    }
+                    let result = row.show(ui, action);
+                    (result.response, result.inner)
+                }
+            })
+            .0
+        };
+        let (_, original) = draw(vec![], false);
+        original.request_focus();
+        let (_, moved) = draw(vec![], true);
+        assert_eq!(moved.id, original.id);
+        assert!(moved.has_focus());
+        let (row, action) = draw(keyboard(Key::Enter, true), true);
+        assert!(action.clicked() && !row.clicked());
+        let (_, restored) = draw(keyboard(Key::Enter, false), false);
+        assert_eq!(restored.id, original.id);
+        assert!(restored.has_focus());
+    }
+}
+
+#[test]
 fn glass_slots_share_the_row_bounds_and_only_the_label_opens_the_menu() {
     use crate::GlassDropdownPreference;
     for align in [Align::Min, Align::Max] {
@@ -286,6 +329,34 @@ fn passive_choices_ignore_pointer_and_keyboard_but_keep_enabled_ink() {
         let (after, _) = draw(keyboard(Key::Space, true));
         assert!(after.iter().all(|r| !r.clicked() && !r.changed()));
         draw(keyboard(Key::Space, false));
+    }
+}
+
+#[test]
+fn checkbox_release_uses_the_live_binding_and_drops_a_read_only_press() {
+    let ctx = Context::default();
+    let draw = |events, checked: &mut bool, read_only| {
+        frame(&ctx, events, |ui| {
+            if read_only {
+                ui.add(CheckboxPreference::read_only("Sync", *checked))
+            } else {
+                ui.add(CheckboxPreference::new("Sync", checked))
+            }
+        })
+        .0
+    };
+    let mut checked = false;
+    let row = draw(vec![], &mut checked, false);
+    for pos in [row.rect.center(), row.rect.left_center() + vec2(29., 0.)] {
+        draw(pointer(pos, true), &mut checked, false);
+        checked = true;
+        let click = draw(pointer(pos, false), &mut checked, false);
+        assert!(click.changed() && !checked);
+
+        draw(pointer(pos, true), &mut checked, false);
+        draw(vec![], &mut checked, true);
+        let release = draw(pointer(pos, false), &mut checked, false);
+        assert!(!release.clicked() && !release.changed() && !checked);
     }
 }
 
@@ -457,6 +528,48 @@ fn custom_bottom_control_and_slider_drag_leave_the_heading_idle() {
 }
 
 #[test]
+fn narrow_slider_insets_allow_the_configured_track_and_preserve_asymmetry() {
+    let asymmetric = Margin {
+        left: 30,
+        right: 4,
+        ..Margin::same(16)
+    };
+    for align in [Align::Min, Align::Max] {
+        for range in [false, true] {
+            for (margin, thickness, left, right) in
+                [(Margin::same(16), 48., 9., 9.), (asymmetric, 28., 30., 4.)]
+            {
+                let (row, _) = frame(&Context::default(), vec![], |ui| {
+                    let mut narrow = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(68., 180.)))
+                            .layout(Layout::top_down(align)),
+                    );
+                    if range {
+                        RangeSliderPreference::new("A", &mut [0., 1.], 0.0..=1.)
+                            .inside_margin(margin)
+                            .thickness(thickness)
+                            .thickness(f32::NAN)
+                            .show(&mut narrow)
+                    } else {
+                        SliderPreference::new("A", &mut 0.5, 0.0..=1.)
+                            .inside_margin(margin)
+                            .thickness(thickness)
+                            .thickness(0.)
+                            .show(&mut narrow)
+                    }
+                });
+                let track = row.inner.rect;
+                assert_eq!(track.height(), thickness);
+                assert!(track.width() > thickness);
+                assert_eq!(track.left(), left);
+                assert_eq!(track.right(), 68. - right);
+            }
+        }
+    }
+}
+
+#[test]
 fn slider_and_range_report_completion_on_unchanged_taps_but_not_header_clicks() {
     for range in [false, true] {
         let ctx = Context::default();
@@ -490,6 +603,15 @@ fn slider_and_range_report_completion_on_unchanged_taps_but_not_header_clicks() 
         let edit = draw(pointer(knob, false));
         assert!(edit.inner.finished && !edit.inner.response.changed());
         assert!(!edit.response.clicked());
+        edit.inner.response.request_focus();
         assert!(!draw(vec![]).inner.finished);
+        let key = draw(keyboard(Key::ArrowRight, true));
+        assert!(key.inner.response.changed() && key.inner.finished);
+        assert!(!key.response.clicked());
+        assert!(!draw(keyboard(Key::ArrowRight, false)).inner.finished);
+        key.response.request_focus();
+        let heading = draw(keyboard(Key::Enter, true));
+        assert!(heading.response.clicked());
+        assert!(!heading.inner.response.changed() && !heading.inner.finished);
     }
 }

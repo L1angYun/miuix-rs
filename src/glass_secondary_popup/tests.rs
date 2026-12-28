@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{CentralPanel, Color32, PointerButton, Pos2, RawInput, TouchPhase};
+use egui::{CentralPanel, Color32, PointerButton, Pos2, RawInput, Shape, TouchPhase};
 
 fn host() -> Rect {
     Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))
@@ -71,6 +71,82 @@ fn interrupted_spring_and_cancelled_predictive_back_are_continuous() {
     assert_eq!(motion.fraction(), 1.);
     motion.update(2., false, 0., false);
     assert_eq!(motion.fraction(), 0.);
+}
+
+#[test]
+fn reopening_after_committed_back_resets_only_the_gesture() {
+    let mut motion = Motion::default();
+    motion.update(0., true, 0., true);
+    motion.update(1., true, 0.75, true);
+    motion.update(1.01, false, 0., true);
+    motion.update(1.06, false, 0., true);
+    let (progress, velocity) = (motion.progress, motion.velocity);
+    assert!(progress > 0. && progress < 1.);
+    assert_eq!(motion.fraction(), progress * 0.25);
+    motion.update(1.07, true, 0., true);
+    assert_eq!((motion.fraction(), motion.velocity), (progress, velocity));
+    assert_eq!((motion.back, motion.back_velocity), (0., 0.));
+}
+
+#[test]
+fn cancellation_is_scoped_to_the_contact_that_pressed_the_backdrop() {
+    let mut state = State {
+        frame: Some(anchor()),
+        ..Default::default()
+    };
+    let pos = pos2(50., 400.);
+    let touch = |id, phase| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    for (cancel, dismiss) in [(1, false), (2, true)] {
+        assert!(!state.outside_release(&[touch(1, TouchPhase::Start), button(pos, true)], host(),));
+        assert_eq!(
+            state.outside_release(
+                &[touch(cancel, TouchPhase::Cancel), button(pos, false)],
+                host(),
+            ),
+            dismiss
+        );
+    }
+}
+
+#[test]
+fn submenu_hit_layer_follows_the_trigger_while_both_levels_expand() {
+    let ctx = Context::default();
+    let trigger = Rect::from_min_size(pos2(30., 40.), Vec2::splat(36.));
+    let id = Id::new("primary");
+    let mut open = true;
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(host()),
+            ..Default::default()
+        },
+        |ctx| {
+            let popup =
+                GlassSecondaryPopup::new("animated submenu", anchor()).primary(id, trigger, 0.5);
+            let key = popup.id.with("state");
+            let output = popup
+                .show(ctx, &mut open, |ui| {
+                    ui.allocate_response(vec2(ui.available_width(), 72.), Sense::click())
+                })
+                .unwrap();
+            let transform = ctx
+                .layer_transform_to_global(output.inner.layer_id)
+                .unwrap();
+            assert!((transform * trigger.center()).distance(trigger.center()) < 0.01);
+            let frame = ctx
+                .data(|d| d.get_temp::<State>(key))
+                .unwrap()
+                .frame
+                .unwrap();
+            assert_eq!(frame, transform * output.response.rect);
+            assert!(frame.contains(transform * output.inner.interact_rect.center()));
+        },
+    );
 }
 
 #[test]

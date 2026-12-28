@@ -259,6 +259,31 @@ fn moving_and_releasing_in_one_packet_after_a_hold_cannot_freeze_a_snap() {
 }
 
 #[test]
+fn coalesced_vertical_move_and_release_preserve_the_final_drag_delta() {
+    for (start, pixels, target) in [(9, -48., 10), (1, 48., 0)] {
+        let mut s = Scene::new(start);
+        s.down(s.center);
+        let end = s.center + vec2(0., pixels);
+        // No intermediate frame marked the picker as dragged.
+        s.frame(vec![Event::PointerMoved(end), button(end, false)]);
+        s.assert_rest(target, &[target]);
+    }
+}
+
+#[test]
+fn a_horizontal_swipe_cannot_become_a_vertical_fling() {
+    let mut s = Scene::new(5);
+    s.down(s.center);
+    let side = s.center + vec2(48., -8.);
+    let end = side - vec2(0., 40.);
+    s.frame(vec![Event::PointerMoved(side)]);
+    s.frame(vec![Event::PointerMoved(end)]);
+    assert!(s.y(5).abs() < 0.01);
+    s.frame(vec![button(end, false)]);
+    s.assert_rest(5, &[]);
+}
+
+#[test]
 fn previewing_another_row_then_returning_does_not_fire_a_change() {
     let mut s = Scene::new(5);
     s.drag(-45.);

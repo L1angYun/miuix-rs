@@ -132,6 +132,18 @@ pub fn run(
 struct PendingFrame {
     output: (egui::FullOutput, bool),
     retry_at: Instant,
+    stale: bool,
+}
+
+impl PendingFrame {
+    fn refresh(self, (mut out, popup): (egui::FullOutput, bool)) -> (egui::FullOutput, bool) {
+        // The renderer has not seen the earlier atlas updates. Keep those in
+        // order, but only present the current layout, cursor and IME anchor.
+        let mut textures = self.output.0.textures_delta;
+        textures.append(out.textures_delta);
+        out.textures_delta = textures;
+        (out, popup)
+    }
 }
 
 #[derive(Default)]
@@ -159,10 +171,19 @@ impl Repaint {
     }
 
     fn timed_out(&mut self, now: Instant, output: (egui::FullOutput, bool)) {
-        // Preserve texture deltas until this exact output can be presented.
         let retry_at = now + Duration::from_millis(33);
-        self.pending = Some(PendingFrame { output, retry_at });
+        self.pending = Some(PendingFrame {
+            output,
+            retry_at,
+            stale: false,
+        });
         self.next = Some(retry_at);
+    }
+
+    fn invalidate_layout(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.stale = true;
+        }
     }
 
     fn presented(&mut self, started: Instant, delay: Duration, retried: bool) {
@@ -310,6 +331,7 @@ impl View {
                 if dialog {
                     return;
                 }
+                let previous = (self.size, self.scale);
                 match event {
                     WindowEvent::Resized(s) => self.size = [s.width, s.height],
                     WindowEvent::ScaleFactorChanged {
@@ -322,12 +344,17 @@ impl View {
                     }
                     _ => {}
                 }
+                if previous != (self.size, self.scale) {
+                    self.repaint.invalidate_layout();
+                }
             }
             WindowEvent::ThemeChanged(_) if !dialog => {}
             _ if !dialog::accepts_input(event, dialog, active) => return,
             WindowEvent::CursorMoved { .. } => self.cursor_known = true,
             WindowEvent::CursorLeft { .. } => self.cursor_known = false,
-            WindowEvent::MouseInput { .. } if !self.cursor_known => {
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+                if !self.cursor_known =>
+            {
                 let window = self
                     .dialog
                     .as_ref()
@@ -403,6 +430,7 @@ impl View {
             let owner = !suspended && self.window.is_focused()?;
             let child = !suspended && self.dialog.as_ref().is_some_and(Dialog::focused);
             if let Some(event) = dialog::focus_event(&mut self.focused, owner, child) {
+                self.repaint.invalidate_layout();
                 if !self.focused {
                     self.cursor_known = false;
                 }
@@ -437,9 +465,15 @@ impl View {
             // Wait for the native Close message to become an Escape press.
             return Ok(());
         }
-        let retry = self.repaint.pending.is_some();
+        let mut retry = false;
         let (out, requested) = match self.repaint.pending.take() {
-            Some(saved) => saved.output,
+            Some(saved) if saved.stale && !smoke => {
+                saved.refresh(self.output(custom_caption, probe)?)
+            }
+            Some(saved) => {
+                retry = true;
+                saved.output
+            }
             None => self.output(custom_caption, probe)?,
         };
         let popup = self.dialog.is_some() && dialog::use_surface(&self.ctx, was_dialog, requested);

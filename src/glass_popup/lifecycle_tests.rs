@@ -107,6 +107,45 @@ fn outside_drag_belongs_to_initial_down_and_cancel_never_dismisses() {
 }
 
 #[test]
+fn cancelled_row_press_does_not_turn_a_synthetic_release_into_selection() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let clicks = Cell::new(0);
+    let frame = |time, events| {
+        let mut id = Id::NULL;
+        run(&ctx, time, events, |ui| {
+            let trigger = ui.button("Options");
+            id = Popup::default_response_id(&trigger);
+            GlassDropdownPopup::new(&trigger)
+                .open(true)
+                .collapse_on_selection(false)
+                .on_item_click(|_| clicks.set(clicks.get() + 1))
+                .show(&[DropdownEntry::new(&[DropdownItem::new("Choose")])]);
+        });
+        id
+    };
+    frame(0., vec![]);
+    let id = frame(0.1, vec![]);
+    let pos = ctx.read_response(id).unwrap().rect.center();
+    frame(0.2, mouse(pos, true));
+    frame(
+        0.21,
+        vec![Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Cancel,
+            pos,
+            force: None,
+        }],
+    );
+    frame(0.22, mouse(pos, false));
+    assert_eq!(clicks.get(), 0);
+    frame(0.3, mouse(pos, true));
+    frame(0.31, mouse(pos, false));
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
 fn icon_submenu_has_its_own_focus_layer_and_back_restores_parent_geometry() {
     for rtl in [false, true] {
         let ctx = Context::default();
@@ -310,10 +349,28 @@ fn completion_can_reopen_the_same_controlled_menu_before_the_next_click() {
         }
         assert_eq!(finished.get(), 1);
         assert!(visible.get() && Popup::is_id_open(&ctx, id));
-        let row = ctx.read_response(id).unwrap().rect.center_top() + vec2(0., 30.);
+        // The callback has mounted a fresh arc in the very same frame.
+        // egui hit-tests the last presented widgets before advancing the
+        // spring. Their Response rects are still in unscaled layer space.
+        let popup = ctx.read_response(id).unwrap();
+        let local = popup.rect.center_top() + vec2(0., 30.);
+        let transform = ctx.layer_transform_to_global(popup.layer_id);
+        assert_eq!(transform.is_some(), animate);
+        let row = transform.unwrap_or_default() * local;
+        let clip = ctx
+            .data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+            .unwrap()
+            .frame
+            .unwrap();
+        assert!(clip.contains(row));
+        assert_eq!(clip.contains(local), !animate);
         frame(1.7, mouse(row, true));
         frame(1.72, mouse(row, false));
-        assert_eq!(selected.get(), 1);
+        assert_eq!(
+            selected.get(),
+            1,
+            "animate={animate}, point={row:?}, clip={clip:?}"
+        );
         assert!(!visible.get());
         frame(2., vec![]);
         frame(3., vec![]);
@@ -441,6 +498,149 @@ fn back_keys_are_consumed_while_live_and_propagate_during_exit() {
         frame(1.02, key(back));
         assert_eq!((requests.get(), page.get()), (2, 1), "{back:?}");
     }
+}
+
+#[test]
+fn a_scaled_dropdown_distinguishes_disabled_visible_and_clipped_rows() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let selected = Cell::new(None);
+    let requests = Cell::new(0);
+    let items = [
+        DropdownItem::new("Disabled").enabled(false),
+        DropdownItem::new("Visible"),
+        DropdownItem::new("Clipped"),
+    ];
+    let frame = |time, events| {
+        let mut id = Id::NULL;
+        run(&ctx, time, events, |ui| {
+            let trigger = ui.button("Menu");
+            id = Popup::default_response_id(&trigger);
+            GlassDropdownPopup::new(&trigger)
+                .open(true)
+                .back_progress(0.5)
+                .collapse_on_selection(false)
+                .on_item_click(|index| selected.set(Some(index)))
+                .on_dismiss_request(|| requests.set(requests.get() + 1))
+                .show(&[DropdownEntry::new(&items)]);
+        });
+        id
+    };
+    frame(0., vec![]);
+    let id = frame(0.1, vec![]);
+    let popup = ctx.read_response(id).unwrap();
+    let transform = ctx.layer_transform_to_global(popup.layer_id).unwrap();
+    let clip = ctx
+        .data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+        .unwrap()
+        .frame
+        .unwrap();
+    let rows = popup.rect.shrink2(vec2(0., 8.));
+    let [disabled, visible, hidden] = [0, 1, 2].map(|i| {
+        transform
+            * (rows.center_top() + vec2(0., rows.height() * (i as f32 + 0.5) / items.len() as f32))
+    });
+    assert!(clip.contains(disabled) && clip.contains(visible));
+    assert!(!clip.contains(hidden));
+    let click = |time, point| {
+        frame(time, mouse(point, true));
+        frame(time + 0.01, mouse(point, false));
+    };
+    click(0.2, disabled);
+    assert_eq!((selected.get(), requests.get()), (None, 0));
+    click(0.3, hidden);
+    assert_eq!((selected.get(), requests.get()), (None, 1));
+    click(0.4, visible);
+    assert_eq!((selected.get(), requests.get()), (Some((0, 1)), 1));
+}
+
+#[test]
+fn preview_clips_live_rows_to_the_same_fraction_as_the_painted_arc() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let clicks = Cell::new(0);
+    let requests = Cell::new(0);
+    let frame = |time, events, back| {
+        let mut last = None;
+        let mut id = Id::NULL;
+        run(&ctx, time, events, |ui| {
+            let anchor = ui.button("Menu");
+            id = Popup::default_response_id(&anchor);
+            GlassDropdownPopup::new(&anchor)
+                .open(true)
+                .back_progress(back)
+                .on_dismiss_request(|| requests.set(requests.get() + 1))
+                .show_content(|ui| {
+                    for _ in 0..3 {
+                        let hit =
+                            ui.allocate_response(vec2(ui.available_width(), 60.), Sense::click());
+                        if hit.clicked() {
+                            clicks.set(clicks.get() + 1);
+                        }
+                        last = Some(hit);
+                    }
+                });
+        });
+        let panel = ctx
+            .data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+            .unwrap()
+            .frame
+            .unwrap();
+        (panel, last.unwrap())
+    };
+    frame(0., vec![], 0.);
+    let (full, last) = frame(0.1, vec![], 0.);
+    let pos = last.rect.center();
+    assert!(full.contains(pos));
+    let (panel, clipped) = frame(0.2, vec![], 0.5);
+    assert!(!panel.contains(pos));
+    assert!(!clipped.interact_rect.is_positive());
+    let transform = ctx.layer_transform_to_global(clipped.layer_id).unwrap();
+    assert!((transform * full.min).distance(panel.min) < 0.01);
+    assert!(((transform * full).width() - panel.width()).abs() < 0.01);
+    frame(0.3, mouse(pos, true), 0.5);
+    frame(0.31, mouse(pos, false), 0.5);
+    assert_eq!((requests.get(), clicks.get()), (1, 0));
+    frame(0.4, vec![], 0.);
+    assert!(ctx.layer_transform_to_global(last.layer_id).is_none());
+    frame(0.5, mouse(pos, true), 0.);
+    frame(0.51, mouse(pos, false), 0.);
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
+fn an_interrupted_exit_keeps_scroll_but_a_finished_exit_drops_it() {
+    use egui::scroll_area::State;
+    let ctx = Context::default();
+    let frame = |time, open| {
+        let mut id = Id::NULL;
+        run(&ctx, time, vec![], |ui| {
+            let anchor = ui.button("Menu");
+            id = Popup::default_response_id(&anchor);
+            GlassDropdownPopup::new(&anchor)
+                .open(open)
+                .show_content(|ui| {
+                    ui.allocate_space(vec2(ui.available_width(), 900.));
+                });
+        });
+        ctx.data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+            .and_then(|state| state.picture.map(|p| p.scroll))
+    };
+    frame(0., true);
+    let scroll = frame(1., true).unwrap();
+    let mut state = State::load(&ctx, scroll).unwrap();
+    state.offset.y = 130.;
+    state.store(&ctx, scroll);
+    frame(1.01, false);
+    frame(1.05, false);
+    assert_eq!(frame(1.06, true), Some(scroll));
+    assert_eq!(State::load(&ctx, scroll).unwrap().offset.y, 130.);
+    frame(2., true);
+    frame(2.01, false);
+    assert!(frame(3., false).is_none());
+    assert!(State::load(&ctx, scroll).is_none());
+    let reopened = frame(4., true).unwrap();
+    assert_eq!(State::load(&ctx, reopened).unwrap().offset.y, 0.);
 }
 
 #[test]

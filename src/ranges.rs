@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 use crate::{
     controls::{
         SliderPointer, SliderPoints, SliderResponse, SliderScale as Scale, paint_slider_track,
-        reading_rtl, slider_fraction, slider_pointer, thumb_scale,
+        reading_rtl, slider_fraction, slider_hover, slider_pointer, thumb_scale,
     },
     egui::{
         EventFilter, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo,
@@ -207,6 +207,9 @@ fn pointer_edit(
     } else {
         ui.data(|data| data.get_temp::<Grab>(grab_id))?
     };
+    if !pointer.moved {
+        return Some((grab.thumb, None));
+    }
     let target = x - grab.offset.unwrap_or_default();
     // A continued outward drag transfers ownership only once both ends
     // coincide. Keep the original offset even when focus changes thumbs.
@@ -220,9 +223,7 @@ fn pointer_edit(
     grab.last_x = x;
     ui.data_mut(|d| {
         d.insert_temp(last_id, grab.thumb);
-        if pointer.released {
-            d.remove::<Grab>(grab_id);
-        } else {
+        if !pointer.released {
             d.insert_temp(grab_id, grab);
         }
     });
@@ -313,25 +314,34 @@ impl RangeSlider<'_> {
 
         let enabled = ui.is_enabled();
         let mut active = None;
+        let mut pressing = None;
         let gesture = thumbs
             .iter()
             .map(|r| slider_pointer(ui, r, false, || self.points.gesture_key(scale, rtl)))
-            .find(|g| g.pressed || g.edit.is_some() || g.finished)
+            .find(|g| g.pending.is_some() || g.edit.is_some() || g.cancelled)
             .unwrap_or_default();
         let pointer = gesture.edit.as_ref();
         if enabled {
             let grabbed = gesture.grabbed(ui, layout.id, initial);
-            let grab_centers = if pointer.is_some_and(|p| p.started) {
+            let grab_centers = if gesture.pending.is_some() || pointer.is_some_and(|p| p.started) {
                 grabbed.map(locate)
             } else {
                 centers
             };
+            if let Some(origin) = gesture.pending {
+                let x = mirror(origin.x);
+                let last = ui
+                    .data(|d| d.get_temp::<usize>(layout.id.with("last-thumb")))
+                    .unwrap_or_default();
+                let grab = Grab::new(grab_centers, x, x, last, radius * 1.22);
+                pressing = grab.offset.map(|_| grab.thumb);
+            }
             if let Some(pointer) = pointer
                 && let Some((i, x)) =
                     pointer_edit(ui, layout.id, &thumbs, grab_centers, mirror, pointer)
             {
                 active = (!pointer.released).then_some(i);
-                if travel > 0.0 {
+                if travel > 0.0 && pointer.moved {
                     let mut target = match x {
                         Some(x) => scale.pointer_value((x - start) / travel),
                         None if scale.steps == 0 => grabbed[i],
@@ -354,10 +364,15 @@ impl RangeSlider<'_> {
             }
         }
 
+        gesture.clear_values::<[f32; 2]>(ui, layout.id);
+        if gesture.finished || gesture.cancelled {
+            ui.data_mut(|d| d.remove::<Grab>(layout.id.with("range-grab")));
+        }
         if values != initial {
             *self.values = values;
         }
         for (i, response) in thumbs.iter_mut().enumerate() {
+            gesture.filter_click(response);
             if values[i] != initial[i] {
                 response.mark_changed();
             }
@@ -411,13 +426,19 @@ impl RangeSlider<'_> {
                 );
             }
 
+            // The two thumb hit regions can overlap. Kotlin evaluates both
+            // distances against the same mouse position on the full track.
+            let mouse = slider_hover(
+                ui,
+                layout.id,
+                thumbs.iter().find_map(Response::hover_pos),
+                gesture.cancelled,
+            );
             for i in [1 - top, top] {
                 let response = &thumbs[i];
                 let center = pos2(physical[i], y);
-                let hovered = response
-                    .hover_pos()
-                    .is_some_and(|p| (p.x - center.x).abs() <= radius * 1.22);
-                let expanded = enabled && active.map_or(hovered, |owner| owner == i);
+                let hovered = mouse.is_some_and(|p| (p.x - center.x).abs() <= radius * 1.22);
+                let expanded = enabled && (active == Some(i) || pressing == Some(i) || hovered);
                 let radius = radius * 0.72 * thumb_scale(ui, response.id.with("scale"), expanded);
 
                 painter.circle_filled(center, radius, knob);

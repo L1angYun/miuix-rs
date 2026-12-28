@@ -251,6 +251,76 @@ fn progressive_header_samples_the_body_then_paints_the_pinned_action() {
 }
 
 #[test]
+fn progressive_header_has_separate_linear_fades_and_sleeps_when_idle() {
+    const BAND: TextureId = TextureId::User(202);
+    let ctx = Context::default();
+    let frame = |time, scroll, mut open| {
+        let mut first = None;
+        let mut last = None;
+        let mut below = None;
+        let mut input = raw(vec![]);
+        input.time = Some(time);
+        let out = ctx.run(input, |ctx| {
+            GlassBottomSheet::new("header-motion")
+                .title("Photos")
+                .progressive_blur(true)
+                .backdrop_texture(TextureId::User(201))
+                .progressive_texture(BAND)
+                .scroll_offset(scroll)
+                .start_action(|ui| first = Some(GlassBottomSheet::header_material_progress(ui)))
+                .end_action(|ui| last = Some(GlassBottomSheet::header_material_progress(ui)))
+                .header_bottom_content(|ui| {
+                    below = Some(GlassBottomSheet::header_material_progress(ui));
+                })
+                .show(ctx, &mut open, |ui| {
+                    assert_eq!(GlassBottomSheet::header_material_progress(ui), 1.);
+                    ui.add_space(220.);
+                });
+        });
+        assert_eq!(first, last);
+        assert_eq!(first, below);
+        let alpha = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == BAND => {
+                mesh.vertices.iter().map(|v| v.color.a()).max()
+            }
+            _ => None,
+        });
+        let repaint = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        (first, alpha, repaint.is_zero())
+    };
+    ctx.style_mut(|style| style.animation_time = 0.);
+    frame(0., 0., true);
+    frame(0.1, 0., true);
+    ctx.style_mut(|style| style.animation_time = 0.2);
+    assert_eq!(frame(1., 0.5, true).0, Some(0.));
+    assert_eq!(frame(1.1, 1., true).0, Some(0.));
+    let (buttons, band, moving) = frame(1.15, 1., true);
+    assert!(moving && (buttons.unwrap() - 0.05 / 0.35).abs() < 0.001);
+    assert!(matches!(band, Some(127..=128)));
+    let (buttons, band, _) = frame(1.2, 1., true);
+    assert_eq!(band, Some(255));
+    assert!((buttons.unwrap() - 0.1 / 0.35).abs() < 0.001);
+    // Reverse in flight. Each tween starts from its own current value.
+    let reversed = frame(1.2, 0., true);
+    assert_eq!(reversed.0, buttons);
+    let (buttons, band, _) = frame(1.25, 0., true);
+    assert!((buttons.unwrap() - (0.1 / 0.35) * (1. - 0.05 / 0.35)).abs() < 0.001);
+    assert!(matches!(band, Some(127..=128)));
+    frame(1.6, 0., true);
+    frame(1.7, 0., true);
+    assert_eq!(frame(1.8, 0., true), (Some(0.), None, false));
+    frame(2., 1., true);
+    frame(2.4, 1., true);
+    frame(2.5, 1., true);
+    assert_eq!(frame(2.6, 1., true), (Some(1.), Some(255), false));
+    // A completed exit discards both fades, including with saved scroll.
+    ctx.style_mut(|style| style.animation_time = 0.);
+    assert_eq!(frame(2.7, 1., false).0, None);
+    ctx.style_mut(|style| style.animation_time = 0.2);
+    assert_eq!(frame(2.8, 1., true).0, Some(0.));
+}
+
+#[test]
 fn fallback_surface_is_opaque_and_overscroll_extends_only_the_body() {
     let ctx = Context::default();
     let rect = Rect::from_min_size(pos2(20., 20.), vec2(200., 100.));

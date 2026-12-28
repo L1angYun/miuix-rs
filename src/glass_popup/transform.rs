@@ -265,10 +265,26 @@ impl TransformMotion {
     }
     pub(super) fn settled(&self) -> bool {
         self.size == 1.
+            && self.velocity == 0.
             && self.center == 1.
+            && self.travel == 0.
+            && self.icon == 1.
             && self.content == 1.
             && self.push == f32::from(self.stacked)
+            && self.push_speed == 0.
+            && self.arrow == f32::from(self.stacked)
+            && self.arrow_speed == 0.
             && !self.secondary.is_recovering()
+    }
+
+    pub(super) fn frame(&self, start: Rect, end: Rect, preview: f32) -> Rect {
+        let progress = 1. - preview.clamp(0., 1.);
+        let push = self.secondary.popup_fraction(self.push).clamp(0., 1.);
+        if self.size == 1. && self.center == 1. && progress == 1. && push == 0. {
+            return end;
+        }
+        let rect = transform_frame(start, end, self.size * progress, self.center * progress);
+        stacked_frame(rect, start, end, push)
     }
 }
 
@@ -301,6 +317,13 @@ fn stacked_frame(rect: Rect, start: Rect, end: Rect, push: f32) -> Rect {
     Rect::from_min_size(rect.min + egui::vec2(x, y), rect.size() - inset)
 }
 
+pub(super) fn align_top(anchor: Rect, window: Rect, height: f32) -> bool {
+    let top = (window.top() + 12.).min(anchor.top()).max(window.top());
+    let below = window.bottom() - 12. - anchor.top();
+    let above = anchor.bottom() - top;
+    height <= below || below >= above
+}
+
 pub(super) fn place(
     anchor: Rect,
     window: Rect,
@@ -317,9 +340,7 @@ pub(super) fn place(
     let left = window.left() + margin;
     let x = x.clamp(left, (window.right() - size.x - margin).max(left));
     let top = (window.top() + margin).min(anchor.top()).max(window.top());
-    let below = window.bottom() - margin - anchor.top();
-    let above = anchor.bottom() - top;
-    let y = if size.y <= below || below >= above {
+    let y = if align_top(anchor, window, size.y) {
         anchor.top()
     } else {
         anchor.bottom() - size.y
@@ -372,15 +393,14 @@ impl Options<'_> {
         let push = motion.secondary.popup_fraction(motion.push).clamp(0., 1.);
         let size = motion.size * progress;
         let radius = egui::lerp(self.radius..=popup.radius, size) * (1. - 0.05 * push);
-        let rect = transform_frame(start, end, size, motion.center * progress);
-        let rect = stacked_frame(rect, start, end, push);
+        let rect = motion.frame(start, end, preview);
         let icon = motion.icon * progress;
         let panel = if self.floating {
             egui::lerp(self.alpha..=1., size.clamp(0., 1.))
         } else {
             icon
         };
-        let mut painter = ctx.layer_painter(layer);
+        let mut painter = ctx.layer_painter(layer).with_clip_rect(popup.host());
         if panel > 0. {
             let face = popup.surface.corner_radius(radius);
             painter.set_opacity(panel);
@@ -396,14 +416,14 @@ impl Options<'_> {
         if let Some(anchor) = self.anchor {
             let commands: Vec<_> = ctx.graphics_mut(|graphics| {
                 let list = graphics.entry(anchor.layer);
-                let shapes = list
-                    .all_entries()
-                    .skip(anchor.shapes.start)
-                    .take(anchor.shapes.len())
-                    .map(|item| item.shape.clone())
-                    .collect();
+                let mut shapes = Vec::new();
                 for i in anchor.shapes.start..anchor.shapes.end.min(list.next_idx().0) {
-                    list.reset_shape(ShapeIdx(i));
+                    list.mutate_shape(ShapeIdx(i), |item| {
+                        let shape = std::mem::replace(&mut item.shape, egui::Shape::Noop);
+                        if icon < 1. && !matches!(shape, egui::Shape::Noop) {
+                            shapes.push(shape);
+                        }
+                    });
                 }
                 shapes
             });
@@ -420,9 +440,7 @@ impl Options<'_> {
             rect,
             motion.content * progress * panel,
             |painter| {
-                let scale = rect.width() / end.width();
-                let transform =
-                    TSTransform::new(rect.min.to_vec2() - end.min.to_vec2() * scale, scale);
+                let transform = super::row_transform(end, rect);
                 for row in picture.rows.iter() {
                     let clip = rect.intersect(transform.mul_rect(row.clip_rect));
                     if clip.is_positive() {
@@ -474,6 +492,26 @@ mod tests {
             place(center, window, size, Align::Center, false).center_top(),
             center.center_top()
         );
+    }
+
+    #[test]
+    fn a_settled_primary_waits_for_the_secondary_arrow_and_then_sleeps() {
+        let mut motion = TransformMotion::default();
+        motion.advance(0., 0., true, true, false);
+        assert!(motion.settled());
+        motion.stacked = true;
+        motion.advance(0.1, 0., false, true, true);
+        assert!(!motion.settled());
+        motion.advance(1.1, 1., false, true, true);
+        assert!(motion.settled());
+        motion.stacked = false;
+        motion.advance(1.2, 0., false, true, true);
+        motion.advance(1.55, 0.35, false, true, true);
+        assert_eq!(motion.push, 0.);
+        assert!(motion.arrow > 0.);
+        assert!(!motion.settled());
+        motion.advance(2.55, 1., false, true, true);
+        assert!(motion.settled());
     }
 
     #[test]

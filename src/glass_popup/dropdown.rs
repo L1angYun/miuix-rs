@@ -201,6 +201,7 @@ pub(crate) fn row(
     let (id, r) = ui.allocate_space(vec2(ui.available_width(), height));
     let press = r.shrink2(vec2(7., 0.));
     let mut hit = ui.interact(press, id, Sense::click());
+    crate::controls::cancel_press(ui, &mut hit);
     hit.rect = r;
     hit.widget_info(|| {
         WidgetInfo::selected(
@@ -211,9 +212,10 @@ pub(crate) fn row(
         )
     });
     let mut painter = ui.painter_at(r);
+    let pressed = hit.is_pointer_button_down_on() && hit.contains_pointer();
     if !hit.enabled() {
         painter.set_opacity(1.);
-    } else if hit.is_pointer_button_down_on() || hit.hovered() || hit.has_focus() {
+    } else if pressed || hit.hovered() || hit.has_focus() {
         let color = if p.dark {
             Color32::WHITE
         } else {
@@ -223,11 +225,7 @@ pub(crate) fn row(
             &painter,
             press,
             15.,
-            color.gamma_multiply(if hit.is_pointer_button_down_on() {
-                0.1
-            } else {
-                0.055
-            }),
+            color.gamma_multiply(if pressed { 0.1 } else { 0.055 }),
         );
     }
     let tint = if !hit.enabled() {
@@ -306,7 +304,14 @@ pub(crate) fn row(
 
 /// Mimic arcFrame by interpolating width and aspect ratio on one
 /// spring, and the center point on a faster (slower on exit) spring.
-pub(super) fn arc_frame(anchor: Rect, area: Rect, left: bool, size: f32, position: f32) -> Rect {
+pub(super) fn arc_frame(
+    anchor: Rect,
+    area: Rect,
+    left: bool,
+    align_top: bool,
+    size: f32,
+    position: f32,
+) -> Rect {
     let start_width = 0.69 * area.width();
     let half_height = 0.1 * start_width;
     let width = egui::lerp(start_width..=area.width(), size);
@@ -320,7 +325,7 @@ pub(super) fn arc_frame(anchor: Rect, area: Rect, left: bool, size: f32, positio
     let high = (area.bottom() - half_height).max(low);
     let y = if anchor.top() > area.top() && anchor.bottom() < area.bottom() {
         anchor.center().y.clamp(low, high)
-    } else if anchor.center().y <= area.center().y {
+    } else if align_top {
         low
     } else {
         high
@@ -355,11 +360,11 @@ mod tests {
         assert!((motion.alpha - 0.75).abs() < 0.001);
         let full = Rect::from_min_size(pos2(12., 50.), vec2(200., 300.));
         let anchor = Rect::from_min_size(pos2(170., 255.), vec2(30., 30.));
-        let start = arc_frame(anchor, full, false, 0., 0.);
+        let start = arc_frame(anchor, full, false, true, 0., 0.);
         assert_eq!(start.right(), full.right());
         assert_eq!(start.center().y, anchor.center().y);
         assert!((start.width() - 138.).abs() < 0.001);
-        assert_eq!(arc_frame(anchor, full, false, 1., 1.), full);
+        assert_eq!(arc_frame(anchor, full, false, true, 1., 1.), full);
     }
 
     #[test]

@@ -156,6 +156,88 @@ fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
 }
 
 #[test]
+fn native_icon_columns_round_placement_in_pixels_on_both_sides() {
+    let row = Rect::from_min_size(pos2(20., 40.), vec2(200., ROW));
+    let scale = 1.5;
+    for rtl in [false, true] {
+        let start = |r: Rect| {
+            if rtl {
+                row.right() - r.right()
+            } else {
+                r.left() - row.left()
+            }
+        };
+        let primary = native_icon_bounds(row, 18., 1., true, rtl, scale);
+        let secondary = native_icon_bounds(row, 18., 1., false, rtl, scale);
+        for rect in [primary, secondary] {
+            assert_eq!(start(rect), CONTENT_PADDING);
+            assert!((rect.size() * scale - Vec2::splat(42.)).length() < 0.001);
+        }
+        // 63 px row, 42 px glyph. The two placements split 21 px differently.
+        assert_eq!(((primary.top() - row.top()) * scale).round(), 10.);
+        assert_eq!(((secondary.top() - row.top()) * scale).round(), 11.);
+        let halfway = native_icon_bounds(row, 18., 0.5, true, rtl, scale);
+        // The inner row starts at -45 px. -22.5 px rounds to -22 px.
+        assert_eq!((start(halfway) * scale).round(), 18. - 22.);
+    }
+}
+
+#[test]
+fn icon_only_rows_keep_the_native_half_dp_divider_between_sections() {
+    for rtl in [false, true] {
+        let ctx = context();
+        let mut panel = Rect::NOTHING;
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let layout = if rtl {
+                            egui::Layout::right_to_left(egui::Align::Min)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Min)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            let mut selected = usize::MAX;
+                            panel = ui
+                                .add(
+                                    GlassNavigationRail::new(
+                                        &mut selected,
+                                        &["", "", ""],
+                                        &[Symbol::HomeScreen, Symbol::Book, Symbol::Settings],
+                                    )
+                                    .secondary_start(2)
+                                    .show_toggle(false)
+                                    .overlay(true),
+                                )
+                                .rect;
+                        });
+                    });
+            },
+        );
+        assert!(!out.shapes.iter().any(|s| matches!(s.shape, Shape::Text(_))));
+        let points = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Path(path) if path.stroke.width == 0.5 && path.points.len() == 2 => {
+                    Some(&path.points)
+                }
+                _ => None,
+            })
+            .unwrap();
+        // Canvas top is rounded first, then its 0.5 dp line is centered.
+        let y = panel.top() + 164. + 0.25;
+        assert_eq!(points[0], pos2(panel.left() + 24., y));
+        assert_eq!(points[1], pos2(panel.right() - 24., y));
+    }
+}
+
+#[test]
 fn nested_toggle_boxes_round_the_hit_target_and_odd_icon_independently() {
     let ctx = context();
     let id = Id::new("capsule");

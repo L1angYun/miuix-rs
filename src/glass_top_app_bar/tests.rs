@@ -63,6 +63,56 @@ fn pinned_frame(
 }
 
 #[test]
+fn compact_visibility_reverses_from_the_drawn_value_after_an_interrupted_drag() {
+    let ctx = Context::default();
+    let sample = |time, visible| {
+        let mut value = 0.;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let id = ui.id().with("compact");
+                    value = alignment::compact(ui, id, visible);
+                    // An additional layout pass cannot consume another spring step.
+                    assert_eq!(alignment::compact(ui, id, visible), value);
+                });
+            },
+        );
+        value
+    };
+    assert_eq!(sample(0., false), 0.);
+    assert_eq!(sample(1., true), 0.);
+    assert_eq!(sample(1.01, true), 0.);
+    let entering = sample(1.08, true);
+    assert!(entering > 0. && entering < 1.);
+    assert_eq!(sample(3., false), entering);
+    assert_eq!(sample(3.01, false), entering);
+    let leaving = sample(3.08, false);
+    assert!(leaving > 0. && leaving < entering);
+    assert_eq!(sample(3.09, true), leaving);
+    assert_eq!(sample(3.10, true), leaving);
+    assert_eq!(sample(4., true), 1.);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(sample(4.01, false), 0.);
+}
+
+#[test]
+fn obstruction_width_uses_the_same_integer_threshold_at_fractional_scales() {
+    for scale in [1.25_f32, 1.375, 1.75, 2.625] {
+        let px = |value: f32| (value * scale).round();
+        let start = px(12.) + px(44.) + px(GAP);
+        let cutoff = start + px(GAP) + px(48.);
+        let limit =
+            |edge| alignment::obstruction_limit(Some(edge / scale), start / scale, GAP, scale);
+        assert_eq!(limit(cutoff - 1.), 0.);
+        assert_eq!(limit(cutoff), px(48.) / scale);
+    }
+}
+
+#[test]
 fn pinned_measurement_effect_and_frame_clock_follow_the_center_spring() {
     for back in [false, true] {
         let ctx = Context::default();

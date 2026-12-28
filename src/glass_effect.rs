@@ -130,6 +130,8 @@ impl<'a> GlassEffect<'a> {
     }
 
     /// Supply up to three fixed-function color layers on a prepared texture.
+    /// With shading disabled, [Self::alpha] scales these layers and leaves
+    /// their underlying blur intact, as in [Self::material_with].
     /// Replaces a previous [Self::material_with] renderer.
     pub fn material(mut self, layers: impl IntoIterator<Item = GlassColorLayer>) -> Self {
         let mut layers = layers.into_iter().fuse();
@@ -284,7 +286,16 @@ impl<'a> GlassEffect<'a> {
         slot: ShapeIdx,
         right_to_left: bool,
     ) -> Option<(TextureId, f32)> {
-        let prepared = self.texture().map(|id| (id, self.alpha));
+        // A prepared texture alone is the finished surface. When it is the
+        // input to explicit unshaded color layers, only those layers fade.
+        let prepared = self.texture().map(|id| {
+            let opacity = if !self.shading && self.layers[0].is_some() {
+                1.0
+            } else {
+                self.alpha
+            };
+            (id, opacity)
+        });
         let Some(renderer) = self.renderer.take() else {
             return prepared;
         };
@@ -406,4 +417,27 @@ impl<'a> GlassEffect<'a> {
             }
         }
     }
+}
+
+#[test]
+fn fixed_unshaded_color_layers_fade_without_weakening_the_input_blur() {
+    use egui::{CentralPanel, Context, Frame, pos2, vec2};
+    let id = TextureId::User(42);
+    let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(80.0, 48.0));
+    let out = Context::default().run(Default::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            GlassEffect::new()
+                .backdrop_texture(id)
+                .shading(false)
+                .material([GlassColorLayer::SrcOver(Color32::RED)])
+                .alpha(0.5)
+                .paint(ui, rect);
+        });
+    });
+    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+        Shape::Vec(parts) if matches!(parts.as_slice(), [Shape::Mesh(base), Shape::Path(tint)]
+            if base.texture_id == id
+            && base.vertices.iter().any(|v| v.color == Color32::WHITE)
+            && tint.fill == Color32::RED.gamma_multiply(0.5))
+    )));
 }

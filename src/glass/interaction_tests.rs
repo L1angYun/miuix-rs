@@ -607,7 +607,7 @@ fn rendering_a_spring_keeps_subpixel_motion_and_clamps_overshoot() {
     let mut overshot = false;
     for _ in 0..40 {
         for i in 0..2 {
-            state.edges[i].step(state.target[i], state.specs[i], 1. / 60.);
+            state.edges[i].step(state.target[i], state.specs[i], 1. / 60., 0.01 / density);
         }
         let edges = state.edges.map(|s| s.value);
         let rect = indicator_rect(bar, edges, state.target, false, density, 1.);

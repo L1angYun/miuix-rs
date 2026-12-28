@@ -7,6 +7,8 @@
 //! SkScalerContext_win_dw.cpp for the choice of symmetric smoothing. The
 //! Windows reference's paired light/dark coverage levels match gamma 1.8,
 //! contrast 0.5. The two sampling grids approximate its 9/17 distinct levels.
+//! Snap the local outline to 1/64 px before finding analytic intersections
+//! with the sample rows. The same shape is reusable at integer translations.
 //! Layout, fractional pen positions and the baseline come from the caller.
 
 use ab_glyph::OutlinedGlyph;
@@ -110,33 +112,71 @@ impl Scan {
     }
 
     fn map(&self, x: f32, y: f32) -> Vec2 {
-        self.origin + vec2(x, -y) * self.scale
+        // Round in glyph space so the same fractional placement gives the
+        // same answer even far from the origin of a long run.
+        let snap = |v: f32| (v * (self.scale * 64.) + 0.5).floor() / 64.;
+        self.origin + vec2(snap(x), snap(-y))
     }
 
     fn edge(&mut self, to: Vec2) {
-        let from = self.pen;
-        self.pen = to;
+        let from = std::mem::replace(&mut self.pen, to);
+        self.segment(from, None, to);
+    }
+
+    /// A line or a quadratic monotone in y. Reversing a quadratic exchanges
+    /// the endpoints but leaves its control point unchanged.
+    fn segment(&mut self, from: Vec2, control: Option<Vec2>, to: Vec2) {
         self.remaining = self.remaining.saturating_sub(1);
         if self.remaining == 0 || from.y == to.y {
             return;
         }
-        // Half-open vertical intervals count shared vertices only once.
-        let (a, b, sign) = if from.y < to.y {
+        let (a, c, sign) = if from.y < to.y {
             (from, to, 1)
         } else {
             (to, from, -1)
         };
-        // Constant sample counts let the inner loop use shifts and masks.
-        match self.grid {
-            Grid::Symmetric => self.crossings::<4, 4>(a, b, sign),
-            Grid::Horizontal => self.crossings::<8, 1>(a, b, sign),
+        if let Some(b) = control {
+            // P(t) = a + 2ut + vt². The rationalized root avoids subtracting
+            // near-equal numbers and remains valid when the y term is linear.
+            let u = b - a;
+            let v = (c - b) - u;
+            self.span(a.y, c.y, sign, |y| {
+                let h = y - a.y;
+                let denom = u.y + (u.y * u.y + v.y * h).max(0.).sqrt();
+                // A horizontal tangent can coincide with the first sample.
+                let t = if denom > 0. {
+                    (h / denom).clamp(0., 1.)
+                } else {
+                    0.
+                };
+                a.x + t * (2. * u.x + t * v.x)
+            });
+        } else {
+            let slope = (c.x - a.x) / (c.y - a.y);
+            self.span(a.y, c.y, sign, |y| a.x + (y - a.y) * slope);
         }
     }
 
-    fn crossings<const NX: usize, const NY: usize>(&mut self, a: Vec2, b: Vec2, sign: i32) {
+    fn span(&mut self, top: f32, bottom: f32, sign: i32, x_at: impl Fn(f32) -> f32) {
+        // Specialize both the grid and the intersection outside the inner loop.
+        match self.grid {
+            Grid::Symmetric => self.crossings::<4, 4>(top, bottom, sign, x_at),
+            Grid::Horizontal => self.crossings::<8, 1>(top, bottom, sign, x_at),
+        }
+    }
+
+    fn crossings<const NX: usize, const NY: usize>(
+        &mut self,
+        top: f32,
+        bottom: f32,
+        sign: i32,
+        x_at: impl Fn(f32) -> f32,
+    ) {
+        // Half-open intervals include a shared vertex once. At a minimum the
+        // two equal crossings cancel, and at a maximum both are excluded.
         let row = |y: f32| ((y * NY as f32 - 0.5).ceil() as usize).min(self.height * NY);
-        let start = row(a.y);
-        let end = row(b.y);
+        let start = row(top);
+        let end = row(bottom);
         if start >= end {
             return;
         }
@@ -144,11 +184,9 @@ impl Scan {
         if self.remaining == 0 {
             return;
         }
-        let slope = (b.x - a.x) / (b.y - a.y);
         for sample in start..end {
             let y = (sample as f32 + 0.5) / NY as f32;
-            let x = a.x + (y - a.y) * slope;
-            let q = (x * NX as f32 + 0.5).floor() as usize;
+            let q = (x_at(y) * NX as f32 + 0.5) as usize;
             let column = q / NX;
             if column >= self.stride - 1 {
                 continue;
@@ -195,21 +233,22 @@ impl OutlineBuilder for Scan {
     }
 
     fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        let a = self.pen;
-        let b = self.map(cx, cy);
         let c = self.map(x, y);
-        // Bound the chord error in physical pixels before sampling the grid.
-        let curvature = (a - b * 2. + c).length_sq();
-        let steps = 1 + ((3. * curvature).sqrt().sqrt() as usize).min(63);
-        for i in 1..steps {
-            if self.remaining == 0 {
-                return;
-            }
-            let t = i as f32 / steps as f32;
-            let u = 1. - t;
-            self.edge(a * (u * u) + b * (2. * t * u) + c * (t * t));
+        let a = std::mem::replace(&mut self.pen, c);
+        let b = self.map(cx, cy);
+        if b.y >= a.y.min(c.y) && b.y <= a.y.max(c.y) {
+            self.segment(a, Some(b), c);
+            return;
         }
-        self.edge(c);
+        // Split once at the interior y extremum. The derivative there is
+        // horizontal, so both new controls share the exact same y. Rounding
+        // this point again could flip which side owns a sample on a tangent.
+        let t = (a.y - b.y) / ((a.y - b.y) + (c.y - b.y));
+        let left = a + (b - a) * t;
+        let right = b + (c - b) * t;
+        let mid = left + (right - left) * t;
+        self.segment(a, Some(vec2(left.x, mid.y)), mid);
+        self.segment(mid, Some(vec2(right.x, mid.y)), c);
     }
 
     fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
@@ -316,6 +355,71 @@ mod tests {
         assert!(Grid::from_gasp(&[0, 0, 0, 0], 12.).is_none());
     }
 
+    fn row(scan: &Scan) -> Vec<u8> {
+        let mut image = ColorImage::filled([scan.stride - 1, 1], Color32::TRANSPARENT);
+        scan.paint(&mut image, 0, 0, &COVERAGE[0]);
+        image.pixels.iter().map(|p| p.a()).collect()
+    }
+
+    #[test]
+    fn quadratic_with_linear_y_has_the_same_coverage_in_both_directions() {
+        // x = 4y² at y = 1/8, 3/8, 5/8, 7/8 covers 0, 2, 6, 12 subpixels.
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        scan.begin(Vec2::ZERO, 4, 1);
+        scan.move_to(0., 0.);
+        scan.quad_to(0., -0.5, 4., -1.);
+        scan.line_to(0., -1.);
+        scan.close();
+        let lut = &COVERAGE[0];
+        let expected = [lut[10], lut[6], lut[4], 0];
+        assert_eq!(row(&scan), expected);
+
+        scan.begin(Vec2::ZERO, 4, 1);
+        scan.move_to(0., 0.);
+        scan.line_to(0., -1.);
+        scan.line_to(4., -1.);
+        scan.quad_to(0., -0.5, 0., 0.);
+        scan.close();
+        assert_eq!(row(&scan), expected);
+    }
+
+    #[test]
+    fn interior_extremum_splits_the_arch_and_a_tangent_has_no_area() {
+        // y = (x - 1)² intersects each sampled row at 1 ± sqrt(y).
+        for (grid, level) in [(Grid::Symmetric, 10), (Grid::Horizontal, 12)] {
+            let mut scan = Scan::new(grid, 1.);
+            scan.begin(vec2(0., 1.), 2, 1);
+            scan.move_to(0., 0.);
+            scan.quad_to(1., 2., 2., 0.);
+            scan.close();
+            assert_eq!(row(&scan), [COVERAGE[0][level]; 2]);
+        }
+        let mut scan = Scan::new(Grid::Horizontal, 1.);
+        scan.begin(vec2(0., 1.), 2, 1);
+        scan.move_to(0., 0.);
+        scan.quad_to(1., 1., 2., 0.);
+        scan.close();
+        assert_eq!(row(&scan), [0, 0]);
+    }
+
+    #[test]
+    fn subpixel_flat_start_and_degenerate_contour_respect_the_local_grid() {
+        let mut scan = Scan::new(Grid::Horizontal, 1.);
+        scan.begin(vec2(0.25, 1.), 1, 1);
+        assert_eq!(scan.map(0.12, 0.12), vec2(0.375, 0.875));
+        for (depth, level) in [(1. / 64., 4), (1. / 256., 0)] {
+            scan.begin(Vec2::ZERO, 1, 1);
+            // The sample touches the start where dy/dt = 0. The smaller
+            // excursion collapses to a horizontal edge after quantization.
+            scan.move_to(0.25, -0.5);
+            scan.quad_to(0.5, -0.5, 0.75, -0.5 - depth);
+            scan.line_to(0., -0.5 - depth);
+            scan.line_to(0., -0.5);
+            scan.close();
+            assert_eq!(row(&scan), [COVERAGE[0][level]]);
+        }
+    }
+
     #[test]
     fn opposite_winding_leaves_holes_and_fractional_sides_keep_their_coverage() {
         for grid in [Grid::Symmetric, Grid::Horizontal] {
@@ -368,6 +472,23 @@ mod tests {
         );
         let mass = |im: &ColorImage| im.pixels.iter().map(|c| u32::from(c.a())).sum::<u32>();
         assert!(mass(&dark) > 0 && mass(&light) > mass(&dark));
+        // Atlas entries keep only the subpixel phase. Restoring the integer
+        // translation must reproduce the non-overlapping glyphs of a run.
+        for outline in &outlines {
+            let mut glyph = outline.glyph().clone();
+            let shift = glyph.position.x.floor();
+            glyph.position.x -= shift;
+            let local = font.outline_glyph(glyph).unwrap();
+            let bb = local.px_bounds();
+            let rect = Rect::from_min_max(pos2(bb.min.x, bb.min.y), pos2(bb.max.x, bb.max.y));
+            let (tile, origin) = rasterize(face, &[local], rect, em, 0).unwrap();
+            let at = origin + vec2(shift, 0.) - offset;
+            for y in 0..tile.size[1] {
+                for x in 0..tile.size[0] {
+                    assert_eq!(tile[(x, y)], dark[(at.x as usize + x, at.y as usize + y)]);
+                }
+            }
+        }
         assert!(rasterize(face, &outlines, bounds, em, 8).is_none());
         assert!(rasterize(face, &outlines, bounds, em * 2., 0).is_none());
         assert!(rasterize(face, &outlines, bounds.shrink(1.), em, 0).is_none());

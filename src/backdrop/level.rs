@@ -23,7 +23,11 @@ impl Level {
             + (BOX_VARIANCE[index + 1] - BOX_VARIANCE[index]) * (snapped - index as f32);
         // Preserve the unfiltered axis on directional blurs.
         let [sx, sy] = sigma.map(|s| if s > 0.5 { snapped.exp2() } else { 1. });
-        let [x, y] = sigma.map(|s| (s * s - implied).max(0.).sqrt());
+        // The pixel-space API also accepts radii whose square exceeds f32.
+        let [x, y] = sigma.map(|s| {
+            let s = f64::from(s);
+            (s * s - f64::from(implied)).max(0.).sqrt() as f32
+        });
         let scale = vec2(sx, sy);
         Self {
             scale,
@@ -32,16 +36,18 @@ impl Level {
     }
 
     pub fn padding(&self) -> Vec2 {
-        let reach = |s| {
-            if s == 0. {
-                0.
-            } else if s <= 3. {
-                9.
+        // Both downsampled axes need room for the box prefilter even when
+        // its variance completely absorbs the smaller Gaussian. Conversely
+        // a full-resolution axis below the filter threshold reads no taps.
+        let reach = if self.sigma.max_elem() <= 3. { 9. } else { 13. };
+        let padding = |axis: usize| {
+            if self.scale[axis] > 1. || self.sigma[axis] > 0.5 {
+                reach * self.scale[axis]
             } else {
-                13.
+                0.
             }
         };
-        (vec2(reach(self.sigma.x), reach(self.sigma.y)) * self.scale).ceil()
+        vec2(padding(0), padding(1)).ceil()
     }
 
     pub fn apply(&self, image: &mut ColorImage, filter: impl FnOnce(&mut ColorImage, Vec2)) {

@@ -3,7 +3,7 @@
 // Adapted from IconButton.kt and the overlay/window icon dropdown menus
 // in compose-miuix-ui (Apache-2.0).
 
-use super::{DropdownEntry, DropdownResponse, Items, Row, cascade, show_options};
+use super::{DropdownEntry, DropdownResponse, Items, cascade, show_options};
 use crate::{Colors, Symbol};
 use egui::{
     Color32, CursorIcon, Rect, Response, Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
@@ -99,11 +99,18 @@ impl<'a, const C: bool> IconMenu<'a, C> {
         self
     }
 
-    fn trigger(&self, ui: &mut Ui) -> (Response, Vec<Row<'a>>) {
-        let rows: Vec<_> = Items::Groups(self.entries).rows(None).collect();
+    /// Confine the overlay to the closest scaffold when false. Window
+    /// variants always use the entire available window.
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.root_scaffold = root;
+        self
+    }
+
+    fn trigger(&self, ui: &mut Ui) -> (Response, Items<'a>) {
+        let items = Items::Groups(self.entries);
         let side = 40.0_f32.round_to_pixels(ui.pixels_per_point());
         let (id, rect) = ui.allocate_space(Vec2::splat(side));
-        let response = if self.enabled && !rows.is_empty() {
+        let response = if self.enabled && self.entries.iter().any(|group| !group.items.is_empty()) {
             ui.interact(rect, id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
         } else {
@@ -113,7 +120,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.description)
         });
-        (response, rows)
+        (response, items)
     }
 
     fn paint(&self, ui: &Ui, hit: &Response, expanded: bool) {
@@ -159,14 +166,9 @@ impl<'a, const C: bool> IconMenu<'a, C> {
 }
 
 impl IconMenu<'_, false> {
-    /// Confine the overlay to the closest scaffold when false.
-    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
-        self.root_scaffold = root;
-        self
-    }
-
     pub fn show(self, ui: &mut Ui) -> DropdownResponse {
-        let (mut response, rows) = self.trigger(ui);
+        let (mut response, items) = self.trigger(ui);
+        let rows: Vec<_> = items.rows(None).collect();
         let (expanded, activated) = show_options(
             ui,
             &response,
@@ -193,20 +195,29 @@ impl IconMenu<'_, false> {
 
 impl IconMenu<'_, true> {
     pub fn show(self, ui: &mut Ui) -> CascadingDropdownResponse {
-        let (response, rows) = self.trigger(ui);
-        let mut result = cascade::show(
+        let (response, items) = self.trigger(ui);
+        let mut bounds = ui.ctx().screen_rect();
+        if !self.root_scaffold
+            && !self.window
+            && let Some(pane) = super::scaffold_bounds(ui)
+        {
+            bounds = pane;
+        }
+        let host = super::host::Host::new(
+            ui.ctx(),
+            egui::Popup::default_response_id(&response),
+            bounds,
+            self.window,
+        );
+        let result = cascade::show(
             ui,
             response,
-            &rows,
+            items,
             self.collapse,
             self.max_height,
-            self.window,
+            host,
             self.back,
         );
-        if result.activated.is_some() {
-            result.response.mark_changed();
-            ui.ctx().request_repaint();
-        }
         self.paint(ui, &result.response, result.expanded);
         result
     }
@@ -283,7 +294,8 @@ mod tests {
         assert_eq!(multi.back, 1.);
         let _ = Context::default().run(Default::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                let (hit, rows) = multi.trigger(ui);
+                let (hit, items) = multi.trigger(ui);
+                let rows: Vec<_> = items.rows(None).collect();
                 assert!(hit.enabled());
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].index, (1, 0));

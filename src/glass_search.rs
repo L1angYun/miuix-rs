@@ -5,13 +5,16 @@
 //! Full-screen search with a glass input, animated cancellation and a scrolling header.
 
 use crate::{
-    Colors, GlassSurface, SearchClearButton, Symbol, geometry::fill_squircle,
-    glass_popup::GlassPopupFilter, typography::TextStyles,
+    Colors, GlassSurface, SearchClearButton, Symbol,
+    geometry::fill_squircle,
+    glass_popup::GlassPopupFilter,
+    input::transform::{cancel_query_escape, edit_query, reset_query},
+    typography::TextStyles,
 };
 use egui::{
-    Align, Align2, Color32, Context, CursorIcon, Event, Frame, Id, ImeEvent, Key, Layout, Margin,
-    Mesh, Modal, Modifiers, PointerButton, Popup, Rect, Response, RichText, Sense, TextEdit,
-    TextureId, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Align, Align2, Color32, Context, CursorIcon, Event, Frame, Id, Key, Layout, Margin, Mesh,
+    Modal, Modifiers, PointerButton, Popup, Rect, Response, RichText, Sense, TextureId, Ui,
+    UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
 };
 use std::hash::Hash;
 
@@ -134,7 +137,6 @@ struct Transition {
     expanded: bool,
     start: f64,
     focus_pending: bool,
-    composing: bool,
     ime_hidden: bool,
     ime: Option<egui::output::IMEOutput>,
     escape: SearchEscape,
@@ -207,7 +209,6 @@ impl Transition {
         self.expanded = expanded;
         self.start = now;
         self.focus_pending = expanded;
-        self.composing = false;
         self.ime_hidden = !expanded;
         self.ime = None;
         self.escape = SearchEscape::default();
@@ -426,7 +427,7 @@ impl<'a> GlassSearchOverlay<'a> {
         let editor = self.id.with("query");
         ctx.data_mut(|d| d.remove::<Transition>(self.id));
         self.release_focus(ctx);
-        TextEdit::store_state(ctx, editor, Default::default());
+        reset_query(ctx, editor);
         None
     }
 
@@ -601,40 +602,25 @@ impl<'a> GlassSearchOverlay<'a> {
             ui.memory_mut(|m| m.request_focus(id));
             state.focus_pending = false;
         }
-        let mut composing = state.composing;
-        if ui.memory(|m| m.has_focus(id)) {
-            ui.input(|i| {
-                for event in &i.events {
-                    match event {
-                        Event::Ime(ImeEvent::Preedit(text)) => state.composing = !text.is_empty(),
-                        Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => {
-                            state.composing = false
-                        }
-                        _ => {}
-                    }
-                    composing |=
-                        state.composing || matches!(event, Event::Ime(ImeEvent::Commit(_)));
-                }
-            });
-        }
         let keep_focus = state.expanded
             && ui.input(|i| i.pointer.any_pressed())
             && ui.memory(|m| m.has_focus(id) && m.allows_interaction(ui.layer_id()));
         let font = TextStyles::of(ui).body1.font_id(ui);
-        let mut field = edit.add(
-            TextEdit::singleline(query)
-                .id(id)
-                .frame(false)
-                .font(font.clone())
-                .hint_text(RichText::new(self.label).font(font).color(hint))
-                .text_color(p.on_surface)
-                .min_size(vec2(0., rect.height()))
-                .desired_width(f32::INFINITY)
-                .margin(margin)
-                .vertical_align(Align::Center)
-                .horizontal_align(if self.rtl { Align::Max } else { Align::Min })
-                .return_key(None)
-                .interactive(state.expanded),
+        let (mut field, submitted, preediting) = edit_query(
+            &mut edit,
+            id,
+            query,
+            state.expanded,
+            margin,
+            font.clone(),
+            |editor| {
+                editor
+                    .hint_text(RichText::new(self.label).font(font).color(hint))
+                    .text_color(p.on_surface)
+                    .min_size(vec2(0., rect.height()))
+                    .vertical_align(Align::Center)
+                    .horizontal_align(if self.rtl { Align::Max } else { Align::Min })
+            },
         );
         field.rect = rect;
         field.interact_rect = rect.intersect(ui.clip_rect());
@@ -657,16 +643,15 @@ impl<'a> GlassSearchOverlay<'a> {
                 )
             });
         }
-        let submitted = field.has_focus()
-            && !composing
-            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if submitted {
             state.ime_hidden = true;
-        } else if pad.clicked() || field.clicked() || field.changed() || field.gained_focus() {
+        } else if preediting
+            || pad.clicked()
+            || field.clicked()
+            || field.changed()
+            || field.gained_focus()
+        {
             state.ime_hidden = false;
-        }
-        if !field.has_focus() {
-            state.composing = false;
         }
         let clear = (!query.is_empty() && target.is_positive()).then(|| {
             let clear = SearchClearButton::new().show_at(
@@ -683,9 +668,8 @@ impl<'a> GlassSearchOverlay<'a> {
                 query.clear();
                 field.mark_changed();
                 field.request_focus();
-                state.composing = false;
                 state.ime_hidden = false;
-                TextEdit::store_state(ui.ctx(), id, Default::default());
+                reset_query(ui.ctx(), id);
             }
             clear
         });
@@ -726,7 +710,7 @@ impl<'a> GlassSearchOverlay<'a> {
         if previous.is_none() || state.expanded != *expanded {
             state.switch(*expanded, now, animate);
             query.clear();
-            TextEdit::store_state(ctx, edit_id, Default::default());
+            reset_query(ctx, edit_id);
             if !*expanded && previous.is_some() {
                 self.release_focus(ctx);
             }
@@ -769,6 +753,9 @@ impl<'a> GlassSearchOverlay<'a> {
             .fade_in(false);
         let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == area.layer()));
         let active = *expanded && topmost && !Popup::is_any_open(ctx);
+        if active {
+            cancel_query_escape(ctx, edit_id);
+        }
         let escape = state.escape.released(ctx, active);
         let back = active
             && ctx.input_mut(|i| {
@@ -880,7 +867,7 @@ impl<'a> GlassSearchOverlay<'a> {
             query.clear();
             state.switch(false, now, animate);
             self.release_focus(ctx);
-            TextEdit::store_state(ctx, edit_id, Default::default());
+            reset_query(ctx, edit_id);
             ctx.request_repaint();
         }
         if state.focus_pending || (animate && now - state.start < 0.4) {

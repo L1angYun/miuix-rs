@@ -14,8 +14,11 @@ use crate::{
 };
 use egui::{
     Align, Align2, Color32, Context, Frame, Id, Key, LayerId, Margin, Modal, ModalResponse,
-    Modifiers, Order, Rect, ScrollArea, Shape, Ui, Vec2, emath::TSTransform, epaint::ClippedShape,
-    layers::ShapeIdx, vec2,
+    Modifiers, Order, Popup, Rect, ScrollArea, Shape, Ui, Vec2,
+    emath::{GuiRounding, TSTransform},
+    epaint::ClippedShape,
+    layers::ShapeIdx,
+    vec2,
 };
 use motion::Motion;
 use std::sync::Arc;
@@ -66,11 +69,79 @@ struct State {
     scroll: Option<Id>,
 }
 
+#[derive(Clone, Copy)]
+struct Opener {
+    id: Id,
+    dialog: Option<LayerId>,
+}
+
+// egui chooses its top modal before the content callback runs. A modal
+// closed by that callback can still be the reported top on the next pass.
+// Keep only this viewport's current and previous registrations, so Back
+// goes to the highest dialog whose NavigationBackHandler is still enabled.
+#[derive(Clone, Copy)]
+struct BackLayer {
+    layer: LayerId,
+    pass: u64,
+    open: bool,
+}
+
+impl BackLayer {
+    fn registry(ctx: &Context) -> Id {
+        Id::new(("miuix.dialog.layers", ctx.viewport_id()))
+    }
+
+    fn register(self, ctx: &Context) {
+        let key = Self::registry(ctx);
+        ctx.data_mut(|data| {
+            let layers = data.get_temp_mut_or_default::<Vec<Self>>(key);
+            layers.retain(|other| other.layer != self.layer && other.pass + 1 >= self.pass);
+            if self.open || layers.iter().any(|other| other.open) {
+                layers.push(self);
+            } else {
+                data.remove::<Vec<Self>>(key);
+            }
+        });
+    }
+
+    fn live(ctx: &Context, layer: LayerId) -> bool {
+        let key = Self::registry(ctx);
+        ctx.data(|data| {
+            data.get_temp::<Vec<Self>>(key).is_some_and(|layers| {
+                layers
+                    .iter()
+                    .any(|entry| entry.open && entry.layer == layer)
+            })
+        })
+    }
+
+    fn owns_back(self, ctx: &Context) -> bool {
+        let key = Self::registry(ctx);
+        ctx.memory(|memory| {
+            let layers = memory.data.get_temp::<Vec<Self>>(key).unwrap_or_default();
+            if let Some(top) = memory.top_modal_layer()
+                && !layers.iter().any(|entry| entry.layer == top)
+            {
+                return false; // A different kind of modal has priority.
+            }
+            memory
+                .layer_ids()
+                .filter(|layer| {
+                    layers
+                        .iter()
+                        .any(|entry| entry.open && entry.layer == *layer)
+                })
+                .last()
+                == Some(self.layer)
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Picture {
     rect: Rect,
     radius: f32,
-    slide: f32,
+    screen: Rect,
     content: Arc<[ClippedShape]>,
     _textures: crate::icon::RecordedTextures,
     before_scrim: usize,
@@ -89,6 +160,20 @@ struct Bounds {
     margin: Margin,
 }
 impl Bounds {
+    fn anchor(self, slide: f32) -> (Align2, Vec2) {
+        if self.centered {
+            (
+                Align2::CENTER_CENTER,
+                vec2(self.offset_x, (self.top - self.bottom) * 0.5),
+            )
+        } else {
+            (
+                Align2::CENTER_BOTTOM,
+                vec2(self.offset_x, slide - self.bottom),
+            )
+        }
+    }
+
     fn new(d: &Dialog<'_>, screen: Vec2) -> Self {
         let centered = d.centered.unwrap_or(screen.x >= 840. && screen.y >= 480.);
         let sides = if d.inset_padding {
@@ -225,6 +310,8 @@ impl<'a> Dialog<'a> {
         self.before_scrim = before_scrim;
         self
     }
+    /// A non-dismissible dialog still owns Back while it is on top.
+    /// Its content can always close it explicitly with `ui.close()`.
     pub fn allow_dismiss(mut self, value: bool) -> Self {
         self.dismissible = value;
         self
@@ -277,13 +364,9 @@ impl<'a> Dialog<'a> {
         record: Option<&mut State>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> ModalResponse<R> {
-        let (anchor, dy) = if b.centered {
-            (Align2::CENTER_CENTER, (b.top - b.bottom) / 2.)
-        } else {
-            (Align2::CENTER_BOTTOM, slide - b.bottom)
-        };
+        let (anchor, offset) = b.anchor(slide);
         let area = Modal::default_area(self.id)
-            .anchor(anchor, vec2(b.offset_x, dy))
+            .anchor(anchor, offset)
             .default_size(vec2(b.width, b.height))
             .constrain(false)
             .fade_in(false);
@@ -398,6 +481,20 @@ impl<'a> Dialog<'a> {
                     draw(ui)
                 };
                 let rect = body.response.rect;
+                // Area places its children using the last measured size.
+                // Refresh hit targets after a content or viewport reflow.
+                let origin = anchor.align_size_within_rect(rect.size(), screen).min + offset;
+                if !ui.is_sizing_pass()
+                    && rect.min != origin.round_ui()
+                    && record.as_ref().is_none_or(|state| {
+                        state
+                            .picture
+                            .as_ref()
+                            .is_none_or(|p| p.rect.size() != rect.size())
+                    })
+                {
+                    ctx.request_repaint();
+                }
                 let radius = self.radius.min(rect.size().min_elem() * 0.5);
                 if self.glass.is_none() {
                     ui.painter().set(
@@ -430,7 +527,7 @@ impl<'a> Dialog<'a> {
                     state.picture = Some(Picture {
                         rect,
                         radius,
-                        slide,
+                        screen,
                         _textures: crate::icon::RecordedTextures::capture(ctx, &content),
                         content,
                         before_scrim,
@@ -459,20 +556,29 @@ impl<'a> Dialog<'a> {
         let key = self.id.with("miuix.dialog");
         let focus_key = key.with("opener");
         let layer = LayerId::new(Order::Foreground, self.id);
-        let stored = ctx.data_mut(|d| d.remove_temp::<State>(key));
+        let (stored, opener) = ctx.data_mut(|data| {
+            let stored = data.remove_temp::<State>(key);
+            let opener = if *open {
+                None
+            } else {
+                data.remove_temp::<Option<Opener>>(focus_key).flatten()
+            };
+            (stored, opener)
+        });
         if !*open {
             // egui restricts focus using the previous pass's modal layer.
             // Restore it on the first pass without the modal, even when an
             // immediate dismissal has already discarded the animation state.
-            if stored.is_some() {
+            if stored.as_ref().is_some_and(|s| s.motion.is_open()) {
                 release_focus(ctx, layer);
             }
-            if let Some(opener) = ctx
-                .data_mut(|d| d.remove_temp::<Option<Id>>(focus_key))
-                .flatten()
+            if let Some(opener) = opener
                 && ctx.memory(|m| m.focused().is_none())
                 && !ctx.input(|i| i.pointer.any_pressed())
-                && let Some(response) = ctx.read_response(opener)
+                // read_response can still find a button from a just-closed
+                // parent. A second Back must not focus that hidden button.
+                && opener.dialog.is_none_or(|parent| BackLayer::live(ctx, parent))
+                && let Some(response) = ctx.read_response(opener.id)
                 && response.enabled()
                 && response.sense.is_focusable()
             {
@@ -483,9 +589,14 @@ impl<'a> Dialog<'a> {
             }
         } else if stored.as_ref().is_none_or(|s| !s.motion.is_open())
             && let Some(id) = ctx.memory(|m| m.focused())
-            && ctx.read_response(id).is_some_and(|r| r.layer_id != layer)
+            && let Some(response) = ctx.read_response(id)
+            && response.layer_id != layer
         {
-            ctx.data_mut(|d| d.insert_temp(focus_key, Some(id)));
+            let opener = Opener {
+                id,
+                dialog: BackLayer::live(ctx, response.layer_id).then_some(response.layer_id),
+            };
+            ctx.data_mut(|d| d.insert_temp(focus_key, Some(opener)));
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
         let mut state = stored.unwrap_or_else(|| State {
@@ -494,7 +605,24 @@ impl<'a> Dialog<'a> {
         });
         let b = Bounds::new(&self, ctx.screen_rect().size());
         let distance = state.picture.as_ref().map_or(b.height, |p| p.rect.height()) + b.bottom;
-        let back = if self.dismissible { self.back } else { 0. };
+        let handler = BackLayer {
+            layer,
+            pass: ctx.cumulative_pass_nr(),
+            open: *open,
+        };
+        if *open || state.motion.is_open() {
+            handler.register(ctx);
+        }
+        let back = if *open
+            && self.dismissible
+            && self.back > 0.
+            && !Popup::is_any_open(ctx)
+            && handler.owns_back(ctx)
+        {
+            self.back
+        } else {
+            0.
+        };
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
         state
@@ -507,17 +635,26 @@ impl<'a> Dialog<'a> {
                 state.motion.slide(distance, ctx.pixels_per_point())
             };
             let modal = self.layout(ctx, b, slide, Some(&mut state), content);
+            // Give an inner popup first refusal even if it closed during layout.
+            let back_pressed = !modal.any_popup_open
+                && ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack))
+                && !Popup::is_any_open(ctx)
+                && handler.owns_back(ctx)
+                && ctx.input_mut(|i| {
+                    let escape = i.consume_key(Modifiers::NONE, Key::Escape);
+                    i.consume_key(Modifiers::NONE, Key::BrowserBack) || escape
+                });
             let close = modal.response.should_close()
-                || (self.dismissible
-                    && (modal.should_close()
-                        || (modal.is_top_modal
-                            && !modal.any_popup_open
-                            && ctx
-                                .input_mut(|i| i.consume_key(Modifiers::NONE, Key::BrowserBack)))));
+                || (self.dismissible && (modal.backdrop_response.clicked() || back_pressed));
             out.inner = Some(modal.inner);
             if close {
                 out.dismiss_requested = true;
                 *open = false;
+                BackLayer {
+                    open: false,
+                    ..handler
+                }
+                .register(ctx);
                 release_focus(ctx, layer);
                 state
                     .motion
@@ -571,16 +708,29 @@ impl Picture {
             self.dim.gamma_multiply(m.dim * (1. - m.back_dim)),
         );
         let ppp = ctx.pixels_per_point();
-        let (trans, alpha) = if b.centered {
-            let scale = m.scale(self.rect.size().max_elem() * ppp);
-            (
-                TSTransform::new(self.rect.center().to_vec2() * (1. - scale), scale),
-                m.position.clamp(0., 1.),
-            )
+        // Anchor the measured panel to the current client area. During exit
+        // there is no live layout to reflow, so shrink the frozen drawing only
+        // if it no longer fits (e.g. a resize or a change to the IME inset).
+        let fit = if m.is_open() {
+            1.
         } else {
-            let dy = m.slide(self.rect.height() + b.bottom, ppp) - self.slide;
-            (TSTransform::from_translation(vec2(0., dy)), 1.)
+            (b.width / self.rect.width().max(1.))
+                .min(b.height / self.rect.height().max(1.))
+                .min(1.)
         };
+        let size = self.rect.size() * fit;
+        let (slide, zoom, alpha) = if b.centered {
+            (0., m.scale(size.max_elem() * ppp), m.centered_alpha())
+        } else {
+            (m.slide(size.y + b.bottom, ppp), 1., 1.)
+        };
+        let (anchor, offset) = b.anchor(slide);
+        let origin = (anchor.align_size_within_rect(size, screen).min + offset).round_ui();
+        let scale = zoom * fit;
+        let trans = TSTransform::new(
+            origin.to_vec2() - self.rect.min.to_vec2() * scale + size * ((1. - zoom) * 0.5),
+            scale,
+        );
         let visible = trans * self.rect;
         if panel.is_empty() || alpha <= 0. || !visible.intersects(screen) {
             return visible;
@@ -606,11 +756,12 @@ impl Picture {
                 let mut shape = entry.shape.clone();
                 if trans != TSTransform::IDENTITY {
                     shape.transform(trans);
-                    if let Some(texture) = self.glass.and_then(GlassDialogSurface::active_backdrop)
-                        && screen.is_positive()
-                    {
-                        align_backdrop(&mut shape, texture, screen);
-                    }
+                }
+                if (trans != TSTransform::IDENTITY || self.screen != screen)
+                    && let Some(texture) = self.glass.and_then(GlassDialogSurface::active_backdrop)
+                    && screen.is_positive()
+                {
+                    align_backdrop(&mut shape, texture, screen);
                 }
                 painter.with_clip_rect(clip).add(shape);
             }
