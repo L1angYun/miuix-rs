@@ -105,6 +105,43 @@ impl GlassMaterial {
 // Seven vec4f uniforms, in the order declared by BlurParams in blur.wgsl.
 type Params = [f32; 28];
 
+/// BlurEffect.computeProgressiveGradient in physical framebuffer coordinates.
+/// Keep the full, transformed band even when the output is clipped or rounded
+/// to whole texels. For feathered contours the edge lies between each pair of
+/// vertices emitted by epaint's fill_with_uv, not at the transparent fringe.
+fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4] {
+    let (pairs, tail) = mesh.vertices.as_chunks::<2>();
+    let bounds = if tail.is_empty()
+        && pairs.len() >= 3
+        && pairs
+            .iter()
+            .all(|[a, b]| a.color.a() > 0 && b.color.a() == 0)
+    {
+        let mut bounds = Rect::NOTHING;
+        for [a, b] in pairs {
+            bounds.extend_with(a.pos.lerp(b.pos, 0.5));
+        }
+        bounds
+    } else {
+        mesh.calc_bounds()
+    };
+    let horizontal = config.direction >= 2;
+    let axis = usize::from(!horizontal);
+    let reverse = matches!(config.direction, 1 | 3);
+    let origin = if reverse { bounds.max } else { bounds.min };
+    let sign = if reverse { -1. } else { 1. };
+    let length = bounds.size()[axis] * density;
+    let full = origin[axis] * density + sign * config.start * length;
+    let span = (config.end - config.start) * length;
+    let span = if span.abs() < 1e-3 { 1e-3 } else { span };
+    [
+        f32::from(horizontal),
+        full,
+        sign / span,
+        config.curve.clamp(0.05, 20.),
+    ]
+}
+
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
     matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV))
         || boundary(job).is_some()
@@ -164,7 +201,16 @@ pub(super) struct Capture {
     // Native navigation masks draw straight into this full-resolution target.
     // No Gaussian passes, texture downsampling, or framebuffer copy.
     pub direct: Option<TextureView>,
-    layer: Option<(usize, u32)>,
+    layer: Option<LayerPass>,
+}
+
+struct LayerPass {
+    index: usize,
+    padding: u32,
+    // The shader clamps both axes to recorded sample centers, in screen UVs.
+    recorded: Option<Rect>,
+    // Physical mask bounds, captured before the renderer hides the mask jobs.
+    ink: Option<Rect>,
 }
 
 struct Layer {
@@ -180,6 +226,9 @@ pub(super) struct Blur {
     pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     targets: Option<Targets>,
+    // The benchmark can alternate between the original rectangular work
+    // region and the clipped one using the same textures and command stream.
+    pub(super) full_region: bool,
 }
 
 pub(super) struct Targets {
@@ -192,8 +241,94 @@ pub(super) struct Targets {
     size: [u32; 2],
     density: f32,
     material: GlassMaterial,
+    shared: Option<SharedGlass>,
+}
+
+struct SharedGlass {
     passes: [(wgpu::BindGroup, TextureView); 2],
+    uniforms: [wgpu::Buffer; 2],
+    density: f32,
+    material: GlassMaterial,
     id: TextureId,
+}
+
+impl SharedGlass {
+    // Physical extents and the render target format define the resources.
+    // A new theme or a DPI change within that extent only changes uniforms.
+    fn params(size: [u32; 2], density: f32, material: GlassMaterial, axis: usize) -> Params {
+        let step = if axis == 0 {
+            2.0 / size[0] as f32
+        } else {
+            1.0 / size[1].div_ceil(2) as f32
+        };
+        let sigma = material.sigma() * density * 0.5;
+        let (dark, preset) = material.uniforms();
+        let mut params = Params::default();
+        params[2..8].copy_from_slice(&[sigma, f32::from(dark), 0., 0., 1., 1.]);
+        params[8] = preset;
+        params[24..].copy_from_slice(&material.tint(false));
+        params[axis] = step;
+        params
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        renderer: &mut Renderer,
+        pipeline: &wgpu::RenderPipeline,
+        sampler: &wgpu::Sampler,
+        targets: &Targets,
+    ) -> Self {
+        let size = targets.size;
+        let density = targets.density;
+        let material = targets.material;
+        // Odd extents repeat the clamp-to-edge texel for the last pair.
+        let reduced = size.map(|n| n.div_ceil(2));
+        let intermediate = blur_image(device, "Horizontal blur", reduced);
+        let glass = blur_image(device, "Glass material", reduced);
+        let uniforms = [0, 1].map(|axis| {
+            let params = Self::params(size, density, material, axis);
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Glass kernel"),
+                contents: params.map(f32::to_ne_bytes).as_flattened(),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            })
+        });
+        let horizontal = bind_pass(
+            device,
+            pipeline,
+            sampler,
+            &targets.source,
+            &uniforms[0],
+            None,
+        );
+        let vertical = bind_pass(device, pipeline, sampler, &intermediate, &uniforms[1], None);
+        let id = renderer.register_native_texture(device, &glass, wgpu::FilterMode::Linear);
+        Self {
+            passes: [(horizontal, intermediate), (vertical, glass)],
+            uniforms,
+            density,
+            material,
+            id,
+        }
+    }
+
+    fn update(
+        &mut self,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+        density: f32,
+        material: GlassMaterial,
+    ) {
+        if self.density == density && self.material == material {
+            return;
+        }
+        for (axis, buffer) in self.uniforms.iter().enumerate() {
+            let params = Self::params(size, density, material, axis);
+            queue.write_buffer(buffer, 0, params.map(f32::to_ne_bytes).as_flattened());
+        }
+        self.density = density;
+        self.material = material;
+    }
 }
 
 impl Blur {
@@ -229,12 +364,15 @@ impl Blur {
             pipeline,
             sampler,
             targets: None,
+            full_region: false,
         }
     }
 
     pub fn release(&mut self, renderer: &mut Renderer) {
         if let Some(targets) = self.targets.take() {
-            renderer.free_texture(&targets.id);
+            if let Some(shared) = targets.shared {
+                renderer.free_texture(&shared.id);
+            }
             for layer in targets.layers {
                 renderer.free_texture(&layer.id);
             }
@@ -254,54 +392,20 @@ impl Blur {
     ) -> &Targets {
         let size = screen.size_in_pixels;
         let density = screen.pixels_per_point;
-        if self.targets.as_ref().is_some_and(|t| {
-            t.size != size || t.density != density || t.material != material || t.format != format
-        }) {
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.size != size || t.format != format)
+        {
             self.release(renderer);
         }
-        self.targets.get_or_insert_with(|| {
+        let targets = self.targets.get_or_insert_with(|| {
             let scene = target_texture(device, "Pre-glass scene", size, format);
             // egui expects gamma-encoded bytes, even on an sRGB swapchain.
             let source = scene.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(format.remove_srgb_suffix()),
                 ..Default::default()
             });
-            let reduced = size.map(|n| n.div_ceil(2));
-            let intermediate = target_texture(
-                device,
-                "Horizontal blur",
-                reduced,
-                TextureFormat::Rgba8Unorm,
-            )
-            .create_view(&Default::default());
-            let glass =
-                target_texture(device, "Glass material", reduced, TextureFormat::Rgba8Unorm)
-                    .create_view(&Default::default());
-            let bind = |view: &TextureView, axis: usize| {
-                // The first pass reads pairs of source pixels. On an odd
-                // extent the last pair repeats the clamp-to-edge texel.
-                let step = if axis == 0 {
-                    2.0 / size[0] as f32
-                } else {
-                    1.0 / reduced[1] as f32
-                };
-                let sigma = material.sigma() * density * 0.5;
-                let (dark, preset) = material.uniforms();
-                let mut params = Params::default();
-                params[2..8].copy_from_slice(&[sigma, f32::from(dark), 0., 0., 1., 1.]);
-                params[8] = preset;
-                params[24..].copy_from_slice(&material.tint(false));
-                params[axis] = step;
-                let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Glass kernel"),
-                    contents: params.map(f32::to_ne_bytes).as_flattened(),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                bind_pass(device, &self.pipeline, &self.sampler, view, &buffer, None)
-            };
-            let horizontal = bind(&source, 0);
-            let vertical = bind(&intermediate, 1);
-            let id = renderer.register_native_texture(device, &glass, wgpu::FilterMode::Linear);
             Targets {
                 scene: scene.create_view(&Default::default()),
                 source,
@@ -312,10 +416,12 @@ impl Blur {
                 size,
                 density,
                 material,
-                id,
-                passes: [(horizontal, intermediate), (vertical, glass)],
+                shared: None,
             }
-        })
+        });
+        targets.density = density;
+        targets.material = material;
+        targets
     }
 
     /// Convert screen-space UVs to each layer's local coordinates before the
@@ -409,7 +515,8 @@ impl Blur {
                 continue;
             }
             cursor += 1;
-            let job = &mut jobs[index];
+            let (prefix, rest) = jobs.split_at_mut(index);
+            let job = &mut rest[0];
             let Primitive::Mesh(mesh) = &mut job.primitive else {
                 continue;
             };
@@ -458,8 +565,9 @@ impl Blur {
             } else {
                 None
             };
-            // Navigation always samples an untinted 25-point backdrop.
-            // The blur demo's user-adjustable controls must not affect it.
+            // Only a matching marker may override a progressive band. Search,
+            // refresh and load-more headers always fade from the top.
+            let progressive = mesh.texture_id == PROGRESSIVE;
             let demo = previews
                 .iter()
                 .rposition(|(_, effect, _)| effect.texture == mesh.texture_id)
@@ -469,6 +577,12 @@ impl Blur {
                 .map(|(start, _, _)| start);
             let config = if let Some((_, effect, _)) = demo {
                 effect.config
+            } else if progressive {
+                Config {
+                    direction: 0,
+                    radius: miuix::GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS,
+                    ..Default::default()
+                }
             } else if mesh.texture_id == NAV {
                 Config {
                     radius: 25.,
@@ -486,12 +600,17 @@ impl Blur {
             } else {
                 config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
             } * t.density;
-            let padding = (3.0 * sigma).ceil() as u32 + 1;
+            let ramp = progressive.then(|| progressive_ramp(mesh, t.density, config));
+            let reach = if progressive {
+                (2. * sigma - 1.).max(0.)
+            } else {
+                3. * sigma
+            };
+            let padding = reach.ceil() as u32 + 1;
             let mut region = Rect::NOTHING;
-            if isolated.is_some() {
-                // The group is drawn into a full-screen target after all sublayer
-                // transforms. Crop on physical pixel boundaries so linear filtering
-                // preserves the phase of text and thin lines at zero blur.
+            if isolated.is_some() || mask_start.is_some() || progressive {
+                // A fractional crop would resample sharp text edges and the
+                // clear end of a progressive band twice.
                 let pixels = egui::vec2(t.size[0] as f32, t.size[1] as f32);
                 for vertex in &mut mesh.vertices {
                     let pos = vertex.pos.to_vec2() * t.density;
@@ -582,6 +701,10 @@ impl Blur {
                     layer: None,
                 });
             }
+            let ink = mask_start
+                .filter(|_| !self.full_region)
+                .and_then(|start| coverage_bounds(prefix, start, t.density));
+            let mut recorded = None;
             let mut params = Params::default();
             params[2..8].copy_from_slice(&[
                 sigma,
@@ -591,16 +714,11 @@ impl Blur {
                 region.right(),
                 region.bottom(),
             ]);
-            params[8..12].copy_from_slice(&[
-                if popup || inline {
-                    overlay_preset
-                } else {
-                    config.direction.min(3) as f32
-                },
-                config.start,
-                config.end,
-                config.curve.clamp(0.05, 20.),
-            ]);
+            if let Some(ramp) = ramp {
+                params[8..12].copy_from_slice(&ramp);
+            } else if popup || inline {
+                params[8] = overlay_preset;
+            }
             params[12..16].copy_from_slice(&[
                 config.brightness.clamp(-1., 1.),
                 config.contrast.max(0.),
@@ -611,14 +729,30 @@ impl Blur {
                 params[16..20].copy_from_slice(&[
                     effect.blend as f32,
                     f32::from(effect.dark),
-                    f32::from(layer.mask.is_some()),
+                    // 2: known opaque input, 1: ordinary DstIn, 0: no mask.
+                    if ink.is_some() {
+                        2.
+                    } else {
+                        f32::from(layer.mask.is_some())
+                    },
                     1.,
                 ]);
                 // Blur only the example's own backdrop, not nearby controls.
                 let size = egui::vec2(t.size[0] as f32, t.size[1] as f32);
-                let lo = (rect.min.to_vec2() * t.density + egui::Vec2::splat(0.5)) / size;
-                let hi = (rect.max.to_vec2() * t.density - egui::Vec2::splat(0.5)) / size;
+                let mut min = rect.min.to_vec2() * t.density;
+                let mut max = rect.max.to_vec2() * t.density;
+                if progressive {
+                    // Clamp to the recorded backdrop's first and last texel
+                    // centers even at fractional point-to-pixel scales.
+                    min = min.round();
+                    max = max.round().max(min + egui::Vec2::splat(1.));
+                }
+                let lo = (min + egui::Vec2::splat(0.5)) / size;
+                let hi = (max - egui::Vec2::splat(0.5)) / size;
                 params[20..24].copy_from_slice(&[lo.x, lo.y, hi.x, hi.y]);
+                if !self.full_region && (mask_start.is_none() || ink.is_some()) {
+                    recorded = Some(Rect::from_min_max(lo.to_pos2(), hi.to_pos2()));
+                }
             } else if popup || inline {
                 params[24..].copy_from_slice(&material.tint(dialog));
             }
@@ -635,7 +769,12 @@ impl Blur {
                 index: source_end,
                 isolated_from: isolated.map(|(start, _)| start),
                 direct: None,
-                layer: Some((count, padding)),
+                layer: Some(LayerPass {
+                    index: count,
+                    padding,
+                    recorded,
+                    ink,
+                }),
             });
             count += 1;
         }
@@ -648,6 +787,21 @@ impl Blur {
         if count == 0 {
             t.scratch = None;
         }
+        if glass {
+            if let Some(shared) = &mut t.shared {
+                shared.update(queue, t.size, t.density, t.material);
+            } else {
+                t.shared = Some(SharedGlass::new(
+                    device,
+                    renderer,
+                    &self.pipeline,
+                    &self.sampler,
+                    t,
+                ));
+            }
+        } else if let Some(shared) = t.shared.take() {
+            renderer.free_texture(&shared.id);
+        }
         captures
     }
 
@@ -658,65 +812,42 @@ impl Blur {
         capture: Capture,
     ) {
         let t = self.targets.as_ref().expect("prepared glass targets");
-        if let Some((index, padding)) = capture.layer {
-            let layer = &t.layers[index];
-            let [w, h] = t.size;
-            let r = layer.region;
-            let left = ((r.left() * w as f32).floor() as u32)
-                .saturating_sub(1)
-                .min(w - 1);
-            let top = ((r.top() * h as f32).floor() as u32)
-                .saturating_sub(padding)
-                .min(h - 1);
-            let right = ((r.right() * w as f32).ceil() as u32)
-                .saturating_add(1)
-                .clamp(left + 1, w);
-            let bottom = ((r.bottom() * h as f32).ceil() as u32)
-                .saturating_add(padding)
-                .clamp(top + 1, h);
+        if let Some(filter) = capture.layer {
+            let layer = &t.layers[filter.index];
             let scratch = t.scratch.as_ref().expect("prepared blur scratch");
             self.draw_pass(
                 encoder,
                 &layer.passes[0].0,
                 scratch,
-                [left, top, right - left, bottom - top],
+                [filter.horizontal_scissor(layer.region, t.size)],
             );
             self.draw_pass(
                 encoder,
                 &layer.passes[1].0,
                 &layer.output,
-                [0, 0, layer.size[0], layer.size[1]],
+                [[0, 0, layer.size[0], layer.size[1]]],
             );
             return;
         }
-        let mut bounds = Rect::NOTHING;
-        for job in &mut jobs[capture.index..] {
-            if let Primitive::Mesh(mesh) = &mut job.primitive
-                && mesh.texture_id == BACKDROP
-            {
-                mesh.texture_id = t.id;
-                bounds = bounds.union(mesh.calc_bounds().intersect(job.clip_rect));
-            }
-        }
-        let [w, h] = t.size.map(|n| n.div_ceil(2));
-        let scale = egui::Vec2::splat(t.density * 0.5);
-        for (i, (bind, target)) in t.passes.iter().enumerate() {
-            // Include the second pass's vertical taps and bilinear footprint.
+        let shared = t.shared.as_ref().expect("prepared glass");
+        let scale = t.density * 0.5;
+        let size = t.size.map(|n| n.div_ceil(2));
+        let Some(bands) = GlassBands::for_frame(
+            &mut jobs[capture.index..],
+            shared.id,
+            size,
+            scale,
+            self.full_region,
+        ) else {
+            return;
+        };
+        for (i, (bind, target)) in shared.passes.iter().enumerate() {
             let padding = if i == 0 {
-                (3.0 * t.material.sigma() * scale.y).ceil() as u32
+                (3.0 * t.material.sigma() * scale).ceil() as u32
             } else {
                 0
             };
-            let min = bounds.min.to_vec2() * scale;
-            let max = bounds.max.to_vec2() * scale;
-            let x = (min.x.floor() as u32).saturating_sub(1);
-            let y = (min.y.floor() as u32).saturating_sub(1 + padding);
-            let right = (max.x.ceil() as u32).saturating_add(1).min(w);
-            let bottom = (max.y.ceil() as u32).saturating_add(1 + padding).min(h);
-            if x >= right || y >= bottom {
-                continue;
-            }
-            self.draw_pass(encoder, bind, target, [x, y, right - x, bottom - y]);
+            self.draw_pass(encoder, bind, target, bands.scissors(padding));
         }
     }
 
@@ -725,7 +856,7 @@ impl Blur {
         encoder: &mut wgpu::CommandEncoder,
         bind: &wgpu::BindGroup,
         target: &TextureView,
-        [x, y, w, h]: [u32; 4],
+        scissors: impl IntoIterator<Item = [u32; 4]>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Gaussian blur"),
@@ -738,10 +869,224 @@ impl Blur {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind, &[]);
-        pass.set_scissor_rect(x, y, w, h);
-        pass.draw(0..3, 0..1);
+        // Keep all bands in a single pass. A new render pass would clear the
+        // previous bands, and a viewport change would rebase the screen UVs.
+        for [x, y, w, h] in scissors {
+            pass.set_scissor_rect(x, y, w, h);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
+
+// A foreground capture replays the ordinary meshes onto opaque white. A
+// callback can overwrite alpha or paint outside its rectangle. In that case
+// retain the original shader path and the full padded scratch.
+fn coverage_bounds(prefix: &[ClippedPrimitive], start: usize, density: f32) -> Option<Rect> {
+    if prefix[..start]
+        .iter()
+        .any(|job| matches!(job.primitive, Primitive::Callback(_)))
+    {
+        return None;
+    }
+    let mut ink = Rect::NOTHING;
+    for job in &prefix[start..] {
+        let Primitive::Mesh(mesh) = &job.primitive else {
+            return None;
+        };
+        // Include complete triangles even when the scissor cuts a glyph.
+        for v in &mesh.vertices {
+            let p = v.pos * density;
+            if !p.is_finite() {
+                return None;
+            }
+            ink.extend_with(p);
+        }
+    }
+    // Rasterization and linear filtering each get one physical pixel.
+    ink.is_positive().then(|| ink.expand(2.))
+}
+
+impl LayerPass {
+    fn horizontal_scissor(&self, region: Rect, [w, h]: [u32; 2]) -> [u32; 4] {
+        let screen = egui::vec2(w as f32, h as f32);
+        let pixels = |r: Rect| {
+            Rect::from_min_max(
+                (r.min.to_vec2() * screen).to_pos2(),
+                (r.max.to_vec2() * screen).to_pos2(),
+            )
+        };
+        let output = pixels(region);
+        // Keep the exact integer crop for unsupported and off-screen inputs.
+        let padded = |r: Rect, y_pad: u32| {
+            let x = (r.left().floor() as u32).saturating_sub(1).min(w - 1);
+            let y = (r.top().floor() as u32).saturating_sub(y_pad).min(h - 1);
+            let right = (r.right().ceil() as u32).saturating_add(1).clamp(x + 1, w);
+            let bottom = (r.bottom().ceil() as u32)
+                .saturating_add(y_pad)
+                .clamp(y + 1, h);
+            Rect::from_min_max(
+                egui::pos2(x as f32, y as f32),
+                egui::pos2(right as f32, bottom as f32),
+            )
+        };
+        let mut scratch = padded(output, self.padding);
+        if let Some(recorded) = self.recorded {
+            let limits = pixels(recorded);
+            let needed = self.ink.map_or(output, |ink| ink.intersect(output));
+            if limits.is_finite() && !limits.is_negative() && needed.is_positive() {
+                // Vertical samples read only within these bounds. Clamp both
+                // ends independently: even a wholly disjoint interval reads
+                // the nearest edge. Include both bilinear neighbors.
+                let taps = needed.expand2(egui::vec2(0., (self.padding - 1) as f32));
+                let reads = Rect::from_min_max(limits.clamp(taps.min), limits.clamp(taps.max));
+                let reduced = scratch.intersect(padded(reads, 1));
+                if reduced.is_positive() {
+                    scratch = reduced;
+                }
+            }
+        }
+        [
+            scratch.left() as u32,
+            scratch.top() as u32,
+            scratch.width() as u32,
+            scratch.height() as u32,
+        ]
+    }
+}
+
+struct GlassBands {
+    x: u32,
+    width: u32,
+    height: u32,
+    rows: Vec<[u32; 2]>,
+}
+
+impl GlassBands {
+    #[cfg(test)]
+    fn collect(
+        jobs: &mut [ClippedPrimitive],
+        id: TextureId,
+        size: [u32; 2],
+        scale: f32,
+    ) -> Option<Self> {
+        Self::for_frame(jobs, id, size, scale, false)
+    }
+
+    fn for_frame(
+        jobs: &mut [ClippedPrimitive],
+        id: TextureId,
+        [w, h]: [u32; 2],
+        scale: f32,
+        full_region: bool,
+    ) -> Option<Self> {
+        let mut bounds = Rect::NOTHING;
+        let mut rows = Vec::new();
+        let mut fallback = false;
+        for job in jobs {
+            let Primitive::Mesh(mesh) = &mut job.primitive else {
+                fallback = true;
+                continue;
+            };
+            if mesh.texture_id != BACKDROP {
+                continue;
+            }
+            mesh.texture_id = id;
+            bounds = bounds.union(mesh.calc_bounds().intersect(job.clip_rect));
+            if full_region {
+                continue;
+            }
+            // UVs already include the odd-size correction in prepare(). A
+            // refracted contour can sample rows in a gap between screen rects.
+            // Use the entire UV hull, including transparent fringe vertices.
+            let mut include = |vertices: &[egui::epaint::Vertex]| {
+                let (mut lo, mut hi) = (1.0_f32, 0.0_f32);
+                for v in vertices {
+                    if !v.uv.is_finite() {
+                        fallback = true;
+                        return;
+                    }
+                    lo = lo.min(v.uv.y);
+                    hi = hi.max(v.uv.y);
+                }
+                let y = ((lo * h as f32).floor() as u32).saturating_sub(2);
+                let end = ((hi * h as f32).ceil() as u32).saturating_add(2);
+                rows.push([y, end]);
+            };
+            // Split only proven independent image quads. Keep a custom
+            // indexed mesh (including feathered contours) as one interval.
+            let (quads, tail) = mesh.vertices.as_chunks::<4>();
+            if quads.len() > 1
+                && tail.is_empty()
+                && quads.len() * 6 == mesh.indices.len()
+                && mesh
+                    .indices
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .enumerate()
+                    .all(|(i, indices)| indices.iter().all(|&index| index as usize / 4 == i))
+            {
+                for quad in quads {
+                    include(quad);
+                }
+            } else {
+                include(&mesh.vertices);
+            }
+        }
+        // Preserve the original outer scissor, including its edge handling.
+        let min = bounds.min.to_vec2() * scale;
+        let max = bounds.max.to_vec2() * scale;
+        let x = (min.x.floor() as u32).saturating_sub(1);
+        let top = (min.y.floor() as u32).saturating_sub(1);
+        let right = (max.x.ceil() as u32).saturating_add(1).min(w);
+        let bottom = (max.y.ceil() as u32).saturating_add(1).min(h);
+        if x >= right || top >= bottom {
+            return None;
+        }
+        rows.retain_mut(|[a, b]| {
+            *a = (*a).max(top);
+            *b = (*b).min(bottom);
+            *a < *b
+        });
+        if fallback || rows.is_empty() {
+            rows.clear();
+            rows.push([top, bottom]);
+        }
+        rows.sort_unstable();
+        Some(Self {
+            x,
+            width: right - x,
+            height: h,
+            rows,
+        })
+    }
+
+    fn scissors(&self, padding: u32) -> impl Iterator<Item = [u32; 4]> + '_ {
+        // The horizontal pass also supplies the vertical pass's neighbors.
+        // Merge after expanding, so overlapping halos are drawn only once.
+        let mut rows = self
+            .rows
+            .iter()
+            .map(move |[start, end]| {
+                [
+                    start.saturating_sub(padding),
+                    end.saturating_add(padding).min(self.height),
+                ]
+            })
+            .peekable();
+        std::iter::from_fn(move || {
+            let [start, mut end] = rows.next()?;
+            while let Some([_, next]) = rows.next_if(|[y, _]| *y <= end) {
+                end = end.max(next);
+            }
+            Some([self.x, start, self.width, end - start])
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "blur/footprint_tests.rs"]
+mod footprint_tests;
 
 fn bind_pass(
     device: &wgpu::Device,
@@ -832,6 +1177,46 @@ mod tests {
         )
         .transform_rect(rect);
         p.image(texture, rect, uv, Color32::WHITE);
+    }
+
+    #[test]
+    fn shared_kernel_preserves_odd_texels_and_uses_the_current_material_and_scale() {
+        let thin = GlassMaterial::Thin(false);
+        let horizontal = SharedGlass::params([101, 203], 1., thin, 0);
+        let vertical = SharedGlass::params([101, 203], 1.75, GlassMaterial::Popup(true), 1);
+        assert_eq!(&horizontal[0..4], &[2. / 101., 0., 4.5, 0.]);
+        assert_eq!(&vertical[0..4], &[0., 1. / 102., 23.625, 1.]);
+        assert_eq!(vertical[8], 1.);
+        assert_eq!(&horizontal[24..], &[0.; 4]);
+        let tint = GlassMaterial::TonalThin(false, Color32::RED);
+        let tonal = SharedGlass::params([100, 202], 2., tint, 1);
+        assert_eq!(&tonal[24..], &[1., 0., 0., 0.6]);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn shared_targets_follow_glass_usage_and_reuse_texture_ids_across_theme_changes()
+    -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let size = [133, 81];
+        let mut paint = |texture, preset| -> crate::gpu::Result<_> {
+            let rgba = snapshot(&mut gpu, size, |p, r| {
+                crate::gpu::glass_preview(p.ctx(), preset);
+                p.rect_filled(r, 0., Color32::from_rgb(62, 12, 90));
+                backdrop(p, texture, r);
+            })?;
+            let t = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            Ok((rgba, t.shared.as_ref().map(|shared| shared.id)))
+        };
+        assert!(paint(OVERLAY, 1)?.1.is_none());
+        let (light, id) = paint(BACKDROP, 1)?;
+        assert!(id.is_some());
+        let (dark, reused) = paint(BACKDROP, 2)?;
+        assert_eq!(id, reused);
+        assert_ne!(light, dark);
+        assert_eq!(paint(BACKDROP, 1)?, (light, id));
+        assert!(paint(OVERLAY, 1)?.1.is_none());
+        Ok(())
     }
 
     #[test]
@@ -1132,47 +1517,357 @@ mod tests {
         Ok(())
     }
 
+    // Independent scalar reference for the full-resolution shader. Sum every
+    // texel in f64 (no recurrence or bilinear pair merging), then quantize
+    // each pass to the actual Rgba8Unorm target.
+    fn progressive_reference(
+        source: &[[u8; 3]],
+        width: usize,
+        config: Config,
+        density: f32,
+    ) -> Vec<[u8; 3]> {
+        let height = source.len() / width;
+        let mut image = source.to_vec();
+        let mut output = image.clone();
+        let max_radius = 0.9 * f64::from(config.radius) * f64::from(density) - 1.;
+        for axis in 0..2 {
+            let length = [width, height][axis];
+            let stride = [1, width][axis];
+            for (index, pixel) in output.iter_mut().enumerate() {
+                let x = (index % width) as f64 + 0.5;
+                let y = (index / width) as f64 + 0.5;
+                let t = match config.direction {
+                    0 => y / height as f64,
+                    1 => 1. - y / height as f64,
+                    2 => x / width as f64,
+                    _ => 1. - x / width as f64,
+                };
+                let u = ((t - f64::from(config.start)) / f64::from(config.end - config.start))
+                    .clamp(0., 1.)
+                    .powf(f64::from(config.curve));
+                let radius = max_radius * (1. - u * u * (3. - 2. * u));
+                let sigma = (radius + 1.) * 0.5;
+                let limit = if max_radius >= 0.5 && radius > 0.004 {
+                    radius.ceil() as isize
+                } else {
+                    0
+                };
+                let pos = (index / stride % length) as isize;
+                let mut sum = [0.; 3];
+                let mut total = 0.;
+                for i in -limit..=limit {
+                    let at = (pos + i).clamp(0, length as isize - 1);
+                    let sample = image[index
+                        .checked_add_signed((at - pos) * stride as isize)
+                        .unwrap()];
+                    let fraction = if i == 0 {
+                        1.
+                    } else {
+                        (radius + 1. - i.abs() as f64).min(1.)
+                    };
+                    let weight = fraction * (-0.5 * (i as f64 / sigma).powi(2)).exp();
+                    for channel in 0..3 {
+                        let mut value = f64::from(sample[channel]);
+                        if axis == 0 && config.brightness > 0. {
+                            let b = f64::from(config.brightness);
+                            value = ((1. - b) * value * value + b * 255. * 255.).sqrt();
+                        }
+                        sum[channel] += value * weight;
+                    }
+                    total += weight;
+                }
+                *pixel = sum.map(|v| (v / total).round() as u8);
+            }
+            std::mem::swap(&mut image, &mut output);
+        }
+        image
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn progressive_pairs_match_discrete_gaussians_through_fractional_and_wide_radii()
+    -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        // Three independent signals test both axes and a one-pixel checkerboard.
+        // The surrounding red margin must never enter the local capture.
+        const W: usize = 91;
+        const H: usize = 67;
+        let source: Vec<_> = (0..W * H)
+            .map(|i| {
+                let (x, y) = (i % W, i / W);
+                [
+                    255 * u8::from(x >= W / 2),
+                    255 * u8::from(y >= H / 2),
+                    255 * (i % 2) as u8,
+                ]
+            })
+            .collect();
+        for (direction, density, radius, start, end, curve, brightness) in [
+            (0, 1., 20., 0., 1., 1., 0.),
+            (1, 1.75, 50., 0.12, 0.91, 0.5, 0.),
+            (2, 2., 9.5, 0.9, 0.2, 0.25, 0.),
+            (3, 1.25, 3.6, 0., 1., 3.2, 0.25),
+            (1, 1., 1.65, 0., 1., 1., 0.),
+            (2, 1., 1.7, 0., 1., 1., 0.),
+        ] {
+            let config = Config {
+                direction,
+                radius,
+                start,
+                end,
+                curve,
+                brightness,
+                ..Default::default()
+            };
+            let [w, h] = [W as u32 + 16, H as u32 + 10];
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32) / density);
+            let rect =
+                Rect::from_min_size(pos2(8., 5.) / density, vec2(W as f32, H as f32) / density);
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let image = egui::ColorImage::from_rgb([W, H], source.as_flattened());
+            let texture =
+                ctx.load_texture("progressive signals", image, egui::TextureOptions::NEAREST);
+            let output = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(screen, 0., Color32::RED);
+                p.image(
+                    texture.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                Preview {
+                    config,
+                    blend: 0,
+                    dark: false,
+                    texture: PROGRESSIVE,
+                }
+                .begin(&p, rect);
+                backdrop(&p, PROGRESSIVE, rect);
+            });
+            let pixels = gpu.readback([w, h], &ctx, output)?;
+            let expected = progressive_reference(&source, W, config, density);
+            let mut total = 0;
+            for (i, rgb) in expected.iter().enumerate() {
+                let (x, y) = (i % W, i / W);
+                let at = 4 * ((y + 5) * w as usize + x + 8);
+                for c in 0..3 {
+                    let error = pixels[at + c].abs_diff(rgb[c]);
+                    assert!(
+                        error <= 2,
+                        "{config:?} ({x},{y}): {:?} vs {rgb:?}",
+                        &pixels[at..at + 3]
+                    );
+                    total += usize::from(error);
+                }
+            }
+            let mean = total as f32 / (3 * W * H) as f32;
+            assert!(mean < 0.5, "{config:?}: mean channel error {mean}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn progressive_headers_ignore_demo_config_and_clipping_preserves_the_clear_end()
+    -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let mut frame = |marked, clipped| {
+            snapshot(&mut gpu, [131, 109], |p, screen| {
+                p.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::new("blur-configuration"),
+                        Config {
+                            radius: 0.,
+                            brightness: 1.,
+                            ..Default::default()
+                        },
+                    )
+                });
+                let mut stripes = egui::Mesh::default();
+                for x in (0..131).step_by(2) {
+                    stripes.add_colored_rect(
+                        Rect::from_min_size(pos2(x as f32, 0.), vec2(1., 109.)),
+                        Color32::BLACK,
+                    );
+                }
+                p.add(stripes);
+                let band = Rect::from_min_max(pos2(4.25, 8.25), pos2(126.75, 101.75));
+                if marked {
+                    Preview {
+                        config: Config {
+                            direction: 0,
+                            radius: 20.,
+                            ..Default::default()
+                        },
+                        blend: 0,
+                        dark: false,
+                        texture: PROGRESSIVE,
+                    }
+                    .begin(p, screen);
+                }
+                let clip = if clipped {
+                    Rect::from_min_max(pos2(0., 58.), screen.max)
+                } else {
+                    screen
+                };
+                backdrop(&p.with_clip_rect(clip), PROGRESSIVE, band);
+            })
+        };
+        let reference = frame(true, false)?;
+        let unmarked = frame(false, false)?;
+        let clipped = frame(false, true)?;
+        assert!(reference == unmarked);
+        let split = 4 * 58 * 131;
+        assert!(clipped[split..] == unmarked[split..]);
+        for x in 32..96 {
+            let sharp = if x % 2 == 0 { 0 } else { 255 };
+            assert!(unmarked[4 * (12 * 131 + x)].abs_diff(128) < 4);
+            assert_eq!(clipped[4 * (12 * 131 + x)], sharp);
+            assert_eq!(unmarked[4 * (101 * 131 + x)], sharp);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn foreground_example_preserves_sharp_glyphs_and_freezes_for_reduced_motion()
     -> crate::gpu::Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
+        // Exercise both the default font fallback and the host's Black face.
+        // Odd physical dimensions and non-integer scaling make fractional
+        // cropping visible even if a font happens to have integer advances.
+        check_foreground(&mut gpu, [360, 320], 1., false)?;
+        check_foreground(&mut gpu, [631, 561], 1.75, true)
+    }
+
+    fn check_foreground(
+        gpu: &mut Gpu,
+        [width, height]: [u32; 2],
+        scale: f32,
+        dark: bool,
+    ) -> crate::gpu::Result<()> {
+        use crate::settings::about::effect::Field;
+        enum Layer {
+            Composite,
+            Background,
+            Coverage,
+        }
         let ctx = egui::Context::default();
-        ctx.set_visuals(egui::Visuals::light());
+        if dark {
+            crate::gallery::Gallery::new(&ctx, dark);
+        }
+        let colors = miuix::Colors::fixed(dark);
+        colors.apply(&ctx);
         ctx.style_mut(|s| s.animation_time = 0.);
         let mut effects = crate::effects::Effects::default();
-        let mut frame = |time| {
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 320.))),
-                    time: Some(time),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            effects.show(ui, "Foreground Blur");
-                        });
-                },
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32) / scale);
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(screen.width(), 280.));
+        let mut frame = |time, layer| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        effects.show(ui, "Foreground Blur");
+                    });
+            });
+            match layer {
+                Layer::Composite => {}
+                Layer::Background => {
+                    let end = output.shapes.iter().position(|s| {
+                        matches!(&s.shape, egui::Shape::Callback(cb) if cb.callback.is::<Preview>())
+                    }).unwrap();
+                    output.shapes.truncate(end);
+                }
+                Layer::Coverage => {
+                    output.shapes.retain(|s| {
+                        matches!(&s.shape, egui::Shape::Text(t)
+                        if t.galley.text() == "Foreground Blur\nMiuix Demo")
+                    });
+                    assert_eq!(output.shapes.len(), 1);
+                    output.shapes.insert(
+                        0,
+                        egui::epaint::ClippedShape {
+                            clip_rect: card,
+                            shape: egui::Shape::rect_filled(card, 0., Color32::BLACK),
+                        },
+                    );
+                }
+            }
+            gpu.readback([width, height], &ctx, output)
+        };
+        let first = frame(0., Layer::Composite)?;
+        let last = frame(3., Layer::Composite)?;
+        let rows = (card.height() * scale).round() as usize;
+        let stride = 4 * width as usize;
+        assert!(
+            first[..stride * rows] == last[..stride * rows],
+            "reduced motion, scale={scale}"
+        );
+        // Compare against the OS3 background alone and the glyphs rendered
+        // independently as a white mask. Every gap (including counters inside
+        // glyphs) must retain its original color. The CPU field integrates the
+        // Gaussian and applies the same three Logo Blend stages independently.
+        let background = frame(3., Layer::Background)?;
+        let coverage = frame(3., Layer::Coverage)?;
+        let field = Field::new(true, false, dark, true, card.size(), Default::default());
+        let full_alpha = colors.on_surface_container.a();
+        let mut solid = [0; 2];
+        let mut error = [0; 2];
+        for y in 0..rows {
+            for x in 0..width as usize {
+                let i = stride * y + 4 * x;
+                let alpha = coverage[i];
+                assert!(alpha <= full_alpha, "mask alpha {alpha} at {x},{y}");
+                if alpha == 0 {
+                    assert_eq!(
+                        &first[i..i + 4],
+                        &background[i..i + 4],
+                        "background {x},{y}, scale={scale}"
+                    );
+                } else if alpha == full_alpha {
+                    let line = usize::from(y >= rows / 2);
+                    solid[line] += 1;
+                    let at = pos2(x as f32 + 0.5, y as f32 + 0.5) / scale;
+                    let ink = field.ink(at, card, scale, colors.surface, 1.);
+                    for channel in 0..3 {
+                        let base = f32::from(background[i + channel]);
+                        let expected =
+                            egui::lerp(base..=f32::from(ink[channel]), f32::from(alpha) / 255.);
+                        error[line] +=
+                            i32::from(first[i + channel].abs_diff(expected.round() as u8));
+                    }
+                }
+            }
+        }
+        for i in 0..2 {
+            assert!(solid[i] > 100);
+            // Less than three levels of mean channel error, allowing for
+            // quadrature, per-pass quantization and the shader's dither.
+            assert!(
+                error[i] < 3 * 3 * solid[i],
+                "line {i}: {error:?} over {solid:?}"
             );
-            gpu.readback([360, 320], &ctx, output)
-        };
-        let first = frame(0.)?;
-        let last = frame(3.)?;
-        assert_eq!(&first[..4 * 360 * 280], &last[..4 * 360 * 280]);
-        // Logo Blend makes the light-theme glyphs dark. Both lines must
-        // have solid interiors, and the spaces around them stay unfiltered.
-        let dark = |rows: std::ops::Range<usize>| {
-            first[4 * 360 * rows.start..4 * 360 * rows.end]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|c| c[0] < 50 && c[1] < 50)
-                .count()
-        };
-        assert!(dark(100..140) > 100 && dark(140..180) > 100);
-        assert_eq!(dark(20..90) + dark(190..260), 0);
+        }
         Ok(())
     }
 

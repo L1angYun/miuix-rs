@@ -1,18 +1,18 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Rust adaptation of the Apache-2.0 OverlayBottomSheet.kt,
+// Rust adaptation of the Apache-2.0 OverlayBottomSheet.kt, WindowBottomSheet.kt,
 // BottomSheetContentLayout.kt and SheetMotion.kt.
 
 //! Bottom-anchored modal sheets with a pinned header and a scrollable body.
 
 use crate::{
-    Palette,
+    Colors, TextStyles,
     geometry::{fill_squircle, squircle_shape},
 };
 use egui::{
-    Align, Align2, Color32, Context, CursorIcon, FontId, Frame, Id, Layout, Modal, Rect,
-    ScrollArea, Sense, Shape, Ui, UiBuilder, Vec2, vec2,
+    Align, Align2, Color32, Context, CursorIcon, Frame, Id, LayerId, Layout, Modal, Order, Popup,
+    Rect, ScrollArea, Sense, Shape, Ui, UiBuilder, Vec2, vec2,
 };
 use std::{f32::consts::TAU, hash::Hash};
 
@@ -59,17 +59,28 @@ pub(crate) trait SheetDecoration {
         header: Rect,
         radius: f32,
         scroll_y: f32,
-        slot: egui::layers::ShapeIdx,
+        slots: [egui::layers::ShapeIdx; 3],
     );
 }
 
-pub(crate) fn sheet_background(p: Palette) -> Color32 {
-    if p.dark {
-        p.background
-    } else if p.surface.intensity() < p.surface_container.intensity() {
-        p.surface
+pub(crate) fn sheet_background(colors: Colors) -> Color32 {
+    let luminance = |color: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(color).to_rgba_unmultiplied();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let dark = luminance(colors.background) < 0.5;
+    if colors.is_dynamic() {
+        if dark {
+            colors.surface_variant
+        } else {
+            colors.surface
+        }
+    } else if dark {
+        colors.background
+    } else if luminance(colors.surface) < luminance(colors.surface_container) {
+        colors.surface
     } else {
-        p.surface_container_high
+        colors.surface_container_high
     }
 }
 
@@ -91,6 +102,8 @@ pub(crate) fn sheet_background(p: Palette) -> Color32 {
 #[must_use = "Call show on the sheet each frame"]
 pub struct BottomSheet<'a> {
     id: Id,
+    window: bool,
+    body_scroll_id: Option<Id>,
     title: Option<&'a str>,
     start: Option<Action<'a>>,
     end: Option<Action<'a>>,
@@ -108,6 +121,7 @@ pub struct BottomSheet<'a> {
     motion: SheetMotion,
     back: f32,
     insets: Vec2,
+    ime_padding: bool,
 }
 
 /// Name used for the in-viewport surface in the Compose API.
@@ -117,6 +131,8 @@ impl<'a> BottomSheet<'a> {
     pub fn new(id: impl Hash) -> Self {
         Self {
             id: Id::new(("miuix_sheet", id)),
+            window: false,
+            body_scroll_id: None,
             title: None,
             start: None,
             end: None,
@@ -134,12 +150,37 @@ impl<'a> BottomSheet<'a> {
             motion: SheetMotion::Default,
             back: 0.,
             insets: Vec2::ZERO,
+            ime_padding: true,
         }
     }
 
     pub fn title(mut self, title: &'a str) -> Self {
         self.title = Some(title);
         self
+    }
+
+    /// Request the host's dedicated popup surface while this sheet is visible,
+    /// including the exit animation. See [crate::take_window_popup].
+    pub fn window(mut self, enabled: bool) -> Self {
+        self.window = enabled;
+        self
+    }
+
+    /// Keep a separate vertical scroll position for each page in one sheet.
+    /// Changing the page key leaves the sheet's presentation and header intact.
+    pub fn body_scroll_id(mut self, id: impl Hash) -> Self {
+        self.body_scroll_id = Some(Id::new(id));
+        self
+    }
+
+    /// Visible body in local scroll coordinates, including the header inset
+    /// when overlaid. Available to a body using [Self::body_scroll_id].
+    pub fn body_viewport(ui: &Ui) -> Option<Rect> {
+        ui.stack().iter().find_map(|s| {
+            s.tags()
+                .get_downcast::<Rect>("miuix.sheet.viewport")
+                .copied()
+        })
     }
 
     /// Header actions can call `ui.close()` even when dismissal gestures are disabled.
@@ -162,6 +203,12 @@ impl<'a> BottomSheet<'a> {
     /// Host-provided top safe area and bottom keyboard inset in logical points.
     pub fn window_insets(mut self, top: f32, bottom: f32) -> Self {
         self.insets = vec2(top, bottom).max(Vec2::ZERO);
+        self
+    }
+
+    /// Apply automatic keyboard padding. The top safe area remains independent.
+    pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
+        self.ime_padding = enabled;
         self
     }
 
@@ -257,14 +304,34 @@ impl<'a> BottomSheet<'a> {
             finished: false,
         };
         let key = self.id.with("motion");
+        let layer = LayerId::new(Order::Foreground, self.id);
         let screen = ctx.screen_rect();
-        let keyboard = self.insets.y.min((screen.height() - 1.).max(0.));
+        let keyboard = if self.ime_padding {
+            self.insets.y.min((screen.height() - 1.).max(0.))
+        } else {
+            0.
+        };
         let window_h = (screen.height() - keyboard).max(1.);
         let animate = ctx.style().animation_time > 0.;
         let mut state = match ctx.data(|d| d.get_temp::<State>(key)) {
             Some(state) => state,
-            None if *open => State::new(window_h),
-            None => return result,
+            None => {
+                // A synchronous dismissal still drew the modal on its final
+                // pass. egui drops focus behind that layer on the next pass.
+                if let Some((pass, target)) =
+                    ctx.data(|d| d.get_temp::<(u64, Id)>(key.with("focus")))
+                    && pass == ctx.cumulative_pass_nr()
+                {
+                    ctx.data_mut(|d| d.remove::<(u64, Id)>(key.with("focus")));
+                    restore_focus(ctx, layer, target);
+                }
+                if !*open {
+                    return result;
+                }
+                let mut state = State::new(window_h);
+                state.previous_focus = ctx.memory(|m| m.focused());
+                state
+            }
         };
         if *open && state.phase == Phase::Closing {
             state.begin(Phase::Opening);
@@ -277,7 +344,12 @@ impl<'a> BottomSheet<'a> {
         if state.frame != frame {
             state.frame = frame;
             state.body_offset = None;
-            if *open && state.phase != Phase::Fling && self.back > 0. {
+            let blocked = ctx.memory(|m| m.top_modal_layer().is_some_and(|top| top != layer))
+                || Popup::is_any_open(ctx);
+            if blocked {
+                state.drag = None;
+            }
+            if *open && !blocked && state.phase != Phase::Fling && self.back > 0. {
                 if state.phase != Phase::Back {
                     state.begin(Phase::Back);
                 }
@@ -287,6 +359,7 @@ impl<'a> BottomSheet<'a> {
             } else if state.phase == Phase::Back {
                 state.begin(Phase::BackCancel);
             } else if *open
+                && !blocked
                 && state.phase != Phase::Fling
                 && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested)
             {
@@ -303,25 +376,34 @@ impl<'a> BottomSheet<'a> {
                 *open = false;
             }
             ctx.data_mut(|d| d.remove::<State>(key));
+            if let Some(target) = state.previous_focus {
+                restore_focus(ctx, layer, target);
+            }
             result.finished = true;
             return result;
+        }
+        if self.window {
+            crate::menus::request_window(ctx);
         }
         let width = (screen.width().min(self.max_width) - 2. * self.outside.x).max(1.);
         let max_h = window_h.min(screen.height() - self.insets.x).max(1.);
         let offset = state.y.max(state.measured.min(max_h) - window_h);
+        // Area's center anchor uses last pass's measured width. Calculate
+        // the left edge from this pass so resizing never shifts the sheet.
         let area = Modal::default_area(self.id)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0., offset - keyboard))
+            .anchor(
+                Align2::LEFT_BOTTOM,
+                vec2((screen.width() - width) * 0.5, offset - keyboard),
+            )
             .constrain(false)
             .fade_in(false)
             .default_size(vec2(width, max_h));
         let dim = if self.dim_enabled {
             self.dim
                 .unwrap_or_else(|| {
-                    Color32::from_black_alpha(if ctx.style().visuals.dark_mode {
-                        153
-                    } else {
-                        77
-                    })
+                    Colors::installed_in(ctx)
+                        .unwrap_or_else(|| Colors::fixed(ctx.style().visuals.dark_mode))
+                        .window_dimming
                 })
                 .gamma_multiply(state.opacity(self.dismissible))
         } else {
@@ -339,7 +421,7 @@ impl<'a> BottomSheet<'a> {
                     ui.visuals_mut().disabled_alpha = 1.;
                     ui.disable();
                 }
-                let p = Palette::of(ui);
+                let p = Colors::of(ui);
                 let overlay = decoration.filter(|d| d.overlay_header());
                 ui.set_width(width);
                 ui.set_max_height(max_h);
@@ -358,11 +440,15 @@ impl<'a> BottomSheet<'a> {
                     // Register first so the body's own controls have priority.
                     column.interact(available, body_id, Sense::drag());
                 }
-                let mut area = ScrollArea::vertical()
-                    .id_salt("content")
+                let area = ScrollArea::vertical()
                     .max_height(height)
                     .min_scrolled_height(1.)
                     .auto_shrink([false, true]);
+                let mut area = if let Some(page) = self.body_scroll_id {
+                    area.id_salt(("content", page))
+                } else {
+                    area.id_salt("content")
+                };
                 if let Some(offset) = state.body_offset {
                     // The sheet consumed part of this pointer delta. Forward
                     // only the remainder and avoid a second drag or fling.
@@ -376,19 +462,31 @@ impl<'a> BottomSheet<'a> {
                         },
                     );
                 }
-                let scroll = area.show(&mut column, |ui| {
+                let scroll = area.show_viewport(&mut column, |ui, viewport| {
                     if overlay.is_some() {
                         // The header inset scrolls away with the first item.
                         ui.add_space(state.header_h);
                     }
-                    content(ui)
+                    if let Some(page) = self.body_scroll_id {
+                        let info = egui::UiStackInfo::default()
+                            .with_tag_value("miuix.sheet.viewport", viewport);
+                        ui.scope_builder(
+                            UiBuilder::new().id_salt(page).ui_stack_info(info),
+                            content,
+                        )
+                        .inner
+                    } else {
+                        content(ui)
+                    }
                 });
                 state.scroll_y = scroll.state.offset.y;
                 state.scroll_drag = Some(scroll.id.with("area"));
                 let mut h = (column.min_rect().height() + bottom).min(max_h);
                 if let Some(overlay) = overlay {
                     // Paint over the body and shield it from clicks through the header.
-                    let slot = ui.painter().add(Shape::Noop);
+                    // Keep callbacks and meshes with different textures out of
+                    // the same Shape::Vec for egui's parallel tessellator.
+                    let slots = std::array::from_fn(|_| ui.painter().add(Shape::Noop));
                     let mut header = ui.new_child(
                         UiBuilder::new()
                             .id_salt("header")
@@ -404,7 +502,7 @@ impl<'a> BottomSheet<'a> {
                     h = h.max(measured);
                     ui.set_height(h);
                     let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
-                    overlay.header(ui, band, self.radius, state.scroll_y, slot);
+                    overlay.header(ui, band, self.radius, state.scroll_y, slots);
                 }
                 ui.set_height(h);
                 let mut surface = ui.min_rect();
@@ -444,7 +542,21 @@ impl<'a> BottomSheet<'a> {
         if keyboard == 0. && state.y >= 0. {
             state.natural_height = Some(state.measured);
         }
-        if *open && (modal.response.should_close() || (self.dismissible && modal.should_close())) {
+        // Own Back while locked or exiting as well. An inner popup gets
+        // first refusal, including the click that closes it.
+        let top = modal.is_top_modal && !modal.any_popup_open;
+        let back = top
+            && ctx.current_pass_index() == 0
+            && ctx.input_mut(|i| {
+                let escape = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                let back = i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack);
+                escape || back || i.pointer.button_pressed(egui::PointerButton::Extra1)
+            });
+        if *open
+            && !state.phase.closing()
+            && (modal.response.should_close()
+                || (self.dismissible && top && (modal.backdrop_response.clicked() || back)))
+        {
             *open = false;
             result.dismiss_requested = true;
             state.begin(Phase::Closing);
@@ -454,6 +566,10 @@ impl<'a> BottomSheet<'a> {
         if !*open && !animate {
             result.finished = true;
             ctx.data_mut(|d| d.remove::<State>(key));
+            if let Some(target) = state.previous_focus {
+                let pass = ctx.cumulative_pass_nr().wrapping_add(1);
+                ctx.data_mut(|d| d.insert_temp(key.with("focus"), (pass, target)));
+            }
             ctx.request_repaint();
         } else {
             if state.moving() {
@@ -464,7 +580,7 @@ impl<'a> BottomSheet<'a> {
         result
     }
 
-    fn header(&mut self, ui: &mut Ui, id: Id, p: Palette) {
+    fn header(&mut self, ui: &mut Ui, id: Id, p: Colors) {
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.;
         self.title_and_handle(ui, id, p);
@@ -474,7 +590,7 @@ impl<'a> BottomSheet<'a> {
         }
     }
 
-    fn title_and_handle(&mut self, ui: &mut Ui, id: Id, p: Palette) {
+    fn title_and_handle(&mut self, ui: &mut Ui, id: Id, p: Colors) {
         let (_, strip) = ui.allocate_space(vec2(ui.available_width(), 24.));
         let handle = ui
             .interact(strip, id, Sense::drag())
@@ -491,11 +607,7 @@ impl<'a> BottomSheet<'a> {
             .ctx()
             .animate_bool_with_time(id.with("press"), held, duration);
         let size = vec2((45. + 10. * t).min(strip.width()), 4. * (1. + 0.15 * t));
-        let color = self.handle.unwrap_or(if p.dark {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        });
+        let color = self.handle.unwrap_or(p.on_surface_variant_summary);
         fill_squircle(
             ui.painter(),
             Rect::from_center_size(strip.center(), size),
@@ -537,7 +649,7 @@ impl<'a> BottomSheet<'a> {
             if text_rect.is_positive() {
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     title.to_owned(),
-                    FontId::proportional(18.),
+                    TextStyles::of(ui).title4.medium().font_id(ui),
                     p.on_surface,
                 );
                 job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
@@ -549,6 +661,27 @@ impl<'a> BottomSheet<'a> {
             }
         }
         ui.add_space(12.);
+    }
+}
+
+fn restore_focus(ctx: &Context, layer: LayerId, target: Id) {
+    if ctx.memory(|m| m.top_modal_layer()) != Some(layer) || Popup::is_any_open(ctx) {
+        return;
+    }
+    if let Some(focused) = ctx.memory(|m| m.focused())
+        && ctx
+            .read_response(focused)
+            .is_none_or(|w| w.layer_id != layer)
+    {
+        return;
+    }
+    if let Some(trigger) = ctx.read_response(target)
+        && trigger.enabled()
+        && trigger.sense.is_focusable()
+        && trigger.layer_id != layer
+    {
+        trigger.request_focus();
+        ctx.request_repaint();
     }
 }
 
@@ -595,6 +728,7 @@ impl Drag {
 #[derive(Clone, Copy)]
 struct State {
     phase: Phase,
+    previous_focus: Option<Id>,
     frame: u64,
     y: f32,
     velocity: f32,
@@ -616,6 +750,7 @@ impl State {
     fn new(height: f32) -> Self {
         Self {
             phase: Phase::Opening,
+            previous_focus: None,
             frame: u64::MAX,
             y: height,
             velocity: 0.,
@@ -840,6 +975,9 @@ fn should_dismiss(offset: f32, velocity: f32, allow: bool) -> bool {
 
 #[cfg(test)]
 mod interaction_tests;
+
+#[cfg(test)]
+mod host_tests;
 
 #[cfg(test)]
 mod tests {

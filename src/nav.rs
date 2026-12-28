@@ -24,7 +24,7 @@ mod driver;
 #[cfg(test)]
 mod gesture_tests;
 mod snapshot;
-pub use display::{NavDisplay, NavLayer};
+pub use display::{NavDisplay, NavLayer, NavPredictiveBackSession, NavSwipeDirection};
 pub use driver::{NavDriver, NavPhase, nav_back_commit_decision};
 
 /// Destinations in root-to-current order. See [`NavController::try_save_state_with`]

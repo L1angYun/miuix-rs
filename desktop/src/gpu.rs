@@ -8,6 +8,7 @@ use egui_wgpu::{Renderer, ScreenDescriptor};
 use wgpu::{SurfaceError, TextureFormat};
 
 pub(crate) mod about;
+pub(crate) mod benchmark;
 #[path = "blur.rs"]
 mod blur;
 
@@ -1092,6 +1093,17 @@ mod tests {
                         Rect::from_min_max(pos2(left, top), pos2(right, bottom))
                     };
                     let effect = |mode: u64, rect| {
+                        if mode == 3 {
+                            // The demo intentionally reverses the default glass
+                            // band. Each rectangle has its own local ramp.
+                            crate::effects::Preview {
+                                config: crate::effects::Config::default(),
+                                blend: 0,
+                                dark: false,
+                                texture: TextureId::User(u64::MAX - mode),
+                            }
+                            .begin(&painter, rect);
+                        }
                         let uv = egui::emath::RectTransform::from_to(screen, area(0., 0., 1., 1.))
                             .transform_rect(rect);
                         painter.image(TextureId::User(u64::MAX - mode), rect, uv, Color32::WHITE);

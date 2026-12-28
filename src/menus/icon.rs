@@ -38,6 +38,7 @@ pub struct IconMenu<'a, const CASCADING: bool> {
     collapse: bool,
     max_height: f32,
     window: bool,
+    root_scaffold: bool,
     back: f32,
 }
 
@@ -52,6 +53,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             collapse: C || entries.len() <= 1,
             max_height: f32::INFINITY,
             window: false,
+            root_scaffold: true,
             back: 0.,
         }
     }
@@ -84,6 +86,16 @@ impl<'a, const C: bool> IconMenu<'a, C> {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
+        self
+    }
+
+    /// Live predictive-back fraction for the topmost panel, from 0 to 1.
+    pub fn back_progress(mut self, progress: f32) -> Self {
+        self.back = if progress.is_finite() {
+            progress.clamp(0., 1.)
+        } else {
+            0.
+        };
         self
     }
 
@@ -147,6 +159,12 @@ impl<'a, const C: bool> IconMenu<'a, C> {
 }
 
 impl IconMenu<'_, false> {
+    /// Confine the overlay to the closest scaffold when false.
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.root_scaffold = root;
+        self
+    }
+
     pub fn show(self, ui: &mut Ui) -> DropdownResponse {
         let (mut response, rows) = self.trigger(ui);
         let (expanded, activated) = show_options(
@@ -154,9 +172,11 @@ impl IconMenu<'_, false> {
             &response,
             &rows,
             self.collapse,
-            self.max_height,
-            self.window,
-            true,
+            crate::ListPopup::new(&response)
+                .max_height(self.max_height)
+                .window(self.window)
+                .back_progress(self.back),
+            self.root_scaffold || self.window,
         );
         if activated.is_some() {
             response.mark_changed();
@@ -172,16 +192,6 @@ impl IconMenu<'_, false> {
 }
 
 impl IconMenu<'_, true> {
-    /// Live predictive-back fraction for the secondary panel, from 0 to 1.
-    pub fn back_progress(mut self, progress: f32) -> Self {
-        self.back = if progress.is_finite() {
-            progress.clamp(0., 1.)
-        } else {
-            0.
-        };
-        self
-    }
-
     pub fn show(self, ui: &mut Ui) -> CascadingDropdownResponse {
         let (response, rows) = self.trigger(ui);
         let mut result = cascade::show(

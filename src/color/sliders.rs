@@ -9,17 +9,24 @@ use crate::{
         Hsv, OkHsv, OkLab, OkLch, generate_hsv_hue_colors, generate_ok_hsv_hue_colors,
         generate_ok_lch_hue_colors,
     },
+    controls::{slider_fraction, slider_pointer},
     geometry::{fill_squircle, squircle_points},
-    motion::{snap, spring},
+    typography::platform_dp,
 };
 use egui::{
-    Color32, ColorImage, CursorIcon, EventFilter, Id, Key, Mesh, PointerButton, Pos2, Rect,
-    Response, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, pos2, vec2,
+    Color32, ColorImage, CursorIcon, EventFilter, Id, Key, Mesh, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, WidgetInfo, pos2, vec2,
 };
 
 pub(super) const PITCH: f32 = 38.;
 pub(super) const HEIGHT: f32 = 26.;
 const CAP: f32 = HEIGHT * 0.5;
+
+// Compose rounds each track and intervening gap separately. The gradient
+// and the drag math still use the unrounded 26.dp.toPx().
+pub(super) fn pitch(ui: &Ui) -> f32 {
+    platform_dp(ui, HEIGHT) + platform_dp(ui, PITCH - HEIGHT)
+}
 
 /// The four channel layouts in Miuix's ColorPicker, in display order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -152,7 +159,9 @@ pub(super) fn show(
     show_preview: bool,
     alpha: bool,
 ) -> Response {
-    let height = (2. + f32::from(show_preview) + f32::from(alpha)) * PITCH + HEIGHT;
+    let pitch = pitch(ui);
+    let track_height = platform_dp(ui, HEIGHT);
+    let height = (2. + f32::from(show_preview) + f32::from(alpha)) * pitch + track_height;
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let id = response.id.with("channel_picker");
     let before = *color;
@@ -160,8 +169,8 @@ pub(super) fn show(
     let old_channels = selection.channels;
     let mut tracks = Vec::with_capacity(3);
     for (i, name) in space.names().into_iter().enumerate() {
-        let y = PITCH * (i as f32 + f32::from(show_preview));
-        let area = Rect::from_min_size(rect.min + vec2(0., y), vec2(width, HEIGHT));
+        let y = pitch * (i as f32 + f32::from(show_preview));
+        let area = Rect::from_min_size(rect.min + vec2(0., y), vec2(width, track_height));
         let hit = interact(
             ui,
             id.with((space, i)),
@@ -197,8 +206,8 @@ pub(super) fn show(
 }
 
 pub(super) fn preview(ui: &Ui, rect: Rect, color: Color32) {
-    let preview = Rect::from_min_size(rect.min, vec2(rect.width(), HEIGHT));
-    fill_squircle(ui.painter(), preview, CAP, color);
+    let preview = Rect::from_min_size(rect.min, vec2(rect.width(), platform_dp(ui, HEIGHT)));
+    fill_squircle(ui.painter(), preview, preview.height() * 0.5, color);
 }
 
 pub(super) fn bottom(rect: Rect) -> Rect {
@@ -217,10 +226,11 @@ pub(super) fn solid(ui: &Ui, id: Id, color: Color32) -> Color32 {
 pub(super) fn alpha_slider(
     ui: &Ui,
     id: Id,
-    rect: Rect,
+    mut rect: Rect,
     base: Color32,
     color: &mut Color32,
 ) -> Response {
+    rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
     let mut alpha = old;
     let hit = interact(ui, id, rect, &mut alpha, "Alpha");
@@ -281,21 +291,30 @@ fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32, name: &str) -> Respons
         .on_hover_cursor(CursorIcon::PointingHand);
     let rtl = ui.layout().prefer_right_to_left();
     let travel = rect.width() - HEIGHT;
+    let gesture = slider_pointer(ui, &hit, false, || id.with(rtl));
     if hit.enabled() {
-        let drag =
-            hit.dragged_by(PointerButton::Primary) || hit.drag_stopped_by(PointerButton::Primary);
-        if (drag || hit.clicked_by(PointerButton::Primary))
-            && let Some(p) = hit.interact_pointer_pos()
-        {
-            hit.request_focus();
-            let x = if rtl {
+        let logical_x = |p: Pos2| {
+            if rtl {
                 rect.right() - p.x
             } else {
                 p.x - rect.left()
-            };
-            let thumb = CAP + travel * value.clamp(0., 1.);
-            // A tap anywhere on the indicator must not move the slider.
-            if travel > 0. && (drag || (x - thumb).abs() > 10.) {
+            }
+        };
+        // Hit-test the visible thumb on down, including mid-animation.
+        let progress = ui
+            .data(|d| d.get_temp::<f32>(id.with("painted_progress")))
+            .unwrap_or(*value)
+            .clamp(0., 1.);
+        let thumb_x = gesture.grabbed(ui, id, CAP + travel * progress);
+        if let Some(pointer) = gesture.edit {
+            hit.request_focus();
+            let x = logical_x(if pointer.tap {
+                pointer.origin
+            } else {
+                pointer.pos
+            });
+            let on_thumb = pointer.tap && (x - thumb_x).abs() <= 10.;
+            if travel > 0. && !on_thumb {
                 *value = ((x - CAP) / travel).clamp(0., 1.);
             }
         }
@@ -359,8 +378,8 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32) {
             rect.right_top() - vec2(CAP, 0.),
         ),
     ] {
-        ui.painter_at(Rect::from_min_size(start, vec2(CAP, HEIGHT)))
-            .circle_filled(center, CAP, color);
+        ui.painter_at(Rect::from_min_size(start, vec2(CAP, rect.height())))
+            .circle_filled(center, rect.height() * 0.5, color);
     }
     ui.painter().rect_stroke(
         rect,
@@ -376,26 +395,166 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32) {
             StrokeKind::Outside,
         );
     }
-    let key = hit.id.with("indicator");
     let target = value.clamp(0., 1.);
-    if hit.dragged() {
-        snap(ui, key, target);
-    }
-    let progress = spring(ui, key, target).clamp(0., 1.);
-    let center = left + vec2(travel * if rtl { 1. - progress } else { progress }, 0.);
+    let progress = slider_fraction(ui, hit.id.with("indicator"), target, hit.dragged());
+    ui.data_mut(|d| d.insert_temp(hit.id.with("painted_progress"), progress));
+    let (x, y) = if crate::typography::uses_platform_metrics(ui) {
+        let scale = ui.pixels_per_point();
+        let diameter = (20. * scale).round();
+        let left = ((CAP + travel * progress - 10.) * scale).round();
+        let top = (((HEIGHT * scale).round() - diameter) * 0.5).round();
+        (
+            (left + diameter * 0.5) / scale,
+            (top + diameter * 0.5) / scale,
+        )
+    } else {
+        (CAP + travel * progress, rect.height() * 0.5)
+    };
+    let center = rect.min + vec2(if rtl { rect.width() - x } else { x }, y);
     indicator(ui, center, 25.);
 }
 
 pub(super) fn indicator(ui: &Ui, center: Pos2, scale: f32) {
     let scale = scale.clamp(0., 25.);
-    let radius = 0.28 * scale;
-    for (width, alpha) in [(0.40, 16), (0.36, 23), (0.31, 28)] {
-        ui.painter().circle_stroke(
-            center,
-            radius,
-            Stroke::new(width * scale, Color32::from_black_alpha(alpha)),
-        );
+    if scale <= 0. {
+        return;
     }
-    ui.painter()
-        .circle_stroke(center, radius, Stroke::new(0.24 * scale, Color32::WHITE));
+    // PaletteGrid normalizes the same 20dp ring and 2dp glow to a 25dp cell.
+    // Both edges of the shadow use a linear radial gradient.
+    let mut glow = Mesh::default();
+    let segments = (12. * (0.48 * scale * ui.pixels_per_point()).sqrt())
+        .ceil()
+        .clamp(16., 96.) as u32;
+    for i in 0..segments {
+        let step = egui::Vec2::angled(std::f32::consts::TAU * i as f32 / segments as f32) * scale;
+        for (r, alpha) in [(0.08, 0), (0.16, 64), (0.4, 64), (0.48, 0)] {
+            glow.colored_vertex(center + step * r, Color32::from_black_alpha(alpha));
+        }
+        for j in 0..3 {
+            let a = 4 * i + j;
+            let b = 4 * ((i + 1) % segments) + j;
+            glow.add_triangle(a, a + 1, b);
+            glow.add_triangle(b, a + 1, b + 1);
+        }
+    }
+    ui.painter().add(glow);
+    // epaint 0.32 tessellates circle strokes outside their radius. Use
+    // the inner radius here instead of Compose's stroke centerline.
+    ui.painter().circle_stroke(
+        center,
+        0.16 * scale,
+        Stroke::new(0.24 * scale, Color32::WHITE),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ColorPicker,
+        typography::{FontWeight, set_platform_metrics},
+    };
+    use egui::{CentralPanel, Context, Event, Frame, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn fractional_density_rounds_tracks_and_gaps_separately_and_keeps_ring_inside() {
+        for density in [1., 1.25, 1.75, 2.] {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let regular = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(FontWeight::Normal.family(), regular);
+            ctx.set_fonts(fonts);
+            ctx.set_pixels_per_point(density);
+            set_platform_metrics(&ctx, true);
+            let mut value = Color32::RED;
+            let mut rect = Rect::NOTHING;
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    rect = ui
+                        .add(
+                            ColorPicker::new(&mut value)
+                                .color_space(ColorSpace::Hsv)
+                                .width(266.)
+                                .show_preview(false),
+                        )
+                        .rect;
+                });
+            });
+            let height = (26. * density).round();
+            let gap = (12. * density).round();
+            assert_eq!((rect.height() * density).round(), 4. * height + 3. * gap);
+            let rings = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    Shape::Circle(c) if c.stroke.color == Color32::WHITE => Some(c),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rings.len(), 4);
+            for (i, ring) in rings.iter().enumerate() {
+                assert_eq!(ring.radius + ring.stroke.width, 10.);
+                assert_eq!(ring.stroke.width, 6.);
+                let y = (ring.center.y - rect.top()) * density;
+                let top = i as f32 * (height + gap);
+                assert!((y - top - 0.5 * height).abs() < 0.6);
+            }
+        }
+    }
+
+    #[test]
+    fn pressing_a_moving_thumb_cannot_redirect_a_pending_tap() {
+        let ctx = Context::default();
+        let mut value = Color32::RED;
+        let mut draw = |events| {
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.add(
+                            ColorPicker::new(&mut value)
+                                .color_space(ColorSpace::Hsv)
+                                .width(266.)
+                                .show_preview(false),
+                        );
+                    });
+                },
+            );
+            let center = output
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Circle(c) if c.stroke.color == Color32::WHITE => Some(c.center),
+                    _ => None,
+                })
+                .unwrap();
+            (center, value)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let start = draw(vec![]).0;
+        let green = start + vec2(80., 0.);
+        let (thumb, selected) = draw(vec![
+            Event::PointerMoved(green),
+            button(green, true),
+            button(green, false),
+        ]);
+        assert_eq!(selected, Color32::GREEN);
+        assert!(start.x < thumb.x && thumb.x < green.x - 10.);
+        draw(vec![Event::PointerMoved(thumb), button(thumb, true)]);
+        assert_eq!(draw(vec![button(thumb, false)]).1, Color32::GREEN);
+
+        // A vertical swipe crossing a color track belongs to the scroll view.
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        let below = start + vec2(4., 32.);
+        assert_eq!(draw(vec![Event::PointerMoved(below)]).1, Color32::GREEN);
+        assert_eq!(draw(vec![button(below, false)]).1, Color32::GREEN);
+    }
 }

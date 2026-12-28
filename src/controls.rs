@@ -7,8 +7,9 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Color32, CursorIcon, EventFilter, Key, Painter, PointerButton, Pos2, Rect, Response, Sense,
-    Shape, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, CursorIcon, EventFilter, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect,
+    Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2,
+    vec2,
 };
 
 use crate::{
@@ -38,6 +39,30 @@ fn focus(ui: &Ui, response: &Response, color: Color32) {
 }
 
 mod selection;
+pub(crate) use selection::cancel_press;
+
+// A right-aligned action slot can pack its children from right to left
+// even when the enclosing component reads left to right.
+pub(crate) fn reading_rtl(ui: &Ui) -> bool {
+    ui.stack()
+        .iter()
+        .find_map(|s| s.tags().get_downcast::<bool>("miuix.reading.rtl").copied())
+        .unwrap_or_else(|| ui.layout().prefer_right_to_left())
+}
+
+enum CheckValue<'a> {
+    Editable(&'a mut bool),
+    ReadOnly(bool),
+}
+
+impl<'a> CheckValue<'a> {
+    fn split(self) -> (bool, Option<&'a mut bool>) {
+        match self {
+            Self::Editable(value) => (*value, Some(value)),
+            Self::ReadOnly(value) => (value, None),
+        }
+    }
+}
 
 fn selection_fill(colors: &Palette, enabled: bool, tint: f32) -> Color32 {
     if enabled {
@@ -50,42 +75,60 @@ fn selection_fill(colors: &Palette, enabled: bool, tint: f32) -> Color32 {
 /// A 49 × 28 switch. Dragging previews the position and commits on release.
 #[must_use = "add the switch to a Ui"]
 pub struct Switch<'a> {
-    checked: &'a mut bool,
-    reverse: bool,
+    checked: CheckValue<'a>,
+    reverse: Option<bool>,
 }
 
 impl<'a> Switch<'a> {
     pub fn new(checked: &'a mut bool) -> Self {
         Self {
-            checked,
-            reverse: false,
+            checked: CheckValue::Editable(checked),
+            reverse: None,
         }
     }
 
-    /// Place the checked position on the left, e.g. in a right-to-left locale.
+    /// A non-interactive indicator for a row that owns the click.
+    /// It keeps the enabled colors and reports its checked state.
+    pub fn read_only(checked: bool) -> Self {
+        Self {
+            checked: CheckValue::ReadOnly(checked),
+            reverse: None,
+        }
+    }
+
+    /// Override the reading direction. True places the checked thumb on the left.
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
-        self.reverse = reverse;
+        self.reverse = Some(reverse);
         self
     }
 }
 
 impl Widget for Switch<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        selection::show_switch(ui, self.checked, self.reverse)
+        let reverse = self.reverse.unwrap_or_else(|| reading_rtl(ui));
+        selection::show_switch(ui, self.checked, reverse)
     }
 }
 
 /// A circular, animated tick. Set `indeterminate(true)` to represent a mixed selection.
 #[must_use = "add the checkbox to a Ui"]
 pub struct Checkbox<'a> {
-    checked: &'a mut bool,
+    checked: CheckValue<'a>,
     mixed: bool,
 }
 
 impl<'a> Checkbox<'a> {
     pub fn new(checked: &'a mut bool) -> Self {
         Self {
-            checked,
+            checked: CheckValue::Editable(checked),
+            mixed: false,
+        }
+    }
+
+    /// Display a checkbox without handling clicks or taking keyboard focus.
+    pub fn read_only(checked: bool) -> Self {
+        Self {
+            checked: CheckValue::ReadOnly(checked),
             mixed: false,
         }
     }
@@ -99,52 +142,75 @@ impl<'a> Checkbox<'a> {
 
 impl Widget for Checkbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let (_, mut response) = ui.allocate_exact_size(
-            Vec2::splat(crate::typography::platform_dp(ui, 26.0)),
-            Sense::click(),
+        let (mut checked, target) = self.checked.split();
+        let mut response = selection::hit(
+            ui,
+            Vec2::splat(crate::typography::platform_dp(ui, 26.)),
+            target.is_some(),
         );
-        selection::cancel_press(ui, &mut response);
-        if response.clicked() {
-            *self.checked = !*self.checked;
+        if let Some(value) = target
+            && response.clicked()
+        {
+            checked = !checked;
+            *value = checked;
             response.mark_changed();
         }
         let mixed = self.mixed && !response.changed();
         response.widget_info(|| {
             let mut info =
-                WidgetInfo::selected(WidgetType::Checkbox, response.enabled(), *self.checked, "");
+                WidgetInfo::selected(WidgetType::Checkbox, response.enabled(), checked, "");
             if mixed {
                 info.selected = None;
             }
             info
         });
-        paint_check(ui, &response, *self.checked || mixed, mixed, false);
-        response.on_hover_cursor(CursorIcon::PointingHand)
+        paint_check(ui, &response, checked || mixed, mixed, false);
+        response
     }
 }
 
 /// Miuix single-choice indicator. Pair it with a label or row. The unchecked state
 /// leaves the indicator area empty. Update the selected value on `clicked()`.
 #[must_use = "add the radio button to a Ui"]
-pub struct RadioButton(bool);
+pub struct RadioButton {
+    selected: bool,
+    interactive: bool,
+}
 
 impl RadioButton {
     pub fn new(selected: bool) -> Self {
-        Self(selected)
+        Self {
+            selected,
+            interactive: true,
+        }
+    }
+
+    /// Report selection without registering a second action on a clickable row.
+    pub fn read_only(selected: bool) -> Self {
+        Self {
+            selected,
+            interactive: false,
+        }
     }
 }
 
 impl Widget for RadioButton {
     fn ui(self, ui: &mut Ui) -> Response {
-        let (_, mut response) = ui.allocate_exact_size(
-            Vec2::splat(crate::typography::platform_dp(ui, 26.0)),
-            Sense::click(),
+        let response = selection::hit(
+            ui,
+            Vec2::splat(crate::typography::platform_dp(ui, 26.)),
+            self.interactive,
         );
-        selection::cancel_press(ui, &mut response);
         response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), self.0, "")
+            WidgetInfo::selected(
+                WidgetType::RadioButton,
+                response.enabled(),
+                self.selected,
+                "",
+            )
         });
-        paint_check(ui, &response, self.0, false, true);
-        response.on_hover_cursor(CursorIcon::PointingHand)
+        paint_check(ui, &response, self.selected, false, true);
+        response
     }
 }
 
@@ -210,6 +276,71 @@ fn rounded_line(painter: &Painter, points: Vec<Pos2>, stroke: Stroke) {
     painter.add(Shape::line(points, stroke));
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SliderScale {
+    pub min: f32,
+    pub max: f32,
+    pub steps: u16,
+}
+
+impl SliderScale {
+    // Wider intermediates also support ranges spanning both extremes of f32.
+    pub fn fraction(self, value: f32) -> f64 {
+        (f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))
+    }
+
+    pub fn value(self, fraction: f64) -> f32 {
+        let t = fraction.clamp(0.0, 1.0);
+        if self.steps != 0 {
+            let intervals = f64::from(self.steps) + 1.0;
+            return self.step((t * intervals).round());
+        }
+        (f64::from(self.min) * (1.0 - t) + f64::from(self.max) * t) as f32
+    }
+
+    fn step(self, index: f64) -> f32 {
+        let intervals = f64::from(self.steps) + 1.0;
+        if index <= 0. {
+            return self.min;
+        }
+        if index >= intervals {
+            return self.max;
+        }
+        let start = f64::from(self.min);
+        let span = f64::from(self.max) - start;
+        (start + span * index / intervals) as f32
+    }
+
+    pub fn pointer_value(self, fraction: f32) -> f32 {
+        let t = unit(fraction);
+        if self.steps == 0 {
+            return self.value(f64::from(t));
+        }
+        // Slider.kt rounds the index in Float before interpolating in Double.
+        // Widening first would round e.g. 0.7 * 5 down to index 3.
+        let count = f32::from(self.steps) + 1.;
+        self.step(f64::from((t * count).round()))
+    }
+
+    pub fn shifted(self, value: f32, delta: i32) -> f32 {
+        let t = self.fraction(value).clamp(0.0, 1.0);
+        if self.steps == 0 {
+            return self.value(t + f64::from(delta) / 100.0);
+        }
+        let intervals = f64::from(self.steps) + 1.0;
+        let position = t * intervals;
+        // Externally supplied off-grid values move to the adjacent tick.
+        let base = if self.value(t) == value {
+            position.round()
+        } else if delta > 0 {
+            position.floor()
+        } else {
+            position.ceil()
+        };
+        self.step(base + f64::from(delta))
+    }
+}
+
 /// Custom marks are expressed in the same units as the slider value.
 #[derive(Clone, Copy)]
 pub(crate) struct SliderPoints<'a> {
@@ -227,6 +358,23 @@ impl Default for SliderPoints<'_> {
 }
 
 impl SliderPoints<'_> {
+    // These are the keys of Slider.kt's pointerInput block. Changing the
+    // controlled value alone must not invalidate a drag or its grab offset.
+    pub fn gesture_key(self, scale: SliderScale, reverse: bool) -> Id {
+        let mut key = Id::new((
+            reverse,
+            scale.min.to_bits(),
+            scale.max.to_bits(),
+            scale.steps,
+            self.threshold.to_bits(),
+            self.values.is_some(),
+        ));
+        for mark in self.values.unwrap_or_default() {
+            key = key.with(mark.to_bits());
+        }
+        key
+    }
+
     // Only pointer edits are magnetic. Work in value space to preserve
     // exact custom marks and exclude the boundary of a magnetic zone.
     pub fn snap(self, value: f32, a: f32, b: f32) -> f32 {
@@ -268,6 +416,8 @@ impl SliderPoints<'_> {
 #[derive(Clone, Copy)]
 struct SliderPress {
     origin: Pos2,
+    last: Pos2,
+    key: Id,
     frame: u64,
     accepted: bool,
 }
@@ -276,12 +426,87 @@ pub(crate) struct SliderPointer {
     pub origin: Pos2,
     pub pos: Pos2,
     pub started: bool,
+    pub moved: bool,
     pub tap: bool,
     pub released: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct SliderGesture {
+    pub pressed: bool,
+    pub edit: Option<SliderPointer>,
+    pub finished: bool,
+}
+
+impl SliderGesture {
+    // Resolve the thumb and offset against the value at pointer down, even
+    // when the caller updates it before we exceed touch slop.
+    pub fn grabbed<T: Copy + Send + Sync + 'static>(&self, ui: &Ui, id: Id, current: T) -> T {
+        let id = id.with("slider-down-value");
+        if self.pressed {
+            ui.data_mut(|d| d.insert_temp(id, current));
+        } else if self.edit.is_some() {
+            return ui.data(|d| d.get_temp(id)).unwrap_or(current);
+        }
+        current
+    }
+
+    // Compose tracks the last value sent during the drag independently of
+    // the value supplied by the caller. A rejected edit must not be retried
+    // on idle frames, at the same discrete stop, or on pointer release.
+    pub fn dispatch<T: Copy + PartialEq + Send + Sync + 'static>(
+        &self,
+        ui: &Ui,
+        id: Id,
+        current: T,
+        candidate: T,
+    ) -> bool {
+        let Some(pointer) = &self.edit else {
+            return false;
+        };
+        if pointer.tap {
+            return current != candidate;
+        }
+        let id = id.with("slider-last-value");
+        ui.data_mut(|data| {
+            let last = data.get_temp_mut_or(id, current);
+            if pointer.started {
+                *last = current;
+            }
+            let changed = pointer.moved && *last != candidate;
+            if changed {
+                *last = candidate;
+            }
+            changed
+        })
+    }
+}
+
+/// The usual egui response plus the end of an accepted slider edit.
+/// Use `response.changed()` to preview intermediate values. Use `finished`
+/// for work that should run once, such as saving the final setting.
+pub struct SliderResponse {
+    pub response: Response,
+    /// True on a tap (even on the current value), at the end or cancellation
+    /// of an accepted drag, or after a keyboard action changes a value.
+    /// A press intercepted before the drag was accepted does not finish an edit.
+    pub finished: bool,
+}
+
+pub(crate) fn slider_fraction(ui: &Ui, id: egui::Id, target: f32, dragging: bool) -> f32 {
+    // Slider.kt uses a 0.0001 visibility threshold. Our common oscillator
+    // uses 0.001, so express the same motion in tenths of the full travel.
+    let (damping, stiffness) = if dragging { (0.9, 1755.) } else { (0.96, 322.) };
+    unit(crate::motion::spring_with(ui, id, target * 10., damping, stiffness) / 10.)
+}
+
+pub(crate) fn thumb_scale(ui: &Ui, id: egui::Id, expanded: bool) -> f32 {
+    crate::motion::spring_with(ui, id, if expanded { 1.127 } else { 1. }, 0.6, 987.)
+}
+
 fn pointer_cancelled(input: &egui::InputState) -> bool {
     !input.focused
+        || input.key_pressed(Key::Escape)
         || input.events.iter().any(|e| {
             matches!(
                 e,
@@ -299,21 +524,38 @@ pub(crate) fn slider_pointer(
     ui: &Ui,
     response: &Response,
     vertical: bool,
-) -> Option<SliderPointer> {
+    key: impl FnOnce() -> Id,
+) -> SliderGesture {
     let id = response.id.with("slider-press");
     let frame = ui.ctx().cumulative_frame_nr();
     let clicked = response.clicked_by(PointerButton::Primary);
-    let released = clicked || response.drag_stopped_by(PointerButton::Primary);
     let captured =
         response.is_pointer_button_down_on() || response.dragged_by(PointerButton::Primary);
-    if !response.enabled() || !(captured || released) {
-        return None;
-    }
     let mut press = ui
         .data(|d| d.get_temp::<SliderPress>(id))
         .filter(|p| frame.saturating_sub(p.frame) <= 1);
+    // The first large movement can arrive in the same frame as the up
+    // event. egui then reports neither a click nor a stopped drag.
+    let released = clicked
+        || response.drag_stopped_by(PointerButton::Primary)
+        || (press.is_some() && ui.input(|i| i.pointer.primary_released()));
+    let interrupt = |press: Option<SliderPress>| {
+        if press.is_some() {
+            ui.data_mut(|d| d.remove::<SliderPress>(id));
+        }
+        // The Kotlin drag block invokes onValueChangeFinished in finally.
+        // Losing a not-yet-accepted press to a scroll container is different.
+        SliderGesture {
+            pressed: false,
+            edit: None,
+            finished: press.is_some_and(|press| press.accepted),
+        }
+    };
+    if !response.enabled() || !response.sense.senses_drag() || !(captured || released) {
+        return interrupt(press);
+    }
     let (cancel, origin) = ui.input(|input| {
-        let cancel = pointer_cancelled(input);
+        let cancel = pointer_cancelled(input) || (!released && !input.pointer.has_pointer());
         let origin = input
             .events
             .iter()
@@ -330,40 +572,64 @@ pub(crate) fn slider_pointer(
             });
         (cancel, origin)
     });
-    if cancel {
-        if press.is_some() {
-            ui.data_mut(|d| d.remove::<SliderPress>(id));
-        }
-        return None;
+    if cancel || !ui.memory(|m| m.allows_interaction(response.layer_id)) {
+        return interrupt(press);
     }
-    let pos = response.interact_pointer_pos()?;
     let transform = ui.ctx().layer_transform_from_global(response.layer_id);
     let local = |at| transform.map_or(at, |t| t * at);
-    if let Some((_, at)) = origin {
+    let key = key().with(vertical);
+    let down = origin.map(|(_, at)| local(at));
+    if let Some(at) = down {
         press = Some(SliderPress {
-            origin: local(at),
+            origin: at,
+            last: at,
+            key,
             frame,
             accepted: false,
         });
     }
-    let mut press = press?;
+    let Some(mut press) = press else {
+        return SliderGesture::default();
+    };
+    if press.key != key {
+        return interrupt(Some(press));
+    }
     let started = !press.accepted;
+    let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let first = origin.map_or(0, |(index, _)| index);
+    // The first movement beyond slop locks the axis. The last movement
+    // before release sets the drag value, even with coalesced native events.
+    let (pos, delta) = ui.input(|input| {
+        let mut pos = press.last;
+        let mut over_slop = None;
+        for event in &input.events[first..] {
+            match event {
+                egui::Event::PointerMoved(at) => {
+                    pos = local(*at);
+                    if started && over_slop.is_none() {
+                        let d = (pos - press.origin).abs();
+                        if d.max_elem() >= slop {
+                            over_slop = Some(d);
+                        }
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    if started && over_slop.is_none() {
+                        pos = local(*at);
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (pos, over_slop.unwrap_or_else(|| (pos - press.origin).abs()))
+    });
     if started {
-        // Native backends can batch several moves into one frame. The first
-        // move beyond slop decides the axis, even if the pointer turns back.
-        let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
-        let first = origin.map_or(0, |(index, _)| index);
-        let delta = ui
-            .input(|input| {
-                input.events[first..].iter().find_map(|event| {
-                    let egui::Event::PointerMoved(at) = event else {
-                        return None;
-                    };
-                    let d = (local(*at) - press.origin).abs();
-                    (d.x.max(d.y) >= slop).then_some(d)
-                })
-            })
-            .unwrap_or_else(|| (pos - press.origin).abs());
         let (along, cross) = if vertical {
             (delta.y, delta.x)
         } else {
@@ -371,11 +637,18 @@ pub(crate) fn slider_pointer(
         };
         if cross >= slop && cross > along {
             ui.data_mut(|d| d.remove::<SliderPress>(id));
-            return None;
+            return SliderGesture::default();
         }
         press.accepted = along >= slop && along > 0.;
     }
+    let moved = started
+        || if vertical {
+            pos.y != press.last.y
+        } else {
+            pos.x != press.last.x
+        };
     press.frame = frame;
+    press.last = pos;
     ui.data_mut(|d| {
         if released {
             d.remove::<SliderPress>(id);
@@ -383,13 +656,18 @@ pub(crate) fn slider_pointer(
             d.insert_temp(id, press);
         }
     });
-    (press.accepted || released).then_some(SliderPointer {
-        origin: press.origin,
-        pos,
-        started,
-        tap: !press.accepted,
-        released,
-    })
+    SliderGesture {
+        pressed: down.is_some(),
+        edit: (press.accepted || released).then_some(SliderPointer {
+            origin: press.origin,
+            pos,
+            started,
+            moved,
+            tap: !press.accepted,
+            released,
+        }),
+        finished: released,
+    }
 }
 
 /// A capsule slider. Use `Home` / `End` or the arrow keys along its axis.
@@ -472,21 +750,20 @@ impl<'a> Slider<'a> {
         self
     }
 
+    fn scale(&self) -> SliderScale {
+        SliderScale {
+            min: *self.range.start(),
+            max: *self.range.end(),
+            steps: self.steps,
+        }
+    }
+
     fn fraction(&self) -> f32 {
-        let start = f64::from(*self.range.start());
-        let span = f64::from(*self.range.end()) - start;
-        unit(((f64::from(*self.value) - start) / span) as f32)
+        unit(self.scale().fraction(*self.value) as f32)
     }
 
     fn value_at(&self, fraction: f32) -> f32 {
-        let mut t = f64::from(unit(fraction));
-        if self.steps > 0 {
-            let count = f64::from(self.steps) + 1.0;
-            t = (t * count).round() / count;
-        }
-        let start = f64::from(*self.range.start());
-        let end = f64::from(*self.range.end());
-        ((1.0 - t) * start + t * end) as f32
+        self.scale().pointer_value(fraction)
     }
 
     fn keyboard(&self, ui: &Ui, response: &Response, reverse: bool) -> Option<f32> {
@@ -511,19 +788,21 @@ impl<'a> Slider<'a> {
         if reverse {
             std::mem::swap(&mut dec, &mut inc);
         }
-        ui.input(|input| {
-            let delta = input.num_presses(inc) as f32 - input.num_presses(dec) as f32;
-            if input.key_pressed(Key::Home) {
-                Some(0.0)
-            } else if input.key_pressed(Key::End) {
-                Some(1.0)
-            } else if delta != 0.0 {
-                let count = if self.steps > 0 {
-                    f32::from(self.steps) + 1.0
+        ui.input_mut(|input| {
+            let mut presses = |key| input.count_and_consume_key(Modifiers::NONE, key) as i32;
+            let delta = presses(inc) - presses(dec);
+            let scale = self.scale();
+            if presses(Key::Home) > 0 {
+                Some(scale.min)
+            } else if presses(Key::End) > 0 {
+                Some(scale.max)
+            } else if delta != 0 {
+                let current = if self.value.is_nan() {
+                    scale.min
                 } else {
-                    100.0
+                    *self.value
                 };
-                Some(self.fraction() + delta / count)
+                Some(scale.shifted(current, delta))
             } else {
                 None
             }
@@ -575,34 +854,31 @@ impl Track {
         (self.along(point) - current).abs() * self.start.distance(self.end) <= self.radius * 1.22
     }
 
-    fn drag(
-        &self,
-        ui: &Ui,
-        response: &Response,
-        current: f32,
-        pointer: &SliderPointer,
-    ) -> Option<f32> {
+    fn drag(&self, grabbed: f32, pointer: &SliderPointer) -> Option<f32> {
         let origin = pointer.origin;
+        let on_thumb = self.near(origin, grabbed);
         if pointer.tap {
             // A tap on the knob itself must not move it toward the fingertip.
-            return (!self.near(origin, current)).then(|| self.along(origin));
+            return (!on_thumb).then(|| self.along(origin));
         }
-        let id = response.id.with("slider_grab");
-        if pointer.started {
-            let offset = if self.near(origin, current) {
-                self.along(origin) - current
-            } else {
-                0.0
-            };
-            ui.data_mut(|d| d.insert_temp(id, offset));
-        }
-        let offset = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or_default();
-        Some(self.along(pointer.pos) - offset)
+        let offset = if on_thumb {
+            origin - self.point(grabbed)
+        } else {
+            Vec2::ZERO
+        };
+        Some(self.along(pointer.pos - offset))
     }
 }
 
 impl Widget for Slider<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        self.show(ui).response
+    }
+}
+
+impl Slider<'_> {
+    /// Show the slider and report when a gesture finishes, independently of value changes.
+    pub fn show(self, ui: &mut Ui) -> SliderResponse {
         let default_length = if self.vertical {
             ui.spacing().slider_width
         } else {
@@ -627,33 +903,45 @@ impl Widget for Slider<'_> {
             Sense::hover()
         };
         let (rect, mut response) = ui.allocate_exact_size(size, sense);
-        let reverse = self.reverse ^ (!self.vertical && ui.layout().prefer_right_to_left());
+        let reverse = self.reverse ^ (!self.vertical && reading_rtl(ui));
         let track = Track::new(rect, self.vertical, reverse);
         let enabled = response.enabled() && valid;
-        let pointer = slider_pointer(ui, &response, self.vertical);
-        let dragging = pointer.as_ref().is_some_and(|p| !p.tap && !p.released);
+        let gesture = slider_pointer(ui, &response, self.vertical, || {
+            self.points.gesture_key(self.scale(), reverse)
+        });
+        let pointer = gesture.edit.as_ref();
+        let dragging = pointer.is_some_and(|p| !p.tap && !p.released);
         if enabled {
-            let edit = if let Some(pointer) = &pointer {
+            let (a, b) = (*self.range.start(), *self.range.end());
+            let current_value = self.value.clamp(a.min(b), a.max(b));
+            let grabbed = gesture.grabbed(ui, response.id, current_value);
+            let edit = if let Some(pointer) = pointer {
                 if pointer.started {
                     response.request_focus();
                 }
-                track
-                    .drag(ui, &response, self.fraction(), pointer)
-                    .map(|t| {
-                        let value = self.value_at(t);
-                        if self.steps == 0 {
-                            self.points
-                                .snap(value, *self.range.start(), *self.range.end())
-                        } else {
-                            value
-                        }
-                    })
+                let current = unit(self.scale().fraction(grabbed) as f32);
+                let fraction = track.drag(current, pointer);
+                // No displacement means re-resolve the grabbed value. Keep an
+                // unstepped value exact instead of round-tripping through f32
+                // coordinates, which can otherwise emit a spurious changed().
+                let value = match fraction {
+                    None if self.steps == 0 && grabbed.is_finite() => grabbed,
+                    _ => self.value_at(fraction.unwrap_or(current)),
+                };
+                let value = if self.steps == 0 {
+                    self.points
+                        .snap(value, *self.range.start(), *self.range.end())
+                } else {
+                    value
+                };
+                gesture
+                    .dispatch(ui, response.id, current_value, value)
+                    .then_some(value)
             } else {
                 self.keyboard(ui, &response, reverse)
-                    .map(|t| self.value_at(t))
             };
             if let Some(value) = edit
-                && *self.value != value
+                && current_value != value
             {
                 *self.value = value;
                 response.mark_changed();
@@ -663,24 +951,15 @@ impl Widget for Slider<'_> {
         let colors = Palette::of(ui);
         let id = response.id.with("slider_fraction");
         let target = if valid { self.fraction() } else { 0.0 };
-        let fraction = if dragging {
-            snap(ui, id, target);
-            target
-        } else {
-            unit(spring(ui, id, target))
-        };
+        let fraction = slider_fraction(ui, id, target, dragging);
         let center = track.point(fraction);
         let over_thumb = response
             .hover_pos()
             .is_some_and(|pos| track.near(pos, fraction));
-        let scale = spring(
+        let scale = thumb_scale(
             ui,
             response.id.with("thumb_scale"),
-            if enabled && (dragging || over_thumb) {
-                1.127
-            } else {
-                1.
-            },
+            enabled && (dragging || over_thumb),
         );
         let (fill, thumb, selected, unselected) =
             paint_slider_track(ui, &response, rect, enabled, dragging);
@@ -705,10 +984,14 @@ impl Widget for Slider<'_> {
         }
         painter.circle_filled(center, track.radius * 0.72 * scale, thumb);
         focus(ui, &response, colors.primary);
-        if enabled {
+        let response = if enabled {
             response.on_hover_cursor(CursorIcon::PointingHand)
         } else {
             response
+        };
+        SliderResponse {
+            finished: gesture.finished || (pointer.is_none() && response.changed()),
+            response,
         }
     }
 }

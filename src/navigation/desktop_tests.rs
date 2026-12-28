@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::{
-    FloatingNavigationBar, GlassNavigationBar, NavigationBar,
+    FloatingNavigationBar, GlassNavigationBar, NavigationBar, Palette,
     typography::{FontWeight, TextStyle, set_platform_metrics},
 };
 use egui::{
@@ -121,6 +121,64 @@ fn docked_bar_uses_native_descent_only_for_platform_hosts() {
             assert_eq!((bar.height(ui) * ppp).round(), expected);
             assert_eq!((ui.add(bar).rect.height() * ppp).round(), expected);
         });
+    }
+}
+
+#[test]
+fn transparent_bar_fill_keeps_the_theme_blur_tint_in_both_modes() {
+    let ctx = context();
+    let texture = TextureId::User(81);
+    for palette in [
+        Palette::LIGHT,
+        Palette::DARK,
+        Palette {
+            page_surface: Color32::from_black_alpha(128),
+            surface_container: Color32::from_white_alpha(128),
+            ..Palette::LIGHT
+        },
+    ] {
+        palette.apply(&ctx);
+        for transparent in [false, true] {
+            let output = frame(&ctx, true, |ui| {
+                let mut selected = 0;
+                let mut dock = NavigationBar::new(&mut selected, &["A", "B"])
+                    .backdrop_texture(texture)
+                    .icons(&["A", "B"]);
+                if transparent {
+                    dock = dock.color(Color32::TRANSPARENT);
+                }
+                ui.add(dock);
+                let mut floating = FloatingNavigationBar::new(&mut selected, &["A", "B"])
+                    .backdrop_texture(texture)
+                    .icons(&["A", "B"]);
+                if transparent {
+                    floating = floating.color(Color32::TRANSPARENT);
+                }
+                ui.add(floating);
+            });
+            let tints: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Vec(parts) => match parts.as_slice() {
+                        [Shape::Mesh(face), Shape::Path(tint), ..]
+                            if face.texture_id == texture =>
+                        {
+                            Some(tint.fill)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                tints,
+                [
+                    palette.page_surface.to_opaque().gamma_multiply(0.8),
+                    palette.surface_container.to_opaque().gamma_multiply(0.6)
+                ]
+            );
+        }
     }
 }
 

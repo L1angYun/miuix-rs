@@ -20,6 +20,8 @@ struct Tabs {
     dynamic: Option<bool>,
     slop: Option<f32>,
     changed: bool,
+    clicked: bool,
+    selections: Vec<usize>,
 }
 
 impl Tabs {
@@ -34,11 +36,15 @@ impl Tabs {
             dynamic: None,
             slop: None,
             changed: false,
+            clicked: false,
+            selections: Vec::new(),
         }
     }
 
     fn run(&mut self, events: Vec<Event>) -> FullOutput {
         self.changed = false;
+        self.clicked = false;
+        self.selections.clear();
         frame(&self.ctx, events, |ui| {
             if self.animate {
                 ui.style_mut().animation_time = 0.2;
@@ -46,6 +52,7 @@ impl Tabs {
             let align = if self.rtl { Align::Max } else { Align::Min };
             ui.with_layout(Layout::top_down(align), |ui| {
                 let mut tabs = GlassTabRow::new(&mut self.selected, &["One", "Two", "Three"])
+                    .on_select(|index| self.selections.push(index))
                     .scrollable(matches!(self.mode, Mode::Scroll))
                     .width(self.width)
                     .shadow(false)
@@ -59,7 +66,9 @@ impl Tabs {
                 if let Some(slop) = self.slop {
                     tabs = tabs.touch_slop(slop);
                 }
-                self.changed |= ui.add(tabs).changed();
+                let response = ui.add(tabs);
+                self.changed |= response.changed();
+                self.clicked |= response.clicked();
             });
         })
     }
@@ -73,17 +82,17 @@ impl Tabs {
     }
 
     fn key(&mut self, key: Key) -> FullOutput {
-        self.run(
-            [true, false]
-                .map(|pressed| Event::Key {
-                    key,
-                    pressed,
-                    repeat: false,
-                    physical_key: None,
-                    modifiers: Modifiers::NONE,
-                })
-                .into(),
-        )
+        self.run(vec![key_event(key, true), key_event(key, false)])
+    }
+}
+
+fn key_event(key: Key, pressed: bool) -> Event {
+    Event::Key {
+        key,
+        pressed,
+        repeat: false,
+        physical_key: None,
+        modifiers: Modifiers::NONE,
     }
 }
 
@@ -98,6 +107,17 @@ fn text<'a>(frame: &'a FullOutput, label: &str) -> &'a TextShape {
         .unwrap_or_else(|| panic!("Missing label {label}"))
 }
 
+fn text_slot(frame: &FullOutput, label: &str) -> Rect {
+    frame
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => Some(s.clip_rect),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Missing label {label}"))
+}
+
 fn chip(frame: &FullOutput) -> Rect {
     frame
         .shapes
@@ -107,6 +127,58 @@ fn chip(frame: &FullOutput) -> Rect {
             _ => None,
         })
         .expect("Missing segmented indicator")
+}
+
+#[test]
+fn temporary_tab_removal_never_commits_a_display_fallback() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let ctx = Context::default();
+        let mut selected = 3;
+        let mut run = |count, events| {
+            let mut changed = false;
+            frame(&ctx, events, |ui| {
+                let labels = &["One", "Two", "Three", "Four"][..count];
+                let tabs = GlassTabRow::new(&mut selected, labels);
+                let tabs = match mode {
+                    Mode::Pills => tabs,
+                    Mode::Scroll => tabs.scrollable(true),
+                    Mode::Segmented => tabs.segmented(true),
+                };
+                changed |= ui.add(tabs).changed();
+            });
+            (selected, changed)
+        };
+        for count in [4, 2, 0, 4, 2] {
+            assert_eq!(run(count, vec![]), (3, false), "{mode:?}");
+        }
+        let x = if matches!(mode, Mode::Scroll) {
+            110.
+        } else {
+            270.
+        };
+        let pos = pos2(x, 18.);
+        run(2, vec![Event::PointerMoved(pos), button(pos, true)]);
+        assert_eq!(
+            run(
+                2,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]
+            ),
+            (3, false)
+        );
+        assert_eq!(run(2, vec![button(pos, false)]), (3, false), "{mode:?}");
+        assert_eq!(
+            run(2, vec![Event::PointerMoved(pos), button(pos, true)]),
+            (3, false)
+        );
+        assert_eq!(run(2, vec![button(pos, false)]), (1, true), "{mode:?}");
+        assert_eq!(run(2, vec![]), (1, false));
+    }
 }
 
 #[test]
@@ -296,16 +368,7 @@ fn scroll_measures_both_real_faces_and_keeps_neighbours_fixed() {
     assert!((a.job.wrap.max_width - a.size().x).abs() < 0.01);
     // Compare the allocated text slot. The ink bounds of the two faces
     // differ because of side bearings even when the slot is unchanged.
-    let slot = |f: &FullOutput| {
-        f.shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text() == "Two" => Some(s.clip_rect),
-                _ => None,
-            })
-            .unwrap()
-    };
-    assert_eq!(slot(&active), slot(&inactive));
+    assert_eq!(text_slot(&active, "Two"), text_slot(&inactive, "Two"));
 }
 
 #[test]
@@ -393,4 +456,338 @@ fn rtl_scroll_starts_at_the_right_and_keyboard_can_reveal_the_last_item() {
     let end = tabs.run(vec![]);
     assert_eq!(tabs.selected, 2);
     assert!(text(&end, "Three").visual_bounding_rect().center().x > 206.);
+}
+
+#[test]
+fn crossing_and_reversing_in_one_frame_uses_each_delta_and_the_real_release() {
+    for rtl in [false, true] {
+        let pos = |x| pos2(if rtl { 360. - x } else { x }, 20.);
+        let mut tabs = Tabs::new(Mode::Segmented, rtl);
+        tabs.selected = 1;
+        tabs.run(vec![]);
+        let start = chip(&tabs.down(pos(161.)));
+        let moved = chip(&tabs.run(vec![
+            Event::PointerMoved(pos(310.)),
+            Event::PointerMoved(pos(163.)),
+        ]));
+        // The second crossing drops the trail. The move back inside slop
+        // still follows the finger by two points.
+        let shift = if rtl { -2. } else { 2. };
+        assert!((moved.center().x - start.center().x - shift).abs() < 0.01);
+        assert!((moved.width() - start.width()).abs() < 0.01);
+        tabs.run(vec![
+            button(pos(300.), false),
+            Event::PointerMoved(pos(50.)),
+        ]);
+        assert_eq!(tabs.selections, [2]);
+        assert_eq!((tabs.selected, tabs.changed, tabs.clicked), (2, true, true));
+
+        // A complete fast reverse swipe between repaints must also commit.
+        tabs.run(vec![
+            button(pos(300.), true),
+            Event::PointerMoved(pos(50.)),
+            button(pos(50.), false),
+        ]);
+        assert_eq!(tabs.selections, [0]);
+        assert_eq!((tabs.selected, tabs.changed, tabs.clicked), (0, true, true));
+    }
+}
+
+#[test]
+fn resizing_changes_the_dragged_width_but_preserves_the_down_time_hit_map() {
+    for rtl in [false, true] {
+        let pos = |x| pos2(if rtl { 360. - x } else { x }, 20.);
+        let mut tabs = Tabs::new(Mode::Segmented, rtl);
+        tabs.run(vec![]);
+        tabs.down(pos(56.));
+        tabs.width = 204.;
+        let held = chip(&tabs.run(vec![Event::PointerMoved(pos(155.))]));
+        assert!((held.width() - 57.6).abs() < 1., "{held:?}");
+        assert!(!tabs.changed && tabs.selections.is_empty());
+        let released = chip(&tabs.up(pos(155.)));
+        assert_eq!(tabs.selections, [1]);
+        assert!((released.center().x - pos(102.).x).abs() < 0.51);
+        // Rejection by the host must not cause a second write on settle.
+        tabs.selected = 0;
+        let rejected = chip(&tabs.run(vec![]));
+        assert!((rejected.center().x - pos(33.5).x).abs() < 0.51);
+        assert!(!tabs.changed && !tabs.clicked && tabs.selections.is_empty());
+    }
+}
+
+#[test]
+fn a_second_finger_cannot_cancel_or_redirect_the_captured_touch() {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    let touch = |id, phase, pos| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    let mut tabs = Tabs::new(Mode::Segmented, false);
+    let a = pos2(60., 20.);
+    let b = pos2(300., 20.);
+    tabs.run(vec![]);
+    for cancel_owner in [false, true] {
+        tabs.selected = 0;
+        tabs.run(vec![
+            button(a, true),
+            touch(1, Start, a),
+            touch(2, Start, b),
+        ]);
+        tabs.run(vec![
+            touch(1, Move, b),
+            touch(2, Move, a),
+            touch(2, Cancel, a),
+        ]);
+        let phase = if cancel_owner { Cancel } else { End };
+        tabs.run(vec![
+            touch(1, phase, b),
+            button(b, false),
+            Event::PointerGone,
+        ]);
+        assert_eq!(tabs.selected, if cancel_owner { 0 } else { 2 });
+        assert_eq!(tabs.clicked, !cancel_owner);
+        assert_eq!(tabs.changed, !cancel_owner);
+    }
+}
+
+#[test]
+fn activations_are_delivered_once_across_repeated_layout_and_reselection() {
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut draw = |events, reject| {
+        let mut indices = vec![];
+        let mut changed = false;
+        let mut clicked = false;
+        frame(&ctx, events, |ui| {
+            let response = ui.add(
+                GlassTabRow::new(&mut selected, &["A", "B", "C"])
+                    .segmented(true)
+                    .on_select(|i| indices.push(i)),
+            );
+            clicked = response.clicked();
+            changed = response.changed();
+            if ctx.current_pass_index() == 0 {
+                if reject {
+                    selected = 0;
+                }
+                ctx.request_discard("Remeasure glass tabs");
+            }
+        });
+        (selected, changed, clicked, indices)
+    };
+    let a = pos2(60., 20.);
+    let b = pos2(300., 20.);
+    draw(vec![], false);
+    assert_eq!(
+        draw(vec![button(a, true), button(a, false)], false),
+        (0, false, true, vec![0])
+    );
+    assert_eq!(
+        draw(
+            vec![
+                button(a, true),
+                button(a, false),
+                button(b, true),
+                button(b, false)
+            ],
+            true
+        ),
+        (0, true, true, vec![0, 2])
+    );
+    assert_eq!(draw(vec![], false), (0, false, false, vec![]));
+}
+
+#[test]
+fn keyboard_activation_requires_a_matching_press_on_the_same_tab() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        for key in [Key::Space, Key::Enter] {
+            let mut tabs = Tabs::new(mode, false);
+            tabs.selected = 2;
+            tabs.run(vec![]);
+            tabs.key(Key::Tab);
+            tabs.run(vec![]);
+            tabs.run(vec![key_event(key, false)]);
+            assert!(tabs.selections.is_empty() && !tabs.clicked);
+            tabs.run(vec![key_event(key, true)]);
+            assert!(tabs.selections.is_empty() && !tabs.clicked);
+            tabs.key(Key::Tab);
+            tabs.run(vec![key_event(key, false)]);
+            assert!(tabs.selections.is_empty() && !tabs.clicked);
+            tabs.key(key);
+            assert_eq!(tabs.selections, [1], "{mode:?} {key:?}");
+            assert!(tabs.clicked && tabs.changed);
+        }
+    }
+}
+
+#[test]
+fn weighted_labels_assign_the_rounding_pixel_to_the_logical_first_child() {
+    for rtl in [false, true] {
+        for (mode, widths) in [
+            (Mode::Pills, [79., 80., 80.]),
+            (Mode::Segmented, [81., 80., 80.]),
+        ] {
+            let mut tabs = Tabs::new(mode, rtl);
+            tabs.width = 359.;
+            let out = tabs.run(vec![]);
+            let actual =
+                ["One", "Two", "Three"].map(|name| text(&out, name).galley.job.wrap.max_width);
+            assert_eq!(actual, widths);
+        }
+    }
+}
+
+#[test]
+fn scoped_type_is_used_for_both_the_scroll_measurement_and_visible_labels() {
+    use crate::typography::{TextStyle, TextStyles};
+    let ctx = Context::default();
+    let styles = TextStyles {
+        subtitle: TextStyle::new(21.).bold(),
+        body2: TextStyle::new(12.),
+        ..Default::default()
+    };
+    let draw = |mut selected| {
+        frame(&ctx, vec![], |ui| {
+            styles.scope(ui, |ui| {
+                ui.add(
+                    GlassTabRow::new(&mut selected, &["MMMM", "II"])
+                        .min_tab_width(1.)
+                        .scrollable(true),
+                );
+            });
+        })
+    };
+    let active = draw(0);
+    let inactive = draw(1);
+    let a = &text(&active, "MMMM").galley;
+    let b = &text(&inactive, "MMMM").galley;
+    assert_eq!(a.job.sections[0].format.font_id.size, 21.);
+    assert_eq!(b.job.sections[0].format.font_id.size, 12.);
+    assert!(!a.elided && !b.elided);
+    // GalleyCache rounds a finite wrap width to integer points. Check
+    // the actual fractional slot against the unwrapped font advance.
+    let slot = text_slot(&active, "MMMM");
+    assert_eq!(slot.width(), a.intrinsic_size().x);
+    assert_eq!(slot, text_slot(&inactive, "MMMM"));
+    assert_eq!(a.job.wrap.max_width, slot.width().round());
+    assert_eq!(b.job.wrap.max_width, slot.width().round());
+}
+
+#[test]
+fn segmented_drag_owns_the_pointer_inside_a_horizontal_scroller() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut selected = if rtl { 0 } else { 2 };
+        let mut draw = |events| {
+            let mut changed = false;
+            frame(&ctx, events, |ui| {
+                let scroll = egui::ScrollArea::horizontal().show(ui, |ui| {
+                    ui.set_min_width(720.);
+                    let row = Rect::from_min_size(ui.next_widget_position(), vec2(360., 40.));
+                    let align = if rtl { Align::Max } else { Align::Min };
+                    let mut page = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(row)
+                            .layout(Layout::top_down(align)),
+                    );
+                    changed |= page
+                        .add(GlassTabRow::new(&mut selected, &["A", "B", "C"]).segmented(true))
+                        .changed();
+                    ui.advance_cursor_after_rect(row);
+                });
+                assert_eq!(scroll.state.offset.x, 0.);
+            });
+            (selected, changed)
+        };
+        let left = pos2(60., 20.);
+        let right = pos2(300., 20.);
+        draw(vec![]);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(right), button(right, true)]);
+        draw(vec![Event::PointerMoved(pos2(180., 20.))]);
+        draw(vec![Event::PointerMoved(left)]);
+        let target = if rtl { 2 } else { 0 };
+        assert_eq!(draw(vec![button(left, false)]), (target, true));
+    }
+}
+
+#[test]
+fn scroll_keeps_its_logical_distance_when_tabs_or_viewport_change() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let labels = ["One", "A longer label", "End", "Four"];
+        let mut draw = |events, count, width| {
+            frame(&ctx, events, |ui| {
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    ui.add(
+                        GlassTabRow::new(&mut selected, &labels[..count])
+                            .scrollable(true)
+                            .shadow(false)
+                            .width(width),
+                    );
+                });
+            })
+        };
+        let key = |k| vec![key_event(k, true), key_event(k, false)];
+        draw(vec![], 3, 155.);
+        draw(key(Key::Tab), 3, 155.);
+        draw(vec![], 3, 155.);
+        draw(key(Key::End), 3, 155.);
+        for _ in 0..35 {
+            draw(vec![], 3, 155.);
+        }
+        let before = draw(vec![], 3, 155.);
+        let after = draw(vec![], 4, 155.);
+        assert_eq!(text(&before, "End").pos, text(&after, "End").pos);
+        let wide = draw(vec![], 3, 360.);
+        let x = text(&wide, "One").pos.x;
+        assert!((x - if rtl { 322. } else { 38. }).abs() < 0.01, "{x}");
+    }
+}
+
+#[test]
+fn scroll_shadows_have_the_float_reach_without_an_extra_tab_inset() {
+    let ctx = Context::default();
+    for (shadow, alpha) in [(false, 1.), (true, 0.), (true, 0.5), (true, 1.)] {
+        let out = frame(&ctx, vec![], |ui| {
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.add(
+                    GlassTabRow::new(&mut 0, &["A", "B", "C"])
+                        .width(200.)
+                        .shadow(shadow)
+                        .stroke(false)
+                        .scrollable(true)
+                        .backdrop_texture(TextureId::User(77))
+                        .surface_alpha(alpha),
+                );
+            });
+        });
+        assert_eq!(text(&out, "A").pos.x, 118.);
+        let mesh = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Mesh(m) if m.texture_id == TextureId::default() => Some((m, s.clip_rect)),
+            _ => None,
+        });
+        if shadow && alpha > 0. {
+            let (mesh, clip) = mesh.unwrap();
+            assert_eq!(clip.x_range(), egui::Rangef::new(72., 288.));
+            let left = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos.x)
+                .fold(f32::INFINITY, f32::min);
+            assert!((left - 72.).abs() < 0.1, "{left}");
+            let peak = mesh.vertices.iter().map(|v| v.color.a()).max().unwrap();
+            assert_eq!(
+                peak,
+                crate::GlassShadow::FLOAT.color.gamma_multiply(alpha).a()
+            );
+        } else {
+            assert!(mesh.is_none());
+        }
+    }
 }

@@ -1,10 +1,12 @@
 // Copyright 2025, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-//! Miuix light and dark color roles, adapted from theme/Colors.kt.
+//! Miuix color roles and typography, adapted from theme/Colors.kt and MiuixTheme.kt.
 //! The page uses the upstream surface color, cards use surfaceVariant.
+//! [TextStyles] can be installed independently of the active color scheme.
 
 use egui::{Color32, Context, Id, Ui, Visuals};
 mod scheme;
+pub use crate::typography::TextStyles;
 pub use scheme::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

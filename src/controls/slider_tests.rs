@@ -40,6 +40,364 @@ fn tap(pos: Pos2) -> Vec<Event> {
 }
 
 #[test]
+fn controlled_drag_keeps_the_original_grab_and_dispatches_each_stop_once() {
+    for kind in 0..3 {
+        let ctx = Context::default();
+        let run = |events, supplied| {
+            let mut values = [supplied, 1.];
+            let mut result = (false, false);
+            frame(&ctx, events, |ui| {
+                let out = if kind == 2 {
+                    RangeSlider::new(&mut values, 0.0..=1.)
+                        .steps(9)
+                        .width(228.)
+                        .show(ui)
+                } else {
+                    let slider = Slider::new(&mut values[0], 0.0..=1.).steps(9).width(228.);
+                    if kind == 1 { slider.vertical() } else { slider }.show(ui)
+                };
+                result.0 |= out.response.changed();
+                result.1 |= out.finished;
+            });
+            assert_eq!(values[1], 1.);
+            (values[0], result.0, result.1)
+        };
+        let at = |v: f32| {
+            // Offset the finger by 14 points, enough to cross a step midpoint.
+            let along = 28. + v * 200.;
+            if kind == 1 {
+                pos2(14., 228. - along)
+            } else {
+                pos2(along, 14.)
+            }
+        };
+        run(vec![], 0.2);
+        run(press(at(0.2)), 0.2);
+        // The owner changes the value before slop and rejects our proposed updates.
+        let idle = (0.1, false, false);
+        assert_eq!(run(vec![], 0.1), idle);
+        assert_eq!(
+            run(vec![Event::PointerMoved(at(0.5))], 0.1),
+            (0.5, true, false)
+        );
+        assert_eq!(run(vec![], 0.1), idle);
+        assert_eq!(run(vec![Event::PointerMoved(at(0.52))], 0.1), idle);
+        assert_eq!(
+            run(vec![Event::PointerMoved(at(0.6))], 0.1),
+            (0.6, true, false)
+        );
+        assert_eq!(run(vec![button(at(0.8), false)], 0.1), (0.1, false, true));
+        assert_eq!(run(vec![], 0.1), idle);
+        run(press(at(0.2)), 0.2);
+        assert_eq!(run(vec![button(at(0.2), false)], 0.1), (0.2, true, true));
+    }
+}
+
+#[test]
+fn changing_slider_input_keys_cancels_only_an_accepted_drag() {
+    for range in [false, true] {
+        for accepted in [false, true] {
+            for change in 1..=5 {
+                let ctx = Context::default();
+                let mut values = [0.25, 0.9];
+                let mut run = |events, config| {
+                    let mut finished = false;
+                    frame(&ctx, events, |ui| {
+                        let range_end = if config == 1 { 2. } else { 1. };
+                        let steps = if config == 2 { 1 } else { 0 };
+                        let marks = if config == 3 { [0.1] } else { [0.3] };
+                        let threshold = if config == 4 { 0.1 } else { 0.02 };
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .ui_stack_info(crate::menus::direction_info(config == 5)),
+                            |ui| {
+                                let out = if range {
+                                    RangeSlider::new(&mut values, 0.0..=range_end)
+                                        .width(228.)
+                                        .steps(steps)
+                                        .key_points(&marks)
+                                        .magnet_threshold(threshold)
+                                        .show(ui)
+                                } else {
+                                    Slider::new(&mut values[0], 0.0..=range_end)
+                                        .width(228.)
+                                        .steps(steps)
+                                        .key_points(&marks)
+                                        .magnet_threshold(threshold)
+                                        .show(ui)
+                                };
+                                finished |= out.finished;
+                            },
+                        );
+                    });
+                    (values[0], finished)
+                };
+                let origin = pos2(64., 14.);
+                let mid = pos2(114., 14.);
+                let end = pos2(154., 14.);
+                run(vec![], 0);
+                assert_eq!(run(press(origin), 0), (0.25, false));
+                if accepted {
+                    assert_eq!(run(vec![Event::PointerMoved(mid)], 0), (0.5, false));
+                }
+                let before = if accepted { 0.5 } else { 0.25 };
+                assert_eq!(
+                    run(vec![Event::PointerMoved(end)], change),
+                    (before, accepted)
+                );
+                assert_eq!(run(vec![button(end, false)], 0), (before, false));
+                assert_eq!(run(vec![], 0), (before, false));
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_move_may_be_batched_with_release_but_vertical_scroll_is_ignored() {
+    for cross in [false, true] {
+        let ctx = Context::default();
+        let mut value = 0.25;
+        let mut run = |events| {
+            let mut finished = false;
+            frame(&ctx, events, |ui| {
+                finished |= Slider::new(&mut value, 0.0..=1.)
+                    .width(228.)
+                    .show(ui)
+                    .finished;
+            });
+            (value, finished)
+        };
+        let down = pos2(64., 14.);
+        let up = pos2(114., if cross { 100. } else { 14. });
+        run(vec![]);
+        run(press(down));
+        let result = run(vec![
+            Event::PointerMoved(up),
+            button(up, false),
+            Event::PointerMoved(down),
+        ]);
+        assert_eq!(result, if cross { (0.25, false) } else { (0.5, true) });
+        assert_eq!(run(vec![]), (result.0, false));
+    }
+}
+
+#[test]
+fn controlled_slider_compares_edits_to_the_displayed_value_at_each_limit() {
+    for upper in [false, true] {
+        let ctx = Context::default();
+        let mut value = if upper { 120. } else { -20. };
+        let mut run = |events| {
+            let mut result = (false, false);
+            frame(&ctx, events, |ui| {
+                let edit = Slider::new(&mut value, 0.0..=100.).width(228.).show(ui);
+                result.0 |= edit.response.changed();
+                result.1 |= edit.finished;
+            });
+            (value, result.0, result.1)
+        };
+        let outside = run(vec![]).0;
+        let limit = pos2(if upper { 214. } else { 14. }, 14.);
+        let key_at_limit = if upper { Key::End } else { Key::Home };
+        assert_eq!(run(tap(limit)), (outside, false, true));
+        assert_eq!(run(key(key_at_limit)), (outside, false, false));
+        assert_eq!(run(tap(pos2(114., 14.))), (50., true, true));
+    }
+}
+
+#[test]
+fn tapping_a_thumb_resolves_its_grabbed_value_against_steps_and_magnets() {
+    for kind in 0..3 {
+        for (steps, initial, expected) in [(3, 0.37, 0.25), (0, 0.49, 0.5), (0, 0.5, 0.5)] {
+            let ctx = Context::default();
+            let mut value = initial;
+            let mut range = [initial, 0.84];
+            let mut run = |events| {
+                let mut changed = false;
+                frame(&ctx, events, |ui| {
+                    let r = if kind == 2 {
+                        ui.add(
+                            RangeSlider::new(&mut range, 0.0..=1.)
+                                .width(228.)
+                                .steps(steps)
+                                .key_points(&[0.5]),
+                        )
+                    } else {
+                        let slider = Slider::new(&mut value, 0.0..=1.)
+                            .width(228.)
+                            .steps(steps)
+                            .key_points(&[0.5]);
+                        ui.add(if kind == 1 { slider.vertical() } else { slider })
+                    };
+                    changed |= r.changed();
+                });
+                (if kind == 2 { range[0] } else { value }, changed)
+            };
+            assert_eq!(run(vec![]), (initial, false));
+            // The fingertip is 10pt off the center, past both the magnet and
+            // the rounding midpoint. The stored grab offset must still apply.
+            let along = 14. + initial * 200. + 10.;
+            let p = if kind == 1 {
+                pos2(14., 228. - along)
+            } else {
+                pos2(along, 14.)
+            };
+            assert_eq!(run(tap(p)), (expected, initial != expected), "kind {kind}");
+            assert_eq!(range[1], 0.84);
+        }
+    }
+}
+
+#[test]
+fn slider_completion_distinguishes_taps_drags_scroll_cancellation_and_keyboard() {
+    for kind in 0..3 {
+        let ctx = Context::default();
+        let mut value = 0.25;
+        let mut range = [0.25, 0.9];
+        let mut run = |events| {
+            let mut result = (false, false);
+            frame(&ctx, events, |ui| {
+                let output = if kind == 2 {
+                    RangeSlider::new(&mut range, 0.0..=1.).width(228.).show(ui)
+                } else {
+                    let slider = Slider::new(&mut value, 0.0..=1.).width(228.);
+                    if kind == 1 { slider.vertical() } else { slider }.show(ui)
+                };
+                result.0 |= output.response.changed();
+                result.1 |= output.finished;
+            });
+            result
+        };
+        let at = |x: f32, cross: f32| {
+            if kind == 1 {
+                pos2(cross, 228. - x)
+            } else {
+                pos2(x, cross)
+            }
+        };
+        let start = at(64., 14.);
+        let mid = at(90., 14.);
+        let end = at(114., 14.);
+        let idle = (false, false);
+        assert_eq!(run(vec![]), idle);
+        assert_eq!(run(tap(start)), (false, true), "unmoved tap, kind {kind}");
+        assert_eq!(run(press(start)), idle);
+        assert_eq!(run(vec![Event::PointerMoved(at(66., 50.))]), idle);
+        assert_eq!(run(vec![button(end, false)]), idle);
+        assert_eq!(run(press(start)), idle);
+        assert_eq!(run(vec![Event::PointerMoved(mid)]), (true, false));
+        assert_eq!(run(vec![Event::PointerMoved(end)]), (true, false));
+        assert_eq!(run(vec![button(end, false)]), (false, true));
+        assert_eq!(run(vec![]), idle);
+        assert_eq!(run(key(Key::Home)), (true, true));
+        assert_eq!(run(key(Key::Home)), idle);
+        assert_eq!(run(tap(start)), (true, true));
+    }
+}
+
+#[test]
+fn accepted_drag_finishes_once_on_interrupt_without_applying_a_stale_release() {
+    for is_range in [false, true] {
+        for accepted in [false, true] {
+            for interruption in 0..3 {
+                let ctx = Context::default();
+                let mut value = 0.25;
+                let mut range = [value, 0.8];
+                let mut run = |events, enabled| {
+                    let mut finished = false;
+                    frame(&ctx, events, |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        let edit = if is_range {
+                            RangeSlider::new(&mut range, 0.0..=1.).width(228.).show(ui)
+                        } else {
+                            Slider::new(&mut value, 0.0..=1.).width(228.).show(ui)
+                        };
+                        finished |= edit.finished;
+                    });
+                    (if is_range { range[0] } else { value }, finished)
+                };
+                let origin = pos2(64., 14.);
+                let moved = pos2(114., 14.);
+                run(vec![], true);
+                assert_eq!(run(press(origin), true), (0.25, false));
+                if accepted {
+                    assert_eq!(run(vec![Event::PointerMoved(moved)], true), (0.5, false));
+                }
+                let events = match interruption {
+                    0 => vec![Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(7),
+                        phase: egui::TouchPhase::Cancel,
+                        pos: moved,
+                        force: None,
+                    }],
+                    1 => vec![Event::WindowFocused(false)],
+                    _ => vec![],
+                };
+                let expected = if accepted { 0.5 } else { 0.25 };
+                assert_eq!(run(events, interruption != 2), (expected, accepted));
+                assert_eq!(
+                    run(
+                        vec![Event::PointerMoved(origin), button(origin, false)],
+                        true
+                    ),
+                    (expected, false)
+                );
+                assert_eq!(run(vec![], true), (expected, false));
+            }
+        }
+    }
+}
+
+#[test]
+fn range_animates_external_values_and_never_repairs_the_input_on_its_own() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let draw = |mut range: [f32; 2]| {
+            let original = range;
+            let out = frame(&ctx, vec![], |ui| {
+                let align = if rtl {
+                    egui::Align::Max
+                } else {
+                    egui::Align::Min
+                };
+                ui.with_layout(egui::Layout::top_down(align), |ui| {
+                    let result = RangeSlider::new(&mut range, 0.0..=1.).width(228.).show(ui);
+                    assert!(!result.response.changed() && !result.finished);
+                });
+            });
+            assert_eq!(range, original);
+            let mut centers: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius > 8. => {
+                        Some(if rtl { 320. - c.center.x } else { c.center.x })
+                    }
+                    _ => None,
+                })
+                .collect();
+            centers.sort_by(f32::total_cmp);
+            assert_eq!(centers.len(), 2);
+            [centers[0], centers[1]]
+        };
+        assert_eq!(draw([0.1, 0.3]), [34., 74.]);
+        let first = draw([0.5, 0.9]);
+        assert!((34.0..114.).contains(&first[0]) && (74.0..194.).contains(&first[1]));
+        let next = draw([0.5, 0.9]);
+        assert!(next[0] > first[0] && next[1] > first[1]);
+        for _ in 0..60 {
+            draw([0.5, 0.9]);
+        }
+        assert_eq!(draw([0.5, 0.9]), [114., 194.]);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        assert_eq!(draw([0.8, 0.2]), [174., 174.]);
+        assert_eq!(draw([0., 1.]), [14., 214.]);
+    }
+}
+
+#[test]
 fn rejected_cross_axis_drags_never_rearm_during_the_same_press() {
     for kind in 0..3 {
         let ctx = Context::default();
@@ -138,19 +496,77 @@ fn range_hands_a_drag_to_the_other_thumb_without_losing_grab_offset() {
         let ctx = Context::default();
         let mut range = [2., 6.];
         let mut run = |events| {
+            let mut finished = false;
             frame(&ctx, events, |ui| {
-                ui.add(RangeSlider::new(&mut range, 0.0..=8.).width(228.).steps(7));
+                finished |= RangeSlider::new(&mut range, 0.0..=8.)
+                    .width(228.)
+                    .steps(7)
+                    .show(ui)
+                    .finished;
             });
-            range
+            (range, finished)
         };
         let at = |value: f32| pos2(14. + value * 25. + 5., 14.);
         let (from, to, end) = if lower { (2., 6., 7.) } else { (6., 2., 1.) };
         run(vec![]);
         run(press(at(from)));
-        assert_eq!(run(vec![Event::PointerMoved(at(to))]), [to, to]);
+        assert_eq!(run(vec![Event::PointerMoved(at(to))]), ([to, to], false));
         let expected = if lower { [to, end] } else { [end, to] };
-        assert_eq!(run(vec![Event::PointerMoved(at(end))]), expected);
-        assert_eq!(run(vec![button(at(end), false)]), expected);
+        assert_eq!(run(vec![Event::PointerMoved(at(end))]), (expected, false));
+        assert_eq!(run(vec![button(at(end), false)]), (expected, true));
+        assert_eq!(run(vec![]), (expected, false));
+    }
+}
+
+#[test]
+fn accepted_drag_uses_the_faster_spring_and_retargets_after_release() {
+    let draw = |range: bool, drag: bool| {
+        let ctx = Context::default();
+        let mut values = [0.25, 0.9];
+        let mut run = |events| {
+            let mut finished = false;
+            let out = frame(&ctx, events, |ui| {
+                let edit = if range {
+                    RangeSlider::new(&mut values, 0.0..=1.).width(228.).show(ui)
+                } else {
+                    Slider::new(&mut values[0], 0.0..=1.).width(228.).show(ui)
+                };
+                finished |= edit.finished;
+            });
+            let x = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius > 8. && c.fill != Color32::TRANSPARENT => {
+                        Some(c.center.x)
+                    }
+                    _ => None,
+                })
+                .min_by(f32::total_cmp)
+                .unwrap();
+            (x, values[0], finished)
+        };
+        let start = pos2(64., 14.);
+        let end = pos2(114., 14.);
+        assert_eq!(run(vec![]), (64., 0.25, false));
+        if drag {
+            run(press(start));
+        }
+        let (x, value, finished) = run(if drag {
+            vec![Event::PointerMoved(end)]
+        } else {
+            tap(end)
+        });
+        assert_eq!((value, finished), (0.5, !drag));
+        assert!(x > start.x && x < end.x, "{x}");
+        if drag {
+            let (next, value, finished) = run(vec![button(end, false)]);
+            assert!(finished && next > x && value == 0.5);
+        }
+        x
+    };
+    for range in [false, true] {
+        assert!(draw(range, true) > draw(range, false));
     }
 }
 
@@ -181,6 +597,103 @@ fn key(key: Key) -> Vec<Event> {
             modifiers: Modifiers::NONE,
         })
         .into()
+}
+
+#[test]
+fn keyboard_moves_to_the_adjacent_tick_and_leaves_command_shortcuts_alone() {
+    for vertical in [false, true] {
+        for reverse in [false, true] {
+            let ctx = Context::default();
+            let draw = |events, mut value| {
+                let mut finished = false;
+                let mut unconsumed = false;
+                frame(&ctx, events, |ui| {
+                    let slider = Slider::new(&mut value, 0.0..=10.)
+                        .width(228.)
+                        .steps(4)
+                        .reverse_direction(reverse);
+                    let out = if vertical { slider.vertical() } else { slider }.show(ui);
+                    finished |= out.finished;
+                    out.response.request_focus();
+                    unconsumed = ui.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, Event::Key { pressed: true, .. }))
+                    });
+                });
+                (value, finished, unconsumed)
+            };
+            let (mut inc, mut dec) = if vertical {
+                (Key::ArrowUp, Key::ArrowDown)
+            } else {
+                (Key::ArrowRight, Key::ArrowLeft)
+            };
+            if reverse {
+                std::mem::swap(&mut inc, &mut dec);
+            }
+            draw(vec![], 3.5);
+            assert_eq!(draw(key(inc), 3.5), (4., true, false));
+            assert_eq!(draw(key(dec), 2.5), (2., true, false));
+            assert_eq!(draw(key(dec), 0.), (0., false, false));
+            let mut shortcut = key(inc);
+            for event in &mut shortcut {
+                if let Event::Key { modifiers, .. } = event {
+                    *modifiers = Modifiers::COMMAND;
+                }
+            }
+            assert_eq!(draw(shortcut, 3.5), (3.5, false, true));
+        }
+    }
+}
+
+#[test]
+fn step_midpoints_round_up_before_widening_and_range_height_scales_grabs() {
+    let scale = SliderScale {
+        min: 0.,
+        max: 10.,
+        steps: 4,
+    };
+    assert_eq!(scale.pointer_value(0.7), 8.);
+    assert_eq!(scale.pointer_value(0.699), 6.);
+    let zero = SliderScale {
+        min: -1.,
+        max: 2.,
+        steps: 2,
+    };
+    assert_eq!(zero.pointer_value(1. / 3.), 0.);
+    assert_eq!(zero.shifted(-1., 1), 0.);
+    for (requested, height) in [(12., 12.), (40., 40.), (0., 28.), (f32::NAN, 28.)] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut range = [0.25, 0.9];
+        let mut draw = |events| {
+            let out = frame(&ctx, events, |ui| {
+                let hit = ui.add(
+                    RangeSlider::new(&mut range, 0.0..=1.)
+                        .width(height + 200.)
+                        .thickness(requested)
+                        .key_points(&[0.5])
+                        .show_key_points(true),
+                );
+                assert_eq!(hit.rect.height(), height);
+            });
+            (range, out.shapes)
+        };
+        let (_, shapes) = draw(vec![]);
+        let center = pos2(height * 0.5 + 50., height * 0.5);
+        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+            if c.center == center && (c.radius - height * 0.36).abs() < 0.001)));
+        assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+            if c.center == center + vec2(50., 0.) && c.radius == 3.855)));
+        let down = center + vec2(height * 0.6, 0.);
+        assert_eq!(draw(tap(down)).0, [0.25, 0.9]);
+        draw(press(down));
+        let moved = down + vec2(50., 0.);
+        assert_eq!(draw(vec![Event::PointerMoved(moved)]).0, [0.5, 0.9]);
+        draw(vec![button(moved, false)]);
+        let outside = moved + vec2(height * 0.05, 0.);
+        assert!(draw(tap(outside)).0[0] > 0.5);
+    }
 }
 
 #[test]

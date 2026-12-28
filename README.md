@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。移植正在进行，仍有可见差异。详见[Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[基础 UI 和玻璃组件逐项清单](docs/COVERAGE.md)、[模块差异与逐页对比](docs/PORTING.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。当前对照 [Miuix b461048b](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553)，仍有可见差异。可查看 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[组件清单](docs/COVERAGE.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -27,6 +27,8 @@ cargo run --release --locked -p miuix-desktop
 | 示例参数 | 用途 |
 | --- | --- |
 | `--dark` | 深色启动 |
+| `--fixed-theme` | 关闭跟随系统，配合 `--dark` 固定明暗选择 |
+| `--rail=original`、`--rail=glass` | 设置宽屏侧栏样式 |
 | `--custom-caption` | 使用 Miuix 标题栏和拖动、缩放、最小化、最大化、还原及关闭按钮。默认使用系统窗框 |
 | `--two-windows` | 另开原生 Color 子窗口，可与自绘标题栏同时使用 |
 | `--page=0` 到 `--page=6` | 五个主页面、主题设置、关于 |
@@ -80,7 +82,7 @@ fn settings(ui: &mut egui::Ui, enabled: &mut bool) {
 }
 ```
 
-[组件库](src/lib.rs)可在其他 egui 宿主中使用。玻璃组件的 `backdrop_texture` 需要宿主提供屏幕空间纹理，省略时使用主题底色。Tauri 示例的[渲染器](desktop/src/gpu.rs)提供实时背景捕获与模糊，相关纹理标识仅在这个宿主内有效。
+[组件库](src/lib.rs)可在其他 egui 宿主中使用。[LayerBackdrop](src/backdrop.rs) 可以记录子树并在同帧采样，[GlassEffect](src/glass_effect.rs) 支持材质和内容混合回调。也可以通过 `backdrop_texture` 提供屏幕空间纹理。Tauri 示例的[渲染器](desktop/src/gpu.rs)提供实时背景捕获与模糊，相关纹理标识仅在这个宿主内有效。软件路径对外部纹理和自定义绘制回调有额外限制，见[移植范围](docs/COVERAGE.md)。
 
 ## 验证
 
@@ -88,7 +90,7 @@ fn settings(ui: &mut egui::Ui, enabled: &mut bool) {
 cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --locked -p miuix-desktop gpu::tests -- --ignored
+cargo test --locked -p miuix-desktop -- --ignored --test-threads=1
 cargo run --locked -p miuix-desktop -- --smoke-test
 cargo run --locked -p miuix-desktop -- --smoke-test --two-windows --custom-caption
 ```

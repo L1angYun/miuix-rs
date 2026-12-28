@@ -22,6 +22,7 @@
 
 pub mod actions;
 pub mod appbar;
+pub mod backdrop;
 pub mod color;
 pub mod color_space;
 pub mod controls;
@@ -66,6 +67,7 @@ pub mod window;
 pub use window::*;
 
 pub use appbar::TopAppBar;
+pub use backdrop::*;
 pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
 pub use glass_popup::{
@@ -97,7 +99,8 @@ pub use actions::{
 pub use color::{ColorPalette, ColorPicker};
 pub use color_space::*;
 pub use controls::{
-    Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider, Switch,
+    Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider, SliderResponse,
+    Switch,
 };
 pub use dialog::DialogResponse;
 pub use dismiss::*;

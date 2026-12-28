@@ -145,6 +145,121 @@ fn auxiliary_clicks_do_not_toggle_the_switch() {
 }
 
 #[test]
+fn glass_slots_share_the_row_bounds_and_only_the_label_opens_the_menu() {
+    use crate::GlassDropdownPreference;
+    for align in [Align::Min, Align::Max] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut index = 0;
+        let mut draw = |events| {
+            let mut start = None;
+            let mut bottom = None;
+            let (result, _) = frame(&ctx, events, |ui| {
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    GlassDropdownPreference::new("Mode", &mut index, &["A", "B"])
+                        .inside_margin(Margin::symmetric(12, 10))
+                        .start_action(30., |ui| {
+                            start = Some(ui.allocate_exact_size(vec2(22., 20.), Sense::click()).1);
+                        })
+                        .bottom_action(|ui| {
+                            bottom = Some(
+                                ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 24.),
+                                    Sense::click(),
+                                )
+                                .1,
+                            );
+                        })
+                        .show(ui)
+                })
+                .inner
+            });
+            (result, [start.unwrap(), bottom.unwrap()])
+        };
+        let (row, targets) = draw(vec![]);
+        let bounds = row.response.rect;
+        let [start, bottom] = targets.each_ref().map(|target| target.rect);
+        assert_eq!(
+            if align == Align::Min {
+                start.left() - bounds.left()
+            } else {
+                bounds.right() - start.right()
+            },
+            12.
+        );
+        assert_eq!(bounds.width() - bottom.width(), 24.);
+        assert_eq!(bounds.bottom() - bottom.bottom(), 10.);
+        assert!(bounds.contains_rect(start) && bounds.contains_rect(bottom));
+        for (i, target) in targets.iter().enumerate() {
+            draw(pointer(target.rect.center(), true));
+            let (row, clicked) = draw(pointer(target.rect.center(), false));
+            assert!(clicked[i].clicked());
+            assert!(!row.expanded && !row.response.clicked());
+        }
+        let label = egui::pos2(bounds.center().x, start.center().y);
+        draw(pointer(label, true));
+        assert!(draw(pointer(label, false)).0.expanded);
+        assert_eq!(index, 0);
+    }
+}
+
+#[test]
+fn glass_overlay_owns_outside_taps_only_inside_its_scaffold() {
+    use std::cell::Cell;
+    let pane = Rect::from_min_size(Pos2::ZERO, vec2(300., 260.));
+    for root in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let requests = Cell::new(0);
+        let draw = |events| {
+            frame(&ctx, events, |ui| {
+                let info =
+                    egui::UiStackInfo::default().with_tag_value("miuix.scaffold.bounds", pane);
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(pane).ui_stack_info(info),
+                    |ui| {
+                        crate::GlassDropdownPreference::new("Mode", &mut 0, &["A", "B"])
+                            .open(true)
+                            .render_in_root_scaffold(root)
+                            .on_dismiss_request(|| requests.set(requests.get() + 1))
+                            .show(ui);
+                    },
+                );
+            });
+        };
+        draw(vec![]);
+        draw(vec![]);
+        let tap = |pos| {
+            draw(pointer(pos, true));
+            draw(pointer(pos, false));
+        };
+        tap(egui::pos2(400., 440.));
+        assert_eq!(requests.get(), i32::from(root));
+        tap(egui::pos2(260., 250.));
+        assert_eq!(requests.get(), i32::from(root) + 1);
+    }
+}
+
+#[test]
+fn glass_held_feedback_matches_the_open_menu_and_clears_on_dismissal() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    for open in [false, true, true, false, false] {
+        let (row, output) = frame(&ctx, vec![], |ui| {
+            crate::GlassDropdownPreference::new("Mode", &mut 0, &["A", "B"])
+                .open(open)
+                .show(ui)
+        });
+        let background = output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Path(path) if path.fill.a() > 0 && Rect::from_points(&path.points) == row.response.rect)
+        });
+        assert_eq!(background, open);
+        assert_eq!(row.expanded, open);
+        assert!(!row.response.clicked() && !row.response.changed());
+    }
+}
+
+#[test]
 fn passive_choices_ignore_pointer_and_keyboard_but_keep_enabled_ink() {
     let ctx = Context::default();
     let draw = |events| {
@@ -240,16 +355,35 @@ fn touch_tap_and_cancel_follow_the_desktop_primary_pointer() {
 
 #[test]
 fn switch_drag_commits_once_on_release_in_both_directions() {
-    for reverse in [false, true] {
+    for (rtl, direction) in [
+        (false, None),
+        (true, None),
+        (true, Some(false)),
+        (false, Some(true)),
+    ] {
         let ctx = Context::default();
         let mut value = false;
         let mut draw = |events| {
             let (row, _) = frame(&ctx, events, |ui| {
-                ui.add(SwitchPreference::new("Power", &mut value).reverse_direction(reverse))
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    let mut switch = SwitchPreference::new("Power", &mut value);
+                    if let Some(reverse) = direction {
+                        switch = switch.reverse_direction(reverse);
+                    }
+                    ui.add(switch)
+                })
+                .inner
             });
             (row, value)
         };
-        let center = draw(vec![]).0.rect.right_center() - vec2(40.5, 0.);
+        let rect = draw(vec![]).0.rect;
+        let center = if rtl {
+            rect.left_center() + vec2(40.5, 0.)
+        } else {
+            rect.right_center() - vec2(40.5, 0.)
+        };
+        let reverse = direction.unwrap_or(rtl);
         let dx = vec2(if reverse { -10.5 } else { 10.5 }, 0.);
         draw(pointer(center - dx, true));
         let (drag, before) = draw(vec![Event::PointerMoved(center + dx)]);
@@ -306,7 +440,7 @@ fn custom_bottom_control_and_slider_drag_leave_the_heading_idle() {
     };
     let (row, action, _) = draw(vec![]);
     let pos = action.rect.center();
-    assert!(action.rect.bottom() <= row.inner.rect.top());
+    assert_eq!(action.rect.bottom(), row.inner.rect.top());
     draw(pointer(pos, true));
     let (row, action, value) = draw(pointer(pos, false));
     assert!(action.clicked() && !row.response.clicked() && !row.inner.changed());
@@ -320,4 +454,42 @@ fn custom_bottom_control_and_slider_drag_leave_the_heading_idle() {
     assert!((value - 0.5).abs() < 0.02);
     let (row, _, _) = draw(pointer(b, false));
     assert!(row.inner.drag_stopped() && !row.response.clicked());
+}
+
+#[test]
+fn slider_and_range_report_completion_on_unchanged_taps_but_not_header_clicks() {
+    for range in [false, true] {
+        let ctx = Context::default();
+        let mut value = 0.;
+        let mut values = [0., 1.];
+        let mut draw = |events| {
+            frame(&ctx, events, |ui| {
+                if range {
+                    RangeSliderPreference::new("Gain", &mut values, 0.0..=1.)
+                        .thickness(36.)
+                        .clickable()
+                        .show_with_finished(ui)
+                } else {
+                    SliderPreference::new("Gain", &mut value, 0.0..=1.)
+                        .thickness(36.)
+                        .clickable()
+                        .show_with_finished(ui)
+                }
+            })
+            .0
+        };
+        let initial = draw(vec![]);
+        let track = initial.inner.response.rect;
+        assert_eq!(track.height(), 36.);
+        let title = initial.response.rect.center();
+        draw(pointer(title, true));
+        let header = draw(pointer(title, false));
+        assert!(header.response.clicked() && !header.inner.finished);
+        let knob = track.left_center() + vec2(18., 0.);
+        assert!(!draw(pointer(knob, true)).inner.finished);
+        let edit = draw(pointer(knob, false));
+        assert!(edit.inner.finished && !edit.inner.response.changed());
+        assert!(!edit.response.clicked());
+        assert!(!draw(vec![]).inner.finished);
+    }
 }

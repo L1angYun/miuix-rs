@@ -90,6 +90,8 @@ impl<const F: bool> Navigation<'_, false, F> {
 
     /// Supply a screen-space blurred texture without any material tint. The
     /// official example blends in 80% surface or 60% floating surface.
+    /// A transparent background leaves this theme tint intact. Other explicit
+    /// colors customize the tint as well as the fallback fill.
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
         self.bar.blur = Some(texture);
         self
@@ -382,6 +384,13 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         };
         let fill = self.color.unwrap_or(default);
         if let Some(texture) = self.bar.blur {
+            // AppContent makes the flat background transparent, but copies
+            // the theme color with a fixed alpha into the blur material.
+            let tint = self
+                .color
+                .filter(|color| *color != Color32::TRANSPARENT)
+                .unwrap_or_else(|| default.to_opaque())
+                .gamma_multiply(if F { 0.6 } else { 0.8 });
             // AppContent applies its tint inside textureBlur, then adds the
             // Middle edge stroke. Drawing the shadow before this texture would
             // include its solid interior in the captured background.
@@ -389,11 +398,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 .corner_radius(radius)
                 .shadow(false)
                 .edge_stroke(F.then(|| floating_stroke(p.dark)))
-                .material([crate::GlassColorLayer::SrcOver(fill.gamma_multiply(if F {
-                    0.6
-                } else {
-                    0.8
-                }))])
+                .material([crate::GlassColorLayer::SrcOver(tint)])
                 .fill(fill)
                 .backdrop_texture(texture)
                 .paint(ui, inner);

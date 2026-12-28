@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the example AppContent.kt.
 use crate::{home::Home, options::Options, pages::Pages, settings::Settings};
-use egui::{Align2, Color32, Context, FontId, Frame, Key, Rect, Sense, Vec2, pos2, vec2};
+use egui::{Context, Frame, Key, Rect, Sense, Vec2, pos2, vec2};
 use miuix::{Badge, NavigationRail, Symbol, navigation::Navigation};
 pub(crate) mod bar_snapshots;
 mod bottom;
 mod feedback;
+mod fps;
 mod header;
 #[cfg(test)]
 mod nav_tests;
 mod rail;
+#[cfg(test)]
+mod settings_navigation_tests;
 const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];
 const ICONS: [Symbol; 5] = [
     Symbol::HomeScreen,
@@ -26,13 +29,13 @@ pub struct Demo {
     home: Home,
     catalog: Pages,
     settings: Settings,
+    settings_nav: crate::settings::SettingsNavigation,
     options: Options,
     pub routes: crate::routes::Routes,
     bottom: bottom::State,
     feedback: feedback::PageFeedback,
     pager: miuix::PagerState,
-    fps: f32,
-    last_time: f64,
+    fps: fps::Monitor,
     expanded: bool,
     expand_by_default: Option<bool>,
 }
@@ -46,19 +49,30 @@ impl Demo {
             home: Home::default(),
             catalog: Pages::default(),
             settings,
+            settings_nav: Default::default(),
             options: Options::default(),
             routes: Default::default(),
             bottom: Default::default(),
             feedback: Default::default(),
             pager: miuix::PagerState::new(page.min(4)),
-            fps: 0.,
-            last_time: 0.,
+            fps: Default::default(),
             expanded: false,
             expand_by_default: None,
         }
     }
     pub(crate) fn transition_style(&mut self, style: usize) {
         self.settings.transition_style = style;
+    }
+    pub fn fixed_theme(&mut self) {
+        self.settings.follow_system = false;
+    }
+    pub fn rail_style(&mut self, kind: &str) -> Result<(), &'static str> {
+        self.settings.glass_rail = match kind {
+            "glass" => true,
+            "original" => false,
+            _ => return Err("--rail expects glass or original"),
+        };
+        Ok(())
     }
     pub fn navigation(&mut self, kind: &str, badges: bool) -> Result<(), &'static str> {
         let s = &mut self.settings;
@@ -110,6 +124,7 @@ impl Demo {
             );
         }
         self.glass_sidebar(ctx, layout, &mut routes);
+        self.fps.show(ctx, self.settings.fps, layout.safe_top);
         self.routes = routes;
     }
 
@@ -152,6 +167,7 @@ impl Demo {
         }
         let rail::Layout {
             screen,
+            safe_top,
             wide,
             glass: glass_rail,
             progress,
@@ -165,17 +181,11 @@ impl Demo {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let mut bounds = ui.max_rect();
                 bounds.min.x += start;
-                let inset: f32 = if self.readme {
-                    // The 720x1563 reference has 80 pixels above the app bar.
-                    80. / 1.75
-                } else {
-                    0.
-                };
-                let top = s.top || s.sub != 0;
+                let top = s.top || s.sub == 2;
                 let inset = if top && (!wide || glass_rail) {
-                    inset.max(miuix::GlassTopAppBar::MIN_TOP_INSET)
+                    safe_top.max(miuix::GlassTopAppBar::MIN_TOP_INSET)
                 } else {
-                    inset
+                    safe_top
                 };
                 s.set_about_inset(inset);
                 s.set_about_background(glass_rail.then_some(screen));
@@ -204,6 +214,8 @@ impl Demo {
                 );
                 self.catalog.icon_options(s.glass_top, s.blur);
                 self.catalog
+                    .icon_search_insets(safe_top, layout.search_top());
+                self.catalog
                     .retain_color_page(self.pager.position(), colors);
                 // Keep the navigation controls' auto IDs independent of how
                 // many pages are visible during a spring or drag.
@@ -212,7 +224,11 @@ impl Demo {
                 let moving = self.pager.is_dragging() || self.pager.position() != self.page as f32;
                 for (page, offset) in self.pager.visible_pages(LABELS.len()) {
                     let viewport = bounds;
-                    let bounds = viewport.translate(vec2(viewport.width() * offset, 0.));
+                    // Compose places each page in physical pixels. Rounding
+                    // the shared origin keeps its title and contents together.
+                    let density = ui.pixels_per_point();
+                    let dx = (viewport.width() * density * offset).round() / density;
+                    let bounds = viewport.translate(vec2(dx, 0.));
                     let mut panel = pages.new_child(
                         egui::UiBuilder::new()
                             .id_salt(("pager", page))
@@ -220,35 +236,43 @@ impl Demo {
                     );
                     let ui = &mut panel;
                     ui.shrink_clip_rect(bounds.intersect(viewport));
-                    let head = header::PrimaryHeader {
-                        page,
-                        sub: s.sub,
-                        enabled: top,
-                        wide,
-                        glass: s.glass_top,
-                        blur: s.blur,
-                        primary_title_alpha: progress,
-                        center_obstruction_start: obstruction,
-                        inset,
-                        bottom: height,
-                    };
-                    let mut message = None;
-                    let back =
-                        head.show(ui, &mut self.catalog, &mut self.options, |ui, catalog| {
-                            message = match page {
-                                0 => self.home.show(ui, routes),
-                                1..=3 => catalog.show(ui, page),
-                                _ => s.show(ui),
-                            };
-                        });
-                    if page == 0 && head.sub == 0 {
-                        for &rect in self.home.horizontal_children() {
-                            self.pager.register_horizontal_child(rect);
+                    let mut paint = |ui: &mut egui::Ui, s: &mut Settings, sub: usize| {
+                        let head = header::PrimaryHeader {
+                            page,
+                            sub,
+                            enabled: s.top || sub == 2,
+                            wide,
+                            glass: s.glass_top,
+                            blur: s.blur,
+                            primary_title_alpha: progress,
+                            center_obstruction_start: obstruction,
+                            inset,
+                            bottom: height,
+                        };
+                        let mut message = None;
+                        let back =
+                            head.show(ui, &mut self.catalog, &mut self.options, |ui, catalog| {
+                                message = match page {
+                                    0 => self.home.show(ui, routes),
+                                    1..=3 => catalog.show(ui, page),
+                                    _ => s.show_entry(ui, sub),
+                                };
+                            });
+                        if page == 0 && head.sub == 0 {
+                            for &rect in self.home.horizontal_children() {
+                                self.pager.register_horizontal_child(rect);
+                            }
                         }
-                    }
-                    self.feedback.show(ui, page, head.sub, height, message);
-                    if back {
-                        s.back();
+                        self.feedback.show(ui, page, head.sub, height, message);
+                        if back && sub == s.sub {
+                            s.back();
+                        }
+                    };
+                    if page == 4 {
+                        self.settings_nav.show(ui, s, home_owns_back, paint);
+                    } else {
+                        let sub = s.sub;
+                        paint(ui, s, sub);
                     }
                 }
                 self.feedback.finish_frame();
@@ -270,32 +294,6 @@ impl Demo {
                     }
                     s.floating_actions
                         .show(ui, safe, bottom, s.blur.then_some(BACKDROP));
-                }
-                if s.fps {
-                    let t = ui.input(|i| i.time);
-                    if self.last_time > 0. && t > self.last_time {
-                        let rate = (t - self.last_time).recip() as f32;
-                        self.fps = if self.fps == 0. {
-                            rate
-                        } else {
-                            0.9 * self.fps + 0.1 * rate
-                        };
-                    }
-                    self.last_time = t;
-                    let rect = Rect::from_min_size(
-                        bounds.left_top() + vec2(12., inset + 10.),
-                        vec2(76., 26.),
-                    );
-                    ui.painter()
-                        .rect_filled(rect, 10., Color32::from_black_alpha(190));
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        format!("{:.0} FPS", self.fps),
-                        FontId::proportional(13.),
-                        Color32::WHITE,
-                    );
-                    ctx.request_repaint();
                 }
             });
         if before != (self.page, s.sub, s.controller(s.dark)) {

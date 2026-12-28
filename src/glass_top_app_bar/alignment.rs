@@ -66,8 +66,7 @@ struct Alignment {
     centered: bool,
 }
 
-pub(super) fn position(ui: &Ui, centered: bool) -> f32 {
-    let id = ui.id().with("pinned-title");
+pub(crate) fn position(ui: &Ui, id: Id, centered: bool, pinned_small: bool) -> f32 {
     let frame = ui.ctx().cumulative_frame_nr();
     let now = ui.input(|i| i.time);
     let animate = ui.style().animation_time > 0.;
@@ -76,7 +75,7 @@ pub(super) fn position(ui: &Ui, centered: bool) -> f32 {
         let state = data.get_temp_mut_or_insert_with(id, || Alignment {
             initial_frame: frame,
             clock: Clock::Measured(frame),
-            motion: Spring::at(0.),
+            motion: Spring::at(if pinned_small { target } else { 0. }),
             centered,
         });
         if state.centered != centered {
@@ -103,6 +102,38 @@ pub(super) fn position(ui: &Ui, centered: bool) -> f32 {
         ui.ctx().request_repaint();
     }
     fraction
+}
+
+/// A visibility flip launches animateTo during composition. Its next frame
+/// sets the time origin. The measured alignment has a separate, earlier clock.
+pub(crate) fn compact(ui: &Ui, id: Id, visible: bool) -> f32 {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let target = f32::from(visible);
+    let animate = ui.style().animation_time > 0.;
+    let motion = ui.data_mut(|data| {
+        let (motion, previous, clock) = data.get_temp_mut_or_insert_with(id, || {
+            (Spring::at(target), visible, Clock::Launched(frame))
+        });
+        if *previous != visible {
+            *clock = Clock::Launched(frame);
+            *previous = visible;
+        }
+        if animate {
+            motion.step(
+                target,
+                if visible { 0.3 } else { 0.15 },
+                clock.advance(frame, now),
+            );
+        } else {
+            *motion = Spring::at(target);
+        }
+        *motion
+    });
+    if motion.active(target) {
+        ui.ctx().request_repaint();
+    }
+    unit(motion.value)
 }
 
 #[derive(Clone, Copy)]

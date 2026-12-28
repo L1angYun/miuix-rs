@@ -4,12 +4,15 @@
 
 use std::{f32::consts::TAU, time::Duration};
 
-use egui::{PointerButton, Rect, Response, Sense, TextureId, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{PointerButton, Rect, Response, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use miuix::{
-    Colors, GlassTopAppBar, IconButton, ProgressIndicator, Symbol, TopAppBar,
-    geometry::fill_squircle, typography::TextStyles,
+    Colors, GlassTopAppBar, IconButton, InfiniteProgressIndicator, Symbol, TopAppBar,
+    geometry::fill_squircle,
+    typography::{TextStyles, platform_dp},
 };
 
+#[cfg(test)]
+use egui::TextureId;
 #[cfg(test)]
 mod tests;
 
@@ -18,9 +21,6 @@ const HINT: &str = concat!(
     "Fling to the bottom fast: new items load while the bounce-back plays. ",
     "Fling again — inertial scrolling must keep working."
 );
-const MARGIN: f32 = 12.;
-const PADDING: f32 = 16.;
-const FOOTER: f32 = 48.;
 const LOAD_DELAY: f64 = 0.8;
 
 #[derive(Default)]
@@ -44,12 +44,12 @@ impl LoadMore {
         }
         let count = self.count();
         let colors = Colors::of(ui);
-        let styles = TextStyles::default();
+        let styles = TextStyles::of(ui);
         // Split-pane mode follows the window, even when this route is only
         // given the narrower detail pane.
         let size = ui.ctx().screen_rect().size();
         let wide = size.x >= 840. || (size.x >= 600. && size.y < 1.2 * size.x);
-        let mut bar = GlassTopAppBar::new(TITLE).expandable(!wide);
+        let bar = GlassTopAppBar::new(TITLE).expandable(!wide);
         let expansion = if show_top && !wide {
             (bar.expanded_height(ui) - 64.).max(0.)
         } else {
@@ -65,7 +65,11 @@ impl LoadMore {
         if !view.is_positive() {
             return false;
         }
-        let text_width = (view.width() - 2. * (MARGIN + PADDING)).max(1.);
+        let margin = platform_dp(ui, 12.);
+        let padding = platform_dp(ui, 16.);
+        let gap = platform_dp(ui, 8.);
+        let width = (view.width() - 2. * margin).max(0.);
+        let text_width = (width - 2. * padding).max(1.);
         let hint = styles
             .body2
             .layout_galley(ui, HINT, colors.on_surface, text_width);
@@ -76,12 +80,29 @@ impl LoadMore {
             summary,
             text_width,
         );
-        let card_height = 2. * PADDING + hint.size().y + 8. + info.size().y;
-        let first_row = MARGIN + card_height + 8.;
-        let row_height = 28. + styles.body1.line_height_points();
+        let hint_height = platform_dp(ui, hint.size().y);
+        let card_height = 2. * padding + hint_height + gap + platform_dp(ui, info.size().y);
+        let first_row = margin + card_height + gap;
+        // LazyColumn measures each side of the 14 dp padding separately.
+        // Use the same line box as the painted labels, including native metrics.
+        let row_padding = platform_dp(ui, 14.);
+        let row_height = 2. * row_padding + platform_dp(ui, styles.body1.line_height_for(ui));
         let rows_height = row_height * count as f32;
-        let content = inset + first_row + rows_height + MARGIN;
-        let height = content + if self.deadline.is_some() { FOOTER } else { 0. };
+        let icon_size = platform_dp(ui, 20.);
+        let footer_text = styles.body2.layout_galley(
+            ui,
+            "Loading more…",
+            summary,
+            (width - icon_size - gap).max(1.),
+        );
+        let footer_height = 2. * row_padding + icon_size.max(platform_dp(ui, footer_text.size().y));
+        let content = inset + first_row + rows_height + margin;
+        let height = content
+            + if self.deadline.is_some() {
+                footer_height
+            } else {
+                0.
+            };
         self.motion.resize(expansion, first_row);
         self.motion
             .update(ui, &hit, (height - view.height()).max(expansion));
@@ -89,8 +110,8 @@ impl LoadMore {
         // at item 28 on the first page, even if just one pixel is visible.
         // Overscroll translates the layer without changing visible indices.
         if self.deadline.is_none() {
-            let end = self.motion.scroll + view.height() - inset;
-            let near = end > first_row + (count - 3) as f32 * row_height;
+            let end = platform_dp(ui, self.motion.scroll + view.height() - inset);
+            let near = end > platform_dp(ui, first_row + (count - 3) as f32 * row_height);
             if near && !self.near_end {
                 self.deadline = Some(now + LOAD_DELAY);
             }
@@ -101,19 +122,18 @@ impl LoadMore {
                 .request_repaint_after(Duration::from_secs_f64(deadline - now));
         }
         let loading = self.deadline.is_some();
-        let footer = if loading { FOOTER } else { 0. };
+        let footer = if loading { footer_height } else { 0. };
         let painter = ui.painter_at(view);
         let origin = view.left_top()
             + vec2(
-                MARGIN,
+                margin,
                 inset - self.motion.scroll + self.motion.translation(ui),
             );
-        let width = (view.width() - 2. * MARGIN).max(0.);
-        let card = Rect::from_min_size(origin + vec2(0., MARGIN), vec2(width, card_height));
+        let card = Rect::from_min_size(origin + vec2(0., margin), vec2(width, card_height));
         if card.intersects(view) {
             fill_squircle(&painter, card, 16., colors.surface_container);
-            let at = card.min + Vec2::splat(PADDING);
-            let below = at + vec2(0., hint.size().y + 8.);
+            let at = card.min + Vec2::splat(padding);
+            let below = at + vec2(0., hint_height + gap);
             painter.galley(
                 at + styles.body2.galley_offset(ui, &hint),
                 hint,
@@ -137,25 +157,33 @@ impl LoadMore {
                 colors.on_surface,
                 text_width,
             );
-            let at = rows.min + vec2(PADDING, row_height * index as f32 + 14.);
+            let at = rows.min + vec2(padding, row_height * index as f32 + row_padding);
             painter.galley(
                 at + styles.body1.galley_offset(ui, &text),
                 text,
                 colors.on_surface,
             );
         }
-        if loading && rows.bottom() - FOOTER < view.bottom() {
-            let text = styles
-                .body2
-                .layout_galley(ui, "Loading more…", summary, text_width);
-            let center = rows.center_bottom() - vec2(0., FOOTER * 0.5);
-            let left = center.x - (20. + 8. + text.size().x) * 0.5;
-            let icon = Rect::from_min_size(pos2(left, center.y - 10.), Vec2::splat(20.));
+        if loading && rows.bottom() - footer < view.bottom() {
+            let top = rows.bottom() - footer;
+            let left = rows.left()
+                + platform_dp(ui, (width - icon_size - gap - footer_text.size().x) * 0.5);
+            let icon = Rect::from_min_size(
+                pos2(left, top + platform_dp(ui, (footer - icon_size) * 0.5)),
+                Vec2::splat(icon_size),
+            );
             let mut child = ui.new_child(UiBuilder::new().id_salt("loading").max_rect(icon));
             child.shrink_clip_rect(view);
-            child.add(ProgressIndicator::indeterminate().circular().width(20.));
-            let at = pos2(left + 28., center.y - text.size().y * 0.5);
-            painter.galley(at + styles.body2.galley_offset(ui, &text), text, summary);
+            child.add(InfiniteProgressIndicator::new().size(icon_size));
+            let at = pos2(
+                icon.right() + gap,
+                top + platform_dp(ui, (footer - footer_text.size().y) * 0.5),
+            );
+            painter.galley(
+                at + styles.body2.galley_offset(ui, &footer_text),
+                footer_text,
+                summary,
+            );
         }
         if !show_top {
             return false;
@@ -165,14 +193,8 @@ impl LoadMore {
         let mut header = ui.new_child(UiBuilder::new().id_salt("load-more-header").max_rect(view));
         let mut back = false;
         if glass {
-            if blur {
-                bar = bar
-                    .backdrop_texture(TextureId::User(u64::MAX - 1))
-                    .progressive_texture(TextureId::User(u64::MAX - 3))
-                    .progressive_blur(true)
-                    .foreground_filter(crate::gpu::bar_filter);
-            }
-            bar.scroll_offset(self.motion.scroll)
+            super::header::glass_material(bar, blur)
+                .scroll_offset(self.motion.scroll)
                 .is_content_scrolled(self.motion.scroll > expansion)
                 .show(
                     &mut header,

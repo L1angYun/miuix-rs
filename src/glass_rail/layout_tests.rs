@@ -45,9 +45,13 @@ fn frame(
         // has been laid out. A first measurement may request a second pass.
         let progress = GlassNavigationRail::layout_progress(ctx, id, expanded);
         let start = GlassNavigationRail::collapsed_start(ctx, id);
+        let capsule_width = GlassNavigationRail::collapsed_width(ctx, id);
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, |ui| {
+                // The panel aligns its available rectangle to egui's GUI
+                // grid before handing it to the rail at fractional density.
+                let viewport = ui.available_rect_before_wrap().intersect(ctx.screen_rect());
                 let mut selected = usize::MAX;
                 let response = ui.add(
                     GlassNavigationRail::new(&mut selected, &LABELS, &[])
@@ -61,6 +65,16 @@ fn frame(
                     progress,
                     GlassNavigationRail::layout_progress(ctx, id, expanded)
                 );
+                if !ctx.will_discard() {
+                    let measured = capsule_width.unwrap();
+                    assert_eq!(start.unwrap(), (viewport.width() - measured) * 0.5);
+                    if progress == 0. {
+                        assert_eq!(
+                            (measured * scale).round(),
+                            (response.rect.width() * scale).round()
+                        );
+                    }
+                }
                 sample = start.map(|start| Sample {
                     progress,
                     start,
@@ -83,6 +97,7 @@ fn overlay_measurement_is_per_id_and_reflows_only_when_the_start_changes() {
     assert_eq!(side.rect.width(), GlassNavigationRail::EXPANDED_WIDTH);
     assert_eq!(side.rect.bottom(), 800. - GlassNavigationRail::MARGIN);
     assert_eq!(GlassNavigationRail::collapsed_start(&ctx, other), None);
+    assert_eq!(GlassNavigationRail::collapsed_width(&ctx, other), None);
     for (width, scale) in [(1024., 1.25), (995., 1.25), (1301., 1.75), (1260., 2.)] {
         let (sample, _) = frame(&ctx, other, false, width, scale);
         assert_eq!(sample.progress, 0.);
@@ -101,6 +116,43 @@ fn overlay_measurement_is_per_id_and_reflows_only_when_the_start_changes() {
             Some(side.start)
         );
     }
+}
+
+#[test]
+fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
+    let scale = 1.25;
+    let item = GlassNavigationRail::EXPANDED_WIDTH - 2. * MARGIN;
+    // Adjacent slot edges are stored as points. Both even and odd spare
+    // widths must survive subtracting fractional edges far from the origin.
+    for (extra_px, inset_px) in [(42., 21.), (43., 22.)] {
+        let mut edge = CAPSULE + 8.;
+        for label_px in (12..=108).step_by(6) {
+            let label_px = label_px as f32;
+            let label = label_px / scale;
+            let end = edge + (label_px + extra_px) / scale;
+            let slot = end - edge;
+            for rtl in [false, true] {
+                for (t, expected_px) in [(0., inset_px), (1., LABEL_START * scale)] {
+                    let (lead, _) = label_geometry(slot, label, item, t, true, Some(scale));
+                    let row =
+                        Rect::from_min_size(pos2(edge, 0.), vec2(egui::lerp(slot..=item, t), ROW));
+                    let (at, _, _) =
+                        row_content(row, lead, t, vec2(label, 18.), Vec2::ZERO, 0., rtl);
+                    let start = if rtl {
+                        row.right() - at.x - label
+                    } else {
+                        at.x - row.left()
+                    };
+                    assert!((start * scale - expected_px).abs() < 0.001);
+                }
+            }
+            edge = end;
+        }
+    }
+    // Compressed slots have no spare pixels. Unsnapped egui layouts still
+    // keep their fractional insets, even when the gap is odd.
+    assert_eq!(label_geometry(40., 76., item, 0., true, Some(scale)).0, 0.);
+    assert_eq!(label_geometry(79., 44., item, 0., true, None).0, 17.5);
 }
 
 #[test]
@@ -192,6 +244,53 @@ fn label_advance_uses_the_full_run_and_rejects_unsupported_measurements() {
             assert_eq!(style.single_line_width(ui, "Home"), None);
         });
     });
+}
+
+#[test]
+fn scoped_body_style_sizes_both_the_caption_and_its_collapsed_slot() {
+    use crate::typography::TextStyles;
+    for ctx in [Context::default(), context()] {
+        let measure = |size| {
+            let mut width = None;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 500.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let local = TextStyles {
+                            body1: TextStyle::new(size),
+                            ..TextStyles::of(ui)
+                        };
+                        local.scope(ui, |ui| {
+                            ui.style_mut().animation_time = 0.;
+                            let mut expanded = false;
+                            let mut selected = 0;
+                            let hit = ui.add(
+                                GlassNavigationRail::new(&mut selected, &["Library"], &[])
+                                    .expanded(&mut expanded)
+                                    .show_toggle(false)
+                                    .overlay(true),
+                            );
+                            width = Some(hit.rect.width());
+                        });
+                    });
+                },
+            );
+            let text = out
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    Shape::Text(text) if text.galley.text() == "Library" => Some(text),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(text.galley.job.sections[0].format.font_id.size, size);
+            width.unwrap()
+        };
+        assert!(measure(22.) > measure(14.));
+    }
 }
 
 #[test]

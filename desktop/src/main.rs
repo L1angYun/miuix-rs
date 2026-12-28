@@ -86,6 +86,12 @@ fn main() -> Result<()> {
             args.get(1).ok_or("Missing action snapshot directory")?,
         ));
     }
+    if args.first().is_some_and(|a| a == "--replay-bars") {
+        return demo::bar_snapshots::replay(
+            Path::new(args.get(1).ok_or("Missing Compose traces")?),
+            Path::new(args.get(2).ok_or("Missing replay destination")?),
+        );
+    }
     if let Some(mode @ ("--bar-snapshots" | "--bar-visibility")) = args.first().map(String::as_str)
     {
         return demo::bar_snapshots::capture(
@@ -149,6 +155,18 @@ fn main() -> Result<()> {
         ));
     }
     let bar = args.iter().find_map(|arg| arg.strip_prefix("--bar="));
+    if let Some(rail) = args.iter().find_map(|a| a.strip_prefix("--rail=")) {
+        ui.demo
+            .as_mut()
+            .ok_or("--rail requires the main demo")?
+            .rail_style(rail)?;
+    }
+    if args.iter().any(|a| a == "--fixed-theme") {
+        ui.demo
+            .as_mut()
+            .ok_or("--fixed-theme requires the main demo")?
+            .fixed_theme();
+    }
     let badges = args.iter().any(|arg| arg == "--badges");
     if bar.is_some() || badges {
         ui.demo
@@ -162,6 +180,14 @@ fn main() -> Result<()> {
             .ok_or("--route cannot be combined with --gallery")?
             .routes
             .open(route)?;
+    }
+    if args.first().is_some_and(|a| a == "--benchmark") {
+        return gpu::benchmark::run(
+            &args,
+            viewport.unwrap_or(SnapshotViewport::README),
+            &ctx,
+            &mut ui,
+        );
     }
     if args.first().is_some_and(|a| a == "--snapshot") {
         let path = args.get(1).ok_or("Missing PNG path")?;

@@ -58,7 +58,6 @@ pub(super) struct Options<'a> {
     secondary_back: f32,
     pub(super) stacked: bool,
     pub(super) gap: f32,
-    pub(super) rtl: bool,
     filter: Option<GlassPopupFilter>,
 }
 
@@ -76,7 +75,6 @@ impl<'a> GlassTransformPopup<'a> {
                 secondary_back: 0.,
                 stacked: false,
                 gap: 0.,
-                rtl: false,
                 filter: None,
             },
         }
@@ -105,7 +103,11 @@ impl<'a> GlassTransformPopup<'a> {
     }
     /// Resolve horizontal start/end against the current language direction.
     pub fn right_to_left(mut self, rtl: bool) -> Self {
-        self.options.rtl = rtl;
+        self.menu = self.menu.right_to_left(rtl);
+        self
+    }
+    pub fn window_bounds(mut self, bounds: Rect) -> Self {
+        self.menu = self.menu.window_bounds(bounds);
         self
     }
     /// Composite the icon and rows in separate layers. Radius is in physical pixels.
@@ -134,24 +136,44 @@ impl<'a> GlassTransformPopup<'a> {
         self
     }
     pub fn back_progress(mut self, progress: f32) -> Self {
-        self.options.back = progress.clamp(0., 1.);
+        if progress.is_finite() {
+            self.options.back = progress.clamp(0., 1.);
+        }
         self
     }
     pub fn secondary_back_progress(mut self, progress: f32) -> Self {
-        self.options.secondary_back = progress.clamp(0., 1.);
+        if progress.is_finite() {
+            self.options.secondary_back = progress.clamp(0., 1.);
+        }
         self
     }
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
-        self.show_with(MenuOptions::default(), content)
+        self.show_with(MenuOptions::default(), |_| 0., content)
     }
 
     pub(crate) fn show_with<R>(
         mut self,
-        options: MenuOptions<'_>,
+        mut options: MenuOptions<'_>,
+        measure: impl FnOnce(&Ui) -> f32,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
+        options.back = options.back.max(self.options.back);
         self.menu.transform = Some(self.options);
-        self.menu.show_with(options, content)
+        self.menu.show_with(options, measure, content)
+    }
+
+    pub(crate) fn secondary_visuals(trigger: &Response) -> (f32, f32) {
+        let id = egui::Popup::default_response_id(trigger).with("miuix.glass.reveal");
+        trigger
+            .ctx
+            .data(|d| d.get_temp::<super::Reveal>(id))
+            .and_then(|state| state.transform)
+            .map_or((0., 0.), |motion| {
+                (
+                    motion.size.clamp(0., 1.),
+                    motion.secondary.popup_fraction(motion.arrow),
+                )
+            })
     }
 }
 
@@ -164,6 +186,10 @@ pub(super) struct TransformMotion {
     travel: f32,
     push: f32,
     push_speed: f32,
+    push_target: bool,
+    arrow: f32,
+    arrow_speed: f32,
+    secondary: super::GlassPopupBackProgress,
     icon: f32,
     content: f32,
     start: (f32, f32),
@@ -171,9 +197,24 @@ pub(super) struct TransformMotion {
 }
 
 impl TransformMotion {
+    pub(super) fn set_stack(&mut self, options: &Options<'_>, animate: bool) {
+        self.stacked = options.stacked;
+        self.secondary.sync(self.stacked, true, self.stacked, false);
+        if self.stacked && options.secondary_back > 0. {
+            self.secondary.start(options.secondary_back);
+        } else if !animate {
+            self.secondary.reset();
+        } else if self.stacked {
+            self.secondary = self.secondary.with_reset_spring(0.95, 0.35);
+            self.secondary.cancel();
+        }
+    }
+
     pub(super) fn advance(&mut self, now: f64, dt: f32, changed: bool, open: bool, animate: bool) {
         let goal = f32::from(open);
         let stack = f32::from(self.stacked);
+        let stack_changed = self.push_target != self.stacked;
+        self.push_target = self.stacked;
         if changed {
             self.start = (self.icon, self.content);
             self.changed = now;
@@ -184,6 +225,8 @@ impl TransformMotion {
             self.icon = goal;
             self.content = goal;
             self.push = stack;
+            self.arrow = stack;
+            self.arrow_speed = 0.;
             self.velocity = 0.;
             self.travel = 0.;
             self.push_speed = 0.;
@@ -192,10 +235,20 @@ impl TransformMotion {
         let (size, position) = if open { (0.4, 0.25) } else { (0.28, 0.4) };
         spring(&mut self.size, &mut self.velocity, dt, goal, 0.8, size);
         spring(&mut self.center, &mut self.travel, dt, goal, 0.8, position);
+        self.secondary.advance(dt);
+        let stack_dt = if stack_changed { 0. } else { dt };
+        spring(
+            &mut self.arrow,
+            &mut self.arrow_speed,
+            stack_dt,
+            stack,
+            0.95,
+            if self.stacked { 0.2 } else { 0.3 },
+        );
         spring(
             &mut self.push,
             &mut self.push_speed,
-            dt,
+            stack_dt,
             stack,
             0.95,
             if self.stacked { 0.35 } else { 0.2 },
@@ -215,6 +268,7 @@ impl TransformMotion {
             && self.center == 1.
             && self.content == 1.
             && self.push == f32::from(self.stacked)
+            && !self.secondary.is_recovering()
     }
 }
 
@@ -222,6 +276,29 @@ fn transform_frame(start: Rect, end: Rect, size: f32, position: f32) -> Rect {
     let center = start.center() + (end.center() - start.center()) * position;
     let dimensions = start.size() + (end.size() - start.size()) * size;
     Rect::from_center_size(center, dimensions.max(egui::Vec2::splat(0.01)))
+}
+
+pub(crate) fn origin(anchor: &Response) -> Rect {
+    anchor
+        .ctx
+        .layer_transform_to_global(anchor.layer_id)
+        .map_or(anchor.rect, |transform| transform * anchor.rect)
+}
+
+// The corner facing the trigger stays fixed as the primary is pushed back.
+fn stacked_frame(rect: Rect, start: Rect, end: Rect, push: f32) -> Rect {
+    let inset = rect.size() * (0.05 * push);
+    let x = if start.center().x < end.center().x {
+        0.
+    } else {
+        inset.x
+    };
+    let y = if start.center().y < end.center().y {
+        0.
+    } else {
+        inset.y
+    };
+    Rect::from_min_size(rect.min + egui::vec2(x, y), rect.size() - inset)
 }
 
 pub(super) fn place(
@@ -276,12 +353,6 @@ impl Options<'_> {
             draw(&layer);
         }
     }
-    pub(super) fn origin(&self, anchor: &Response) -> Rect {
-        anchor
-            .ctx
-            .layer_transform_to_global(anchor.layer_id)
-            .map_or(anchor.rect, |transform| transform * anchor.rect)
-    }
 
     pub(super) fn paint(
         &self,
@@ -291,18 +362,18 @@ impl Options<'_> {
         popup: &GlassPopup<'_>,
         motion: &TransformMotion,
         preview: f32,
-    ) {
-        let start = self.origin(popup.anchor);
+    ) -> Rect {
+        let start = origin(popup.anchor);
         let end = picture.area;
         if !start.is_positive() || !end.is_positive() {
-            return;
+            return end;
         }
-        let progress = 1. - self.back.max(preview).clamp(0., 1.);
-        let push = (motion.push * (1. - self.secondary_back)).clamp(0., 1.);
+        let progress = 1. - preview.clamp(0., 1.);
+        let push = motion.secondary.popup_fraction(motion.push).clamp(0., 1.);
         let size = motion.size * progress;
-        let radius = egui::lerp(self.radius..=popup.radius, size);
-        let mut rect = transform_frame(start, end, size, motion.center * progress);
-        rect = Rect::from_center_size(rect.center(), rect.size() * (1. - 0.05 * push));
+        let radius = egui::lerp(self.radius..=popup.radius, size) * (1. - 0.05 * push);
+        let rect = transform_frame(start, end, size, motion.center * progress);
+        let rect = stacked_frame(rect, start, end, push);
         let icon = motion.icon * progress;
         let panel = if self.floating {
             egui::lerp(self.alpha..=1., size.clamp(0., 1.))
@@ -344,26 +415,34 @@ impl Options<'_> {
                 }
             });
         }
-        self.draw_layer(&painter, rect, motion.content * progress, |painter| {
-            let transform = at_center(end);
-            for row in picture.rows.iter() {
-                let clip = rect.intersect(transform.mul_rect(row.clip_rect));
-                if clip.is_positive() {
-                    let mut shape = row.shape.clone();
-                    shape.transform(transform);
-                    painter.with_clip_rect(clip).add(shape);
+        self.draw_layer(
+            &painter,
+            rect,
+            motion.content * progress * panel,
+            |painter| {
+                let scale = rect.width() / end.width();
+                let transform =
+                    TSTransform::new(rect.min.to_vec2() - end.min.to_vec2() * scale, scale);
+                for row in picture.rows.iter() {
+                    let clip = rect.intersect(transform.mul_rect(row.clip_rect));
+                    if clip.is_positive() {
+                        let mut shape = row.shape.clone();
+                        shape.transform(transform);
+                        painter.with_clip_rect(clip).add(shape);
+                    }
                 }
-            }
-        });
-        if push > 0. {
+            },
+        );
+        if push > 1. / 256. {
             let mask = if picture.palette.dark {
                 Color32::BLACK
             } else {
                 Color32::WHITE
             };
-            painter.set_opacity(push * 0.4);
+            painter.set_opacity(push * 0.4 * panel);
             painter.rect_filled(rect, radius, mask);
         }
+        rect
     }
 }
 

@@ -4,11 +4,14 @@
 
 //! Non-interactive Miuix icons with optional image descriptions.
 
-use crate::{Palette, Symbol};
+#[cfg(test)]
+use crate::Palette;
+use crate::{Symbol, symbols::SymbolWeights};
 use egui::{
-    Color32, ColorImage, Painter, Rect, Response, Sense, TextureHandle, TextureId, TextureOptions,
-    Ui, Vec2, Widget, WidgetInfo, WidgetType,
+    Color32, ColorImage, Context, Painter, Rect, Response, Sense, Shape, TextureHandle, TextureId,
+    TextureOptions, Ui, Vec2, Widget, WidgetInfo, WidgetType,
     cache::{ComputerMut, FrameCache},
+    epaint::ClippedShape,
     load::SizedTexture,
     vec2,
 };
@@ -19,15 +22,26 @@ type Draw<'a> = Box<dyn FnOnce(&Painter, Rect, Option<Color32>) + 'a>;
 
 enum Source<'a> {
     Symbol(Symbol),
+    SymbolBox(Symbol),
     Bitmap(&'a ColorImage),
     Texture(SizedTexture),
     Painter(Option<Vec2>, Draw<'a>),
 }
 
-enum Tint<'a> {
-    Content,
-    Fixed(Option<Color32>),
-    Dynamic(Box<dyn FnOnce() -> Option<Color32> + 'a>),
+enum DrawValue<'a, T> {
+    Default,
+    Fixed(T),
+    Dynamic(Box<dyn FnOnce() -> T + 'a>),
+}
+
+impl<T> DrawValue<'_, T> {
+    fn resolve(self, default: impl FnOnce() -> T) -> T {
+        match self {
+            Self::Default => default(),
+            Self::Fixed(value) => value,
+            Self::Dynamic(produce) => produce(),
+        }
+    }
 }
 
 /// An image centered in its allocated bounds, preserving its aspect ratio.
@@ -45,9 +59,24 @@ enum Tint<'a> {
 pub struct Icon<'a> {
     source: Source<'a>,
     description: Option<&'a str>,
-    tint: Tint<'a>,
+    tint: DrawValue<'a, Option<Color32>>,
     size: Option<Vec2>,
-    weight: f32,
+    weight: DrawValue<'a, f32>,
+}
+
+impl Symbol {
+    /// Draw this symbol in a 24-point square using its native color, or black
+    /// for a monochrome symbol. The outline fits the box at the current weight.
+    /// Use [Icon::new] for intrinsic-width layout and inherited content color.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// ui.add(miuix::Symbol::FavoritesFill.widget().size(28.0));
+    /// # }
+    /// ```
+    pub fn widget<'a>(self) -> Icon<'a> {
+        Icon::with_source(Source::SymbolBox(self)).tint(None)
+    }
 }
 
 impl<'a> Icon<'a> {
@@ -55,9 +84,9 @@ impl<'a> Icon<'a> {
         Self {
             source,
             description: None,
-            tint: Tint::Content,
+            tint: DrawValue::Default,
             size: None,
-            weight: 330.0,
+            weight: DrawValue::Default,
         }
     }
 
@@ -111,26 +140,33 @@ impl<'a> Icon<'a> {
 
     /// Set the variable symbol weight (150–700). Other sources ignore it.
     pub fn weight(mut self, weight: f32) -> Self {
-        self.weight = weight;
+        self.weight = DrawValue::Fixed(weight);
+        self
+    }
+
+    /// Read a continuous weight only when a visible symbol is painted.
+    pub fn weight_with(mut self, weight: impl FnOnce() -> f32 + 'a) -> Self {
+        self.weight = DrawValue::Dynamic(Box::new(weight));
         self
     }
 
     /// Replace the inherited color. Pass `None` to paint native colors.
     pub fn tint(mut self, color: impl Into<Option<Color32>>) -> Self {
-        self.tint = Tint::Fixed(color.into());
+        self.tint = DrawValue::Fixed(color.into());
         self
     }
 
     /// Sample an animated color only when the icon is painted. A producer
     /// returning `None` selects native colors for that frame.
     pub fn tint_with<C: Into<Option<Color32>>>(mut self, color: impl FnOnce() -> C + 'a) -> Self {
-        self.tint = Tint::Dynamic(Box::new(move || color().into()));
+        self.tint = DrawValue::Dynamic(Box::new(move || color().into()));
         self
     }
 
     fn intrinsic_size(&self, pixels_per_point: f32) -> Option<Vec2> {
         let size = match &self.source {
             Source::Symbol(s) => vec2(DEFAULT_SIZE * s.width_ratio(), DEFAULT_SIZE),
+            Source::SymbolBox(_) => return None,
             Source::Texture(t) => t.size / pixels_per_point,
             Source::Bitmap(b) => vec2(b.size[0] as f32, b.size[1] as f32) / pixels_per_point,
             Source::Painter(size, _) => (*size)?,
@@ -168,21 +204,7 @@ impl Widget for Icon<'_> {
         if !bounds.is_finite() || !bounds.is_positive() || !bounds.intersects(painter.clip_rect()) {
             return response;
         }
-        let tint = match self.tint {
-            Tint::Content => {
-                // Palette::apply installs on_surface for egui text. MiuixTheme
-                // uses on_background for icons unless a local color is supplied.
-                let palette = Palette::of(ui);
-                Some(
-                    ui.visuals()
-                        .override_text_color
-                        .filter(|&color| color != palette.on_surface)
-                        .unwrap_or(palette.on_background),
-                )
-            }
-            Tint::Fixed(color) => color,
-            Tint::Dynamic(produce) => produce(),
-        };
+        let tint = self.tint.resolve(|| Some(crate::text::content_color(ui)));
         let draw_texture = |id| {
             painter.image(
                 id,
@@ -192,13 +214,16 @@ impl Widget for Icon<'_> {
             );
         };
         match self.source {
-            Source::Symbol(symbol) => symbol.paint_weighted(
-                &painter,
-                bounds,
-                tint.or_else(|| symbol.default_color())
-                    .unwrap_or(Color32::BLACK),
-                self.weight,
-            ),
+            Source::Symbol(symbol) | Source::SymbolBox(symbol) => {
+                symbol.paint_in_box(
+                    ui.painter(),
+                    rect,
+                    tint.or_else(|| symbol.default_color())
+                        .unwrap_or(Color32::BLACK),
+                    self.weight.resolve(|| SymbolWeights::REGULAR),
+                    intrinsic.is_some(),
+                );
+            }
             Source::Texture(texture) => draw_texture(texture.id),
             Source::Bitmap(bitmap) => {
                 if let Some(id) = bitmap_texture(ui, bitmap, tint.is_some()) {
@@ -249,6 +274,59 @@ fn bitmap_texture(ui: &Ui, bitmap: &ColorImage, mask: bool) -> Option<TextureId>
             .load_texture("miuix::Icon", image, TextureOptions::LINEAR)
     });
     Some(handle.id())
+}
+
+// A recorded shape stores only a texture ID. Its source may leave the frame
+// cache while a dialog, menu or navigation transition still replays the shape.
+// Clones of one recording share ownership until the last picture is dropped.
+#[derive(Clone, Default)]
+pub(crate) struct RecordedTextures(Arc<[TextureHandle]>);
+
+impl std::fmt::Debug for RecordedTextures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(TextureHandle::id))
+            .finish()
+    }
+}
+
+impl RecordedTextures {
+    pub(crate) fn capture(ctx: &Context, shapes: &[ClippedShape]) -> Self {
+        fn collect(shape: &Shape, ids: &mut Vec<TextureId>) {
+            if let Shape::Vec(nested) = shape {
+                for child in nested {
+                    collect(child, ids);
+                }
+            } else if let TextureId::Managed(id) = shape.texture_id()
+                && id != 0
+            {
+                // The font atlas lives with the context. User textures belong
+                // to the backend and cannot be retained by egui.
+                ids.push(TextureId::Managed(id));
+            }
+        }
+        let mut ids = Vec::new();
+        for entry in shapes {
+            collect(&entry.shape, &mut ids);
+        }
+        if ids.is_empty() {
+            return Self::default();
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let textures = ctx.tex_manager();
+        let mut handles = Vec::with_capacity(ids.len());
+        let mut manager = textures.write();
+        for id in ids {
+            if manager.meta(id).is_some() {
+                // TextureHandle::new takes ownership of one existing reference.
+                manager.retain(id);
+                handles.push(TextureHandle::new(textures.clone(), id));
+            }
+        }
+        drop(manager);
+        Self(handles.into())
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +424,211 @@ mod tests {
         );
         assert_eq!(icons[2].vertices[0].color, Color32::GREEN);
         assert_ne!(icons[1].texture_id, icons[2].texture_id);
+    }
+
+    #[test]
+    fn standalone_symbols_keep_their_box_and_native_colors_in_both_directions() {
+        let ctx = Context::default();
+        Palette::DARK.apply(&ctx);
+        for layout in [
+            egui::Layout::left_to_right(egui::Align::Min),
+            egui::Layout::right_to_left(egui::Align::Min),
+        ] {
+            let output = draw(&ctx, |ui| {
+                ui.with_layout(layout, |ui| {
+                    ui.visuals_mut().override_text_color = Some(Color32::GREEN);
+                    let next = ui.add(Symbol::Next.widget());
+                    assert_eq!(next.rect.size(), Vec2::splat(24.0));
+                    ui.add(Symbol::FavoritesFill.widget().tint_with(|| None));
+                    ui.add(Symbol::FavoritesFill.widget().tint(Color32::BLUE));
+                    ui.add(Icon::new(Symbol::Next));
+                });
+            });
+            let meshes = images(&output);
+            assert_eq!(meshes[0].vertices[0].color, Color32::BLACK);
+            assert_eq!(meshes[1].vertices[0].color, Color32::from_rgb(250, 56, 46));
+            assert_eq!(meshes[2].vertices[0].color, Color32::BLUE);
+            assert_eq!(meshes[1].texture_id, meshes[2].texture_id);
+            assert_eq!(meshes[3].vertices[0].color, Color32::GREEN);
+            for mesh in [meshes[0], meshes[3]] {
+                let left = mesh.calc_bounds().left();
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .any(|v| v.pos.x == left && v.uv.x == 0.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fitted_symbol_preserves_fractional_ink_inside_an_integer_pixel_frame() {
+        let ctx = Context::default();
+        let scale = 1.75;
+        ctx.set_pixels_per_point(scale);
+        let output = draw(&ctx, |ui| {
+            ui.add(Icon::new(Symbol::Next).size(25.0));
+            ui.add(Symbol::Next.widget().exact_size(vec2(16.0, 44.0) / scale));
+            ui.add(Symbol::Next.widget().size(25.0));
+        });
+        let meshes = images(&output);
+        // 25 dp measures 44 px. The painter is 44 * 475/1330 = 15.714 px
+        // wide and starts at integer offset (44 - 16)/2 = 14.
+        let fitted = meshes[0].calc_bounds();
+        assert_eq!((fitted.min.x * scale).round(), 14.0);
+        assert_eq!((fitted.size() * scale).round(), vec2(16.0, 44.0));
+        assert_eq!(
+            (meshes[2].calc_bounds().size() * scale).round(),
+            Vec2::splat(44.0)
+        );
+        assert_ne!(meshes[0].texture_id, meshes[1].texture_id);
+        let center = |index: usize| {
+            let (_, delta) = output
+                .textures_delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == meshes[index].texture_id)
+                .unwrap();
+            let ImageData::Color(image) = &delta.image;
+            assert_eq!(image.size, [16, 44]);
+            let mut mass = 0.0;
+            let mut moment = 0.0;
+            for (i, pixel) in image.pixels.iter().enumerate() {
+                mass += f32::from(pixel.a());
+                moment += (i % 16) as f32 * f32::from(pixel.a());
+            }
+            moment / mass
+        };
+        let shift = center(1) - center(0);
+        let expected = (16.0 - 44.0 * Symbol::Next.width_ratio()) * 0.5;
+        assert!((shift - expected).abs() < 0.06, "unexpected shift {shift}");
+    }
+
+    #[test]
+    fn bold_overhang_extends_the_mask_but_keeps_layout_and_parent_clip() {
+        let mut slot = Rect::NOTHING;
+        let mut clip = Rect::NOTHING;
+        let output = draw(&Context::default(), |ui| {
+            ui.add_space(8.0);
+            ui.shrink_clip_rect(Rect::from_min_size(
+                egui::pos2(0.0, 6.0),
+                Vec2::splat(240.0),
+            ));
+            clip = ui.clip_rect();
+            slot = ui
+                .add(Symbol::CompressedFile.widget().size(56.0).weight(700.0))
+                .rect;
+            ui.add(Symbol::CompressedFile.widget().size(56.0));
+        });
+        let meshes = images(&output);
+        assert_eq!(slot.size(), Vec2::splat(56.0));
+        let bold = meshes[0].calc_bounds();
+        assert_eq!(bold.top(), slot.top() - 1.0);
+        assert_eq!(bold.bottom(), slot.bottom());
+        assert_eq!(meshes[1].calc_bounds().size(), slot.size());
+        let shape = output
+            .shapes
+            .iter()
+            .find(|entry| matches!(&entry.shape, Shape::Mesh(_)))
+            .unwrap();
+        assert_eq!(shape.clip_rect, clip);
+        let (_, delta) = output
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| *id == meshes[0].texture_id)
+            .unwrap();
+        let ImageData::Color(image) = &delta.image;
+        // The flat top reaches y=1050, ten design units above the ascender.
+        let expected = (255.0_f32 * 10.0 * 56.0 / 1330.0).round() as u8;
+        assert!(image[(31, 0)].a().abs_diff(expected) <= 1);
+    }
+
+    #[test]
+    fn weight_producers_are_only_sampled_for_visible_symbols() {
+        let mut calls = 0;
+        let output = draw(&Context::default(), |ui| {
+            ui.add(Symbol::Search.widget().weight_with(|| {
+                calls += 1;
+                1000.0
+            }));
+            ui.add(Symbol::Search.widget().weight(700.0));
+            ui.add(Icon::from_painter(None, |_, _, _| {}).weight_with(|| panic!("painter")));
+            ui.set_clip_rect(Rect::NOTHING);
+            ui.add(Icon::new(Symbol::Next).weight_with(|| panic!("clipped")));
+        });
+        assert_eq!(calls, 1);
+        let meshes = images(&output);
+        assert_eq!(meshes[0].texture_id, meshes[1].texture_id);
+    }
+
+    #[test]
+    fn a_recording_shares_one_reference_per_managed_texture_until_its_last_clone_drops() {
+        let ctx = Context::default();
+        let handle = ctx.load_texture(
+            "recorded image",
+            ColorImage::filled([2; 2], Color32::WHITE),
+            TextureOptions::LINEAR,
+        );
+        let id = handle.id();
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(2.0));
+        let image = |id| Shape::image(id, rect, rect, Color32::WHITE);
+        let shapes = [ClippedShape {
+            clip_rect: rect,
+            shape: Shape::Vec(vec![
+                image(id),
+                Shape::Vec(vec![image(id), image(TextureId::User(7))]),
+                image(TextureId::default()),
+                image(TextureId::Managed(u64::MAX)),
+            ]),
+        }];
+        let held = RecordedTextures::capture(&ctx, &shapes);
+        assert_eq!(held.0.len(), 1);
+        let clone = held.clone();
+        let count = || ctx.tex_manager().read().meta(id).map(|m| m.retain_count);
+        assert_eq!(count(), Some(2));
+        drop(handle);
+        drop(held);
+        assert_eq!(count(), Some(1));
+        drop(clone);
+        assert_eq!(count(), None);
+    }
+
+    #[test]
+    fn dialog_replays_the_last_icon_mask_and_releases_it_on_exit() {
+        let ctx = Context::default();
+        let frame = |time, mut open| {
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 640.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    crate::Dialog::new("").show_open(ctx, &mut open, |ui| {
+                        ui.add(Symbol::Next.widget());
+                    });
+                },
+            )
+        };
+        for time in [0.0, 0.05, 0.8] {
+            let _ = frame(time, true);
+        }
+        let live = frame(1.0, true);
+        let id = images(&live)
+            .iter()
+            .map(|m| m.texture_id)
+            .find(|id| *id != TextureId::default())
+            .unwrap();
+        for time in [1.1, 1.13, 1.18] {
+            let exit = frame(time, false);
+            assert!(images(&exit).iter().any(|m| m.texture_id == id));
+            assert!(!exit.textures_delta.free.contains(&id));
+            assert!(ctx.tex_manager().read().meta(id).is_some());
+        }
+        let gone = frame(1.4, false);
+        assert!(gone.textures_delta.free.contains(&id));
+        assert!(ctx.tex_manager().read().meta(id).is_none());
     }
 
     #[test]

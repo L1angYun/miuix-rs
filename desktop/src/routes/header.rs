@@ -5,12 +5,14 @@
 use super::{Destination, NESTED_ROUTE};
 use egui::{Id, Rect, ScrollArea, Sense, TextureId, Ui, UiBuilder, Vec2, vec2};
 use miuix::{
-    Colors, GlassTopAppBar, IconButton, Symbol, TopAppBar, VerticalScrollAdapter, VerticalScrollBar,
+    Colors, GlassTopAppBar, IconButton, LazyListScrollAdapter, Symbol, TopAppBar,
+    VerticalScrollAdapter, VerticalScrollBar,
 };
 use std::time::Duration;
 
 #[cfg(test)]
 mod tests;
+mod wheel;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TitleMotion {
@@ -19,13 +21,14 @@ pub(crate) struct TitleMotion {
     scrolling: bool,
     idle_at: f64,
     snap: Option<(f64, f32)>,
+    wheel: wheel::Wheel,
 }
 
 impl TitleMotion {
     // MiuixScrollBehavior settles a partial collapse after 180 ms of wheel
-    // inactivity or immediately after a drag or fling. The list and title
-    // must use the same offset on every painted frame.
-    pub(crate) fn offset(&mut self, ui: &Ui, travel: f32) -> f32 {
+    // inactivity or immediately after a drag or fling. Glass content
+    // padding reflects the last completed top-bar measurement.
+    pub(crate) fn offset(&mut self, ui: &Ui, travel: f32, glass: bool) -> f32 {
         if self.travel != travel {
             // A pinned small bar retains only contentOffset. On return it
             // expands when the list is at the top (TopAppBar.kt). A title
@@ -38,6 +41,7 @@ impl TitleMotion {
             self.travel = travel;
             self.snap = None;
         }
+        self.scroll = self.wheel.before(ui, self.scroll, travel, glass);
         let now = ui.input(|i| i.time);
         if self.scrolling || travel == 0. || self.scroll <= 0. || self.scroll >= travel {
             self.snap = None;
@@ -85,27 +89,62 @@ impl TitleMotion {
         key: Id,
         out: &mut egui::scroll_area::ScrollAreaOutput<bool>,
         offset: f32,
-        top: f32,
-        bottom: f32,
-    ) {
+        [top, bottom]: [f32; 2],
+        item_sizes: &[f32],
+    ) -> f32 {
         let wheel = out.inner
             && out.state.offset.y != offset
             && ui.input(|i| i.smooth_scroll_delta.y == 0.);
+        let before = out.state.offset.y;
+        let title_changed = wheel || self.wheel.padding_pending();
+        let extent = out.inner_rect.height();
+        out.state.offset.y = self
+            .wheel
+            .after(ui, wheel, offset, before, self.travel, extent)
+            .min((out.content_size.y - extent).max(0.));
+        if before != out.state.offset.y {
+            out.state.store(ui.ctx(), out.id);
+        }
         // A wrapped title can exceed Margin's signed-byte range. Inset
         // only the track while retaining the list's full viewport metrics.
         let mut track = out.inner_rect;
         track.min.y += top;
         track.max.y -= bottom;
-        let thumb = VerticalScrollBar::new().attach_adapter(
-            ui,
-            out.id,
-            track,
-            &mut VerticalScrollAdapter::new(
-                &mut out.state.offset.y,
-                out.content_size.y,
-                out.inner_rect.height(),
-            ),
-        );
+        let bar = VerticalScrollBar::new();
+        let thumb = if item_sizes.is_empty() {
+            bar.attach_adapter(
+                ui,
+                out.id,
+                track,
+                &mut VerticalScrollAdapter::new(
+                    &mut out.state.offset.y,
+                    out.content_size.y,
+                    extent,
+                ),
+            )
+        } else {
+            // A LazyColumn reports only its own travel. The title is part
+            // of the content padding and consumes a separate scroll range.
+            let old = (offset - self.travel).max(0.);
+            let mut list = old;
+            let thumb = bar.attach_adapter(
+                ui,
+                out.id,
+                track,
+                &mut LazyListScrollAdapter::new(&mut list, extent, item_sizes)
+                    .content_padding(top, bottom)
+                    .pixels_per_point(ui.pixels_per_point()),
+            );
+            if old != list {
+                out.state.offset.y = if list * ui.pixels_per_point() <= 0.5 {
+                    0.
+                } else {
+                    self.travel + list
+                };
+                out.state.store(ui.ctx(), out.id);
+            }
+            thumb
+        };
         if thumb.as_ref().is_some_and(|r| r.changed()) {
             out.state.store(ui.ctx(), out.id);
         }
@@ -117,6 +156,11 @@ impl TitleMotion {
             || (dragging && (self.scrolling || out.state.offset.y != offset));
         self.record(ui.input(|i| i.time), out.state.offset.y, wheel, scrolling);
         ui.data_mut(|d| d.insert_temp(key, self));
+        if title_changed {
+            out.state.offset.y
+        } else {
+            offset
+        }
     }
 }
 
@@ -151,35 +195,28 @@ pub(crate) fn bar_dimensions(
     (fixed, (expanded - fixed).max(0.))
 }
 
-pub(crate) fn glass_material<'a>(
-    ui: &Ui,
-    view: Rect,
-    bar: GlassTopAppBar<'a>,
-    blur: bool,
-    active: bool,
-) -> GlassTopAppBar<'a> {
+pub(crate) fn glass_material(bar: GlassTopAppBar<'_>, blur: bool) -> GlassTopAppBar<'_> {
     if !blur {
         return bar;
     }
     let texture = TextureId::User(u64::MAX - 3);
-    if active {
-        // ProgressiveTopAppBarBand has its own gradient. Don't inherit
-        // the examples' bottom-up blur or blend tokens.
-        crate::effects::Preview {
-            config: crate::effects::Config {
-                radius: GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS,
-                direction: 0,
-                curve: 0.6,
-                ..Default::default()
-            },
-            blend: 0,
-            texture,
-            dark: ui.visuals().dark_mode,
-        }
-        .begin(ui.painter(), view);
-    }
     bar.backdrop_texture(TextureId::User(u64::MAX - 1))
         .progressive_texture(texture)
+        // Capture the measured band, including the bottom slot and exit fade.
+        .progressive_capture(|ui, texture, start| egui::PaintCallback {
+            rect: Rect::NOTHING,
+            callback: std::sync::Arc::new(crate::effects::Preview {
+                config: crate::effects::Config {
+                    radius: GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS,
+                    direction: 0,
+                    start,
+                    ..Default::default()
+                },
+                blend: 0,
+                texture,
+                dark: ui.visuals().dark_mode,
+            }),
+        })
         .progressive_blur(true)
         .foreground_filter(crate::gpu::bar_filter)
 }
@@ -247,7 +284,7 @@ impl Header {
         let mut motion = ui
             .data(|d| d.get_temp::<TitleMotion>(motion_key))
             .unwrap_or_default();
-        let offset = motion.offset(ui, travel);
+        let offset = motion.offset(ui, travel, self.glass);
         let mut out = ScrollArea::vertical()
             .id_salt(route)
             .vertical_scroll_offset(offset)
@@ -266,13 +303,13 @@ impl Header {
                 ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
             });
         let height = |offset: f32| fixed + (travel - offset).max(0.);
-        motion.finish(
+        let offset = motion.finish(
             ui,
             motion_key,
             &mut out,
             offset,
-            height(offset) + extra,
-            if navigation { 12. } else { 0. },
+            [height(offset) + extra, if navigation { 12. } else { 0. }],
+            &[],
         );
         if !self.enabled {
             return false;
@@ -293,7 +330,7 @@ impl Header {
             if let Some(x) = self.obstruction {
                 bar = bar.center_obstruction_start(x);
             }
-            let bar = glass_material(&header, view, bar, self.blur, offset > 0.);
+            let bar = glass_material(bar, self.blur);
             // ComponentPage uses canScrollBackward; Navigation uses the
             // scroll behavior's one-point threshold after title collapse.
             bar.scroll_offset(offset)

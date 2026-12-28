@@ -14,6 +14,9 @@ use egui::{
 use super::scroll_area;
 use crate::{Palette, geometry::fill_squircle};
 
+mod lazy_list;
+pub use lazy_list::LazyListScrollAdapter;
+
 const THUMB_WIDTH: f32 = 3.64;
 const DRAG_WIDTH: f32 = 6.;
 const END_PADDING: f32 = 3.46;
@@ -29,6 +32,12 @@ pub trait ScrollBarAdapter {
     fn content_size(&self) -> f32;
     fn viewport_size(&self) -> f32;
     fn scroll_to(&mut self, offset: f32);
+
+    /// Whether the reported size is an estimate based on the current layout.
+    /// Changes to such estimates start a thumb tween on the next frame clock.
+    fn is_content_size_estimated(&self) -> bool {
+        false
+    }
 
     fn max_scroll_offset(&self) -> f32 {
         let content = self.content_size();
@@ -187,10 +196,17 @@ fn ease(fraction: f32) -> f32 {
 }
 
 #[derive(Clone, Copy)]
+enum TweenStart {
+    Idle,
+    Pending(u64),
+    Running(f64),
+}
+
+#[derive(Clone, Copy)]
 struct Tween {
     from: f32,
     to: f32,
-    start: f64,
+    start: TweenStart,
 }
 
 impl Tween {
@@ -198,22 +214,40 @@ impl Tween {
         Self {
             from: value,
             to: value,
-            start: f64::NEG_INFINITY,
+            start: TweenStart::Idle,
         }
     }
 
-    fn sample(&mut self, ui: &Ui, now: f64, target: f32, threshold: f32) -> f32 {
+    fn sample(
+        &mut self,
+        ui: &Ui,
+        now: f64,
+        target: f32,
+        threshold: f32,
+        defer_from_frame: Option<u64>,
+    ) -> f32 {
         if ui.style().animation_time <= 0. {
             *self = Self::at(target);
             return target;
         }
-        let t = (now - self.start) as f32 / ANIMATION_TIME;
+        let t = match self.start {
+            TweenStart::Idle => 1.,
+            TweenStart::Running(start) => (now - start) as f32 / ANIMATION_TIME,
+            // ScrollBar.kt launches animate from draw. Its first frame-clock
+            // sample sets time zero. A repeat layout pass is still that draw.
+            TweenStart::Pending(frame) => {
+                if defer_from_frame != Some(frame) {
+                    self.start = TweenStart::Running(now);
+                }
+                0.
+            }
+        };
         let value = egui::lerp(self.from..=self.to, ease(t));
         if target != self.to && (target - self.to).abs() >= threshold {
             *self = Self {
                 from: value,
                 to: target,
-                start: now,
+                start: defer_from_frame.map_or(TweenStart::Running(now), TweenStart::Pending),
             };
         } else if t >= 1. {
             // Subpixel length changes settle directly once idle.
@@ -505,11 +539,14 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             highlight: Tween::at(0.),
             drag: None,
         });
+        let deferred = adapter
+            .is_content_size_estimated()
+            .then(|| ui.ctx().cumulative_frame_nr());
         let length = state
             .length
-            .sample(ui, now, target, 1. / ui.pixels_per_point())
+            .sample(ui, now, target, 1. / ui.pixels_per_point(), deferred)
             .clamp(self.min_length, span);
-        let track = Track {
+        let mut track = Track {
             start,
             span,
             length,
@@ -620,11 +657,18 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             }
             if next != offset {
                 adapter.scroll_to(next);
-                let actual = adapter.scroll_offset().max(0.).min(max);
-                if actual != offset {
+                // A lazy list can expose a different set of rows on this
+                // very move. Its new offset belongs to the new range.
+                track.max = adapter.max_scroll_offset();
+                let actual = adapter.scroll_offset().max(0.).min(track.max);
+                if actual != offset || track.max != max {
                     offset = actual;
                     response.mark_changed();
                     ui.ctx().request_repaint();
+                    if !track.max.is_finite() || track.max <= 0. {
+                        ui.data_mut(|d| d.remove::<BarState>(id));
+                        return Some(response);
+                    }
                 }
             }
             response = response.on_hover_cursor(if state.drag.is_some() {
@@ -656,7 +700,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         }
         state.active = active;
         state.offset = offset;
-        let highlight = state.highlight.sample(ui, now, f32::from(active), 0.);
+        let highlight = state.highlight.sample(ui, now, f32::from(active), 0., None);
         ui.data_mut(|d| d.insert_temp(id, state));
 
         let elapsed = (now - state.activity).max(0.);

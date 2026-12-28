@@ -1,0 +1,372 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from BackdropEffects.kt, ProgressiveBlur.kt and internal/Shaders.kt (Apache-2.0).
+
+use super::level::Level;
+use egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
+
+/// A two-point gradient. Angles are clockwise from +X in degrees. A reversed
+/// band is valid. The curve exponent is applied before the smoothstep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressiveBlur {
+    pub angle: f32,
+    pub start_fraction: f32,
+    pub end_fraction: f32,
+    pub curve: f32,
+}
+
+impl Default for ProgressiveBlur {
+    fn default() -> Self {
+        Self::TOP
+    }
+}
+
+impl ProgressiveBlur {
+    pub const TOP: Self = Self {
+        angle: 90.,
+        start_fraction: 0.,
+        end_fraction: 1.,
+        curve: 1.,
+    };
+    pub const BOTTOM: Self = Self {
+        angle: 270.,
+        ..Self::TOP
+    };
+    pub const LEFT: Self = Self {
+        angle: 0.,
+        ..Self::TOP
+    };
+    pub const RIGHT: Self = Self {
+        angle: 180.,
+        ..Self::TOP
+    };
+
+    /// Strength shared by blur radius and any immediately following tint.
+    pub fn strength(self, rect: Rect, point: Pos2) -> f32 {
+        self.ramp(rect)(point)
+    }
+
+    fn ramp(self, rect: Rect) -> impl Fn(Pos2) -> f32 {
+        let (sin, cos) = (self.angle as f64).to_radians().sin_cos();
+        let axis = vec2(cos as f32, sin as f32);
+        let extent = axis.abs().dot(rect.size());
+        let start = rect.center().to_vec2().dot(axis) + (self.start_fraction - 0.5) * extent;
+        let span = (self.end_fraction - self.start_fraction) * extent;
+        let span = if span.abs() < 1e-3 { 1e-3 } else { span };
+        let curve = self.curve.clamp(0.05, 20.);
+        move |point| {
+            let raw = ((point.to_vec2().dot(axis) - start) / span).clamp(0., 1.);
+            let u = if curve == 1. { raw } else { raw.powf(curve) };
+            1. - u * u * (3. - 2. * u)
+        }
+    }
+}
+
+/// Individual passes in [BackdropEffects], exposed for native renderers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackdropEffect {
+    ColorControls {
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+    },
+    Blur {
+        radius: Vec2,
+        gradient: Option<ProgressiveBlur>,
+    },
+    Tint(Color32),
+}
+
+/// An ordered sequence of effects. Radii are in logical points, with independent
+/// axes, clamped to 0..=100 as in Miuix's texture blur modifiers.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[must_use]
+pub struct BackdropEffects {
+    passes: Vec<BackdropEffect>,
+    noise: f32,
+}
+
+impl BackdropEffects {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adjust brightness in approximate linear space (gamma 2), followed by
+    /// contrast and saturation. The identity values are (0, 1, 1).
+    pub fn color_controls(mut self, brightness: f32, contrast: f32, saturation: f32) -> Self {
+        if brightness.is_finite()
+            && contrast.is_finite()
+            && saturation.is_finite()
+            && (brightness, contrast, saturation) != (0., 1., 1.)
+        {
+            self.passes.push(BackdropEffect::ColorControls {
+                brightness: brightness.clamp(-1., 1.),
+                contrast,
+                saturation,
+            });
+        }
+        self
+    }
+
+    pub fn blur(mut self, radius: Vec2) -> Self {
+        let radius = clamped_radius(radius);
+        if radius != Vec2::ZERO {
+            self.passes.push(BackdropEffect::Blur {
+                radius,
+                gradient: None,
+            });
+        }
+        self
+    }
+
+    /// The gradient stays anchored to the full consumer, even when clipped.
+    /// A zero-radius progressive pass can still drive a fading tint.
+    pub fn progressive_blur(mut self, radius: Vec2, gradient: ProgressiveBlur) -> Self {
+        if [
+            gradient.angle,
+            gradient.start_fraction,
+            gradient.end_fraction,
+            gradient.curve,
+        ]
+        .into_iter()
+        .all(f32::is_finite)
+        {
+            self.passes.push(BackdropEffect::Blur {
+                radius: clamped_radius(radius),
+                gradient: Some(gradient),
+            });
+        }
+        self
+    }
+
+    /// Source-over tint. Directly after a progressive blur it fades with the blur.
+    pub fn tint(mut self, color: Color32) -> Self {
+        if color.a() != 0 {
+            self.passes.push(BackdropEffect::Tint(color));
+        }
+        self
+    }
+
+    /// Dither once at the end, regardless of position in the chain.
+    pub fn noise_dither(mut self, coefficient: f32) -> Self {
+        if coefficient.is_finite() && coefficient > 0. {
+            self.noise = coefficient;
+        }
+        self
+    }
+
+    pub fn noise_coefficient(&self) -> f32 {
+        self.noise
+    }
+
+    pub fn passes(&self) -> &[BackdropEffect] {
+        &self.passes
+    }
+
+    /// Run the chain on an existing image, using the entire image as the surface.
+    pub fn apply(&self, image: &mut ColorImage, pixels_per_point: f32) {
+        let size = vec2(image.width() as f32, image.height() as f32);
+        self.apply_region(
+            image,
+            pixels_per_point,
+            Rect::from_min_size(Pos2::ZERO, size),
+        );
+    }
+
+    // The software renderer works on a padded crop, with the consumer rect
+    // expressed in texels relative to that crop.
+    pub(super) fn apply_region(&self, image: &mut ColorImage, density: f32, rect: Rect) {
+        if image.pixels.is_empty() || !density.is_finite() || density <= 0. {
+            return;
+        }
+        let width = image.width();
+        let mut progressive = None;
+        for pass in self.passes() {
+            match *pass {
+                BackdropEffect::ColorControls {
+                    brightness,
+                    contrast,
+                    saturation,
+                } => {
+                    progressive = None;
+                    for pixel in &mut image.pixels {
+                        *pixel = adjust(*pixel, brightness, contrast, saturation);
+                    }
+                }
+                BackdropEffect::Blur { radius, gradient } => {
+                    progressive = gradient.map(|g| g.ramp(rect));
+                    if let Some(ramp) = &progressive {
+                        filter(image, radius * density * SIGMA, Some(ramp));
+                    } else {
+                        blur_image(image, radius * density);
+                    }
+                }
+                BackdropEffect::Tint(color) => {
+                    let ramp = progressive.take();
+                    for (i, pixel) in image.pixels.iter_mut().enumerate() {
+                        let weight = ramp.as_ref().map_or(1., |r| r(center(i, width)));
+                        *pixel = pixel.blend(color.gamma_multiply(weight));
+                    }
+                }
+            }
+        }
+        if self.noise > 0. {
+            for (i, pixel) in image.pixels.iter_mut().enumerate() {
+                let p = center(i, width) - rect.min;
+                *pixel = crate::glass_effect::dither_pixel(*pixel, p.x, p.y, self.noise);
+            }
+        }
+    }
+
+    pub(super) fn padding(&self, density: f32) -> Vec2 {
+        self.passes()
+            .iter()
+            .fold(Vec2::ZERO, |pad, pass| match pass {
+                BackdropEffect::Blur { radius, gradient } => {
+                    let sigma = *radius * density * SIGMA;
+                    if gradient.is_some() {
+                        pad + (sigma * 2.).ceil()
+                    } else {
+                        pad + Level::new(sigma).padding()
+                    }
+                }
+                _ => pad,
+            })
+    }
+}
+
+fn clamped_radius(mut radius: Vec2) -> Vec2 {
+    for axis in 0..2 {
+        let r = radius[axis];
+        radius[axis] = if r.is_finite() { r.clamp(0., 100.) } else { 0. };
+    }
+    radius
+}
+
+fn adjust(pixel: Color32, brightness: f32, contrast: f32, saturation: f32) -> Color32 {
+    let alpha = pixel.a() as f32;
+    if alpha == 0. {
+        return pixel;
+    }
+    let rgb = [pixel.r(), pixel.g(), pixel.b()].map(|channel| {
+        let v = channel as f32 / alpha;
+        let bright = (v * v * (1. - brightness.abs()) + brightness.max(0.)).sqrt();
+        (bright - 0.5) * contrast + 0.5
+    });
+    let luma = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+    let [r, g, b] =
+        rgb.map(|v| ((luma + (v - luma) * saturation).clamp(0., 1.) * alpha).round() as u8);
+    Color32::from_rgba_premultiplied(r, g, b, pixel.a())
+}
+
+fn center(index: usize, width: usize) -> Pos2 {
+    pos2((index % width) as f32 + 0.5, (index / width) as f32 + 0.5)
+}
+
+const SIGMA: f32 = 0.45;
+
+/// Apply a separable Miuix backdrop blur in physical pixels. Non-positive
+/// radii disable their axis. Taps clamp at the image boundary. As in Miuix,
+/// the last pass recovers opaque RGB where the blurred source is translucent.
+pub fn blur_image(image: &mut ColorImage, radius_px: Vec2) {
+    Level::new(radius_px * SIGMA).apply(image, |image, sigma| {
+        filter(image, sigma, None::<&fn(Pos2) -> f32>);
+    });
+}
+
+// An ordinary blur runs at the chosen level. A progressive blur controls the
+// Gaussian support at each fragment and runs at full resolution to preserve
+// the sharp end without a separate overlay layer.
+fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<&impl Fn(Pos2) -> f32>) {
+    if image.pixels.is_empty() {
+        return;
+    }
+    let active = |axis: usize| {
+        sigma[axis].is_finite()
+            && if ramp.is_some() {
+                2. * sigma[axis] - 1. >= 0.5
+            } else {
+                sigma[axis] > 0.5
+            }
+    };
+    if !active(0) && !active(1) {
+        return;
+    }
+
+    let width = image.width();
+    let mut buffer = vec![Color32::TRANSPARENT; image.pixels.len()];
+    for axis in 0..2 {
+        if !active(axis) {
+            continue;
+        }
+        let length = image.size[axis];
+        let stride = if axis == 0 { 1 } else { width };
+        let last = axis == 1 || !active(1);
+        let sigma = sigma[axis];
+        let mut weights = Vec::new();
+        if ramp.is_none() {
+            // The ordinary shader drops opposing pairs below 0.002 and
+            // assigns their residual weight to the center sample.
+            kernel(&mut weights, sigma, 13.);
+            let count = weights[1..]
+                .chunks(2)
+                .take_while(|pair| pair.iter().sum::<f32>() >= 0.002)
+                .count();
+            weights.truncate(1 + count * 2);
+            weights[0] = 1. - 2. * weights[1..].iter().sum::<f32>();
+        }
+        for (index, pixel) in buffer.iter_mut().enumerate() {
+            if let Some(ramp) = ramp {
+                // A 24-texel loop on the coarsest 16x level bounds support.
+                let reach = (2. * sigma - 1.).min(24. * 16.) * ramp(center(index, width));
+                kernel(&mut weights, 0.5 * (reach + 1.), reach);
+            }
+            let position = (index / stride) % length;
+            let mut rgba = image.pixels[index].to_array().map(f32::from);
+            for value in &mut rgba {
+                *value *= weights[0];
+            }
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let a = image.pixels[index - offset.min(position) * stride];
+                let b = image.pixels[index + offset.min(length - 1 - position) * stride];
+                for c in 0..4 {
+                    rgba[c] += (a[c] as f32 + b[c] as f32) * weight;
+                }
+            }
+            if last && rgba[3] > 0.0039 * 255. && rgba[3] < 0.996 * 255. {
+                let scale = 255. / rgba[3];
+                for value in &mut rgba[..3] {
+                    *value *= scale;
+                }
+                rgba[3] = 255.;
+            }
+            let [r, g, b, a] = rgba.map(|v| v.round() as u8);
+            *pixel = Color32::from_rgba_premultiplied(r, g, b, a);
+        }
+        std::mem::swap(&mut image.pixels, &mut buffer);
+    }
+}
+
+// The fractional outer tap changes continuously with the progressive radius.
+// Generate successive Gaussian weights by recurrence, as in the loop shader.
+fn kernel(weights: &mut Vec<f32>, sigma: f32, reach: f32) {
+    weights.clear();
+    weights.push(1.);
+    if reach <= 0.004 {
+        return;
+    }
+    let mut step = (-0.5 / (sigma * sigma)).exp();
+    let ratio = step * step;
+    let mut weight = 1.;
+    let mut sum = 1.;
+    for i in 1..=reach.ceil() as usize {
+        weight *= step;
+        step *= ratio;
+        let tap = weight * (reach + 1. - i as f32).min(1.);
+        weights.push(tap);
+        sum += 2. * tap;
+    }
+    for weight in weights {
+        *weight /= sum;
+    }
+}

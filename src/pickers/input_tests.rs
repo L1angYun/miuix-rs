@@ -12,6 +12,7 @@ struct Scene {
     changes: Vec<i32>,
     center: Pos2,
     labels: Vec<(i32, f32)>,
+    info: Option<WidgetInfo>,
     focused: bool,
     enabled: bool,
     remeasure: bool,
@@ -26,6 +27,7 @@ impl Scene {
             changes: Vec::new(),
             center: Pos2::ZERO,
             labels: vec![],
+            info: None,
             focused: true,
             enabled: true,
             remeasure: false,
@@ -70,6 +72,13 @@ impl Scene {
         if remeasure {
             assert_eq!(out.platform_output.num_completed_passes, 2);
         }
+        self.info = out
+            .platform_output
+            .events
+            .iter()
+            .map(|event| event.widget_info())
+            .find(|info| info.typ == egui::WidgetType::Slider)
+            .cloned();
         self.labels.clear();
         for item in out.shapes {
             if let Shape::Text(text) = item.shape {
@@ -268,6 +277,48 @@ fn a_free_fling_commits_once_after_snap_and_stays_settled() {
     assert!(s.changes.is_empty());
     assert!(s.y(6) < 0.);
     s.assert_rest(7, &[7]);
+}
+
+#[test]
+fn fling_reaches_the_actual_edge_even_when_the_nearest_row_is_already_the_last() {
+    for (start, pixels, target) in [(9, -24., 10), (1, 24., 0)] {
+        let mut s = Scene::new(start);
+        s.flick(pixels);
+        assert!((s.y(target).abs() - 16.).abs() < 0.01);
+        // At 18 rows/s the remaining 0.4 rows fit in two 60 Hz decay frames.
+        s.idle(2);
+        assert!(s.y(target).abs() < 0.01);
+        assert_eq!(s.changes, [target]);
+        s.assert_rest(target, &[target]);
+    }
+}
+
+#[test]
+fn slow_release_can_still_coast_past_half_a_row() {
+    for (sign, target) in [(-1., 6), (1., 4)] {
+        let mut s = Scene::new(5);
+        let end = s.drag(sign * 17.) + vec2(0., sign * 2.);
+        s.idle(12);
+        s.frame(vec![Event::PointerMoved(end)]);
+        s.frame(vec![button(end, false)]);
+        assert!(s.changes.is_empty());
+        s.assert_rest(target, &[target]);
+    }
+}
+
+#[test]
+fn focus_reports_the_committed_value_until_the_drag_finishes() {
+    let mut s = Scene::new(5);
+    let pos = s.drag(-40.);
+    assert!(s.y(6).abs() < 0.01);
+    let info = s.info.as_ref().unwrap();
+    assert_eq!(info.value, Some(5.));
+    assert_eq!(info.label.as_deref(), Some("5, 0 - 10"));
+    s.idle(12);
+    s.frame(vec![button(pos, false)]);
+    let info = s.info.as_ref().unwrap();
+    assert_eq!(info.value, Some(6.));
+    assert_eq!(info.label.as_deref(), Some("6, 0 - 10"));
 }
 
 #[test]

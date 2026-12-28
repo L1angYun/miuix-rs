@@ -227,7 +227,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
 
     fn label(self, ui: &mut Ui, ink: Color32) {
         let text = Text::new(self.text)
-            .style(TextStyles::default().body2)
+            .style(TextStyles::of(ui).body2)
             .color(ink);
         if RICH {
             ui.add(text);
@@ -307,7 +307,13 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                     popup.disable();
                 }
                 popup.set_opacity(state.alpha() * ui.opacity());
-                self.surface(popup, limit, anchor.rect, colors, content, on_action)
+                // Area starts a new Ui stack. Carry the anchor's text scale
+                // across that boundary for both built-in and custom content.
+                TextStyles::of(ui)
+                    .scope(popup, |popup| {
+                        self.surface(popup, limit, anchor.rect, colors, content, on_action)
+                    })
+                    .inner
             });
         out.response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Other, active, "Tooltip"));
@@ -376,7 +382,7 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             .min_scrolled_height(0.)
             .max_width(allowed.x)
             .show(&mut inner, |ui| {
-                let styles = TextStyles::default();
+                let styles = TextStyles::of(ui);
                 if let Some(title) = self.title {
                     ui.add(
                         Text::new(title)
@@ -386,17 +392,20 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                 }
                 let value = content(ui, colors.content_color);
                 if let Some(action) = self.action {
-                    let label = styles.button.layout_job(
+                    let label = styles.button.layout_galley(
                         ui,
                         action,
                         colors.action_content_color,
                         (allowed.x - 24.).max(1.),
                     );
-                    let size = ui.painter().layout_job(label.clone()).size() + vec2(24., 12.);
+                    let size = label.size() + vec2(24., 12.);
                     let size = vec2(ui.min_rect().width().max(size.x).min(allowed.x), size.y);
                     ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().button_padding = vec2(12., 6.);
+                        // Reuse the wrapped galley in the horizontal button
+                        // layout, which would otherwise disable soft wrapping.
                         let action = Button::new(label)
+                            .frame(true)
                             .frame_when_inactive(false)
                             .corner_radius(8);
                         if ui.add(action).clicked() {
@@ -436,5 +445,82 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
         }
         ui.painter().set(bg, Shape::Vec(shapes));
         result.inner
+    }
+}
+
+#[test]
+fn tooltip_theme_crosses_the_area_boundary_and_keeps_each_text_role() {
+    use crate::typography::{FontWeight, TextStyle};
+    let body = "First\nSecond\nThird";
+    let action = "Continue with these selected options";
+    let custom = TextStyles {
+        body2: TextStyle::new(18.).medium(),
+        subtitle: TextStyle::new(21.),
+        button: TextStyle::new(16.).bold(),
+        ..TextStyles::default()
+    };
+    for (rich, nested) in [(false, false), (false, true), (true, false), (true, true)] {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        for weight in [FontWeight::Normal, FontWeight::Medium, FontWeight::Bold] {
+            fonts.families.insert(weight.family(), stack.clone());
+        }
+        ctx.set_fonts(fonts);
+        let draw = |ui: &mut Ui| {
+            let anchor = ui.allocate_response(vec2(32., 32.), Sense::click());
+            if rich {
+                RichTooltipBox::new(body)
+                    .title("Title")
+                    .action_text(action)
+                    .max_width(168.)
+                    .visible(true)
+                    .attach(ui, &anchor);
+            } else {
+                TooltipBox::new(body).visible(true).attach(ui, &anchor);
+            }
+        };
+        let frame = || {
+            ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if nested {
+                        custom.scope(ui, draw);
+                    } else {
+                        draw(ui);
+                    }
+                });
+            })
+        };
+        let _ = frame();
+        let output = frame();
+        let styles = if nested {
+            custom
+        } else {
+            TextStyles::default()
+        };
+        let label = |text: &str, style: TextStyle| {
+            let galley = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text => Some(&t.galley),
+                    _ => None,
+                })
+                .unwrap();
+            let font = &galley.job.sections[0].format.font_id;
+            assert_eq!(font.size, style.font_size);
+            assert_eq!(font.family, style.font_weight.family());
+            galley
+        };
+        let text = label(body, styles.body2);
+        assert_eq!(text.rows.len(), if rich { 3 } else { 2 });
+        assert_eq!(text.elided, !rich);
+        if rich {
+            assert_eq!(label("Title", styles.subtitle).rows.len(), 1);
+            let button = label(action, styles.button);
+            assert!(button.rows.len() > 1);
+            assert!(!button.elided);
+        }
     }
 }

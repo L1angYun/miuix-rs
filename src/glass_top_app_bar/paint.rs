@@ -3,8 +3,7 @@
 
 use super::alignment::{Obstruction, Spring};
 use super::*;
-use egui::{Galley, Mesh, Pos2, epaint::Vertex};
-use std::sync::Arc;
+use egui::{Mesh, Pos2, epaint::Vertex};
 
 /// Critically damped Folme spring. Keep velocity on a reversal and advance once
 /// even when egui requests another layout pass in this frame.
@@ -38,63 +37,25 @@ struct TitleLayer {
     blur: f32,
 }
 
-pub(super) struct Titles {
-    title: Arc<Galley>,
-    subtitle: Option<Arc<Galley>>,
-}
-
-impl Titles {
-    fn width(&self) -> f32 {
-        self.title
-            .size()
-            .x
-            .max(self.subtitle.as_ref().map_or(0., |s| s.size().x))
-    }
-
-    pub(super) fn height(&self) -> f32 {
-        self.title.size().y + self.subtitle.as_ref().map_or(0., |s| s.size().y)
-    }
-}
-
 impl GlassTopAppBar<'_> {
     pub(super) fn large(&self, ui: &Ui) -> Option<Titles> {
-        let width = ui.available_width() - 2. * TITLE_INSET;
-        (self.expandable && width > 0.).then(|| self.layout(ui, width, true))
-    }
-
-    fn layout(&self, ui: &Ui, width: f32, large: bool) -> Titles {
-        let p = Palette::of(ui);
-        let line = |text: &str, size, color| {
-            crate::typography::app_bar_line(ui, text, size, color, width, large)
-        };
-        Titles {
-            title: if large {
-                line(self.large_title, 32., p.on_surface)
-            } else {
-                line(self.title, 20., p.on_surface)
-            },
-            subtitle: (!self.subtitle.is_empty())
-                .then(|| line(self.subtitle, 14., p.foreground_variant)),
-        }
+        let width = ui.available_width() - 2. * platform_dp(ui, TITLE_INSET);
+        (self.expandable && width > 0.)
+            .then(|| Titles::layout(ui, self.large_title, self.subtitle, width, true))
     }
 
     pub(super) fn titles(
         &self,
         ui: &Ui,
-        bar: Rect,
+        mut bar: Rect,
         mut bounds: Rect,
         limit: f32,
         large: Option<Titles>,
         fraction: f32,
-    ) {
+    ) -> Rect {
         let fade = unit(fraction * 3.);
         let visible = !self.expandable || fade >= 1.;
-        let compact = spring(
-            ui,
-            ui.id().with("compact"),
-            visible,
-            if visible { 0.3 } else { 0.15 },
-        );
+        let compact = alignment::compact(ui, ui.id().with("compact"), visible);
         let obstruction = Obstruction::measure(ui, bounds.width(), limit);
         let width = bounds.width().min(obstruction.width());
         if ui.layout().prefer_right_to_left() {
@@ -102,43 +63,40 @@ impl GlassTopAppBar<'_> {
         } else {
             bounds.max.x = bounds.min.x + width;
         }
-        if bounds.width() > 0. && compact > 0. && (limit > 0. || obstruction.alpha() > 0.001) {
-            let group = self.layout(ui, bounds.width(), false);
-            obstruction.remember(ui, group.width(), group.title.elided);
-            let density = ui.pixels_per_point();
-            let px = |n: f32| (n * density).round() as i32;
-            let left = (px(bar.width()) - px(group.width())) / 2;
-            let centered = self.obstruction.is_none()
-                && left >= px(bounds.left() - bar.left())
-                && left + px(group.width()) <= px(bounds.right() - bar.left());
-            let (align, y) = if self.expandable {
-                (
-                    spring(ui, ui.id().with("center"), centered, 0.35),
-                    self.top + (ROW - group.height()) * 0.5,
-                )
-            } else {
-                (
-                    alignment::position(ui, centered),
-                    (px(self.top) + px(ROW) / 2 - px(group.height()) / 2) as f32 / density,
-                )
-            };
-            self.paint_text(
-                ui,
-                group,
-                TitleLayer {
-                    bar,
-                    bounds,
-                    y: bar.top() + y + 20. * (1. - compact),
-                    align,
-                    opacity: compact * obstruction.alpha(),
-                    blur: (1. - compact).max(obstruction.blur()) * 0.5,
-                },
-            );
+        // TopAppBarLayout measures and aligns the compact title even at
+        // zero opacity. A later scroll reveals the transition already in flight.
+        if width > 0. {
+            let mut group = Titles::layout(ui, self.title, self.subtitle, width, false);
+            // Pinned titles also snap against the measured window obstruction.
+            group.pixel_snap |= !self.expandable;
+            obstruction.remember(ui, group.width(), group.elided());
+            let centered = self.obstruction.is_none() && group.can_center(ui, bar, bounds);
+            let align = alignment::position(ui, ui.id().with("center"), centered, false);
+            let top = group.compact_top(ui, ROW);
+            let extra = self.compact_extra(ui, &group);
+            bar.max.y = bar.bottom().max(bar.top() + self.fixed_height(ui) + extra);
+            if obstruction.alpha() > 0.001 {
+                self.paint_text(
+                    ui,
+                    group,
+                    TitleLayer {
+                        bar,
+                        bounds,
+                        y: bar.top()
+                            + self.top
+                            + top
+                            + 20. * (1. - compact) / ui.pixels_per_point(),
+                        align,
+                        opacity: compact * obstruction.alpha(),
+                        blur: (1. - compact).max(obstruction.blur()) * 0.5,
+                    },
+                );
+            }
         } else {
             obstruction.remember(ui, 0., false);
         }
         if let Some(group) = large.filter(|_| fade < 1.) {
-            let y = bar.top() + self.top + ROW - fraction * group.height();
+            let y = bar.top() + self.top + group.expanded_top(ui, fraction);
             self.paint_text(
                 ui,
                 group,
@@ -152,19 +110,20 @@ impl GlassTopAppBar<'_> {
                 },
             );
         }
+        bar
     }
 
     fn paint_text(&self, ui: &Ui, group: Titles, layer: TitleLayer) {
         let TitleLayer {
             bar,
             bounds,
-            mut y,
+            y,
             align,
             opacity,
             blur,
         } = layer;
         let alpha = self.title_alpha * opacity;
-        let clip = if self.expandable { bounds } else { bar };
+        let clip = bar;
         if alpha <= 0. || !ui.is_rect_visible(clip) {
             return;
         }
@@ -180,37 +139,7 @@ impl GlassTopAppBar<'_> {
         } else {
             painter.multiply_opacity(alpha);
         }
-        let density = ui.pixels_per_point();
-        let px = |n: f32| (n * density).round() as i32;
-        let group_width = px(group.width());
-        let center = (px(bar.width()) - group_width) / 2;
-        for line in std::iter::once(group.title).chain(group.subtitle) {
-            let start = if ui.layout().prefer_right_to_left() {
-                bounds.right() - line.size().x
-            } else {
-                bounds.left()
-            };
-            let x = if self.expandable {
-                egui::lerp(start..=bar.center().x - line.size().x / 2., align)
-            } else {
-                // Center the group and each line with separate pixel divisions.
-                let stop = center + (group_width - px(line.size().x)) / 2;
-                // Round the logical leading edge. An egui galley can retain
-                // fractional advances even when the measured slot is integral.
-                let offset = if ui.layout().prefer_right_to_left() {
-                    line.size().x
-                } else {
-                    0.
-                };
-                let start = px(start + offset - bar.left()) as f32;
-                let stop = (stop + px(offset)) as f32;
-                bar.left() + egui::lerp(start..=stop, align).round() / density - offset
-            };
-            let pos = pos2(
-                x - line.rect.left(),
-                y + crate::typography::app_bar_baseline(ui, &line),
-            );
-            y += line.size().y;
+        group.lines(ui, bar, bounds, y, align, |line, top| {
             if filter.is_none() && radius > 0.5 {
                 // A small separable kernel keeps ordinary egui renderers usable
                 // without allocating a CPU copy of the glyph atlas.
@@ -220,23 +149,32 @@ impl GlassTopAppBar<'_> {
                         let weight = |i| if i == 0 { 0.5 } else { 0.25 };
                         tap.multiply_opacity(weight(dx) * weight(dy));
                         let delta = vec2(dx as f32, dy as f32) * (0.5 * radius);
-                        if !crate::typography::mask::heading(
-                            &tap,
-                            &line,
-                            pos2(x, y - line.size().y) + delta,
-                        ) {
-                            tap.galley(pos + delta, line.clone(), Color32::WHITE);
-                        }
+                        line.paint(ui, &tap, top + delta);
                     }
                 }
-            } else if !crate::typography::mask::heading(&painter, &line, pos2(x, y - line.size().y))
-            {
-                painter.galley(pos, line, Color32::WHITE);
+            } else {
+                line.paint(ui, &painter, top);
             }
-        }
+        });
         if let (Some(filter), Some(slot)) = (filter, slot) {
             filter(ui, slot, clip, factor);
         }
+    }
+
+    fn band_texture(&self, ui: &Ui) -> Option<TextureId> {
+        self.progressive_texture
+            .or(self.backdrop)
+            .filter(|_| self.progressive && ui.ctx().screen_rect().is_positive())
+    }
+
+    pub(super) fn band_rect(&self, ui: &Ui, rect: Rect, covered: f32) -> Rect {
+        let height = if self.band_texture(ui).is_some() {
+            covered + self.overhang.max(Self::PROGRESSIVE_BLUR_OVERHANG)
+        } else {
+            rect.height() + self.overhang
+        }
+        .round_to_pixels(ui.pixels_per_point());
+        Rect::from_min_size(rect.min, vec2(rect.width(), height))
     }
 
     pub(super) fn band(
@@ -248,17 +186,14 @@ impl GlassTopAppBar<'_> {
         opacity: f32,
     ) -> Shape {
         let screen = ui.ctx().screen_rect();
-        let texture = self
-            .progressive_texture
-            .or(self.backdrop)
-            .filter(|_| self.progressive && screen.is_positive());
-        let height = if texture.is_some() {
-            covered
-        } else {
-            rect.height()
-        } + self.overhang;
-        let band = Rect::from_min_size(rect.min, vec2(rect.width(), height));
-        let color = self.band_color.unwrap_or_else(|| Palette::of(ui).surface);
+        let texture = self.band_texture(ui);
+        let band = self.band_rect(ui, rect, covered);
+        let height = band.height();
+        // The backdrop scrim uses colorScheme.surface. Palette.surface is
+        // the legacy surfaceVariant role and lightens a dark page.
+        let color = self
+            .band_color
+            .unwrap_or_else(|| Palette::of(ui).page_surface);
         let mut mask = Mesh::default();
         let mut stop = |distance: f32, alpha: f32| {
             strip(
@@ -285,7 +220,7 @@ impl GlassTopAppBar<'_> {
                 let start = (extra / height).clamp(0., 0.95);
                 for i in 0..=16 {
                     let t = i as f32 / 16.;
-                    let strength = 1. - unit((t - start) / (1. - start)).powf(0.6);
+                    let strength = 1. - unit((t - start) / (1. - start));
                     strip(
                         &mut image,
                         band,

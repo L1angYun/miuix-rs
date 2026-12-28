@@ -21,13 +21,23 @@ impl Text<'_> {
         let color = match &self.foreground {
             Some(Foreground::Color(c)) => *c,
             Some(Foreground::Producer(producer)) => producer(ui),
-            None => self
-                .style_color
-                .or(ui.visuals().override_text_color)
-                .unwrap_or_else(|| Palette::of(ui).on_surface),
+            None => self.style_color.unwrap_or_else(|| content_color(ui)),
+        };
+        let base = self.style.unwrap_or_else(|| TextStyles::of(ui).main);
+        let measure = |size| {
+            let style = TextStyle {
+                font_size: size,
+                font_weight: self.weight.unwrap_or(base.font_weight),
+                line_height_em: match self.line_height {
+                    Some(LineHeight::Em(em)) => Some(em),
+                    Some(LineHeight::Points(height)) => Some(height / size),
+                    None => base.line_height_em,
+                },
+            };
+            self.measure(ui, bounds, color, style)
         };
         let Some((min, max, step)) = self.auto_size else {
-            return self.measure(ui, bounds, color, self.size.unwrap_or(self.style.font_size));
+            return measure(self.size.unwrap_or(base.font_size));
         };
 
         // Test whole step counts. Elided text doesn't count as a successful fit.
@@ -35,26 +45,18 @@ impl Text<'_> {
         let mut high = ((max - min) / step).floor() as u32;
         while low < high {
             let mid = low + (high - low).div_ceil(2);
-            let candidate = self.measure(ui, bounds, color, min + step * mid as f32);
+            let candidate = measure(min + step * mid as f32);
             if candidate.has_visual_overflow() {
                 high = mid - 1;
             } else {
                 low = mid;
             }
         }
-        self.measure(ui, bounds, color, min + step * low as f32)
+        measure(min + step * low as f32)
     }
 
-    fn measure(&self, ui: &Ui, bounds: Vec2, color: Color32, size: f32) -> TextLayoutResult {
-        let style = TextStyle {
-            font_size: size,
-            font_weight: self.weight.unwrap_or(self.style.font_weight),
-            line_height_em: match self.line_height {
-                Some(LineHeight::Em(em)) => Some(em),
-                Some(LineHeight::Points(height)) => Some(height / size),
-                None => self.style.line_height_em,
-            },
-        };
+    fn measure(&self, ui: &Ui, bounds: Vec2, color: Color32, style: TextStyle) -> TextLayoutResult {
+        let size = style.font_size;
         let line_height = style.line_height_for(ui);
         assert!(size.is_finite() && size > 0. && line_height.is_finite() && line_height > 0.);
         let ellipsis = self.overflow == TextOverflow::Ellipsis;

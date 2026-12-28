@@ -13,6 +13,54 @@ fn with_ui(mut test: impl FnMut(&mut Ui)) {
 }
 
 #[test]
+fn text_styles_resolve_during_layout_and_restore_across_nested_scopes() {
+    with_ui(|ui| {
+        let label = Text::new("Choose a display size");
+        let width = label.layout(ui, Vec2::INFINITY).size.x + 1.;
+        let available = vec2(width, f32::INFINITY);
+        let root = TextStyles::of(ui);
+        let original = label.layout(ui, available);
+        let outer = TextStyles {
+            main: TextStyle::new(30.).line_height(1.5),
+            button: TextStyle::new(24.),
+            ..root
+        };
+        outer.scope(ui, |ui| {
+            let large = label.layout(ui, available);
+            assert_eq!(large.font_size, 30.);
+            assert!(large.line_count() > original.line_count());
+            assert_eq!(large.size.y, 45. * large.line_count() as f32);
+            let inner = TextStyles {
+                main: TextStyle::new(12.).line_height(2.),
+                ..TextStyles::of(ui)
+            };
+            inner.scope(ui, |ui| {
+                ui.vertical(|ui| {
+                    assert_eq!(TextStyles::of(ui).button, outer.button);
+                    assert_eq!(label.layout(ui, available).font_size, 12.);
+                    let size = Text::new("Size").font_size(16.).layout(ui, available);
+                    assert_eq!(size.size.y, 32.);
+                    let explicit = Text::new("Explicit").style(root.main).layout(ui, available);
+                    assert_eq!(explicit.font_size, root.main.font_size);
+                    assert_eq!(
+                        explicit.galley.job.sections[0].format.line_height,
+                        Some(root.main.line_height_for(ui))
+                    );
+                    let fitted = Text::new("A")
+                        .auto_size(10., 32., 2.)
+                        .layout(ui, vec2(100., 36.));
+                    assert_eq!(fitted.font_size, 18.);
+                });
+            });
+            assert_eq!(TextStyles::of(ui), outer);
+            assert_eq!(label.layout(ui, available).size, large.size);
+        });
+        assert_eq!(TextStyles::of(ui), root);
+        assert_eq!(label.layout(ui, available).size, original.size);
+    });
+}
+
+#[test]
 fn main_role_matches_typography_and_explicit_values_win_over_style() {
     with_ui(|ui| {
         let default = Text::new("Miuix").layout(ui, Vec2::INFINITY);

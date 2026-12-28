@@ -4,49 +4,132 @@
 //! rejected edit as changed, neither of which implements maxLengthReject.
 
 use egui::{
-    Color32, Event, FontId, FontSelection, Id, ImeEvent, Key, TextBuffer, TextEdit, Ui,
-    text::{CCursor, CCursorRange, LayoutJob},
+    Event, Galley, Id, ImeEvent, Key, Modifiers, TextBuffer, TextEdit, Ui,
+    text::{CCursor, CCursorRange},
+    text_edit::TextEditState,
 };
+use std::sync::Arc;
 
-/// Simulate same-batch selection changes against the same visual rows as
-/// the editor. Its child Ui already excludes the measured icon slots.
-#[derive(Clone)]
-pub(super) struct WrappedLayout {
-    pub font: Option<FontId>,
-    pub margin: f32,
-    pub leading: bool,
-    pub trailing: bool,
+mod grapheme;
+pub(crate) use grapheme::Buffer;
+
+pub(crate) type EditCheck<'a> = dyn Fn(&str, CCursorRange, &str, CCursorRange) -> bool + 'a;
+
+pub(crate) struct Rules<'a> {
+    pub read_only: bool,
+    pub pending: bool,
+    pub margin: egui::Margin,
+    pub single: bool,
+    pub enter_inserts: bool,
+    pub char_limit: usize,
+    pub limit: Option<usize>,
+    pub accept: Option<fn(&str) -> bool>,
+    pub edit: Option<&'a EditCheck<'a>>,
+    pub transform: Option<&'a dyn Fn(&str) -> String>,
 }
 
-impl Default for WrappedLayout {
-    fn default() -> Self {
-        Self {
-            font: None,
-            margin: 16.,
-            leading: false,
-            trailing: false,
+/// Marked IME text lives in the editor, not the borrowed model or its undo
+/// history. Keep the exact pre-composition selection, including its direction.
+#[derive(Clone, Default)]
+struct Mark {
+    base: Option<(String, CCursorRange)>,
+    text: String,
+}
+
+pub(crate) struct Preview {
+    pub text: String,
+    pub state: TextEditState,
+}
+
+pub(crate) struct Batch {
+    pub original: Vec<Event>,
+    pub submit: bool,
+}
+
+fn selection(state: &TextEditState, text: &str) -> CCursorRange {
+    let len = text.chars().count();
+    let mut range = state
+        .cursor
+        .char_range()
+        .unwrap_or(CCursorRange::one(CCursor::new(len)));
+    range.primary.index = range.primary.index.min(len);
+    range.secondary.index = range.secondary.index.min(len);
+    range
+}
+
+/// Use a temporary native editor for preedit, so even a long composition
+/// cannot create a checkpoint containing partially typed phonetic input.
+pub(crate) fn preview(ui: &Ui, id: Id, text: &str, active: bool) -> Option<Preview> {
+    let key = id.with("marked-input");
+    if !active || !ui.memory(|m| m.has_focus(id)) || !ui.input(|i| i.focused) {
+        ui.data_mut(|d| d.remove::<Mark>(key));
+        return None;
+    }
+    let pending = ui.data_mut(|d| d.remove_temp::<Mark>(key));
+    let mark = ui.input(|i| {
+        i.events.iter().rev().find_map(|event| match event {
+            Event::Ime(ImeEvent::Preedit(s)) => Some(s.clone()),
+            Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled)
+            | Event::PointerButton { pressed: true, .. }
+            | Event::WindowFocused(false)
+            | Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::Key {
+                key: Key::Escape,
+                pressed: true,
+                ..
+            } => Some(String::new()),
+            _ => None,
+        })
+    });
+    if mark.as_deref() == Some("") || (mark.is_none() && pending.is_none()) {
+        return None;
+    }
+    let state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let range = selection(&state, text);
+    let mut pending = if let Some(mark) = mark {
+        let pending = Mark {
+            base: None,
+            text: mark,
+        };
+        // A commit can be followed by the next preedit in the same OS batch.
+        // Apply the commit first, then anchor the new mark to its actual result.
+        if ui.input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Ime(ImeEvent::Commit(_)) | Event::Text(_) | Event::Paste(_) | Event::Cut
+                )
+            })
+        }) {
+            ui.data_mut(|d| d.insert_temp(key, pending));
+            ui.ctx().request_repaint();
+            return None;
         }
-    }
-}
-
-impl WrappedLayout {
-    pub fn during<R>(self, ui: &mut Ui, id: Id, draw: impl FnOnce(&mut Ui) -> R) -> R {
-        let key = id.with("wrapped_input_validation");
-        ui.data_mut(|d| d.insert_temp(key, self));
-        let result = draw(ui);
-        ui.data_mut(|d| d.remove::<Self>(key));
-        result
-    }
-
-    fn job(self, ui: &Ui, text: &str) -> LayoutJob {
-        let font = self
-            .font
-            .unwrap_or_else(|| crate::typography::TextStyle::new(17.).font_id(ui));
-        let sides = f32::from(!self.leading) + f32::from(!self.trailing);
-        // egui TextEdit has a 24-point minimum wrap width.
-        let width = (ui.available_width() - self.margin * sides).max(24.);
-        LayoutJob::simple(text.to_owned(), font, Color32::WHITE, width)
-    }
+        pending
+    } else {
+        pending.filter(|p| {
+            p.base
+                .as_ref()
+                .is_none_or(|(s, r)| s == text && *r == range)
+        })?
+    };
+    pending.base.get_or_insert_with(|| (text.into(), range));
+    let mut display = text.to_owned();
+    let start = display.delete_selected(&range);
+    let mut end = start;
+    display.insert_text_at(&mut end, &pending.text, usize::MAX);
+    let mut shadow = TextEditState::default();
+    shadow
+        .cursor
+        .set_char_range(Some(CCursorRange::two(start, end)));
+    TextEdit::store_state(ui.ctx(), id, shadow);
+    ui.data_mut(|d| d.insert_temp(key, pending));
+    Some(Preview {
+        text: display,
+        state,
+    })
 }
 
 fn mutates(event: &Event) -> bool {
@@ -66,116 +149,282 @@ fn mutates(event: &Event) -> bool {
     }
 }
 
-/// Temporarily filter only this editor's events. The caller restores the
-/// original stream immediately after TextEdit so other widgets see it intact.
+// Egui applies the previous frame's horizontal scroll or alignment offset
+// before handling a pointer press. TextEditState keeps this value private.
+pub(crate) fn remember_offset(ui: &Ui, id: Id, x: f32) {
+    ui.data_mut(|d| d.insert_temp(id.with("editor-offset"), x));
+}
+
+fn editing_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::Enter | Key::ArrowLeft | Key::ArrowRight,
+            pressed: true,
+            ..
+        }
+    )
+}
+
+/// Temporarily filter only this editor's events. Restore everything except
+/// handled Enter presses immediately after TextEdit.
 pub(crate) fn filter(
     ui: &Ui,
     id: Id,
     text: &str,
-    read_only: bool,
-    limit: Option<usize>,
-    accept: Option<fn(&str) -> bool>,
-) -> Option<Vec<Event>> {
+    rules: Rules<'_>,
+    layout: impl Fn(&str) -> Arc<Galley>,
+) -> Option<Batch> {
     if !ui.input(|i| {
-        i.events.iter().any(|event| {
-            if read_only {
-                mutates(event)
-            } else {
-                matches!(
-                    event,
-                    Event::Text(_)
-                        | Event::Paste(_)
-                        | Event::Ime(ImeEvent::Preedit(_) | ImeEvent::Commit(_))
-                )
-            }
-        })
+        !i.events.is_empty()
+            && (rules.pending || i.events.iter().any(|e| mutates(e) || editing_key(e)))
     }) {
         return None;
     }
-    let mut events = ui.input(|i| i.events.clone());
-    let mut filtered = false;
-    if read_only {
-        events.retain_mut(|event| {
-            if !mutates(event) {
+    let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let mut focused = ui.memory(|m| m.has_focus(id));
+    // TextEdit updates focus and selection *before* dispatching keyboard
+    // events. Use the same hit result and native cursor logic for this batch.
+    if let Some(response) = ui.ctx().read_response(id)
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let x = ui.data(|d| {
+            d.get_temp::<f32>(id.with("editor-offset"))
+                .unwrap_or_default()
+        });
+        let origin = (response.rect - rules.margin).min + egui::vec2(x, 0.);
+        let galley = layout(text);
+        let hit = galley.cursor_from_pos(pos - origin);
+        let interacted = state.cursor.pointer_interaction(
+            ui,
+            &response,
+            hit,
+            &galley,
+            ui.ctx().is_being_dragged(id),
+        );
+        focused |= response.clicked() || interacted;
+    }
+    if !focused {
+        return None;
+    }
+    let events = ui.input(|i| i.events.clone());
+    let ime = rules.pending
+        || events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Preedit(_) | ImeEvent::Disabled)
+            )
+        });
+    let mut submit = false;
+    let mut filtered = Vec::with_capacity(events.len());
+    // The shadow selection over a phonetic mark is for rendering only.
+    // Never let clipboard commands, arrows or deletes act on it.
+    if !rules.pending {
+        let mut cursor = selection(&state, text);
+        let mut proposal = text.to_owned();
+        let mut history = events.iter().any(|e| history_action(e).is_some()).then(|| {
+            let mut history = state.undoer();
+            history.feed_state(ui.input(|i| i.time), &(cursor, proposal.clone()));
+            history
+        });
+        let mut keep = |event: &mut Event, filtered: &mut Vec<Event>| {
+            if rules.read_only {
+                if matches!(event, Event::Cut) {
+                    *event = Event::Copy;
+                }
+                if mutates(event)
+                    || matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Enter,
+                            ..
+                        }
+                    )
+                {
+                    return false;
+                }
+            }
+            // Only the commit replaces the original selection. Preedit is
+            // rendered on a temporary buffer without changing undo history.
+            match event {
+                Event::Ime(ImeEvent::Commit(s)) if !matches!(s.as_str(), "" | "\n" | "\r") => {
+                    *event = Event::Paste(std::mem::take(s));
+                }
+                Event::Ime(_) => return false,
+                // As in egui's native IME mode, candidate selection and
+                // correction keystrokes belong to the IME, not the buffer.
+                Event::Key {
+                    key:
+                        Key::Enter
+                        | Key::Backspace
+                        | Key::Delete
+                        | Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::ArrowUp
+                        | Key::ArrowDown,
+                    ..
+                }
+                | Event::Key { repeat: true, .. }
+                    if ime =>
+                {
+                    return false;
+                }
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    repeat,
+                    ..
+                } => {
+                    if (rules.enter_inserts && modifiers.is_none())
+                        || (!rules.single && *modifiers == Modifiers::SHIFT)
+                    {
+                        *event = Event::Paste("\n".into());
+                    } else {
+                        submit |= modifiers.is_none() && !*repeat;
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+            let previous = cursor;
+            let accept = |next: &str, range| {
+                rules
+                    .edit
+                    .is_none_or(|f| f(&proposal, previous, next, range))
+            };
+            if let (Some(redo), Some(history)) = (history_action(event), history.as_mut()) {
+                // A rejected undo must stay available to the next shortcut.
+                let mut copy = history.clone();
+                let current = (cursor, proposal.clone());
+                let target = if redo {
+                    copy.redo(&current)
+                } else {
+                    copy.undo(&current)
+                };
+                let Some((range, next)) = target else {
+                    return true;
+                };
+                if !accept(next, *range) {
+                    return false;
+                }
+                cursor = *range;
+                proposal.clone_from(next);
+                *history = copy;
                 return true;
             }
-            filtered = true;
-            if matches!(event, Event::Cut) {
-                *event = Event::Copy;
-                true
-            } else {
-                false
-            }
-        });
-    } else {
-        let limit = limit.unwrap_or(usize::MAX);
-        let state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        let len = text.chars().count();
-        let mut cursor = state
-            .cursor
-            .char_range()
-            .unwrap_or(CCursorRange::one(CCursor::new(len)));
-        cursor.primary.index = cursor.primary.index.min(len);
-        cursor.secondary.index = cursor.secondary.index.min(len);
-        // A new pointer press may collapse the old selection before TextEdit
-        // reads the keyboard batch. Don't reserve space for a stale selection.
-        if ui.input(|i| i.pointer.any_pressed() && !i.modifiers.shift) {
-            cursor = CCursorRange::one(cursor.primary);
-        }
-        // Multiple edits may arrive together. Only accepted replacements
-        // advance the proposed cursor used for the next event.
-        let mut proposal = text.to_owned();
-        events.retain_mut(|event| {
-            let inserted = match event {
-                Event::Text(s) if s == "\n" || s == "\r" => return true,
-                Event::Text(s) | Event::Paste(s) if !s.is_empty() => s,
-                Event::Ime(ImeEvent::Preedit(s) | ImeEvent::Commit(s))
-                    if s == "\n" || s == "\r" =>
-                {
-                    return true;
+            let (next, range) = match event {
+                Event::Text(s) if matches!(s.as_str(), "\n" | "\r") => return true,
+                Event::Text(s) | Event::Paste(s) if !s.is_empty() => {
+                    if let Some(transform) = rules.transform {
+                        *s = transform(s);
+                        if s.is_empty() {
+                            return false;
+                        }
+                    }
+                    if rules.single && s.contains(['\r', '\n']) {
+                        *s = s.replace(['\r', '\n'], " ");
+                    }
+                    if rules.accept.is_some_and(|accept| !accept(s)) {
+                        return false;
+                    }
+                    let mut next = proposal.clone();
+                    let mut end = next.delete_selected(&cursor);
+                    if let Some(limit) = rules.limit
+                        && next
+                            .encode_utf16()
+                            .count()
+                            .saturating_add(s.encode_utf16().count())
+                            > limit
+                    {
+                        return false;
+                    }
+                    if rules.char_limit < usize::MAX {
+                        let available = rules.char_limit.saturating_sub(next.chars().count());
+                        grapheme::truncate(s, available);
+                        if s.is_empty() {
+                            return false;
+                        }
+                    }
+                    next.insert_text_at(&mut end, s, rules.char_limit);
+                    // A transform can produce a newline from a typed key.
+                    // TextEdit discards direct Text("\n"), but accepts paste.
+                    if matches!(s.as_str(), "\n" | "\r") {
+                        *event = Event::Paste(std::mem::take(s));
+                    }
+                    (next, CCursorRange::one(end))
                 }
-                Event::Ime(ImeEvent::Preedit(s) | ImeEvent::Commit(s)) => s,
-                Event::Cut => {
-                    cursor = CCursorRange::one(proposal.delete_selected(&cursor));
-                    return true;
+                Event::Cut if !cursor.is_empty() => {
+                    let mut next = proposal.clone();
+                    let range = CCursorRange::one(next.delete_selected(&cursor));
+                    (next, range)
                 }
                 Event::Key { pressed: true, .. } => {
-                    advance(ui, id, &mut proposal, &mut cursor, event);
-                    return true;
+                    let galley = layout(&proposal);
+                    let steps = grapheme::arrow_steps(&proposal, cursor, event);
+                    for _ in 1..steps {
+                        cursor.on_event(ui.ctx().os(), event, &galley, id);
+                        filtered.push(event.clone());
+                    }
+                    if cursor.on_event(ui.ctx().os(), event, &galley, id) || !mutates(event) {
+                        return true;
+                    }
+                    let mut next = proposal.clone();
+                    let mut range = cursor;
+                    advance(ui, &galley, &mut next, &mut range, event);
+                    if next == proposal {
+                        return false;
+                    }
+                    (next, range)
                 }
                 _ => return true,
             };
-            let remaining = proposal.encode_utf16().count()
-                - cursor.slice_str(&proposal).encode_utf16().count();
-            if accept.is_some_and(|check| !check(inserted))
-                || remaining > limit
-                || inserted.encode_utf16().nth(limit - remaining).is_some()
-            {
-                filtered = true;
-                if matches!(event, Event::Ime(ImeEvent::Commit(_))) {
-                    // Finish composing without collapsing the selected range.
-                    *event = Event::Ime(ImeEvent::Disabled);
-                    return true;
-                }
+            if !accept(&next, range) {
                 return false;
             }
-            let start = proposal.delete_selected(&cursor);
-            let mut end = start;
-            proposal.insert_text_at(&mut end, inserted, usize::MAX);
-            cursor = if matches!(event, Event::Ime(ImeEvent::Preedit(_))) {
-                CCursorRange::two(start, end)
-            } else {
-                CCursorRange::one(end)
-            };
+            proposal = next;
+            cursor = range;
             true
+        };
+        for mut event in events {
+            if keep(&mut event, &mut filtered) {
+                filtered.push(event);
+            }
+        }
+    }
+    let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
+    if !rules.read_only {
+        original.retain(|event| {
+            !matches!(event,
+                Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
+                if ime || modifiers.is_none() || (!rules.single && *modifiers == Modifiers::SHIFT)
+            )
         });
     }
-    filtered.then(|| ui.input_mut(|i| std::mem::replace(&mut i.events, events)))
+    Some(Batch { original, submit })
+}
+
+fn history_action(event: &Event) -> Option<bool> {
+    let Event::Key {
+        key,
+        modifiers,
+        pressed: true,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    match key {
+        Key::Y if modifiers.matches_logically(Modifiers::COMMAND) => Some(true),
+        Key::Z if modifiers.matches_logically(Modifiers::SHIFT | Modifiers::COMMAND) => Some(true),
+        Key::Z if modifiers.matches_logically(Modifiers::COMMAND) => Some(false),
+        _ => None,
+    }
 }
 
 // Track selection changes and erasures that precede an insertion in the same
 // input batch. TextEdit remains responsible for making the actual edits.
-fn advance(ui: &Ui, id: Id, text: &mut String, cursor: &mut CCursorRange, event: &Event) {
+fn advance(ui: &Ui, galley: &Galley, text: &mut String, cursor: &mut CCursorRange, event: &Event) {
     let Event::Key { key, modifiers, .. } = event else {
         return;
     };
@@ -183,34 +432,26 @@ fn advance(ui: &Ui, id: Id, text: &mut String, cursor: &mut CCursorRange, event:
     {
         return;
     }
-    let job = if let Some(layout) =
-        ui.data(|d| d.get_temp::<WrappedLayout>(id.with("wrapped_input_validation")))
-    {
-        layout.job(ui, text)
-    } else {
-        let font = FontSelection::default().resolve(ui.style());
-        LayoutJob::simple_singleline(text.clone(), font, Color32::WHITE)
-    };
-    let galley = ui.fonts(|f| f.layout_job(job));
-    if cursor.on_event(ui.ctx().os(), event, &galley, id) {
-        return;
-    }
     let by_word = modifiers.alt || modifiers.ctrl;
-    let next = match key {
-        Key::Backspace if modifiers.mac_cmd => text.delete_paragraph_before_cursor(&galley, cursor),
-        Key::Delete if modifiers.mac_cmd => text.delete_paragraph_after_cursor(&galley, cursor),
+    let mut text = Buffer(text);
+    let mut next = match key {
+        Key::Backspace if modifiers.mac_cmd => text.delete_paragraph_before_cursor(galley, cursor),
+        Key::Delete if modifiers.mac_cmd => text.delete_paragraph_after_cursor(galley, cursor),
         Key::Backspace | Key::Delete if !cursor.is_empty() => text.delete_selected(cursor),
         Key::Backspace if by_word => text.delete_previous_word(cursor.primary),
         Key::Delete if by_word => text.delete_next_word(cursor.primary),
         Key::Backspace => text.delete_previous_char(cursor.primary),
         Key::Delete => text.delete_next_char(cursor.primary),
         Key::H if modifiers.ctrl => text.delete_previous_char(cursor.primary),
-        Key::K if modifiers.ctrl => text.delete_paragraph_after_cursor(&galley, cursor),
-        Key::U if modifiers.ctrl => text.delete_paragraph_before_cursor(&galley, cursor),
+        Key::K if modifiers.ctrl => text.delete_paragraph_after_cursor(galley, cursor),
+        Key::U if modifiers.ctrl => text.delete_paragraph_before_cursor(galley, cursor),
         Key::W if modifiers.ctrl && !cursor.is_empty() => text.delete_selected(cursor),
         Key::W if modifiers.ctrl => text.delete_previous_word(cursor.primary),
         _ => return,
     };
+    if *key == Key::Delete {
+        next.prefer_next_row = true;
+    }
     *cursor = CCursorRange::one(next);
 }
 

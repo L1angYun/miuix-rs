@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from example/shared PullToRefreshPage.kt (Apache-2.0).
 
-use super::{Examples, GLASS, OPTIONS, group};
-use egui::{FontId, Margin, RichText, TextureId, Ui, UiBuilder, vec2};
+use super::{Examples, OPTIONS, group};
+use egui::{FontId, Margin, RichText, Ui, UiBuilder, vec2};
 use miuix::{
     Colors, GlassTopAppBar, IconButton, Preference, PullToRefresh, SliderPreference,
     SpinnerPreference, Symbol, TopAppBar, VerticalScrollBar, typography::TextStyles,
@@ -66,7 +66,7 @@ impl RefreshDemo {
         let viewport = ui.available_rect_before_wrap();
         let wide = viewport.width() >= 840.
             || (viewport.width() >= 600. && viewport.height() < 1.2 * viewport.width());
-        let mut bar = GlassTopAppBar::new(TITLE).expandable(!wide);
+        let bar = GlassTopAppBar::new(TITLE).expandable(!wide);
         // Both styles have the same title and inset. The compact classic
         // variant omits the 4-point bottom margin.
         let top = if show_top {
@@ -130,13 +130,7 @@ impl RefreshDemo {
                 ui.new_child(UiBuilder::new().id_salt("refresh-bar").max_rect(viewport));
             let offset = output.scroll.state.offset.y;
             if glass {
-                if blur {
-                    bar = bar
-                        .backdrop_texture(GLASS)
-                        .progressive_texture(TextureId::User(u64::MAX - 3))
-                        .progressive_blur(true)
-                        .foreground_filter(crate::gpu::bar_filter);
-                }
+                let bar = crate::routes::header::glass_material(bar, blur);
                 bar.scroll_offset(offset).show(
                     &mut header,
                     |nav| back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked(),

@@ -176,6 +176,70 @@ fn wide_dialog_reflows_while_open_and_permission_actions_dismiss_both_hosts() {
 }
 
 #[test]
+fn wide_columns_use_themed_labels_and_center_the_shorter_column_after_reflow() {
+    use miuix::typography::{FontWeight, TextStyle};
+    let ctx = Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let medium = FontWeight::Medium.family();
+    let faces = fonts.families[&egui::FontFamily::Proportional].clone();
+    fonts.families.insert(medium.clone(), faces);
+    ctx.set_fonts(fonts);
+
+    // Reuse the same widget ids as the summary grows past the buttons and
+    // shrinks again. A stale inset would shift the actions on the last pass.
+    for tall in [false, true, false] {
+        let summary = if tall {
+            TextStyle::new(42.).line_height(1.5)
+        } else {
+            TextStyle::new(16.)
+        };
+        TextStyles {
+            title4: TextStyle::new(22.),
+            body1: summary,
+            ..TextStyles::default()
+        }
+        .apply(&ctx);
+        let mut out = FullOutput::default();
+        for _ in 0..2 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(510., 700.))),
+                ..Default::default()
+            };
+            out = ctx.run(raw, |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, wide_columns);
+            });
+        }
+        let label = |text: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    (t.galley.text() == text).then(|| {
+                        (
+                            t.galley.rect.translate(t.pos.to_vec2()),
+                            t.galley.job.sections[0].format.font_id.clone(),
+                        )
+                    })
+                })
+                .unwrap_or_else(|| panic!("missing {text}"))
+        };
+        let (title, font) = label("Wide Dialog");
+        let (message, body) = label(WIDE_MESSAGE);
+        assert_eq!(font.family, medium);
+        assert_eq!(font.size, 22.);
+        assert_eq!(body.size, summary.font_size);
+        let labels = title.union(message);
+        let actions = label("Allow Once").0.union(label("Deny").0);
+        assert_eq!(labels.height() > actions.height(), tall);
+        assert!((labels.center().y - actions.center().y).abs() <= 1.);
+    }
+}
+
+#[test]
 fn nested_glass_keeps_the_edited_text_until_the_outer_dialog_finishes() {
     let mut scene = Scene::new();
     scene.click("GlassDialog", 0);

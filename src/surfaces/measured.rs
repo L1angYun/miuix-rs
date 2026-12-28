@@ -29,17 +29,58 @@ impl Preference<'_> {
         rtl: bool,
     ) -> R {
         let scale = ui.pixels_per_point();
-        let dp = |value: f32| (value * scale).round() / scale;
+        let platform = crate::typography::uses_platform_metrics(ui);
+        let dp = |value: f32| {
+            if platform {
+                (value * scale).round() / scale
+            } else {
+                value
+            }
+        };
+        let place = |slot, header| {
+            if platform {
+                offset(slot, header, scale)
+            } else {
+                (header - slot) * 0.5
+            }
+        };
         let top = dp(self.margin.top as f32);
         let bottom = dp(self.margin.bottom as f32);
         let minimum = if self.above_track { 0. } else { dp(56.) };
         let gap = dp(8.);
-        let title_style = TextStyle::new(17.).medium();
-        let summary_style = TextStyle::new(14.);
-        let one_line = title_style.line_height_for(ui)
-            + self
-                .summary
-                .map_or(0., |_| summary_style.line_height_for(ui));
+        // BasicComponent overrides only the sizes and the title's weight.
+        // Both labels inherit main's remaining attributes, including leading.
+        let styles = crate::typography::TextStyles::of(ui);
+        let label = |font_size| TextStyle {
+            font_size,
+            ..styles.main
+        };
+        // Scale the compact 24pt heading and 20pt summary with the text.
+        // An explicit line height overrides either host's default metrics.
+        let line = |mut style: TextStyle, size: f32, height: f32| {
+            if !platform && style.line_height_em.is_none() {
+                if style.font_size == size {
+                    return (style, height);
+                }
+                style = style.line_height(height / size);
+            }
+            (style, style.line_height_for(ui))
+        };
+        let (title_style, title_line) = line(label(styles.headline1.font_size).medium(), 17., 24.);
+        let (summary_style, summary_line) = line(label(styles.body2.font_size), 14., 20.);
+        let one_line = title_line + self.summary.map_or(0., |_| summary_line);
+        // Controls can extend into the symmetric vertical inset, as on
+        // the original 56/76pt rows, without changing the text baseline.
+        let allowance = if platform {
+            0.
+        } else {
+            2. * top.min(bottom).min(if self.bottom.is_some() {
+                gap
+            } else {
+                f32::INFINITY
+            })
+        };
+        let slot_height = one_line + allowance;
         let width = ui.available_width().max(0.);
         let left = dp(self.margin.left as f32).min(width * 0.45);
         let right = dp(self.margin.right as f32).min(width * 0.45);
@@ -62,12 +103,12 @@ impl Preference<'_> {
         let prev = ui.data(|d| d.get_temp::<Slots>(slot_id)).unwrap_or(Slots {
             header: one_line,
             inset: dp((row_height(one_line) - one_line) * 0.5),
-            start: one_line,
-            end: one_line,
+            start: slot_height,
+            end: slot_height,
         });
         let slot_rect = |mut bounds: Rect, h: f32| {
-            bounds.min.y += prev.inset + offset(h, prev.header, scale);
-            bounds.max.y = bounds.min.y + one_line;
+            bounds.min.y += prev.inset + place(h, prev.header);
+            bounds.max.y = bounds.min.y + slot_height;
             bounds
         };
         let viewport = ui.clip_rect();
@@ -79,14 +120,15 @@ impl Preference<'_> {
         let mut text = area;
         let mut start_height = 0.;
         let layout = |ltr: bool| {
+            let align = if platform { Align::Min } else { Align::Center };
             if ltr {
-                Layout::left_to_right(Align::Min)
+                Layout::left_to_right(align)
             } else {
-                Layout::right_to_left(Align::Min)
+                Layout::right_to_left(align)
             }
         };
-        // Align::Center counts the whole available vertical span as a
-        // widget's minimum height. Align each measured slot as a unit.
+        // In platform mode measure the intrinsic height of each slot.
+        // Compact mode centers controls within the fixed one-line span.
         if let Some(start) = start {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -107,7 +149,12 @@ impl Preference<'_> {
                 start_height = dp(child.min_size().y);
             }
         }
-        let hard_cap = (((text.width() - gap).max(0.) * scale).round() * 0.6).floor() / scale;
+        let remaining = (text.width() - gap).max(0.);
+        let hard_cap = if platform {
+            ((remaining * scale).round() * 0.6).floor() / scale
+        } else {
+            remaining * 0.6
+        };
         let mut end = text;
         if rtl {
             end.max.x = end.min.x + hard_cap;
@@ -136,19 +183,47 @@ impl Preference<'_> {
             }
             end_height = dp(child.min_size().y);
         }
-        let measure = |style: TextStyle, label: &str, ink: Color32| {
-            let mut job = style.layout_job(ui, label, ink, text.width().max(1.));
+        let measure = |style: TextStyle, label: &str, ink: Color32, line_height: f32| {
+            // A leading action can consume the entire row. Don't expand the
+            // height one glyph per line for a label with no visible width.
+            let width = if text.width() > 0. {
+                text.width()
+            } else {
+                f32::INFINITY
+            };
+            let measured = platform || style.line_height_em.is_some();
+            let mut job = if measured {
+                style.layout_job(ui, label, ink, width)
+            } else {
+                let mut job = egui::text::LayoutJob::simple(
+                    label.to_owned(),
+                    style.control_font_id(ui),
+                    ink,
+                    width,
+                );
+                job.sections[0].format.extra_letter_spacing = -0.16;
+                job
+            };
             if rtl {
                 job.halign = Align::Max;
             }
-            ui.painter().layout_job(job)
+            let g = ui.painter().layout_job(job);
+            let (height, shift) = if measured {
+                (g.size().y, style.galley_offset(ui, &g))
+            } else {
+                let h = line_height * g.rows.len().max(1) as f32;
+                (h, vec2(0., (h - g.size().y) * 0.5))
+            };
+            (g, height, shift)
         };
-        let title = measure(title_style, self.title, colors.0);
-        let summary = self.summary.map(|s| measure(summary_style, s, colors.1));
-        let center_height = dp(title.size().y + summary.as_ref().map_or(0., |g| g.size().y));
+        let (title, next, shift) = measure(title_style, self.title, colors.0, title_line);
+        let summary = self
+            .summary
+            .map(|s| measure(summary_style, s, colors.1, summary_line));
+        let center_height = dp(next + summary.as_ref().map_or(0., |(_, height, _)| *height));
         // Each placeable is centered by integer division inside the row.
         // Column's outer Arrangement.Center then rounds any extra room.
-        let header = center_height.max(start_height).max(end_height);
+        let header = center_height.max(start_height.max(end_height) - allowance);
         let mut height = top + header + bottom;
         if let Some(action) = self.bottom.take() {
             // The bottom action participates in Column's centering, too.
@@ -164,13 +239,14 @@ impl Preference<'_> {
             height += gap + dp(child.min_size().y);
         }
         let extra = (minimum - height).max(0.);
-        let inset = (extra * scale * 0.5 + 0.001).round() / scale;
+        let inset = if platform {
+            (extra * scale * 0.5 + 0.001).round() / scale
+        } else {
+            extra * 0.5
+        };
         let moved = |before: f32, after: f32| {
             after > 0.
-                && (inset + offset(after, header, scale)
-                    - prev.inset
-                    - offset(before, prev.header, scale))
-                .abs()
+                && (inset + place(after, header) - prev.inset - place(before, prev.header)).abs()
                     * scale
                     >= 0.5
         };
@@ -194,21 +270,16 @@ impl Preference<'_> {
         });
         text.min.y += inset;
         text.max.y = text.min.y + header;
-        if ui.is_rect_visible(text) {
+        if text.is_positive() && ui.is_rect_visible(text) {
             let painter = ui.painter().with_clip_rect(text);
             let mut origin = egui::pos2(
                 if rtl { text.right() } else { text.left() },
-                text.top() + offset(center_height, header, scale),
+                text.top() + place(center_height, header),
             );
-            let next = title.size().y;
-            painter.galley(
-                origin + title_style.galley_offset(ui, &title),
-                title,
-                colors.0,
-            );
-            if let Some(g) = summary {
+            painter.galley(origin + shift, title, colors.0);
+            if let Some((g, _, shift)) = summary {
                 origin.y += next;
-                painter.galley(origin + summary_style.galley_offset(ui, &g), g, colors.1);
+                painter.galley(origin + shift, g, colors.1);
             }
         }
         ui.set_min_size(vec2(width, height.max(minimum)));

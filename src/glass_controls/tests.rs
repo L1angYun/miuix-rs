@@ -80,15 +80,17 @@ fn fallback_handles_empty_and_overflowing_tabs() {
         let labels = ["Open", "Shared", "Recently edited", "Collections"];
         let r = ui.add(GlassTabRow::new(&mut selected, &labels).neutral(true));
         assert_eq!(r.rect.height(), 35.);
-        assert_eq!(selected, 3);
+        assert!(!r.changed());
+        assert_eq!(selected, 4);
         let r = ui.add(
             GlassTabRow::new(&mut selected, &labels)
                 .scrollable(true)
                 .width(180.),
         );
         assert_eq!(r.rect.size(), vec2(180., 40.));
+        assert!(!r.changed());
         ui.add_enabled(false, GlassTabRow::new(&mut selected, &["A", "B"]));
-        assert_eq!(selected, 3);
+        assert_eq!(selected, 4);
     });
     let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
     assert!(!jobs.iter().any(|job| matches!(&job.primitive,

@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-only
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, kotlinx.coroutines.InternalCoroutinesApi::class)
+@file:Suppress("DEPRECATION", "DEPRECATION_ERROR")
+
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventType as Event
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.Density
+import java.io.File
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.MainCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.internal.MainDispatcherFactory
+import kotlinx.coroutines.withTimeoutOrNull
+import ui.AppTheme
+
+// FlushCoroutineDispatcher uses its parent for delay(), but forwards
+// invokeOnTimeout() to kotlinx.coroutines' default Delay. Use the same
+// clock for withTimeoutOrNull in ScrollBar.kt via this probe JVM's SPI.
+class ProbeMainFactory : MainDispatcherFactory {
+    override val loadPriority: Int = Int.MAX_VALUE
+    override fun createDispatcher(allFactories: List<MainDispatcherFactory>): MainCoroutineDispatcher = ProbeMain
+}
+
+private object ProbeMain : MainCoroutineDispatcher(), Delay {
+    lateinit var clock: ReferenceClock
+    override val immediate: MainCoroutineDispatcher get() = this
+    override fun isDispatchNeeded(context: CoroutineContext) = false
+    override fun dispatch(context: CoroutineContext, block: Runnable) = clock.dispatch(context, block)
+    override fun scheduleResumeAfterDelay(timeMillis: Long, continuation: CancellableContinuation<Unit>) =
+        clock.scheduleResumeAfterDelay(timeMillis, continuation)
+    override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext) =
+        clock.invokeOnTimeout(timeMillis, block, context)
+}
+private fun newClock() = ReferenceClock().also { ProbeMain.clock = it }
+
+private class Probe(
+    val out: File, val width: Int, val height: Int, val scale: Float,
+    val theme: String, val mode: String, val action: String,
+) {
+    val prefix = if (action == "click") "$theme-$mode" else "$theme-$mode-$action"
+    val trace = StringBuilder()
+    val clock = newClock()
+    val dark = theme == "dark"
+    val initial = AppState(
+        colorMode = if (dark) 2 else 1,
+        useFloatingNavigationBar = mode != "docked",
+        floatingNavigationBarStyle = if (mode == "glass") 1 else 0,
+    )
+    val scene = ImageComposeScene(width = width, height = height, density = Density(scale), coroutineContext = clock) {
+        val style = remember { referenceStyles() }
+        AppTheme(colorMode = initial.colorMode, isDark = dark, textStyles = style) {
+            App(appState = initial, onUpdateAppState = {})
+        }
+    }
+    var frame = 0
+    var pointer = Offset.Zero
+    val labels = listOf("Home", "Icon", "Color", "TextStyle", "Settings")
+    val targets = mutableMapOf<String, Offset>()
+
+    fun inspect(stage: String) {
+        val choices = linkedMapOf<String, Boolean>()
+        var position: Float? = null
+        fun visit(n: SemanticsNode, parent: Pair<Rect,Boolean>? = null) {
+            val c = n.config
+            val text = c.getOrNull(SemanticsProperties.Text)?.joinToString(" ") { it.text }
+            val desc = c.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(" ")
+            val selected = c.getOrNull(SemanticsProperties.Selected)
+            val label = text ?: desc ?: ""
+            val b = n.boundsInRoot
+            // The root pager occupies the full viewport. Nested scrolling
+            // tab strips have their own axes and must not replace its offset.
+            if (position == null && b.width == width.toFloat() && b.height == height.toFloat()) {
+                position = c.getOrNull(SemanticsProperties.HorizontalScrollAxisRange)?.value?.invoke()
+            }
+            val item = if (selected != null && b.top > height - 110 * scale) b to selected else parent
+            if (!b.isEmpty && (label.isNotBlank() || selected != null)) {
+                // The docked and original bars expose selected state on the
+                // parent and the accessible name on its child. Use the whole
+                // clickable item, not the text baseline or a mobile estimate.
+                if (label in labels && item != null) {
+                    if (stage == "idle") targets[label] = item.first.center
+                    choices[label] = item.second
+                }
+                trace.appendLine("node\t$frame\t$selected\t$b\t" + label.replace('\n', ' ').take(90))
+            }
+            n.children.forEach { visit(it, item) }
+        }
+        scene.semanticsOwners.forEach { visit(it.unmergedRootSemanticsNode) }
+        val selected = choices.filterValues { it }.keys.singleOrNull()
+        trace.appendLine("selected\t$frame\t$stage\t$selected")
+        trace.appendLine("position\t$frame\t$stage\t" + checkNotNull(position))
+        if (stage == "idle") {
+            require(targets.keys.containsAll(labels)) { "Missing bottom items: $targets" }
+            targets.forEach { (name, point) -> trace.appendLine("target\t$name\t$point") }
+        }
+        if (stage == "idle" || stage == "restored" || stage == "held") check(selected == "Home")
+        if (stage == "settled" && action in listOf("click", "hold")) check(selected == "Icon")
+        if (stage == "settled" && action == "drag") {
+            check(selected == if (mode == "glass") "Color" else "Home")
+        }
+    }
+
+    fun event(type: Event, pos: Offset = pointer, scroll: Offset = Offset.Zero) {
+        pointer = pos
+        // Offset.toString rounds to one decimal place. Keep exact Float coordinates.
+        trace.appendLine(listOf("event", frame, clock.millis, type, pos.x, pos.y, scroll.x, scroll.y).joinToString("\t"))
+        scene.sendPointerEvent(
+            eventType = type, position = pos, scrollDelta = scroll, timeMillis = clock.millis,
+            type = PointerType.Mouse,
+            button = if (type == Event.Press || type == Event.Release) PointerButton.Primary else null,
+        )
+    }
+
+    fun render(stage: String? = null, events: Probe.() -> Unit = {}) {
+        val ns = nanos(frame)
+        clock.advance(ns / 1_000_000L)
+        events()
+        scene.render(ns).use { image ->
+            if (stage != null) {
+                image.encodeToData()!!.use { out.resolve("$prefix-$stage.png").writeBytes(it.bytes) }
+                trace.appendLine("capture\t$frame\t$ns\t$stage")
+                inspect(stage)
+                println("$prefix $stage frame=$frame ns=$ns")
+            }
+        }
+        frame++
+    }
+    fun until(n: Int, stage: String) {
+        while (frame < n) render()
+        check(frame == n)
+        render(stage)
+    }
+    fun target(i: Int): Offset = targets.getValue(labels[i])
+
+    fun run() {
+        try {
+            until(3, "idle")
+            val icon = target(1)
+            val home = target(0)
+            when (action) {
+                "click", "hold" -> {
+                    render { event(Event.Move, icon); event(Event.Press) }
+                    until(9, "press")
+                    if (action == "hold") until(46, "held")
+                    val release = frame
+                    render("release") { event(Event.Move); event(Event.Release) }
+                    render { event(Event.Exit) }
+                    until(release + 5, "early")
+                    until(release + 12, "middle")
+                    until(release + 60, "settled")
+                    render { event(Event.Move, home); event(Event.Press) }
+                    render { event(Event.Move); event(Event.Release) }
+                    render { event(Event.Exit) }
+                    until(release + 122, "restored")
+                }
+                "drag" -> {
+                    render { event(Event.Move, home); event(Event.Press) }
+                    until(9, "press")
+                    val end = target(2)
+                    for (i in 1..12) render(when (i) {6 -> "drag1"; 12 -> "drag2"; else -> null}) {
+                        event(Event.Move, home + (end - home) * (i / 12f))
+                    }
+                    render("release") { event(Event.Release) }
+                    render { event(Event.Exit) }
+                    until(27, "early")
+                    until(34, "middle")
+                    until(82, "settled")
+                }
+                "scroll" -> {
+                    val at = Offset(width * .6f, height * .5f)
+                    render("wheel") { event(Event.Move, at); event(Event.Scroll, at, Offset(0f, 3f)) }
+                    until(9, "early")
+                    until(16, "middle")
+                    until(64, "settled")
+                    render { event(Event.Scroll, at, Offset(0f, -3f)) }
+                    until(125, "restored")
+                }
+                else -> error("unknown action")
+            }
+        } finally {
+            out.resolve("$prefix.tsv").writeText(trace.toString())
+            scene.close()
+        }
+    }
+}
+
+// Isolated control, never part of the reference application. Verify that
+// pointer-input timeouts observe the same synthetic clock as render calls.
+private fun checkTimer(folder: File) {
+    val clock = newClock()
+    var timeout = 0L
+    var firedAt = -1L
+    var expiredAt = -1L
+    val scene = ImageComposeScene(width = 100, height = 100, density = Density(1f), coroutineContext = clock) {
+        timeout = LocalViewConfiguration.current.longPressTimeoutMillis
+        LaunchedEffect(Unit) {
+            withTimeoutOrNull(500L) { awaitCancellation() }
+            expiredAt = clock.millis
+        }
+        Box(Modifier.fillMaxSize().pointerInput(Unit) {
+            detectTapGestures(onLongPress = { firedAt = clock.millis })
+        })
+    }
+    fun tick(time: Long) {
+        clock.advance(time)
+        scene.render(time * 1_000_000L).close()
+    }
+    try {
+        tick(0)
+        check(timeout > 0)
+        val start = 100L
+        clock.advance(start)
+        scene.sendPointerEvent(Event.Press, Offset(50f,50f), timeMillis = start, button = PointerButton.Primary)
+        tick(start)
+        tick(499)
+        check(expiredAt == -1L)
+        tick(500)
+        tick(start + timeout - 1)
+        check(firedAt == -1L)
+        tick(start + timeout)
+        tick(start + timeout + 1)
+        val report = "press=$start timeout=$timeout fired=$firedAt withTimeoutAt=$expiredAt"
+        println(report)
+        folder.resolve("timer.txt").writeText(report + "\n")
+        check(firedAt in (start + timeout)..(start + timeout + 1))
+        check(expiredAt == 500L)
+        scene.sendPointerEvent(Event.Release, Offset(50f,50f), timeMillis = clock.millis, button = PointerButton.Primary)
+    } finally {
+        scene.close()
+    }
+}
+private fun choices(value: String, vararg all: String) = if (value == "all") all.toList() else listOf(value)
+fun main(args: Array<String>) {
+    val folder = File(args[0]).apply { mkdirs() }
+    checkTimer(folder)
+    if (args[6] == "timer") return
+    for (theme in choices(args[4], "light", "dark")) {
+        for (mode in choices(args[5], "glass", "original", "docked")) {
+            for (action in choices(args[6], "click", "hold", "drag", "scroll")) {
+                Probe(folder, args[1].toInt(), args[2].toInt(), args[3].toFloat(), theme, mode, action).run()
+            }
+        }
+    }
+}

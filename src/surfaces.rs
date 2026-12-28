@@ -5,9 +5,8 @@
 //! Miuix buttons, grouped settings, segmented tabs, and modal dialogs.
 
 use egui::{
-    Align, Align2, Color32, CursorIcon, EventFilter, FontId, Frame, InnerResponse, Key, Layout,
-    Margin, Modifiers, Rect, Response, Sense, Shape, Stroke, Ui, UiBuilder, Widget, WidgetInfo,
-    WidgetType,
+    Align, Align2, Color32, CursorIcon, EventFilter, FontId, InnerResponse, Key, Layout, Margin,
+    Modifiers, Rect, Response, Sense, Shape, Stroke, Ui, UiBuilder, Widget, WidgetInfo, WidgetType,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
@@ -131,6 +130,8 @@ pub struct Button<'a> {
     primary: bool,
     width: Option<f32>,
     min_height: f32,
+    single_line: bool,
+    text_style: Option<TextStyle>,
 }
 
 impl<'a> Button<'a> {
@@ -140,6 +141,8 @@ impl<'a> Button<'a> {
             primary: false,
             width: None,
             min_height: 40.,
+            single_line: false,
+            text_style: None,
         }
     }
 
@@ -155,6 +158,12 @@ impl<'a> Button<'a> {
         self
     }
 
+    /// Limit the label to one line. By default it wraps inside the button padding.
+    pub fn single_line(mut self, enabled: bool) -> Self {
+        self.single_line = enabled;
+        self
+    }
+
     /// Requests a fixed width in logical points, including the side padding.
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
@@ -162,139 +171,10 @@ impl<'a> Button<'a> {
     }
 }
 
-impl Widget for Button<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let p = Palette::of(ui);
-        let (bg, fg) = match (crate::nav::paint_enabled(ui), self.primary) {
-            (false, true) => (p.disabled_primary, p.disabled_on_primary_button),
-            (false, false) => (
-                p.disabled_secondary_variant,
-                p.disabled_on_secondary_variant,
-            ),
-            (true, true) => (p.primary, p.on_primary),
-            (true, false) => (p.secondary_variant, p.on_secondary_variant),
-        };
-        let galley = ui.painter().layout_no_wrap(
-            self.label.to_owned(),
-            TextStyle::new(17.).control_font_id(ui),
-            fg,
-        );
-        let natural_width = (galley.size().x + 32.0).max(58.0);
-        let width = width_or(self.width, natural_width).min(ui.available_width().max(1.0));
-        let desktop = crate::typography::uses_platform_metrics(ui);
-        let scale = ui.pixels_per_point();
-        let px = |value: f32| (value * scale).round() / scale;
-        let height = if desktop {
-            px(self.min_height).max(TextStyle::new(17.).line_height_for(ui) + 2. * px(13.))
-        } else {
-            self.min_height.max(46.5)
-        };
-        let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-        response.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
-        });
-        if ui.is_rect_visible(rect) {
-            fill_squircle(ui.painter(), rect, 16.0, bg);
-            paint_feedback(ui, &response, rect, 16.0);
-            focus_ring(ui, &response, rect, 16.0);
-            if desktop {
-                if measured_label(
-                    ui,
-                    rect.shrink2(vec2(4., 0.)),
-                    self.label,
-                    TextStyle::new(17.),
-                    fg,
-                ) {
-                    response = response.on_hover_text(self.label);
-                }
-            } else if galley.size().x <= width - 8.0 {
-                let pos = rect.center() - galley.size() * 0.5;
-                ui.painter().galley(pos, galley, fg);
-            } else if line(
-                ui,
-                rect.shrink2(vec2(4.0, 0.0)),
-                self.label,
-                TextStyle::new(17.).control_font_id(ui),
-                fg,
-                Align2::CENTER_CENTER,
-            ) {
-                response = response.on_hover_text(self.label);
-            }
-        }
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    }
-}
+mod button;
 
-/// Full-width surface for grouping rows. Its default inner padding and row spacing are zero.
-#[derive(Clone, Copy, Default)]
-pub struct Card {
-    padding: i8,
-    feedback: PressFeedbackType,
-    indication: bool,
-    held: bool,
-}
-
-impl Card {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn padding(mut self, padding: i8) -> Self {
-        self.padding = padding.max(0);
-        self
-    }
-
-    /// Sink or tilt the card on press. A non-None effect enables clicks on
-    /// the returned response without intercepting interactive children.
-    pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
-        self.feedback = feedback;
-        self
-    }
-
-    /// Enable the clickable card's hover and press tint. Off by default.
-    pub fn show_indication(mut self, show: bool) -> Self {
-        self.indication = show;
-        self
-    }
-
-    /// Keep the press effect active after a long press until dismissed.
-    pub fn hold_down(mut self, held: bool) -> Self {
-        self.held = held;
-        self
-    }
-
-    pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
-        // A basic card supplies content color to its children. Preserve the
-        // inherited text color for applications using the legacy palette.
-        let (background, foreground) = match Colors::installed(ui) {
-            Some(c) => (c.surface_container, Some(c.on_surface_container)),
-            None => (Palette::of(ui).surface, None),
-        };
-        let body = |ui: &mut Ui| {
-            if let Some(color) = foreground {
-                ui.visuals_mut().override_text_color = Some(color);
-            }
-            ui.set_min_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            content(ui)
-        };
-        if self.feedback != PressFeedbackType::None || self.indication {
-            return Surface::new()
-                .color(background)
-                .corner_radius(16.)
-                .padding(egui::Vec2::splat(f32::from(self.padding)))
-                .clickable(self.indication)
-                .press_feedback(self.feedback)
-                .hold_down(self.held)
-                .show(ui, body);
-        }
-        let bg = ui.painter().add(Shape::Noop);
-        let result = Frame::NONE.inner_margin(self.padding).show(ui, body);
-        ui.painter()
-            .set(bg, squircle_shape(result.response.rect, 16.0, background));
-        result
-    }
-}
+mod card;
+pub use card::Card;
 
 /// A horizontal 0.75-point divider. Use `ui.add(Divider)` between rows.
 #[derive(Clone, Copy, Default)]
@@ -329,17 +209,17 @@ impl<'a> SmallTitle<'a> {
 
 impl Widget for SmallTitle<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        use crate::typography::TextStyles;
         let p = Palette::of(ui);
         let inset = self.1.min(ui.available_width() * 0.25);
-        if crate::typography::uses_platform_metrics(ui) {
-            let density = ui.pixels_per_point();
-            let px = |value: f32| (value * density).round() / density;
-            let inset = px(inset);
+        let style = TextStyles::of(ui).subtitle;
+        if crate::typography::uses_platform_metrics(ui) || style != TextStyles::default().subtitle {
+            let inset = crate::typography::platform_dp(ui, inset);
+            let top = crate::typography::platform_dp(ui, 8.);
             let available = ui.available_width();
             let max_width = (available - 2. * inset).max(1.);
-            let style = TextStyle::new(14.).bold();
             let g = style.layout_galley(ui, self.0, p.on_background_variant, max_width);
-            let height = g.size().y.max(style.line_height_for(ui)) + 2. * px(8.);
+            let height = g.size().y.max(style.line_height_for(ui)) + 2. * top;
             let (rect, response) = ui.allocate_exact_size(vec2(available, height), Sense::hover());
             if ui.is_rect_visible(rect) {
                 let left = if ui.layout().prefer_right_to_left() {
@@ -347,7 +227,7 @@ impl Widget for SmallTitle<'_> {
                 } else {
                     rect.left() + inset
                 };
-                let pos = egui::pos2(left, rect.top() + px(8.)) + style.galley_offset(ui, &g);
+                let pos = egui::pos2(left, rect.top() + top) + style.galley_offset(ui, &g);
                 ui.painter()
                     .with_clip_rect(rect)
                     .galley(pos, g, p.on_background_variant);
@@ -378,6 +258,8 @@ impl Widget for SmallTitle<'_> {
 }
 
 mod badge;
+#[cfg(test)]
+mod component_tests;
 mod measured;
 pub use badge::Badge;
 pub(crate) use badge::BadgeStyle;
@@ -431,7 +313,7 @@ impl<'a> Preference<'a> {
     /// A slider is the bottom action of this component. Its own frame
     /// applies the final bottom inset after the track.
     pub(crate) fn above_track(mut self) -> Self {
-        self.margin.bottom = 8;
+        self.margin.bottom = if self.bottom.is_some() { 0 } else { 8 };
         self.above_track = true;
         self
     }
@@ -467,7 +349,7 @@ impl<'a> Preference<'a> {
         self
     }
 
-    /// The content closure lays out trailing widgets from right to left.
+    /// Trailing widgets are packed inward from the logical end of the row.
     pub fn show<R>(self, ui: &mut Ui, trailing: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         let mut row = self;
         let start = row.start.take();
@@ -507,104 +389,14 @@ impl<'a> Preference<'a> {
             }
         };
         let bg = ui.painter().add(Shape::Noop);
-        let mut truncated = false;
-        let rtl = ui.layout().prefer_right_to_left();
+        let rtl = crate::controls::reading_rtl(ui);
         let builder = UiBuilder::new()
             .sense(sense)
             .layout(Layout::top_down(Align::Min));
         let mut result = ui.scope_builder(builder, |ui| {
-            if crate::typography::uses_platform_metrics(ui) {
-                return self.measured_slots(ui, start, trailing, (title_color, summary_color), rtl);
-            }
-            let top = self.margin.top as f32;
-            let bottom_pad = self.margin.bottom as f32;
-            let header = if self.summary.is_some() { 44.0 } else { 24.0 };
-            let height = top + header + bottom_pad;
-            let minimum = if self.above_track { 0. } else { 56. };
-            let width = ui.available_width().max(0.);
-            ui.set_min_size(vec2(width, height.max(minimum)));
-            let mut full = ui.min_rect();
-            full.min.x += (self.margin.left as f32).min(width * 0.45);
-            full.max.x -= (self.margin.right as f32).min(width * 0.45);
-            // Keep room for controls higher than the nominal text line.
-            let mut row = full;
-            let center = if self.bottom.is_some() {
-                full.top() + top + header * 0.5
-            } else {
-                full.center().y + (top - bottom_pad) * 0.5
-            };
-            let half = (center - full.top()).min(full.bottom() - center);
-            row.min.y = center - half;
-            row.max.y = center + half;
-            if let Some(start) = start {
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt("preference.start")
-                        .max_rect(row)
-                        .layout(Layout::left_to_right(Align::Center))
-                        .ui_stack_info(crate::menus::direction_info(rtl)),
-                );
-                child.shrink_clip_rect(row);
-                start(&mut child);
-                let used = child.min_size().x.min(row.width());
-                if used > 0. {
-                    row.min.x = (row.left() + used + 8.).min(row.right());
-                }
-            }
-            // Leave at least 40% of the inner width to the title, plus an 8-point gap.
-            let mut end = row;
-            end.min.x = row.right() - (row.width() - 8.0).max(0.0) * 0.6;
-            let mut child = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(end)
-                    .layout(Layout::right_to_left(Align::Center))
-                    // Packing controls from the right does not change the reading direction.
-                    .ui_stack_info(crate::menus::direction_info(rtl)),
-            );
-            child.shrink_clip_rect(end);
-            let inner = trailing(&mut child);
-            let mut text = row;
-            if child.min_rect().width() > 0.0 {
-                text.max.x = child.min_rect().left().max(end.left()) - 8.0;
-            }
-            if let Some(summary) = self.summary {
-                let mut subtitle = text;
-                subtitle.min.y = row.center().y + 2.0;
-                subtitle.max.y = subtitle.min.y + 20.0;
-                text.max.y = subtitle.top();
-                text.min.y = text.max.y - 24.0;
-                truncated |= line(
-                    ui,
-                    subtitle,
-                    summary,
-                    TextStyle::new(14.).control_font_id(ui),
-                    summary_color,
-                    Align2::LEFT_CENTER,
-                );
-            }
-            truncated |= line(
-                ui,
-                text,
-                self.title,
-                TextStyle::new(17.).medium().font_id(ui),
-                title_color,
-                Align2::LEFT_CENTER,
-            );
-            if let Some(bottom) = self.bottom.take() {
-                let mut area = full;
-                area.min.y = full.top() + top + header + 8.;
-                area.max.y = ui.max_rect().bottom().max(area.min.y);
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt("preference.bottom")
-                        .max_rect(area)
-                        .layout(Layout::top_down(Align::Min)),
-                );
-                bottom(&mut child);
-                ui.set_min_height((height + 8. + child.min_size().y).max(minimum));
-            }
-            inner
+            self.measured_slots(ui, start, trailing, (title_color, summary_color), rtl)
         });
+        crate::controls::cancel_press(ui, &mut result.response);
         let response = &result.response;
         if self.clickable || self.held {
             let tint = feedback_with_hold(ui, response, self.held);
@@ -619,14 +411,6 @@ impl<'a> Preference<'a> {
             });
             focus_ring(ui, response, response.rect.shrink(4.0), 12.0);
             result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
-        }
-        if truncated {
-            result.response = result.response.on_hover_ui(|ui| {
-                ui.label(self.title);
-                if let Some(summary) = self.summary {
-                    ui.label(summary);
-                }
-            });
         }
         result
     }

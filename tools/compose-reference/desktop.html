@@ -9,7 +9,7 @@
 body{margin:0;background:var(--canvas);color:var(--ink);font:15px/1.6 MiSans,system-ui,"Microsoft YaHei",sans-serif}
 body.dark{color-scheme:dark;--ink:#fafafa;--sub:#b4bbc4;--canvas:#0b0c0d;--panel:#1c1d20;--tap:#2d3035;--active:#204d9d}
 main{max-width:1140px;margin:auto;padding:32px clamp(14px,4vw,52px) 64px}
-header,nav,fieldset,.toolbar,.scores{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,nav,fieldset,.toolbar,.scores,#stages,#gestures{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 header,.toolbar{justify-content:space-between}
 h1{margin:0;letter-spacing:-.04em;font-size:clamp(25px,4vw,34px);font-weight:650}
 p{margin:6px 0;color:var(--sub);font-size:14px}
@@ -20,6 +20,15 @@ button:focus-visible,select:focus-visible{outline:3px solid #5596ff;outline-offs
 button:disabled{opacity:.42;cursor:default}
 button:not(:disabled):hover{filter:brightness(.94)}
 nav{margin:22px 0 12px;border-bottom:1px solid var(--tap);padding-bottom:16px}
+#route{min-width:0;max-width:100%;flex:1 1 16em;font-weight:550}
+#routeInfo{font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#gestures{margin-top:18px;gap:22px}
+#gestures a{color:var(--sub);text-decoration:none;padding:4px 0}
+#gestures a[aria-current]{color:var(--ink);font-weight:650;box-shadow:inset 0 -2px #4185ed}
+#stages{margin:0 0 6px;gap:6px}
+#stages button{font-size:14px;padding:6px 12px;min-height:38px}
+#selection{margin:8px 0 18px;font-variant-numeric:tabular-nums}
+#selection[data-error=true]{color:#e04d47;font-weight:600}
 fieldset{margin:0;border:0;padding:0;min-width:0}
 .scores{margin:10px 0 16px;gap:8px 22px;font-variant-numeric:tabular-nums;color:var(--sub);font-size:14px}
 b{font-size:18px;font-weight:600;color:var(--ink);margin-inline-start:6px}
@@ -37,11 +46,26 @@ details{margin-top:22px}summary{cursor:pointer}code{font:13px ui-monospace,monos
 </style>
 <main>
 <header>
-<h1>Miuix 桌面实测</h1>
+<h1 id="heading">Miuix 桌面实测</h1>
 <fieldset aria-label="主题"><button id="light">浅色</button><button id="dark">深色</button></fieldset>
 </header>
 <p id="revs"></p>
+<div id="gestures" role="navigation" aria-label="手势类型" hidden>
+<a id="g-click" href="click.html">点按</a>
+<a id="g-hold" href="hold.html">长按</a>
+<a id="g-drag" href="drag.html">横拖</a>
+<a id="g-scroll" href="scroll.html">滚动</a>
+</div>
 <nav id="cases" aria-label="选择页面和底栏"></nav>
+<nav id="routes" aria-label="二级页面" hidden>
+<select id="route" aria-label="选择二级页面"></select>
+<fieldset aria-label="切换二级页面"><button id="prev">上一页</button><button id="next">下一页</button></fieldset>
+<p id="routeInfo" aria-live="polite"></p>
+</nav>
+<div id="motion" hidden>
+<div id="stages" role="group" aria-label="采样时刻"></div>
+<p id="selection" aria-live="polite"></p>
+</div>
 <div class="toolbar">
 <fieldset aria-label="查看方式"><button id="pair">并排</button><button id="wipe">滑动对比</button><button id="diff">差异 ×4</button></fieldset>
 <fieldset id="bounds" aria-label="画面范围"><button id="full">全页</button><button id="bar">只看底栏</button></fieldset>
@@ -54,26 +78,58 @@ details{margin-top:22px}summary{cursor:pointer}code{font:13px ui-monospace,monos
 </div>
 <p id="note"></p>
 <details><summary>测量方法</summary>
-<p>每个页面单独冷启动。两端使用同一窗口尺寸、主题、初始页和本机 MiSans 字体，在第 <span id="frame"></span> 帧采集，从第 0 帧起按 60 Hz 推进。原始 PNG 内嵌在此文件中。整页统计保留全部像素和真实项目名称、版本及许可证。</p>
-<p>平均误差为每个 RGB 通道绝对差的平均值，范围 0 到 255。偏差大于 16 的比例按任一通道超过 16 的像素计。只看底栏时包含矩形四角。差异图将逐通道绝对差放大四倍，数值统计始终使用原图。</p>
-<p>本页对照 Compose Desktop 和 Rust 离屏渲染。手机截图、动态手势和系统输入法需另行验证。</p>
+<p><span id="method">每个页面独立启动。两端使用同一窗口尺寸、主题、初始页和本机 MiSans 字体。</span>当前显示第 <span id="frame"></span> 帧采集，从第 0 帧起按 60 Hz 推进。原始 PNG 内嵌在此文件中。整页统计保留全部像素和真实项目名称、版本及许可证。</p>
+<p>平均误差为每个 RGB 通道绝对差的平均值，范围 0 到 255。偏差大于 16 的比例按任一通道超过 16 的像素计。<span id="cropNote">只看底栏时包含矩形四角。</span>差异图将逐通道绝对差放大四倍，数值统计始终使用原图。</p>
+<p>本页对照 Compose Desktop 和 Rust 离屏渲染。手机系统界面、真实触摸设备和输入法候选窗口需另行验证。</p>
 </details>
 </main>
 <script>
 const payload=__DATA__;
 const $=id=>document.getElementById(id);
-let mode="light",key="-glass",view="pair",bar=false,generation=0,active;
+let {mode,key}=payload.items[0];
+let view="pair",bar=false,generation=0,active;
 const set=(id,on)=>$(id).setAttribute("aria-pressed",String(on));
 function button(id,fn){$(id).onclick=()=>{fn();refresh()}}
-$("frame").textContent=payload.frame+"（"+(payload.frame*1000/60).toFixed(2)+" ms）";
-$("bounds").hidden=payload.items.every(e=>!e.bounds);
-for(const entry of payload.items.filter(e=>e.mode==="light")){
-  if(payload.wide&&(entry.key==="-docked"||entry.key==="-original"))continue;
-  const el=document.createElement("button");
-  el.id="case"+entry.key;
-  el.textContent=payload.wide&&entry.key==="-glass"?"首页":entry.label;
-  $("cases").append(el);
-  button(el.id,()=>{key=entry.key});
+const gesture=payload.gesture;
+const routes=payload.routes===true;
+let stage;
+if(gesture){
+  document.title="Miuix · "+payload.actionLabel;
+  $("heading").textContent="底栏回放 · "+payload.actionLabel;
+  $("gestures").hidden=false;
+  $("g-"+gesture).setAttribute("aria-current","page");
+  $("motion").hidden=false;
+  $("method").textContent="同一组 Kotlin 指针事件按帧输入 Rust，两端都从首页开始，每帧推进 1/60 秒。在关键帧保存原始画面，并分别读取实际选中页面和横向位移。";
+  const samples=payload.items.filter(e=>e.mode==="light"&&e.key===key);
+  stage=samples[0].stage;
+  for(const sample of samples){
+    const el=document.createElement("button");
+    el.id="stage-"+sample.stage;
+    el.textContent=sample.stageLabel+" · "+sample.frame;
+    $("stages").append(el);
+    button(el.id,()=>{stage=sample.stage});
+  }
+}
+$("bounds").hidden=$("cropNote").hidden=routes||payload.items.every(e=>!e.bounds);
+const pages=payload.items.filter(e=>e.mode==="light"&&(!gesture||e.stage===stage));
+if(routes){
+  $("heading").textContent="Miuix 二级页面对照";
+  $("method").textContent="两端以相同主题和窗口尺寸直接打开所选二级页面，使用本机 MiSans 字体，比较整幅原图。";
+  $("cases").hidden=true;
+  $("routes").hidden=false;
+  for(const entry of pages)$("route").add(new Option(entry.label,entry.key));
+  $("route").onchange=()=>{key=$("route").value;refresh()};
+  button("prev",()=>{key=pages[$("route").selectedIndex-1].key});
+  button("next",()=>{key=pages[$("route").selectedIndex+1].key});
+}else{
+  for(const entry of pages){
+    if(payload.wide&&(entry.key==="-docked"||entry.key==="-original"))continue;
+    const el=document.createElement("button");
+    el.id="case"+entry.key;
+    el.textContent=payload.wide&&entry.key==="-glass"?"首页":entry.label;
+    $("cases").append(el);
+    button(el.id,()=>{key=entry.key});
+  }
 }
 for(const id of ["light","dark"])button(id,()=>{mode=id});
 for(const id of ["pair","wipe","diff"])button(id,()=>{view=id});
@@ -82,7 +138,24 @@ button("full",()=>{bar=false});
 const load=async src=>{const i=new Image();i.src=src;await i.decode();return i};
 async function refresh(){
   const serial=++generation;
-  const item=payload.items.find(e=>e.key===key&&e.mode===mode);
+  const item=payload.items.find(e=>e.key===key&&e.mode===mode&&(!gesture||e.stage===stage));
+  const frame=gesture?item.frame:payload.frame;
+  if(routes){
+    $("route").value=key;
+    const index=$("route").selectedIndex;
+    $("prev").disabled=index===0;
+    $("next").disabled=index===pages.length-1;
+    $("routeInfo").textContent=(index+1)+" / "+pages.length+"　·　"+mode+key+".png";
+    document.title="Miuix · "+item.label+" · "+$(mode).textContent;
+  }
+  $("frame").textContent=frame+"（"+(frame*1000/60).toFixed(2)+" ms）";
+  if(gesture){
+    for(const child of $("stages").children)set(child.id,child.id==="stage-"+stage);
+    const dx=item.expectedPixels==null?"":"　·　横向位移　Kotlin "+item.expectedPixels+" px ／ Rust "+item.pixels+" px";
+    const same=item.match&&(!dx||item.deltaPixels===0);
+    $("selection").textContent="选中页　Kotlin "+item.expected+" ／ Rust "+item.page+dx;
+    $("selection").setAttribute("data-error",String(!same));
+  }
   document.body.classList.toggle("dark",mode==="dark");
   $("bar").disabled=!item.bounds;
   if(!item.bounds)bar=false;
@@ -98,7 +171,7 @@ async function refresh(){
     (item.nav==null?"":"<span>底栏平均误差<b>"+item.nav.toFixed(3)+"</b></span>")+
     "<span>整页偏差大于 16<b>"+item.percent.toFixed(2)+"%</b></span>";
   $("revs").textContent="上游 "+payload.upstream.slice(0,8)+"　·　Rust 程序 SHA-256 "+payload.rust.slice(0,12)+
-    "　·　"+item.size.join(" × ")+" px　·　"+payload.density+"×　·　"+(payload.frame*1000/60).toFixed(2)+" ms";
+    "　·　"+item.size.join(" × ")+" px　·　"+payload.density+"×　·　"+(frame*1000/60).toFixed(2)+" ms";
   const [x,y,right,bottom]=bar?item.bounds:[0,0,...item.size];
   $("note").textContent=(bar?"原图区域　x "+x+"–"+(right-1)+"，y "+y+"–"+(bottom-1):
     "原图按比例显示，误差使用实际像素计算。")+

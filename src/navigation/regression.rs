@@ -360,6 +360,33 @@ fn repeating_a_key_after_focus_moves_cannot_activate_the_next_tab() {
 }
 
 #[test]
+fn independent_activation_keys_and_a_removed_tab_follow_their_press_owner() {
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut run = |events| {
+        let mut clicked = false;
+        frame(&ctx, events, |ui| {
+            let response =
+                ui.add(NavigationBar::new(&mut selected, &["Home", "More"]).icons(&["H", "M"]));
+            ui.memory_mut(|m| m.request_focus(response.id.with(1usize)));
+            clicked = response.clicked();
+        });
+        (selected, clicked)
+    };
+    run(vec![]);
+    assert_eq!(run(vec![key(Key::Space, true)]), (0, false));
+    frame(&ctx, vec![], |_| {});
+    run(vec![]);
+    assert_eq!(run(vec![key(Key::Space, false)]), (0, false));
+    assert_eq!(
+        run(vec![key(Key::Enter, true), key(Key::Space, true)]),
+        (0, false)
+    );
+    assert_eq!(run(vec![key(Key::Enter, false)]), (1, true));
+    assert_eq!(run(vec![key(Key::Space, false)]), (1, true));
+}
+
+#[test]
 fn expanded_toggle_does_not_select_a_destination() {
     let ctx = Context::default();
     let mut selected = 1;
@@ -471,6 +498,223 @@ fn a_cancelled_press_cannot_click_on_return_or_on_a_late_pointer_release() {
     }
     check::<false>(211.);
     check::<true>(217.);
+}
+
+fn tab_scene<const FLOAT: bool>(ctx: &Context) -> impl FnMut(Vec<Event>) -> (usize, bool, bool) {
+    let mut selected = 0;
+    move |events| {
+        let mut result = (false, false);
+        frame(ctx, events, |ui| {
+            let response = ui.add(
+                Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                    .icons(&["H", "M"]),
+            );
+            result = (response.clicked(), response.changed());
+        });
+        (selected, result.0, result.1)
+    }
+}
+
+#[test]
+fn queued_events_must_keep_the_press_inside_the_same_destination() {
+    fn check<const FLOAT: bool>(x: f32) {
+        let ctx = Context::default();
+        let mut run = tab_scene::<FLOAT>(&ctx);
+        run(vec![]);
+        let down = button(x, 25., true);
+        let up = button(x, 25., false);
+        let outside = Event::PointerMoved(pos2(x - 2., 25.));
+        let inside = Event::PointerMoved(pos2(x, 25.));
+        // egui hit-tests at the final position. Neither a down in the
+        // neighboring cell nor an excursion between repaints is a tap.
+        assert_eq!(
+            run(vec![button(x - 2., 25., true), up.clone()]),
+            (0, false, false)
+        );
+        for cancel in [outside, Event::PointerGone] {
+            run(vec![down.clone()]);
+            assert_eq!(
+                run(vec![cancel, inside.clone(), up.clone()]),
+                (0, false, false)
+            );
+        }
+        assert_eq!(
+            run(vec![inside, down.clone(), up.clone(), Event::PointerGone]),
+            (1, true, true)
+        );
+        // A reselect is still a click, with no new selection to animate.
+        assert_eq!(run(vec![down, up]), (1, true, false));
+    }
+    check::<false>(211.);
+    check::<true>(217.);
+}
+
+#[test]
+fn disposed_destinations_cannot_complete_an_old_press() {
+    fn check<const FLOAT: bool>() {
+        let ctx = Context::default();
+        let mut run = tab_scene::<FLOAT>(&ctx);
+        run(vec![]);
+        run(vec![button(240., 25., true)]);
+        frame(&ctx, vec![], |_| {});
+        run(vec![]);
+        assert_eq!(run(vec![button(240., 25., false)]), (0, false, false));
+        run(vec![button(240., 25., true)]);
+        assert_eq!(run(vec![button(240., 25., false)]), (1, true, true));
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
+fn only_the_contact_that_pressed_the_tab_can_cancel_it() {
+    use egui::TouchPhase::{Cancel, End, Start};
+    let touch = |id, phase| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos: pos2(240., 25.),
+        force: None,
+    };
+    for (cancelled, remaining, expected) in [(1, 2, (0, false, false)), (2, 1, (1, true, true))] {
+        let ctx = Context::default();
+        let mut run = tab_scene::<false>(&ctx);
+        run(vec![]);
+        run(vec![touch(1, Start), button(240., 25., true)]);
+        run(vec![touch(2, Start), touch(cancelled, Cancel)]);
+        assert_eq!(
+            run(vec![
+                touch(remaining, End),
+                button(240., 25., false),
+                Event::PointerGone
+            ]),
+            expected
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Echo {
+    TouchOnly,
+    TouchFirst,
+    PointerFirst,
+}
+
+fn touch_events(id: u64, phase: egui::TouchPhase, pos: egui::Pos2, echo: Echo) -> Vec<Event> {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    let touch = Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    if matches!(echo, Echo::TouchOnly) {
+        return vec![touch];
+    }
+    let mut events = match phase {
+        Start => vec![Event::PointerMoved(pos), button(pos.x, pos.y, true)],
+        Move => vec![Event::PointerMoved(pos)],
+        End | Cancel => vec![button(pos.x, pos.y, false), Event::PointerGone],
+    };
+    if matches!(echo, Echo::PointerFirst) {
+        events.push(touch);
+    } else {
+        events.insert(0, touch);
+    }
+    events
+}
+
+#[test]
+fn raw_and_echoed_touch_press_the_original_tab_and_commit_once() {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    fn check<const FLOAT: bool>(echo: Echo) {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut run = |events| {
+            let tint = Cell::new(0);
+            let mut result = (false, false, 0);
+            frame(&ctx, events, |ui| {
+                let base = Color32::from_white_alpha(200);
+                let response = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                        .colors(base, base)
+                        .icon_painter(|_, i, _, color, _| {
+                            if i == 1 {
+                                tint.set(color.a());
+                            }
+                        }),
+                );
+                let clicks = ui.output(|o| {
+                    o.events
+                        .iter()
+                        .filter(|event| matches!(event, egui::output::OutputEvent::Clicked(_)))
+                        .count()
+                });
+                result = (response.clicked(), response.changed(), clicks);
+            });
+            (selected, tint.get(), result)
+        };
+        let home = pos2(180., 25.);
+        let more = pos2(240., 25.);
+        let input = |phase, pos| touch_events(1, phase, pos, echo);
+        let idle = (0, 80, (false, false, 0));
+        let pressed = (0, 120, (false, false, 0));
+        assert_eq!(run(vec![]), idle);
+        assert_eq!(run(input(Start, more)), pressed, "{echo:?}");
+        assert_eq!(run(vec![]), pressed);
+        let mut other = touch_events(2, Start, home, Echo::TouchOnly);
+        other.extend(touch_events(2, End, home, Echo::TouchOnly));
+        assert_eq!(run(other), pressed);
+        assert_eq!(run(input(End, more)), (1, 200, (true, true, 1)));
+        assert_eq!(run(vec![]), (1, 200, (false, false, 0)));
+        let mut tap = input(Start, home);
+        tap.extend(input(End, home));
+        assert_eq!(run(tap), (0, 80, (true, true, 1)));
+        for cancel in [input(Cancel, more), input(Move, home)] {
+            assert_eq!(run(input(Start, more)), pressed);
+            let mut end = cancel;
+            end.extend(input(End, more));
+            assert_eq!(run(end), idle);
+        }
+    }
+    for echo in [Echo::TouchOnly, Echo::TouchFirst, Echo::PointerFirst] {
+        check::<false>(echo);
+        check::<true>(echo);
+    }
+}
+
+#[test]
+fn moving_a_parent_uses_screen_motion_and_the_current_cell_bounds() {
+    use egui::TouchPhase::{End, Move, Start};
+    for echo in [Echo::TouchOnly, Echo::TouchFirst, Echo::PointerFirst] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut run = |dy, events| {
+            let mut clicked = false;
+            frame(&ctx, events, |ui| {
+                let rect = ui.max_rect().translate(vec2(0., dy));
+                let mut parent = ui.new_child(UiBuilder::new().max_rect(rect));
+                clicked = parent
+                    .add(NavigationBar::new(&mut selected, &["Home", "More"]).icons(&["H", "M"]))
+                    .clicked();
+            });
+            (selected, clicked)
+        };
+        let input = |phase, y| touch_events(1, phase, pos2(240., y), echo);
+        run(0., vec![]);
+        run(0., input(Start, 25.));
+        // Scrolling the cell away and back cancels a stationary contact.
+        run(80., vec![]);
+        run(0., vec![]);
+        assert_eq!(run(0., input(End, 25.)), (0, false));
+        run(0., input(Start, 25.));
+        // A parent following a drag keeps the local position fixed.
+        run(18., input(Move, 43.));
+        assert_eq!(run(18., input(End, 43.)), (0, false));
+        run(18., input(Start, 43.));
+        assert_eq!(run(19., input(End, 44.)), (1, true));
+    }
 }
 
 #[test]

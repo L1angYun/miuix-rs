@@ -9,13 +9,15 @@ use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
 use egui::{
     Align2, Color32 as C, FontId, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui,
-    UiBuilder, Vec2, emath::RectAlign, pos2, vec2,
+    UiBuilder, Vec2,
+    emath::{GuiRounding, RectAlign},
+    pos2, vec2,
 };
 use miuix::{
-    ArrowPreference, Card, Divider, DropdownEntry, DropdownItem, GlassActionBar, GlassBottomSheet,
-    GlassCard, GlassDialogButton, GlassIconButton, GlassIconDropdownMenu, GlassNavigationBar,
-    GlassNavigationLayout, GlassSearchOverlay, GlassSurface, GlassTabRow, GlassTextField, Palette,
-    Preference, SliderPreference, SmallTitle, SwitchPreference, Symbol, VerticalScrollBar,
+    ArrowPreference, Card, Divider, DropdownEntry, DropdownItem, EdgeStroke, GlassActionBar,
+    GlassIconButton, GlassIconDropdownMenu, GlassNavigationBar, GlassNavigationLayout,
+    GlassSearchOverlay, GlassSurface, GlassTabRow, Palette, SliderPreference, SmallTitle,
+    SwitchPreference, Symbol, VerticalScrollBar,
 };
 
 const GLASS: TextureId = TextureId::User(u64::MAX - 1);
@@ -28,6 +30,7 @@ const TABS: [&[&str]; 4] = [
     &["All", "Apps", "Games", "Media", "Tools", "Updates"],
 ];
 const TAB_HEIGHTS: [f32; 4] = [40., 35., 40., 40.];
+const BAR_HEIGHT: f32 = 54.;
 const NAV: [Symbol; 4] = [
     Symbol::Desktop,
     Symbol::Add,
@@ -91,8 +94,7 @@ pub struct GlassPage {
     dialog_text: String,
     sheet: bool,
     half: bool,
-    sheet_tab: usize,
-    sheet_text: String,
+    sheets: crate::routes::sheets::GlassSheets,
 }
 
 impl Default for GlassPage {
@@ -103,7 +105,7 @@ impl Default for GlassPage {
                 stroke: 2,
             },
             material: 0,
-            radius: 27.,
+            radius: BAR_HEIGHT / 2.,
             extension: miuix::geometry::DEFAULT_EXTENSION,
             tabs: [0; 4],
             placement: 1,
@@ -127,10 +129,25 @@ impl Default for GlassPage {
             dialog_text: String::new(),
             sheet: false,
             half: false,
-            sheet_tab: 0,
-            sheet_text: String::new(),
+            sheets: Default::default(),
         }
     }
+}
+
+// NavigationBarInsets applies the desktop gap independently of the glass
+// body's minimum height. Rounding their sum can move both controls a pixel.
+fn bottom_bar_rect(screen: Rect, density: f32) -> Rect {
+    let height = BAR_HEIGHT.round_to_pixels(density);
+    let gap = 21_f32.round_to_pixels(density);
+    let width = (screen.width() - 48.).clamp(
+        1.,
+        GlassNavigationBar::max_width(NAV.len()) + BAR_HEIGHT + 12.,
+    );
+    let top = screen.bottom().round_to_pixels(density) - gap - height;
+    Rect::from_min_size(
+        pos2(screen.center().x - width / 2., top),
+        vec2(width, height),
+    )
 }
 
 impl GlassPage {
@@ -139,6 +156,7 @@ impl GlassPage {
             .scroll_material_threshold(0.)
             .backdrop_texture(OVERLAY_GLASS)
             .progressive_texture(PROGRESSIVE)
+            .progressive_capture(crate::pages::search_header_capture)
             .foreground_filter(crate::gpu::popup_filter);
         let (opacity, scale, blur) = search.page_transition(ui.ctx());
         let mut page = ui.new_child(
@@ -264,11 +282,10 @@ impl GlassPage {
         let bar = miuix::GlassTopAppBar::new("Glass Component")
             .expandable(screen.width() < 600.)
             .scroll_offset(offset)
-            .is_content_scrolled(scrolled)
-            .backdrop_texture(GLASS)
-            .progressive_texture(PROGRESSIVE)
+            .is_content_scrolled(scrolled);
+        // The demo's switch controls the band independently of the floating buttons.
+        let bar = crate::routes::header::glass_material(bar, true)
             .progressive_blur(self.progressive)
-            .foreground_filter(crate::gpu::bar_filter)
             .surface_alpha(self.finish.alpha)
             .stroke(self.finish.stroke != 0)
             .show_alternate_buttons(self.alternate)
@@ -311,8 +328,7 @@ impl GlassPage {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui, screen: Rect) {
-        let width = (screen.width() - 48.).clamp(1., GlassNavigationBar::max_width(4) + 54. + 12.);
-        let rect = Rect::from_center_size(screen.center_bottom() - vec2(0., 48.), vec2(width, 54.));
+        let rect = bottom_bar_rect(screen, ui.pixels_per_point());
         let nav_id = ui.id().with("bottom-navigation");
         miuix::glass_navigation_transition(
             ui,
@@ -325,7 +341,11 @@ impl GlassPage {
         );
         let actions = Rect::from_center_size(
             rect.center(),
-            vec2(width.min(GlassNavigationBar::max_width(4)), 54.),
+            vec2(
+                rect.width()
+                    .min(GlassNavigationBar::max_width(ACTIONS.len())),
+                rect.height(),
+            ),
         );
         let mut bar = ui.new_child(UiBuilder::new().id_salt("bottom-actions").max_rect(actions));
         // GlassPage.kt leaves the action callbacks empty. Only the ActionBar
@@ -355,8 +375,8 @@ impl GlassPage {
                 .stroke_width([0., 0.5, 0.8, 1.2][self.finish.stroke])
                 .backdrop_texture(GLASS)
                 .icon_painter(|p, i, r, c, _| NAV[i].paint(p, r, c));
-        let (tabs, search) = GlassNavigationLayout::new("bottom", Vec2::splat(54.))
-            .capsule_max_width(GlassNavigationBar::max_width(4))
+        let (tabs, search) = GlassNavigationLayout::new("bottom", Vec2::splat(rect.height()))
+            .capsule_max_width(GlassNavigationBar::max_width(NAV.len()))
             .backdrop_texture(GLASS)
             .foreground_filter(crate::gpu::bar_filter)
             .show_retained_at(
@@ -369,7 +389,7 @@ impl GlassPage {
                         .add(
                             self.finish
                                 .icon(icon, "Search")
-                                .size(54.)
+                                .size(rect.height())
                                 .content_color(p.on_surface)
                                 .shadow(true),
                         )
@@ -428,23 +448,6 @@ impl Finish {
         }
         preference.show(ui);
     }
-}
-
-fn dropdown_anchor(ui: &mut Ui, title: &str, summary: Option<&str>) -> Response {
-    let mut row = Preference::new(title).clickable();
-    if let Some(text) = summary {
-        row = row.summary(text);
-    }
-    row.show(ui, |ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(12., 18.), Sense::hover());
-        Symbol::CallOutMenu.paint_weighted(
-            ui.painter(),
-            Rect::from_center_size(r.center(), vec2(14., 32.)),
-            Palette::of(ui).on_background_variant,
-            250.,
-        );
-    })
-    .response
 }
 
 fn choices(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
@@ -602,11 +605,6 @@ impl GlassPage {
                 &mut self.long,
                 &options,
             );
-            let anchor = dropdown_anchor(
-                ui,
-                "Grouped Dropdown",
-                Some("Multiple option groups with dividers"),
-            );
             let groups = [&LOGS[..], &["Plain", "Threadtime"][..]];
             let items: Vec<Vec<_>> = groups
                 .iter()
@@ -625,11 +623,14 @@ impl GlassPage {
                 .iter()
                 .map(|group| miuix::DropdownEntry::new(group))
                 .collect::<Vec<_>>();
-            if let Some((group, index)) = miuix::GlassDropdownPopup::new(&anchor)
-                .width(244.)
-                .surface(finish.surface().backdrop_texture(OVERLAY_GLASS))
-                .show(&entries)
-            {
+            let grouped =
+                miuix::GlassDropdownPreference::from_entries("Grouped Dropdown", &entries)
+                    .summary("Multiple option groups with dividers")
+                    .collapse_on_selection(false)
+                    .width(244.)
+                    .surface(finish.surface().backdrop_texture(OVERLAY_GLASS))
+                    .show(ui);
+            if let Some((group, index)) = grouped.activated {
                 self.grouped[group] = index;
             }
         });
@@ -721,7 +722,6 @@ impl GlassPage {
 
 impl GlassPage {
     fn overlays(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx();
         crate::examples::dialog::glass_dialogs(
             ui,
             &mut self.dialog,
@@ -729,92 +729,15 @@ impl GlassPage {
             &mut self.dialog_text,
             self.finish.stroke != 0,
         );
-        for (half, open) in [(false, &mut self.sheet), (true, &mut self.half)] {
-            let finish = self.finish;
-            GlassBottomSheet::new(ui.id().with(("glass-sheet", half)))
-                .backdrop_texture(OVERLAY_GLASS)
-                .progressive_texture(PROGRESSIVE)
-                .title(if half {
-                    "Half BottomSheet"
-                } else {
-                    "Glass BottomSheet"
-                })
-                .start_action(|ui| {
-                    if finish.icon(Symbol::Close1, "Close").show(ui).clicked() {
-                        ui.close();
-                    }
-                })
-                .end_action(|ui| {
-                    if finish.icon(Symbol::Ok, "Confirm").show(ui).clicked() {
-                        ui.close();
-                    }
-                })
-                .show(ctx, open, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.;
-                    if half {
-                        half_sheet(ui, &mut self.sheet_text);
-                    } else {
-                        full_sheet(ui, &mut self.sheet_tab);
-                    }
-                });
-        }
-    }
-}
-
-fn half_sheet(ui: &mut Ui, text: &mut String) {
-    ui.add(GlassTextField::new(text).hint("Text field"));
-    GlassCard::new().show(ui, |ui| {
-        for i in 1..=5 {
-            Preference::new(&format!("Setting {i}")).show(ui, |_| {});
-        }
-    });
-    let more = GlassCard::new().clickable(true).show(ui, |ui| {
-        Preference::new("More settings").show(ui, |_| {});
-    });
-    if more.response.clicked() {
-        ui.close();
-    }
-}
-
-fn full_sheet(ui: &mut Ui, tab: &mut usize) {
-    ui.add(
-        GlassTabRow::new(tab, &["Featured", "Shortcuts"])
-            .segmented(true)
-            .backdrop_texture(GLASS),
-    );
-    let featured = *tab == 0;
-    if featured {
-        GlassCard::new().show(ui, |ui| {
-            Preference::new("Drag or scroll")
-                .summary("Drag the handle or scroll the content to try the sheet material.")
-                .show(ui, |_| {});
-        });
-    }
-    let label = if featured { "Sheet item" } else { "Shortcut" };
-    let summary = if featured {
-        "Content stays sharp above the blurred page."
-    } else {
-        "Tap the tabs to switch pages."
-    };
-    for group in 0..4 {
-        GlassCard::new().show(ui, |ui| {
-            for i in 1..=4 {
-                Preference::new(&format!("{label} {}", group * 4 + i))
-                    .summary(summary)
-                    .show(ui, |_| {});
-            }
-        });
-    }
-    if featured
-        && ui
-            .add(
-                GlassDialogButton::new("Done")
-                    .primary()
-                    .width(ui.available_width()),
-            )
-            .clicked()
-    {
-        ui.close();
+        let dark = Palette::of(ui).dark;
+        let stroke = match self.finish.stroke {
+            1 => Some(EdgeStroke::small(dark)),
+            2 => Some(EdgeStroke::middle(dark)),
+            3 => Some(EdgeStroke::big(dark)),
+            _ => None,
+        };
+        self.sheets
+            .show(ui, &mut self.sheet, &mut self.half, stroke);
     }
 }
 
@@ -868,6 +791,60 @@ mod tests {
     }
 
     #[test]
+    fn progressive_header_uses_the_measured_tab_height_and_respects_the_switch() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut page = GlassPage::default();
+        let mut draw = |pinned: bool, enabled, offset| {
+            page.placement = usize::from(!pinned);
+            page.progressive = enabled;
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 840.));
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::ZERO;
+                            page.top_bar(ui, screen, offset);
+                        });
+                },
+            );
+            let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let mut band = None;
+            for (index, job) in jobs.iter().enumerate() {
+                if let Primitive::Callback(marker) = &job.primitive
+                    && let Some(effect) = marker.callback.downcast_ref::<crate::effects::Preview>()
+                    && effect.texture == PROGRESSIVE
+                {
+                    let Primitive::Mesh(mesh) = &jobs[index + 1].primitive else {
+                        panic!("missing progressive band after its marker");
+                    };
+                    assert_eq!(mesh.texture_id, PROGRESSIVE);
+                    assert_eq!(mesh.calc_bounds(), marker.rect);
+                    let c = effect.config;
+                    assert_eq!((c.radius, c.direction, c.end, c.curve), (20., 0, 1., 1.));
+                    assert!(band.replace((marker.rect.height(), c.start)).is_none());
+                }
+            }
+            assert_eq!(jobs.iter().any(|job| {
+                matches!(&job.primitive, Primitive::Mesh(mesh) if mesh.texture_id == PROGRESSIVE)
+            }), band.is_some());
+            band
+        };
+        assert!(draw(false, true, 0.).is_none());
+        let (base, start) = draw(false, true, 240.).unwrap();
+        assert_eq!(start, 0.);
+        let (height, start) = draw(true, true, 240.).unwrap();
+        assert!(height > base);
+        assert!((start - (height - base) / height).abs() < 0.001);
+        assert!(draw(true, false, 240.).is_none());
+    }
+
+    #[test]
     fn sort_reversal_is_independent_and_selection_returns_to_actions() {
         let ctx = Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
@@ -885,7 +862,7 @@ mod tests {
                 ]
             });
             let mut id = egui::Id::NULL;
-            let _ = ctx.run(
+            let output = ctx.run(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
                     events,
@@ -902,7 +879,22 @@ mod tests {
                     });
                 },
             );
-            ctx.read_response(id).map(|response| response.rect)
+            // Each level has its own hit map. Follow the rendered labels so
+            // this also exercises the measured title and summary heights.
+            let labels = output
+                .shapes
+                .into_iter()
+                .filter_map(|item| {
+                    let egui::Shape::Text(text) = item.shape else {
+                        return None;
+                    };
+                    let center = text.pos + text.galley.size() * 0.5;
+                    item.clip_rect
+                        .contains(center)
+                        .then(|| (text.galley.text().to_owned(), center))
+                })
+                .collect::<std::collections::HashMap<_, _>>();
+            (ctx.read_response(id).map(|response| response.rect), labels)
         };
         let tap = |page: &mut GlassPage, pos| {
             render(page, Some((pos, true)), false);
@@ -910,25 +902,71 @@ mod tests {
         };
         render(&mut page, None, true);
         render(&mut page, None, false);
-        let actions = render(&mut page, None, false).unwrap();
-        tap(&mut page, actions.center_top() + vec2(0., 8. + 62. + 31.));
+        let (actions, labels) = render(&mut page, None, false);
+        let actions = actions.unwrap();
+        tap(&mut page, labels["Sort By"]);
         render(&mut page, None, false);
-        let sort = render(&mut page, None, false).unwrap();
-        let option = |index: usize| {
-            sort.center_top() + vec2(0., 8. + 62. + 16. + 44. * (index as f32 + 0.5))
-        };
-        tap(&mut page, option(ORDER.len()));
+        let (inactive, options) = render(&mut page, None, false);
+        assert!(inactive.is_none());
+        tap(&mut page, options["Reverted"]);
         assert!(page.reversed);
         assert_eq!(page.sort, 0);
-        tap(&mut page, option(2));
+        tap(&mut page, options[ORDER[2]]);
         assert_eq!(page.sort, 2);
         assert!(page.reversed);
         assert!(Popup::is_any_open(&ctx));
         render(&mut page, None, false);
-        let returned = render(&mut page, None, false).unwrap();
-        assert_eq!(returned.size(), actions.size());
-        tap(&mut page, returned.center_bottom() - vec2(0., 30.));
+        let (returned, labels) = render(&mut page, None, false);
+        assert_eq!(returned.unwrap(), actions);
+        assert!(!labels.contains_key("Reverted"));
+        tap(&mut page, labels["Settings"]);
         assert!(!Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn grouped_dropdown_displays_both_live_selections() {
+        let ctx = Context::default();
+        let mut page = GlassPage::default();
+        for (selection, value) in [
+            (page.grouped, "Info\nPlain"),
+            ([0, 0], "Verbose\nPlain"),
+            ([0, 1], "Verbose\nThreadtime"),
+        ] {
+            page.grouped = selection;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 840.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| page.preferences(ui));
+                },
+            );
+            assert!(
+                output.shapes.iter().any(|item| {
+                    matches!(&item.shape, egui::Shape::Text(t)
+                    if t.galley.text() == value && t.galley.rows.len() == 2 && !t.galley.elided)
+                }),
+                "missing grouped value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn navigation_height_and_bottom_gap_round_independently() {
+        let screen = Rect::from_min_size(pos2(10., 24.), vec2(420., 840.));
+        for (density, body_px, gap_px) in [
+            (1., 54., 21.),
+            (1.25, 68., 26.),
+            (1.5, 81., 32.),
+            (1.75, 95., 37.),
+            (2., 108., 42.),
+        ] {
+            let rect = bottom_bar_rect(screen, density);
+            assert!((rect.height() * density - body_px).abs() < 0.001);
+            assert!(((screen.bottom() - rect.bottom()) * density - gap_px).abs() < 0.001);
+            assert_eq!(rect.center().x, screen.center().x);
+        }
     }
 
     #[test]

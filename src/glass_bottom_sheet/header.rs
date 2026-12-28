@@ -3,7 +3,9 @@
 // Progressive header treatment from GlassBottomSheet.kt (Apache-2.0).
 
 use super::{Decoration, GlassBottomSheetDefaults};
-use crate::{Palette, glass_effect::GlassShape, material::backdrop, sheets::sheet_background};
+use crate::{
+    Colors, ProgressiveBlur, glass_effect::GlassShape, material::backdrop, sheets::sheet_background,
+};
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Ui, layers::ShapeIdx, pos2};
 
 impl Decoration {
@@ -13,24 +15,31 @@ impl Decoration {
         header: Rect,
         radius: f32,
         offset: f32,
-        slot: ShapeIdx,
+        [marker, texture, slot]: [ShapeIdx; 3],
     ) {
         let duration = if ui.style().animation_time > 0. {
             0.1
         } else {
             0.
         };
-        let t =
-            ui.ctx()
-                .animate_bool_with_time(ui.id().with("sheet-header"), offset > 0.5, duration);
+        let density = ui.pixels_per_point();
+        let t = ui.ctx().animate_bool_with_time(
+            ui.id().with("sheet-header"),
+            offset * density > 0.5,
+            duration,
+        );
         if t <= 0.001 || !header.is_positive() {
             return;
         }
         let mut band = header;
-        band.max.y = (band.bottom() + GlassBottomSheetDefaults::PROGRESSIVE_BLUR_OVERHANG)
-            .min(ui.min_rect().bottom());
+        let overhang =
+            (GlassBottomSheetDefaults::PROGRESSIVE_BLUR_OVERHANG * density).round() / density;
+        band.max.y = (band.bottom() + overhang).min(ui.min_rect().bottom());
+        if !ui.is_rect_visible(band) {
+            return;
+        }
         let path = GlassShape::corners(radius, radius, 0., 0.).contour(band, false);
-        let p = Palette::of(ui);
+        let p = Colors::of(ui);
         let active = self.surface.texture.is_some();
         let color = self
             .surface
@@ -49,12 +58,14 @@ impl Decoration {
             .filter(|_| active)
             .and_then(|id| backdrop(ui.painter(), &path, id, t))
         {
-            layers.push(Shape::mesh(mesh));
-            layers.push(Shape::convex_polygon(
-                path.clone(),
-                color.gamma_multiply(0.2 * t),
-                egui::Stroke::NONE,
-            ));
+            if let Some(capture) = self.capture {
+                ui.painter()
+                    .set(marker, Shape::Callback(capture(ui, mesh.texture_id)));
+            }
+            ui.painter().set(texture, Shape::mesh(mesh));
+            // The inline color follows the blur ramp. The separate scrim
+            // below retains the launcher's six original opacity stops.
+            layers.push(Shape::mesh(tint(&path, band, color, t)));
             fade(
                 &path,
                 band,
@@ -82,6 +93,15 @@ impl Decoration {
         layers.push(Shape::mesh(gradient));
         ui.painter().set(slot, Shape::Vec(layers));
     }
+}
+
+fn tint(path: &[Pos2], band: Rect, color: Color32, alpha: f32) -> Mesh {
+    let stops: [_; 17] = std::array::from_fn(|index| {
+        let t = index as f32 / 16.;
+        let point = band.center_top().lerp(band.center_bottom(), t);
+        (t, ProgressiveBlur::TOP.strength(band, point))
+    });
+    fade(path, band, color, alpha * 0.2, &stops)
 }
 
 /// Sample both the color stops and the symmetric panel silhouette. This
@@ -123,4 +143,29 @@ fn fade(path: &[Pos2], band: Rect, color: Color32, alpha: f32, stops: &[(f32, f3
         }
     }
     mesh
+}
+
+#[cfg(test)]
+#[test]
+fn progressive_tint_uses_the_top_ramp_and_clears_the_bottom_edge() {
+    let band = Rect::from_min_max(pos2(32., 50.), pos2(300., 210.));
+    let path = GlassShape::corners(28., 28., 0., 0.).contour(band, false);
+    for alpha in [0.5, 1.] {
+        let mesh = tint(&path, band, Color32::RED, alpha);
+        for (t, strength) in [
+            (0., 1.),
+            (0.25, 0.84375),
+            (0.5, 0.5),
+            (0.75, 0.15625),
+            (1., 0.),
+        ] {
+            let color = Color32::RED.gamma_multiply(0.2 * alpha * strength);
+            let y = band.top() + band.height() * t;
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .any(|v| v.pos.y == y && v.color == color)
+            );
+        }
+    }
 }

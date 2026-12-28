@@ -27,7 +27,7 @@ use egui::{
 };
 pub use icon::{CascadingDropdownResponse, IconCascadingDropdownMenu, IconDropdownMenu};
 pub use placement::*;
-use rows::{draw_rows, menu_width, rows_height};
+use rows::{draw_rows, popup_size};
 
 /// An option with an optional leading symbol and second line.
 #[derive(Clone, Copy, Debug)]
@@ -168,8 +168,7 @@ impl<'a> Items<'a> {
 /// A Miuix preference row that opens a dropdown. Wrap in `ui.add_enabled` to disable.
 #[must_use = "call show or add the menu to a Ui"]
 pub struct DropdownMenu<'a> {
-    title: &'a str,
-    summary: Option<&'a str>,
+    row: Preference<'a>,
     selected: Option<&'a mut usize>,
     items: Items<'a>,
     show_value: bool,
@@ -179,6 +178,7 @@ pub struct DropdownMenu<'a> {
     dialog_title: Option<&'a str>,
     window: bool,
     root_scaffold: bool,
+    back: f32,
 }
 
 impl<'a> DropdownMenu<'a> {
@@ -202,10 +202,9 @@ impl<'a> DropdownMenu<'a> {
 
     fn build(title: &'a str, selected: Option<&'a mut usize>, items: Items<'a>) -> Self {
         Self {
-            title,
+            row: Preference::new(title).clickable(),
             selected,
             items,
-            summary: None,
             show_value: false,
             collapse: !matches!(items, Items::Groups(entries) if entries.len() > 1),
             height: f32::INFINITY,
@@ -213,11 +212,36 @@ impl<'a> DropdownMenu<'a> {
             dialog_title: None,
             window: false,
             root_scaffold: true,
+            back: 0.,
         }
     }
 
     pub fn summary(mut self, text: &'a str) -> Self {
-        self.summary = Some(text);
+        self.row = self.row.summary(text);
+        self
+    }
+
+    /// Insets shared by the labels, actions and the popup anchor.
+    pub fn inside_margin(mut self, margin: egui::Margin) -> Self {
+        self.row = self.row.inside_margin(margin);
+        self
+    }
+
+    /// Leading content, measured before the title and selected value.
+    pub fn start_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.row = self.row.start_action(content);
+        self
+    }
+
+    /// Full-width content below the title and trailing action.
+    pub fn bottom_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.row = self.row.bottom_action(content);
+        self
+    }
+
+    /// Supply predictive back progress to the open popup.
+    pub fn back_progress(mut self, progress: f32) -> Self {
+        self.back = progress;
         self
     }
 
@@ -263,30 +287,32 @@ impl<'a> DropdownMenu<'a> {
                 value.push_str(row.item.text);
             }
         }
-        let mut preference = Preference::new(self.title).clickable();
-        if let Some(summary) = self.summary {
-            preference = preference.summary(summary);
-        }
-        let mut response = ui
+        let title = self.row.title;
+        let row = ui
             .add_enabled_ui(has_items, |ui| {
-                preference.show(ui, |ui| end_action(ui, &value)).response
+                self.row.show(ui, |ui| {
+                    crate::preferences::end_actions::dropdown(ui, &value)
+                })
             })
             .inner;
+        let mut response = row.response;
         let id = Popup::default_response_id(&response);
         let ctx = ui.ctx();
         let rows: Vec<_> = self.items.rows(index).collect();
         let mut activated = None;
         let expanded;
         if let Some(cancel) = self.dialog {
+            let owner: &Ui = ui;
             let dialog_id = id.with("dialog");
             let was_open = ctx.data(|d| d.get_temp::<bool>(dialog_id)).unwrap_or(false);
             let mut live = has_items && response.enabled() && (was_open != response.clicked());
             if live && !was_open {
                 ctx.data_mut(|d| d.insert_temp(dialog_id.with("initial-focus"), true));
             }
-            let result = Dialog::new(self.dialog_title.unwrap_or(self.title))
+            let result = Dialog::new(self.dialog_title.unwrap_or(title))
                 .id(dialog_id)
                 .window(self.window)
+                .back_progress(self.back)
                 .inside_margin(vec2(0., 24.))
                 .scrollable(false)
                 .min_body_height(62. + 48.)
@@ -308,12 +334,12 @@ impl<'a> DropdownMenu<'a> {
                         .max_height(limit)
                         .min_scrolled_height(0.)
                         .auto_shrink([false, true])
-                        .show(ui, |ui| draw_rows(ui, id, &rows, true));
+                        .show(ui, |ui| draw_options(owner, ui, id, &rows, true));
                     crate::list_popup::paint_thumb(
                         ui,
                         &list,
                         Colors::of(ui).on_surface,
-                        menu_rtl(ui),
+                        menu_rtl(owner),
                     );
                     activated = list.inner;
                     ui.add_space(12.);
@@ -338,14 +364,23 @@ impl<'a> DropdownMenu<'a> {
             ctx.data_mut(|d| d.insert_temp(dialog_id, live));
             expanded = live;
         } else {
+            // OverlayDropdownPopup is a child of BasicComponent's end-action
+            // Row. Keep the entire preference clickable, but position the list
+            // relative to the measured value and arrow, even with a footer.
+            let mut anchor = response.clone();
+            if row.inner.is_positive() {
+                anchor.interact_rect = row.inner;
+            }
             (expanded, activated) = show_options(
                 ui,
-                &response,
+                &anchor,
                 &rows,
                 self.collapse,
-                self.height,
-                self.window,
-                self.root_scaffold,
+                ListPopup::new(&anchor)
+                    .max_height(self.height)
+                    .window(self.window)
+                    .back_progress(self.back),
+                self.root_scaffold || self.window,
             );
         }
         if let Some((_, i)) = activated {
@@ -365,12 +400,6 @@ impl<'a> DropdownMenu<'a> {
             expanded,
         }
     }
-}
-
-/// Call before `Popup::show` for an already open, single-panel list popup.
-pub(crate) fn popup_dismissed(ctx: &egui::Context, id: Id) -> bool {
-    ctx.input(|i| i.key_pressed(Key::Escape))
-        || ctx.read_response(id).is_some_and(|r| r.clicked_elsewhere())
 }
 
 /// Register behind the rows on the popup layer. The dismissing tap belongs to
@@ -423,6 +452,26 @@ impl<'a> SpinnerPreference<'a> {
         self
     }
 
+    pub fn inside_margin(mut self, margin: egui::Margin) -> Self {
+        self.0 = self.0.inside_margin(margin);
+        self
+    }
+
+    pub fn start_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.0 = self.0.start_action(content);
+        self
+    }
+
+    pub fn bottom_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
+        self.0 = self.0.bottom_action(content);
+        self
+    }
+
+    pub fn back_progress(mut self, progress: f32) -> Self {
+        self.0 = self.0.back_progress(progress);
+        self
+    }
+
     /// Confine a dropdown to the nearest scaffold instead of the host window.
     pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
         self.0.root_scaffold = root;
@@ -469,10 +518,6 @@ impl Widget for SpinnerPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         self.show(ui).response
     }
-}
-
-fn end_action(ui: &mut Ui, value: &str) {
-    crate::preferences::end_actions::dropdown(ui, value);
 }
 
 fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
@@ -538,13 +583,54 @@ fn menu_rtl(ui: &Ui) -> bool {
         .unwrap_or_else(|| ui.layout().prefer_right_to_left())
 }
 
+/// The closest scaffold's visible viewport in global popup coordinates.
+pub(crate) fn scaffold_bounds(ui: &Ui) -> Option<Rect> {
+    let pane = ui.stack().iter().find_map(|s| {
+        s.tags()
+            .get_downcast::<Rect>("miuix.scaffold.bounds")
+            .copied()
+    })?;
+    let ctx = ui.ctx();
+    let global = ctx
+        .layer_transform_to_global(ui.layer_id())
+        .map_or(pane, |t| t * pane);
+    Some(ctx.screen_rect().intersect(global))
+}
+
+// A popup or dialog creates a new root Ui. Preserve the trigger's text styles
+// and reading direction so intrinsic measurement and live rows agree.
+fn draw_options(
+    owner: &Ui,
+    panel: &mut Ui,
+    id: Id,
+    rows: &[Row<'_>],
+    dialog: bool,
+) -> Option<(usize, usize)> {
+    let styles = crate::typography::TextStyles::of(owner);
+    let rtl = menu_rtl(owner);
+    let render = |ui: &mut Ui| {
+        if rtl == menu_rtl(ui) {
+            draw_rows(ui, id, rows, dialog)
+        } else {
+            let mut list = ui.new_child(egui::UiBuilder::new().ui_stack_info(direction_info(rtl)));
+            let hit = draw_rows(&mut list, id, rows, dialog);
+            ui.advance_cursor_after_rect(list.min_rect());
+            hit
+        }
+    };
+    if styles == crate::typography::TextStyles::of(panel) {
+        render(panel)
+    } else {
+        styles.scope(panel, render).inner
+    }
+}
+
 fn show_options(
     ui: &Ui,
     response: &Response,
     rows: &[Row<'_>],
     collapse: bool,
-    max_height: f32,
-    window: bool,
+    popup: ListPopup<'_>,
     root_scaffold: bool,
 ) -> (bool, Option<(usize, usize)>) {
     let ctx = &response.ctx;
@@ -555,55 +641,29 @@ fn show_options(
     if response.clicked() && !open {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
-    if open && collapse && response.enabled() && !popup_dismissed(ctx, id) {
-        activated = popup_activation(ctx, id, rows);
-        if activated.is_some() {
-            Popup::close_id(ctx, id);
-            response.request_focus();
-        }
-    }
     let rtl = menu_rtl(ui);
-    let mut popup = ListPopup::new(response)
-        .align(ListPopupAlign::End)
-        .rtl(rtl)
-        .window(window)
-        .max_height(max_height);
+    let mut popup = popup.align(ListPopupAlign::End).rtl(rtl);
     let mut visible = ctx.screen_rect();
-    if !root_scaffold
-        && !window
-        && let Some(pane) = ui.stack().iter().find_map(|s| {
-            s.tags()
-                .get_downcast::<Rect>("miuix.scaffold.bounds")
-                .copied()
-        })
-    {
-        let global = ctx
-            .layer_transform_to_global(ui.layer_id())
-            .map_or(pane, |t| t * pane);
-        visible = visible.intersect(global);
+    if !root_scaffold && let Some(bounds) = scaffold_bounds(ui) {
+        visible = bounds;
         popup = popup.bounds(visible);
     }
     if open || response.clicked() {
-        let width = menu_width(ui, rows).min(visible.width().max(0.));
-        popup = popup.measured_size(vec2(width, rows_height(ui, rows, width, false)));
+        popup = popup.measured_size(popup_size(ui, rows, visible.width().max(0.)));
     }
-    if let Some(out) = popup.show(|ui| {
-        if !ui.is_sizing_pass() && ctx.data_mut(|d| d.remove_temp::<bool>(pending)).is_some() {
+    if let Some(out) = popup.show(|panel| {
+        if !panel.is_sizing_pass() && ctx.data_mut(|d| d.remove_temp::<bool>(pending)).is_some() {
             focus_start(ctx, id, rows);
         }
-        if rtl {
-            let mut list = ui.new_child(egui::UiBuilder::new().ui_stack_info(direction_info(true)));
-            let hit = draw_rows(&mut list, id, rows, false);
-            ui.advance_cursor_after_rect(list.min_rect());
-            hit
-        } else {
-            draw_rows(ui, id, rows, false)
+        let hit = draw_options(ui, panel, id, rows, false);
+        if collapse && hit.is_some() {
+            panel.close();
         }
+        hit
     }) && let Some(index) = out.inner
     {
         activated = Some(index);
         if collapse {
-            Popup::close_id(ctx, id);
             response.request_focus();
         }
     }
@@ -713,9 +773,8 @@ mod tests {
             let row = frame(&ctx, &mut index, dialog, vec![]).response;
             let id = Popup::default_response_id(&row);
             assert!(click(&ctx, &mut index, dialog, row.rect.center()).expanded);
-            // The compact dialog slides up from below the bottom edge.
-            // Probe a row only after it has reached its final hit rectangle.
-            for _ in 0..if dialog { 36 } else { 2 } {
+            // Both the dialog slide and popup reveal move the hit rectangles.
+            for _ in 0..36 {
                 frame(&ctx, &mut index, dialog, vec![]);
             }
             let center = |i: usize| {

@@ -194,7 +194,10 @@ fn one_indicator_override_preserves_the_other_dynamic_theme_endpoint() {
     };
     let first = draw(vec![]);
     assert!(!path(&first, rest).is_empty());
-    let press = draw(vec![button(90., 20., true)]);
+    let down = draw(vec![button(90., 20., true)]);
+    assert!(!path(&down, rest).is_empty());
+    draw(vec![]);
+    let press = draw(vec![]);
     assert!(amount.get() > 0. && amount.get() < 1.);
     let expected = crate::nav::mix_oklab(rest, target, amount.get());
     assert!(!path(&press, expected).is_empty());

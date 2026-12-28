@@ -8,20 +8,21 @@ use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
 use std::time::Duration;
 
 #[derive(Default)]
-pub(super) struct Clock {
+pub(crate) struct Clock {
     last: Option<f64>,
     visible: bool,
+    os3: bool,
     phase: Phase,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Phase {
+pub(crate) struct Phase {
     points: f32,
     palette: f32,
 }
 
 impl Clock {
-    pub fn sample(&mut self, ui: &Ui, playing: bool, visible: bool) -> Phase {
+    pub fn sample(&mut self, ui: &Ui, playing: bool, visible: bool, os3: bool) -> Phase {
         if playing && ui.style().animation_time > 0. {
             let now = ui.input(|i| i.time);
             if let Some(last) = self.last.replace(now) {
@@ -31,12 +32,22 @@ impl Clock {
                 if visible && self.visible {
                     self.phase.points += delta;
                 }
-                self.phase.palette += delta;
+                // OS2 animates its points but has a fixed palette. Compose
+                // retains the previous OS3 color stage across variant changes.
+                if os3 && self.os3 {
+                    self.phase.palette += delta;
+                }
             }
             self.visible = visible;
+            self.os3 = os3;
             if visible {
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs_f64(1. / 60.));
+                // egui subtracts predicted_dt from delayed requests. Preserve
+                // the full frame interval for an otherwise stationary scene.
+                let prediction =
+                    ui.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
+                ui.ctx().request_repaint_after(
+                    Duration::from_secs_f64(1. / 60.).saturating_add(prediction),
+                );
             }
         } else {
             self.pause();
@@ -73,7 +84,7 @@ fn colors(preset: &presets::Preset, time: f32) -> [[f32; 4]; 4] {
     })
 }
 
-pub(super) struct Field {
+pub(crate) struct Field {
     preset: &'static presets::Preset,
     colors: [[f32; 4]; 4],
     points: [(Vec2, f32); 4],
@@ -130,6 +141,25 @@ impl Field {
 
     pub fn paint(&self, ui: &Ui, bounds: Rect, opacity: f32, surface: Color32) {
         ui.painter().rect_filled(bounds, 0., surface);
+        self.paint_field(ui, bounds, opacity, None);
+    }
+
+    /// ForegroundBlurDemo captures the same animated field inside a Card.
+    /// Clip both the base fill and field before the text mask is submitted.
+    pub(crate) fn paint_card(&self, ui: &Ui, bounds: Rect, surface: Color32) {
+        let path = miuix::geometry::squircle_points(bounds, 16.);
+        if path.len() < 3 {
+            return;
+        }
+        ui.painter().add(egui::Shape::convex_polygon(
+            path.clone(),
+            surface,
+            egui::Stroke::NONE,
+        ));
+        self.paint_field(ui, bounds, 1., Some(&path));
+    }
+
+    fn paint_field(&self, ui: &Ui, bounds: Rect, opacity: f32, path: Option<&[Pos2]>) {
         if opacity <= 0. || !bounds.is_positive() || !ui.is_rect_visible(bounds) {
             return;
         }
@@ -144,7 +174,7 @@ impl Field {
                 .map(|(point, radius)| [point.x, point.y, radius, 0.]),
             colors: self.colors,
         };
-        if background.paint(ui, bounds, opacity) {
+        if background.paint(ui, bounds, opacity, path) {
             return;
         }
         // A subpixel or oversized panel does not need a dedicated GPU target.
@@ -152,8 +182,21 @@ impl Field {
         const NX: u32 = 32;
         const NY: u32 = 48;
         for i in 0..=NY {
+            let v = i as f32 / NY as f32;
+            // Restrict each row to the symmetric card contour. Keep sampling
+            // the original UVs so the corners cannot stretch the field.
+            let y = egui::lerp(bounds.top()..=bounds.bottom(), v);
+            let inset = path.map_or(0., |path| {
+                let mut left = bounds.center().x;
+                for (&a, &b) in path.iter().zip(path.iter().cycle().skip(1)) {
+                    if a.y != b.y && (a.y.min(b.y)..=a.y.max(b.y)).contains(&y) {
+                        left = left.min(a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)));
+                    }
+                }
+                ((left - bounds.left()) / bounds.width()).clamp(0., 0.5)
+            });
             for j in 0..=NX {
-                let uv = vec2(j as f32 / NX as f32, i as f32 / NY as f32);
+                let uv = vec2(egui::lerp(inset..=1. - inset, j as f32 / NX as f32), v);
                 let [r, g, b, a] = self.sample(uv).map(|v| (255. * opacity * v).round() as u8);
                 mesh.colored_vertex(
                     bounds.min + uv * bounds.size(),
@@ -179,14 +222,20 @@ impl Field {
         surface: Color32,
         opacity: f32,
     ) -> Color32 {
-        let uv = (point - bounds.min) / bounds.size().max(Vec2::splat(1.));
-        let sigma = 100. * 0.45 / ppp;
-        let d = Vec2::splat(3_f32.sqrt() * sigma) / bounds.size().max(Vec2::splat(1.));
+        // BackdropEffects converts its 100 dp radius to pixels before blur.
+        // Here the field is in logical points, so only the clamp to the
+        // first/last texel centers depends on pixel density.
+        let size = bounds.size().max(Vec2::splat(1.));
+        let uv = (point - bounds.min) / size;
+        let inset = (Vec2::splat(0.5 / ppp) / size).min(Vec2::splat(0.5));
+        let sigma = 100. * 0.45;
+        let d = Vec2::splat(3_f32.sqrt() * sigma) / size;
         let mut color = [0_f32; 3];
         for x in [-1_f32, 0., 1.] {
             for y in [-1_f32, 0., 1.] {
                 let weight = (4. - 3. * x.abs()) * (4. - 3. * y.abs()) / 36.;
-                let sample = self.sample((uv + d * vec2(x, y)).clamp(Vec2::ZERO, Vec2::splat(1.)));
+                let sample =
+                    self.sample((uv + d * vec2(x, y)).clamp(inset, Vec2::splat(1.) - inset));
                 for i in 0..3 {
                     color[i] += weight
                         * (sample[i] * opacity
@@ -324,6 +373,43 @@ mod tests {
     }
 
     #[test]
+    fn foreground_fallback_clips_the_field_to_the_card_corners() {
+        let ctx = egui::Context::default();
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(360., 280.));
+        // A card taller than the viewport must take the CPU path.
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 200.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let field =
+                            Field::new(true, false, false, true, card.size(), Phase::default());
+                        field.paint_card(ui, card, Color32::WHITE);
+                    });
+            },
+        );
+        let mesh = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.texture_id == egui::TextureId::default() => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mesh.is_valid());
+        assert_eq!(mesh.calc_bounds(), card);
+        for v in &mesh.vertices {
+            if v.pos.y == card.top() || v.pos.y == card.bottom() {
+                assert!(v.pos.x > card.left() && v.pos.x < card.right());
+            }
+        }
+    }
+
+    #[test]
     fn palette_cycle_and_field_bounds_follow_all_background_presets() {
         for wide in [false, true] {
             for dark in [false, true] {
@@ -353,6 +439,89 @@ mod tests {
     }
 
     #[test]
+    fn foreground_keeps_os3_palette_while_os2_points_move() {
+        let ctx = egui::Context::default();
+        let mut clock = Clock::default();
+        for (time, os3, palette) in [
+            (0., true, 0.),
+            (3., true, 3.),
+            (4., false, 3.),
+            (9., false, 3.),
+            (10., true, 3.),
+            (11., true, 4.),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let phase = clock.sample(ui, true, true, os3);
+                        assert_eq!(
+                            phase,
+                            Phase {
+                                points: time as f32,
+                                palette
+                            }
+                        );
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_ink_keeps_the_same_logical_radius_across_densities() {
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(360., 280.));
+        for os3 in [false, true] {
+            for dark in [false, true] {
+                let field = Field::new(os3, false, dark, true, card.size(), Phase::default());
+                let surface = miuix::Colors::fixed(dark).surface;
+                // All nine Gaussian samples lie inside the field.
+                for x in [90., 180., 270.] {
+                    let point = egui::pos2(x, 140.);
+                    assert_eq!(
+                        field.ink(point, card, 1., surface, 1.),
+                        field.ink(point, card, 1.75, surface, 1.)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn background_deadline_preserves_input_and_sleeps_when_out_of_view() {
+        for predicted_dt in [1. / 30., 1. / 60., 1. / 144.] {
+            let ctx = egui::Context::default();
+            let mut clock = Clock::default();
+            let mut delay = |visible, input| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        predicted_dt,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            clock.sample(ui, true, visible, true);
+                            if input {
+                                ctx.request_repaint();
+                            }
+                        });
+                    },
+                );
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            };
+            for _ in 0..4 {
+                delay(true, false);
+            }
+            assert_eq!(delay(true, false), Duration::from_secs_f64(1. / 60.));
+            assert_eq!(delay(false, false), Duration::MAX);
+            assert_eq!(delay(true, true), Duration::ZERO);
+        }
+    }
+
+    #[test]
     fn clock_resumes_from_the_paused_phase() {
         let ctx = egui::Context::default();
         let mut clock = Clock::default();
@@ -374,7 +543,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         assert_eq!(
-                            clock.sample(ui, playing, visible),
+                            clock.sample(ui, playing, visible, true),
                             Phase { points, palette }
                         );
                     });

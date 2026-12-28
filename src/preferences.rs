@@ -24,16 +24,16 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Frame, InnerResponse, Margin, Response, Sense, Ui, Vec2, Widget, WidgetInfo, WidgetType,
+    Align, Frame, InnerResponse, Layout, Margin, Response, Ui, Widget, WidgetInfo, WidgetType,
 };
 #[cfg(test)]
-use egui::{Rect, vec2};
+use egui::{Rect, Sense, Vec2, vec2};
 
 #[cfg(test)]
 use crate::Palette;
 use crate::{
-    Checkbox, Preference, RangeSlider, Slider, Switch, controls::paint_check,
-    surfaces::PreferenceAction,
+    Checkbox, Preference, RadioButton, RangeSlider, Slider, SliderResponse, Switch,
+    surfaces::PreferenceAction, typography::platform_dp,
 };
 
 // Each convenience widget forwards the same header options to BasicComponent.
@@ -82,7 +82,7 @@ pub struct SwitchPreference<'a> {
     row: Preference<'a>,
     end: Option<PreferenceAction<'a>>,
     checked: &'a mut bool,
-    reverse: bool,
+    reverse: Option<bool>,
 }
 
 impl<'a> SwitchPreference<'a> {
@@ -91,15 +91,15 @@ impl<'a> SwitchPreference<'a> {
             row: Preference::new(title).clickable(),
             end: None,
             checked,
-            reverse: false,
+            reverse: None,
         }
     }
 
     row_options!();
 
-    /// Put the checked thumb on the left.
+    /// Override the reading direction. A reversed switch is checked on the left.
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
-        self.reverse = reverse;
+        self.reverse = Some(reverse);
         self
     }
 }
@@ -108,8 +108,12 @@ impl Widget for SwitchPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
         let row = self.row.show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 8.;
-            let control = ui.add(Switch::new(&mut *self.checked).reverse_direction(self.reverse));
+            ui.spacing_mut().item_spacing.x = platform_dp(ui, 8.);
+            let mut switch = Switch::new(&mut *self.checked);
+            if let Some(reverse) = self.reverse {
+                switch = switch.reverse_direction(reverse);
+            }
+            let control = ui.add(switch);
             if let Some(end) = self.end {
                 end(ui);
             }
@@ -162,23 +166,39 @@ fn choice_row(
 ) -> InnerResponse<Response> {
     let start = row.start.take();
     let leading = |ui: &mut Ui| {
+        let spacing = platform_dp(ui, 5.);
+        let rtl = ui.layout().prefer_right_to_left();
         if let Some(start) = start {
             // A zero-width widget after the checkbox must not consume the
             // next cursor's spacing. Measure it in its own loose constraints.
-            let mut action = ui.new_child(egui::UiBuilder::new());
+            let mut builder = egui::UiBuilder::new();
+            if location == ChoiceLocation::Start && ui.layout().vertical_align() == Align::Min {
+                // Center a short StartActionSlot beside the leading indicator.
+                let mut bounds = ui.available_rect_before_wrap();
+                bounds.max.y = bounds.top() + ui.min_size().y;
+                let mut layout = *ui.layout();
+                layout.cross_align = Align::Center;
+                builder = builder.max_rect(bounds).layout(layout);
+            }
+            let mut action = ui.new_child(builder);
             start(&mut action);
             if action.min_size().x > 0. {
-                ui.expand_to_include_x(action.min_rect().right());
+                ui.expand_to_include_rect(action.min_rect());
             }
         }
         if ui.min_size().x > 0. {
-            ui.expand_to_include_x((ui.min_rect().right() + 5.).min(ui.max_rect().right()));
+            let edge = if rtl {
+                (ui.min_rect().left() - spacing).max(ui.max_rect().left())
+            } else {
+                (ui.min_rect().right() + spacing).min(ui.max_rect().right())
+            };
+            ui.expand_to_include_x(edge);
         }
     };
     let trailing = |ui: &mut Ui| {
         if let Some(end) = end {
             if location == ChoiceLocation::Start {
-                ui.add_space(8.);
+                ui.add_space(platform_dp(ui, 8.));
             }
             end(ui);
         }
@@ -187,7 +207,7 @@ fn choice_row(
         ChoiceLocation::Start => {
             let mut indicator = None;
             let before = |ui: &mut Ui| {
-                ui.spacing_mut().item_spacing.x = 5.;
+                ui.spacing_mut().item_spacing.x = platform_dp(ui, 5.);
                 indicator = Some(control(ui));
                 leading(ui);
             };
@@ -198,20 +218,12 @@ fn choice_row(
             }
         }
         ChoiceLocation::End => row.show_slots(ui, Some(leading), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.;
+            ui.spacing_mut().item_spacing.x = platform_dp(ui, 8.);
             let indicator = control(ui);
             trailing(ui);
             indicator
         }),
     }
-}
-
-// A passive indicator is still painted with the row's enabled colors. It has no
-// click or keyboard target of its own, so the enclosing radio row owns input.
-fn indicator(ui: &mut Ui, checked: bool, mixed: bool, radio: bool) -> Response {
-    let (_, response) = ui.allocate_exact_size(Vec2::splat(26.), Sense::hover());
-    paint_check(ui, &response, checked || mixed, mixed, radio);
-    response
 }
 
 enum Checked<'a> {
@@ -275,7 +287,7 @@ impl Widget for CheckboxPreference<'_> {
             }
             Checked::ReadOnly(checked) => {
                 let result = choice_row(self.row, ui, self.location, self.end, |ui| {
-                    indicator(ui, checked, self.mixed, false)
+                    ui.add(Checkbox::read_only(checked).indeterminate(self.mixed))
                 });
                 (result.response, checked)
             }
@@ -332,7 +344,7 @@ impl Widget for RadioButtonPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
         let result = choice_row(self.row, ui, self.location, self.end, |ui| {
-            indicator(ui, self.selected, false, true)
+            ui.add(RadioButton::read_only(self.selected))
         });
         let response = result.response;
         response.widget_info(|| {
@@ -478,6 +490,11 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
         self.slider = self.slider.reverse_direction(reverse);
         self
     }
+
+    /// Also report the end of an accepted edit, including taps on the current value.
+    pub fn show_with_finished(self, ui: &mut Ui) -> InnerResponse<SliderResponse> {
+        self.show_with(ui, Slider::show)
+    }
 }
 impl<'a> SliderSetting<'a, RangeSlider<'a>> {
     pub fn new(title: &'a str, value: &'a mut [f32; 2], range: RangeInclusive<f32>) -> Self {
@@ -512,6 +529,17 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
         self.slider = self.slider.show_key_points(show);
         self
     }
+
+    /// Set the range track thickness in logical points.
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.slider = self.slider.thickness(thickness);
+        self
+    }
+
+    /// Report one edit completion even if the active thumb changed during the drag.
+    pub fn show_with_finished(self, ui: &mut Ui) -> InnerResponse<SliderResponse> {
+        self.show_with(ui, RangeSlider::show)
+    }
 }
 impl<'a, S: Widget> SliderSetting<'a, S> {
     row_options!();
@@ -531,27 +559,35 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
     /// The outer response belongs to the heading and `inner` belongs to the
     /// slider. Inspect `inner.changed()` and `inner.drag_stopped()` separately.
     pub fn show(self, ui: &mut Ui) -> InnerResponse<Response> {
-        ui.scope(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            let margin = self.row.margin;
-            let header = self.row.above_track().show(ui, |ui| {
-                end_actions::preference(ui, self.clickable, self.value, self.end, |_| ());
-            });
-            let side = ((ui.available_width() - 29.) * 0.5).max(0.) as i8;
-            let slider = Frame::NONE
-                .inner_margin(Margin {
-                    left: margin.left.min(side),
-                    right: margin.right.min(side),
-                    top: 0,
-                    bottom: margin.bottom,
-                })
-                .show(ui, |ui| ui.add(self.slider))
-                .inner;
-            InnerResponse {
-                response: header.response,
-                inner: slider,
-            }
-        })
+        self.show_with(ui, |slider, ui| ui.add(slider))
+    }
+
+    fn show_with<R>(self, ui: &mut Ui, track: impl FnOnce(S, &mut Ui) -> R) -> InnerResponse<R> {
+        let rtl = crate::controls::reading_rtl(ui);
+        ui.with_layout(
+            Layout::top_down(if rtl { Align::Max } else { Align::Min }),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                let margin = self.row.margin;
+                let header = self.row.above_track().show(ui, |ui| {
+                    end_actions::preference(ui, self.clickable, self.value, self.end, |_| ());
+                });
+                let side = ((ui.available_width() - 29.) * 0.5).max(0.) as i8;
+                let slider = Frame::NONE
+                    .inner_margin(Margin {
+                        left: margin.left.min(side),
+                        right: margin.right.min(side),
+                        top: 0,
+                        bottom: margin.bottom,
+                    })
+                    .show(ui, |ui| track(self.slider, ui))
+                    .inner;
+                InnerResponse {
+                    response: header.response,
+                    inner: slider,
+                }
+            },
+        )
         .inner
     }
 }

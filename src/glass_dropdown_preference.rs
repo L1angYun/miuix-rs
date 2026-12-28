@@ -15,11 +15,12 @@
 
 use crate::{
     DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface, Palette,
-    Preference, Symbol, glass_popup::MenuOptions,
+    Preference, Symbol,
+    glass_popup::MenuOptions,
+    typography::{TextStyles, platform_dp},
 };
 use egui::{
-    Align, CursorIcon, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui, Widget,
-    WidgetInfo, WidgetType, vec2,
+    Margin, Popup, Rect, Response, Sense, TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType,
 };
 
 type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
@@ -103,9 +104,11 @@ pub struct GlassDropdownPreference<'a> {
     enabled: bool,
     show_value: bool,
     collapse: bool,
+    root_scaffold: bool,
     surface: GlassSurface,
     width: Option<f32>,
     row: Option<Row<'a>>,
+    margin: Margin,
     start: Option<(f32, Slot<'a>)>,
     bottom: Option<Slot<'a>>,
     on_expanded_change: Option<Box<dyn FnOnce(bool) + 'a>>,
@@ -151,9 +154,11 @@ impl<'a> GlassDropdownPreference<'a> {
             enabled: true,
             show_value: true,
             collapse: !matches!(choices, Choices::Groups(groups) if groups.len() > 1),
+            root_scaffold: true,
             surface: GlassSurface::new(),
             width: None,
             row: None,
+            margin: Margin::same(16),
             start: None,
             bottom: None,
             on_expanded_change: None,
@@ -201,6 +206,12 @@ impl<'a> GlassDropdownPreference<'a> {
         self
     }
 
+    /// Set to false to keep the popup and its dismiss area in the nearest Scaffold.
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.root_scaffold = root;
+        self
+    }
+
     /// Configure the glass material, including its optional backdrop.
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.surface = surface;
@@ -221,13 +232,20 @@ impl<'a> GlassDropdownPreference<'a> {
         self
     }
 
-    /// Use a custom leading slot in place of the symbol.
+    /// Padding shared by the standard row's header, actions and bottom content.
+    pub fn inside_margin(mut self, margin: Margin) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    /// Use a custom leading slot in place of the symbol. The slot measures
+    /// its content up to `width` points and mirrors with the reading direction.
     pub fn start_action(mut self, width: f32, content: impl FnOnce(&mut Ui) + 'a) -> Self {
         self.start = Some((width.max(0.), Box::new(content)));
         self
     }
 
-    /// Append an optional control beneath the preference.
+    /// Place an optional control below the header, inside the standard row.
     pub fn bottom_action(mut self, content: impl FnOnce(&mut Ui) + 'a) -> Self {
         self.bottom = Some(Box::new(content));
         self
@@ -247,6 +265,11 @@ impl<'a> GlassDropdownPreference<'a> {
         } else {
             String::new()
         };
+        let mounted_id = ui.auto_id_with("glass.preference.mounted");
+        let mounted = ui.data(|d| d.get_temp::<bool>(mounted_id)).unwrap_or(false);
+        let held = self.options.open == Some(true)
+            || (mounted && (self.options.open.is_none() || ui.ctx().style().animation_time > 0.));
+        let mut bottom = self.bottom;
         let row = ui
             .add_enabled_ui(enabled, |ui| {
                 let paint_value = |ui: &mut Ui| {
@@ -267,52 +290,56 @@ impl<'a> GlassDropdownPreference<'a> {
                         response,
                     };
                 }
-                let mut preference = Preference::new(self.title).clickable();
+                let mut preference = Preference::new(self.title)
+                    .inside_margin(self.margin)
+                    .hold_down_state(held)
+                    .clickable();
                 if let Some(summary) = self.summary {
                     preference = preference.summary(summary);
                 }
-                let margin = Margin {
-                    left: self
-                        .start
-                        .as_ref()
-                        .map_or(if self.icon.is_some() { 38 } else { 0 }, |(width, _)| {
-                            width.round() as i8
-                        }),
-                    ..Default::default()
-                };
-                let frame = Frame::NONE
-                    .inner_margin(margin)
-                    .show(ui, |ui| preference.show(ui, paint_value));
-                let mut row = frame.inner;
-                if let Some((_, start)) = self.start {
-                    let mut slot = frame.response.rect;
-                    slot.max.x = row.response.rect.left();
-                    let mut leading = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(slot)
-                            .layout(egui::Layout::left_to_right(Align::Center)),
-                    );
-                    leading.shrink_clip_rect(slot);
-                    start(&mut leading);
+                if let Some((width, start)) = self.start {
+                    preference = preference.start_action(move |ui| {
+                        let width = platform_dp(ui, width).min(ui.available_width());
+                        let mut slot = ui.available_rect_before_wrap();
+                        if ui.layout().prefer_right_to_left() {
+                            slot.min.x = slot.right() - width;
+                        } else {
+                            slot.max.x = slot.left() + width;
+                        }
+                        let mut leading = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+                        let mut clip = leading.clip_rect();
+                        clip.min.x = slot.left();
+                        clip.max.x = slot.right();
+                        leading.shrink_clip_rect(clip);
+                        start(&mut leading);
+                        let mut used = leading.min_rect();
+                        used.min.x = used.left().max(slot.left());
+                        used.max.x = used.right().min(slot.right());
+                        if used.width() > 0. {
+                            ui.expand_to_include_rect(used);
+                        }
+                    });
                 } else if let Some(icon) = self.icon {
-                    let p = Palette::of(ui);
-                    let tint = if crate::nav::paint_enabled(ui) {
-                        p.on_surface
-                    } else {
-                        p.disabled_text
-                    };
-                    let mut slot = frame.response.rect;
-                    slot.max.x = row.response.rect.left();
-                    let rect =
-                        Rect::from_center_size(slot.left_center() + vec2(28., 0.), vec2(24., 24.));
-                    icon.paint(ui.painter(), rect, tint);
-                    let leading = ui.interact(slot, row.response.id.with("icon"), Sense::CLICK);
-                    row.response |= leading.on_hover_cursor(CursorIcon::PointingHand);
+                    preference = preference.start_action(move |ui| {
+                        let p = Palette::of(ui);
+                        let tint = if crate::nav::paint_enabled(ui) {
+                            p.on_surface
+                        } else {
+                            p.disabled_text
+                        };
+                        let size = Vec2::splat(platform_dp(ui, 24.));
+                        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                        icon.paint(ui.painter(), rect, tint);
+                    });
                 }
-                row
+                if let Some(action) = bottom.take() {
+                    preference = preference.bottom_action(action);
+                }
+                preference.show(ui, paint_value)
             })
             .inner;
-        if let Some(bottom) = self.bottom {
+        // A caller-supplied row owns its own layout and click targets.
+        if let Some(bottom) = bottom {
             ui.add_enabled_ui(enabled, bottom);
         }
         let mut response = row.response;
@@ -333,8 +360,15 @@ impl<'a> GlassDropdownPreference<'a> {
         let mut popup = GlassDropdownPopup::new(&response)
             .surface(self.surface)
             .value_anchor(bounds)
+            .right_to_left(crate::controls::reading_rtl(ui))
             .collapse_on_selection(self.collapse);
         popup.options = self.options;
+        popup.options.text_styles = Some(TextStyles::of(ui));
+        if !self.root_scaffold
+            && let Some(host) = crate::menus::scaffold_bounds(ui)
+        {
+            popup = popup.window_bounds(host);
+        }
         if !enabled {
             popup = popup.open(false);
         }
@@ -348,7 +382,12 @@ impl<'a> GlassDropdownPreference<'a> {
             popup.show(&[])
         };
         let expanded = enabled && Popup::is_id_open(ctx, id);
-        let alpha = value_alpha(ui, id);
+        let preview = GlassDropdownPopup::anchor_progress(ctx, id);
+        if mounted != preview.is_some() {
+            ctx.data_mut(|d| d.insert_temp(mounted_id, preview.is_some()));
+            ctx.request_repaint();
+        }
+        let alpha = value_alpha(ui, id, preview);
         if alpha < 1. {
             // Only the trailing value and chevron belong to the dropdown
             // anchor. The title and independent actions stay fully visible.
@@ -425,8 +464,7 @@ struct ValueFade {
     frame: u64,
 }
 
-fn value_alpha(ui: &Ui, id: egui::Id) -> f32 {
-    let preview = GlassDropdownPopup::anchor_progress(ui.ctx(), id);
+fn value_alpha(ui: &Ui, id: egui::Id, preview: Option<f32>) -> f32 {
     let target = f32::from(preview.is_none());
     let key = id.with("miuix.glass.value");
     let frame = ui.ctx().cumulative_frame_nr();

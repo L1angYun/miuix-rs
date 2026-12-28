@@ -1,6 +1,6 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from NavigateTestPage.kt, Component.kt and ArrowPreference.kt (Apache-2.0).
+// Adapted from NavigateTestPage.kt, Component.kt, ArrowPreference.kt and MiuixIndication.kt (Apache-2.0).
 
 use egui::{
     Align, CursorIcon, Frame, Margin, Rect, Response, Sense, Ui, WidgetInfo, WidgetType, pos2, vec2,
@@ -9,7 +9,7 @@ use miuix::{
     Card, Colors, SmallTitle, Symbol, Text, TextLayoutResult,
     geometry::fill_squircle,
     nav::{NavSourceShape, NavTransitionSource},
-    typography::TextStyles,
+    typography::{FontWeight, TextStyles},
 };
 
 pub(super) fn section<R>(ui: &mut Ui, title: &str, rows: impl FnOnce(&mut Ui) -> R) -> R {
@@ -67,7 +67,7 @@ pub(super) fn details(ui: &mut Ui) {
             concat!(
                 "Turn on \"Enable Swipe Back\" in Settings, then swipe a pushed page to ",
                 "pop it. Stack several pages with continuous push above and drag back through ",
-                "them. The gesture drives the same animatedTop spring."
+                "them; the gesture drives the same animatedTop spring."
             ),
             false,
             None,
@@ -105,8 +105,26 @@ fn paint(ui: &Ui, layout: TextLayoutResult, x: f32, top: f32) {
     }
 }
 
-// The regular Preference uses a single-line label. The layout examples need
-// BasicComponent's intrinsic start, capped trailing actions and multiline center.
+// MiuixTheme supplies onBackground as the indication color. The background's
+// luminance, including any custom palette, determines the state opacities.
+fn indication(colors: &Colors, hover: bool, focus: bool, press: bool) -> egui::Color32 {
+    let [r, g, b, _] = egui::Rgba::from(colors.background).to_rgba_unmultiplied();
+    let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
+    let mut alpha = 0.;
+    if hover {
+        alpha += if dark { 0.06 } else { 0.08 };
+    }
+    if focus {
+        alpha += if dark { 0.12 } else { 0.08 };
+    }
+    if press {
+        alpha += if dark { 36. / 255. } else { 20. / 255. };
+    }
+    colors.on_background.gamma_multiply(alpha)
+}
+
+// The layout examples exercise BasicComponent's intrinsic start, capped
+// trailing actions and multiline center.
 pub(super) fn row(
     ui: &mut Ui,
     title: &str,
@@ -115,7 +133,7 @@ pub(super) fn row(
     actions: Option<&[&str]>,
 ) -> Response {
     let colors = Colors::of(ui);
-    let styles = TextStyles::default();
+    let styles = TextStyles::of(ui);
     let width = ui.available_width();
     let inset = 16.0_f32.min(width * 0.5);
     let inner = (width - 2. * inset).max(0.);
@@ -144,15 +162,18 @@ pub(super) fn row(
     } else {
         available
     };
+    // BasicComponent takes only the sizes from headline1 and body2. Both
+    // inherit the local main style, with a Medium override for the title.
     let heading = measure(
         Text::new(title)
-            .style(styles.headline1)
+            .font_size(styles.headline1.font_size)
+            .font_weight(FontWeight::Medium)
             .color(colors.on_background),
         center,
     );
     let body = measure(
         Text::new(summary)
-            .style(styles.body2)
+            .font_size(styles.body2.font_size)
             .color(colors.on_surface_variant_summary),
         center,
     );
@@ -183,26 +204,16 @@ pub(super) fn row(
     }
     if clickable {
         response = response.on_hover_cursor(CursorIcon::PointingHand);
-        if response.hovered() || response.is_pointer_button_down_on() {
-            let alpha = if response.is_pointer_button_down_on() {
-                0.09
-            } else {
-                0.04
-            };
-            fill_squircle(
-                ui.painter(),
-                bounds,
-                16.,
-                colors.on_surface_container.gamma_multiply(alpha),
+        if response.enabled()
+            && (response.hovered() || response.has_focus() || response.is_pointer_button_down_on())
+        {
+            let tint = indication(
+                &colors,
+                response.hovered(),
+                response.has_focus(),
+                response.is_pointer_button_down_on(),
             );
-        }
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                bounds.shrink(3.),
-                12.,
-                (1.5, colors.primary),
-                egui::StrokeKind::Inside,
-            );
+            fill_squircle(ui.painter(), bounds, 16., tint);
         }
     }
     let cy = bounds.center().y;
@@ -238,8 +249,10 @@ pub(super) fn row(
 mod tests {
     use super::*;
     use egui::{
-        CentralPanel, Context, Event, Modifiers, PointerButton, Pos2, RawInput, Shape, Vec2,
+        CentralPanel, Color32, Context, Event, FontFamily, FontId, Modifiers, PointerButton, Pos2,
+        RawInput, Shape, Vec2,
     };
+    use miuix::typography::TextStyle;
 
     fn frame(
         ctx: &Context,
@@ -330,5 +343,98 @@ mod tests {
             }
         }
         assert_eq!((starts, pairs, long_ends), (4, 4, 5));
+    }
+
+    #[test]
+    fn local_theme_supplies_sizes_and_main_style_without_recoloring_action_slots() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let face = fonts.families[&FontFamily::Proportional].clone();
+        for weight in [FontWeight::Normal, FontWeight::Medium, FontWeight::Bold] {
+            fonts.families.insert(weight.family(), face.clone());
+        }
+        ctx.set_fonts(fonts);
+        let mut colors = Colors::fixed(false);
+        colors.on_background = Color32::from_rgb(20, 30, 40);
+        colors.on_surface_variant_summary = Color32::from_rgb(70, 80, 90);
+        colors.on_surface_container = Color32::from_rgb(110, 120, 130);
+        colors.apply(&ctx);
+        let local = TextStyles {
+            main: TextStyle::new(16.).bold().line_height(1.5),
+            headline1: TextStyle::new(24.).line_height(3.),
+            body2: TextStyle::new(18.).medium(),
+            ..Default::default()
+        };
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ui.set_width(540.);
+                Card::new().show(ui, |ui| {
+                    local.scope(ui, |ui| {
+                        let hit = row(ui, "Inside", "Summary", true, Some(&["End"]));
+                        assert_eq!(hit.rect.height(), 32. + 36. + 27.);
+                    });
+                    row(ui, "Outside", "Default", false, None);
+                });
+            });
+        });
+        for (label, size, weight, color) in [
+            ("Inside", 24., FontWeight::Medium, colors.on_background),
+            (
+                "Summary",
+                18.,
+                FontWeight::Bold,
+                colors.on_surface_variant_summary,
+            ),
+            ("Start", 16., FontWeight::Bold, colors.on_surface_container),
+            ("End", 16., FontWeight::Bold, colors.on_surface_container),
+            ("Outside", 17., FontWeight::Medium, colors.on_background),
+            (
+                "Default",
+                14.,
+                FontWeight::Normal,
+                colors.on_surface_variant_summary,
+            ),
+        ] {
+            let format = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(&t.galley.job.sections[0].format)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert_eq!(
+                format.font_id,
+                FontId::new(size, weight.family()),
+                "{label}"
+            );
+            assert_eq!(format.color, color, "{label}");
+        }
+    }
+
+    #[test]
+    fn indication_combines_hover_focus_and_press_using_actual_background_luminance() {
+        let mut colors = Colors::fixed(false);
+        colors.on_background = Color32::from_rgb(55, 120, 220);
+        for (background, hover, focus, press) in [
+            (Color32::WHITE, 0.08, 0.08, 20. / 255.),
+            (Color32::BLACK, 0.06, 0.12, 36. / 255.),
+        ] {
+            colors.background = background;
+            for (h, f, p, alpha) in [
+                (false, false, false, 0.),
+                (true, false, false, hover),
+                (false, true, false, focus),
+                (false, false, true, press),
+                (true, true, true, hover + focus + press),
+            ] {
+                assert_eq!(
+                    indication(&colors, h, f, p),
+                    colors.on_background.gamma_multiply(alpha)
+                );
+            }
+        }
     }
 }

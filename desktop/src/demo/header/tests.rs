@@ -188,9 +188,9 @@ fn compact_title_scrolls_continuously_and_uses_page_specific_blur() {
                         .callback
                         .downcast_ref::<crate::effects::Preview>()
                         .is_some_and(|v| {
-                            v.config.radius == 32.
+                            v.config.radius == 20.
                                 && v.config.direction == 0
-                                && v.config.curve == 0.6
+                                && v.config.curve == 1.
                         }),
                     _ => false,
                 }

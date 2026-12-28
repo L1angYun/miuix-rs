@@ -11,24 +11,67 @@ struct Grab {
     reverse: bool,
 }
 
-// A native Touch::Cancel can precede the synthesized mouse release by a
-// frame. Suppress that pointer's click without blocking keyboard activation.
-pub(super) fn cancel_press(ui: &Ui, hit: &mut Response) -> bool {
+// Only a primary press that stayed interactive until release can click.
+// A native Touch::Cancel may precede the synthesized release by a frame.
+pub(crate) fn cancel_press(ui: &Ui, hit: &mut Response) -> bool {
     use egui::response::Flags;
+    if hit.flags.contains(Flags::FAKE_PRIMARY_CLICKED) {
+        // Keep one activation per key press, preserving accessibility actions.
+        let invalid = ui.input(|i| {
+            let mut keys = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key: Key::Space | Key::Enter,
+                        pressed: true,
+                        repeat,
+                        ..
+                    } => Some(*repeat),
+                    _ => None,
+                })
+                .peekable();
+            !i.focused
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+                || (keys.peek().is_some() && keys.all(|repeat| repeat))
+        });
+        if invalid {
+            hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
+        }
+    }
     let pointer =
         Flags::CLICKED | Flags::IS_POINTER_BUTTON_DOWN_ON | Flags::DRAG_STARTED | Flags::DRAGGED;
     if !hit.flags.intersects(pointer) {
         return false;
     }
-    let id = hit.id.with("cancelled_pointer");
-    let (cancel, pressed) = ui.input(|i| (pointer_cancelled(i), i.pointer.primary_pressed()));
+    let id = hit.id.with("selection-press");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (cancel, pressed, primary) = ui.input(|i| {
+        (
+            pointer_cancelled(i),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down() || i.pointer.primary_released(),
+        )
+    });
+    if !primary && !cancel {
+        return false;
+    }
+    let interactive = hit.enabled()
+        && hit.sense.senses_click()
+        && ui.memory(|m| m.allows_interaction(hit.layer_id));
     let cancelled = ui.data_mut(|data| {
-        if cancel {
-            data.insert_temp(id, true);
-        } else if pressed {
-            data.remove::<bool>(id);
+        let held = data
+            .get_temp::<u64>(id)
+            .is_some_and(|last| frame.saturating_sub(last) <= 1);
+        if cancel || !interactive || !(pressed || held) {
+            data.remove::<u64>(id);
+            true
+        } else {
+            data.insert_temp(id, frame);
+            false
         }
-        data.get_temp::<bool>(id).unwrap_or_default()
     });
     if cancelled {
         hit.flags.remove(pointer);
@@ -36,15 +79,37 @@ pub(super) fn cancel_press(ui: &Ui, hit: &mut Response) -> bool {
     cancelled
 }
 
-pub(super) fn show_switch(ui: &mut Ui, checked: &mut bool, reverse: bool) -> Response {
+pub(super) fn hit(ui: &mut Ui, size: Vec2, interactive: bool) -> Response {
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (_, mut response) = ui.allocate_exact_size(size, sense);
+    cancel_press(ui, &mut response);
+    if interactive {
+        response.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> Response {
     const TRAVEL: f32 = 21.;
     let size = vec2(
         crate::typography::platform_dp(ui, 49.),
         crate::typography::platform_dp(ui, 28.),
     );
-    let (rect, mut hit) = ui.allocate_exact_size(size, Sense::click());
+    let (old, target) = value.split();
+    let interactive = target.is_some();
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut hit) = ui.allocate_exact_size(size, sense);
     let id = hit.id;
-    let old = *checked;
+    let mut checked = old;
     let position_id = id.with("switch_position");
     let mut position = spring(ui, position_id, f32::from(old));
     let density = ui.pixels_per_point();
@@ -63,13 +128,20 @@ pub(super) fn show_switch(ui: &mut Ui, checked: &mut bool, reverse: bool) -> Res
     };
     // The full track toggles, but only the unscaled 20dp thumb owns drags.
     // Keep one tab stop and one accessible switch for both interactions.
-    let thumb = ui.interact(
-        Rect::from_center_size(center(position), Vec2::splat(diameter)),
-        id.with("switch_thumb"),
-        Sense::click_and_drag() - Sense::focusable_noninteractive(),
-    );
-    let drag = slider_pointer(ui, &thumb, false).filter(|g| !g.tap);
-    hit = hit.union(thumb);
+    let drag = if interactive {
+        let thumb = ui.interact(
+            Rect::from_center_size(center(position), Vec2::splat(diameter)),
+            id.with("switch_thumb"),
+            Sense::click_and_drag() - Sense::focusable_noninteractive(),
+        );
+        let drag = slider_pointer(ui, &thumb, false, || id.with(reverse))
+            .edit
+            .filter(|g| !g.tap);
+        hit = hit.union(thumb);
+        drag
+    } else {
+        None
+    };
     let grab_id = id.with("switch_grab");
     let cancelled = cancel_press(ui, &mut hit);
     let mut tracking = false;
@@ -94,27 +166,30 @@ pub(super) fn show_switch(ui: &mut Ui, checked: &mut bool, reverse: bool) -> Res
             position = unit(grab.start + if reverse { -delta } else { delta });
             snap(ui, position_id, position);
             if g.released {
-                *checked = position >= 0.5;
+                checked = position >= 0.5;
                 ui.ctx().request_repaint();
             } else {
                 tracking = true;
             }
         }
-    } else if hit.clicked() {
-        *checked = !old;
+    } else if interactive && hit.clicked() {
+        checked = !old;
     }
     if !tracking {
         ui.data_mut(|d| d.remove::<Grab>(grab_id));
         if ui.style().animation_time <= 0. {
-            position = f32::from(*checked);
+            position = f32::from(checked);
             snap(ui, position_id, position);
         }
     }
-    if old != *checked {
+    if let Some(value) = target
+        && old != checked
+    {
+        *value = checked;
         hit.mark_changed();
         ui.ctx().request_repaint();
     }
-    hit.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, hit.enabled(), *checked, ""));
+    hit.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, hit.enabled(), checked, ""));
     let active = hit.enabled()
         && !cancelled
         && (tracking || hit.is_pointer_button_down_on() || hit.hovered());
@@ -126,8 +201,8 @@ pub(super) fn show_switch(ui: &mut Ui, checked: &mut bool, reverse: bool) -> Res
         987.,
     );
     let colors = Palette::of(ui);
-    let track = selection_fill(&colors, hit.enabled(), f32::from(*checked));
-    let thumb = match (hit.enabled(), *checked) {
+    let track = selection_fill(&colors, hit.enabled(), f32::from(checked));
+    let thumb = match (hit.enabled(), checked) {
         (true, true) => colors.on_primary,
         (true, false) => colors.on_secondary,
         (false, true) => colors.disabled_on_primary,
@@ -139,7 +214,11 @@ pub(super) fn show_switch(ui: &mut Ui, checked: &mut bool, reverse: bool) -> Res
     ui.painter()
         .circle_filled(center(position), diameter * 0.5 * scale, fg);
     focus(ui, &hit, colors.primary);
-    hit.on_hover_cursor(CursorIcon::PointingHand)
+    if interactive {
+        hit.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        hit
+    }
 }
 
 #[derive(Clone, Copy)]

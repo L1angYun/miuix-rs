@@ -25,6 +25,8 @@ struct Viewport {
 #[derive(Default)]
 pub(super) struct SearchPager {
     viewport: Option<Viewport>,
+    search_insets: Option<(f32, f32)>,
+    pub(super) layer: Option<(u64, egui::LayerId)>,
     inline_top: Option<f32>,
     padding: f32,
     motion: Option<Motion>,
@@ -100,8 +102,10 @@ impl Motion {
 }
 
 impl SearchPager {
-    pub(super) fn area(&self, screen: Rect) -> (Rect, f32) {
-        self.viewport.map_or((screen, 0.), |v| (v.bounds, v.inset))
+    pub(super) fn area(&self, screen: Rect) -> (Rect, f32, f32) {
+        let (bounds, inset) = self.viewport.map_or((screen, 0.), |v| (v.bounds, v.inset));
+        let (safe_top, search_top) = self.search_insets.unwrap_or((inset, 0.));
+        (bounds, safe_top, search_top)
     }
 
     pub(super) fn grid_clearance(&self, glass: bool) -> f32 {
@@ -115,6 +119,16 @@ impl SearchPager {
 }
 
 impl Pages {
+    /// The top bar's minimum padding is independent of the host safe area.
+    pub(crate) fn icon_search_insets(&mut self, safe_top: f32, search_top: f32) {
+        self.search_pager.search_insets = Some((safe_top, search_top));
+    }
+
+    pub(crate) fn icon_search_layer(&self, ctx: &Context) -> Option<egui::LayerId> {
+        let (pass, layer) = self.search_pager.layer?;
+        (pass == ctx.cumulative_pass_nr()).then_some(layer)
+    }
+
     pub fn icon_viewport(&mut self, bounds: Rect, inset: f32, header: f32) {
         self.search_pager.viewport = Some(Viewport {
             bounds,
@@ -159,16 +173,27 @@ impl Pages {
     }
 
     fn search_launcher(&mut self, ui: &mut Ui, outer: Rect) {
+        // The launcher is measured after the overlay. Crossing the compact
+        // breakpoint can change its padding while the field is already open.
+        let padding = (outer.height() - HEIGHT - 2. * BOTTOM).clamp(0., MARGIN);
+        let changed = self.search_pager.padding != padding
+            || self.search_pager.inline_top != Some(outer.top());
+        self.search_pager.inline_top = Some(outer.top());
+        self.search_pager.padding = padding;
         if self.searching || self.search_pager.motion.is_some() {
+            if changed {
+                ui.ctx()
+                    .request_discard("Reflow the open icon search from its new launcher");
+                if !ui.ctx().will_discard() {
+                    ui.ctx().request_repaint();
+                }
+            }
             return;
         }
-        let padding = (outer.height() - HEIGHT - 2. * BOTTOM).clamp(0., MARGIN);
         let rect = Rect::from_min_size(
             outer.min + vec2(MARGIN, padding),
             vec2((outer.width() - 2. * MARGIN).max(1.), HEIGHT),
         );
-        self.search_pager.inline_top = Some(rect.top());
-        self.search_pager.padding = padding;
         let colors = Colors::of(ui);
         ui.painter().rect_filled(outer, 0., colors.surface);
         capsule(ui, rect, colors);
@@ -212,11 +237,19 @@ impl Pages {
         }
 
         let screen = ctx.screen_rect();
-        let (bounds, inset) = self.search_pager.area(screen);
+        let (mut bounds, safe_top, search_top) = self.search_pager.area(screen);
+        // appPageSearchInsets moves the whole page. Subtract that offset
+        // from the launch position so the field still starts on its capsule.
+        let density = ctx.pixels_per_point();
+        let clearance = (search_top * density).round() / density;
+        bounds.min.y += clearance.min(bounds.height());
         let padding = self.search_pager.padding;
-        let end = bounds.top() + inset + MARGIN + padding;
-        let start = self.search_pager.inline_top.unwrap_or(end);
-        let top = egui::lerp(start..=end, sample.position);
+        let end = safe_top + MARGIN;
+        let start = self
+            .search_pager
+            .inline_top
+            .map_or(end, |y| (y - bounds.top()).max(0.));
+        let top = bounds.top() + egui::lerp(start..=end, sample.position) + padding;
         let ready = self.searching && sample.position >= 1.;
         let results_alpha = ctx.animate_bool_with_time(
             id.with("result-visibility"),
@@ -236,6 +269,7 @@ impl Pages {
             .frame(Frame::NONE)
             .backdrop_color(Color32::TRANSPARENT)
             .show(ctx, |ui| {
+                self.search_pager.layer = Some((ctx.cumulative_pass_nr(), ui.layer_id()));
                 ui.set_min_size(screen.size());
                 ui.set_clip_rect(bounds.intersect(screen));
                 let colors = Colors::of(ui);

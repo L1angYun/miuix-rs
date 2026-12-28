@@ -172,3 +172,334 @@ fn hidden_effects_skip_deferred_strokes_and_do_not_swallow_content() {
         });
     });
 }
+
+#[test]
+fn all_nine_shader_modes_match_straight_srgb_and_honor_layer_alpha() {
+    use GlassColorBlendMode::*;
+    // These channels span both thresholds of hard light vs overlay.
+    let dst = Color32::from_rgb(24, 128, 216);
+    let cases = [
+        (SrcOver, [190, 64, 170]),
+        (PlusDarker, [6, 0, 139]),
+        (PlusLighter, [210, 166, 255]),
+        (SoftLight, [56, 96, 220]),
+        (HardLight, [175, 64, 224]),
+        (Overlay, [40, 65, 224]),
+        (Luminosity, [31, 135, 223]),
+        (ColorDodge, [209, 152, 247]),
+        (ColorBurn, [6, 26, 197]),
+    ];
+    for (id, (mode, [r, g, b])) in cases.into_iter().enumerate() {
+        let layer = GlassMaterialLayer::from_argb(0xcce8309f, mode);
+        let material = GlassMaterial::new(0.0, layer);
+        assert_eq!(
+            material.blend(dst, 1.0),
+            Color32::from_rgb(r, g, b),
+            "{mode:?}"
+        );
+        assert_eq!(material.blend(dst, -1.0), dst);
+        assert_eq!(
+            material.blend(Color32::TRANSPARENT, 1.0),
+            Color32::TRANSPARENT
+        );
+        assert_eq!(
+            layer.egui_layer().is_some(),
+            matches!(mode, SrcOver | PlusLighter)
+        );
+        let u = material.shader_uniforms(0.5);
+        assert_eq!(u[0], [232.0 / 255.0, 48.0 / 255.0, 159.0 / 255.0, 0.4]);
+        assert_eq!(u[1..3], [[0.0; 4]; 2]);
+        assert_eq!(u[3], [id as f32, 0.0, 0.0, 1.0]);
+    }
+}
+
+#[test]
+fn luminosity_preserves_tone_at_both_gamut_edges_and_burn_dodge_guard_zero() {
+    use GlassColorBlendMode::*;
+    let blend = |mode, src, dst| {
+        GlassMaterial::new(0.0, GlassMaterialLayer::new(src, mode)).blend(dst, 1.0)
+    };
+    assert_eq!(
+        blend(Luminosity, Color32::GREEN, Color32::RED),
+        Color32::from_rgb(255, 106, 106)
+    );
+    assert_eq!(
+        blend(Luminosity, Color32::from_gray(42), Color32::RED),
+        Color32::from_rgb(140, 0, 0)
+    );
+    assert_eq!(
+        blend(ColorBurn, Color32::BLACK, Color32::WHITE),
+        Color32::WHITE
+    );
+    assert_eq!(
+        blend(ColorDodge, Color32::WHITE, Color32::BLACK),
+        Color32::BLACK
+    );
+    assert_eq!(
+        blend(SoftLight, Color32::WHITE, Color32::from_gray(144)),
+        Color32::from_gray(192)
+    );
+}
+
+#[test]
+fn static_materials_match_the_desktop_presets_and_preserve_coverage() {
+    for (material, gray, radius) in [
+        (GlassMaterial::pured_thin_glass(false), 102, 20.0),
+        (GlassMaterial::pured_thin_glass(true), 24, 20.0),
+        (GlassMaterial::popup_view_glass(false), 153, 60.0),
+        (GlassMaterial::popup_view_glass(true), 37, 60.0),
+        (GlassMaterial::action_bar_mask(false), 179, 40.0),
+        (GlassMaterial::action_bar_mask(true), 0, 60.0),
+    ] {
+        assert_eq!(
+            material.blend(Color32::BLACK, 1.0),
+            Color32::from_gray(gray)
+        );
+        assert_eq!(material.blend(Color32::from_black_alpha(77), 1.0).a(), 77);
+        assert_eq!(material.blur_radius_px(1.5), radius * 1.5);
+    }
+    for dark in [false, true] {
+        assert_eq!(
+            GlassMaterial::dialog_glass(dark),
+            GlassMaterial::popup_view_glass(dark)
+        );
+    }
+    let mask = GlassMaterial::action_bar_mask(false);
+    let main = GlassMaterial::popup_view_glass(true);
+    assert_eq!(main.shader_uniforms(1.0)[3], [1.0, 6.0, 3.0, 3.0]);
+    assert_eq!(mask.shader_uniforms(1.0)[3], [5.0, 4.0, 0.0, 2.0]);
+    let combined = main.with_underlay_blur(mask);
+    assert!((combined.blur_radius.powi(2) - 5200.0).abs() < 0.001);
+    assert_eq!(combined.shader_uniforms(1.0), main.shader_uniforms(1.0));
+    let mut clamped = combined;
+    clamped.blur_radius = 150.0;
+    assert_eq!(clamped.blur_radius_px(2.0), 200.0);
+    clamped.blur_radius = -1.0;
+    assert_eq!(clamped.blur_radius_px(2.0), 0.0);
+}
+
+#[test]
+fn material_pass_applies_underlay_then_main_without_double_fading_the_blur() {
+    let screen = Rect::from_min_size(pos2(12.0, 24.0), vec2(320.0, 240.0));
+    let main = GlassMaterial::new(
+        8.0,
+        GlassMaterialLayer::new(Color32::RED, GlassColorBlendMode::SrcOver),
+    );
+    let underlay = GlassMaterial::new(
+        60.0,
+        GlassMaterialLayer::new(Color32::BLUE, GlassColorBlendMode::SrcOver),
+    );
+    let id = TextureId::User(789);
+    let out = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                GlassEffect::new()
+                    .backdrop_texture(TextureId::User(0))
+                    .material([GlassColorLayer::SrcOver(Color32::GREEN)])
+                    .material_with(main, |ui, request| {
+                        assert_eq!(request.rect, bounds());
+                        assert_eq!(request.screen_rect, screen);
+                        assert_eq!(request.blur_radius_px(), 8.0 * ui.pixels_per_point());
+                        assert_eq!(request.noise_coefficient, 0.0);
+                        let mut image = egui::ColorImage::new(
+                            [2, 1],
+                            vec![Color32::from_black_alpha(80), Color32::TRANSPARENT],
+                        );
+                        request.apply_to_blurred(&mut image);
+                        assert_eq!(image.pixels[0].to_array(), [20, 0, 60, 80]);
+                        assert_eq!(image.pixels[1], Color32::TRANSPARENT);
+                        Some(id)
+                    })
+                    .shading(false)
+                    .alpha(0.25)
+                    .noise_coefficient(-1.0)
+                    .underlay_material(underlay)
+                    .paint(ui, bounds());
+            });
+        },
+    );
+    let mesh = out
+        .shapes
+        .iter()
+        .find_map(|entry| match &entry.shape {
+            Shape::Vec(parts) if parts.len() == 1 => match &parts[0] {
+                Shape::Mesh(m) if m.texture_id == id => Some(m),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("renderer texture without a second color layer");
+    assert!(mesh.vertices.iter().any(|v| v.color == Color32::WHITE));
+}
+
+#[test]
+fn noise_is_deterministic_and_preserves_premultiplied_coverage() {
+    let src = Color32::from_rgba_premultiplied(48, 36, 64, 88);
+    assert_eq!(dither_pixel(src, 0.5, 0.5, 0.0), src);
+    let a = dither_pixel(src, 0.5, 0.5, 0.25);
+    assert_eq!(a, dither_pixel(src, 0.5, 0.5, 0.25));
+    assert_ne!(a, dither_pixel(src, 1.5, 0.5, 0.25));
+    assert_eq!(a.a(), 88);
+    assert_eq!(
+        dither_pixel(Color32::TRANSPARENT, 0.5, 0.5, 0.25),
+        Color32::TRANSPARENT
+    );
+}
+
+#[test]
+fn measured_panel_accepts_or_declines_the_host_after_layout() {
+    use crate::GlassPanel;
+    let main = GlassMaterial::pured_thin_glass(false);
+    let out = Context::default().run(Default::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            for supported in [true, false] {
+                let mut requested = None;
+                let panel = GlassPanel::new()
+                    .shadow(None)
+                    .padding(4)
+                    .shading(false)
+                    .material_with(main, |_, request| {
+                        assert_eq!(request.noise_coefficient, 0.0045);
+                        assert_eq!(request.alpha, 0.5);
+                        requested = Some(request.rect);
+                        supported.then_some(TextureId::User(10))
+                    })
+                    .surface_alpha(0.5)
+                    .fill(Color32::BLUE)
+                    .show(ui, |ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(50.0, 32.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 0, Color32::RED);
+                    });
+                assert_eq!(requested, Some(panel.response.rect));
+            }
+            let never =
+                || GlassEffect::new().material_with(main, |_, _| panic!("unexpected render"));
+            never().alpha(0.0).paint(ui, bounds());
+            never().enabled(false).paint(ui, bounds());
+            never().paint(ui, Rect::NOTHING);
+            never().material([]).paint(ui, bounds());
+        });
+    });
+    let content: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|entry| match &entry.shape {
+            Shape::Rect(r) if r.fill.r() > 0 && r.fill.g() == 0 && r.fill.b() == 0 => Some(r.fill),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(content, [Color32::RED, Color32::RED.gamma_multiply(0.5)]);
+    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+        Shape::Vec(parts) if matches!(parts.as_slice(), [Shape::Path(path)] if path.fill == Color32::BLUE.gamma_multiply(0.5))
+    )));
+}
+
+#[test]
+fn same_frame_materials_blur_a_recorded_edge_independently() {
+    use crate::backdrop::LayerBackdrop;
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 40.0));
+    let _ = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let source = LayerBackdrop::new(ui.id().with("edge")).background(Color32::BLACK);
+                source.record(ui, screen, |ui| {
+                    let right = Rect::from_min_max(pos2(32.0, 0.0), screen.max);
+                    ui.painter().rect_filled(right, 0.0, Color32::WHITE);
+                });
+                let layer =
+                    GlassMaterialLayer::new(Color32::TRANSPARENT, GlassColorBlendMode::SrcOver);
+                let mut samples = Vec::new();
+                for (index, radius) in [0.0, 4.0, 14.0].into_iter().enumerate() {
+                    GlassEffect::new()
+                        .material_with(GlassMaterial::new(radius, layer), |ui, request| {
+                            let image = request.sample(ui, &source).expect("recorded edge");
+                            let mut raw = egui::ColorImage::filled([64, 40], Color32::BLACK);
+                            for line in raw.pixels.as_chunks_mut::<64>().0 {
+                                line[32..].fill(Color32::WHITE);
+                            }
+                            request.render_image(&mut raw);
+                            assert!(image[(28, 20)].r().abs_diff(raw[(28, 20)].r()) <= 1);
+                            samples.push(image[(28, 20)].r());
+                            Some(TextureId::User(index as u64 + 1))
+                        })
+                        .shading(false)
+                        .noise_coefficient(0.0)
+                        .paint(ui, screen);
+                }
+                assert_eq!(samples[0], 0);
+                assert!(
+                    samples[0] < samples[1] && samples[1] < samples[2],
+                    "{samples:?}"
+                );
+            });
+        },
+    );
+}
+
+#[test]
+fn dst_in_uses_combined_child_coverage_and_declined_blends_preserve_source_over() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(64.0, 64.0));
+    let ctx = Context::default();
+    for supported in [true, false] {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let effect = GlassEffect::new()
+                        .shape(GlassShape::RECTANGLE)
+                        .fill(Color32::BLUE)
+                        .shading(false)
+                        .content_blend_with(|layers| {
+                            let mask = layers.dst_in(|_| None);
+                            if !supported {
+                                assert!(mask.is_none());
+                                return None;
+                            }
+                            let mask = mask.expect("software mask");
+                            assert_eq!(mask[(4, 4)], Color32::TRANSPARENT);
+                            assert_eq!(mask[(16, 16)].to_array(), [0, 0, 128, 128]);
+                            assert_eq!(mask[(32, 32)].to_array(), [0, 0, 192, 192]);
+                            Some(TextureId::User(88))
+                        });
+                    let effect = if supported {
+                        effect
+                    } else {
+                        effect.backdrop_texture(TextureId::User(99))
+                    };
+                    effect.paint_with(ui, screen, |painter| {
+                        for x in [8.0, 24.0] {
+                            let rect = Rect::from_min_size(pos2(x, 8.0), vec2(32.0, 48.0));
+                            painter.rect_filled(rect, 0.0, Color32::RED.gamma_multiply_u8(128));
+                        }
+                    });
+                });
+            },
+        );
+        let children = out
+            .shapes
+            .iter()
+            .filter(|entry| matches!(&entry.shape, Shape::Rect(r) if r.fill.r() == 128))
+            .count();
+        assert_eq!(children, if supported { 0 } else { 2 });
+        let target = TextureId::User(if supported { 88 } else { 99 });
+        assert!(
+            out.shapes
+                .iter()
+                .any(|entry| matches!(&entry.shape, Shape::Vec(parts)
+                    if matches!(parts.as_slice(), [Shape::Mesh(m)] if m.texture_id == target)
+                ))
+        );
+    }
+}

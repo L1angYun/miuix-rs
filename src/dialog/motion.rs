@@ -1,10 +1,41 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from DialogMotion.kt and DialogContentLayout.kt (Apache-2.0).
-use crate::easing::{DecelerateEasing, folme_spring};
+use crate::easing::{DecelerateEasing, SpringSpec, folme_spring};
+
+/// Advance an underdamped spring and preserve its velocity when reversing.
+fn spring(spec: SpringSpec, x: f32, v: f32, dt: f32) -> (f32, f32) {
+    let decay = spec.damping_ratio * spec.stiffness.sqrt();
+    let w = (spec.stiffness - decay * decay).sqrt();
+    let (s, c) = (w * dt).sin_cos();
+    let envelope = (-decay * dt).exp();
+    (
+        envelope * (x * c + (v + decay * x) * s / w),
+        envelope * (v * c - (decay * v + spec.stiffness * x) * s / w),
+    )
+}
+
+fn glass_dim_duration(spec: SpringSpec, position: f32, velocity: f32, threshold: f32) -> f32 {
+    // Glass dimExitSpec caps the time to the off-screen threshold at 100 ms.
+    // Search only this part of the trajectory, rounded up to whole milliseconds.
+    let mut lo = 1;
+    let mut hi = 100;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if spring(spec, position, velocity, mid as f32 / 1000.).0 <= threshold {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    hi as f32 / 1000.
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Motion {
     open: bool,
+    glass: bool,
+    interrupted: bool,
     pub position: f32,
     pub dim: f32,
     pub back: f32,
@@ -22,6 +53,25 @@ pub(super) struct Motion {
     pub back_dim: f32,
 }
 impl Motion {
+    pub fn new(glass: bool) -> Self {
+        Self {
+            glass,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_open(self) -> bool {
+        self.open
+    }
+
+    fn glass_exit(self) -> SpringSpec {
+        folme_spring(
+            0.97,
+            if self.interrupted { 0.45 } else { 0.33 },
+            Some(0.001),
+        )
+    }
+
     pub fn update(
         &mut self,
         now: f64,
@@ -49,15 +99,27 @@ impl Motion {
                 self.back = 0.;
                 self.back_dim = 0.;
             } else {
-                self.velocity = 0.;
-                // The compact panel exits one dp before the edge. Invert
-                // Decelerate(1.5) to synchronize its scrim to the millisecond.
+                self.interrupted = self.position != 1. || self.velocity != 0.;
+                if centered || !self.glass {
+                    self.velocity = 0.;
+                }
+                // A compact panel exits one dp before the edge. Keep any
+                // committed back translation, including during a spring exit.
                 self.threshold = if centered {
                     0.
                 } else {
                     (self.back + distance.max(1.).recip()).min(1.)
                 };
-                self.exit_dim = if centered {
+                self.exit_dim = if self.glass && !centered {
+                    glass_dim_duration(
+                        self.glass_exit(),
+                        self.position,
+                        self.velocity,
+                        self.threshold,
+                    )
+                } else if self.glass {
+                    0.10
+                } else if centered {
                     0.35
                 } else {
                     let fraction = (self.threshold / self.from.max(0.001)).min(1.);
@@ -100,31 +162,46 @@ impl Motion {
             DecelerateEasing::new(1.5).transform((elapsed / duration.max(0.001)).min(1.))
         };
         if open {
-            self.dim = egui::lerp(self.dim_from..=1., eased(0.30));
-            let spec = folme_spring(
-                if self.centered_at_start { 0.80 } else { 0.82 },
-                0.30,
-                Some(0.001_f32),
-            );
-            let decay = spec.damping_ratio * spec.stiffness.sqrt();
-            let w = (spec.stiffness - decay * decay).sqrt();
-            let (s, c) = (w * dt).sin_cos();
-            let envelope = (-decay * dt).exp();
-            let x = self.position - 1.;
-            let v = self.velocity;
-            self.position = 1. + envelope * (x * c + (v + decay * x) * s / w);
-            self.velocity = envelope * (v * c - (decay * v + spec.stiffness * x) * s / w);
-            if (1. - self.position).abs() < 0.001 && self.velocity.abs() < 0.02 {
-                self.position = 1.;
-                self.velocity = 0.;
-            }
+            let dim_progress = if self.glass {
+                (elapsed / 0.10).min(1.)
+            } else {
+                eased(0.30)
+            };
+            self.dim = egui::lerp(self.dim_from..=1., dim_progress);
+            let damping = if self.centered_at_start {
+                0.8
+            } else if self.glass {
+                0.84
+            } else {
+                0.82
+            };
+            self.advance_spring(folme_spring(damping, 0.30, Some(0.001)), 1., dt);
         } else {
-            self.position = self.from * (1. - eased(0.20));
-            self.dim = self.dim_from * (1. - eased(self.exit_dim));
+            if self.glass && !self.centered_at_start {
+                self.advance_spring(self.glass_exit(), 0., dt);
+            } else {
+                self.position = self.from * (1. - eased(0.20));
+            }
+            let dim_progress = if self.glass {
+                (elapsed / self.exit_dim).min(1.)
+            } else {
+                eased(self.exit_dim)
+            };
+            self.dim = self.dim_from * (1. - dim_progress);
             if self.position <= self.threshold {
                 self.position = 0.;
                 self.dim = 0.;
+                self.velocity = 0.;
             }
+        }
+    }
+    fn advance_spring(&mut self, spec: SpringSpec, target: f32, dt: f32) {
+        let (x, v) = spring(spec, self.position - target, self.velocity, dt);
+        self.position = target + x;
+        self.velocity = v;
+        if x.abs() < 0.001 && v.abs() < spec.stiffness.sqrt() * 0.001 {
+            self.position = target;
+            self.velocity = 0.;
         }
     }
     pub fn finished(self) -> bool {

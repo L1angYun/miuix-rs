@@ -3,7 +3,7 @@
 // Rust adaptation of GlassBottomSheetSurface.kt (Apache-2.0).
 
 use crate::{
-    Palette,
+    Colors, Palette,
     glass_effect::{EdgeStroke, GlassColorLayer, GlassEffect, GlassShape},
     sheets::{SheetPaint, sheet_background},
 };
@@ -16,12 +16,12 @@ impl GlassBottomSheetDefaults {
     pub const INSIDE_MARGIN: Vec2 = Vec2::new(12., 0.);
     pub const CORNER_RADIUS: f32 = 28.;
     pub const MAX_WIDTH: f32 = 640.;
-    pub const PROGRESSIVE_BLUR_RADIUS: f32 = 32.;
-    pub const PROGRESSIVE_BLUR_OVERHANG: f32 = 24.;
+    pub const PROGRESSIVE_BLUR_RADIUS: f32 = 20.;
+    pub const PROGRESSIVE_BLUR_OVERHANG: f32 = 18.;
     pub const BUTTON_SIZE: f32 = 44.;
 
     pub fn container_color(palette: Palette) -> Color32 {
-        sheet_background(palette)
+        sheet_background(palette.into())
     }
 }
 
@@ -132,7 +132,7 @@ impl GlassBottomSheetSurface {
         if !rect.is_positive() {
             return;
         }
-        let p = Palette::of(ui);
+        let p = Colors::of(ui);
         let shape = GlassShape::corners(radius, radius, 0., 0.);
         // Use a single backdrop capture for the panel and any upward overscroll.
         let mut extended = rect;

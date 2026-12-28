@@ -78,6 +78,63 @@ impl Page {
 }
 
 #[test]
+fn snackbar_follows_the_route_without_rewrapping_or_accepting_input_during_back() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut demo = Examples::default();
+    let id = demo.snacks.host.enqueue(
+        Snackbar::new("This message has both an action and a close button.")
+            .action("Undo")
+            .close_button(true)
+            .indefinite(),
+    );
+    let viewport = Rect::from_min_size(egui::pos2(40., 20.), vec2(400., 760.));
+    let mut frame = |translation, interactive| {
+        let mut result = None;
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 800.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let layer = miuix::nav::NavLayer {
+                    key: &"Snackbar",
+                    id: Id::new("snackbar-route"),
+                    index: 1,
+                    translation,
+                    opacity: 1.,
+                    scrim: 0.,
+                    interactive,
+                    resumed: true,
+                    removing: !interactive,
+                };
+                layer.show(ui, viewport, Palette::LIGHT.page_surface, |ui| {
+                    demo.show(ui, "Snackbar");
+                    let message = ctx.read_response(id.with("message")).unwrap();
+                    let action = ctx.read_response(id.with("action")).unwrap();
+                    assert_eq!(message.layer_id, ui.layer_id());
+                    assert_eq!(action.layer_id, ui.layer_id());
+                    assert_eq!(action.enabled(), interactive);
+                    result = Some((message.rect, message.interact_rect, action.rect));
+                });
+            });
+        });
+        result.unwrap()
+    };
+    let rest = frame(0., true);
+    assert_eq!(rest.0, rest.1);
+    assert_eq!(rest.0.bottom(), viewport.bottom() - 12.);
+    for fraction in [-0.25, 0.5] {
+        let moving = frame(fraction, false);
+        let delta = vec2(fraction * viewport.width(), 0.);
+        assert_eq!(moving.0, rest.0.translate(delta));
+        assert_eq!(moving.1, moving.0.intersect(viewport));
+        assert_eq!(moving.2, rest.2.translate(delta));
+    }
+    assert_eq!(frame(0., true), rest);
+}
+
+#[test]
 fn custom_expires_while_indefinite_remains_and_queue_actions_skip_exiting_entries() {
     let mut p = Page::ready();
     let persistent = p.choose("Indefinite");

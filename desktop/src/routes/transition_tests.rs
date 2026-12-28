@@ -252,7 +252,7 @@ fn scrolling_under_the_header_applies_only_its_own_blur_and_blocks_click_through
         if let Some(p) = preview {
             assert_eq!(
                 (p.config.direction, p.config.radius, p.config.curve),
-                (0, 32., 0.6)
+                (0, 20., 1.)
             );
         }
         s.tap_at(covered);

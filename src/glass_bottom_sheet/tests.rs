@@ -193,6 +193,10 @@ fn progressive_header_samples_the_body_then_paints_the_pinned_action() {
                 .progressive_blur(true)
                 .backdrop_texture(PANEL)
                 .progressive_texture(BAND)
+                .progressive_capture(|ui, texture| egui::PaintCallback {
+                    rect: ui.min_rect(),
+                    callback: std::sync::Arc::new(texture),
+                })
                 .scroll_offset(if pass == 0 { 0. } else { 1. })
                 .header_bottom_content(|ui| ui.add_space(12.))
                 .end_action(|ui| {
@@ -217,6 +221,13 @@ fn progressive_header_samples_the_body_then_paints_the_pinned_action() {
         });
         if pass == 2 {
             let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let band = jobs.iter().position(|job| {
+                matches!(&job.primitive, Primitive::Mesh(mesh) if mesh.texture_id == BAND)
+            }).unwrap();
+            assert!(
+                matches!(&jobs[band - 1].primitive, Primitive::Callback(marker)
+                if marker.callback.downcast_ref::<TextureId>() == Some(&BAND))
+            );
             let meshes: Vec<_> = jobs
                 .iter()
                 .filter_map(|job| match &job.primitive {
@@ -230,6 +241,9 @@ fn progressive_header_samples_the_body_then_paints_the_pinned_action() {
                 .position(|m| m.vertices.iter().any(|v| v.color == Color32::RED))
                 .unwrap();
             let header = meshes.iter().position(|m| m.texture_id == BAND).unwrap();
+            let height = meshes[header].calc_bounds().height();
+            // The mesh's antialiasing fringe adds half a pixel at each edge.
+            assert!((height - (98. + 18.)).abs() <= 1.1, "{height}");
             assert!(panel < body && body < header && header + 1 < meshes.len());
         }
     }

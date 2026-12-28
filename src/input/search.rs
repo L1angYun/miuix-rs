@@ -5,7 +5,11 @@
 use super::{
     CLEAR_DIAMETER, CLEAR_END, CLEAR_WIDTH, SEARCH_HEIGHT, SearchClearButton, paint_clear,
 };
-use crate::{Colors, SearchEscape, Symbol, geometry::fill_squircle, typography::TextStyle};
+use crate::{
+    Colors, SearchEscape, Symbol,
+    geometry::fill_squircle,
+    typography::{TextStyle, TextStyles},
+};
 use egui::{
     Align, Color32, Event, Id, ImeEvent, Key, Layout, Margin, Modifiers, PointerButton, Popup,
     Rect, Response, Sense, TextEdit, Ui, UiBuilder, Vec2, Widget, WidgetInfo, vec2,
@@ -42,7 +46,7 @@ pub struct SearchBar<'a> {
     margin: Vec2,
     expanded: Option<bool>,
     enabled: bool,
-    style: TextStyle,
+    style: Option<TextStyle>,
     background: Option<Color32>,
     outside: Option<(f32, Slot<'a>)>,
     content: Option<Slot<'a>>,
@@ -58,7 +62,7 @@ impl<'a> SearchBar<'a> {
             margin: vec2(12., 0.),
             expanded: None,
             enabled: true,
-            style: TextStyle::new(17.).medium(),
+            style: None,
             background: None,
             outside: None,
             content: None,
@@ -97,7 +101,7 @@ impl<'a> SearchBar<'a> {
     }
 
     pub fn text_style(mut self, style: TextStyle) -> Self {
-        self.style = style;
+        self.style = Some(style);
         self
     }
 
@@ -131,6 +135,7 @@ impl Widget for SearchBar<'_> {
 
 #[derive(Clone, Copy, Default)]
 struct State {
+    frame: u64,
     expanded: bool,
     focus_pending: bool,
     had_focus: bool,
@@ -272,9 +277,16 @@ impl SearchBar<'_> {
     }
 
     fn show_inner(self, ui: &mut Ui, key: Id, edit_id: Id, clear_id: Id) -> SearchBarResponse {
-        let mut state = ui.data(|d| d.get_temp::<State>(key)).unwrap_or_default();
+        // Leaving composition cancels the delayed clear. A later bar at the
+        // same layout position may be editing a different hoisted value.
+        let frame = ui.ctx().cumulative_frame_nr();
+        let previous = ui
+            .data(|d| d.get_temp::<State>(key))
+            .filter(|state| frame.wrapping_sub(state.frame) <= 1);
+        let mut state = previous.unwrap_or_default();
+        state.frame = frame;
         let enabled = self.enabled && ui.is_enabled();
-        let animate = ui.style().animation_time > 0.;
+        let animate = ui.style().animation_time > 0. && previous.is_some();
         let now = ui.input(|i| i.time);
         let focused = ui.memory(|m| m.has_focus(edit_id));
         if let Some(expanded) = self.expanded {
@@ -301,12 +313,9 @@ impl SearchBar<'_> {
 
         let colors = Colors::of(ui);
         let rtl = ui.layout().prefer_right_to_left();
+        let ctx = ui.ctx().clone();
         let fade = |id: Id, show: bool| {
-            if animate {
-                ui.ctx().animate_bool_with_time(id, show, 0.22)
-            } else {
-                f32::from(show)
-            }
+            ctx.animate_bool_with_time(id, show, if animate { 0.22 } else { 0. })
         };
         let progress = fade(key.with("visibility"), state.expanded);
         let clear_opacity = fade(clear_id.with("visibility"), !empty);
@@ -320,7 +329,14 @@ impl SearchBar<'_> {
         let outside = progress * action_width;
         let margin = self.margin.x.min((width - outside) * 0.5);
         let field_width = (width - margin * 2. - outside).max(0.);
-        let font = self.style.font_id(ui);
+        let default_style = TextStyles::of(ui).main.medium();
+        let style = self.style.unwrap_or(default_style);
+        let label_style = self.style.unwrap_or(TextStyle {
+            font_size: 17.,
+            ..default_style
+        });
+        let font = style.font_id(ui);
+        let label_font = label_style.font_id(ui);
         let tint = colors.on_surface_container_high;
         let hint = if !state.expanded && empty {
             self.hint
@@ -330,11 +346,16 @@ impl SearchBar<'_> {
         let label = (!hint.is_empty() && field_width > 0.).then(|| {
             let dummy = Rect::from_min_size(egui::Pos2::ZERO, vec2(field_width, SEARCH_HEIGHT));
             let (_, edit, _) = geometry(dummy, reserve_clear, rtl);
-            ui.painter()
-                .layout(hint.to_owned(), font.clone(), tint, edit.width().max(1.))
+            ui.painter().layout(
+                hint.to_owned(),
+                label_font.clone(),
+                tint,
+                edit.width().max(1.),
+            )
         });
         let height = crate::typography::platform_dp(ui, SEARCH_HEIGHT)
-            .max(self.style.line_height_for(ui))
+            .max(style.line_height_for(ui))
+            .max(label_style.line_height_for(ui))
             .max(ui.fonts(|fonts| fonts.row_height(&font)))
             .max(label.as_ref().map_or(0., |g| g.size().y));
         let (_, row) = ui.allocate_space(vec2(width, height + 2. * self.margin.y));
@@ -356,9 +377,6 @@ impl SearchBar<'_> {
             key.with("pad"),
             Sense::click().difference(Sense::focusable_noninteractive()),
         );
-        if enabled && pad.clicked() {
-            ui.memory_mut(|m| m.request_focus(edit_id));
-        }
         let mut edit = ui.new_child(
             UiBuilder::new()
                 .max_rect(edit_rect)
@@ -384,7 +402,7 @@ impl SearchBar<'_> {
                 .frame(false)
                 .hint_text(
                     egui::RichText::new(if wrapped.is_some() { "" } else { hint })
-                        .font(font.clone())
+                        .font(label_font)
                         .color(tint),
                 )
                 .font(font)
@@ -411,18 +429,31 @@ impl SearchBar<'_> {
         if finish {
             clear_value(self.query, &mut response, self.hint);
         }
+        // A press and release may arrive together. TextEdit has already
+        // processed the press outside its own bounds by this point.
+        if enabled && pad.clicked() {
+            response.request_focus();
+        }
         let submitted = enabled
             && !composing
             && response.has_focus()
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // Keep the action and suggestion IDs stable on the first keystroke.
         // The editor can add text on the very frame the pointer targets Cancel.
+        let (target, clear_opacity) = if empty && !self.query.is_empty() {
+            (
+                geometry(field, true, rtl).2,
+                fade(clear_id.with("visibility"), true),
+            )
+        } else {
+            (target, clear_opacity)
+        };
         let mut button_ui = ui.new_child(
             UiBuilder::new()
                 .id_salt(key.with("clear-area"))
                 .max_rect(target),
         );
-        let clear = if reserve_clear && !self.query.is_empty() && target.is_positive() {
+        let clear = if !self.query.is_empty() && target.is_positive() {
             if !enabled {
                 button_ui.disable();
             }
@@ -514,7 +545,9 @@ impl SearchBar<'_> {
             }));
             slot.shrink_clip_rect(row.intersect(bounds));
             if !state.expanded {
+                let opacity = slot.opacity();
                 slot.disable();
+                slot.set_opacity(opacity);
             }
             action(&mut slot);
         }
@@ -526,7 +559,9 @@ impl SearchBar<'_> {
             let mut body = ui.new_child(UiBuilder::new().max_rect(rect));
             body.multiply_opacity(progress);
             if !state.expanded {
+                let opacity = body.opacity();
                 body.disable();
+                body.set_opacity(opacity);
             }
             if progress < 1. {
                 rect.set_height(progress * state.content_height);

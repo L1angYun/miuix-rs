@@ -45,6 +45,7 @@ pub struct PagerState {
     velocity: f32,
     target: usize,
     navigating: bool,
+    spring_remainder_ns: u32,
     drag: Option<Drag>,
     wheel: Option<Wheel>,
     viewport: Option<(Rect, f32, usize)>,
@@ -61,6 +62,7 @@ impl PagerState {
             velocity: 0.,
             target: page,
             navigating: false,
+            spring_remainder_ns: 0,
             drag: None,
             wheel: None,
             viewport: None,
@@ -110,6 +112,7 @@ impl PagerState {
     /// the request. Ordinary per-frame selection sync has no such effect.
     pub fn request_page(&mut self, page: usize) {
         self.navigating = true;
+        self.spring_remainder_ns = 0;
         self.drag = None;
         self.wheel = None;
         self.velocity = 0.;
@@ -150,6 +153,7 @@ impl PagerState {
         if self.target != page {
             self.target = page;
             self.navigating = true;
+            self.spring_remainder_ns = 0;
             // springAnimateToPage restarts from the actual offset at rest.
             self.velocity = 0.;
             self.drag = None;
@@ -165,15 +169,21 @@ impl PagerState {
         } else {
             self.position.round()
         } as usize;
-        // Keep an exceptionally short sample from overshooting a whole page.
-        self.velocity = if self.position == self.target as f32 {
+        self.spring_remainder_ns = 0;
+        let velocity = speed / width;
+        self.velocity = if self.position == self.target as f32 || !velocity.is_finite() {
             0.
         } else {
-            (speed / width).clamp(-12., 12.)
+            velocity
         };
     }
 
     fn step(&mut self, dt: f32, scale: f32, last: usize) {
+        // FloatSpringSpec samples cumulative play time in whole milliseconds.
+        // Carry the fraction forward instead of repeatedly truncating each dt.
+        let ns = (f64::from(dt.clamp(0., 4.)) * 1e9).round() as u32 + self.spring_remainder_ns;
+        self.spring_remainder_ns = ns % 1_000_000;
+        let dt = (ns / 1_000_000) as f32 * 0.001;
         let dest = self.target as f32;
         let omega = (PAGER_STIFFNESS - DECAY * DECAY).sqrt();
         let x = self.position - dest;
@@ -393,7 +403,14 @@ impl PagerState {
         input.smooth_scroll_delta.x = 0.;
     }
 
-    fn input(&mut self, ctx: &Context, viewport: Rect, last: usize, mode: Option<PagerGesture>) {
+    fn input(
+        &mut self,
+        ctx: &Context,
+        viewport: Rect,
+        last: usize,
+        mode: Option<PagerGesture>,
+        owner: Option<egui::LayerId>,
+    ) {
         let geometry = (viewport, ctx.pixels_per_point(), last);
         let resized = self
             .viewport
@@ -410,7 +427,7 @@ impl PagerState {
             || last == 0
             || !viewport.is_finite()
             || !viewport.is_positive()
-            || ctx.memory(|m| m.top_modal_layer().is_some())
+            || ctx.memory(|m| m.top_modal_layer().is_some_and(|top| Some(top) != owner))
             || egui::Popup::is_any_open(ctx)
         {
             self.drag = None;
@@ -547,7 +564,8 @@ impl PagerState {
 
     /// Follow a selected tab, returning the destination after a possible swipe.
     /// Use [`Self::update_selection`] instead for a tab that tracks drag progress.
-    /// The viewport excludes fixed navigation controls.
+    /// The viewport excludes fixed navigation controls. `snap` affects
+    /// commanded page changes, not gestures released between pages.
     pub fn update(
         &mut self,
         ctx: &Context,
@@ -557,6 +575,40 @@ impl PagerState {
         gesture: Option<PagerGesture>,
         snap: bool,
     ) -> usize {
+        self.update_owned((ctx, None), selected, count, viewport, gesture, snap)
+    }
+
+    /// Like [Self::update], but allow swipes inside the topmost modal when
+    /// the pager belongs to that modal. Underlying layers remain blocked.
+    pub fn update_in(
+        &mut self,
+        ui: &egui::Ui,
+        selected: usize,
+        count: usize,
+        viewport: Rect,
+        gesture: Option<PagerGesture>,
+        snap: bool,
+    ) -> usize {
+        self.update_owned(
+            (ui.ctx(), Some(ui.layer_id())),
+            selected,
+            count,
+            viewport,
+            gesture.filter(|_| ui.is_enabled()),
+            snap,
+        )
+    }
+
+    fn update_owned(
+        &mut self,
+        host: (&Context, Option<egui::LayerId>),
+        selected: usize,
+        count: usize,
+        viewport: Rect,
+        gesture: Option<PagerGesture>,
+        snap: bool,
+    ) -> usize {
+        let (ctx, owner) = host;
         let last = count.saturating_sub(1);
         let selected = self.requested.take().unwrap_or(selected);
         self.select(selected.min(last));
@@ -564,10 +616,12 @@ impl PagerState {
         let frame = ctx.cumulative_frame_nr();
         if self.frame != Some(frame) {
             self.frame = Some(frame);
-            self.input(ctx, viewport, last, gesture);
+            self.input(ctx, viewport, last, gesture, owner);
             self.horizontal_children.clear();
             if !self.is_dragging() {
-                if snap || ctx.style().animation_time <= 0. {
+                // A wide rail snaps commanded page changes only. A touch
+                // release still runs the paging spring in that layout.
+                if (snap && self.navigating) || ctx.style().animation_time <= 0. {
                     self.position = self.target as f32;
                     self.velocity = 0.;
                 } else if self.position != self.target as f32 || self.velocity != 0. {

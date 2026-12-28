@@ -6,7 +6,9 @@
 
 use crate::{
     Palette,
-    glass_effect::{EdgeStroke, GlassEffect, GlassShadow, GlassShape},
+    glass_effect::{
+        EdgeStroke, GlassEffect, GlassMaterial, GlassMaterialRequest, GlassShadow, GlassShape,
+    },
 };
 use egui::{Color32, Frame, InnerResponse, Shape, TextureId, Ui};
 
@@ -53,6 +55,27 @@ impl<'a> GlassPanel<'a> {
 
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
         self.effect = self.effect.backdrop_texture(texture);
+        self
+    }
+
+    /// Resolve the material once the panel's padded bounds are known.
+    /// See [GlassEffect::material_with] for the screen-space texture contract.
+    pub fn material_with(
+        mut self,
+        material: GlassMaterial,
+        render: impl FnOnce(&Ui, GlassMaterialRequest) -> Option<TextureId> + 'a,
+    ) -> Self {
+        self.effect = self.effect.material_with(material, render);
+        self
+    }
+
+    pub fn underlay_material(mut self, underlay: impl Into<Option<GlassMaterial>>) -> Self {
+        self.effect = self.effect.underlay_material(underlay);
+        self
+    }
+
+    pub fn noise_coefficient(mut self, coefficient: f32) -> Self {
+        self.effect = self.effect.noise_coefficient(coefficient);
         self
     }
 

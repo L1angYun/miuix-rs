@@ -21,22 +21,26 @@ use crate::{
     glass::{Badges, nav_content},
 };
 use egui::{
-    Color32, CursorIcon, FontId, Key, Pos2, Rect, Response, Sense, Shape, Stroke, TextureId, Ui,
-    Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
+    Color32, CursorIcon, Key, Pos2, Rect, Response, Sense, Shape, Stroke, TextureId, Ui, Vec2,
+    Widget, WidgetInfo, WidgetType, pos2, response::Flags, vec2,
 };
+
+mod interaction;
+use interaction::{Edge, Gesture, PressTargets};
 
 const MARGIN: f32 = GlassNavigationRail::MARGIN;
 const HEADER: f32 = 60.;
 const FIRST: f32 = 64.;
 const PITCH: f32 = 46.;
 const ROW: f32 = 42.;
-const CAPSULE: f32 = 44.;
+const CAPSULE: f32 = GlassNavigationRail::COLLAPSED_HEIGHT;
 const DIVIDER: f32 = 17.;
 const CONTENT_PADDING: f32 = 12.;
 const LABEL_START: f32 = CONTENT_PADDING + 36.;
 const LABEL_INSETS: f32 = LABEL_START + CONTENT_PADDING;
 const BADGE_SPACING: f32 = 4.;
 const BADGE_RESERVE: f32 = 32.; // Twice BadgeDefaults.LargeSize, also for dots.
+const TOUCH_SLOP: f32 = 8.;
 
 /// The toggle is pinned while the destination column scrolls. In the
 /// capsule, drag horizontally. Expanded vertical drags are for scrolling.
@@ -62,6 +66,12 @@ pub struct GlassNavigationRail<'a> {
 impl<'a> GlassNavigationRail<'a> {
     pub const EXPANDED_WIDTH: f32 = 250.;
     pub const MARGIN: f32 = 12.;
+    /// The capsule is the same height as a glass top bar button.
+    pub const COLLAPSED_HEIGHT: f32 = crate::GlassTopAppBar::BUTTON_SIZE;
+    /// Offset within the top bar's 52-point row after applying safe insets.
+    pub const COLLAPSED_TOP: f32 = (52. - Self::COLLAPSED_HEIGHT) * 0.5;
+    /// Minimum inset above the built-in top offset.
+    pub const MIN_TOP_INSET: f32 = Self::MARGIN - Self::COLLAPSED_TOP;
 
     pub fn new(selected: &'a mut usize, labels: &'a [&'a str], icons: &'a [Symbol]) -> Self {
         Self {
@@ -127,6 +137,17 @@ impl<'a> GlassNavigationRail<'a> {
             d.insert_temp(id.with("rail.start.read"), frame);
             d.get_temp::<LayoutSample>(id.with("rail.layout"))
                 .map(|s| s.start)
+        })
+    }
+
+    /// Target width of the collapsed capsule in points. Like
+    /// [Self::collapsed_start], this is independent of the current morph.
+    pub fn collapsed_width(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            d.insert_temp(id.with("rail.width.read"), frame);
+            d.get_temp::<LayoutSample>(id.with("rail.layout"))
+                .map(|s| s.width)
         })
     }
 
@@ -248,10 +269,28 @@ fn row_content(
     )
 }
 
+// Compose subtracts measured integer widths before centering. Subtracting
+// dp edges first can put a half pixel just below the rounding threshold.
+fn centered_inset(outer: f32, inner: f32, native_scale: Option<f32>) -> f32 {
+    if let Some(scale) = native_scale {
+        let spare = (outer * scale).round() - (inner * scale).round();
+        (spare * 0.5).round() / scale
+    } else {
+        (outer - inner) * 0.5
+    }
+}
+
 // Secondary destinations retain their full icon column even while only part
 // of the row is visible. Primary labels start in the *original* slot, not
 // in the rectangle that is already halfway to the expanded width.
-fn label_geometry(slot: f32, label: f32, item: f32, t: f32, primary: bool) -> (f32, f32) {
+fn label_geometry(
+    slot: f32,
+    label: f32,
+    item: f32,
+    t: f32,
+    primary: bool,
+    native_scale: Option<f32>,
+) -> (f32, f32) {
     let expanded = (item - LABEL_INSETS).max(1.);
     if !primary {
         return (LABEL_START, expanded);
@@ -263,7 +302,7 @@ fn label_geometry(slot: f32, label: f32, item: f32, t: f32, primary: bool) -> (f
         expanded
     };
     (
-        (slot - source) * 0.5,
+        centered_inset(slot, source, native_scale),
         egui::lerp(source..=expanded, t).max(minimum).max(1.),
     )
 }
@@ -392,6 +431,7 @@ struct LayoutSample {
     frame: u64,
     flight: Flight,
     start: f32,
+    width: f32,
 }
 
 // The panel and primary icons use different tween durations. Retarget from
@@ -471,9 +511,11 @@ impl Widget for GlassNavigationRail<'_> {
             .unwrap_or_else(|| ui.next_auto_id().with("glass_rail"));
         let animate = ui.style().animation_time > 0.;
         let rtl = ui.layout().prefer_right_to_left();
-        let style = crate::typography::TextStyles::default().body1;
+        let style = crate::typography::TextStyles::of(ui).body1;
         let native = crate::typography::uses_platform_metrics(ui);
+        let font = style.font_id(ui);
         let scale = ui.pixels_per_point();
+        let native_scale = native.then_some(scale);
         let snap = |dp: f32| {
             if native {
                 (dp * scale).round() / scale
@@ -505,11 +547,7 @@ impl Widget for GlassNavigationRail<'_> {
                     return (ui.painter().layout_job(job).size().x * scale).ceil() / scale;
                 }
                 ui.painter()
-                    .layout_no_wrap(
-                        (*label).into(),
-                        FontId::proportional(style.font_size),
-                        Color32::WHITE,
-                    )
+                    .layout_no_wrap((*label).into(), font.clone(), Color32::WHITE)
                     .size()
                     .x
                     .ceil()
@@ -582,7 +620,7 @@ impl Widget for GlassNavigationRail<'_> {
         if self.id.is_some() {
             // The host's title follows the target obstruction, independently
             // of the capsule's animated width while badges appear or fade.
-            let start = if badge_alpha
+            let target_width = if badge_alpha
                 .iter()
                 .enumerate()
                 .any(|(i, &a)| a != f32::from(self.badges.get(i).is_some()))
@@ -594,29 +632,31 @@ impl Widget for GlassNavigationRail<'_> {
                         label + BADGE_RESERVE * f32::from(self.badges.get(i).is_some())
                     })
                     .collect();
-                let target = collapsed_slots(&targets, viewport.width(), self.toggle, snap).0;
-                (viewport.width() - target) * 0.5
+                collapsed_slots(&targets, viewport.width(), self.toggle, snap).0
             } else {
-                collapsed_start
+                collapsed_w
             };
+            let start = (viewport.width() - target_width) * 0.5;
             let remeasure = ui.data_mut(|d| {
                 let key = id.with("rail.layout");
-                let read = d.get_temp::<u64>(id.with("rail.start.read")) == Some(frame);
-                let changed = read
-                    && d.get_temp::<LayoutSample>(key)
-                        .is_none_or(|s| s.start != start);
+                let previous = d.get_temp::<LayoutSample>(key);
+                let read_start = d.get_temp::<u64>(id.with("rail.start.read")) == Some(frame);
+                let read_width = d.get_temp::<u64>(id.with("rail.width.read")) == Some(frame);
+                let changed = read_start && previous.is_none_or(|s| s.start != start)
+                    || read_width && previous.is_none_or(|s| s.width != target_width);
                 d.insert_temp(
                     key,
                     LayoutSample {
                         frame,
                         flight: state.flight,
                         start,
+                        width: target_width,
                     },
                 );
                 changed
             });
             if remeasure {
-                ui.ctx().request_discard("Miuix rail capsule start");
+                ui.ctx().request_discard("Miuix rail capsule geometry");
             }
         }
         let x = egui::lerp(collapsed_start..=MARGIN, state.flight.start.value);
@@ -688,29 +728,31 @@ impl Widget for GlassNavigationRail<'_> {
         let mut rows = Vec::with_capacity(count);
         let mut hits = Vec::with_capacity(count);
         let drag_rows = !expanded || max_scroll == 0.;
-        let (cancel, press, down, release, origin) = ui.input(|i| {
+        let (cancel, press, down) = ui.input(|i| {
             (
                 i.key_pressed(Key::Escape)
                     || !i.focused
-                    || i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::WindowFocused(false)
-                                | egui::Event::Touch {
-                                    phase: egui::TouchPhase::Cancel,
-                                    ..
-                                }
-                        )
-                    }),
+                    || (i.pointer.primary_down() && !i.pointer.has_pointer())
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::WindowFocused(false))),
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
-                i.pointer.primary_released(),
-                i.pointer.press_origin(),
             )
         });
-        // pointerInput(interaction, layoutDirection) is restarted on RTL
-        // changes; a press must never finish in the opposite coordinate frame.
-        let cancel = cancel || state.drag.is_some_and(|gesture| gesture.rtl != rtl);
+        // Removing the panel disposes its recognizer, even if the same id
+        // returns later. Keep the retained expansion and scroll state.
+        if state.frame != u64::MAX && frame.wrapping_sub(state.frame) > 1 {
+            state.drag = None;
+            state.key = None;
+            state.cancelled = true;
+        }
+        let cancel = cancel
+            || !ui.is_enabled()
+            || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
+            || state
+                .drag
+                .is_some_and(|d| d.invalidated(rtl, scale, slots[0]));
         if press {
             state.cancelled = false;
         }
@@ -718,11 +760,10 @@ impl Widget for GlassNavigationRail<'_> {
             state.cancelled = true;
         }
         // Move focus and reveal it before making any hit or paint rectangles.
-        if !ui.is_enabled() || cancel || focus != state.key.map(|(owner, _)| owner) {
+        if cancel || focus != state.key.map(|(owner, _)| owner) {
             state.key = None;
         }
         if let Some(from) = focus
-            && ui.is_enabled()
             && !cancel
             && fresh
         {
@@ -756,7 +797,12 @@ impl Widget for GlassNavigationRail<'_> {
                 }
             }
         }
-        let mut captured = false;
+        // Input preceded this frame's animation step. Resolve a new down
+        // against the rows that were actually on screen when it happened.
+        let targets = (fresh && press && !cancel).then(|| PressTargets::read(ui, id, self.primary));
+        let mut activation = None;
+        let clip = ui.clip_rect();
+        ui.shrink_clip_rect(body);
         for i in 0..count {
             let t = state.row_fraction(i, self.primary);
             let tab = i.min(self.primary - 1);
@@ -789,8 +835,10 @@ impl Widget for GlassNavigationRail<'_> {
             } else {
                 Sense::click()
             };
+            // Keep the full slot for normalized hit distances, and the
+            // clipped interact_rect to exclude the pinned header.
             let mut hit = ui
-                .interact(clipped, id.with(i), sense)
+                .interact(row, id.with(i), sense)
                 .on_hover_cursor(CursorIcon::PointingHand);
             if hit.enabled() && !cancel {
                 let mut activated = false;
@@ -816,8 +864,7 @@ impl Widget for GlassNavigationRail<'_> {
                             {
                                 if *pressed {
                                     // egui synthesizes a click on key down, including repeats.
-                                    hit.flags
-                                        .remove(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+                                    hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
                                     if !repeat && state.key.is_none() {
                                         state.key = Some((i, *key));
                                     }
@@ -829,90 +876,34 @@ impl Widget for GlassNavigationRail<'_> {
                         }
                     });
                 }
-                if activated || (hit.clicked() && !state.cancelled && state.drag.is_none()) {
-                    selected = Some(i);
-                }
-                if (drag_rows || state.drag.is_some())
-                    && i < self.primary
-                    && hit.is_pointer_button_down_on()
-                    && down
+                // The primary group has one pointer recognizer. Keep native
+                // clicks for secondary rows and accessibility actions.
+                if fresh
+                    && (activated
+                        || hit.flags.contains(Flags::FAKE_PRIMARY_CLICKED)
+                        || (i >= self.primary && !state.cancelled && hit.clicked()))
                 {
-                    captured = true;
-                    if press
-                        && state.drag.is_none()
-                        && let Some(start) = origin
-                    {
-                        let local = if rtl {
-                            row.right() - start.x
-                        } else {
-                            start.x - row.left()
-                        };
-                        let grab = (local / row.width().max(1.)).clamp(0., 1.)
-                            * (slots[tab + 1] - slots[tab]);
-                        state.drag = Some(Gesture {
-                            origin: start,
-                            horizontal: !expanded,
-                            dragging: false,
-                            rtl,
-                            index: i,
-                            last_x: start.x,
-                            grab,
-                            position: slots[tab] + grab,
-                            edges: [slots[tab], slots[tab + 1]],
-                            follow: false,
-                        });
-                    }
+                    activation = Some(i);
                 }
             }
             hits.push(Some(hit));
         }
-        if !ui.is_enabled() || cancel || state.cancelled || (!captured && !release) {
+        ui.set_clip_rect(clip);
+        if cancel || state.cancelled {
             state.drag = None;
-        } else if let Some(mut drag) = state.drag {
-            // Use each motion event in order. A reversal or vertical movement
-            // later in the same frame must not undo an accepted horizontal drag.
-            let density = ui.pixels_per_point();
-            let cancelled = ui.input(|input| {
-                let mut tracking = !press;
-                for event in &input.events {
-                    match *event {
-                        egui::Event::PointerMoved(pos) if tracking => {
-                            if !drag.update(pos, false, &slots, &rows, density) {
-                                return true;
-                            }
-                        }
-                        egui::Event::PointerButton {
-                            button: egui::PointerButton::Primary,
-                            pos,
-                            pressed,
-                            ..
-                        } => {
-                            if !pressed && tracking {
-                                drag.update(pos, true, &slots, &rows, density);
-                                break;
-                            }
-                            tracking = pressed;
-                        }
-                        _ => {}
-                    }
-                }
-                false
-            });
-            if cancelled {
-                state.drag = None;
-                state.cancelled = true;
-            } else if release {
-                selected = Some(drag.index);
-                state.drag = None;
-            } else {
-                state.drag = Some(drag);
+        } else if fresh && (targets.is_some() || state.drag.is_some()) {
+            activation = state
+                .gestures(ui, targets.as_ref(), &slots, &rows, rtl)
+                .or(activation);
+        }
+        if fresh {
+            state.activation = activation.map(|i| (i, *self.selected != i));
+            if let Some(index) = activation {
+                selected = Some(index);
+                *self.selected = index;
             }
         }
-        if ui.is_enabled()
-            && let Some(index) = selected
-            && *self.selected != index
-        {
-            *self.selected = index;
+        if let Some((_, true)) = state.activation {
             response.mark_changed();
             ui.ctx().request_repaint();
         }
@@ -928,15 +919,7 @@ impl Widget for GlassNavigationRail<'_> {
             .unwrap_or(state.last_primary);
         let aim = horizontal_drag.map_or([slots[tab], slots[tab + 1]], |d| d.edges);
         for (i, edge) in state.indicator.iter_mut().enumerate() {
-            let lead = (aim[i] > edge.value) == (i == 1);
-            let (damping, period) = if state.drag.is_some_and(|d| d.follow) {
-                (1., 0.15)
-            } else if lead {
-                (0.7, 0.4)
-            } else {
-                (0.75, 0.5)
-            };
-            moving |= edge.step(aim[i], std::f32::consts::TAU / period, damping, spring_dt);
+            moving |= edge.step(aim[i], i == 1, horizontal_drag, spring_dt);
         }
         let painter = ui.painter_at(body);
         if let Some(active) = active {
@@ -959,9 +942,9 @@ impl Widget for GlassNavigationRail<'_> {
             );
             let fraction = state.row_fraction(active, self.primary);
             let start = state.indicator[0]
-                .value
+                .value()
                 .clamp(slots[0], slots[self.primary]);
-            let end = state.indicator[1].value.clamp(start, slots[self.primary]);
+            let end = state.indicator[1].value().clamp(start, slots[self.primary]);
             let collapsed = Rect::from_min_max(pos2(start, 3.), pos2(end, 41.));
             let column = Rect::from_min_size(
                 pos2(MARGIN, row_top(active, self.primary) - state.offset),
@@ -1024,7 +1007,18 @@ impl Widget for GlassNavigationRail<'_> {
             if visibility == 0. || !row.intersects(body) || !row.is_positive() {
                 continue;
             }
-            if let Some(hit) = hit {
+            if let Some(mut hit) = hit {
+                if state.activation.is_some_and(|(index, _)| index == i) {
+                    if !hit.clicked() {
+                        hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+                    }
+                } else {
+                    hit.flags
+                        .remove(Flags::CLICKED | Flags::FAKE_PRIMARY_CLICKED);
+                }
+                if primary {
+                    hit.flags.remove(Flags::LONG_TOUCHED);
+                }
                 hit.widget_info(|| {
                     WidgetInfo::selected(
                         WidgetType::RadioButton,
@@ -1033,12 +1027,13 @@ impl Widget for GlassNavigationRail<'_> {
                         self.labels[i],
                     )
                 });
-                if expanded && hit.hovered() && hit.enabled() {
-                    let alpha = if hit.is_pointer_button_down_on() {
-                        0.1
-                    } else {
-                        0.05
-                    };
+                let held = if primary {
+                    state.drag.is_some_and(|g| !g.horizontal && g.index == i)
+                } else {
+                    hit.is_pointer_button_down_on()
+                };
+                if hit.enabled() && (held || expanded && hit.hovered()) {
+                    let alpha = if held { 0.1 } else { 0.05 };
                     fill_squircle(
                         &painter,
                         row,
@@ -1085,6 +1080,7 @@ impl Widget for GlassNavigationRail<'_> {
                 item_width,
                 t,
                 primary,
+                native_scale,
             );
             let row_bg = painter.add(Shape::Noop);
             let row_painter = painter.with_clip_rect(row);
@@ -1094,17 +1090,13 @@ impl Widget for GlassNavigationRail<'_> {
                 job.break_on_newline = false;
                 job
             } else {
-                egui::text::LayoutJob::simple_singleline(
-                    self.labels[i].into(),
-                    FontId::proportional(style.font_size),
-                    color,
-                )
+                egui::text::LayoutJob::simple_singleline(self.labels[i].into(), font.clone(), color)
             };
             job.wrap = egui::text::TextWrapping::truncate_at_width(text_w);
             let text = row_painter.layout_job(job);
             let (mut at, icon_center, bounds) = row_content(
                 row,
-                snap(collapsed_lead),
+                collapsed_lead,
                 t,
                 text.size(),
                 badge_size,
@@ -1158,15 +1150,8 @@ impl Widget for GlassNavigationRail<'_> {
         if self.toggle {
             // The header Box centers the hit target, which itself centers
             // the icon. Each placement rounds independently in pixels.
-            let centered = |outer: f32, inner: f32| {
-                if native {
-                    (0.5 * ((outer * scale).round() - (inner * scale).round())).round() / scale
-                } else {
-                    (outer - inner) * 0.5
-                }
-            };
             let size = if expanded { CAPSULE } else { 38. };
-            let inset = centered(CAPSULE, size);
+            let inset = centered_inset(CAPSULE, size, native_scale);
             let origin = pos2(snap(6. + 10. * morph) + inset, snap(12. * morph) + inset);
             let button = relative_rect(
                 panel,
@@ -1189,7 +1174,7 @@ impl Widget for GlassNavigationRail<'_> {
                 )
             });
             let glyph = Rect::from_min_size(
-                button.min + Vec2::splat(centered(size, 28.)),
+                button.min + Vec2::splat(centered_inset(size, 28., native_scale)),
                 Vec2::splat(snap(28.)),
             );
             let painter = ui.painter_at(panel);
@@ -1262,85 +1247,6 @@ fn easing(x: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-#[derive(Clone, Copy)]
-struct Gesture {
-    origin: Pos2,
-    horizontal: bool,
-    dragging: bool,
-    rtl: bool,
-    index: usize,
-    grab: f32,
-    position: f32,
-    last_x: f32,
-    edges: [f32; 2],
-    follow: bool,
-}
-
-impl Gesture {
-    fn update(
-        &mut self,
-        pos: Pos2,
-        release: bool,
-        slots: &[f32],
-        rows: &[Rect],
-        density: f32,
-    ) -> bool {
-        let delta = pos - self.origin;
-        if !release && !self.dragging {
-            if delta.y.abs() > 8. && delta.y.abs() > delta.x.abs() {
-                return false;
-            }
-            if delta.x.abs() > 8. {
-                if !self.horizontal {
-                    return false;
-                }
-                self.dragging = true;
-            }
-        }
-        if !self.horizontal {
-            return true;
-        }
-        // Integrate pointer deltas in logical slot coordinates, even if
-        // badge changes or morphing move the slot under a stationary finger.
-        let scale = (slots[self.index + 1] - slots[self.index]) / rows[self.index].width().max(1.);
-        let dx = (pos.x - self.last_x) * scale * if self.rtl { -1. } else { 1. };
-        self.last_x = pos.x;
-        self.position += dx;
-        if release {
-            if self.dragging || delta.x != 0. {
-                self.index = slot_at(slots, self.position);
-            }
-        } else if self.dragging && dx != 0. {
-            let index = slot_at(slots, self.position);
-            let w = drag_width(slots, self.position);
-            let min = slots[0] - 3.;
-            let max = slots[slots.len() - 1] + 3.;
-            let left = (self.position - self.grab).clamp(min, (max - w).max(min));
-            let right = left + w;
-            self.follow = index == self.index;
-            let trail = if self.follow {
-                (dx.abs() * 4.).min(60. / density)
-            } else {
-                0.
-            };
-            self.edges = [
-                if dx > 0. && right < max {
-                    left - trail
-                } else {
-                    left
-                },
-                if dx < 0. && left > min {
-                    right + trail
-                } else {
-                    right
-                },
-            ];
-            self.index = index;
-        }
-        true
-    }
-}
-
 #[derive(Clone)]
 struct State {
     expanded: bool,
@@ -1349,17 +1255,19 @@ struct State {
     frame: u64,
     panel_height: f32,
     key: Option<(usize, Key)>,
+    activation: Option<(usize, bool)>,
     rows: Vec<Spring>,
     badge_text: Vec<Option<std::sync::Arc<str>>>,
     badge_style: Vec<crate::surfaces::BadgeStyle>,
     height: Spring,
     flight: Flight,
     toggle: Spring,
-    indicator: [Spring; 2],
+    indicator: [Edge; 2],
     scale: Spring,
     fill: Spring,
     offset: f32,
     speed: f32,
+    scrolling: bool,
     drag: Option<Gesture>,
     cancelled: bool,
 }
@@ -1381,17 +1289,19 @@ impl State {
             frame: u64::MAX,
             panel_height: 0.,
             key: None,
+            activation: None,
             rows: vec![fraction; count + usize::from(primary < count)],
             badge_text: vec![None; primary],
             badge_style: vec![Default::default(); primary],
             height: fraction,
             flight: Flight::at(expanded),
             toggle: fraction,
-            indicator: [Spring::at(slots[main]), Spring::at(slots[main + 1])],
+            indicator: [Edge::at(slots[main]), Edge::at(slots[main + 1])],
             scale: Spring::at(1.),
             fill: Spring::at(0.),
             offset: 0.,
             speed: 0.,
+            scrolling: false,
             drag: None,
             cancelled: false,
         }
@@ -1416,7 +1326,7 @@ impl State {
                 self.cancelled = true;
             }
             let tab = self.last_primary;
-            self.indicator = [Spring::at(slots[tab]), Spring::at(slots[tab + 1])];
+            self.indicator = [Edge::at(slots[tab]), Edge::at(slots[tab + 1])];
         }
         true
     }
@@ -1442,6 +1352,7 @@ impl State {
         self.offset = self.offset.clamp(0., max);
         if max <= 0. || !ui.is_enabled() {
             self.speed = 0.;
+            self.scrolling = false;
             return;
         }
         // Scrolling is not an extra tab stop before the first destination.
@@ -1456,16 +1367,38 @@ impl State {
         } else {
             0.
         };
-        if drag.dragged() {
-            self.offset -= drag.drag_delta().y;
+        if drag.dragged_by(egui::PointerButton::Primary) {
+            // Sense::DRAG is active immediately. The frame's pointer delta
+            // can include motion made *before* down. Start at the actual
+            // press and leave small tap movements to the row recognizer.
+            if drag.drag_started() {
+                self.scrolling = false;
+            }
+            if self.scrolling {
+                self.offset -= drag.drag_delta().y;
+            } else if let Some((origin, pos)) =
+                ui.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos()))
+            {
+                let scale = ui
+                    .ctx()
+                    .layer_transform_from_global(ui.layer_id())
+                    .unwrap_or_default()
+                    .scaling;
+                let movement = (pos.y - origin.y) * scale;
+                if movement.abs() > TOUCH_SLOP {
+                    self.offset -= movement - TOUCH_SLOP.copysign(movement);
+                    self.scrolling = true;
+                }
+            }
             self.speed = 0.;
         } else if wheel != 0. {
             self.offset += wheel;
             self.speed = 0.;
         } else {
-            if drag.drag_stopped() {
+            if self.scrolling && drag.drag_stopped_by(egui::PointerButton::Primary) {
                 self.speed = -ui.input(|i| i.pointer.velocity().y);
             }
+            self.scrolling = false;
             self.offset += self.speed * dt;
             self.speed *= (-8. * dt).exp();
             if self.speed.abs() < 1. || self.offset <= 0. || self.offset >= max {

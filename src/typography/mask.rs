@@ -14,6 +14,8 @@ use egui::{
 };
 use std::sync::{Arc, Weak};
 
+mod desktop;
+
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +30,7 @@ pub(crate) struct Mask {
     pub(crate) label: String,
     em: f32,
     half: bool,
+    ink: Option<u8>,
     pub(crate) texture: TextureHandle,
     offset: egui::Vec2,
 }
@@ -60,6 +63,7 @@ pub(crate) struct Run<'a> {
     pub label: &'a str,
     pub em: f32,
     pub half: bool,
+    pub ink: Option<u8>,
     pub origin: Pos2,
     pub color: Color32,
     pub cache_id: Id,
@@ -77,6 +81,7 @@ impl Run<'_> {
             label,
             em,
             half,
+            ink,
             origin,
             color,
             cache_id: id,
@@ -88,6 +93,7 @@ impl Run<'_> {
             let index = cache.iter().position(|m| {
                 m.em == em
                     && m.half == half
+                    && m.ink == ink
                     && m.label == label
                     && std::ptr::eq(m.face.as_ptr(), Arc::as_ptr(&face))
             })?;
@@ -116,6 +122,7 @@ impl Run<'_> {
                         label: label.into(),
                         em,
                         half,
+                        ink,
                         texture: texture.clone(),
                         offset,
                     },
@@ -158,6 +165,7 @@ fn shaped_ink(
     em: f32,
     desktop: bool,
     center: Option<bool>,
+    coverage_key: Option<u8>,
 ) -> Option<(ColorImage, egui::Vec2)> {
     let font = FontRef::try_from_slice_and_index(&face.font, face.index).ok()?;
     let units = font.units_per_em()?;
@@ -203,6 +211,11 @@ fn shaped_ink(
         ));
         outlines.push(outline);
     }
+    if let Some(ink) = coverage_key
+        && let Some(bitmap) = desktop::rasterize(face, &outlines, bounds, em, ink)
+    {
+        return Some(bitmap);
+    }
     coverage(outlines, bounds)
 }
 
@@ -226,6 +239,27 @@ pub(crate) fn platform_label(
     galley: &Galley,
     center_baseline: Pos2,
     color: Color32,
+) -> bool {
+    platform_line(painter, galley, center_baseline, color, true)
+}
+
+/// Place a left-aligned run at the edge of its measured layout box. Rounding
+/// the box width must not move the glyphs by half of the rounding remainder.
+pub(crate) fn platform_title(
+    painter: &Painter,
+    galley: &Galley,
+    left_baseline: Pos2,
+    color: Color32,
+) -> bool {
+    platform_line(painter, galley, left_baseline, color, false)
+}
+
+fn platform_line(
+    painter: &Painter,
+    galley: &Galley,
+    baseline: Pos2,
+    color: Color32,
+    centered: bool,
 ) -> bool {
     let Some(first) = galley.job.sections.first() else {
         return false;
@@ -265,25 +299,36 @@ pub(crate) fn platform_label(
         return false;
     };
     let max = ctx.input(|i| i.max_texture_side);
-    let cx = (center_baseline.x * density * 2.).round() * 0.5;
-    let half = cx.fract() != 0.;
-    let origin = pos2(cx.floor(), (center_baseline.y * density).round());
-    let fits = |[w, h]: [usize; 2], offset: egui::Vec2| {
-        let radius = 0.5 * galley.job.wrap.max_width * density;
-        let left = cx.floor() + offset.x - center_baseline.x * density;
-        w.max(h) <= max && left >= (-radius).floor() && left + w as f32 <= radius.ceil()
+    let cx = if centered {
+        (baseline.x * density * 2.).round() * 0.5
+    } else {
+        (baseline.x * density).round()
     };
+    let half = cx.fract() != 0.;
+    let origin = pos2(cx.floor(), (baseline.y * density).round());
+    let fits = |[w, h]: [usize; 2], offset: egui::Vec2| {
+        let width = galley.job.wrap.max_width * density;
+        let (lo, hi) = if centered {
+            (-0.5 * width, 0.5 * width)
+        } else {
+            (-1., width)
+        };
+        let left = cx.floor() + offset.x - baseline.x * density;
+        w.max(h) <= max && left >= lo.floor() && left + w as f32 <= hi.ceil()
+    };
+    let ink = cfg!(windows).then(|| desktop::ink(color));
     Run {
         face,
         label,
         em,
         half,
+        ink,
         origin,
         color,
-        cache_id: Id::new("miuix::platform::labels"),
+        cache_id: Id::new(("miuix::platform::labels", centered)),
     }
     .paint(painter, fits, |face| {
-        shaped_ink(face, label, em, true, Some(half))
+        shaped_ink(face, label, em, true, centered.then_some(half), ink)
     })
 }
 
@@ -341,16 +386,18 @@ pub(crate) fn heading(painter: &Painter, line: &Galley, left_top: Pos2) -> bool 
             && left >= -1.
             && left + w as f32 <= (line.job.wrap.max_width * density).ceil()
     };
+    let ink = (cfg!(windows) && desktop).then(|| desktop::ink(format.color));
     Run {
         face,
         label,
         em,
         half: false,
+        ink,
         origin,
         color: format.color,
         cache_id: Id::new(("miuix::heading::masks", desktop)),
     }
     .paint(painter, fits, |face| {
-        shaped_ink(face, label, em, desktop, None)
+        shaped_ink(face, label, em, desktop, None, ink)
     })
 }

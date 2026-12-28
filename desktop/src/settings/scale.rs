@@ -12,7 +12,7 @@ pub(super) const POINTS: &[f32] = &[80., 90., 100., 110.];
 
 // Kotlin checks each UTF-16 Char with isDigit(), not isNumeric(). Each
 // BMP decimal digit block starts with zero and contains ten code points.
-fn digit(c: char) -> Option<u16> {
+pub(crate) fn digit(c: char) -> Option<u16> {
     const ZERO: &[u16] = &[
         0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66,
         0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
@@ -70,12 +70,17 @@ impl ScaleDialog {
         let active = self.open;
         let response = dialog.show(ctx, &mut self.open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
+            // Keep the desktop Enter shortcut on the editor's action path.
+            // A key confirming an IME candidate must not confirm the dialog.
+            let mut enter = false;
             let edit = ui.add(
                 GlassTextField::new(&mut self.text)
                     .single_line(true)
                     .suffix("%")
                     .max_length_reject(3)
-                    .accept_insertion(digits),
+                    .accept_edit(|_, _, next, _| digits(next))
+                    .done(true)
+                    .on_keyboard_action(|| enter = true),
             );
             if active && self.focus && ui.is_enabled() && !ui.is_sizing_pass() {
                 edit.request_focus();
@@ -89,7 +94,6 @@ impl ScaleDialog {
                 }
                 self.focus = false;
             }
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             let back = active
                 && ui.input_mut(|i| {
                     i.consume_key(Modifiers::NONE, Key::BrowserBack)
@@ -182,6 +186,60 @@ mod tests {
         frame(&ctx, &mut dialog, &mut value, vec![key(Key::Enter)]);
         assert!(!dialog.open);
         assert_eq!(value, 110.);
+    }
+
+    #[test]
+    fn confirming_an_ime_candidate_never_confirms_the_scale_dialog() {
+        use egui::{Event, ImeEvent};
+
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut dialog = ScaleDialog::new(100.);
+        let mut value = 100.;
+        for _ in 0..3 {
+            frame(&ctx, &mut dialog, &mut value, vec![]);
+        }
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        let mut state = TextEdit::load_state(&ctx, id).unwrap();
+        let range = CCursorRange::two(CCursor::new(3), CCursor::new(0));
+        state.cursor.set_char_range(Some(range));
+        state.store(&ctx, id);
+        for candidate in ["九五", "１２３４", "９５"] {
+            frame(
+                &ctx,
+                &mut dialog,
+                &mut value,
+                vec![Event::Ime(ImeEvent::Preedit("jiuwu".into()))],
+            );
+            assert_eq!(dialog.text, "100");
+            let mut release = key(Key::Enter);
+            if let Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            frame(
+                &ctx,
+                &mut dialog,
+                &mut value,
+                vec![
+                    Event::Ime(ImeEvent::Commit(candidate.into())),
+                    key(Key::Enter),
+                    release,
+                ],
+            );
+            assert!(dialog.open && ctx.memory(|m| m.has_focus(id)));
+            assert_eq!(value, 100.);
+            if candidate != "９５" {
+                assert_eq!(dialog.text, "100");
+                assert_eq!(
+                    TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(),
+                    Some(range)
+                );
+            }
+        }
+        assert_eq!(dialog.text, "９５");
+        frame(&ctx, &mut dialog, &mut value, vec![key(Key::Enter)]);
+        assert!(!dialog.open);
+        assert_eq!(value, 95.);
     }
 
     #[test]

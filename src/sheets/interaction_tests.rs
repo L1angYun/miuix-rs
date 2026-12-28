@@ -59,6 +59,46 @@ impl Scene {
 }
 
 #[test]
+fn window_is_requested_on_painted_passes_only_including_exit() {
+    for window in [false, true] {
+        let ctx = Context::default();
+        let frame = |open: &mut bool| {
+            let mut response = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 800.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    response = Some(BottomSheet::new("window-sheet").window(window).show(
+                        ctx,
+                        open,
+                        |ui| ui.add_space(360.),
+                    ));
+                },
+            );
+            let response = response.unwrap();
+            assert_eq!(
+                crate::take_window_popup(&ctx),
+                window && response.rect.is_some()
+            );
+            assert!(!crate::take_window_popup(&ctx));
+            response
+        };
+        let mut open = false;
+        assert!(frame(&mut open).rect.is_none());
+        open = true;
+        for _ in 0..60 {
+            assert!(frame(&mut open).rect.is_some());
+        }
+        open = false;
+        assert!(frame(&mut open).rect.is_some());
+        assert!((0..120).any(|_| frame(&mut open).finished));
+        assert!(frame(&mut open).rect.is_none());
+    }
+}
+
+#[test]
 fn keyboard_and_safe_area_bound_height_independently_and_keep_natural_size() {
     let mut s = Scene::new(1200.);
     for (keyboard, height) in [(0., 760.), (300., 500.), (10., 760.), (0., 760.)] {

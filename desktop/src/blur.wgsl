@@ -11,12 +11,13 @@ struct BlurParams {
     kernel: vec4f,
     // Original source region in normalized screen coordinates.
     region: vec4f,
-    // Top / Bottom / Left / Right, start, end, falloff exponent.
+    // Progressive: horizontal axis, full-strength pixel, signed inverse
+    // span in physical pixels, exponent. Independent of the cropped output.
     // For glass, x instead selects thin (0), popup (1) or action (2).
     ramp: vec4f,
     // Brightness, contrast, saturation, dither coefficient.
     controls: vec4f,
-    // BlurSection example: blend preset, dark theme, DstIn, enabled.
+    // BlurSection: blend preset, dark theme, DstIn (2 = opaque input), enabled.
     demo: vec4f,
     // First and last sample centers of the recorded demo backdrop.
     bounds: vec4f,
@@ -111,17 +112,59 @@ fn sample_scene(uv: vec2f) -> vec4f {
     return color;
 }
 
-// Measure from the strongest edge. The endpoints can be reversed.
-fn progressive(uv: vec2f) -> f32 {
-    let region = params.region;
-    let local = (uv - region.xy) / (region.zw - region.xy);
+fn progressive(xy: vec2f) -> f32 {
     let ramp = params.ramp;
-    var t = select(local.y, local.x, ramp.x >= 2.0);
-    if ramp.x == 1.0 || ramp.x == 3.0 { t = 1.0 - t; }
-    let span = ramp.z - ramp.y;
-    let raw = clamp((t - ramp.y) / select(span, 1e-6, abs(span) < 1e-6), 0.0, 1.0);
-    if ramp.w == 1.0 { return 1.0 - raw; }
-    return 1.0 - pow(raw, ramp.w);
+    let t = select(xy.y, xy.x, ramp.x != 0.0);
+    let raw = saturate((t - ramp.y) * ramp.z);
+    // ProgressiveBlur evaluates the user curve before easing the clear end.
+    // The radius and the inline tint share this exact ramp.
+    var curved = raw;
+    if ramp.w == 0.5 { curved = sqrt(raw); }
+    else if ramp.w == 0.25 { curved = sqrt(sqrt(raw)); }
+    else if ramp.w != 1.0 && raw > 0.0 { curved = pow(raw, ramp.w); }
+    return 1.0 - smoothstep(0.0, 1.0, curved);
+}
+
+// Shaders.kt's progressive loop at 1x. With no box prefilter the target
+// sigma is already in source pixels. The 24-tap cap belongs to the downscaled
+// tiers; here wide kernels keep every adjacent pair and their full reach.
+fn progressive_kernel(uv: vec2f, strength: f32) -> vec4f {
+    let kernel = params.kernel;
+    let max_radius = 2.0 * kernel.z - 1.0;
+    let radius = max_radius * strength;
+    var color = sample_scene(uv);
+    if max_radius < 0.5 || radius <= 0.004 { return color; }
+    let sigma = 0.5 * radius + 0.5;
+    var step = exp2(-0.7213475 / (sigma * sigma));
+    let ratio = step * step;
+    var weight = 1.0;
+    var total = 0.0;
+    let adjust_first = kernel.y == 0.0 && params.demo.w != 0.0 &&
+        any(params.controls.xyz != vec3f(0, 1, 1));
+    for (var a = 1.0; a < radius + 1.0; a += 2.0) {
+        let fraction = saturate(radius + 1.0 - a);
+        if fraction <= 0.001 { break; }
+        weight *= step;
+        step *= ratio;
+        let wa = fraction * weight;
+        weight *= step;
+        step *= ratio;
+        let wb = saturate(radius - a) * weight;
+        let pair = wa + wb;
+        if adjust_first {
+            // Nonlinear color controls must see the two original colors.
+            let da = kernel.xy * a;
+            let db = kernel.xy * (a + 1.0);
+            color += (sample_scene(uv - da) + sample_scene(uv + da)) * wa;
+            color += (sample_scene(uv - db) + sample_scene(uv + db)) * wb;
+        } else {
+            // A bilinear fetch at the weighted offset covers both taps.
+            let delta = kernel.xy * (a + wb / pair);
+            color += (sample_scene(uv - delta) + sample_scene(uv + delta)) * pair;
+        }
+        total += pair;
+    }
+    return color / (1.0 + 2.0 * total);
 }
 
 fn adjust(color: vec4f) -> vec4f {
@@ -241,12 +284,11 @@ fn demo_blend(c: vec3f) -> vec3f {
     }
 }
 
-fn finish(color: vec4f, xy: vec2f, uv: vec2f, strength: f32) -> vec4f {
+fn finish(color: vec4f, xy: vec2f, mask: f32, strength: f32) -> vec4f {
     var result = color;
     if params.demo.w == 0.0 { result = adjust(result); }
     if params.demo.x != 0.0 {
-        let weight = smoothstep(0.0, 1.0, strength);
-        let rgb = mix(result.rgb, demo_blend(result.rgb), weight);
+        let rgb = mix(result.rgb, demo_blend(result.rgb), strength);
         result = vec4f(rgb, result.a);
     }
     if params.controls.w > 0.0 {
@@ -257,7 +299,7 @@ fn finish(color: vec4f, xy: vec2f, uv: vec2f, strength: f32) -> vec4f {
         result = vec4f(clamp(result.rgb + n.xxy + n.yzz, vec3f(0), vec3f(result.a)), result.a);
     }
     if params.demo.z != 0.0 {
-        result *= textureSampleLevel(coverage, bilinear, uv, 0.0).a;
+        result *= mask;
     }
     return result;
 }
@@ -266,6 +308,21 @@ fn finish(color: vec4f, xy: vec2f, uv: vec2f, strength: f32) -> vec4f {
 fn gaussian(v: Vertex) -> @location(0) vec4f {
     let kernel = params.kernel;
     let region = params.region;
+    if kernel.w == 3.0 {
+        let size = vec2f(textureDimensions(source, 0));
+        var xy = v.position.xy;
+        // The horizontal pass covers the padded screen-space scratch.
+        // Only the vertical target starts at the rounded crop origin.
+        if kernel.y != 0.0 { xy += round(region.xy * size); }
+        let strength = progressive(xy);
+        let at = xy / size;
+        var color = progressive_kernel(at, strength);
+        if kernel.y == 0.0 || color.a == 0.0 { return color; }
+        if color.a > 0.0039 && color.a < 0.996 {
+            color = vec4f(color.rgb / color.a, 1.0);
+        }
+        return finish(color, v.position.xy, 1.0, strength);
+    }
     // Average each 2x2 source block with one bilinear fetch. Normalized
     // screen UVs would drift by half a texel at the center of odd extents.
     var uv = v.uv;
@@ -276,12 +333,14 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
     if kernel.w >= 2.0 && kernel.y != 0.0 {
         uv = mix(region.xy, region.zw, uv);
     }
-    var strength = 1.0;
-    if kernel.w == 3.0 {
-        // Vary the kernel itself in both passes to avoid a ghost of the sharp image.
-        strength = progressive(uv);
+    var mask = 1.0;
+    if kernel.y != 0.0 && params.demo.z != 0.0 {
+        // DstIn samples the unmodified screen UV. Only skip an exactly empty
+        // mask on an opaque capture: callbacks may emit additive RGB at A=0.
+        mask = textureSampleLevel(coverage, bilinear, uv, 0.0).a;
+        if params.demo.z == 2.0 && mask == 0.0 { return vec4f(0.0); }
     }
-    let sigma = kernel.z * strength;
+    let sigma = kernel.z;
     var sum = sample_scene(uv);
     if sigma >= 0.1 {
         // For wide non-glass kernels keep the same support but bound tap count.
@@ -300,7 +359,7 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
         sum = sum / total;
     }
     if kernel.y == 0.0 || sum.a == 0.0 { return sum; }
-    if kernel.w >= 2.0 && kernel.w < 5.0 { return finish(sum, v.position.xy, uv, strength); }
+    if kernel.w >= 2.0 && kernel.w < 5.0 { return finish(sum, v.position.xy, mask, 1.0); }
     if sigma < 0.1 { return sum; }
     return vec4f(material(sum.rgb / sum.a) * sum.a, sum.a);
 }

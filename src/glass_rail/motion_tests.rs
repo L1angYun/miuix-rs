@@ -232,6 +232,214 @@ fn collapsed_drag_returns_across_the_boundary_in_both_directions() {
 }
 
 #[test]
+fn a_complete_drag_between_frames_respects_the_first_axis_and_direction() {
+    for rtl in [false, true] {
+        let mut s = Scene::new(false, rtl);
+        let (_, out) = s.frame(vec![]);
+        let home = label_rect(&out, "Home").unwrap().center();
+        let library = label_rect(&out, "Library").unwrap().center();
+        let swipe = |vertical: bool| {
+            vec![
+                Event::PointerMoved(home),
+                button(home, true),
+                Event::PointerMoved(if vertical {
+                    home + vec2(0., 20.)
+                } else {
+                    library
+                }),
+                Event::PointerMoved(library),
+                button(library, false),
+            ]
+        };
+        let (cancelled, _) = s.frame(swipe(true));
+        assert!(!cancelled.changed() && !cancelled.clicked());
+        assert_eq!(s.selected, 0);
+        let (committed, _) = s.frame(swipe(false));
+        assert!(committed.changed() && committed.clicked());
+        assert_eq!(s.selected, 1);
+    }
+}
+
+#[test]
+fn row_gaps_header_and_capsule_end_padding_are_not_destinations() {
+    for rtl in [false, true] {
+        let mut s = Scene::new(true, rtl);
+        s.selected = 2;
+        let (_, out) = s.frame(vec![]);
+        let home = label_rect(&out, "Home").unwrap();
+        let library = label_rect(&out, "Library").unwrap();
+        for pos in [
+            home.center_top() - vec2(0., 1.),
+            home.center_bottom() + vec2(0., 2.),
+            library.center_bottom(),
+        ] {
+            s.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+            let (r, _) = s.frame(vec![button(pos, false)]);
+            assert!(!r.changed() && !r.clicked(), "{pos:?}");
+            assert_eq!(s.selected, 2);
+        }
+        s.expanded = false;
+        s.selected = 0;
+        let (_, out) = s.frame(vec![]);
+        let last = label_rect(&out, "Library").unwrap();
+        let pos = if rtl {
+            last.left_center() - vec2(1., 0.)
+        } else {
+            last.right_center() + vec2(1., 0.)
+        };
+        let (r, _) = s.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]);
+        assert!(!r.changed() && !r.clicked());
+        assert_eq!(s.selected, 0);
+    }
+}
+
+#[test]
+fn overlapping_flying_rows_use_the_nearest_visible_slot_in_both_directions() {
+    for rtl in [false, true] {
+        let mut s = Scene::new(false, rtl);
+        s.selected = 1;
+        s.animate = true;
+        s.frame(vec![]);
+        s.expanded = true;
+        for _ in 0..4 {
+            s.frame(vec![]);
+        }
+        let (_, out) = s.frame(vec![]);
+        let home = label_rect(&out, "Home").unwrap();
+        let library = label_rect(&out, "Library").unwrap();
+        let pos = pos2(home.center().x, library.top() + 1.);
+        assert!(home.contains(pos) && library.contains(pos));
+        let down = s.frame(vec![Event::PointerMoved(pos), button(pos, true)]).0;
+        assert!(!down.changed());
+        assert_eq!(s.selected, 1);
+        let (up, _) = s.frame(vec![button(pos, false)]);
+        assert!(up.changed() && up.clicked());
+        assert_eq!(s.selected, 0);
+    }
+}
+
+#[test]
+fn a_scrollable_panel_keeps_a_stationary_hold_until_up_but_cancels_on_swipe() {
+    let mut s = Scene::new(true, false);
+    let (_, out) = s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![Event::PointerMoved(pos2(100., 211.))],
+    );
+    let one = label_rect(&out, "One").unwrap().center();
+    let (_, pressed) = s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![Event::PointerMoved(one), button(one, true)],
+    );
+    assert_eq!(label_rect(&pressed, "One").unwrap().center(), one);
+    let (_, jitter) = s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![Event::PointerMoved(one - vec2(0., 3.))],
+    );
+    assert_eq!(label_rect(&jitter, "One").unwrap().center(), one);
+    for _ in 0..50 {
+        let (r, _) = s.rail(8, 8, 224., false, vec![]);
+        assert!(!r.changed() && !r.clicked());
+    }
+    let (r, out) = s.rail(8, 8, 224., false, vec![button(one, false)]);
+    assert!(r.changed() && r.clicked());
+    assert_eq!(s.selected, 1);
+    let two = label_rect(&out, "Two").unwrap().center();
+    let end = two - vec2(0., 64.);
+    s.rail(
+        8,
+        8,
+        224.,
+        false,
+        vec![Event::PointerMoved(two), button(two, true)],
+    );
+    s.rail(8, 8, 224., false, vec![Event::PointerMoved(end)]);
+    let (r, out) = s.rail(8, 8, 224., false, vec![button(end, false)]);
+    assert!(!r.changed() && !r.clicked());
+    assert_eq!(s.selected, 1);
+    assert!(label_rect(&out, "Zero").is_none());
+}
+
+#[test]
+fn a_press_started_during_collapse_uses_the_settled_slot_for_later_motion() {
+    for rtl in [false, true] {
+        let mut s = Scene::new(true, rtl);
+        s.selected = 1;
+        s.animate = true;
+        s.frame(vec![]);
+        s.expanded = false;
+        let (_, out) = s.frame(vec![]);
+        let origin = library(&out);
+        s.frame(vec![Event::PointerMoved(origin), button(origin, true)]);
+        for _ in 0..45 {
+            s.frame(vec![]);
+        }
+        let (_, out) = s.frame(vec![]);
+        let delta = label_rect(&out, "Home").unwrap().center().x
+            - label_rect(&out, "Library").unwrap().center().x;
+        let end = origin + vec2(delta, 0.);
+        s.frame(vec![Event::PointerMoved(end)]);
+        assert_eq!(s.selected, 1);
+        let (r, _) = s.frame(vec![button(end, false)]);
+        assert!(r.clicked() && r.changed());
+        assert_eq!(s.selected, 0);
+    }
+}
+
+#[test]
+fn contact_owns_the_gesture_until_its_own_release_or_cancel() {
+    for cancel_owner in [false, true] {
+        let mut s = Scene::new(false, false);
+        let (_, out) = s.frame(vec![]);
+        let pos = library(&out);
+        let touch = |id, phase| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        s.frame(vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            touch(1, egui::TouchPhase::Start),
+        ]);
+        s.frame(vec![
+            touch(2, egui::TouchPhase::Start),
+            touch(if cancel_owner { 1 } else { 2 }, egui::TouchPhase::Cancel),
+        ]);
+        let (r, _) = s.frame(vec![button(pos, false), touch(1, egui::TouchPhase::End)]);
+        assert_eq!(r.clicked(), !cancel_owner);
+        assert_eq!(r.changed(), !cancel_owner);
+        assert_eq!(s.selected, usize::from(!cancel_owner));
+    }
+}
+
+#[test]
+fn removed_rail_cannot_commit_an_old_press_when_it_returns() {
+    let mut s = Scene::new(false, false);
+    let (_, out) = s.frame(vec![]);
+    let pos = library(&out);
+    s.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+    let _ = s.ctx.run(RawInput::default(), |_| {});
+    let (release, _) = s.frame(vec![button(pos, false)]);
+    assert!(!release.clicked() && !release.changed());
+    assert_eq!(s.selected, 0);
+}
+
+#[test]
 fn internal_expansion_and_last_primary_survive_destination_count_changes() {
     let mut s = Scene::new(true, false);
     s.selected = 1;
@@ -506,7 +714,7 @@ fn collapsed_toggle_dims_its_glyph_without_painting_a_press_background() {
 #[test]
 fn halfway_labels_icons_and_badges_fly_from_the_unexpanded_slot() {
     let row = Rect::from_min_size(pos2(50., 20.), vec2(160., 40.));
-    let (lead, _) = label_geometry(94., 60., 226., 0.5, true);
+    let (lead, _) = label_geometry(94., 60., 226., 0.5, true, None);
     for rtl in [false, true] {
         let x = |x| if rtl { row.right() - x } else { x - row.left() };
         for (badge, alpha, start, badge_x, badge_y) in [
@@ -532,8 +740,11 @@ fn halfway_labels_icons_and_badges_fly_from_the_unexpanded_slot() {
             }
         }
     }
-    assert_eq!(label_geometry(34., 70., 226., 0.5, true), (0., 100.));
-    assert_eq!(label_geometry(94., 60., 226., 0.5, false), (48., 166.));
+    assert_eq!(label_geometry(34., 70., 226., 0.5, true, None), (0., 100.));
+    assert_eq!(
+        label_geometry(94., 60., 226., 0.5, false, None),
+        (48., 166.)
+    );
 }
 
 #[test]

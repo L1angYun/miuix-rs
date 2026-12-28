@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from example/shared/MultiScaffoldTestPage.kt (Apache-2.0).
 
+use super::header::{TitleMotion, bar_dimensions, glass_material};
 use egui::{
     Align, Frame, Layout, Margin, Rect, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
 };
@@ -10,34 +11,37 @@ use miuix::{
     TopAppBar,
 };
 
+const TITLE: &str = "Multi-Scaffold Test";
 const LABELS: [&str; 4] = ["Top Left", "Top Right", "Bottom Left", "Bottom Right"];
 
 #[derive(Default)]
 pub(super) struct MultiScaffold {
     selected: [usize; 4],
-    scroll: f32,
 }
 
 impl MultiScaffold {
     pub(super) fn show(&mut self, ui: &mut Ui, top: bool, glass: bool, blur: bool) -> bool {
-        let size = ui.available_size();
+        // LocalIsWideScreen describes the window, even inside a narrow detail pane.
+        let size = ui.ctx().screen_rect().size();
         let wide = size.x >= 840. || (size.x >= 600. && size.y < 1.2 * size.x);
+        let (_, travel) = if top {
+            bar_dimensions(ui, TITLE, "", GlassTopAppBar::MIN_TOP_INSET, glass, wide)
+        } else {
+            (0., 0.)
+        };
+        let key = ui.make_persistent_id("multi.title");
+        let mut motion = ui
+            .data(|d| d.get_temp::<TitleMotion>(key))
+            .unwrap_or_default();
+        let offset = motion.offset(ui, travel, glass);
         let mut back = false;
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         if top {
-            let title = "Multi-Scaffold Test";
             if glass {
-                let mut bar = GlassTopAppBar::new(title)
+                let bar = GlassTopAppBar::new(TITLE)
                     .expandable(!wide)
-                    .scroll_offset(self.scroll)
-                    .is_content_scrolled(self.scroll > 1.);
-                if blur {
-                    bar = bar
-                        .backdrop_texture(egui::TextureId::User(u64::MAX - 1))
-                        .progressive_blur(true)
-                        .foreground_filter(crate::gpu::bar_filter);
-                }
-                bar.show(
+                    .scroll_offset(offset);
+                glass_material(bar, blur).show(
                     ui,
                     |nav| {
                         back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked();
@@ -45,18 +49,27 @@ impl MultiScaffold {
                     |_| {},
                 );
             } else {
-                let mut bar = TopAppBar::new(title).collapsed_fraction(self.scroll / 40.);
+                let colors = Colors::of(ui);
+                let mut bar = TopAppBar::new(TITLE).collapsed_fraction(offset / travel.max(1.));
                 if wide {
                     bar = bar.small();
                 }
                 if blur {
                     bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
                 }
+                let (inset, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), GlassTopAppBar::MIN_TOP_INSET),
+                    Sense::hover(),
+                );
+                ui.painter().rect_filled(inset, 0., colors.surface);
                 bar.show(
                     ui,
                     |ui| {
                         back = ui
-                            .add(IconButton::symbol(Symbol::ChevronBackward, "Back"))
+                            .add(
+                                IconButton::symbol(Symbol::Back, "Back")
+                                    .content_color(colors.on_background),
+                            )
                             .clicked();
                     },
                     |_| {},
@@ -64,14 +77,19 @@ impl MultiScaffold {
             }
         }
         let height = (ui.available_height() - 12.).max(2. * 104.);
-        let out = ScrollArea::vertical()
+        let mut out = ScrollArea::vertical()
             .id_salt("multi.layout")
+            .vertical_scroll_offset(offset)
+            .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
+                // The title consumes the first part of the scroll range. The
+                // weighted rows grow into the released space, keeping the
+                // first row pinned to the visible bar until it is compact.
+                ui.add_space(offset.min(travel));
                 let (grid, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-                let color = Colors::of(ui).surface_variant;
                 for (index, title) in LABELS.into_iter().enumerate() {
                     let bounds = pane(grid, index, ui.pixels_per_point());
                     let mut cell = ui.new_child(
@@ -81,8 +99,10 @@ impl MultiScaffold {
                             .layout(Layout::top_down(Align::Min)),
                     );
                     cell.shrink_clip_rect(bounds);
+                    // Kotlin's surfaceVariant modifier sits underneath the
+                    // Scaffold's opaque surface. The card alone uses the
+                    // container color.
                     Scaffold::new()
-                        .container_color(color)
                         .content_window_insets(Margin::ZERO)
                         .show(&mut cell, |ui| {
                             ui.add(SmallTitle::new(title));
@@ -102,9 +122,10 @@ impl MultiScaffold {
                                 });
                         });
                 }
-                ui.add_space(12.);
+                ui.add_space(12. + (travel - offset).max(0.));
+                ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
             });
-        self.scroll = out.state.offset.y;
+        motion.finish(ui, key, &mut out, offset, [0., 12.], &[height]);
         back
     }
 }
@@ -130,7 +151,8 @@ fn pane(grid: Rect, index: usize, density: f32) -> Rect {
 mod tests {
     use super::*;
     use egui::{
-        CentralPanel, Context, Event, FullOutput, PointerButton, Popup, Pos2, RawInput, Shape,
+        CentralPanel, Context, Event, FullOutput, MouseWheelUnit, PointerButton, Popup, Pos2,
+        RawInput, Shape,
     };
 
     struct Rig {
@@ -155,6 +177,10 @@ mod tests {
         }
 
         fn render(&mut self, events: Vec<Event>) -> FullOutput {
+            self.render_inset(events, 0.)
+        }
+
+        fn render_inset(&mut self, events: Vec<Event>, start: f32) -> FullOutput {
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
@@ -162,7 +188,10 @@ mod tests {
             };
             self.ctx.run(raw, |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    self.page.show(ui, self.top, self.glass, true);
+                    let mut view = ui.available_rect_before_wrap();
+                    view.min.x += start;
+                    let mut detail = ui.new_child(UiBuilder::new().max_rect(view));
+                    self.page.show(&mut detail, self.top, self.glass, true);
                 });
             })
         }
@@ -191,6 +220,108 @@ mod tests {
                 (t.galley.text() == text && s.clip_rect.contains(center)).then_some(center)
             })
             .collect()
+    }
+
+    #[test]
+    fn panes_keep_the_page_surface_behind_their_cards_in_both_themes() {
+        for dark in [false, true] {
+            let mut r = Rig::new(vec2(480., 800.));
+            let colors = Colors::fixed(dark);
+            colors.apply(&r.ctx);
+            let output = r.render(vec![]);
+            let grid = Rect::from_min_size(Pos2::ZERO, r.size - vec2(0., 12.));
+            assert_ne!(colors.surface, colors.surface_container);
+            for i in 0..4 {
+                let host = pane(grid, i, 1.);
+                assert!(
+                    output.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(rect)
+                        if rect.rect == host && rect.fill == colors.surface)
+                    }),
+                    "pane {i}, dark={dark}"
+                );
+                assert!(
+                    output.shapes.iter().any(|s| {
+                        let shape = match &s.shape {
+                            Shape::Vec(shapes) => shapes.first(),
+                            shape => Some(shape),
+                        };
+                        matches!(shape, Some(Shape::Path(path))
+                        if path.fill == colors.surface_container
+                            && host.contains_rect(path.visual_bounding_rect()))
+                    }),
+                    "card {i}, dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_window_keeps_the_header_pinned_in_a_narrow_detail_pane() {
+        for glass in [false, true] {
+            let first_title = |width, inset| {
+                let mut r = Rig::new(vec2(width, 720.));
+                r.top = true;
+                r.glass = glass;
+                let out = r.render_inset(vec![], inset);
+                labels(&out, "Top Left")[0].y
+            };
+            let wide = first_title(900., 0.);
+            assert_eq!(first_title(900., 340.), wide);
+            assert!(first_title(560., 0.) > wide);
+        }
+    }
+
+    #[test]
+    fn scrolling_collapses_the_title_and_redistributes_both_rows() {
+        for glass in [false, true] {
+            let mut r = Rig::new(vec2(480., 800.));
+            r.top = true;
+            r.glass = glass;
+            let positions =
+                |out: FullOutput| ["Top Left", "Bottom Left"].map(|label| labels(&out, label)[0].y);
+            r.render(vec![]);
+            let before = positions(r.render(vec![]));
+            r.render(vec![
+                Event::PointerMoved(pos2(160., 320.)),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., -160.),
+                    modifiers: Default::default(),
+                },
+            ]);
+            for _ in 0..32 {
+                r.render(vec![]);
+            }
+            let after = positions(r.render(vec![]));
+            let released = before[0] - after[0];
+            assert!(released > 0., "glass={glass}, {before:?} -> {after:?}");
+            assert!((before[1] - after[1] - released / 2.).abs() <= 1.);
+        }
+    }
+
+    #[test]
+    fn a_local_backdrop_dismisses_only_on_taps_within_its_host() {
+        let mut r = Rig::new(vec2(480., 800.));
+        let output = r.render(vec![]);
+        let host = pane(
+            Rect::from_min_size(Pos2::ZERO, r.size - vec2(0., 12.)),
+            0,
+            1.,
+        );
+        let anchor = labels(&output, "Dropdown")
+            .into_iter()
+            .find(|p| host.contains(*p))
+            .unwrap();
+        r.click(anchor);
+        r.render(vec![]);
+        assert!(Popup::is_any_open(&r.ctx));
+        let inside = host.center_bottom() - vec2(0., 20.);
+        r.click(inside + vec2(host.width(), 0.));
+        assert!(Popup::is_any_open(&r.ctx));
+        r.click(inside);
+        assert!(!Popup::is_any_open(&r.ctx));
+        assert_eq!(r.page.selected, [0; 4]);
     }
 
     #[test]

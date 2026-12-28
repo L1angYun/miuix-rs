@@ -21,15 +21,14 @@
 
 use crate::{
     Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassIcon, GlassIconButton,
-    GlassPopupAnchor, GlassSurface, GlassTransformPopup,
-    glass_popup::{MenuOptions, dropdown_row},
-    menus::popup_dismissed,
+    GlassPopupAnchor, GlassSecondaryPopup, GlassSurface, GlassTransformPopup,
+    glass_popup::{MenuOptions, dropdown_row, row_width},
+    typography::TextStyles,
 };
 use egui::{
-    Id, Key, LayerId, Modifiers, Order, Popup, Rect, Response, Shape, Stroke, TextureId, Ui,
-    Widget, WidgetInfo, WidgetType, emath::RectAlign, epaint::ClippedShape, vec2,
+    Id, Key, Modifiers, Popup, Rect, Response, TextureId, Ui, Widget, WidgetInfo, WidgetType,
+    emath::RectAlign, vec2,
 };
-use std::sync::Arc;
 
 type Index = (usize, usize);
 type ChildClick<'a> = Box<dyn FnOnce((usize, usize, usize)) + 'a>;
@@ -50,13 +49,12 @@ struct Row<'a> {
     kind: Kind,
 }
 
-// Freeze only the source bounds and its drawing. Item flags, callbacks
+// Freeze only the source bounds. Item flags, callbacks
 // and the child list are resolved again on every frame.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct Cascade {
     parent: Index,
     source: Rect,
-    primary: Arc<[ClippedShape]>,
 }
 
 /// An icon-triggered glass menu. Call [`Self::show`] every frame, including
@@ -74,7 +72,9 @@ pub struct GlassIconDropdownMenu<'a> {
     surface: GlassSurface,
     secondary: Option<GlassSurface>,
     align: RectAlign,
-    width: f32,
+    width: Option<f32>,
+    rtl: Option<bool>,
+    bounds: Option<Rect>,
     options: MenuOptions<'a>,
     child_click: Option<ChildClick<'a>>,
 }
@@ -109,7 +109,9 @@ impl<'a> GlassIconDropdownMenu<'a> {
             surface: GlassSurface::new(),
             secondary: None,
             align: RectAlign::BOTTOM_END,
-            width: 200.,
+            width: None,
+            rtl: None,
+            bounds: None,
             options: MenuOptions::default(),
             child_click: None,
         }
@@ -187,7 +189,16 @@ impl<'a> GlassIconDropdownMenu<'a> {
 
     /// The popup applies its standard width and screen bounds.
     pub fn width(mut self, width: f32) -> Self {
-        self.width = width;
+        self.width = Some(width);
+        self
+    }
+    pub fn right_to_left(mut self, rtl: bool) -> Self {
+        self.rtl = Some(rtl);
+        self
+    }
+    /// Constrain both panels and their dismissal gestures to the same host.
+    pub fn window_bounds(mut self, bounds: Rect) -> Self {
+        self.bounds = Some(bounds);
         self
     }
 
@@ -262,7 +273,10 @@ impl<'a> GlassIconDropdownMenu<'a> {
 
     /// Draw the icon and its menu. Activations retain the original group
     /// and item indices, including a click on the current selection.
-    pub fn show(self, ui: &mut Ui) -> DropdownResponse {
+    pub fn show(mut self, ui: &mut Ui) -> DropdownResponse {
+        self.options.text_styles = Some(TextStyles::of(ui));
+        self.rtl
+            .get_or_insert_with(|| crate::controls::reading_rtl(ui));
         let has_items = self.entries.iter().any(|e| !e.items.is_empty());
         let anchor = GlassPopupAnchor::show(ui, |ui| ui.add_enabled(has_items, self.button));
         self.show_anchored(&anchor)
@@ -316,120 +330,144 @@ impl<'a> GlassIconDropdownMenu<'a> {
         if !enabled {
             options.open = Some(false);
         }
-        let mut cascade = ctx
+        let cascade = ctx
             .data_mut(|data| data.remove_temp::<Option<Cascade>>(path_id))
             .flatten()
             .filter(|s| options.open.unwrap_or(was_open) && self.has_children(s.parent));
-        let mut restore = ctx.data_mut(|data| data.remove_temp::<Index>(id.with("restore")));
-        if cascade.is_some()
-            && !trigger.clicked()
-            && (ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Escape)
-                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                    || i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-            }) || popup_dismissed(ctx, id))
-        {
-            // Outside and Back dismiss only the secondary. The primary must
-            // neither request dismissal nor finish a spurious exit.
-            restore = cascade.take().map(|s| s.parent);
-            options.returned_from_child = true;
-        }
-
-        let layer = LayerId::new(Order::Foreground, id);
-        let mut surface = self.surface;
-        let mut width = self.width;
-        if let Some(state) = &cascade {
-            let mut painter = ctx.layer_painter(layer);
-            painter.set_opacity(0.86);
-            for item in state.primary.iter() {
-                painter
-                    .with_clip_rect(item.clip_rect)
-                    .add(item.shape.clone());
-            }
-            surface = self.secondary.unwrap_or(surface);
-            width = state.source.width();
-            options.child_origin = Some(state.source);
-        }
-
-        let item_click = options.item.take();
-        let child_click = self.child_click.take();
+        let restore = ctx.data_mut(|data| data.remove_temp::<Index>(id.with("restore")));
+        let rtl = self.rtl.unwrap_or(false);
+        let controlled = options.open.is_some();
+        let styles = options.text_styles;
+        let preview = if cascade.is_some() {
+            std::mem::take(&mut options.back)
+        } else {
+            0.
+        };
+        let child_request = if cascade.is_some() {
+            options.request.take()
+        } else {
+            None
+        };
+        let mut item_click = options.item.take();
+        let mut child_click = self.child_click.take();
         let collapse = self.collapses();
-        let hit = menu
-            .surface(surface)
-            .width(width)
+        let host = self.bounds.unwrap_or_else(|| ctx.screen_rect());
+
+        let mut menu = menu
+            .surface(self.surface)
             .align(self.align)
-            .show_with(options, |ui| {
-                let rows = self.rows(cascade.as_ref().map(|s| s.parent));
-                let hit = panel(ui, id, &rows, restore);
-                if let Some((row, _)) = hit {
-                    match row.kind {
-                        Kind::Item => {
-                            if let Some(click) = item_click {
-                                click(row.index);
-                            }
+            .window_bounds(host)
+            .right_to_left(rtl)
+            .stacked(cascade.is_some())
+            .secondary_back_progress(preview);
+        if let Some(width) = self.width {
+            menu = menu.width(width);
+        }
+        let primary = menu
+            .show_with(
+                options,
+                |ui| menu_width(ui, &self.rows(None)),
+                |ui| {
+                    let hit = panel(ui, id, &self.rows(None), restore, rtl, 0.);
+                    if let Some((row, _)) = hit
+                        && row.kind == Kind::Item
+                    {
+                        if let Some(click) = item_click.take() {
+                            click(row.index);
                         }
-                        Kind::Child(i) => {
-                            if let Some(click) = child_click {
-                                click((row.index.0, row.index.1, i));
-                            }
+                        if collapse {
+                            ui.close();
                         }
-                        Kind::Submenu | Kind::Back => return hit,
                     }
-                    if collapse {
-                        ui.close();
-                    }
-                }
-                hit
-            })
+                    hit
+                },
+            )
             .and_then(|result| result.inner);
 
-        let mut activated = None;
-        let mut child_activated = false;
-        if let Some((row, rect)) = hit {
-            match row.kind {
-                Kind::Item => activated = Some(row.index),
-                Kind::Child(_) => child_activated = true,
-                Kind::Submenu => {
-                    let primary = ctx.graphics(|graphics| {
-                        graphics
-                            .get(layer)
-                            .map(|list| {
-                                list.all_entries()
-                                    .filter(|s| !matches!(s.shape, Shape::Noop))
-                                    .cloned()
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    });
-                    cascade = Some(Cascade {
-                        parent: row.index,
-                        source: rect,
-                        primary,
-                    });
-                    ctx.request_discard("Open the submenu at its trigger row");
+        // Keep a stable, independent area through the secondary exit. Its
+        // scroll offset and hit map never replace the frozen primary's.
+        let source = cascade.map_or(Rect::ZERO, |s| s.source);
+        let mut child_open = cascade.is_some() && Popup::is_id_open(ctx, id);
+        let back_key = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
+        if child_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, back_key)) {
+            child_open = false;
+        }
+        let (visibility, turn) = GlassTransformPopup::secondary_visuals(trigger);
+        let child = GlassSecondaryPopup::new(path_id, source)
+            .window_bounds(host)
+            .primary(id, crate::glass_popup::origin(trigger), visibility)
+            .surface(self.secondary.unwrap_or(self.surface))
+            .width(source.width())
+            .right_to_left(rtl)
+            .back_progress(preview)
+            .show(ctx, &mut child_open, |ui| {
+                let mut render = |ui: &mut Ui| {
+                    let rows = self.rows(cascade.map(|s| s.parent));
+                    let hit = panel(ui, path_id, &rows, None, rtl, turn);
+                    if let Some((row, _)) = hit {
+                        match row.kind {
+                            Kind::Child(index) => {
+                                if let Some(click) = child_click.take() {
+                                    click((row.index.0, row.index.1, index));
+                                }
+                            }
+                            Kind::Item => {
+                                if let Some(click) = item_click.take() {
+                                    click(row.index);
+                                }
+                            }
+                            Kind::Back | Kind::Submenu => {}
+                        }
+                        if collapse || row.kind == Kind::Back {
+                            ui.close();
+                        }
+                    }
+                    hit
+                };
+                if let Some(styles) = styles {
+                    styles.scope(ui, render).inner
+                } else {
+                    render(ui)
                 }
-                Kind::Back => {
-                    cascade = None;
-                    ctx.data_mut(|data| data.insert_temp(id.with("restore"), row.index));
-                    ctx.request_discard("Return focus to the parent menu");
+            })
+            .and_then(|result| result.inner);
+        let hit = child.or(primary);
+        let activated = hit
+            .filter(|(row, _)| row.kind == Kind::Item)
+            .map(|(row, _)| row.index);
+        let child_activated = hit.is_some_and(|(row, _)| matches!(row.kind, Kind::Child(_)));
+        let selected = activated.is_some() || child_activated;
+        if let Some(state) = cascade {
+            if child_open {
+                ctx.data_mut(|d| d.insert_temp(path_id, Some(state)));
+            } else {
+                if selected && collapse {
+                    if let Some(request) = child_request {
+                        request();
+                    }
+                    if !controlled {
+                        Popup::close_id(ctx, id);
+                    }
                 }
+                if Popup::is_id_open(ctx, id) {
+                    ctx.data_mut(|d| d.insert_temp(id.with("restore"), state.parent));
+                }
+                ctx.request_discard("Restore primary menu after closing its submenu");
+                ctx.request_repaint();
             }
+        } else if let Some((row, source)) = primary
+            && row.kind == Kind::Submenu
+        {
+            let state = Cascade {
+                parent: row.index,
+                source,
+            };
+            ctx.data_mut(|d| d.insert_temp(path_id, Some(state)));
+            ctx.request_discard("Expand the submenu from the activated row");
+            ctx.request_repaint();
         }
 
         let expanded = Popup::is_id_open(ctx, id);
-        if expanded
-            && collapse
-            && (activated.is_some() || child_activated)
-            && let Some(state) = cascade.take()
-        {
-            // A controlled owner can ignore dismissal. The selected child
-            // still returns to its primary row.
-            ctx.data_mut(|d| d.insert_temp(id.with("restore"), state.parent));
-            ctx.request_discard("Dismiss the secondary menu");
-        }
-        if expanded && let Some(state) = cascade {
-            ctx.data_mut(|d| d.insert_temp(path_id, Some(state)));
-        }
         if was_open
             && !expanded
             && enabled
@@ -464,11 +502,19 @@ impl Widget for GlassIconDropdownMenu<'_> {
     }
 }
 
+fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
+    rows.iter()
+        .map(|row| row_width(ui, row.item, matches!(row.kind, Kind::Back | Kind::Submenu)))
+        .fold(0., f32::max)
+}
+
 fn panel<'a>(
     ui: &mut Ui,
     id: Id,
     rows: &[Row<'a>],
     restore: Option<Index>,
+    rtl: bool,
+    turn: f32,
 ) -> Option<(Row<'a>, Rect)> {
     let p = Colors::of(ui);
     let mut hits = Vec::with_capacity(rows.len());
@@ -486,13 +532,11 @@ fn panel<'a>(
                 p.divider_line,
             );
         }
-        let mut item = row.item;
-        if matches!(row.kind, Kind::Submenu | Kind::Back) {
-            item.selected = false;
-        }
+        let item = row.item;
+        let arrow = matches!(row.kind, Kind::Submenu | Kind::Back).then_some(turn);
         let hit = ui
             .push_id((id, row.index, row.kind), |ui| {
-                ui.add_enabled_ui(item.enabled, |ui| dropdown_row(ui, item, &p))
+                ui.add_enabled_ui(item.enabled, |ui| dropdown_row(ui, item, &p, arrow, rtl))
                     .inner
             })
             .inner;
@@ -505,25 +549,21 @@ fn panel<'a>(
                 };
                 WidgetInfo::labeled(WidgetType::Button, hit.enabled(), name)
             });
-            let turn = ui
-                .ctx()
-                .animate_bool(id.with(("arrow", row.index)), row.kind == Kind::Back);
-            let (s, c) = (turn * std::f32::consts::PI).sin_cos();
-            let center = hit.rect.right_center() - vec2(28., 0.);
-            let dx = vec2(c, s) * 2.75;
-            let dy = vec2(-s, c) * 5.;
-            let tint = if item.enabled {
-                p.on_surface_container
-            } else {
-                p.disabled_on_secondary_variant
-            };
-            ui.painter_at(hit.rect).add(Shape::line(
-                vec![center - dx - dy, center + dx, center - dx + dy],
-                Stroke::new(1.8_f32, tint),
-            ));
         }
         if hit.gained_focus() {
             hit.scroll_to_me(None);
+        }
+        if hit.has_focus() {
+            ui.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    hit.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
         }
         if hit.enabled() && hit.clicked() {
             result = Some((row, hit.rect));
@@ -547,7 +587,10 @@ fn panel<'a>(
                 })
                 .find(|&next| hits[next].enabled())
         } else {
-            if hits[i].enabled() && rows[i].kind == Kind::Submenu && key(Key::ArrowRight) {
+            if hits[i].enabled()
+                && rows[i].kind == Kind::Submenu
+                && key(if rtl { Key::ArrowLeft } else { Key::ArrowRight })
+            {
                 result = Some((rows[i], hits[i].rect));
             }
             None
@@ -723,7 +766,6 @@ mod tests {
                 let state = Cascade {
                     parent: (0, 2),
                     source: trigger.rect,
-                    primary: Arc::default(),
                 };
                 ctx.data_mut(|d| d.insert_temp(id.with(SUBMENU), Some(state)));
                 assert!(!GlassIconDropdownMenu::back(&other));

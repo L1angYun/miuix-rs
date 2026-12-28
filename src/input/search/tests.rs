@@ -191,6 +191,62 @@ fn ime_commit_enter_and_clear_activation_are_distinct() {
 }
 
 #[test]
+fn a_single_frame_tap_on_the_lens_or_padding_expands_without_clearing() {
+    for distance in [26., 212.] {
+        let ctx = Context::default();
+        let mut query = "keep".to_owned();
+        let mut show = |events| {
+            frame(&ctx, 0., events, |ui| {
+                SearchBar::new(&mut query).width(244.).show(ui)
+            })
+            .0
+        };
+        let r = show(vec![]);
+        let tap = show(click(r.field_rect.left_center() + vec2(distance, 0.)));
+        assert!(tap.response.has_focus());
+        assert_eq!(tap.expanded_change, Some(true));
+        assert_eq!(query, "keep");
+    }
+}
+
+#[test]
+fn the_first_keystroke_exposes_the_clear_action_without_a_stale_frame() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut query = String::new();
+    let mut show = |time, events| {
+        frame(&ctx, time, events, |ui| {
+            SearchBar::new(&mut query).expanded(true).show(ui)
+        })
+        .0
+    };
+    show(0., vec![]);
+    let typed = show(0.01, vec![Event::Text("x".into())]);
+    let clear = typed.clear.unwrap().rect.center();
+    let cleared = show(0.02, click(clear));
+    assert!(cleared.response.changed() && cleared.response.has_focus());
+    assert!(query.is_empty());
+}
+
+#[test]
+fn leaving_composition_cancels_the_previous_bars_pending_cleanup() {
+    let ctx = Context::default();
+    let mut query = "old".to_owned();
+    for (time, expanded) in [(0., true), (0.02, false)] {
+        frame(&ctx, time, vec![], |ui| {
+            SearchBar::new(&mut query).expanded(expanded).show(ui)
+        });
+    }
+    let _ = ctx.run(Default::default(), |_| {});
+    query = "replacement".to_owned();
+    let (bar, _) = frame(&ctx, 1., vec![], |ui| {
+        SearchBar::new(&mut query).expanded(false).show(ui)
+    });
+    assert!(!bar.response.changed() && !bar.response.has_focus());
+    assert_eq!(query, "replacement");
+}
+
+#[test]
 fn narrow_fields_keep_the_clear_action_and_zero_width_is_finite() {
     for width in [0., 16., 65., 71., 95., 144.] {
         let ctx = Context::default();
@@ -214,6 +270,44 @@ fn narrow_fields_keep_the_clear_action_and_zero_width_is_finite() {
         let activated = show(click(target.center()));
         assert!(activated.response.changed());
         assert!(query.is_empty());
+    }
+}
+
+#[test]
+fn scoped_main_changes_the_query_and_explicit_styles_also_override_the_label() {
+    let ctx = Context::default();
+    let size = |value: &str, custom: Option<TextStyle>| {
+        let mut query = value.to_owned();
+        let (_, out) = frame(&ctx, 0., vec![], |ui| {
+            let styles = TextStyles {
+                main: TextStyle::new(22.),
+                ..TextStyles::of(ui)
+            };
+            styles
+                .scope(ui, |ui| {
+                    let mut bar = SearchBar::new(&mut query).hint("Hint").width(240.);
+                    if let Some(style) = custom {
+                        bar = bar.text_style(style);
+                    }
+                    bar.show(ui)
+                })
+                .inner
+        });
+        let expected = if value.is_empty() { "Hint" } else { value };
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == expected => {
+                    Some(t.galley.job.sections[0].format.font_id.size)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_eq!(size("query", None), 22.);
+    assert_eq!(size("", None), 17.);
+    for value in ["query", ""] {
+        assert_eq!(size(value, Some(TextStyle::new(18.))), 18.);
     }
 }
 

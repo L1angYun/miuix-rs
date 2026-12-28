@@ -88,6 +88,120 @@ fn pinned_measurement_effect_and_frame_clock_follow_the_center_spring() {
 }
 
 #[test]
+fn progressive_blur_has_a_minimum_extension_and_linear_fallback() {
+    let ctx = Context::default();
+    assert_eq!(GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS, 20.);
+    let _ = frame(&ctx, vec![], |ui| {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300., 100.));
+        for overhang in [0_f32, 10., 24.] {
+            let bar = || GlassTopAppBar::new("Header").band_overhang(overhang);
+            let Shape::Mesh(plain) = bar().progressive_blur(true).band(ui, rect, 64., 0., 1.)
+            else {
+                panic!("expected gradient without any texture")
+            };
+            assert_eq!(plain.calc_bounds().bottom(), 100. + overhang);
+            for dedicated in [true, false] {
+                let texture = TextureId::User(123);
+                let header = if dedicated {
+                    bar().progressive_texture(texture)
+                } else {
+                    bar().progressive_blur(true).backdrop_texture(texture)
+                };
+                let Shape::Vec(layers) = header.band(ui, rect, 64., 0., 1.) else {
+                    panic!("expected progressive band")
+                };
+                let Shape::Mesh(image) = &layers[0] else {
+                    panic!("missing texture")
+                };
+                assert_eq!(image.texture_id, texture);
+                assert_eq!(image.calc_bounds().bottom(), 64. + overhang.max(18.));
+                if !dedicated {
+                    assert_eq!(image.vertices[16].color, Color32::WHITE.gamma_multiply(0.5));
+                    assert_eq!(image.vertices.last().unwrap().color, Color32::TRANSPARENT);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn capture_precedes_the_measured_progressive_band_and_survives_fade_out() {
+    let ctx = Context::default();
+    let texture = TextureId::User(58);
+    let sample = |floating: bool, progressive: bool, extra: f32| {
+        let out = frame(&ctx, vec![], |ui| {
+            GlassTopAppBar::new("Title")
+                .expandable(false)
+                .is_content_scrolled(floating)
+                .progressive_texture(texture)
+                .progressive_blur(progressive)
+                .progressive_capture(|_, texture, start| egui::PaintCallback {
+                    rect: Rect::NOTHING,
+                    callback: std::sync::Arc::new((texture, start)),
+                })
+                .show_with_bottom(
+                    ui,
+                    |_| {},
+                    |_| {},
+                    |ui| {
+                        ui.allocate_space(vec2(350., extra));
+                    },
+                );
+        });
+        let mut shapes = out.shapes.iter().map(|s| &s.shape);
+        let marker = shapes.find_map(|shape| match shape {
+            Shape::Callback(c) => Some(c),
+            _ => None,
+        })?;
+        let (target, start) = marker.callback.downcast_ref::<(TextureId, f32)>().unwrap();
+        assert_eq!(*target, texture);
+        let Shape::Vec(band) = shapes.next().unwrap() else {
+            panic!("missing band after capture")
+        };
+        let Shape::Mesh(image) = &band[0] else {
+            panic!("missing progressive texture")
+        };
+        assert_eq!(image.texture_id, texture);
+        assert_eq!(image.calc_bounds(), marker.rect);
+        assert_eq!(marker.rect.height(), 8. + 56. + extra + 18.);
+        Some(*start)
+    };
+    assert_eq!(sample(true, true, 0.), Some(0.));
+    assert_eq!(sample(true, true, 60.), Some(60. / 142.));
+    assert_eq!(sample(false, true, 40.), Some(40. / 122.));
+    for _ in 0..8 {
+        sample(false, true, 40.);
+    }
+    assert_eq!(sample(false, true, 40.), None);
+    assert_eq!(sample(true, false, 40.), None);
+}
+
+#[test]
+fn title_travel_is_consumed_before_the_list_raises_the_buttons() {
+    for scale in [1., 1.75, 2.] {
+        let travel = 42.;
+        let edge = travel + 1. / scale;
+        for (offset, raised) in [
+            (0., false),
+            (travel, false),
+            (edge, false),
+            (edge + 0.1, true),
+            (edge, false),
+            (0., false),
+        ] {
+            let bar = GlassTopAppBar::new("Title").scroll_offset(offset);
+            assert_eq!(bar.floating(travel, scale), raised);
+        }
+        for (pixels, raised) in [(-1., false), (-1.1, true), (0., false)] {
+            let bar = GlassTopAppBar::new("Title")
+                .is_content_scrolled(false)
+                .overscroll_offset(pixels / scale);
+            assert_eq!(bar.floating(travel, scale), raised);
+        }
+    }
+}
+
+#[test]
 fn resize_after_idle_starts_the_alignment_clock_when_the_target_changes() {
     let ctx = Context::default();
     let sample = |t, obstruction| pinned_frame(&ctx, t, obstruction, false).unwrap().0.left();
@@ -328,7 +442,7 @@ fn progressive_band_includes_tabs_and_overhang_and_precedes_buttons() {
     });
     let band = layers.next().expect("progressive band");
     assert_eq!(band.texture_id, texture);
-    assert_eq!(band.calc_bounds().bottom(), 8. + 56. + 140. + 10.);
+    assert_eq!(band.calc_bounds().bottom(), 8. + 56. + 140. + 18.);
     assert_eq!(layers.next().expect("button surface").texture_id, glass);
     for vertex in &band.vertices {
         assert!((vertex.uv.to_vec2() * vec2(400., 640.) - vertex.pos.to_vec2()).length() < 0.001);
@@ -387,5 +501,32 @@ fn replacing_and_restoring_a_held_button_cancels_its_click_only() {
         assert_eq!(draw(true, 366., Some(false)), (false, false, true));
         draw(true, 200., Some(true));
         assert_eq!(draw(true, 200., Some(false)), none);
+    }
+}
+
+#[test]
+fn progressive_mask_uses_the_page_surface_and_preserves_a_custom_band() {
+    let ctx = Context::default();
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        palette.apply(&ctx);
+        for supplied in [None, Some(Color32::from_rgb(30, 120, 248))] {
+            let _ = frame(&ctx, vec![], |ui| {
+                let mut bar = GlassTopAppBar::new("Title").progressive_texture(TextureId::User(7));
+                if let Some(color) = supplied {
+                    bar = bar.band_color(color);
+                }
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 56.));
+                let Shape::Vec(shapes) = bar.band(ui, rect, 56., 0., 1.) else {
+                    panic!("missing band")
+                };
+                let Shape::Mesh(mask) = &shapes[1] else {
+                    panic!("missing mask")
+                };
+                let tint = supplied.unwrap_or(palette.page_surface);
+                assert_eq!(mask.vertices[0].color, tint.gamma_multiply(0.56));
+                assert_eq!(mask.vertices[4].color, tint.gamma_multiply(0.34));
+                assert_eq!(mask.vertices.last().unwrap().color, Color32::TRANSPARENT);
+            });
+        }
     }
 }

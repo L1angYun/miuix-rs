@@ -114,7 +114,7 @@ impl PrimaryHeader {
         let mut motion = ui
             .data(|d| d.get_temp::<TitleMotion>(key))
             .unwrap_or_default();
-        let offset = motion.offset(ui, layout.travel);
+        let offset = motion.offset(ui, layout.travel, self.glass);
         let icons = self.page == 1 && self.sub == 0;
         if icons {
             catalog.icon_viewport(
@@ -123,6 +123,7 @@ impl PrimaryHeader {
                 if self.enabled { layout.height(0.) } else { 0. },
             );
         }
+        let mut item_sizes = Vec::new();
         let mut out = ScrollArea::vertical()
             .animated(!icons || ui.style().animation_time > 0.)
             .id_salt(("content", self.page, self.sub))
@@ -137,7 +138,11 @@ impl PrimaryHeader {
                 }
                 content(list, catalog);
                 if self.sub != 2 {
-                    list.add_space(self.bottom + 12.);
+                    if self.page == 0 && self.sub == 0 {
+                        item_sizes = crate::home::item_sizes(list);
+                    }
+                    // The complete Home catalog measures its own final spacer.
+                    list.add_space(self.bottom + if item_sizes.is_empty() { 12. } else { 0. });
                     list.set_min_height(view.height() + layout.travel);
                 }
                 list.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
@@ -168,14 +173,18 @@ impl PrimaryHeader {
             chrome.set_opacity(ui.opacity());
         }
         chrome.multiply_opacity(opacity);
-        motion.finish(
+        let title = motion.finish(
             &mut chrome,
             key,
             &mut out,
             list_offset,
-            track_top,
-            self.bottom,
+            [track_top, self.bottom],
+            &item_sizes,
         );
+        // Preserve a jump requested by the icon index. Otherwise the title
+        // responds to a wheel impulse even before the list is remeasured.
+        let offset = if offset == list_offset { title } else { offset };
+        let visible = layout.height(offset);
         if !self.enabled || opacity <= 0. {
             return false;
         }
@@ -222,7 +231,7 @@ impl PrimaryHeader {
             }
         } else if self.glass {
             let under = list_offset > layout.travel + if self.page < 2 { 0. } else { 1. };
-            let bar = glass_material(&chrome, rect, self.glass_bar(), self.blur, list_offset > 0.)
+            let bar = glass_material(self.glass_bar(), self.blur)
                 .scroll_offset(offset)
                 .is_content_scrolled(under);
             let mut back = false;

@@ -8,9 +8,13 @@
 
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use egui::{
-    Color32, ColorImage, Context, Id, Painter, Pos2, Rect, TextureHandle, TextureId,
-    TextureOptions, Vec2, emath::GuiRounding, pos2,
+    Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
+    Vec2,
+    cache::{ComputerMut, FrameCache},
+    emath::GuiRounding,
+    pos2, vec2,
 };
+use std::sync::{Arc, OnceLock};
 
 macro_rules! catalog {
     ($(($name:ident, $offset:literal, $category:literal, $argb:literal),)*) => {
@@ -40,10 +44,41 @@ macro_rules! catalog {
 }
 include!("symbols/outlines.rs");
 
+/// Named positions on the continuous Miuix symbol weight axis.
+pub struct SymbolWeights;
+
+impl SymbolWeights {
+    pub const MIN: f32 = 150.0;
+    pub const LIGHT: f32 = 250.0;
+    pub const NORMAL: f32 = 305.0;
+    pub const REGULAR: f32 = 330.0;
+    pub const MEDIUM: f32 = 430.0;
+    pub const DEMIBOLD: f32 = 500.0;
+    pub const MAX: f32 = 700.0;
+}
+
 const OUTLINES: &[u8] = include_bytes!("symbols/outlines.bin");
-const REGULAR: f32 = 330.0;
+const REGULAR: f32 = SymbolWeights::REGULAR;
 const EM_HEIGHT: f32 = 1330.0;
 const ASCENT: f32 = 1040.0;
+
+fn clamp_weight(weight: f32) -> f32 {
+    if weight.is_nan() {
+        REGULAR
+    } else {
+        weight.clamp(SymbolWeights::MIN, SymbolWeights::MAX)
+    }
+}
+
+// Byte offset of the chosen advance delta, then its interpolation factor.
+fn variation(weight: f32) -> (usize, f32) {
+    let weight = clamp_weight(weight);
+    if weight < REGULAR {
+        (2, (REGULAR - weight) / (REGULAR - SymbolWeights::MIN))
+    } else {
+        (4, (weight - REGULAR) / (SymbolWeights::MAX - REGULAR))
+    }
+}
 
 fn short(bytes: &[u8], at: usize) -> i16 {
     i16::from_le_bytes([bytes[at], bytes[at + 1]])
@@ -76,13 +111,31 @@ fn small_quad(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
     raster.draw_line(previous, c);
 }
 
-type Masks = Vec<([usize; 2], f32, TextureHandle)>;
+// Keep every visible instance across frames. A single symbol can appear at
+// all five presets alongside an independently animated preview and grid cell.
+type MaskKey = (Symbol, [usize; 2], [u32; 2], u32, usize);
+type MaskSlot = Arc<OnceLock<(TextureHandle, Rect)>>;
+#[derive(Default)]
+struct MaskSlots;
+
+impl ComputerMut<MaskKey, MaskSlot> for MaskSlots {
+    fn compute(&mut self, _: MaskKey) -> MaskSlot {
+        MaskSlot::default()
+    }
+}
 
 impl Symbol {
     /// Intrinsic width divided by height at the regular weight. The painter's
     /// layout remains stable as the outline weight changes.
     pub fn width_ratio(self) -> f32 {
         f32::from(short(OUTLINES, self.offset())) / EM_HEIGHT
+    }
+
+    /// Interpolated horizontal advance in font design units (1330 per em).
+    pub fn advance_width_at(self, weight: f32) -> f32 {
+        let bytes = &OUTLINES[self.offset()..];
+        let (delta, factor) = variation(weight);
+        f32::from(short(bytes, 0)) + f32::from(short(bytes, delta)) * factor
     }
 
     /// Center the Regular (330) symbol in `rect`, preserving native padding.
@@ -92,6 +145,17 @@ impl Symbol {
 
     /// Draw with a continuous weight clamped to the range 150–700.
     pub fn paint_weighted(self, painter: &Painter, rect: Rect, tint: Color32, weight: f32) {
+        self.paint_in_box(painter, rect, tint, weight, false);
+    }
+
+    pub(crate) fn paint_in_box(
+        self,
+        painter: &Painter,
+        rect: Rect,
+        tint: Color32,
+        weight: f32,
+        fit_painter: bool,
+    ) {
         if !painter.is_visible()
             || !rect.is_finite()
             || !rect.is_positive()
@@ -101,76 +165,104 @@ impl Symbol {
             return;
         }
         let ppp = painter.pixels_per_point();
-
-        let weight = if weight.is_nan() {
-            REGULAR
-        } else {
-            weight.clamp(150.0, 700.0)
-        };
         let ctx = painter.ctx();
         let max = ctx.input(|i| i.max_texture_side);
-        let pixels = (rect.size() * ppp).round().max(Vec2::splat(1.0));
-        let size = pixels / ppp;
-        let origin = (rect.center() - size * 0.5).round_to_pixels(ppp);
+        let frame = (rect.size() * ppp).round().max(Vec2::splat(1.0));
+        if max == 0 || !frame.is_finite() || !ppp.is_finite() || ppp <= 0.0 {
+            return;
+        }
+        let mut origin = (rect.center() - frame / ppp * 0.5).round_to_pixels(ppp);
+        // Symbol draws into an integer layout box. Icon uses ContentScale.Fit
+        // at the regular advance. Compose rounds only the alignment offset,
+        // then passes the unrounded fitted dimensions to the painter.
+        let bounds = if fit_painter {
+            let ratio = self.width_ratio();
+            let fitted = vec2(frame.x.min(frame.y * ratio), frame.y.min(frame.x / ratio));
+            origin += ((frame - fitted.round()) * 0.5).round() / ppp;
+            fitted
+        } else {
+            frame
+        };
+        let pixels = bounds.ceil();
         let ratio = (max as f32 / pixels.max_elem()).min(1.0);
         let dims = [pixels.x, pixels.y].map(|v| ((v * ratio).round() as usize).clamp(1, max));
+        let texels = vec2(dims[0] as f32, dims[1] as f32);
+        let extent = bounds * (texels / pixels);
+        let (id, footprint) = self.mask(ctx, dims, extent, weight, max);
+        let texel_scale = pixels / texels;
+        let origin = origin + footprint.min.to_vec2() * texel_scale / ppp;
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         painter.image(
-            self.mask(ctx, dims, weight),
-            Rect::from_min_size(origin, size),
+            id,
+            Rect::from_min_size(origin, footprint.size() * texel_scale / ppp),
             uv,
             tint,
         );
     }
 
-    fn mask(self, ctx: &Context, dims: [usize; 2], weight: f32) -> TextureId {
-        let key = Id::new(("miuix::symbol", self));
-        let cached = ctx.data_mut(|data| {
-            let masks = data.get_temp_mut_or_default::<Masks>(key);
-            let index = masks
-                .iter()
-                .position(|(size, w, _)| *size == dims && *w == weight)?;
-            masks[..=index].rotate_right(1);
-            Some(masks[0].2.id())
-        });
-        if let Some(id) = cached {
-            return id;
-        }
-
-        // load_texture needs the context lock, so upload outside data_mut.
-        let mask = ctx.load_texture(
-            format!("miuix::{self:?}@{dims:?}/{weight}"),
-            self.rasterize(dims, weight),
-            TextureOptions::LINEAR,
+    fn mask(
+        self,
+        ctx: &Context,
+        dims: [usize; 2],
+        extent: Vec2,
+        weight: f32,
+        max: usize,
+    ) -> (TextureId, Rect) {
+        let weight = clamp_weight(weight);
+        let key = (
+            self,
+            dims,
+            [extent.x.to_bits(), extent.y.to_bits()],
+            weight.to_bits(),
+            max,
         );
-        let id = mask.id();
-        ctx.data_mut(|data| {
-            let masks = data.get_temp_mut_or_default::<Masks>(key);
-            masks.insert(0, (dims, weight, mask));
-            // Limit retained textures while resizing or changing monitor DPI.
-            masks.truncate(4);
+        let slot = ctx.memory_mut(|memory| {
+            memory
+                .caches
+                .cache::<FrameCache<MaskSlot, MaskSlots>>()
+                .get(key)
         });
-        id
+        // Rasterization and load_texture must run outside the context lock.
+        let (texture, footprint) = slot.get_or_init(|| {
+            let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max);
+            let texture = ctx.load_texture(
+                format!("miuix::{self:?}@{dims:?}/{weight}"),
+                image,
+                TextureOptions::LINEAR,
+            );
+            (texture, footprint)
+        });
+        (texture.id(), *footprint)
     }
 
+    #[cfg(test)]
     fn rasterize(self, dims: [usize; 2], weight: f32) -> ColorImage {
+        self.rasterize_bounds(dims, vec2(dims[0] as f32, dims[1] as f32), weight, 4096)
+            .0
+    }
+
+    fn rasterize_bounds(
+        self,
+        dims: [usize; 2],
+        bounds: Vec2,
+        weight: f32,
+        max: usize,
+    ) -> (ColorImage, Rect) {
         // Header: advance and its two master deltas, then exclusive contour ends.
         let bytes = &OUTLINES[self.offset()..];
-        let (delta, factor) = if weight < REGULAR {
-            (2, (REGULAR - weight) / (REGULAR - 150.0))
-        } else {
-            (4, (weight - REGULAR) / (700.0 - REGULAR))
-        };
-        let advance =
-            (f32::from(short(bytes, 0)) + f32::from(short(bytes, delta)) * factor).max(1.0);
-        let [width, height] = dims.map(|v| v as f32);
+        let (delta, factor) = variation(weight);
+        let advance = self.advance_width_at(weight).max(1.0);
+        let Vec2 {
+            x: width,
+            y: height,
+        } = bounds;
         let scale = (width / advance).min(height / EM_HEIGHT);
         let ox = (width - advance * scale) * 0.5;
         let oy = (height - EM_HEIGHT * scale) * 0.5;
         let count = short(bytes, 6) as usize;
         let points = &bytes[8 + count * 2..];
         // Records hold an on-curve bit, x/y, and two pairs of variation deltas.
-        let at = |i: usize| {
+        let raw_point = |i: usize| {
             let p = &points[13 * i..];
             let coord = |j| f32::from(short(p, j)) + f32::from(short(p, j + 2 * delta)) * factor;
             (
@@ -178,9 +270,31 @@ impl Symbol {
                 p[0] != 0,
             )
         };
+        // DrawScope allows ink outside the em box (for example, the top of
+        // CompressedFile at bold weights). All quadratic segments lie inside
+        // their control hull. Extend the texture without moving the layout.
+        let frame = vec2(dims[0] as f32, dims[1] as f32);
+        let mut hull = Rect::from_min_size(Pos2::ZERO, frame);
+        let point_count = short(bytes, 6 + count * 2) as usize;
+        for i in 0..point_count {
+            let (p, _) = raw_point(i);
+            hull.extend_with(pos2(p.x, p.y));
+        }
+        let spare = Vec2::splat(max as f32) - frame;
+        // A fitted edge can round a fraction of one ulp past the frame.
+        // Avoid allocating a transparent extra row or column in that case.
+        let pad = |overhang: Vec2| (overhang - frame * f32::EPSILON).max(Vec2::ZERO).ceil();
+        let before = pad(-hull.min.to_vec2()).min(spare);
+        let after = pad(hull.max.to_vec2() - frame).min(spare - before);
+        let size = frame + before + after;
+        let footprint = Rect::from_min_size(Pos2::ZERO - before, size);
+        let at = |i| {
+            let (p, on) = raw_point(i);
+            (point(p.x + before.x, p.y + before.y), on)
+        };
+        let dims = [size.x as usize, size.y as usize];
         let mut raster = Rasterizer::new(dims[0], dims[1]);
-        // Use the tighter tolerance for UI symbols only. Keep the original
-        // large-preview path and the texture cache's existing memory budget.
+        // Use the tighter tolerance for UI symbols only.
         let quad = if dims[0].max(dims[1]) <= 128 {
             small_quad
         } else {
@@ -228,7 +342,7 @@ impl Symbol {
             let alpha = (255.0 * coverage.min(1.0)).round() as u8;
             image.pixels[index] = Color32::from_white_alpha(alpha);
         });
-        image
+        (image, footprint)
     }
 }
 
@@ -276,6 +390,24 @@ mod tests {
     }
 
     #[test]
+    fn advance_deltas_interpolate_and_clamp_on_both_sides_of_regular() {
+        let wide = Symbol::SpeedPlayback0Point5x;
+        assert_eq!(wide.advance_width_at(f32::NAN), 1900.0);
+        assert_eq!(wide.advance_width_at(515.0), 1945.0);
+        assert_eq!(wide.advance_width_at(1200.0), 1990.0);
+        assert_eq!(Symbol::Selfie.advance_width_at(0.0), 1331.0);
+        assert_eq!(Symbol::Selfie.advance_width_at(240.0), 1330.5);
+        assert_eq!(Symbol::Security1.advance_width_at(240.0), 1330.5);
+        assert_eq!(Symbol::ForestDisasters.advance_width_at(515.0), 1329.0);
+        for &symbol in Symbol::ALL {
+            assert_eq!(
+                symbol.width_ratio(),
+                symbol.advance_width_at(REGULAR) / EM_HEIGHT
+            );
+        }
+    }
+
+    #[test]
     fn the_entire_catalog_rasterizes_at_each_master() {
         assert_eq!(Symbol::ALL.len(), 920);
         for &symbol in Symbol::ALL {
@@ -312,6 +444,20 @@ mod tests {
     }
 
     #[test]
+    fn overhang_respects_the_texture_limit_without_rescaling_the_glyph() {
+        let glyph = Symbol::CompressedFile;
+        let size = Vec2::splat(56.0);
+        let (full, _) = glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 57);
+        let (limited, frame) = glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 56);
+        assert_eq!(full.size, [56, 57]);
+        assert_eq!(limited.size, [56, 56]);
+        assert_eq!(frame, Rect::from_min_size(Pos2::ZERO, size));
+        for (pixel, reference) in limited.pixels.iter().zip(&full.pixels[56..]) {
+            assert!(pixel.a().abs_diff(reference.a()) <= 1);
+        }
+    }
+
+    #[test]
     fn more_has_three_vertical_dots_at_multiple_scales() {
         for side in [24, 30, 48] {
             let image = Symbol::More.rasterize([side; 2], REGULAR);
@@ -331,15 +477,50 @@ mod tests {
     #[test]
     fn masks_share_sizes_and_evict_old_entries() {
         let ctx = Context::default();
+        let mask = |symbol: Symbol, side: usize, weight| {
+            symbol
+                .mask(&ctx, [side; 2], Vec2::splat(side as f32), weight, 4096)
+                .0
+        };
         let symbol = Symbol::Settings;
-        let first = symbol.mask(&ctx, [24; 2], REGULAR);
-        assert_ne!(first, symbol.mask(&ctx, [36; 2], REGULAR));
-        assert_ne!(first, Symbol::Search.mask(&ctx, [24; 2], REGULAR));
-        assert_eq!(first, symbol.mask(&ctx, [24; 2], REGULAR));
-        assert_ne!(first, symbol.mask(&ctx, [24; 2], 430.0));
-        for side in 40..44 {
-            symbol.mask(&ctx, [side; 2], REGULAR);
-        }
-        assert_ne!(first, symbol.mask(&ctx, [24; 2], REGULAR));
+        let first = mask(symbol, 24, REGULAR);
+        assert_ne!(first, mask(symbol, 36, REGULAR));
+        assert_ne!(first, mask(Symbol::Search, 24, REGULAR));
+        assert_eq!(first, mask(symbol, 24, REGULAR));
+        assert_ne!(first, mask(symbol, 24, 430.0));
+        assert_eq!(first, mask(symbol, 24, f32::NAN));
+        assert_eq!(mask(symbol, 24, 0.0), mask(symbol, 24, 150.0));
+        assert_eq!(mask(symbol, 24, 1200.0), mask(symbol, 24, 700.0));
+        let _ = ctx.run(Default::default(), |_| {});
+        let next = ctx.run(Default::default(), |_| {
+            for side in 40..44 {
+                mask(symbol, side, REGULAR);
+            }
+        });
+        assert!(next.textures_delta.free.contains(&first));
+        assert_ne!(first, mask(symbol, 24, REGULAR));
+    }
+
+    #[test]
+    fn visible_presets_stay_cached_during_preview_animation() {
+        let ctx = Context::default();
+        let mut ids = Vec::new();
+        let mut draw = |preview| {
+            ctx.run(Default::default(), |ctx| {
+                ids.clear();
+                for weight in [250.0, 305.0, 330.0, 430.0, 500.0] {
+                    ids.push(Symbol::Next.mask(ctx, [28; 2], Vec2::splat(28.0), weight, 4096));
+                }
+                let id = Symbol::Next.mask(ctx, [56; 2], Vec2::splat(56.0), preview, 4096);
+                assert!(!ids.contains(&id));
+            })
+        };
+        let _ = draw(345.0);
+        let same = draw(345.0);
+        assert!(same.textures_delta.set.is_empty());
+        assert!(same.textures_delta.free.is_empty());
+        let changed = draw(345.5);
+        assert_eq!(changed.textures_delta.set.len(), 1);
+        assert_eq!(changed.textures_delta.free.len(), 1);
     }
 }

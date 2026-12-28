@@ -62,7 +62,7 @@ fn blur_captures_the_animated_background_before_later_foreground() -> Result<()>
     for (frame, color) in [RED, BLUE, RED].into_iter().enumerate() {
         let bytes = render(&mut gpu, &ctx, [97, 81], 1., frame as f64, |ui| {
             let rect = ui.max_rect();
-            assert!(field(color).paint(ui, rect, 1.));
+            assert!(field(color).paint(ui, rect, 1., None));
             ui.painter()
                 .image(crate::gpu::NAV_BLUR, rect, uv, Color32::WHITE);
             ui.painter().rect_filled(
@@ -80,6 +80,49 @@ fn blur_captures_the_animated_background_before_later_foreground() -> Result<()>
         }
         assert_eq!(pixel(&bytes, 97, 52, 40), [0, 255, 0]);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn foreground_card_captures_os3_and_can_pause_switch_to_os2_and_resume() -> Result<()> {
+    use crate::settings::about::effect::{Clock, Field};
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = Context::default();
+    miuix::Colors::fixed(false).apply(&ctx);
+    let mut effects = crate::effects::Effects::default();
+    let preview = render(&mut gpu, &ctx, [360, 320], 1., 0., |ui| {
+        effects.show(ui, "Foreground Blur");
+    })?;
+    assert_eq!(gpu.about.panels.len(), 1);
+    assert_eq!(gpu.about.panels[0].request.size, [360, 280]);
+    let mut clock = Clock::default();
+    let mut card = |t, os3, playing| {
+        render(&mut gpu, &ctx, [360, 320], 1., t, |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(360., 280.));
+            let phase = clock.sample(ui, playing, true, os3);
+            Field::new(os3, false, false, true, rect.size(), phase).paint_card(
+                ui,
+                rect,
+                miuix::Colors::of(ui).surface,
+            );
+        })
+    };
+    let first = card(0., true, true)?;
+    assert_eq!(pixel(&first, 360, 0, 0), [0, 0, 0]);
+    assert_eq!(&preview[..90 * 360 * 4], &first[..90 * 360 * 4]);
+    assert_ne!(
+        &preview[100 * 360 * 4..180 * 360 * 4],
+        &first[100 * 360 * 4..180 * 360 * 4]
+    );
+    let moved = card(0.6, true, true)?;
+    assert_ne!(first, moved);
+    assert_eq!(moved, card(1.6, true, false)?);
+    let os2 = card(1.6, false, false)?;
+    assert_ne!(os2, moved);
+    assert_eq!(os2, card(6.6, false, true)?);
+    assert_ne!(os2, card(7.6, false, true)?);
+    assert_eq!(gpu.about.panels.len(), 1);
     Ok(())
 }
 
@@ -152,7 +195,8 @@ fn simultaneous_panels_preserve_local_noise_clipping_opacity_and_retire_independ
                 assert!(field(if other { BLUE } else { RED }).paint(
                     &child,
                     rect,
-                    if other { 0.5 } else { 1. }
+                    if other { 0.5 } else { 1. },
+                    None,
                 ));
             }
         })
@@ -205,8 +249,8 @@ fn tiny_viewports_and_nested_navigation_captures_use_the_current_frame() -> Resu
             let rect = ui.max_rect();
             let slot = ui.painter().add(Shape::Noop);
             // Deliberately use the same UI id for two requests.
-            assert!(field(RED).paint(ui, rect, 1.));
-            assert!(field(BLUE).paint(ui, rect, 0.5));
+            assert!(field(RED).paint(ui, rect, 1., None));
+            assert!(field(BLUE).paint(ui, rect, 0.5, None));
             if i == 3 {
                 crate::gpu::nav_filter(
                     ui.painter(),

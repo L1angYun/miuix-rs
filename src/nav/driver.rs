@@ -269,6 +269,18 @@ impl NavDriver {
         self.settle(now, NavPhase::Programmatic, index as f32, self.velocity);
     }
 
+    /// Replacing a route at the same depth supersedes its gesture. A
+    /// programmatic push to that depth keeps its original curve and clock.
+    pub(super) fn replace_top(&mut self, now: f64) {
+        self.advance(now);
+        if matches!(
+            self.phase,
+            NavPhase::Gesture | NavPhase::Cancel | NavPhase::Commit
+        ) {
+            self.settle(now, NavPhase::Programmatic, self.target, self.velocity);
+        }
+    }
+
     /// Grab the current position, including an unfinished push or pop.
     pub fn begin_back(&mut self, now: f64) -> bool {
         if self.target < 1.0 || self.phase == NavPhase::Gesture || !now.is_finite() {

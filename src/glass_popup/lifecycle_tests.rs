@@ -46,6 +46,150 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
+fn value_placement_uses_nearest_safe_edge_and_flips_about_the_value() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let host = Rect::from_min_max(pos2(20., 40.), pos2(400., 600.));
+    let frame = |time, value, rtl| {
+        let mut bounds = Rect::NOTHING;
+        run(&ctx, time, vec![], |ui| {
+            let trigger = ui.button("Quality");
+            let result = GlassDropdownPopup::new(&trigger)
+                .open(true)
+                .window_bounds(host)
+                .right_to_left(rtl)
+                .value_anchor(value)
+                .show_content(|ui| ui.allocate_space(vec2(ui.available_width(), 120.)))
+                .unwrap();
+            bounds = result.response.rect;
+        });
+        bounds
+    };
+    let left = Rect::from_min_max(pos2(48., 150.), pos2(106., 182.));
+    assert_eq!(frame(0., left, true).min, left.min);
+    let right = Rect::from_min_max(pos2(290., 520.), pos2(372., 552.));
+    assert_eq!(frame(0.2, right, false).max, right.max);
+    let clipped = Rect::from_min_max(pos2(370., 220.), pos2(400., 252.));
+    assert_eq!(frame(0.3, clipped, true).right_top(), pos2(388., 220.));
+}
+
+#[test]
+fn outside_drag_belongs_to_initial_down_and_cancel_never_dismisses() {
+    let ctx = Context::default();
+    let requests = Cell::new(0);
+    let frame = |time, events| {
+        let mut inside = Pos2::ZERO;
+        run(&ctx, time, events, |ui| {
+            let anchor = ui.button("Options");
+            let result = GlassDropdownPopup::new(&anchor)
+                .open(true)
+                .on_dismiss_request(|| requests.set(requests.get() + 1))
+                .show_content(|ui| ui.label("Choose"))
+                .unwrap();
+            inside = result.response.rect.center();
+        });
+        inside
+    };
+    frame(0., vec![]);
+    let inside = frame(0.8, vec![]);
+    let outside = pos2(350., 500.);
+    frame(1., mouse(inside, true));
+    frame(1.01, mouse(outside, false));
+    frame(1.1, mouse(outside, true));
+    frame(1.11, vec![Event::PointerGone]);
+    frame(1.12, mouse(outside, false));
+    assert_eq!(requests.get(), 0);
+    frame(1.2, mouse(outside, true));
+    frame(1.21, vec![Event::PointerMoved(inside)]);
+    assert_eq!(requests.get(), 0);
+    frame(1.22, mouse(inside, false));
+    assert_eq!(requests.get(), 1);
+}
+
+#[test]
+fn icon_submenu_has_its_own_focus_layer_and_back_restores_parent_geometry() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let children = [DropdownItem::new("Date"), DropdownItem::new("Name")];
+        let items = [
+            DropdownItem::new("Refresh").enabled(false),
+            DropdownItem::new("Sort").children(&children),
+        ];
+        let frame = |time, events| {
+            let mut id = Id::NULL;
+            run(&ctx, time, events, |ui| {
+                let trigger = ui.button("Menu");
+                id = Popup::default_response_id(&trigger);
+                GlassIconDropdownMenu::from_entry("…", "Options", &DropdownEntry::new(&items))
+                    .right_to_left(rtl)
+                    .open(true)
+                    .on_dismiss_request(|| panic!("Back should close only the child"))
+                    .show_at(&trigger);
+            });
+            let state = ctx
+                .data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+                .unwrap();
+            let focus = ctx
+                .memory(|m| m.focused())
+                .and_then(|id| ctx.read_response(id));
+            (id, state.frame.unwrap(), focus)
+        };
+        frame(0., vec![]);
+        let (id, panel, parent) = frame(0.8, vec![]);
+        let parent = parent.expect("the first enabled parent has focus after measurement");
+        assert_eq!(parent.layer_id.id, id);
+        frame(1., key(if rtl { Key::ArrowLeft } else { Key::ArrowRight }));
+        let (_, behind, child) = frame(1.9, vec![]);
+        let child = child.expect("the first enabled child has focus after measurement");
+        assert_ne!(child.layer_id, parent.layer_id);
+        assert!((behind.width() - 0.95 * panel.width()).abs() < 0.01);
+        assert_eq!(behind.left_top(), panel.left_top());
+        frame(2., key(Key::BrowserBack));
+        let (_, returned, focus) = frame(2.8, vec![]);
+        assert_eq!((focus.unwrap().id, returned), (parent.id, panel));
+    }
+}
+
+#[test]
+fn measured_icon_rows_use_local_type_and_reserve_the_unselected_tick() {
+    use crate::typography::{TextStyle, TextStyles};
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let frame = |time, selected, large| {
+        let mut id = Id::NULL;
+        run(&ctx, time, vec![], |ui| {
+            let styles = TextStyles {
+                body1: TextStyle::new(if large { 32. } else { 12. }),
+                ..TextStyles::of(ui)
+            };
+            styles.scope(ui, |ui| {
+                let items = [DropdownItem::new("Measuring the width").selected(selected)];
+                let menu =
+                    GlassIconDropdownMenu::from_entry("…", "Sort", &DropdownEntry::new(&items))
+                        .open(true)
+                        .show(ui);
+                id = Popup::default_response_id(&menu.response);
+            });
+        });
+        let state = ctx
+            .data(|d| d.get_temp::<Reveal>(id.with("miuix.glass.reveal")))
+            .unwrap();
+        let painted = state.picture.unwrap().area.size();
+        assert_eq!(painted, ctx.read_response(id).unwrap().rect.size());
+        painted
+    };
+    frame(0., false, true);
+    let large = frame(0.5, false, true);
+    assert_eq!(large, frame(0.6, true, true));
+    let regular = frame(0.8, true, false);
+    assert!(
+        large.x > regular.x && large.y > regular.y,
+        "{large:?} vs {regular:?}"
+    );
+    assert_eq!(regular, vec2(200., 60.));
+}
+
+#[test]
 fn ignored_request_stays_live_then_accepting_releases_rows_in_the_same_frame() {
     let ctx = Context::default();
     let open = Cell::new(true);

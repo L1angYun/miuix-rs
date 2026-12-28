@@ -5,33 +5,62 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = ROOT / "target"
-REVISION = "853eaa33cd23378ad3e1857cedb794f1c841fb89"
-BUILD = TARGET / ("kotlin-" + REVISION[:8])
+REVISION = "b461048b56b03983076a7c86d242410c8a1d3553"
+HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "runtime.gradle.kts")
+FINGERPRINT = hashlib.sha256(b"\0".join((HERE / path).read_bytes() for path in HARNESS))
+BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])
 
 
 CASES = ("-glass", "-original", "-docked", "1", "2", "3", "4", "5", "6")
+ROUTES = {
+    "-PullToRefresh": "PullToRefresh",
+    "-Dialog": "Dialog",
+    "-BottomSheet": "BottomSheet",
+    "-Snackbar": "Snackbar",
+    "-Slider": "Slider",
+    "-ColorPicker": "ColorPicker",
+    "-ColorPalette": "ColorPalette",
+    "-NumberPicker": "NumberPicker",
+    "-Preferences": "Preferences",
+    "-TextureBlur": "Texture Blur",
+    "-ForegroundBlur": "Foreground Blur",
+    "-ProgressiveBlur": "Progressive Blur",
+    "-Glass": "Glass Component",
+    "-Navigation": "Navigation test",
+    "-MultiScaffold": "MultiScaffold Test",
+    "-NestedNav": "Nested Navigation Test",
+    "-OverscrollLoadMore": "Overscroll + Load More Test",
+}
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def record(dest, size, frame, engine, revision, draw):
+def record(dest, size, frame, engine, revision, draw, routes=False):
     """Write the manifest only after every expected image has been produced."""
     dest.mkdir(parents=True, exist_ok=True)
     manifest = dest / "manifest.json"
     manifest.unlink(missing_ok=True)
-    draw()
-    names = [mode + key + ".png" for mode in ("light", "dark") for key in CASES]
-    info = dict(engine=engine, revision=revision, width=size[0], height=size[1],
-                density=size[2], frame=frame, sha256={n: digest(dest / n) for n in names})
-    manifest.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    cases = ROUTES if routes else CASES
+    names = [mode + key + ".png" for mode in ("light", "dark") for key in cases]
+    with TemporaryDirectory(dir=dest) as tmp:
+        fresh = Path(tmp)
+        draw(fresh)
+        hashes = {n: digest(fresh / n) for n in names}
+        info = dict(engine=engine, revision=revision, width=size[0], height=size[1],
+                    density=size[2], frame=frame, routes=routes, sha256=hashes)
+        for n in names:
+            (fresh / n).replace(dest / n)
+        result = fresh / manifest.name
+        result.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+        result.replace(manifest)
 
 
 def run(*command, cwd=None, env=None):
@@ -72,19 +101,21 @@ def overlays(build):
          "rememberPagerState(initialPage = referenceInitialPage.coerceIn(0, 4), "
          "pageCount = { UIConstants.PAGE_COUNT })"),
         ("rememberNavBackStack<Route>(Route.Main)",
-         "rememberNavBackStack<Route>(*when (referenceInitialPage) { "
+         "rememberNavBackStack<Route>(*when (val destination = referenceRoute) { "
+         "null -> when (referenceInitialPage) { "
          "5 -> arrayOf(Route.Main, Route.ThemeSettings); "
-         "6 -> arrayOf(Route.Main, Route.About); else -> arrayOf(Route.Main) })"),
+         "6 -> arrayOf(Route.Main, Route.About); else -> arrayOf(Route.Main) }; "
+         "else -> arrayOf(Route.Main, destination) })"),
     ]:
         if code.count(before) != 1:
             raise ValueError(f"Upstream page initializer changed: {before}")
         code = code.replace(before, after)
     return {
-        source: code + "\ninternal var referenceInitialPage: Int = 0\n",
+        source: code + "\ninternal var referenceInitialPage: Int = 0\ninternal var referenceRoute: Route? = null\n",
         "build.gradle.kts": original("build.gradle.kts") + "\n" +
             (HERE / "runtime.gradle.kts").read_text(encoding="utf-8-sig"),
         **{"src/desktopMain/kotlin/" + name: (HERE / name).read_text(encoding="utf-8-sig")
-           for name in ("DesktopReference.kt", "ReferenceClock.kt")},
+           for name in ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt")},
     }
 
 
@@ -112,22 +143,26 @@ def compile_reference(build, gradle, offline):
         ":example:shared:referenceRuntime", cwd=build, env=env)
 
 
-def capture_reference(build, dest, size, frame):
+def capture_reference(build, dest, size, frame, routes=False):
     app = build / "example/shared"
     java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe" if "JAVA_HOME" in os.environ else "java"
     dest.mkdir(parents=True, exist_ok=True)
-    run(java, "@reference.args", dest.resolve(), *size, frame, cwd=app)
+    keys = [name[1:] for name in ROUTES] if routes else []
+    run(java, "@reference.args", dest.resolve(), *size, frame, *keys, cwd=app)
 
 
-def capture_rust(binary, dest, size, frame):
+def capture_rust(binary, dest, size, frame, routes=False):
     dest.mkdir(parents=True, exist_ok=True)
     viewport = f"--viewport={size[0]}x{size[1]}@{size[2]}"
     for mode in ("light", "dark"):
-        for suffix in CASES:
-            case = "--bar=" + suffix[1:] if suffix.startswith("-") else "--page=" + suffix
+        for suffix in (ROUTES if routes else CASES):
+            if routes:
+                case = "--route=" + ROUTES[suffix]
+            else:
+                case = "--bar=" + suffix[1:] if suffix.startswith("-") else "--page=" + suffix
             flags = ["--dark"] if mode == "dark" else []
             run(binary, "--snapshot", dest / f"{mode}{suffix}.png", viewport,
-                f"--snapshot-time={frame / 60}", case, *flags)
+                f"--snapshot-time={frame / 60}", "--fixed-theme", case, *flags)
 
 
 def main():
@@ -137,11 +172,13 @@ def main():
     parser.add_argument("--offline", action="store_true", help="use cached Gradle dependencies")
     parser.add_argument("--reuse", action="store_true", help="reuse the prepared Kotlin clone")
     parser.add_argument("--rust", type=Path, help="path to the Rust desktop executable")
+    parser.add_argument("--routes", action="store_true", help="compare all 17 Home destinations")
     parser.add_argument("--frame", type=int, default=5, help="60 Hz frame number, starting at zero")
     parser.add_argument("--size", nargs=3, metavar=("WIDTH", "HEIGHT", "DENSITY"),
                         default=["720", "1563", "1.75"])
-    parser.add_argument("--output", type=Path, default=TARGET / "comparison")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    args.output = args.output or TARGET / ("routes" if args.routes else "comparison")
     if not args.source and not args.reuse and not args.rust:
         parser.error("Specify --source, --reuse or --rust.")
     width, height, density = int(args.size[0]), int(args.size[1]), float(args.size[2])
@@ -162,12 +199,12 @@ def main():
             compile_reference(BUILD, args.gradle.resolve() if args.gradle else None, args.offline)
         dest = args.output / "compose"
         record(dest, size, args.frame, "compose", REVISION,
-               lambda: capture_reference(BUILD, dest, size, args.frame))
+               lambda tmp: capture_reference(BUILD, tmp, size, args.frame, args.routes), args.routes)
     if args.rust:
         dest = args.output / "rust"
         binary = args.rust.resolve()
         record(dest, size, args.frame, "rust", digest(binary),
-               lambda: capture_rust(binary, dest, size, args.frame))
+               lambda tmp: capture_rust(binary, tmp, size, args.frame, args.routes), args.routes)
 
 
 if __name__ == "__main__":

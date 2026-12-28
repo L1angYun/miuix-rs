@@ -189,6 +189,88 @@ fn length_follows_the_150ms_tween_and_snaps_subpixel_changes() {
     assert!((thumb.unwrap().0.height() - expected).abs() < 0.02);
 }
 
+// One item size per layout pass, all within a single rendered frame.
+fn lazy_thumb(ctx: &Context, time: f64, reverse: bool, passes: &[f32]) -> f32 {
+    let mut pass = 0;
+    let out = ctx.run(
+        RawInput {
+            time: Some(time),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    let sizes = [passes[pass]; 10];
+                    let mut offset = 0.;
+                    let mut adapter = LazyListScrollAdapter::new(&mut offset, 200., &sizes)
+                        .reverse_layout(reverse);
+                    let view = Rect::from_min_size(Pos2::ZERO, vec2(120., 200.));
+                    VerticalScrollBar::new()
+                        .fade(false)
+                        .attach_adapter(ui, Id::new("length"), view, &mut adapter)
+                        .unwrap();
+                });
+            pass += 1;
+            if pass < passes.len() {
+                ctx.request_discard("measure the rows again");
+            }
+        },
+    );
+    assert_eq!(pass, passes.len());
+    let thumb = out
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|s| match &s.shape {
+            Shape::Path(p) => Some(Rect::from_points(&p.points)),
+            _ => None,
+        })
+        .unwrap();
+    if reverse {
+        assert!((thumb.bottom() - 200.).abs() < 0.001);
+    } else {
+        assert!(thumb.top().abs() < 0.001);
+    }
+    thumb.height()
+}
+
+#[test]
+fn lazy_list_length_starts_on_the_next_frame_clock_even_after_relayout() {
+    for reverse in [false, true] {
+        let ctx = Context::default();
+        let frame = |time, passes: &[f32]| lazy_thumb(&ctx, time, reverse, passes);
+        assert!((frame(0., &[100.]) - 40.).abs() < 0.001);
+        assert!((frame(0.01, &[50., 50.]) - 40.).abs() < 0.001);
+        // A long wait for the next frame does not consume animation time.
+        assert!((frame(0.25, &[50., 50.]) - 40.).abs() < 0.001);
+        let halfway = 40. + 40. * 0.77556;
+        assert!((frame(0.325, &[50.]) - halfway).abs() < 0.02);
+        // A reversal starts from the displayed length, with its own clock.
+        assert!((frame(0.325, &[100.]) - halfway).abs() < 0.02);
+        assert!((frame(0.36, &[100.]) - halfway).abs() < 0.02);
+        let back = halfway + (40. - halfway) * 0.77556;
+        assert!((frame(0.435, &[100.]) - back).abs() < 0.02);
+        assert!((frame(0.52, &[100.]) - 40.).abs() < 0.001);
+    }
+}
+
+#[test]
+fn lazy_list_retarget_discards_intermediate_estimates_and_respects_reduced_motion() {
+    let ctx = Context::default();
+    let frame = |time, passes: &[f32]| lazy_thumb(&ctx, time, false, passes);
+    frame(0., &[100.]);
+    frame(0.01, &[50.]);
+    // A second estimate supersedes the first before it can advance.
+    assert!((frame(0.03, &[75., 80.]) - 40.).abs() < 0.001);
+    assert!((frame(0.08, &[80.]) - 40.).abs() < 0.001);
+    assert!((frame(0.24, &[80.]) - 50.).abs() < 0.001);
+    frame(0.25, &[100.]);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    assert!((frame(0.26, &[100.]) - 40.).abs() < 0.001);
+    assert!((frame(0.27, &[50.]) - 80.).abs() < 0.001);
+}
+
 #[test]
 fn adapter_clamps_and_reverses_offsets() {
     let mut x = 20.;
@@ -199,6 +281,129 @@ fn adapter_clamps_and_reverses_offsets() {
     assert_eq!(adapter.scroll_offset(), 150.);
     adapter.scroll_to(-10.);
     assert_eq!(x, 400.);
+}
+
+#[test]
+fn lazy_list_includes_rows_under_padding_but_anchors_after_it() {
+    let sizes = [40., 80., 20., 100., 10., 90.];
+    for reverse in [false, true] {
+        let mut offset = 55.;
+        let mut adapter = LazyListScrollAdapter::new(&mut offset, 100., &sizes)
+            .content_padding(20., 15.)
+            .item_spacing(5.)
+            .reverse_layout(reverse);
+        // Complete sizes of the three visible rows average 46 pixels.
+        // Row zero ends 5 pixels into the viewport, but row one anchors
+        // the indicator at 10 pixels into its estimated 51-pixel stride.
+        assert_eq!(adapter.content_size(), 336.);
+        assert_eq!(adapter.viewport_size(), 100.);
+        assert_eq!(adapter.scroll_offset(), if reverse { 175. } else { 61. });
+        adapter.scroll_to(if reverse { 145. } else { 91. });
+        // Nearby drags scroll by the logical delta. The new visible set
+        // changes both the estimated range and the displayed position.
+        assert_eq!(adapter.content_size(), 456.);
+        assert_eq!(adapter.scroll_offset(), if reverse { 245. } else { 111. });
+        assert_eq!(offset, 85.);
+    }
+}
+
+#[test]
+fn lazy_list_averages_in_physical_pixels_and_excludes_the_far_boundary() {
+    let sizes = [21.5, 11., 40.5, 55., 84.];
+    let mut offset = 0.5;
+    let mut adapter = LazyListScrollAdapter::new(&mut offset, 32., &sizes).pixels_per_point(2.);
+    // The third item starts at exactly the viewport's far edge. The
+    // integer mean of the first two (43 and 22 px) is 32 px, not 33.
+    assert_eq!(adapter.content_size(), 80.);
+    assert_eq!(adapter.scroll_offset(), 0.5);
+    adapter.scroll_to(1.);
+    assert_eq!(adapter.content_size(), 120.);
+    assert_eq!(adapter.scroll_offset(), 1.);
+}
+
+#[test]
+fn lazy_list_thumb_uses_the_full_viewport_on_an_inset_track() {
+    let sizes = [80., 160., 40., 200., 20., 180.];
+    let mut offset = 110.;
+    let ctx = Context::default();
+    let mut frame = |events| {
+        let out = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut adapter = LazyListScrollAdapter::new(&mut offset, 200., &sizes)
+                            .content_padding(40., 30.)
+                            .item_spacing(10.);
+                        let track = Rect::from_min_max(pos2(0., 40.), pos2(120., 170.));
+                        VerticalScrollBar::new()
+                            .fade(false)
+                            .attach_adapter(ui, Id::new("lazy-list"), track, &mut adapter)
+                            .unwrap();
+                    });
+            },
+        );
+        out.shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                Shape::Path(p) => Some(Rect::from_points(&p.points)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let thumb = frame(vec![]);
+    // content = 93 * 6 + 10 * 5 + 70, indicator offset = 93 + 10 + 20.
+    assert!((thumb.top() - (40. + 130. * 123. / 678.)).abs() < 0.001);
+    assert!((thumb.height() - 130. * 200. / 678.).abs() < 0.001);
+    // A centered track click scrolls by 116. The newly visible rows
+    // average 133 px. The thumb's length animates, its offset changes now.
+    let moved = frame(press(pos2(114., 105.)));
+    assert!((offset - 226.).abs() < 0.001);
+    let expected = 40. + (130. - thumb.height()) * 279. / 718.;
+    assert!((moved.top() - expected).abs() < 0.001);
+}
+
+#[test]
+fn lazy_list_far_jumps_seek_by_the_unrounded_mean_then_use_real_item_starts() {
+    let sizes = [40., 80., 20., 100., 10., 90.];
+    for reverse in [false, true] {
+        let mut offset = 55.;
+        let mut adapter = LazyListScrollAdapter::new(&mut offset, 100., &sizes)
+            .content_padding(20., 15.)
+            .item_spacing(5.)
+            .reverse_layout(reverse);
+        // 211 / (140 / 3 + 5) seeks item four plus 4 whole pixels.
+        adapter.scroll_to(if reverse { 25. } else { 211. });
+        assert_eq!(offset, 264.);
+        let mut adapter = LazyListScrollAdapter::new(&mut offset, 100., &sizes)
+            .content_padding(20., 15.)
+            .item_spacing(5.)
+            .reverse_layout(reverse);
+        adapter.scroll_to(if reverse {
+            adapter.max_scroll_offset()
+        } else {
+            0.
+        });
+        assert_eq!(offset, 0.);
+    }
+}
+
+#[test]
+fn lazy_list_does_not_scroll_invalid_or_fitting_content() {
+    for sizes in [&[][..], &[25., 25.], &[100., f32::NAN], &[100., -2.]] {
+        let mut offset = 0.;
+        let mut adapter = LazyListScrollAdapter::new(&mut offset, 100., sizes)
+            .content_padding(20., 10.)
+            .reverse_layout(true);
+        assert_eq!(adapter.max_scroll_offset(), 0.);
+        adapter.scroll_to(10.);
+        assert_eq!(offset, 0.);
+    }
 }
 
 #[test]

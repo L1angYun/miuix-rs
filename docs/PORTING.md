@@ -1,6 +1,6 @@
 # 迁移和实测记录
 
-基准为 [compose-miuix-ui/miuix 的 853eaa3](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89)。行为参考该提交的 Kotlin 源码，视觉基准采用[从源码构建的 Compose Desktop 同帧截图](DESKTOP.md)，并另测同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/853eaa33cd23378ad3e1857cedb794f1c841fb89/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
+基准为 [compose-miuix-ui/miuix 的 b461048](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553)。行为参考该提交的 Kotlin 源码，视觉基准采用[从源码构建的 Compose Desktop 同帧截图](DESKTOP.md)，并另测同一提交 README 中的 [浅色](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553/assets/light) 和 [深色](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553/assets/dark) 截图。两者有冲突时保留源码行为。当前结果有可见差异，尚未全量移植。
 
 [逐项记录](ITERATIONS.md)包含 90 组复现、修正和回归检查。最近一批覆盖三种导航栏、宽屏侧栏和标题、文字排版、搜索、输入、控件交互及同帧对照。
 
@@ -132,9 +132,9 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 | Icon | 8.15 | 7.06 | 4.78 | 4.42 |
 | Color | 3.65 | 49.39 | 4.52 | 50.69 |
 | TextStyle | 5.17 | 4.61 | 3.83 | 3.59 |
-| Settings | 4.86 | 4.38 | 2.99 | 3.00 |
-| Theme Settings | 9.69 | 10.69 | — | — |
-| About | 12.21 | 11.03 | — | — |
+| Settings | 5.61 | 6.23 | 2.99 | 3.00 |
+| Theme Settings | 10.49 | 11.78 | — | — |
+| About | 12.20 | 11.03 | — | — |
 
 ### 关于页的采样时刻
 
@@ -144,9 +144,9 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 ### 切换主题的对照实验
 
-[ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/example/shared/src/commonMain/kotlin/ColorPage.kt) 按当前颜色对象记住色块列表。[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt) 会原地更新这个对象。翻页时相邻页也保留，切换系统主题后卡片底色即时更新，色块列表在页面卸载后重建。Rust 示例复现此行为。
+[ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/example/shared/src/commonMain/kotlin/ColorPage.kt) 按当前颜色对象记住色块列表。[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt) 会原地更新这个对象。翻页时相邻页也保留，切换系统主题后卡片底色即时更新，色块列表在页面卸载后重建。Rust 示例复现此行为。
 
-从浅色切至深色时，Color 页对深色参考图的主体和底栏误差为 **3.60 / 5.67**。从深色切至浅色时，对浅色参考图分别为 **48.60 / 45.58**。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
+切换主题后 50 ms 取样，Color 页由浅入深时的主体与底栏误差为 **4.77 / 23.63**，由深入浅为 **49.51 / 59.57**。切换时各组件的颜色过渡仍在继续。参考图没有录制前的操作记录，这个实验只能说明切换历史会显著影响结果。两条路径分开测量，均不替代上表的冷启动数据。
 
 - Icon 页按当前符号名排序，包含 README 参考图首屏未展示的 Abstract 和 Ac。TextStyle 页的行高、字距和换行与 Compose 有差异。
 - 上表覆盖静止画面。自动化测试另行检查快速短划、取消、旋转、弹窗和滑块的输入优先级，以及动画结束帧的连续点按。触控板已用合成事件验证，尚未在实体设备上逐帧对照。
@@ -157,7 +157,7 @@ Tauri 使用固定版本的 `wry_plugin` 接口。示例在 Windows x64 上验�
 
 ```sh
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout 853eaa33cd23378ad3e1857cedb794f1c841fb89
+git -C ../miuix-upstream checkout b461048b56b03983076a7c86d242410c8a1d3553
 cargo run --release --locked -p miuix-desktop -- --bar-snapshots target/bar-frames
 python tools/bar-gallery.py target/bar-frames --html target/bars.html
 cargo run --release --locked -p miuix-desktop -- --bar-visibility target/visibility
@@ -175,7 +175,7 @@ cargo run --release --locked -p miuix-desktop -- --snapshots target/switched --s
 python tools/compare-screenshots.py ../miuix-upstream target/captures --switched target/switched --html target/compare.html
 cargo test --workspace --locked
 # 在有可用 wgpu 设备的机器上另行运行
-cargo test --locked -p miuix-desktop gpu:: -- --ignored --test-threads=1
+cargo test --locked -p miuix-desktop -- --ignored --test-threads=1
 ```
 
 打开 `target/visibility.html` 可以回放底栏的显隐和样式切换。打开 `target/actions.html` 可以逐帧查看搜索按钮如何收放。打开 `target/bars.html` 可以同时查看三种底栏，放大局部，或查看 720 × 1563 的原图。打开 `target/dialogs.html` 可按尺寸、主题和列表切换对话框阶段，`target/menus.html` 可查看两种宿主的菜单过程。打开离线的 `target/compare.html`，点击页面、主题与启动方式即可切换 28 组对照，拖动分界线可查看同一位置。生成报告的版本链接取自两个工作目录的当前提交，比较前请确认构建版本和目录一致。

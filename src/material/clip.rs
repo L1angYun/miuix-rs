@@ -86,6 +86,16 @@ fn edges(path: &[Pos2]) -> Vec<Edge> {
 }
 
 pub(crate) fn children(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden: bool) {
+    clip_range(ui, bg, rect, path, hidden, false);
+}
+
+/// A plain surface can move during a press. Preserve the stationary viewport
+/// of interior commands so the press transform can reuse it directly.
+pub(crate) fn surface(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2]) {
+    clip_range(ui, bg, rect, path, false, true);
+}
+
+fn clip_range(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden: bool, keep_interior: bool) {
     let edges = edges(path);
     let layer = ui.layer_id();
     let mut overflow = Vec::new();
@@ -93,6 +103,12 @@ pub(crate) fn children(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden:
         let list = g.entry(layer);
         for i in bg.0 + 1..list.next_idx().0 {
             list.mutate_shape(ShapeIdx(i), |entry| {
+                if keep_interior && edges.len() >= 3 {
+                    let bounds = entry.shape.visual_bounding_rect().intersect(entry.clip_rect);
+                    if bounds.is_positive() && edges.iter().all(|e| e.contains(bounds)) {
+                        return;
+                    }
+                }
                 entry.clip_rect = entry.clip_rect.intersect(rect);
                 if hidden || edges.len() < 3 || !entry.clip_rect.is_positive() {
                     entry.shape = Shape::Noop;

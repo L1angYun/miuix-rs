@@ -4,6 +4,107 @@ use super::*;
 use egui::{CentralPanel, Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
 
 #[test]
+fn demo_columns_distribute_both_signs_of_pixel_remainder() {
+    for scale in [1., 1.25, 1.75, 2.] {
+        let px = |w: f32| (w * scale).round() as i32;
+        let equal = |width| demo_widths(width / scale, [1.; 5], scale).map(px);
+        assert_eq!(equal(636.), [128, 127, 127, 127, 127]);
+        assert_eq!(equal(638.), [127, 127, 128, 128, 128]);
+        assert_eq!(
+            demo_widths(601. / scale, [1., 1.], scale).map(px),
+            [300, 301]
+        );
+        assert_eq!(
+            demo_widths(340. / scale, [1.4, 1., 1.], scale).map(px),
+            [140, 100, 100]
+        );
+    }
+}
+
+#[test]
+fn vertical_tracks_and_two_line_captions_use_the_same_weighted_columns() {
+    use miuix::typography::{FontWeight, set_platform_metrics};
+    let ctx = Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+    fonts.families.insert(FontWeight::Normal.family(), stack);
+    ctx.set_fonts(fonts);
+    set_platform_metrics(&ctx, true);
+    let scale = 1.75;
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(636. / scale, 320.))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&input.viewport_id)
+        .unwrap()
+        .native_pixels_per_point = Some(scale);
+    let out = ctx.run(input, |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            Sliders::default().vertical_row(ui);
+        });
+    });
+    let mut tracks = Vec::new();
+    let mut labels = 0;
+    for shape in out.shapes {
+        match shape.shape {
+            Shape::Path(path) => {
+                let rect = Rect::from_points(&path.points);
+                if (rect.height() * scale - 280.).abs() < 0.1 {
+                    assert!((rect.width() * scale - 44.).abs() < 0.1);
+                    tracks.push((rect.center().x * scale).round() as i32);
+                }
+            }
+            Shape::Text(text) if text.galley.text().contains('\n') => {
+                assert_eq!(text.galley.job.halign, egui::Align::Center);
+                assert_eq!(text.galley.job.sections[0].format.font_id.size, 12.);
+                labels += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tracks, [64, 192, 319, 446, 573]);
+    assert_eq!(labels, 5);
+}
+
+#[test]
+fn slider_values_use_body2_and_nonnegative_half_percentages_round_up() {
+    use miuix::typography::{TextStyle, TextStyles};
+    assert_eq!(percent(0.125), "13%");
+    assert_eq!(percent(0.124), "12%");
+    let ctx = Context::default();
+    let mut sliders = Sliders {
+        value: 0.125,
+        range: [0.125, 0.875],
+        ..Default::default()
+    };
+    let styles = TextStyles {
+        body2: TextStyle::new(16.),
+        ..Default::default()
+    };
+    styles.apply(&ctx);
+    let out = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 1200.))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| sliders.show(ui));
+        },
+    );
+    // The Kotlin range demo intentionally truncates both endpoints.
+    for label in ["13%", "3/8", "12% - 87%", "2 - 6"] {
+        assert!(
+            out.shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, Shape::Text(t)
+            if t.galley.text() == label && t.galley.job.sections[0].format.font_id.size == 16.))
+        );
+    }
+}
+
+#[test]
 fn slider_examples_keep_disabled_labels_and_vertical_geometry_in_sync() {
     let ctx = Context::default();
     let mut sliders = Sliders::default();

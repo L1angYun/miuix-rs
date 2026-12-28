@@ -118,6 +118,7 @@ pub(super) fn paint(
         label,
         em,
         half,
+        ink: None,
         origin: pos2(cx.floor(), baseline),
         color,
         cache_id: id,

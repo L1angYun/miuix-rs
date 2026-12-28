@@ -1,0 +1,271 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use crate::{GlassBottomSheet, take_window_popup};
+use egui::{CentralPanel, Event, Key, Modifiers, RawInput, pos2};
+
+fn input(width: f32, key: Option<Key>) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(6., 9.), vec2(width, 720.))),
+        events: key
+            .into_iter()
+            .flat_map(|key| {
+                [true, false].map(move |pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn both_surfaces_center_on_the_first_pass_after_resizing() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        for width in [960., 960., 304., 420., 900.] {
+            let mut panel = None;
+            let raw = input(width, None);
+            let screen = raw.screen_rect.unwrap();
+            let _ = ctx.run(raw, |ctx| {
+                let gutter = vec2(12., 0.);
+                panel = if glass {
+                    GlassBottomSheet::new("glass")
+                        .outside_margin(gutter)
+                        .show(ctx, &mut open, |ui| ui.add_space(180.))
+                        .rect
+                } else {
+                    BottomSheet::new("ordinary")
+                        .window(true)
+                        .outside_margin(gutter)
+                        .show(ctx, &mut open, |ui| ui.add_space(180.))
+                        .rect
+                };
+            });
+            let rect = panel.unwrap();
+            assert_eq!(rect.width(), width.min(640.) - 24.);
+            assert_eq!(rect.center().x, screen.center().x);
+            assert_eq!(take_window_popup(&ctx), !glass);
+        }
+    }
+}
+
+#[test]
+fn cancelled_drag_does_not_dismiss_the_window_or_leave_the_sheet_offset() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    let mut frame = |events| {
+        let mut raw = input(420., None);
+        raw.events = events;
+        let mut panel = None;
+        let _ = ctx.run(raw, |ctx| {
+            let sheet = BottomSheet::new("cancel")
+                .window(true)
+                .show(ctx, &mut open, |ui| ui.add_space(320.));
+            assert!(!sheet.dismiss_requested && !sheet.finished && open);
+            panel = sheet.rect;
+        });
+        assert!(take_window_popup(&ctx));
+        panel.unwrap()
+    };
+    frame(vec![]);
+    let resting = frame(vec![]);
+    let start = resting.center_top() + vec2(0., 12.);
+    let end = start + vec2(0., 180.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        modifiers: Modifiers::NONE,
+        button: egui::PointerButton::Primary,
+    };
+    frame(vec![Event::PointerMoved(start), button(start, true)]);
+    let pulled = frame(vec![Event::PointerMoved(end)]);
+    assert_eq!(pulled.top() - resting.top(), 180.);
+    let cancelled = frame(vec![
+        Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Cancel,
+            pos: end,
+            force: None,
+        },
+        button(end, false),
+        Event::PointerGone,
+    ]);
+    assert_eq!(cancelled, resting);
+    assert_eq!(frame(vec![]), resting);
+}
+
+#[test]
+fn locked_top_sheet_owns_back_and_keeps_the_lower_window_open() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut window = true;
+    let mut glass = false;
+    let mut frame = |glass: &mut bool, allow, key: Option<Key>| {
+        let _ = ctx.run(input(480., key), |ctx| {
+            BottomSheet::new("outer")
+                .window(true)
+                .show(ctx, &mut window, |ui| ui.add_space(320.));
+            GlassBottomSheet::new("child")
+                .allow_dismiss(allow)
+                .show(ctx, glass, |ui| ui.add_space(120.));
+            if let Some(key) = key {
+                assert!(!ctx.input(|i| i.key_pressed(key)), "leaked {key:?}");
+            }
+        });
+        assert!(take_window_popup(&ctx) && window);
+    };
+    frame(&mut glass, true, None);
+    glass = true;
+    frame(&mut glass, false, None);
+    frame(&mut glass, false, None);
+    for key in [Key::BrowserBack, Key::Escape] {
+        frame(&mut glass, false, Some(key));
+        assert!(glass);
+    }
+    frame(&mut glass, true, Some(Key::Escape));
+    assert!(!glass);
+    frame(&mut glass, true, None);
+}
+
+#[test]
+fn return_focus_after_the_window_exits_without_overriding_a_new_selection() {
+    for (animated, retarget) in [(false, false), (false, true), (true, false)] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = if animated { 0.2 } else { 0. });
+        let mut open = true;
+        let mut finished = 0;
+        let mut expected = None;
+        for frame in 0..100 {
+            let key = (frame == 50).then_some(Key::Escape);
+            let _ = ctx.run(input(500., key), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let trigger = ui.button("Open");
+                    let next = ui.button("Other");
+                    if frame == 0 {
+                        trigger.request_focus();
+                    } else if retarget && frame == 51 {
+                        next.request_focus();
+                    }
+                    expected = Some(if retarget { next.id } else { trigger.id });
+                });
+                let sheet = BottomSheet::new("focus")
+                    .window(true)
+                    .show(ctx, &mut open, |ui| {
+                        let field = ui.button("Inside");
+                        if frame == 45 {
+                            field.request_focus();
+                        }
+                        ui.add_space(200.);
+                    });
+                finished += usize::from(sheet.finished);
+            });
+            let hosted = take_window_popup(&ctx);
+            if hosted && frame >= 46 && (animated || frame < 50) {
+                assert_ne!(ctx.memory(|m| m.focused()), expected);
+            }
+            if frame > 50 && !hosted {
+                assert_eq!(ctx.memory(|m| m.focused()), expected);
+            }
+        }
+        assert!(!open);
+        assert_eq!(finished, 1);
+    }
+}
+
+#[test]
+fn keyboard_padding_can_be_disabled_without_losing_the_top_safe_area() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        for (padded, height) in [(true, 500.), (false, 680.), (true, 500.)] {
+            let mut rect = None;
+            for _ in 0..2 {
+                let _ = ctx.run(input(420., None), |ctx| {
+                    rect = if glass {
+                        GlassBottomSheet::new("glass")
+                            .window_insets(40., 220.)
+                            .default_window_insets_padding(padded)
+                            .show(ctx, &mut open, |ui| ui.add_space(1000.))
+                            .rect
+                    } else {
+                        BottomSheet::new("window")
+                            .window(true)
+                            .default_window_insets_padding(padded)
+                            .window_insets(40., 220.)
+                            .show(ctx, &mut open, |ui| ui.add_space(1000.))
+                            .rect
+                    };
+                });
+            }
+            let panel = rect.unwrap();
+            assert_eq!(panel.height(), height);
+            assert_eq!(panel.bottom(), if padded { 509. } else { 729. });
+        }
+    }
+}
+
+#[test]
+fn sheet_fills_follow_the_actual_background_and_dynamic_surface_roles() {
+    for dark in [false, true] {
+        let fixed = Colors::fixed(dark);
+        let expected = if dark {
+            fixed.background
+        } else {
+            fixed.surface
+        };
+        assert_eq!(sheet_background(fixed), expected);
+        assert_eq!(
+            crate::GlassBottomSheetDefaults::container_color(fixed.into()),
+            expected
+        );
+        let mut colors = Colors::platform_dynamic(dark);
+        colors.surface = Color32::RED;
+        colors.surface_variant = Color32::GREEN;
+        colors.background = Color32::WHITE;
+        assert_eq!(sheet_background(colors), Color32::RED);
+        colors.background = Color32::from_gray(180);
+        assert_eq!(sheet_background(colors), Color32::GREEN);
+    }
+}
+
+#[test]
+fn the_window_paints_the_installed_scrim_handle_and_sheet_colors() {
+    let mut colors = Colors::fixed(false);
+    colors.window_dimming = Color32::from_rgba_unmultiplied(10, 20, 40, 99);
+    colors.on_surface_variant_summary = Color32::RED;
+    colors.background = Color32::from_gray(100);
+    let ctx = Context::default();
+    colors.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    let mut paint = || {
+        ctx.run(input(420., None), |ctx| {
+            BottomSheet::new("theme")
+                .window(true)
+                .show(ctx, &mut open, |ui| ui.add_space(100.));
+        })
+    };
+    let _ = paint();
+    let output = paint();
+    let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+    for color in [
+        colors.window_dimming,
+        Color32::RED.gamma_multiply(0.2),
+        colors.background,
+    ] {
+        assert!(primitives.iter().any(|p| matches!(&p.primitive,
+            egui::epaint::Primitive::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == color)
+        )), "missing color {color:?}");
+    }
+}

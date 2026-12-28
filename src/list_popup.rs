@@ -32,11 +32,11 @@ pub(crate) use motion::{Motion, fade};
 use crate::{
     Colors, Palette,
     geometry::fill_squircle,
-    menus::{block_popup_background, popup_dismissed},
+    menus::{MenuLayout, MenuPlacement},
 };
 use egui::{
     Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modifiers, Order, Popup,
-    PopupCloseBehavior, Rect, Response, ScrollArea, Shape, Ui, Vec2,
+    PopupCloseBehavior, Rect, Response, ScrollArea, Sense, Shape, Ui, Vec2,
     emath::{RectAlign, TSTransform},
     epaint::ClippedShape,
     layers::ShapeIdx,
@@ -218,6 +218,8 @@ impl<'a> ListPopup<'a> {
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<State>(key))
             .unwrap_or_default();
+        let now = ctx.input(|i| i.time);
+        let animate = ctx.style().animation_time > 0.;
         let was_open = Popup::is_id_open(ctx, id);
         let allowed = self.anchor.enabled() && self.bounds.is_positive();
         let external_close = self.open.as_deref() == Some(&false) && !self.anchor.clicked();
@@ -226,10 +228,29 @@ impl<'a> ListPopup<'a> {
         } else if self.anchor.clicked() {
             Popup::toggle_id(ctx, id);
         } else if was_open {
-            if popup_dismissed(ctx, id)
-                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::BrowserBack))
-            {
+            let back = ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::Escape)
+                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
+            });
+            // The previous frame's reveal owns the current pointer event. A
+            // click in another scaffold never reached this popup's backdrop.
+            let tap = ctx.input(|i| {
+                i.pointer
+                    .any_click()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            });
+            let outside = tap.is_some_and(|p| {
+                self.bounds.contains(p)
+                    && state.picture.as_ref().is_some_and(|picture| {
+                        !picture.layout.reveal(state.motion.values().0).1.contains(p)
+                    })
+            });
+            if back || outside {
                 Popup::close_id(ctx, id);
+                if back {
+                    self.anchor.request_focus();
+                }
             }
         } else if self.open.as_deref() == Some(&true) && !state.motion.open {
             Popup::open_id(ctx, id);
@@ -237,6 +258,7 @@ impl<'a> ListPopup<'a> {
 
         let mut response = None;
         if Popup::is_id_open(ctx, id) {
+            state.motion.update(now, true, self.back, animate);
             response = self.layout(id, layer, &mut state, content);
         }
         let live = Popup::is_id_open(ctx, id);
@@ -244,12 +266,19 @@ impl<'a> ListPopup<'a> {
             *open = live;
         }
         if !live {
-            state.picture.as_ref()?;
             if response.is_some() {
-                // Custom rows can call ui.close() after registration. Rebuild the
-                // hit map now, before the next contact tests this frame's widgets.
-                ctx.request_discard("Release dismissed list popup targets");
+                // A custom row can call ui.close() after all its siblings and the
+                // backdrop were registered. egui hit-tests these widgets at the
+                // start of the next pass. Move just the input layer offscreen
+                // until then, even if the host only allows one pass per frame.
+                let shift = TSTransform::from_translation(vec2(ctx.screen_rect().width() * 2., 0.));
+                let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
+                ctx.set_transform_layer(layer, shift * transform);
+                ctx.request_repaint();
+            } else if ctx.layer_transform_to_global(layer).is_some() {
+                ctx.set_transform_layer(layer, TSTransform::IDENTITY);
             }
+            state.picture.as_ref()?;
             if let Some(focused) = ctx.memory(|m| m.focused())
                 && ctx
                     .read_response(focused)
@@ -264,11 +293,8 @@ impl<'a> ListPopup<'a> {
             {
                 dismiss();
             }
+            state.motion.update(now, false, self.back, animate);
         }
-        let now = ctx.input(|i| i.time);
-        state
-            .motion
-            .update(now, live, self.back, ctx.style().animation_time > 0.);
         if state.motion.finished() {
             if let Some(picture) = state.picture {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
@@ -282,7 +308,11 @@ impl<'a> ListPopup<'a> {
             crate::menus::request_window(ctx);
         }
         if let Some(picture) = &state.picture {
-            picture.paint(ctx, layer, self.bounds, &state.motion, self.dim);
+            // Replay in host coordinates so the compositor, dim and retained
+            // exit drawing are independent of the live hit-test transform.
+            let replay = LayerId::new(layer.order, id.with("list.picture"));
+            ctx.set_sublayer(layer, replay);
+            picture.paint(ctx, replay, self.bounds, &state.motion, self.dim);
         }
         if state.motion.moving() {
             ctx.request_repaint();
@@ -301,50 +331,49 @@ impl<'a> ListPopup<'a> {
         let ctx = &self.anchor.ctx;
         let popup = Popup::from_response(self.anchor);
         let anchor = popup.get_anchor_rect()?;
-        let margin = self.margin.unwrap_or_else(|| self.align.margins());
-        let width = (self.bounds.width() - 2. * margin.x).max(1.);
-        let min = self.min_width.min(width);
-        let max = self.min_width.max(288.).min(width);
-        let height = self
-            .max_height
-            .unwrap_or(self.bounds.height() - 2. * margin.y)
-            .min(self.bounds.height())
-            .max(1.);
-        let height = if self.window {
-            height.min((self.bounds.height() - 2. * margin.y).max(1.))
-        } else {
-            height
-        };
+        let placement = MenuPlacement::new(anchor, self.bounds)
+            .align(self.align)
+            .rtl(self.rtl)
+            .margin(self.margin.unwrap_or_else(|| self.align.margins()))
+            .min_width(self.min_width)
+            .max_height(self.max_height.unwrap_or(f32::INFINITY))
+            .constrain_height_to_viewport(self.window);
+        let constraints = placement.constraints();
         let expected = self
             .measured_size
             .or_else(|| popup.get_expected_size())
-            .unwrap_or(vec2(min, 50.));
-        let size = vec2(expected.x.clamp(min, max), expected.y.max(50.).min(height));
+            .unwrap_or(constraints.min);
+        let layout = placement.primary(expected);
         let max = if self.measured_size.is_some() {
-            size.x
+            layout.rect.size()
         } else {
-            max
+            constraints.max
         };
-        let pos = self
-            .align
-            .position(anchor, self.bounds, size, margin, self.rtl);
+        let progress = state.motion.values().0;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
         let output = popup
             .open_memory(None)
-            .at_position(pos)
+            .at_position(layout.rect.min)
             .align(RectAlign::BOTTOM_START)
             .align_alternatives(&[])
             .frame(Frame::NONE)
-            .width(max)
+            .width(max.x)
             .close_behavior(PopupCloseBehavior::IgnoreClicks)
             .show(|ui| {
-                ui.set_clip_rect(self.bounds);
-                block_popup_background(ui, id);
+                let (transform, visible) = layout.reveal(progress);
+                ctx.set_transform_layer(layer, transform);
+                let local = transform.inverse();
+                let host = local * self.bounds;
+                ui.set_clip_rect(host);
+                ui.interact(host, id.with("dismiss"), Sense::CLICK);
+                // Scale the pointer coordinates with the drawing, and clip the
+                // row hit rectangles to the same directional reveal band.
+                ui.shrink_clip_rect(local * visible);
                 // The surface and rows share the same alpha track.
                 ui.set_opacity(1.);
                 ui.spacing_mut().item_spacing.y = 0.;
-                ui.set_max_size(vec2(max, height));
-                ui.set_min_size(vec2(min, height.min(50.)));
+                ui.set_max_size(max);
+                ui.set_min_size(constraints.min);
                 let palette = Palette::of(ui);
                 let dim = Colors::installed(ui).map_or_else(
                     || Color32::from_black_alpha(if palette.dark { 153 } else { 77 }),
@@ -352,10 +381,10 @@ impl<'a> ListPopup<'a> {
                 );
                 let scroll = ScrollArea::vertical()
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                    .max_height(height)
+                    .max_height(max.y)
                     .min_scrolled_height(0.)
                     .show(ui, |ui| {
-                        ui.set_min_width(min);
+                        ui.set_min_width(constraints.min.x);
                         content(ui)
                     });
                 paint_thumb(ui, &scroll, palette.on_surface, self.rtl);
@@ -363,34 +392,39 @@ impl<'a> ListPopup<'a> {
             })?;
         let (inner, scroll, surface, dim) = output.inner;
         let area = output.response.rect;
-        let actual = self
-            .align
-            .position(anchor, self.bounds, area.size(), margin, self.rtl);
-        if expected != area.size() && actual.distance(area.min) > 1. {
+        if layout
+            .rect
+            .min
+            .distance(area.min)
+            .max(layout.rect.max.distance(area.max))
+            * ctx.pixels_per_point()
+            > 1.
+        {
             ctx.request_repaint();
         }
+        let rows: Arc<[ClippedShape]> = ctx.graphics_mut(|g| {
+            let list = g.entry(layer);
+            let mut rows = Vec::new();
+            for index in start..list.next_idx().0 {
+                list.mutate_shape(ShapeIdx(index), |entry| {
+                    let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
+                    if !matches!(shape, Shape::Noop) {
+                        rows.push(ClippedShape {
+                            clip_rect: entry.clip_rect,
+                            shape,
+                        });
+                    }
+                });
+            }
+            rows.into()
+        });
         state.picture = Some(Picture {
-            area,
-            pivot: layout::pivot(anchor, area),
+            layout: MenuLayout::resolve(anchor, area),
             scroll,
             surface,
             dim,
-            rows: ctx.graphics_mut(|g| {
-                let list = g.entry(layer);
-                let mut rows = Vec::new();
-                for index in start..list.next_idx().0 {
-                    list.mutate_shape(ShapeIdx(index), |entry| {
-                        let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
-                        if !matches!(shape, Shape::Noop) {
-                            rows.push(ClippedShape {
-                                clip_rect: entry.clip_rect,
-                                shape,
-                            });
-                        }
-                    });
-                }
-                rows.into()
-            }),
+            _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
+            rows,
         });
         Some(InnerResponse {
             inner,
@@ -407,12 +441,12 @@ struct State {
 
 #[derive(Clone)]
 struct Picture {
-    area: Rect,
-    pivot: egui::Pos2,
+    layout: MenuLayout,
     scroll: Id,
     surface: Color32,
     dim: Color32,
     rows: Arc<[ClippedShape]>,
+    _textures: crate::icon::RecordedTextures,
 }
 
 impl Picture {
@@ -425,14 +459,8 @@ impl Picture {
         if progress <= 0. || alpha <= 0. {
             return;
         }
-        // Preserve scale overshoot but clamp the directional clip to the panel.
-        let scale = 0.15 + 0.85 * progress;
-        let transform = TSTransform::new(self.pivot.to_vec2() * (1. - scale), scale);
-        let mut visible = self.area;
-        let t = progress.min(1.);
-        visible.min.y = egui::lerp(self.pivot.y..=self.area.top(), t);
-        visible.max.y = egui::lerp(self.pivot.y..=self.area.bottom(), t);
-        visible = transform.mul_rect(visible);
+        let (transform, visible) = self.layout.reveal(progress);
+        let scale = transform.scaling;
         let filter = crate::menus::popup_filter(ctx);
         let start = painter.add(Shape::Noop);
         if filter.is_none() {

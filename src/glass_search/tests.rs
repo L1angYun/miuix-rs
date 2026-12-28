@@ -297,6 +297,107 @@ fn background_hides_keyboard_clear_refocuses_and_cancel_resets() {
 }
 
 #[test]
+fn dragging_the_results_preserves_focus_and_only_a_background_tap_hides_ime() {
+    let mut scene = Scene::new();
+    let down = pos2(100., 360.);
+    let up = pos2(100., 170.);
+    let pointer = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    for events in [
+        vec![Event::PointerMoved(down), pointer(down, true)],
+        vec![Event::PointerMoved(up)],
+        vec![pointer(up, false)],
+    ] {
+        assert!(scene.frame(events).unwrap().field.has_focus());
+        assert!(scene.ime);
+    }
+    scene.click(up);
+    assert!(!scene.ime);
+    let field = scene.frame(vec![]).unwrap().field;
+    assert!(field.has_focus());
+    field.surrender_focus();
+    scene.click(down);
+    assert!(!scene.frame(vec![]).unwrap().field.has_focus());
+}
+
+#[test]
+fn tapping_the_trailing_padding_reopens_the_keyboard_without_clearing() {
+    let mut scene = Scene::new();
+    scene.frame(vec![Event::Text("keep".into())]);
+    let done = scene.frame(vec![key(Key::Enter)]).unwrap();
+    assert!(done.submitted && !scene.ime);
+    assert_eq!(
+        scene.ctx.read_response(done.field.id).unwrap().rect,
+        done.field.rect
+    );
+    scene.click(done.field.rect.right_center() - vec2(4., 0.));
+    let field = scene.frame(vec![]).unwrap().field;
+    assert_eq!(scene.query, "keep");
+    assert!(field.has_focus() && scene.ime);
+}
+
+#[test]
+fn dismissal_releases_keyboard_focus_from_the_cancel_action() {
+    let mut scene = Scene::new();
+    let cancel = scene.frame(vec![]).unwrap().cancel;
+    cancel.request_focus();
+    let result = scene.frame(vec![key(Key::Enter)]).unwrap();
+    assert!(!scene.open && !result.submitted);
+    assert!(!cancel.has_focus() && !scene.ime);
+}
+
+#[test]
+fn narrow_overlays_keep_the_clear_target_on_the_trailing_side() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let mut query = String::new();
+        let mut draw = |events| {
+            let mut result = None;
+            let _ = ctx.run(raw(events), |ctx| {
+                result = GlassSearchOverlay::new("narrow")
+                    .right_to_left(rtl)
+                    .horizontal_insets(120., 120.)
+                    .show(ctx, &mut open, &mut query, |_, q| q.to_owned());
+            });
+            result.unwrap()
+        };
+        draw(vec![]);
+        draw(vec![]);
+        let typed = draw(vec![Event::Text("x".into())]);
+        assert_eq!(typed.field.rect.width(), 102.);
+        let target = typed.clear.unwrap().rect;
+        assert_eq!(target.size(), Vec2::splat(24.));
+        let field = typed.field.rect;
+        let padding = if rtl {
+            target.left() - field.left()
+        } else {
+            field.right() - target.right()
+        };
+        assert_eq!(padding, 16.);
+        let pos = target.center();
+        for pressed in [true, false] {
+            let result = draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            assert_eq!(result.inner, if pressed { "x" } else { "" });
+        }
+        assert!(draw(vec![]).field.has_focus());
+    }
+}
+
+#[test]
 fn geometry_is_reversible_and_respects_safe_insets_and_direction() {
     let screen = Rect::from_min_size(pos2(5., 11.), vec2(420., 840.));
     let overlay = GlassSearchOverlay::new("test")
@@ -337,6 +438,10 @@ fn short_scroll_reveals_the_header_and_material_only_after_overlap() {
             GlassSearchOverlay::new("results")
                 .backdrop_texture(glass)
                 .progressive_texture(band)
+                .progressive_capture(|ui, texture| egui::PaintCallback {
+                    rect: ui.max_rect().intersect(ui.clip_rect()),
+                    callback: std::sync::Arc::new(texture),
+                })
                 .scroll_offset(offset)
                 .scroll_material_threshold(12.)
                 .ime_inset(176.)
@@ -352,6 +457,19 @@ fn short_scroll_reveals_the_header_and_material_only_after_overlap() {
                 .iter()
                 .any(|m| matches!(&m.primitive, Primitive::Mesh(mesh) if mesh.texture_id == id))
         };
+        let marker = meshes.iter().position(|job| match &job.primitive {
+            Primitive::Callback(callback)
+                if callback.callback.downcast_ref::<TextureId>() == Some(&band) =>
+            {
+                assert_eq!(callback.rect.height(), 664.);
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(marker.is_some(), has(band));
+        if let Some(i) = marker {
+            assert!(matches!(&meshes[i + 1].primitive, Primitive::Mesh(m) if m.texture_id == band));
+        }
         (has(glass), has(band))
     };
     draw(0., true);
@@ -360,6 +478,88 @@ fn short_scroll_reveals_the_header_and_material_only_after_overlap() {
     assert_eq!(draw(14., true), (true, true));
     assert_eq!(draw(14., false), (false, false));
     assert_eq!(draw(0., true), (false, false));
+}
+
+#[test]
+fn the_header_uses_the_top_bar_band_and_the_body1_text_role() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    TextStyles {
+        body1: crate::typography::TextStyle::new(19.),
+        ..Default::default()
+    }
+    .apply(&ctx);
+    let band = TextureId::User(505);
+    let mut open = true;
+    let mut query = String::new();
+    let mut draw = || {
+        ctx.run(raw(vec![]), |ctx| {
+            GlassSearchOverlay::new("header")
+                .progressive_texture(band)
+                .top_inset(21.)
+                .search_top_padding(7.)
+                .scroll_offset(1.)
+                .show(ctx, &mut open, &mut query, |_, _| {});
+        })
+    };
+    draw();
+    let out = draw();
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t)
+        if t.galley.job.text == "Search" && t.galley.job.sections[0].format.font_id.size == 19.))
+    );
+    let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+    let rect = jobs.iter().find_map(|s| match &s.primitive {
+        Primitive::Mesh(m) if m.texture_id == band => Some(m.calc_bounds()),
+        _ => None,
+    });
+    assert_eq!(rect.unwrap().height(), 21. + 7. + 44. + 8. + 18.);
+    assert_eq!(GlassSearchOverlay::PROGRESSIVE_BLUR_RADIUS, 20.);
+}
+
+#[test]
+fn progressive_tint_follows_the_blur_ramp_and_fades_as_one_layer() {
+    let screen = Rect::from_min_size(pos2(5., 9.), vec2(320., 720.));
+    let band = Rect::from_min_size(screen.min, vec2(320., 80.));
+    for (alpha, parent) in [(1., 1.), (0.6, 0.75)] {
+        let [image, tint] = header_meshes(
+            screen,
+            band,
+            TextureId::User(101),
+            Color32::WHITE,
+            alpha,
+            parent,
+        );
+        assert_eq!(image.calc_bounds(), band);
+        assert_eq!(tint.calc_bounds(), band);
+        for (row, strength) in [(0, 1.), (4, 0.84375), (8, 0.5), (12, 0.15625), (16, 0.)] {
+            let source = f32::from(image.vertices[row * 2].color.a()) * parent / 255.;
+            let overlay = f32::from(tint.vertices[row * 2].color.a()) * parent / 255.;
+            let target = alpha * parent;
+            assert!((overlay - target * 0.3 * strength).abs() <= 1. / 255.);
+            assert!((source * (1. - overlay) + overlay - target).abs() <= 1. / 255.);
+        }
+    }
+}
+
+#[test]
+fn scroll_tweens_reverse_at_the_current_opacity_and_use_the_full_duration() {
+    for duration in [0.1, 0.45] {
+        let mut state = None;
+        let mut sample = |visible, t, motion| {
+            HeaderFade::update(&mut state, visible, t * duration, duration, motion)
+        };
+        assert_eq!(sample(false, 0., true), 0.);
+        assert_eq!(sample(true, 0., true), 0.);
+        assert_eq!(sample(true, 0.5, true), 0.5);
+        assert_eq!(sample(false, 0.5, true), 0.5);
+        assert_eq!(sample(false, 1., true), 0.25);
+        assert_eq!(sample(false, 1.6, true), 0.);
+        assert_eq!(sample(true, 1.6, false), 1.);
+        assert_eq!(sample(true, 1.6, true), 1.);
+    }
 }
 
 #[test]

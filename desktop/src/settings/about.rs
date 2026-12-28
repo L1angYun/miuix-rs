@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from AboutPage.kt and BgEffectBackground.kt (Apache-2.0).
 
-mod effect;
+pub(crate) mod effect;
 mod presets;
 #[cfg(test)]
 mod tests;
@@ -238,8 +238,7 @@ impl Header {
             if let Some(start) = obstruction {
                 bar = bar.center_obstruction_start(start);
             }
-            let bar =
-                crate::routes::header::glass_material(&chrome, self.bar, bar, blur, progress > 0.);
+            let bar = crate::routes::header::glass_material(bar, blur);
             // PrimaryHeader owns the real button above the scroll view. Its
             // slot still contributes to alignment beside a collapsed rail.
             bar.show(
@@ -315,7 +314,9 @@ impl Settings {
         let header = Header::measure(ui, self.about_inset, colors, self.about_state.background);
         let progress = header.progress(ui);
         let state = &mut self.about_state;
-        let phase = state.clock.sample(ui, state.dynamic, progress < 1.);
+        let phase = state
+            .clock
+            .sample(ui, state.dynamic, progress < 1., state.variant == 1);
         let field = effect::Field::new(
             state.variant == 1,
             self.wide,
@@ -373,7 +374,13 @@ impl Settings {
                     if link(ui, "License", "GPL-3.0-only").clicked() {
                         self.license = true;
                     }
-                    if link(ui, "Third Party Licenses", "").clicked() {
+                    if super::navigation::link(
+                        ui,
+                        self.transition_style,
+                        3,
+                        &mut self.pending,
+                        |ui| link(ui, "Third Party Licenses", ""),
+                    ) {
                         self.sub = 3;
                     }
                 });

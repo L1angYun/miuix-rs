@@ -138,9 +138,79 @@ fn multi_pop_reopening_the_last_key_moves_it_without_a_duplicate() {
     assert_eq!(h.display.current_id(), Some(id));
     assert_eq!(h.display.entries.len(), 2);
     assert_eq!(h.display.lifecycle(superseded), None);
+    let top = h.display.layers().last().unwrap();
+    assert_eq!(top.translation, 0.);
+    assert_eq!(top.opacity, 1.);
     h.frame(1.0, vec![]);
     assert_eq!(h.display.current_id(), Some(id));
     assert_eq!(h.display.driver().depth(), 1.0);
+}
+
+#[test]
+fn top_change_clears_old_focus_before_new_content_can_request_it() {
+    let mut h = Host::new(&[1]);
+    let old = Id::new("old-field");
+    let new = Id::new("new-field");
+    let draw = |h: &mut Host, time, request| {
+        let _ = h.ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    h.display
+                        .show(ui, &mut h.nav, Color32::WHITE, |ui, key, _| {
+                            let id = if *key == 1 { old } else { new };
+                            let response = ui.interact(ui.max_rect(), id, Sense::click());
+                            if ui.is_enabled() && request == Some(id) {
+                                response.request_focus();
+                            }
+                        });
+                });
+            },
+        );
+    };
+    draw(&mut h, 0.1, Some(old));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(old));
+    h.nav.push(2);
+    draw(&mut h, 0.2, None);
+    assert_eq!(h.ctx.memory(|m| m.focused()), None);
+    draw(&mut h, 0.3, Some(new));
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(new));
+    draw(&mut h, 0.4, None);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(new));
+}
+
+#[test]
+fn mirrored_entry_snap_uses_the_same_half_pixel_rule_as_the_upstream_slide() {
+    let ctx = Context::default();
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            for (layout, expected) in [
+                (egui::Layout::left_to_right(egui::Align::Min), 13.),
+                (egui::Layout::right_to_left(egui::Align::Min), -12.),
+            ] {
+                let mut parent = ui.new_child(UiBuilder::new().layout(layout));
+                let viewport = Rect::from_min_size(pos2(50., 50.), vec2(100., 100.));
+                let layer = NavLayer {
+                    id: parent.unique_id().with("slide"),
+                    key: &2,
+                    index: 1,
+                    translation: 0.125,
+                    opacity: 1.,
+                    scrim: 0.,
+                    interactive: true,
+                    resumed: true,
+                    removing: false,
+                };
+                let x = layer.show(&mut parent, viewport, Color32::WHITE, |ui| {
+                    ui.max_rect().left()
+                });
+                assert_eq!(x - viewport.left(), expected);
+            }
+        });
+    });
 }
 
 #[test]
@@ -163,4 +233,94 @@ fn duplicate_routes_and_already_unloaded_keys_get_fresh_ids() {
     h.nav.push(2);
     h.frame(1.4, vec![]);
     assert_ne!(h.display.current_id(), Some(survivor));
+}
+
+#[test]
+fn reordering_routes_and_restoring_a_mixed_stack_keep_surviving_state() {
+    let mut h = Host::new(&[1, 2, 3]);
+    let ids = h.display.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    h.ctx.data_mut(|d| d.insert_temp(ids[1], 73_u32));
+    h.nav.back_stack.swap(1, 2);
+    h.frame(0.1, vec![]);
+    assert_eq!(h.display.current_id(), Some(ids[1]));
+    assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+    assert_eq!(
+        h.display.lifecycle(ids[1]),
+        Some(NavEntryLifecycle::Resumed)
+    );
+    assert_eq!(
+        h.display.lifecycle(ids[2]),
+        Some(NavEntryLifecycle::Started)
+    );
+    let rendered = h
+        .display
+        .visible_layers(true)
+        .map(|l| (*l.key, l.id, l.interactive))
+        .collect::<Vec<_>>();
+    assert_eq!(rendered, [(3, ids[2], false), (2, ids[1], true)]);
+    assert_eq!(
+        h.frame(0.2, vec![button(220., true), button(220., false)]),
+        [2]
+    );
+    h.nav
+        .try_restore_state_with("new,2,3", |_| Ok::<_, ()>(vec![9, 2, 3]))
+        .unwrap();
+    h.frame(0.3, vec![]);
+    assert!(!h.display.contains(ids[0]));
+    assert_eq!(h.display.current_id(), Some(ids[2]));
+    assert_eq!(h.display.entries[1].id, ids[1]);
+    assert_eq!(
+        h.ctx.data(|d| d.get_temp::<u32>(h.display.entries[1].id)),
+        Some(73)
+    );
+    h.nav
+        .try_restore_state_with("", |_| Ok::<_, ()>(vec![]))
+        .unwrap();
+    h.frame(0.4, vec![]);
+    assert_eq!(h.display.current_id(), None);
+    assert!(h.display.layers().next().is_none());
+    assert!(ids.iter().all(|id| h.display.lifecycle(*id).is_none()));
+}
+
+#[test]
+fn multiple_revived_keys_keep_their_state_without_reindexing_a_leaving_neighbour() {
+    let mut h = Host::new(&[1, 2, 3, 4, 5]);
+    let ids = h.display.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    h.nav.pop_until(|k| *k == 1);
+    h.frame(0.1, vec![]);
+    h.nav.back_stack.extend([4, 2]);
+    h.frame(0.11, vec![]);
+    assert_eq!(h.display.current_id(), Some(ids[1]));
+    assert_eq!(h.display.entries[1].id, ids[3]);
+    assert_eq!(h.display.lifecycle(ids[2]), None);
+    let layers = h
+        .display
+        .layers()
+        .map(|l| (l.index, l.id, l.removing))
+        .collect::<Vec<_>>();
+    assert_eq!(layers, [(2, ids[1], false), (4, ids[4], true)]);
+    h.frame(1., vec![]);
+    assert!(!h.display.contains(ids[4]));
+    assert_eq!(
+        h.display.lifecycle(ids[1]),
+        Some(NavEntryLifecycle::Resumed)
+    );
+}
+
+#[test]
+fn same_content_key_adopts_new_route_arguments_without_restarting_the_transition() {
+    #[derive(Clone)]
+    struct Detail(u32, &'static str);
+    impl PartialEq for Detail {
+        fn eq(&self, other: &Self) -> bool {
+            self.0 == other.0
+        }
+    }
+    let mut display = NavDisplay::new("detail");
+    display.reconcile(&[Detail(1, "info")], 0.);
+    let id = display.current_id();
+    display.reconcile(&[Detail(1, "reviews")], 1.);
+    assert_eq!(display.current_id(), id);
+    assert_eq!(display.driver().phase(), NavPhase::Idle);
+    assert_eq!(display.layers().next().unwrap().key.1, "reviews");
 }

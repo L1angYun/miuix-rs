@@ -9,6 +9,7 @@ struct Scene {
     out: FullOutput,
     now: f64,
     size: Vec2,
+    density: f32,
     show_top: bool,
     glass: bool,
     blur: bool,
@@ -22,6 +23,7 @@ impl Scene {
             out: FullOutput::default(),
             now: 0.,
             size: vec2(420., 560.),
+            density: 1.,
             show_top,
             glass: true,
             blur: true,
@@ -33,22 +35,25 @@ impl Scene {
     fn step(&mut self, events: Vec<Event>) -> bool {
         self.now += 0.016;
         let mut back = false;
-        self.out = self.ctx.run(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-                time: Some(self.now),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default()
-                    .frame(Frame::NONE)
-                    .show(ctx, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        back = self.page.show(ui, self.show_top, self.glass, self.blur);
-                    });
-            },
-        );
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.now),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(self.density);
+        self.out = self.ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    back = self.page.show(ui, self.show_top, self.glass, self.blur);
+                });
+        });
         back
     }
 
@@ -137,8 +142,18 @@ fn a_partial_twenty_eighth_row_triggers_one_footer_and_preserves_the_scroll_posi
     assert_eq!(deadline, s.now + 0.8);
     s.wheel(220.);
     assert!(s.label("Loading more…").is_some());
+    let ring = s
+        .out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Circle(c) if c.radius == 9. && c.stroke.width == 2. => Some(c.center),
+            _ => None,
+        })
+        .unwrap();
     assert!(s.out.shapes.iter().any(|s| matches!(&s.shape,
-        Shape::Circle(c) if c.radius == 8. && c.stroke.width == 4.)));
+        Shape::Circle(c) if c.radius == 2. && (c.center.distance(ring) - 5.).abs() < 0.01)));
+    assert!((s.label("Loading more…").unwrap().x - ring.x - 18.).abs() < 0.1);
     assert!(s.page.motion.over < 0.);
     let offset = s.page.motion.scroll;
     s.now = deadline - 0.017;
@@ -154,6 +169,58 @@ fn a_partial_twenty_eighth_row_triggers_one_footer_and_preserves_the_scroll_posi
     assert!(s.page.motion.over < 0.);
     s.wheel(-3000.);
     assert!(s.label("Items: 50 · Pages loaded: 1").is_some());
+}
+
+#[test]
+fn native_row_metrics_set_the_load_boundary_and_footer_height() {
+    for density in [1.25_f32, 1.75] {
+        let mut s = Scene::new(false);
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(miuix::typography::FontWeight::Normal.family(), stack);
+        s.ctx.set_fonts(fonts);
+        miuix::typography::set_platform_metrics(&s.ctx, true);
+        if density == 1.25 {
+            // The text, rather than the spinner, can set the footer height.
+            let mut styles = TextStyles::default();
+            styles.body2 = styles.body2.line_height(2.);
+            styles.apply(&s.ctx);
+        }
+        s.density = density;
+        s.size.y = 800.;
+        s.step(vec![]);
+        let px = |dp: f32| (dp * density).round();
+        let line = |label: &str| {
+            s.out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        t.galley.job.sections[0].format.line_height
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let pitch = 2. * px(14.) + px(line("Item 1"));
+        let footer = 2. * px(14.) + px(20.).max(px(line("Items: 30 · Pages loaded: 0")));
+        assert_eq!(
+            px(s.label("Item 8").unwrap().y - s.label("Item 1").unwrap().y),
+            7. * pitch
+        );
+        let rows = s.rows();
+        assert_eq!(px(rows.height()), 30. * pitch);
+        let boundary = px(rows.top()) + 27. * pitch - px(s.size.y);
+        s.page.motion.scroll = boundary / density;
+        s.step(vec![]);
+        assert!(s.page.deadline.is_none());
+        s.page.motion.scroll = (boundary + 1.) / density;
+        s.step(vec![]);
+        assert_eq!(s.page.deadline, Some(s.now + 0.8));
+        assert_eq!(px(s.rows().height() - rows.height()), footer);
+    }
 }
 
 #[test]
@@ -308,6 +375,7 @@ fn last_drag_sample_on_release_is_applied_once() {
 #[test]
 fn a_held_overscroll_can_resume_into_the_appended_rows_without_a_reset() {
     let mut s = Scene::new(false);
+    let initial = s.rows();
     s.wheel(1_120.);
     let start = pos2(160., 400.);
     s.step(vec![Event::PointerMoved(start), button(start, true)]);
@@ -328,7 +396,8 @@ fn a_held_overscroll_can_resume_into_the_appended_rows_without_a_reset() {
     assert!(s.label("Item 31").is_some());
     assert!(s.label("Loading more…").is_none());
     assert_eq!(loaded.top(), pending.top());
-    let pitch = (pending.height() - FOOTER) / 30.;
+    assert!((pending.height() - initial.height() - 48.).abs() < 0.1);
+    let pitch = initial.height() / 30.;
     assert!((loaded.height() - 50. * pitch).abs() < 0.1);
     s.step(vec![Event::PointerMoved(at - vec2(0., 190.))]);
     assert_eq!(s.page.motion.scroll, offset + 190.);

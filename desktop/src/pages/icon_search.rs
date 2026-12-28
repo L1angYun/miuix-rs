@@ -10,6 +10,24 @@ const SUGGESTIONS: [&str; 3] = ["Alarm", "Search", "Settings"];
 const MATERIAL_THRESHOLD: f32 = GlassSearchOverlay::VERTICAL_PADDING + 4.;
 const RESULTS_ID: &str = "icon.results";
 
+// The blur samples the entire results viewport. Its texture mesh limits the
+// top-to-bottom gradient to the search band, including any rail clearance.
+pub(crate) fn header_capture(ui: &Ui, texture: TextureId) -> egui::PaintCallback {
+    egui::PaintCallback {
+        rect: ui.max_rect().intersect(ui.clip_rect()),
+        callback: std::sync::Arc::new(crate::effects::Preview {
+            config: crate::effects::Config {
+                radius: GlassSearchOverlay::PROGRESSIVE_BLUR_RADIUS,
+                direction: 0,
+                ..Default::default()
+            },
+            blend: 0,
+            dark: ui.visuals().dark_mode,
+            texture,
+        }),
+    }
+}
+
 /// The app-bar spring runs alongside the grid's scroll-to-item animation.
 #[derive(Clone, Copy)]
 pub(super) struct HeaderJump {
@@ -119,11 +137,12 @@ impl Pages {
 
     fn glass_search(&mut self, ctx: &Context) -> bool {
         let screen = ctx.screen_rect();
-        let (bounds, inset) = self.search_pager.area(screen);
+        let (bounds, safe_top, search_top) = self.search_pager.area(screen);
         let previous_offset = self.search_offset;
         let overlay = GlassSearchOverlay::new("icon.search")
             .label("Search icons")
-            .top_inset(inset)
+            .top_inset(safe_top)
+            .search_top_padding(search_top)
             .horizontal_insets(
                 bounds.left() - screen.left(),
                 screen.right() - bounds.right(),
@@ -132,12 +151,14 @@ impl Pages {
             .scroll_material_threshold(MATERIAL_THRESHOLD)
             .backdrop_texture(crate::gpu::OVERLAY_GLASS)
             .progressive_texture(TextureId::User(u64::MAX - 3))
+            .progressive_capture(header_capture)
             .foreground_filter(crate::gpu::popup_filter)
             .blur_enabled(self.blur_icons);
         let top = overlay.content_top();
         let mut open = self.searching;
         let mut query = std::mem::take(&mut self.query);
         let result = overlay.show(ctx, &mut open, &mut query, |ui, text| {
+            self.search_pager.layer = Some((ctx.cumulative_pass_nr(), ui.layer_id()));
             if super::keyboard_back(ui) {
                 ui.close();
             }

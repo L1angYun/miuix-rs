@@ -203,19 +203,37 @@ fn dialog_selection_uses_container_roles_even_when_disabled() {
 }
 
 #[test]
-fn a_right_packed_preference_trailing_slot_inherits_the_page_direction() {
-    frame(&Context::default(), vec![], |ui| {
-        for rtl in [false, true] {
-            let mut section =
-                ui.new_child(UiBuilder::new().layout(egui::Layout::top_down(if rtl {
-                    egui::Align::Max
-                } else {
-                    egui::Align::Min
-                })));
-            crate::Preference::new("Actions").show(&mut section, |trailing| {
-                assert!(trailing.layout().prefer_right_to_left());
-                assert_eq!(crate::menus::menu_rtl(trailing), rtl);
-            });
+fn a_preference_packs_controls_from_the_end_but_keeps_the_page_reading_direction() {
+    for platform in [false, true] {
+        let ctx = Context::default();
+        if platform {
+            let mut fonts = egui::FontDefinitions::default();
+            let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+            for weight in [
+                crate::typography::FontWeight::Normal,
+                crate::typography::FontWeight::Medium,
+            ] {
+                fonts.families.insert(weight.family(), stack.clone());
+            }
+            ctx.set_fonts(fonts);
         }
-    });
+        crate::typography::set_platform_metrics(&ctx, platform);
+        frame(&ctx, vec![], |ui| {
+            assert_eq!(crate::typography::uses_platform_metrics(ui), platform);
+            for rtl in [false, true] {
+                let mut section =
+                    ui.new_child(UiBuilder::new().layout(egui::Layout::top_down(if rtl {
+                        egui::Align::Max
+                    } else {
+                        egui::Align::Min
+                    })));
+                crate::Preference::new("Actions").show(&mut section, |trailing| {
+                    // Pack inward from the logical end. Menu text and alignment
+                    // inherit the page's reading direction, not the packing order.
+                    assert_eq!(trailing.layout().prefer_right_to_left(), !rtl);
+                    assert_eq!(crate::menus::menu_rtl(trailing), rtl);
+                });
+            }
+        });
+    }
 }

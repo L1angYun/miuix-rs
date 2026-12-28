@@ -90,6 +90,21 @@ impl Scene {
         }
     }
 
+    fn drag(&mut self, from: Pos2, to: Pos2) -> NavPhase {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.frame(0.016, vec![Event::PointerMoved(from), button(from, true)]);
+        self.frame(0.2, vec![Event::PointerMoved(to)]);
+        let phase = self.routes.display.driver().phase();
+        // Hold at the destination so the distance decides the release.
+        self.frame(0.2, vec![button(to, false)]);
+        phase
+    }
+
     fn key(&mut self, key: Key) {
         self.frame(
             0.016,
@@ -177,6 +192,82 @@ fn header_back_exits_the_whole_nested_page() {
                 if info.typ == egui::WidgetType::Button && info.label.as_deref() == Some("Back")
             ))
     );
+}
+
+#[test]
+fn swipe_dismisses_the_outer_entry_even_when_the_inner_stack_owns_system_back() {
+    for (width, inset) in [(420., 0.), (1280., 262.)] {
+        let mut s = Scene::new(true);
+        s.size.x = width;
+        s.routes.start_inset = inset;
+        s.settle();
+        let id = s.push_inner();
+        let extent = width - inset;
+        let row = s.label("Push inner level");
+        let start = pos2(inset + 32., row.y);
+        if inset > 0. {
+            // Starts over the rail are outside the navigation viewport.
+            assert_eq!(
+                s.drag(pos2(12., row.y), row + vec2(500., 0.)),
+                NavPhase::Idle
+            );
+        }
+        assert_eq!(
+            s.drag(start, start + vec2(extent * 0.25, 0.)),
+            NavPhase::Gesture
+        );
+        assert_eq!(s.routes.display.driver().phase(), NavPhase::Cancel);
+        s.settle();
+        assert_eq!(s.routes.display.current_id(), Some(id));
+        assert_eq!(s.routes.pages[&id].inner.back_stack, [1, 2]);
+        assert_eq!(
+            s.drag(start, start + vec2(extent * 0.75, 0.)),
+            NavPhase::Gesture
+        );
+        assert_eq!(s.routes.display.driver().phase(), NavPhase::Commit);
+        assert_eq!(s.routes.nav.back_stack, ["Home"]);
+        assert_eq!(s.routes.pages[&id].inner.back_stack, [1, 2]);
+        s.settle();
+        assert!(!s.routes.pages.contains_key(&id));
+    }
+}
+
+#[test]
+fn disabling_swipe_keeps_both_stacks_and_preserves_inner_system_back() {
+    let mut s = Scene::new(false);
+    let id = s.push_inner();
+    s.routes.swipe_back = false;
+    let y = s.label("Pop inner level").y;
+    assert_eq!(s.drag(pos2(30., y), pos2(380., y)), NavPhase::Idle);
+    assert_eq!(s.routes.display.current_id(), Some(id));
+    assert_eq!(s.routes.pages[&id].inner.back_stack, [1, 2]);
+    s.escape();
+    assert_eq!(s.routes.display.current_id(), Some(id));
+    assert_eq!(s.routes.pages[&id].inner.back_stack, [1]);
+}
+
+#[test]
+fn navigation_numbers_ignore_the_nested_host_and_pop_all_restores_its_inner_level() {
+    for animate in [false, true] {
+        let mut s = Scene::new(animate);
+        let id = s.push_inner();
+        s.click(s.label("Push an outer page on top"));
+        s.settle();
+        s.label("Navigate Test 1");
+        s.click(s.label("Push another Navigation page"));
+        s.settle();
+        s.label("Navigate Test 2");
+        s.click(s.label("Push three pages at once"));
+        s.settle();
+        s.label("Navigate Test 5");
+        s.click(s.label("Pop all Navigation pages"));
+        s.settle();
+        assert_eq!(s.routes.display.current_id(), Some(id));
+        assert_eq!(s.routes.pages[&id].inner.back_stack, [1, 2]);
+        s.click(s.label("Push an outer page on top"));
+        s.settle();
+        s.label("Navigate Test 1");
+    }
 }
 
 #[test]

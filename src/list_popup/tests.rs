@@ -56,8 +56,12 @@ struct Scene {
     open: bool,
     anchor: Pos2,
     row: Pos2,
+    bounds: Option<Rect>,
+    area: Option<Rect>,
+    back: f32,
     row_calls: usize,
     selected: usize,
+    last_selection: Option<usize>,
     underlying: usize,
     requests: usize,
     finished: usize,
@@ -88,6 +92,8 @@ impl Scene {
                 }
                 let popup = OverlayListPopup::new(&anchor)
                     .open(&mut self.open)
+                    .bounds(self.bounds.unwrap_or(ctx.screen_rect()))
+                    .back_progress(self.back)
                     .enable_window_dim(false)
                     .max_height(self.height)
                     .on_dismiss_request(|| self.requests += 1)
@@ -102,11 +108,13 @@ impl Scene {
                         }
                         if row.clicked() {
                             self.selected += 1;
+                            self.last_selection = Some(i);
                             ui.close();
                         }
                     });
                 if let Some(popup) = popup {
                     self.area_height = popup.response.rect.height();
+                    self.area = Some(popup.response.rect);
                 }
             });
         });
@@ -161,6 +169,88 @@ impl Scene {
         assert!(s.open && s.blue && s.thumb);
         s
     }
+}
+
+#[test]
+fn a_single_pass_releases_the_entire_dismissed_layer() {
+    for animate in [false, true] {
+        let mut s = Scene::opened(160.);
+        s.ctx
+            .options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        if !animate {
+            s.ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let row = s.row;
+        s.tap(row);
+        assert_eq!((s.open, s.selected, s.underlying), (false, 1, 0));
+        s.tap(row);
+        assert_eq!((s.selected, s.underlying, s.requests), (1, 1, 1));
+        s.tap(s.anchor);
+        assert!(s.open);
+    }
+}
+
+#[test]
+fn a_touch_beyond_the_enter_reveal_dismisses_without_selecting_a_hidden_row() {
+    let mut s = Scene {
+        height: 160.,
+        ..Default::default()
+    };
+    s.frame(vec![]);
+    s.tap(s.anchor);
+    for _ in 0..3 {
+        s.frame(vec![]);
+    }
+    let hidden = s.row + vec2(0., 88.);
+    assert!(s.open && s.area.unwrap().contains(hidden));
+    s.tap(hidden);
+    assert_eq!(
+        (s.open, s.selected, s.underlying, s.requests),
+        (false, 0, 0, 1)
+    );
+    s.tap(hidden);
+    assert_eq!(s.underlying, 1);
+}
+
+#[test]
+fn predictive_back_hits_the_visible_row_at_its_scaled_position() {
+    let mut s = Scene::opened(160.);
+    s.back = 0.5;
+    s.frame(vec![]);
+    let origin = s.area.unwrap().min;
+    let second = s.row + vec2(0., 44.);
+    let scaled = origin + (second - origin) * 0.575;
+    assert!(scaled.y < origin.y + 44.);
+    s.tap(scaled);
+    assert_eq!(s.last_selection, Some(1));
+    assert_eq!((s.open, s.underlying, s.requests), (false, 0, 1));
+}
+
+#[test]
+fn consecutive_outside_anchor_outside_taps_cancel_only_the_first_exit() {
+    let mut s = Scene::opened(160.);
+    let outside = pos2(400., 510.);
+    s.tap(outside);
+    assert!(!s.open);
+    s.tap(s.anchor);
+    assert!(s.open);
+    s.tap(outside);
+    assert!(!s.open);
+    for _ in 0..12 {
+        s.frame(vec![]);
+    }
+    assert_eq!((s.requests, s.finished, s.underlying), (2, 1, 0));
+}
+
+#[test]
+fn a_nested_backdrop_only_owns_taps_in_its_scaffold() {
+    let mut s = Scene::opened(160.);
+    s.bounds = Some(Rect::from_min_size(Pos2::ZERO, vec2(350., 300.)));
+    s.frame(vec![]);
+    s.tap(pos2(400., 510.));
+    assert_eq!((s.open, s.underlying, s.requests), (true, 1, 0));
+    s.tap(pos2(320., 280.));
+    assert_eq!((s.open, s.underlying, s.requests), (false, 1, 1));
 }
 
 #[test]

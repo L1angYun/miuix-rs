@@ -66,7 +66,7 @@ impl Grid {
             }
             if self.gray {
                 let value = 1. - row as f32 / (self.rows - 1).max(1) as f32;
-                colors.push(Color32::from_gray((value * 255.).round() as u8));
+                colors.push(Hsv::new(0., 0., value * 100.).to_color());
             }
         }
         colors
@@ -105,16 +105,24 @@ impl Grid {
         })
         .max(52.);
         let density = ui.pixels_per_point();
-        let height = (width / ratio).min(180.);
+        let width_px = (width * density).round().max(1.);
         let pixels = [
-            (width * density).round().max(1.),
-            (height * density).round().max(1.),
+            width_px,
+            (width_px / ratio)
+                .round()
+                .min((180. * density).round())
+                .max(1.),
         ];
         let size = vec2(pixels[0], pixels[1]) / density;
-        let extra = sliders::PITCH * (f32::from(preview) + f32::from(alpha));
+        let pitch = sliders::pitch(ui);
+        let extra = pitch * (f32::from(preview) + f32::from(alpha));
         let (rect, mut response) = ui.allocate_exact_size(size + vec2(0., extra), Sense::hover());
+        let origin = rect.min + vec2(0., pitch * f32::from(preview));
         let area = Rect::from_min_size(
-            rect.min + vec2(0., sliders::PITCH * f32::from(preview)),
+            pos2(
+                (origin.x * density).round() / density,
+                (origin.y * density).round() / density,
+            ),
             size,
         );
         let id = response.id.with("miuix_palette");
@@ -215,11 +223,9 @@ impl Grid {
             )
         });
         if ui.is_rect_visible(area) {
+            let bias = vec2(sample_bias(cols), sample_bias(self.rows));
             sliders::texture(ui, area, self.radius, &state.texture, |p| {
-                // Shift from pixel centers toward the next edge to implement
-                // the upstream floor(index * pixel_size / count) boundaries.
-                let uv =
-                    ((p - area.min) * density + vec2(0.4999, 0.4999)) / vec2(pixels[0], pixels[1]);
+                let uv = ((p - area.min) * density + bias) / vec2(pixels[0], pixels[1]);
                 pos2(if rtl { 1. - uv.x } else { uv.x }, uv.y)
             });
             let cell = |i: usize, extent: f32, count: usize| {
@@ -256,6 +262,13 @@ impl Grid {
     }
 }
 
+// The nearest sampler floors (pixel + 0.5 + bias) * count / extent.
+// Center the sample between adjacent integer boundaries of cell_at, so an
+// exactly divisible edge cannot drift to its neighbor during interpolation.
+fn sample_bias(count: usize) -> f32 {
+    0.5 - 0.5 / count as f32
+}
+
 fn cell_at(position: f32, extent: f32, count: usize) -> usize {
     let pixel = position.floor().clamp(0., extent - 1.) as usize;
     ((pixel + 1) * count - 1) / extent as usize
@@ -271,6 +284,7 @@ mod tests {
         let colors = grid.swatches();
         assert_eq!(colors.len(), 91);
         assert_eq!(colors[12], Color32::WHITE);
+        assert_eq!(colors[25], Color32::from_gray(212));
         assert_eq!(colors[39], Color32::from_rgb(187, 0, 0));
         assert_eq!(colors[90], Color32::BLACK);
         assert_eq!(grid.nearest(Color32::from_gray(125), &colors), 51);
@@ -289,6 +303,22 @@ mod tests {
                 Color32::WHITE
             ]
         );
+    }
+
+    #[test]
+    fn nearest_texture_sampling_matches_hits_in_both_directions() {
+        for count in [1, 3, 7, 12, 13, 18, 256, 361] {
+            for extent in [21, 180, 315, 397, 622, 2048] {
+                let width = extent as f32;
+                for x in 0..extent {
+                    let center = x as f32 + 0.5;
+                    let expected = cell_at(center, width, count);
+                    let uv = (center + sample_bias(count)) / width;
+                    assert_eq!((uv * count as f32) as usize, expected);
+                    assert_eq!(((1. - uv) * count as f32) as usize, count - 1 - expected);
+                }
+            }
+        }
     }
 
     #[test]

@@ -152,6 +152,105 @@ fn glass_and_classic_spinners_share_value_geometry_in_both_font_modes() {
     }
 }
 
+fn label<'a>(output: &'a FullOutput, value: &str) -> (&'a egui::Galley, Rect) {
+    output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == value => Some((t.galley.as_ref(), s.clip_rect)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn multiline_values_use_scoped_body2_and_center_the_icon_in_both_directions() {
+    const VALUE: &str = "One\nTwo\nThree\nFour";
+    for platform in [false, true] {
+        for rtl in [false, true] {
+            for dropdown in [false, true] {
+                let mut header = Rect::NOTHING;
+                let output = frame(platform, 1.25, 400., rtl, |ui| {
+                    let mut styles = TextStyles::of(ui);
+                    styles.body2 = crate::typography::TextStyle::new(21.);
+                    styles.scope(ui, |ui| {
+                        header = if dropdown {
+                            ui.add(GlassDropdownPreference::new("Mode", &mut 0, &[VALUE]))
+                        } else {
+                            SliderPreference::new("Mode", &mut 0.5, 0.0..=1.)
+                                .clickable()
+                                .value_text(VALUE)
+                                .show(ui)
+                                .response
+                        }
+                        .rect;
+                    });
+                });
+                let (text, clip) = label(&output, VALUE);
+                assert_eq!(text.rows.len(), 4);
+                assert!(!text.elided);
+                assert_eq!(text.job.sections[0].format.font_id.size, 21.);
+                assert_eq!(text.job.halign == Align::Max, dropdown != rtl);
+                assert!(header.expand(0.02).contains_rect(clip));
+                assert!((text.size().y - clip.height()).abs() <= 0.5);
+                let icon = image(&output).calc_bounds();
+                assert!((icon.center().y - clip.center().y).abs() * 1.25 <= 1.01);
+                assert_eq!(icon.center().x < clip.center().x, rtl);
+            }
+        }
+    }
+}
+
+#[test]
+fn choice_actions_use_their_measured_height_and_both_logical_gaps() {
+    use crate::{CheckboxPreference, ChoiceLocation, RadioButtonPreference};
+
+    let density = 1.25;
+    let px = |dp: f32| (dp * density).round() as i32;
+    for rtl in [false, true] {
+        for location in [ChoiceLocation::Start, ChoiceLocation::End] {
+            for radio in [false, true] {
+                let mut action = Rect::NOTHING;
+                let mut row = Rect::NOTHING;
+                let output = frame(true, density, 400., rtl, |ui| {
+                    let start = |ui: &mut Ui| {
+                        action = ui.allocate_exact_size(vec2(20., 60.), Sense::click()).0;
+                    };
+                    row = if radio {
+                        ui.add(
+                            RadioButtonPreference::new("Label", true)
+                                .location(location)
+                                .start_action(start),
+                        )
+                    } else {
+                        ui.add(
+                            CheckboxPreference::read_only("Label", true)
+                                .location(location)
+                                .start_action(start),
+                        )
+                    }
+                    .rect;
+                });
+                let (_, text) = label(&output, "Label");
+                let indicator = if location == ChoiceLocation::Start {
+                    px(26.) + px(5.)
+                } else {
+                    0
+                };
+                let (inset, gap) = if rtl {
+                    (row.right() - action.right(), action.left() - text.right())
+                } else {
+                    (action.left() - row.left(), text.left() - action.right())
+                };
+                assert_eq!(px(inset), px(16.) + indicator);
+                assert_eq!(px(gap), px(5.) + px(8.));
+                assert_eq!(px(row.height()), 2 * px(16.) + px(60.));
+                assert_eq!(px(action.top() - row.top()), px(16.));
+            }
+        }
+    }
+}
+
 #[test]
 fn custom_scale_value_centers_the_chevron_and_preserves_the_response() {
     for rtl in [false, true] {

@@ -9,11 +9,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.Font
 import androidx.compose.ui.unit.Density
 import java.io.File
+import navigation.ComponentDemo
+import navigation.Route
 import top.yukonga.miuix.kmp.theme.defaultTextStyles
 import ui.AppTheme
 import ui.withFontFamily
 
-private fun referenceStyles() = defaultTextStyles().let { base ->
+internal fun referenceStyles() = defaultTextStyles().let { base ->
     val fonts = File(System.getenv("MIUIX_REFERENCE_FONTS") ?: "C:/Windows/Fonts")
     base.withFontFamily(
         FontFamily(
@@ -25,6 +27,16 @@ private fun referenceStyles() = defaultTextStyles().let { base ->
     )
 }
 
+private fun destination(key: String): Route = when (key) {
+    "PullToRefresh" -> Route.PullToRefresh
+    "Glass" -> Route.Glass
+    "Navigation" -> Route.Navigation("1")
+    "MultiScaffold" -> Route.MultiScaffold
+    "NestedNav" -> Route.NestedNav
+    "OverscrollLoadMore" -> Route.OverscrollLoadMore
+    else -> Route.Component(ComponentDemo.valueOf(key))
+}
+
 fun main(args: Array<String>) {
     val output = File(args.first()).apply { mkdirs() }
     val width = args[1].toInt()
@@ -32,11 +44,14 @@ fun main(args: Array<String>) {
     val density = Density(args[3].toFloat())
     val last = args.getOrNull(4)?.toInt()?.also { require(it in 0..3600) } ?: 5
     for (color in listOf("light", "dark")) {
-        for (mode in listOf("glass", "original", "docked")) {
-            val pages = if (mode == "glass") 0..6 else 0..0
+        val routes = args.drop(5)
+        for (key in routes.ifEmpty { listOf("glass", "original", "docked") }) {
+            val mode = if (routes.isEmpty()) key else "glass"
+            referenceRoute = if (routes.isEmpty()) null else destination(key)
+            val pages = if (referenceRoute == null && mode == "glass") 0..6 else 0..0
             for (page in pages) {
                 referenceInitialPage = page
-                val prefix = if (page == 0) "$color-$mode" else "$color$page"
+                val prefix = if (page == 0) "$color-$key" else "$color$page"
                 val initial = AppState(
                     colorMode = if (color == "dark") 2 else 1,
                     useFloatingNavigationBar = mode != "docked",

@@ -436,6 +436,37 @@ fn custom_colors_width_caps_and_labels_keep_their_roles() {
 }
 
 #[test]
+fn breadcrumb_theme_uses_only_body_size_and_keeps_explicit_weights() {
+    let ctx = Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let mut request = None;
+            let bar = BreadcrumbBar::new(&["One\nTwo", "Three"], &mut request);
+            let measure = |ui: &Ui| bar.layout(ui, true, BreadcrumbBarColors::of(ui));
+            let default = measure(ui);
+            assert_eq!(default[0].style, TextStyle::new(14.));
+            assert_eq!(default[1].style, TextStyle::new(14.).medium());
+            let styles = TextStyles {
+                main: TextStyle::new(16.).bold().line_height(1.3),
+                body2: TextStyle::new(20.).bold().line_height(2.),
+                ..TextStyles::default()
+            };
+            styles.scope(ui, |ui| {
+                let segments = measure(ui);
+                let normal = TextStyle::new(20.).line_height(1.3);
+                assert_eq!(segments[0].style, normal);
+                assert_eq!(segments[1].style, normal.medium());
+                assert!(segments[1].width > default[1].width);
+                assert_eq!(segments[0].label.rows.len(), 1);
+                assert!(segments[0].label.elided);
+                assert_eq!(segments[0].label.rows[0].text(), "One…");
+            });
+            near(measure(ui)[1].width, default[1].width);
+        });
+    });
+}
+
+#[test]
 fn fixed_and_monet_selection_use_primary_and_container_roles() {
     for dark in [false, true] {
         let theme = Colors::fixed(dark);

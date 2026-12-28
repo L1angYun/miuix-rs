@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native egui adaptation of Miuix basic/TopAppBar.kt.
 
-use crate::theme::Palette;
-use egui::{
-    Align, Color32, Galley, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, WidgetInfo,
-    WidgetType, pos2, vec2,
+use crate::{
+    glass_top_app_bar::alignment,
+    typography::{FontWeight, TextStyle, TextStyles, platform_dp},
 };
-use std::{f32::consts::TAU, sync::Arc};
+use egui::{
+    Align, Color32, Galley, Layout, Rect, Response, Sense, Ui, UiBuilder, WidgetInfo, WidgetType,
+    pos2, vec2,
+};
+use std::sync::Arc;
 
 const ROW: f32 = 52.0;
 const TITLE_PADDING: f32 = 26.0;
@@ -75,30 +78,54 @@ impl<'a> TopAppBar<'a> {
     /// Full unscrolled height at the available width, excluding host insets.
     /// Measures the same wrapped title as [Self::show], without running slots.
     pub fn expanded_height(&self, ui: &Ui) -> f32 {
-        let width = ui.available_width() - 2. * TITLE_PADDING;
-        let expansion = if self.small || width <= 0. {
-            0.
-        } else {
-            self.layout(ui, Palette::of(ui), width, true).height()
-        };
-        self.measured_height(ui, expansion)
+        let width = ui.available_width();
+        let large = self.large(ui, width);
+        let padding = self.padding(ui, width) + platform_dp(ui, CONTROL_GAP);
+        let compact = self.compact(ui, width - 2. * padding);
+        self.measured_height(
+            ui,
+            large.as_ref().map_or(0., Titles::height),
+            compact.as_ref(),
+        )
     }
 
-    fn measured_height(&self, ui: &Ui, expansion: f32) -> f32 {
-        let subtitle = !self.subtitle.is_empty();
-        if self.small && subtitle {
-            let lines = self
-                .layout(ui, Palette::of(ui), ui.available_width().max(1.), false)
-                .height();
-            ROW.max(25. + lines * 0.5 + 8.)
-        } else if self.small {
-            ROW
+    fn large(&self, ui: &Ui, width: f32) -> Option<Titles> {
+        let available = width - 2. * platform_dp(ui, TITLE_PADDING);
+        (!self.small && available > 0.)
+            .then(|| Titles::layout(ui, self.large_title, self.subtitle, available, true))
+    }
+
+    fn compact(&self, ui: &Ui, width: f32) -> Option<Titles> {
+        (width > 0.).then(|| Titles::layout(ui, self.title, self.subtitle, width, false))
+    }
+
+    fn row(&self) -> f32 {
+        if self.small { 50. } else { ROW }
+    }
+
+    fn padding(&self, ui: &Ui, width: f32) -> f32 {
+        platform_dp(ui, ICON_PADDING).min(width / 6.)
+    }
+
+    fn measured_height(&self, ui: &Ui, expansion: f32, compact: Option<&Titles>) -> f32 {
+        let lower = compact.map_or(0., |g| g.compact_top(ui, self.row()) + g.height());
+        let row = platform_dp(ui, ROW);
+        let padding = platform_dp(ui, if self.subtitle.is_empty() { 4. } else { 8. });
+        if self.small {
+            row.max(
+                lower
+                    + if self.subtitle.is_empty() {
+                        0.
+                    } else {
+                        padding
+                    },
+            )
         } else {
-            ROW + expansion + if subtitle { 8. } else { 4. }
+            (row + platform_dp(ui, expansion)).max(lower) + padding
         }
     }
 
-    /// Each slot runs once. Actions are added from the right edge inward.
+    /// Each slot runs once. Actions are added from the trailing edge inward.
     /// Pass `|_| {}` for an empty slot.
     pub fn show(
         self,
@@ -106,194 +133,305 @@ impl<'a> TopAppBar<'a> {
         navigation: impl FnOnce(&mut Ui),
         actions: impl FnOnce(&mut Ui),
     ) -> Response {
-        let palette = Palette::of(ui);
-        let width = ui.available_width().max(0.0);
-        let center_y = if self.small { 25.0 } else { ROW / 2.0 };
-        let large_width = width - 2.0 * TITLE_PADDING;
-        let large = (!self.small && self.fraction < 1.0 && large_width > 0.0)
-            .then(|| self.layout(ui, palette, large_width, true));
-        let expansion = large.as_ref().map_or(0.0, |g| g.height()) * (1.0 - self.fraction);
-        let height = self.measured_height(ui, expansion);
+        let width = ui.available_width().max(0.);
+        let large = if self.fraction < 1. {
+            self.large(ui, width)
+        } else {
+            None
+        };
+        let expansion = large.as_ref().map_or(0., |g| g.height()) * (1. - self.fraction);
+        let background = ui.painter().add(egui::Shape::Noop);
+        let padding = self.padding(ui, width);
+        let row = Rect::from_min_size(
+            ui.available_rect_before_wrap().min,
+            vec2(width, platform_dp(ui, self.row())),
+        );
+        let rtl = ui.layout().prefer_right_to_left();
+        let place = |bounds: Rect| {
+            if rtl {
+                bounds.translate(vec2(2. * (row.center().x - bounds.center().x), 0.))
+            } else {
+                bounds
+            }
+        };
+        let mut slots = row.shrink2(vec2(padding, 0.));
+        let mut leading = slots;
+        leading.max.x = row.center().x;
+        let nav = controls(ui, place(leading), rtl, navigation);
+        slots.min.x += nav;
+        let end = controls(ui, place(slots), !rtl, actions);
+
+        // Even empty control boxes include their outer padding in Compose.
+        let inset = |used| padding + platform_dp(ui, used) + platform_dp(ui, CONTROL_GAP);
+        let mut bounds = row;
+        bounds.min.x += inset(nav);
+        bounds.max.x -= inset(end);
+        let bounds = place(bounds);
+        let compact = self.compact(ui, bounds.width());
+        let height = self.measured_height(ui, expansion, compact.as_ref());
         let (bar, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), self.title));
-        if let Some(texture) = self.backdrop {
+        let surface = crate::Colors::of(ui).surface;
+        let fill = if let Some(texture) = self.backdrop {
             let uv = egui::emath::RectTransform::from_to(
                 ui.ctx().screen_rect(),
                 Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
             )
             .transform_rect(bar);
-            ui.painter().image(texture, bar, uv, Color32::WHITE);
-            ui.painter()
-                .rect_filled(bar, 0., crate::Colors::of(ui).surface.gamma_multiply(0.8));
+            egui::Shape::Vec(vec![
+                egui::Shape::image(texture, bar, uv, Color32::WHITE),
+                egui::Shape::rect_filled(bar, 0., surface.gamma_multiply(0.8)),
+            ])
         } else {
-            ui.painter().rect_filled(bar, 0.0, palette.background);
-        }
+            egui::Shape::rect_filled(bar, 0., surface)
+        };
+        ui.painter().set(background, fill);
 
-        let padding = ICON_PADDING.min(width / 6.0);
-        let mut row =
-            Rect::from_min_size(bar.min, vec2(width, 2.0 * center_y)).shrink2(vec2(padding, 0.0));
-        let mut leading = row;
-        leading.max.x = row.center().x;
-        let nav = controls(
-            ui,
-            leading,
-            Layout::left_to_right(Align::Center),
-            navigation,
-        );
-        row.min.x += nav;
-        let end = controls(ui, row, Layout::right_to_left(Align::Center), actions);
-        let inset = |occupied: f32| {
-            if occupied > 0.0 {
-                padding + occupied + CONTROL_GAP
-            } else {
-                TITLE_PADDING
+        let alpha = if self.small {
+            1.
+        } else {
+            alignment::compact(ui, response.id.with("compact"), self.fraction * 3. >= 1.)
+        };
+        let paint = |group: Titles, bounds: Rect, top: f32, align: f32, alpha: f32| {
+            if alpha > 0. {
+                let mut painter = ui.painter_at(bar);
+                painter.multiply_opacity(alpha);
+                group.lines(ui, bar, bounds, top, align, |line, top| {
+                    line.paint(ui, &painter, top)
+                });
             }
         };
-        let mut bounds = bar;
-        bounds.min.x += inset(nav);
-        bounds.max.x -= inset(end);
-
-        let visible = self.small || self.fraction * 3.0 >= 1.0;
-        let alpha = if self.small {
-            1.0
-        } else {
-            transition(
+        if let Some(group) = compact {
+            let centered = group.can_center(ui, bar, bounds);
+            let align = alignment::position(
                 ui,
-                response.id.with("compact"),
-                visible,
-                if visible { 0.3 } else { 0.15 },
-            )
-        };
-        if bounds.width() > 0.0 && alpha > 0.0 {
-            let group = self.layout(ui, palette, bounds.width(), false);
-            let centered = can_center(bar.center().x, bounds, group.width());
-            let alignment = transition(ui, response.id.with("center"), centered, 0.35);
-            let top = bar.top() + center_y - group.height() / 2.0 + 20.0 * (1.0 - alpha);
-            group.paint(ui, bounds, top, bar.center().x, alignment, alpha);
+                response.id.with(("center", self.small)),
+                centered,
+                self.small,
+            );
+            // graphicsLayer.translationY is specified in physical pixels.
+            let top = bar.top()
+                + group.compact_top(ui, self.row())
+                + 20. * (1. - alpha) / ui.pixels_per_point();
+            paint(group, bounds, top, align, alpha);
         }
-        if let Some(group) = large {
-            let alpha = (1.0 - 3.0 * self.fraction).max(0.0);
-            let top = bar.top() + ROW + expansion - group.height();
-            group.paint(
-                ui,
-                bar.shrink2(vec2(TITLE_PADDING, 0.0)),
+        let large_alpha = 1. - 3. * self.fraction;
+        if let Some(group) = large.filter(|_| large_alpha > 0.) {
+            let top = bar.top() + group.expanded_top(ui, self.fraction);
+            paint(
+                group,
+                bar.shrink2(vec2(TITLE_PADDING, 0.)),
                 top,
-                bar.center().x,
-                0.0,
-                alpha,
+                0.,
+                large_alpha,
             );
         }
         response
     }
-
-    fn layout(&self, ui: &Ui, palette: Palette, width: f32, large: bool) -> Titles {
-        let text = |s: &str, size, color| {
-            crate::typography::app_bar_line(ui, s, size, color, width, large)
-        };
-        let summary = if palette.dark {
-            Color32::from_white_alpha(128)
-        } else {
-            Color32::from_black_alpha(153)
-        };
-        let title = if large {
-            text(self.large_title, 32.0, palette.on_surface)
-        } else {
-            text(self.title, 20.0, palette.on_surface)
-        };
-        Titles {
-            title,
-            subtitle: (!self.subtitle.is_empty()).then(|| text(self.subtitle, 14.0, summary)),
-        }
-    }
 }
 
-fn controls(ui: &mut Ui, rect: Rect, layout: Layout, add: impl FnOnce(&mut Ui)) -> f32 {
+fn controls(ui: &mut Ui, rect: Rect, rtl: bool, add: impl FnOnce(&mut Ui)) -> f32 {
+    let layout = if rtl {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
     let mut slot = ui.new_child(UiBuilder::new().max_rect(rect).layout(layout));
     slot.shrink_clip_rect(rect);
-    slot.spacing_mut().item_spacing.x = 0.0;
+    slot.spacing_mut().item_spacing.x = 0.;
     add(&mut slot);
     slot.min_size().x.min(rect.width())
 }
 
-fn can_center(center: f32, bounds: Rect, width: f32) -> bool {
-    center - width / 2.0 >= bounds.left() && center + width / 2.0 <= bounds.right()
+/// Both variants share TopAppBarLayout's independent title and subtitle metrics.
+pub(crate) struct Titles {
+    title: TitleLine,
+    subtitle: Option<TitleLine>,
+    pub(crate) pixel_snap: bool,
 }
 
-struct Titles {
-    title: Arc<Galley>,
-    subtitle: Option<Arc<Galley>>,
+pub(crate) struct TitleLine {
+    galley: Arc<Galley>,
+    style: TextStyle,
+    width: f32,
+}
+
+fn can_center(bar: i32, width: i32, start: i32, end: i32) -> bool {
+    let left = (bar - width) / 2;
+    left >= start && left + width <= end
+}
+
+fn expanded_title_top(height: f32, fraction: f32, scale: Option<f32>) -> f32 {
+    let offset = -height * fraction;
+    let Some(scale) = scale else {
+        return ROW + offset;
+    };
+    // TopAppBar.kt rounds the signed scroll offset separately from the row.
+    // Ties go towards positive infinity, even when the galley lost a fraction
+    // of a pixel to egui's layout grid.
+    ((ROW * scale).round() + (offset * scale + 0.5).floor()) / scale
 }
 
 impl Titles {
-    fn width(&self) -> f32 {
-        self.title
-            .size()
-            .x
-            .max(self.subtitle.as_ref().map_or(0.0, |s| s.size().x))
-    }
-
-    fn height(&self) -> f32 {
-        self.title.size().y + self.subtitle.as_ref().map_or(0.0, |s| s.size().y)
-    }
-
-    fn paint(self, ui: &Ui, bounds: Rect, mut y: f32, center: f32, alignment: f32, alpha: f32) {
-        if alpha <= 0.0 {
-            return;
-        }
-        let mut painter = ui.painter_at(bounds);
-        painter.multiply_opacity(alpha);
-        for line in std::iter::once(self.title).chain(self.subtitle) {
-            let start = if ui.layout().prefer_right_to_left() {
-                bounds.right() - line.size().x
+    pub(crate) fn layout(ui: &Ui, title: &str, subtitle: &str, width: f32, large: bool) -> Self {
+        let styles = TextStyles::of(ui);
+        let colors = crate::Colors::of(ui);
+        let pixel_snap = crate::typography::uses_platform_metrics(ui);
+        let line = |text: &str, style: TextStyle, color, wrap| {
+            let galley = crate::typography::app_bar_line(ui, text, style, color, width, wrap);
+            let measured = if pixel_snap && !galley.elided && galley.rows.len() == 1 {
+                style.single_line_width(ui, text)
             } else {
-                bounds.left()
+                None
             };
-            let x = egui::lerp(start..=center - line.size().x / 2.0, alignment);
-            let pos = pos2(
-                x - line.rect.left(),
-                y + crate::typography::app_bar_baseline(ui, &line),
-            );
-            y += line.size().y;
-            if !crate::typography::mask::heading(&painter, &line, pos2(x, y - line.size().y)) {
-                painter.galley(pos, line, Color32::WHITE);
+            TitleLine {
+                width: measured.unwrap_or_else(|| galley.size().x).min(width),
+                style,
+                galley,
             }
+        };
+        // TopAppBar.kt takes just the title sizes from the theme and applies
+        // explicit weights. Both subtitles take the entire body2 style.
+        let style = if large {
+            TextStyle::new(styles.title1.font_size)
+        } else {
+            TextStyle::new(styles.title3.font_size).medium()
+        };
+        Self {
+            title: line(title, style, colors.on_surface, large),
+            pixel_snap,
+            subtitle: (!subtitle.is_empty()).then(|| {
+                line(
+                    subtitle,
+                    styles.body2,
+                    colors.on_surface_variant_summary,
+                    true,
+                )
+            }),
+        }
+    }
+
+    pub(crate) fn elided(&self) -> bool {
+        self.title.galley.elided
+    }
+
+    pub(crate) fn width(&self) -> f32 {
+        self.title
+            .width
+            .max(self.subtitle.as_ref().map_or(0., |s| s.width))
+    }
+
+    pub(crate) fn height(&self) -> f32 {
+        self.title.galley.size().y + self.subtitle.as_ref().map_or(0., |s| s.galley.size().y)
+    }
+
+    pub(crate) fn can_center(&self, ui: &Ui, bar: Rect, bounds: Rect) -> bool {
+        let scale = ui.pixels_per_point();
+        let px = |n: f32| (n * scale).round() as i32;
+        can_center(
+            px(bar.width()),
+            px(self.width()),
+            px(bounds.left() - bar.left()),
+            px(bounds.right() - bar.left()),
+        )
+    }
+
+    pub(crate) fn compact_top(&self, ui: &Ui, row: f32) -> f32 {
+        let scale = ui.pixels_per_point();
+        let half = |n: f32| (n * scale).round() as i32 / 2;
+        (half(row) - half(self.height())) as f32 / scale
+    }
+
+    pub(crate) fn expanded_top(&self, ui: &Ui, fraction: f32) -> f32 {
+        let scale = self.pixel_snap.then(|| ui.pixels_per_point());
+        expanded_title_top(self.height(), fraction, scale)
+    }
+
+    pub(crate) fn lines(
+        self,
+        ui: &Ui,
+        bar: Rect,
+        bounds: Rect,
+        mut y: f32,
+        alignment: f32,
+        mut draw: impl FnMut(TitleLine, egui::Pos2),
+    ) {
+        let scale = ui.pixels_per_point();
+        let px = |n: f32| (n * scale).round() as i32;
+        let group = px(self.width());
+        let center = (px(bar.width()) - group) / 2;
+        for line in std::iter::once(self.title).chain(self.subtitle) {
+            let rtl = ui.layout().prefer_right_to_left();
+            let edge = if rtl { bounds.right() } else { bounds.left() };
+            let offset = if rtl { line.width } else { 0. };
+            let start = px(edge - bar.left()) as f32;
+            // Compose places the group, then centers each line within it.
+            let stop = center + (group - px(line.width)) / 2 + px(offset);
+            let x = if self.pixel_snap {
+                bar.left() + egui::lerp(start..=stop as f32, alignment).round() / scale - offset
+            } else {
+                // Preserve the exact center of a fractional fallback galley.
+                egui::lerp(edge - offset..=bar.center().x - line.width * 0.5, alignment)
+            };
+            let top = pos2(x, y);
+            y += line.galley.size().y;
+            draw(line, top);
         }
     }
 }
 
-// Closed-form critically damped Folme spring. Preserve velocity when reversing.
-fn transition(ui: &Ui, id: Id, visible: bool, response: f32) -> f32 {
-    let target = if visible { 1.0_f32 } else { 0.0 };
-    let frame = ui.ctx().cumulative_frame_nr();
-    let dt = ui.input(|i| i.stable_dt);
-    let enabled = ui.style().animation_time > 0.0;
-    let (position, velocity, _) = ui.data_mut(|data| {
-        let state = data.get_temp_mut_or_insert_with(id, || (target, 0.0_f32, frame));
-        if !enabled {
-            *state = (target, 0.0, frame);
-        } else if state.2 != frame {
-            let w = TAU / response;
-            let x = state.0 - target;
-            let v = state.1;
-            let delta = (v + w * x) * dt;
-            let decay = (-w * dt).exp();
-            *state = (target + (x + delta) * decay, (v - w * delta) * decay, frame);
-            if (state.0 - target).abs() < 0.0005 && state.1.abs() < 0.0005 * w {
-                *state = (target, 0.0, frame);
-            }
+impl TitleLine {
+    pub(crate) fn paint(&self, ui: &Ui, painter: &egui::Painter, top: egui::Pos2) {
+        let line = &self.galley;
+        let origin = top
+            + vec2(
+                -line.rect.left(),
+                crate::typography::app_bar_baseline(ui, line, self.style),
+            );
+        if self.style.font_weight == FontWeight::Medium
+            && crate::typography::uses_platform_metrics(ui)
+            && let Some(section) = line.job.sections.first()
+            && section.format.font_id.family == FontWeight::Medium.family()
+            && let Some(row) = line.rows.first()
+            && let Some(first) = row.glyphs.first()
+            && crate::typography::mask::platform_title(
+                painter,
+                line,
+                pos2(top.x, origin.y + row.pos.y + first.pos.y),
+                section.format.color,
+            )
+        {
+            return;
         }
-        *state
-    });
-    if position != target || velocity != 0.0 {
-        ui.ctx().request_repaint();
+        if !crate::typography::mask::heading(painter, line, top) {
+            painter.galley(origin, line.clone(), Color32::WHITE);
+        }
     }
-    position.clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_title_rounds_the_signed_offset_independently_of_the_galley_grid() {
+        use egui::emath::GuiRounding;
+
+        let scale = 1.75_f32;
+        let height = (74. / scale).round_ui();
+        assert!(height * scale < 74.);
+        for (scroll, offset_px) in [(0., 0.), (2., -3.), (5.99, -10.), (6., -10.), (6.01, -11.)] {
+            let fraction = scroll / height;
+            let top = expanded_title_top(height, fraction, Some(scale));
+            assert!((top * scale - (91. + offset_px)).abs() < 1e-4);
+            let fallback = expanded_title_top(height, fraction, None);
+            assert!((fallback - (ROW - scroll)).abs() < 1e-4);
+        }
+        // The 71.5 px row and -5.5 px translation round to 72 and -5.
+        let top = expanded_title_top(32., 0.125, Some(1.375));
+        assert!((top * 1.375 - 67.).abs() < 1e-4);
+    }
 
     #[test]
     fn compact_wrapped_and_subtitle_heights_match_their_rendered_bounds() {
@@ -344,9 +482,11 @@ mod tests {
 
     #[test]
     fn center_only_when_both_edges_clear_the_controls() {
-        let bounds = Rect::from_min_max(pos2(68.0, 0.0), pos2(212.0, 52.0));
-        assert!(can_center(160.0, bounds, 104.0));
-        assert!(!can_center(160.0, bounds, 105.0));
+        assert!(can_center(320, 104, 68, 212));
+        // Integer division places an odd-width group half a pixel to the left.
+        assert!(can_center(320, 105, 68, 212));
+        assert!(!can_center(320, 106, 68, 212));
+        assert!(!can_center(320, 105, 108, 252));
     }
 
     #[test]
@@ -393,5 +533,122 @@ mod tests {
                 assert!(left.right() <= right.left() + 0.01);
             });
         });
+    }
+
+    #[test]
+    fn title_roles_take_themed_sizes_weights_wrapping_and_summary_color() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        for face in [FontWeight::Normal, FontWeight::Medium, FontWeight::Semibold] {
+            fonts.families.insert(
+                face.family(),
+                fonts.families[&egui::FontFamily::Proportional].clone(),
+            );
+        }
+        ctx.set_fonts(fonts);
+        let mut colors = crate::Colors::fixed(false);
+        colors.on_surface_variant_summary = Color32::RED;
+        colors.apply(&ctx);
+        let styles = TextStyles {
+            title1: TextStyle::new(34.).bold(),
+            title3: TextStyle::new(19.).bold(),
+            body2: TextStyle::new(16.).semibold().line_height(1.5),
+            ..Default::default()
+        };
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                styles.scope(ui, |ui| {
+                    for large in [true, false] {
+                        let group = Titles::layout(ui, "Long heading", "One\nTwo", 66., large);
+                        let title = &group.title.galley;
+                        let expected = if large {
+                            (34., FontWeight::Normal)
+                        } else {
+                            (19., FontWeight::Medium)
+                        };
+                        assert_eq!(
+                            title.job.sections[0].format.font_id,
+                            egui::FontId::new(expected.0, expected.1.family())
+                        );
+                        assert_eq!(title.elided, !large);
+                        assert_eq!(title.rows.len() > 1, large);
+                        let subtitle = &group.subtitle.unwrap().galley;
+                        assert_eq!(subtitle.rows.len(), 2);
+                        let format = &subtitle.job.sections[0].format;
+                        assert_eq!(format.color, Color32::RED);
+                        assert_eq!(
+                            format.font_id,
+                            egui::FontId::new(16., FontWeight::Semibold.family())
+                        );
+                        assert_eq!(format.line_height, Some(24.));
+                    }
+                });
+            });
+        });
+    }
+
+    #[test]
+    fn compact_title_crosses_the_threshold_on_its_own_clock_at_any_density() {
+        for glass in [true, false] {
+            for scale in [1., 1.75, 2.] {
+                let ctx = egui::Context::default();
+                let sample = |frame: u32, fraction| {
+                    let mut raw = egui::RawInput {
+                        time: Some(frame as f64 / 60.),
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 600.))),
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&raw.viewport_id)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    let output = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ctx, |ui| {
+                                if glass {
+                                    crate::GlassTopAppBar::new("Title")
+                                        .large_title("Expanded")
+                                        .title_blur_radius(0.)
+                                        .top_inset(0.)
+                                        .collapsed_fraction(fraction)
+                                        .show(ui, |_| {}, |_| {});
+                                } else {
+                                    TopAppBar::new("Title")
+                                        .large_title("Expanded")
+                                        .collapsed_fraction(fraction)
+                                        .show(ui, |_| {}, |_| {});
+                                }
+                            });
+                    });
+                    output.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == "Title" => {
+                            Some((t.pos, t.fallback_color.a() as f32 / 255.))
+                        }
+                        _ => None,
+                    })
+                };
+                for f in 0..5 {
+                    assert!(sample(f, 0.32).is_none());
+                }
+                assert!(sample(5, 1. / 3.).is_none());
+                assert!(sample(6, 1.).is_none());
+                let early = sample(9, 1.).unwrap();
+                let middle = sample(16, 1.).unwrap();
+                let settled = sample(64, 1.).unwrap();
+                assert!(early.0.x < middle.0.x && middle.0.x < settled.0.x);
+                for ((origin, alpha), elapsed) in [(early, 3.), (middle, 10.)] {
+                    let phase = std::f32::consts::TAU * elapsed / 60. / 0.3;
+                    let rest = (1. + phase) * (-phase).exp();
+                    assert!((alpha - (1. - rest)).abs() < 0.005);
+                    assert!(((origin.y - settled.0.y) * scale - 20. * rest).abs() < 0.02);
+                }
+                assert_eq!(sample(65, 0.).unwrap(), settled);
+                assert_eq!(sample(66, 0.).unwrap(), settled);
+                let hiding = sample(69, 0.).unwrap();
+                assert!(hiding.1 < settled.1 && hiding.0.y > settled.0.y);
+                assert!(sample(125, 0.).is_none());
+            }
+        }
     }
 }

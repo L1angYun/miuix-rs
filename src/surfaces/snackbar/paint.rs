@@ -8,13 +8,13 @@ use super::{Snackbar, SnackbarResponse};
 use crate::{
     Colors, Symbol,
     geometry::fill_squircle,
-    surfaces::{focus_ring, line, paint_feedback},
+    surfaces::{focus_ring, paint_feedback},
     toolbar::shadow,
-    typography::TextStyles,
+    typography::{TextStyle, TextStyles},
 };
 use egui::{
-    Align2, Context, CursorIcon, Event, FontId, Galley, PointerButton, Pos2, Rect, Sense,
-    TouchPhase, Ui, Vec2, WidgetInfo, WidgetType, vec2,
+    Context, CursorIcon, Event, Galley, PointerButton, Pos2, Rect, Sense, TouchPhase, Ui, Vec2,
+    WidgetInfo, WidgetType, vec2,
 };
 
 #[derive(Default)]
@@ -151,10 +151,14 @@ impl Snackbar {
 pub(super) struct Layout {
     pub(super) height: f32,
     inset: f32,
-    action: f32,
+    action: Option<(Arc<Galley>, Vec2)>,
     close: f32,
+    message_style: TextStyle,
     message: Arc<Galley>,
 }
+
+// Snackbar.kt explicitly overrides the TextButton style, unlike RichTooltip.
+const ACTION_STYLE: TextStyle = TextStyle::new(15.);
 
 impl Layout {
     pub(super) fn measure(ui: &Ui, bar: &Snackbar, width: f32) -> Self {
@@ -166,30 +170,29 @@ impl Layout {
         } else {
             0.
         };
-        let action = bar.action.as_ref().map_or(0., |label| {
-            let text =
-                ui.painter()
-                    .layout_no_wrap(label.clone(), FontId::proportional(15.), p.on_primary);
-            (text.size().x + 24.)
-                .max(26.)
-                .min((available - close * 1.4) * 0.6)
+        let action = bar.action.as_ref().map(|label| {
+            let limit = (available - close * 1.4) * 0.6;
+            let text = ACTION_STYLE.layout_galley(ui, label, p.on_primary, (limit - 24.).max(1.));
+            let size = vec2(
+                (text.size().x + 24.).max(26.).min(limit),
+                text.size().y.max(26.),
+            );
+            (text, size)
         });
-        let gap = if action > 0. { inset } else { 0. };
-        let remaining = (available - action - gap - close * 1.4).max(1.);
-        let mut job = TextStyles::default().body2.layout_job(
-            ui,
-            &bar.message,
-            p.secondary_variant,
-            remaining,
-        );
+        let action_size = action.as_ref().map_or(Vec2::ZERO, |(_, size)| *size);
+        let gap = if action.is_some() { inset } else { 0. };
+        let remaining = (available - action_size.x - gap - close * 1.4).max(1.);
+        let message_style = TextStyles::of(ui).body2;
+        let mut job = message_style.layout_job(ui, &bar.message, p.secondary_variant, remaining);
         job.wrap.max_rows = 2;
         job.wrap.overflow_character = Some('…');
         let message = ui.painter().layout_job(job);
         Self {
-            height: 24. + message.size().y.max(if action > 0. { 26. } else { 24. }),
+            height: 24. + message.size().y.max(action_size.y).max(24.),
             inset,
             action,
             close,
+            message_style,
             message,
         }
     }
@@ -210,7 +213,7 @@ impl Layout {
         fill_squircle(ui.painter(), rect, 16., p.on_secondary_variant);
         let origin = rect.left_center()
             + vec2(self.inset, -self.message.size().y * 0.5)
-            + TextStyles::default().body2.galley_offset(ui, &self.message);
+            + self.message_style.galley_offset(ui, &self.message);
         ui.painter()
             .galley(origin, self.message, p.secondary_variant);
         let control = |rect, id| {
@@ -221,26 +224,24 @@ impl Layout {
                 ui.interact(rect, id, Sense::hover())
             }
         };
-        if let Some(label) = &bar.action {
+        if let Some((label, size)) = self.action {
             let button = Rect::from_center_size(
-                rect.right_center() - vec2(self.inset + self.close * 1.4 + self.action * 0.5, 0.),
-                vec2(self.action, 26.),
+                rect.right_center() - vec2(self.inset + self.close * 1.4 + size.x * 0.5, 0.),
+                size,
             );
             let response = control(button, bar.id.with("action"));
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, label));
-            fill_squircle(ui.painter(), button, 13., p.primary);
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, active, label.text()));
+            let radius = (size.y * 0.5).min(50.);
+            fill_squircle(ui.painter(), button, radius, p.primary);
             if active {
-                paint_feedback(ui, &response, button, 13.);
-                focus_ring(ui, &response, button, 13.);
+                paint_feedback(ui, &response, button, radius);
+                focus_ring(ui, &response, button, radius);
             }
-            line(
-                ui,
-                button,
-                label,
-                FontId::proportional(15.),
-                p.on_primary,
-                Align2::CENTER_CENTER,
-            );
+            let pos = button.center() - label.rect.center().to_vec2()
+                + ACTION_STYLE.galley_offset(ui, &label);
+            ui.painter()
+                .with_clip_rect(button)
+                .galley(pos, label, p.on_primary);
             result.action_clicked = active && response.clicked();
         }
         if bar.close_button {
@@ -258,5 +259,65 @@ impl Layout {
         }
         ui.set_opacity(previous);
         result
+    }
+}
+
+#[test]
+fn snackbar_theme_wraps_the_message_and_keeps_the_inline_action_at_fifteen_points() {
+    let message = "First\nSecond\nThird";
+    let action = "Try\nagain";
+    for nested in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut host = super::SnackbarHostState::new();
+        let id = host.enqueue(Snackbar::new(message).action(action));
+        let styles = TextStyles {
+            body2: TextStyle::new(21.).line_height(1.4),
+            button: TextStyle::new(28.).bold(),
+            ..TextStyles::default()
+        };
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut draw = |ui: &mut Ui| {
+                    let bounds = Rect::from_min_size(ui.next_widget_position(), vec2(300., 200.));
+                    host.show_in_ui(ui, bounds);
+                };
+                if nested {
+                    styles.scope(ui, draw);
+                } else {
+                    draw(ui);
+                }
+            });
+        });
+        let label = |text: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(&t.galley),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let body = label(message);
+        let format = &body.job.sections[0].format;
+        let style = if nested {
+            styles.body2
+        } else {
+            TextStyle::new(14.)
+        };
+        assert_eq!(format.font_id.size, style.font_size);
+        assert_eq!(format.line_height, Some(style.line_height_points()));
+        assert!(body.elided);
+        assert_eq!(body.rows.len(), 2);
+        let button = label(action);
+        assert_eq!(button.job.sections[0].format.font_id.size, 15.);
+        assert_eq!(button.rows.len(), 2);
+        assert!(!button.elided);
+        let hit = ctx.read_response(id.with("action")).unwrap().rect;
+        assert!(hit.height() > 26.);
+        assert!(hit.height() >= button.size().y);
+        let row = ctx.read_response(id.with("message")).unwrap().rect;
+        assert!(row.contains_rect(hit));
     }
 }

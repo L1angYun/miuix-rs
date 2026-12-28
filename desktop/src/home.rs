@@ -8,6 +8,8 @@ use miuix::{
     Switch, Symbol, TabRow, TextField,
 };
 
+mod metrics;
+pub(crate) use metrics::item_sizes;
 mod search;
 mod tab_pages;
 #[cfg(test)]
@@ -75,14 +77,19 @@ impl Home {
         routes: &mut crate::routes::Routes,
         section: Option<&str>,
     ) -> Option<String> {
-        Frame::NONE
+        let items = Frame::NONE
             .inner_margin(Margin::symmetric(12, 0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
+                let mut items = metrics::Items::new(ui);
                 caption(ui, "SearchBar");
                 ui.style_mut().override_font_id = Some(FontId::proportional(17.0));
                 self.search.show(ui);
-                let mut sections = Sections { ui, section };
+                let mut sections = Sections {
+                    ui,
+                    section,
+                    items: &mut items,
+                };
                 sections.add("Basic Component", |ui| {
                     Card::new().show(ui, |ui| {
                         basic_row(ui, true);
@@ -207,10 +214,15 @@ impl Home {
                     });
                 });
                 if section.is_none() {
-                    routes.links(sections.ui, "");
+                    routes.links(ui, "", |ui| items.next(ui));
+                    // MainPage.kt ends with one independent spacer item.
+                    items.next(ui);
                 }
                 ui.add_space(GAP);
-            });
+                items.finish(ui)
+            })
+            .inner;
+        metrics::record(ui, section.is_none().then_some(items));
         miuix::GlassDialog::new("Long Press Action")
             .id(ui.id().with("card-long-press"))
             .summary("Triggered by long pressing the card.")
@@ -235,6 +247,7 @@ impl Home {
 struct Sections<'a> {
     ui: &'a mut Ui,
     section: Option<&'a str>,
+    items: &'a mut metrics::Items,
 }
 
 impl Sections<'_> {
@@ -242,6 +255,7 @@ impl Sections<'_> {
         if self.section.is_none_or(|filter| filter == name) {
             self.ui.push_id(name, |ui| {
                 ui.add_space(GAP);
+                self.items.next(ui);
                 caption(ui, name);
                 show(ui);
             });

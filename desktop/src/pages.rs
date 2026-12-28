@@ -10,6 +10,7 @@ use egui::{
 use miuix::{
     Card, Divider, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
     geometry::{fill_squircle, squircle_points},
+    symbols::SymbolWeights,
 };
 
 mod icon_catalog;
@@ -17,6 +18,7 @@ mod icon_catalog;
 mod icon_interaction;
 mod icon_search;
 mod icon_search_pager;
+pub(crate) use icon_search::header_capture as search_header_capture;
 
 pub struct Pages {
     weight: f32,
@@ -402,11 +404,11 @@ fn paint_grid_symbol(ui: &Ui, icon: Symbol, bounds: Rect, tint: C, weight: f32) 
 }
 
 const PRESETS: [(&str, f32); 5] = [
-    ("Light", 250.0),
-    ("Normal", 305.0),
-    ("Regular", 330.0),
-    ("Medium", 430.0),
-    ("Demibold", 500.0),
+    ("Light", SymbolWeights::LIGHT),
+    ("Normal", SymbolWeights::NORMAL),
+    ("Regular", SymbolWeights::REGULAR),
+    ("Medium", SymbolWeights::MEDIUM),
+    ("Demibold", SymbolWeights::DEMIBOLD),
 ];
 
 struct IconPreview {
@@ -503,7 +505,8 @@ impl IconPreview {
             }
             ui.place(
                 Rect::from_center_size(preview.center(), Vec2::splat(56.0)),
-                miuix::Icon::new(self.icon)
+                self.icon
+                    .widget()
                     .size(56.)
                     .weight(self.weight)
                     .tint(tint)

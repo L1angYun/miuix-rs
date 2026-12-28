@@ -7,7 +7,7 @@ use crate::gpu::{OVERLAY_GLASS, dialog_capture};
 use egui::{Align, Stroke, Ui, Vec2};
 use miuix::{
     ArrowPreference, Button, Colors, Dialog, GlassDialog, GlassDialogButton, GlassTextField,
-    typography::TextStyles,
+    typography::{TextStyles, platform_dp},
 };
 
 #[cfg(test)]
@@ -158,7 +158,7 @@ fn action_pair(ui: &mut Ui, glass: bool) {
 }
 
 fn wide_actions(ui: &mut Ui) {
-    ui.spacing_mut().item_spacing.y = 12.;
+    ui.spacing_mut().item_spacing.y = platform_dp(ui, 12.);
     for (i, label) in ["Allow Once", "Always Allow", "Deny"]
         .into_iter()
         .enumerate()
@@ -175,13 +175,23 @@ fn wide_actions(ui: &mut Ui) {
 
 fn wide_columns(ui: &mut Ui) {
     const DIVIDER: f32 = 0.75;
-    let styles = TextStyles::default();
+    let styles = TextStyles::of(ui);
     let colors = Colors::of(ui);
-    ui.spacing_mut().item_spacing.x = 2. * 20. + DIVIDER;
+    let gap = platform_dp(ui, 8.);
+    let scale = ui.pixels_per_point();
+    let center = |extra: f32| (extra.max(0.) * 0.5 * scale).round() / scale;
+    ui.spacing_mut().item_spacing.x = 2. * platform_dp(ui, 20.) + platform_dp(ui, DIVIDER);
     ui.columns(2, |columns| {
         let [left, right] = columns else { return };
+        // Both columns fill the taller intrinsic height. Measure the actual
+        // buttons, since a narrower column can wrap the actions as well.
+        let key = right.unique_id().with("wide-dialog-action-inset");
+        let inset = right.data(|d| d.get_temp::<f32>(key)).unwrap_or_default();
+        right.add_space(inset);
+        let actions_top = right.cursor().top();
         wide_actions(right);
-        let mut title = styles.title4.layout_job(
+        let actions_height = right.min_rect().bottom() - actions_top;
+        let mut title = styles.title4.medium().layout_job(
             left,
             Kind::Wide.title(),
             colors.on_background,
@@ -197,12 +207,20 @@ fn wide_columns(ui: &mut Ui) {
         summary.halign = Align::Center;
         let title = left.painter().layout_job(title);
         let summary = left.painter().layout_job(summary);
-        let height = title.size().y + 8. + summary.size().y;
+        let height = title.size().y + gap + summary.size().y;
+        let next = center(height - actions_height);
+        if (next - inset).abs() * scale >= 0.5 {
+            right.data_mut(|d| d.insert_temp(key, next));
+            right.ctx().request_discard("Center wide dialog actions");
+            if !right.ctx().will_discard() {
+                right.ctx().request_repaint();
+            }
+        }
         left.spacing_mut().item_spacing.y = 0.;
-        left.add_space(((right.min_rect().height() - height) / 2.).max(0.));
+        left.add_space(center(actions_height - height));
         left.vertical_centered(|ui| {
             ui.label(title);
-            ui.add_space(8.);
+            ui.add_space(gap);
             ui.label(summary);
         });
         let x = (left.max_rect().right() + right.max_rect().left()) / 2.;

@@ -1,0 +1,90 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Adapted from internal/BlurEffect.kt and DrawBackdropModifier.kt (Apache-2.0).
+
+use super::software::bilinear;
+use egui::{Color32, ColorImage, Vec2, pos2, vec2};
+
+/// The ordinary shader uses a quarter-octave grid. The box prefilter
+/// contributes part of the requested variance, leaving a bounded Gaussian.
+pub(super) struct Level {
+    scale: Vec2,
+    sigma: Vec2,
+}
+
+impl Level {
+    pub fn new(sigma: Vec2) -> Self {
+        const BOX_VARIANCE: [f32; 5] = [0., 3.0265, 7.5625, 9., 202.696];
+        let sigma = [sigma.x, sigma.y].map(|s| if s.is_finite() { s.max(0.) } else { 0. });
+        let level = (sigma[0].max(sigma[1]) / 2.5).clamp(1., 16.).log2();
+        let snapped = (level * 4.).round() / 4.;
+        let index = (snapped as usize).min(3);
+        let implied = BOX_VARIANCE[index]
+            + (BOX_VARIANCE[index + 1] - BOX_VARIANCE[index]) * (snapped - index as f32);
+        // Preserve the unfiltered axis on directional blurs.
+        let [sx, sy] = sigma.map(|s| if s > 0.5 { snapped.exp2() } else { 1. });
+        let [x, y] = sigma.map(|s| (s * s - implied).max(0.).sqrt());
+        let scale = vec2(sx, sy);
+        Self {
+            scale,
+            sigma: vec2(x, y) / scale,
+        }
+    }
+
+    pub fn padding(&self) -> Vec2 {
+        let reach = |s| {
+            if s == 0. {
+                0.
+            } else if s <= 3. {
+                9.
+            } else {
+                13.
+            }
+        };
+        (vec2(reach(self.sigma.x), reach(self.sigma.y)) * self.scale).ceil()
+    }
+
+    pub fn apply(&self, image: &mut ColorImage, filter: impl FnOnce(&mut ColorImage, Vec2)) {
+        if self.scale.max_elem() <= 1. || image.pixels.is_empty() {
+            filter(image, self.sigma);
+            return;
+        }
+        let full_size = vec2(image.width() as f32, image.height() as f32);
+        let size = (full_size / self.scale).round().max(Vec2::splat(1.));
+        let mut level =
+            ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
+        // Average every covered texel once for integral scales. Fractional
+        // edge weights give the same footprint for intermediate levels.
+        let step = full_size / size;
+        for y in 0..level.height() {
+            for x in 0..level.width() {
+                let lo = vec2(x as f32, y as f32) * step;
+                let hi = (lo + step).min(full_size);
+                let mut sum = [0.; 4];
+                for row in lo.y as usize..hi.y.ceil() as usize {
+                    let h = hi.y.min(row as f32 + 1.) - lo.y.max(row as f32);
+                    for col in lo.x as usize..hi.x.ceil() as usize {
+                        let w = hi.x.min(col as f32 + 1.) - lo.x.max(col as f32);
+                        let src = image[(col, row)];
+                        for i in 0..4 {
+                            sum[i] += src[i] as f32 * (h * w);
+                        }
+                    }
+                }
+                let area = (hi.x - lo.x) * (hi.y - lo.y);
+                let [r, g, b, a] = sum.map(|v| (v / area).round() as u8);
+                level[(x, y)] = Color32::from_rgba_premultiplied(r, g, b, a);
+            }
+        }
+        filter(&mut level, self.sigma);
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                let uv = pos2(
+                    (x as f32 + 0.5) / full_size.x,
+                    (y as f32 + 0.5) / full_size.y,
+                );
+                image[(x, y)] = bilinear(&level, uv);
+            }
+        }
+    }
+}

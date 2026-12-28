@@ -123,7 +123,7 @@ impl Grouped {
             DropdownEntry::new(&c),
         ];
         let title = format!("Grouped DropdownPref ({})", HOSTS[host]);
-        let out = DropdownMenu::from_entries(&title, &entries)
+        let out = SpinnerPreference::from_entries(&title, &entries)
             .summary(status(self.expanded))
             .window(host == 1)
             .collapse_on_selection(false)
@@ -192,11 +192,12 @@ impl Menus {
             for (i, host) in HOSTS.into_iter().enumerate() {
                 let title = format!("DropdownPref ({host})");
                 let options = if i == 0 { OPTIONS } else { LONG };
-                self.dropdown_open[i] = DropdownMenu::new(&title, &mut self.dropdown[i], options)
-                    .window(i == 1)
-                    .summary(status(self.dropdown_open[i]))
-                    .show(ui)
-                    .expanded;
+                self.dropdown_open[i] =
+                    SpinnerPreference::new(&title, &mut self.dropdown[i], options)
+                        .window(i == 1)
+                        .summary(status(self.dropdown_open[i]))
+                        .show(ui)
+                        .expanded;
             }
             for (i, menu) in self.dropdown_groups.iter_mut().enumerate() {
                 menu.dropdown(ui, i);
@@ -204,7 +205,7 @@ impl Menus {
             for (i, host) in HOSTS.into_iter().enumerate() {
                 ui.add_enabled(
                     false,
-                    DropdownMenu::new(
+                    SpinnerPreference::new(
                         &format!("Disabled DropdownPref ({host})"),
                         &mut 0,
                         &["Option 1"],

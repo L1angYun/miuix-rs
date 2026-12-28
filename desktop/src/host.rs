@@ -5,6 +5,8 @@ mod dialog;
 #[cfg(windows)]
 mod ime;
 mod smoke;
+#[cfg(test)]
+mod tests;
 
 use crate::{Gallery, Gpu, Input, Result};
 use dialog::Dialog;
@@ -41,7 +43,11 @@ pub fn run(
     two_windows: bool,
     custom_caption: bool,
 ) -> Result<()> {
-    let mut app = tauri::Builder::default().build(tauri::generate_context!())?;
+    // Input comes from WindowEvent and the native IME bridge. On Windows
+    // subscribing to raw DeviceEvent would also wake Tao for every mouse report.
+    let mut app = tauri::Builder::default()
+        .device_event_filter(tauri::DeviceEventFilter::Always)
+        .build(tauri::generate_context!())?;
     let (mut w, mut h) = if ui.demo.is_some() {
         DEMO_SIZE
     } else {
@@ -123,6 +129,55 @@ pub fn run(
     Ok(())
 }
 
+struct PendingFrame {
+    output: (egui::FullOutput, bool),
+    retry_at: Instant,
+}
+
+#[derive(Default)]
+struct Repaint {
+    next: Option<Instant>,
+    pending: Option<PendingFrame>,
+}
+
+impl Repaint {
+    fn request(&mut self, now: Instant, check_window: bool) {
+        // Focus, minimization and close handling must run even during backoff.
+        if check_window || !self.wait_for_retry(now) {
+            self.next = Some(now);
+        }
+    }
+
+    fn wait_for_retry(&mut self, now: Instant) -> bool {
+        if let Some(frame) = &self.pending
+            && frame.retry_at > now
+        {
+            self.next = Some(frame.retry_at);
+            return true;
+        }
+        false
+    }
+
+    fn timed_out(&mut self, now: Instant, output: (egui::FullOutput, bool)) {
+        // Preserve texture deltas until this exact output can be presented.
+        let retry_at = now + Duration::from_millis(33);
+        self.pending = Some(PendingFrame { output, retry_at });
+        self.next = Some(retry_at);
+    }
+
+    fn presented(&mut self, started: Instant, delay: Duration, retried: bool) {
+        // A retry used saved output and left new input queued for a fresh pass.
+        // Normal egui deadlines include the time spent drawing and presenting.
+        self.next = if retried {
+            Some(started)
+        } else if delay == Duration::MAX {
+            None
+        } else {
+            started.checked_add(delay)
+        };
+    }
+}
+
 struct View {
     window: Window,
     dialog: Option<Dialog>,
@@ -138,11 +193,9 @@ struct View {
     focused: bool,
     focus_dirty: bool,
     escape: bool,
-    // Keep texture deltas intact if the selected swapchain times out.
-    pending: Option<(egui::FullOutput, bool)>,
     cursor: egui::CursorIcon,
     start: Instant,
-    next: Option<Instant>,
+    repaint: Repaint,
     close_requested: bool,
     closing: bool,
     probe: smoke::Probe,
@@ -172,10 +225,12 @@ impl View {
             focused: true,
             focus_dirty: true,
             escape: false,
-            pending: None,
             cursor: egui::CursorIcon::Default,
             start,
-            next: Some(start),
+            repaint: Repaint {
+                next: Some(start),
+                pending: None,
+            },
             close_requested: false,
             closing: false,
             probe: smoke::Probe::new(),
@@ -185,7 +240,8 @@ impl View {
 
     fn redraw(&mut self) {
         if !self.closing {
-            self.next = Some(Instant::now());
+            let check_window = self.focus_dirty || self.close_requested || self.size.contains(&0);
+            self.repaint.request(Instant::now(), check_window);
         }
     }
 
@@ -193,7 +249,7 @@ impl View {
         #[cfg(windows)]
         self.ime.clear(&mut self.input);
         self.closing = true;
-        self.next = None;
+        self.repaint.next = None;
     }
 
     fn dialog_active(&self) -> bool {
@@ -295,7 +351,22 @@ impl View {
         if std::mem::take(&mut self.escape) {
             dialog::send_escape(&mut raw);
         }
-        let out = if self.dialog_active() || probe {
+        #[cfg(windows)]
+        let out = ime::dispatch(raw, |input| self.draw(input, custom_caption, probe))?;
+        #[cfg(not(windows))]
+        let out = self.draw(raw, custom_caption, probe)?;
+        let popup = miuix::take_window_popup(&self.ctx);
+        self.input.output(&out.platform_output);
+        Ok((out, popup))
+    }
+
+    fn draw(
+        &mut self,
+        mut raw: egui::RawInput,
+        custom_caption: bool,
+        probe: bool,
+    ) -> Result<egui::FullOutput> {
+        if self.dialog_active() || probe {
             // Draw the same client area, but leave drag, resize and caption
             // actions to the owner after the popup has fully disappeared.
             let caption = custom_caption && !self.window.is_fullscreen()?;
@@ -303,7 +374,7 @@ impl View {
             if probe {
                 self.probe.begin(&mut raw);
             }
-            self.ctx.run(raw, |ctx| {
+            Ok(self.ctx.run(raw, |ctx| {
                 if caption {
                     let _ = crate::caption::show(ctx, &mut self.ui, maximized);
                 } else {
@@ -312,17 +383,15 @@ impl View {
                 if probe {
                     self.probe.show(ctx);
                 }
-            })
+            }))
         } else {
-            crate::caption::render(&self.window, &self.ctx, raw, &mut self.ui, custom_caption)?
-        };
-        let popup = miuix::take_window_popup(&self.ctx);
-        self.input.output(&out.platform_output);
-        Ok((out, popup))
+            crate::caption::render(&self.window, &self.ctx, raw, &mut self.ui, custom_caption)
+        }
     }
 
     fn render(&mut self, custom_caption: bool, smoke: bool) -> Result<()> {
-        self.next = None;
+        let started = Instant::now();
+        self.repaint.next = None;
         // A Tauri close listener may veto the request. An accepted request
         // drops the runtime's native handle before Tao delivers Destroyed.
         if std::mem::take(&mut self.close_requested) && self.window.is_visible().is_err() {
@@ -355,18 +424,22 @@ impl View {
             }
             return Ok(());
         }
+        if self.repaint.wait_for_retry(started) {
+            return Ok(());
+        }
         // The three counted frames belong to the owner: initial, after the
         // instant menu, and after the animated dialog. Popup presentations
         // never advance the owner or trigger early destruction of its peer.
         let probe = smoke && matches!(self.frames, 1 | 2);
         let was_dialog = self.dialog_active();
-        if probe && self.probe.waiting_for_close() && !self.escape && self.pending.is_none() {
+        if probe && self.probe.waiting_for_close() && !self.escape && self.repaint.pending.is_none()
+        {
             // Wait for the native Close message to become an Escape press.
             return Ok(());
         }
-        let retry = self.pending.is_some();
-        let (out, requested) = match self.pending.take() {
-            Some(saved) => saved,
+        let retry = self.repaint.pending.is_some();
+        let (out, requested) = match self.repaint.pending.take() {
+            Some(saved) => saved.output,
             None => self.output(custom_caption, probe)?,
         };
         let popup = self.dialog.is_some() && dialog::use_surface(&self.ctx, was_dialog, requested);
@@ -383,8 +456,7 @@ impl View {
             self.gpu.acquire(self.size)?
         };
         let Some(frame) = target else {
-            self.pending = Some((out, requested));
-            self.next = Some(Instant::now() + Duration::from_millis(33));
+            self.repaint.timed_out(Instant::now(), (out, requested));
             return Ok(());
         };
         let cursor = out.platform_output.cursor_icon;
@@ -421,7 +493,7 @@ impl View {
                     return Ok(());
                 }
                 smoke::Action::Animate => {
-                    self.next = Some(Instant::now() + Duration::from_millis(16));
+                    self.repaint.next = Some(Instant::now() + Duration::from_millis(16));
                     return Ok(());
                 }
                 smoke::Action::Restored => {
@@ -438,12 +510,7 @@ impl View {
             }
         }
         self.frames += 1;
-        if retry {
-            // Input may have arrived while waiting for this surface.
-            self.redraw();
-        } else if delay != Duration::MAX {
-            self.next = Instant::now().checked_add(delay);
-        }
+        self.repaint.presented(started, delay, retry);
         Ok(())
     }
 }
@@ -488,18 +555,18 @@ impl Host {
             .map_or(u64::MAX, |(test, _)| test.target());
         for view in self.views.iter_mut().flatten() {
             if view.closing || view.frames >= target {
-                view.next = None;
+                view.repaint.next = None;
                 continue;
             }
             #[cfg(windows)]
             if view.ime.drain(&mut view.input) {
                 view.redraw();
             }
-            if view.next.is_some_and(|t| t <= Instant::now()) {
+            if view.repaint.next.is_some_and(|t| t <= Instant::now()) {
                 let before = view.frames;
                 view.render(self.custom_caption, self.smoke.is_some())?;
                 if self.smoke.is_some() && view.frames != before {
-                    view.next = (view.frames < target).then(Instant::now);
+                    view.repaint.next = (view.frames < target).then(Instant::now);
                 }
             }
         }
@@ -535,7 +602,7 @@ impl Host {
             .views
             .iter()
             .flatten()
-            .filter_map(|view| view.next)
+            .filter_map(|view| view.repaint.next)
             .chain(self.smoke.as_ref().map(|(test, _)| test.deadline))
             .min())
     }

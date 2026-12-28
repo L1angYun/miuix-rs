@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Warmed, sequential frame latency for the normal egui and wgpu drawing path.
+//! The explicit completion fence measures end-to-end work without a swapchain,
+//! vsync, PNG readback, disk I/O or an in-flight queue of earlier frames.
+
+use super::{Gpu, Result};
+use crate::{Gallery, Input, SnapshotViewport};
+use egui::{Context, Event, MouseWheelUnit, RawInput, vec2};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    time::{Duration, Instant},
+};
+
+const WARMUP: usize = 30;
+const DEFAULT_FRAMES: usize = 120;
+
+fn frames(args: &[String]) -> Result<usize> {
+    let count = args
+        .iter()
+        .find_map(|s| s.strip_prefix("--frames="))
+        .map(str::parse::<usize>)
+        .transpose()?
+        .unwrap_or(DEFAULT_FRAMES);
+    if !(1..=3600).contains(&count) {
+        return Err("Expected --frames=1..3600".into());
+    }
+    Ok(count)
+}
+
+fn scroll(raw: &mut RawInput, index: usize) {
+    // Feed line events at 10 Hz. Reverse after ten steps so every 120
+    // measured frames contain a full out-and-back sequence.
+    if !index.is_multiple_of(6) {
+        return;
+    }
+    let center = raw.screen_rect.expect("benchmark viewport").center();
+    raw.events.push(Event::PointerMoved(center));
+    raw.events.push(Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., if index % 120 < 60 { -3. } else { 3. }),
+        modifiers: Default::default(),
+    });
+}
+
+struct Sample {
+    ui: Duration,
+    submit: Duration,
+    wait: Duration,
+    total: Duration,
+    shapes: usize,
+    passes: usize,
+    texture_bytes: usize,
+    uploads: usize,
+    pixels: usize,
+    frees: usize,
+    repaint: Duration,
+    full_first: bool,
+    replay: Duration,
+}
+
+pub(crate) fn run(
+    args: &[String],
+    SnapshotViewport { size, density }: SnapshotViewport,
+    ctx: &Context,
+    gallery: &mut Gallery,
+) -> Result<()> {
+    let dest = args.get(1).ok_or("Missing benchmark CSV path")?;
+    let count = frames(args)?;
+    let wheel = args.iter().any(|s| s == "--scroll");
+    let compare = args.iter().any(|s| s == "--compare-blur");
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let [width, height] = size;
+    let limit = gpu.device.limits().max_texture_dimension_2d;
+    if width.max(height) > limit {
+        return Err("Benchmark viewport exceeds GPU texture limits".into());
+    }
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Miuix benchmark"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let mut input = Input::default();
+    let mut samples = Vec::with_capacity(count);
+    let mut allocations = [None, None];
+    for index in 0..WARMUP + count {
+        let mut raw = input.take(size, density, index as f64 / 60.);
+        if wheel && index >= WARMUP {
+            scroll(&mut raw, index - WARMUP);
+        }
+        let start = Instant::now();
+        let mut output = ctx.run(raw, |ctx| gallery.show(ctx));
+        let built = Instant::now();
+        let shapes = output.shapes.len();
+        let passes = output.platform_output.num_completed_passes;
+        let uploads = output.textures_delta.set.len();
+        let pixels = output
+            .textures_delta
+            .set
+            .iter()
+            .map(|(_, delta)| delta.image.width() * delta.image.height())
+            .sum();
+        let frees = output.textures_delta.free.len();
+        let repaint = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map_or(Duration::MAX, |v| v.repaint_delay);
+        // A/B uses exactly the same list of shapes and input time. Each
+        // texture delta is applied once. ABBA ordering also alternates which
+        // renderer pays for uploads on every sixth (scroll input) frame.
+        let full_first = compare && matches!(index % 4, 0 | 3);
+        let replay = if compare {
+            let preset = ctx.data(|d| d.get_temp::<usize>(egui::Id::new("glass-material")));
+            let mut copy = output.clone();
+            copy.textures_delta.set.clear();
+            output.textures_delta.free.clear();
+            gpu.blur
+                .get_or_insert_with(|| super::blur::Blur::new(&gpu.device))
+                .full_region = full_first;
+            Some((copy, preset))
+        } else {
+            None
+        };
+        let drawing = Instant::now();
+        gpu.paint(&texture, size, ctx, output);
+        let submitted = Instant::now();
+        gpu.device.poll(wgpu::PollType::Wait)?;
+        let done = Instant::now();
+        let replay = if let Some((copy, preset)) = replay {
+            if let Some(index) = preset {
+                super::glass_preview(ctx, index);
+            }
+            gpu.blur.as_mut().expect("prepared comparison").full_region = !full_first;
+            let second = Instant::now();
+            gpu.paint(&texture, size, ctx, copy);
+            gpu.device.poll(wgpu::PollType::Wait)?;
+            second.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        if index >= WARMUP {
+            // Count managed images after the timing fence. Native wgpu
+            // attachments are tracked separately by the allocator report.
+            let texture_bytes = ctx
+                .tex_manager()
+                .read()
+                .allocated()
+                .map(|(_, meta)| meta.bytes_used())
+                .sum();
+            samples.push(Sample {
+                ui: built - start,
+                submit: submitted - drawing,
+                wait: done - submitted,
+                total: (built - start) + (done - drawing),
+                shapes,
+                passes,
+                texture_bytes,
+                uploads,
+                pixels,
+                frees,
+                repaint,
+                full_first,
+                replay,
+            });
+        }
+        if index + 1 == WARMUP || index + 1 == WARMUP + count {
+            allocations[usize::from(index >= WARMUP)] = gpu
+                .device
+                .generate_allocator_report()
+                .map(|r| (r.total_allocated_bytes, r.total_reserved_bytes));
+        }
+    }
+
+    let mut file = BufWriter::new(File::create(dest)?);
+    let adapter = gpu.adapter.get_info();
+    writeln!(
+        file,
+        "# {}, {:?}, {}x{}@{}, scroll={}, warmup={}, compare_blur={}",
+        adapter.name, adapter.backend, width, height, density, wheel, WARMUP, compare
+    )?;
+    for (name, allocation) in ["warm", "end"].into_iter().zip(allocations) {
+        if let Some((live, reserved)) = allocation {
+            writeln!(
+                file,
+                "# {name}, allocated_bytes={live}, reserved_bytes={reserved}"
+            )?;
+        }
+    }
+    writeln!(
+        file,
+        "frame,ui_ns,submit_ns,wait_ns,total_ns,shapes,uploads,upload_pixels,frees,repaint_ns,passes,managed_bytes,full_first,replay_draw_ns"
+    )?;
+    for (index, s) in samples.iter().enumerate() {
+        writeln!(
+            file,
+            "{index},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            s.ui.as_nanos(),
+            s.submit.as_nanos(),
+            s.wait.as_nanos(),
+            s.total.as_nanos(),
+            s.shapes,
+            s.uploads,
+            s.pixels,
+            s.frees,
+            s.repaint.as_nanos(),
+            s.passes,
+            s.texture_bytes,
+            u8::from(s.full_first),
+            s.replay.as_nanos()
+        )?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constrained_frame_count() {
+        assert_eq!(frames(&[]).unwrap(), 120);
+        for count in ["0", "-1", "3601", "1.5", ""] {
+            assert!(frames(&[format!("--frames={count}")]).is_err());
+        }
+        assert_eq!(frames(&["--frames=1".into()]).unwrap(), 1);
+    }
+
+    #[test]
+    fn scroll_trace_reverses_and_returns() {
+        let mut input = Input::default();
+        let mut offsets = Vec::new();
+        for i in 0..120 {
+            let mut raw = input.take([720, 1563], 1.75, i as f64 / 60.);
+            scroll(&mut raw, i);
+            for event in raw.events {
+                if let Event::MouseWheel { unit, delta, .. } = event {
+                    assert_eq!(unit, MouseWheelUnit::Line);
+                    offsets.push((i, delta.y));
+                }
+            }
+        }
+        assert_eq!(offsets.len(), 20);
+        assert_eq!(offsets[0], (0, -3.));
+        assert_eq!(offsets[10], (60, 3.));
+        assert_eq!(offsets.iter().map(|e| e.1).sum::<f32>(), 0.);
+    }
+}

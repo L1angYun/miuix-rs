@@ -170,6 +170,47 @@ fn grouped_window_dialog_updates_both_choices_before_done() {
 }
 
 #[test]
+fn dropdown_preferences_show_current_values_for_both_hosts_and_disabled_rows() {
+    let ctx = Context::default();
+    let mut menus = Menus::new();
+    let render = |menus: &mut Menus| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 900.))),
+                ..Default::default()
+            },
+            |ctx| {
+                miuix::Palette::LIGHT.apply(ctx);
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(12., 0.);
+                    menus.dropdowns(ui);
+                });
+            },
+        )
+    };
+    let count = |out: &FullOutput, value: &str| {
+        out.shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == value && s.clip_rect.contains(t.visual_bounding_rect().center())))
+            .count()
+    };
+    let grouped = "Option A-1\nOption B-1\nOption C-1";
+    let initial = render(&mut menus);
+    assert_eq!(count(&initial, "Option 1"), 4);
+    assert_eq!(count(&initial, grouped), 2);
+
+    menus.dropdown = [3, 1];
+    menus.dropdown_groups[1].selected = [1, 2, 2];
+    let changed = render(&mut menus);
+    assert_eq!(count(&changed, "Option 1"), 2);
+    assert_eq!(count(&changed, "Option 4"), 1);
+    assert_eq!(count(&changed, "Long Option 2"), 1);
+    assert_eq!(count(&changed, grouped), 1);
+    assert_eq!(count(&changed, "Option A-2\nOption B-3\nOption C-3"), 1);
+}
+
+#[test]
 fn spinner_swatches_and_group_selection_match_the_examples() {
     let menus = Menus::new();
     assert_eq!(menus.spinner, [0, 1, 2, 3]);

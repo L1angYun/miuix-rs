@@ -8,7 +8,7 @@
 //! # fn example(ui: &mut egui::Ui) {
 //! use miuix::{text::{Text, TextOverflow}, typography::TextStyles};
 //! ui.add(Text::new("Search results")
-//!     .style(TextStyles::default().title3)
+//!     .style(TextStyles::of(ui).title3)
 //!     .max_lines(1)
 //!     .overflow(TextOverflow::Ellipsis));
 //! # }
@@ -28,6 +28,30 @@ use egui::{
 mod layout;
 #[cfg(test)]
 mod tests;
+
+// Palette::apply sets egui's default ink to on_surface. A Miuix surface
+// explicitly providing the same value must remain distinguishable from
+// that default. Tags are inherited by nested UIs, including action slots.
+const CONTENT_SCOPE: &str = "miuix.content_color";
+
+pub(crate) fn content_scope() -> egui::UiStackInfo {
+    egui::UiStackInfo::default().with_tag(CONTENT_SCOPE)
+}
+
+pub(crate) fn content_color(ui: &Ui) -> Color32 {
+    let palette = Palette::of(ui);
+    let Some(ink) = ui.visuals().override_text_color else {
+        return palette.on_background;
+    };
+    if ink == palette.on_surface
+        && ui.ctx().style().visuals.override_text_color == Some(ink)
+        && !ui.stack().iter().any(|s| s.tags().contains(CONTENT_SCOPE))
+    {
+        palette.on_background
+    } else {
+        ink
+    }
+}
 
 /// Treatment of text that cannot fit its line or layout constraints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,7 +137,7 @@ enum LineHeight {
 #[must_use = "Add the text to a Ui with ui.add(text) or text.show(ui)"]
 pub struct Text<'a> {
     runs: Vec<Run<'a>>,
-    style: TextStyle,
+    style: Option<TextStyle>,
     style_color: Option<Color32>,
     foreground: Option<Foreground<'a>>,
     size: Option<f32>,
@@ -136,7 +160,8 @@ pub struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
-    /// Use the main role, soft wrapping and clipping by default.
+    /// Use the main role from [TextStyles::of] at layout time, with soft
+    /// wrapping and clipping by default.
     pub fn new(text: impl Into<Cow<'a, str>>) -> Self {
         Self {
             runs: vec![Run {
@@ -144,7 +169,7 @@ impl<'a> Text<'a> {
                 format: None,
                 action: Action::None,
             }],
-            style: TextStyles::default().main,
+            style: None,
             style_color: None,
             foreground: None,
             size: None,
@@ -167,8 +192,9 @@ impl<'a> Text<'a> {
         }
     }
 
+    /// Replace the theme's main role. Individual attributes take precedence.
     pub fn style(mut self, style: TextStyle) -> Self {
-        self.style = style;
+        self.style = Some(style);
         self
     }
 

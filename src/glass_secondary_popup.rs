@@ -23,12 +23,12 @@
 //! ```
 
 use crate::{
-    GlassSurface, Palette, VerticalScrollBar, glass_popup::spring, menus::block_popup_background,
+    GlassSurface, Palette,
+    glass_popup::{dismiss_layer, outside_release, popup_rows, spring},
 };
 use egui::{
-    Area, Context, Event, Frame, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order,
-    PointerButton, Rect, ScrollArea, Sense, Shape, TouchPhase, Ui, Vec2, epaint::ClippedShape,
-    layers::ShapeIdx, pos2, scroll_area::ScrollBarVisibility, vec2,
+    Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
+    Shape, Ui, Vec2, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx, pos2, vec2,
 };
 use std::{hash::Hash, sync::Arc};
 
@@ -123,6 +123,7 @@ struct Picture {
     origin: egui::Pos2,
     settled: Rect,
     rows: Arc<[ClippedShape]>,
+    _textures: crate::icon::RecordedTextures,
     palette: Palette,
     scroll: Id,
 }
@@ -138,42 +139,8 @@ struct State {
 }
 
 impl State {
-    // The primary pointer owns an outside gesture from its first down until
-    // release. A cancelled touch must not be mistaken for a dismissal.
     fn outside_release(&mut self, events: &[Event], host: Rect) -> bool {
-        if events.iter().any(|e| {
-            matches!(
-                e,
-                Event::Touch {
-                    phase: TouchPhase::Cancel,
-                    ..
-                } | Event::WindowFocused(false)
-            )
-        }) {
-            self.outside = false;
-            return false;
-        }
-        for event in events {
-            match *event {
-                Event::PointerButton {
-                    pos,
-                    pressed: true,
-                    button: PointerButton::Primary,
-                    ..
-                } => {
-                    self.outside =
-                        host.contains(pos) && self.frame.is_some_and(|r| !r.contains(pos));
-                }
-                Event::PointerButton {
-                    pressed: false,
-                    button: PointerButton::Primary,
-                    ..
-                } if std::mem::take(&mut self.outside) => return true,
-                Event::PointerGone => self.outside = false,
-                _ => {}
-            }
-        }
-        false
+        outside_release(&mut self.outside, events, host, self.frame)
     }
 }
 
@@ -194,6 +161,7 @@ pub struct GlassSecondaryPopup<'a> {
     radius: f32,
     padding: Margin,
     back: f32,
+    primary: Option<(Id, Rect, f32)>,
     dismiss: Option<Box<dyn FnOnce() + 'a>>,
     finished: Option<Box<dyn FnOnce() + 'a>>,
 }
@@ -213,6 +181,7 @@ impl<'a> GlassSecondaryPopup<'a> {
             radius: 24.,
             padding: Margin::symmetric(0, 8),
             back: 0.,
+            primary: None,
             dismiss: None,
             finished: None,
         }
@@ -286,6 +255,11 @@ impl<'a> GlassSecondaryPopup<'a> {
 
     pub fn on_dismiss_request(mut self, callback: impl FnOnce() + 'a) -> Self {
         self.dismiss = Some(Box::new(callback));
+        self
+    }
+
+    pub(crate) fn primary(mut self, id: Id, trigger: Rect, visibility: f32) -> Self {
+        self.primary = Some((id, trigger, visibility));
         self
     }
 
@@ -387,12 +361,26 @@ impl<'a> GlassSecondaryPopup<'a> {
         if let Some(picture) = &state.picture {
             let clip = self.clip(anchor, picture.settled, state.motion.fraction());
             state.frame = Some(clip);
+            // The independent clip returns to the row. Closing both levels
+            // also scales and fades it around the original toolbar icon.
+            let (transform, alpha) = if let Some((id, trigger, progress)) = self.primary {
+                ctx.set_sublayer(LayerId::new(Order::Foreground, id), layer);
+                let closed_scale = (trigger.width() / anchor.width()).clamp(0., 1.);
+                let scale = egui::lerp(closed_scale..=1., progress);
+                (
+                    TSTransform::new(trigger.center().to_vec2() * (1. - scale), scale),
+                    progress,
+                )
+            } else {
+                (TSTransform::IDENTITY, 1.)
+            };
+            let mut painter = ctx.layer_painter(layer).with_clip_rect(host);
+            painter.set_opacity(alpha);
             picture.paint(
-                ctx,
-                layer,
-                host,
+                &painter,
+                transform,
                 clip,
-                self.surface.corner_radius(self.radius),
+                self.surface.corner_radius(self.radius * transform.scaling),
             );
         }
         if state.motion.progress != f32::from(*open)
@@ -441,43 +429,27 @@ impl<'a> GlassSecondaryPopup<'a> {
             .fixed_pos(frame.min)
             .show(ctx, |ui| {
                 ui.set_clip_rect(host);
-                block_popup_background(ui, self.id);
+                dismiss_layer(ui, self.id, host);
                 ui.set_clip_rect(frame.intersect(host));
                 ui.set_opacity(1.);
                 ui.set_width(size.x);
-                ui.set_max_height(size.y);
-                ui.spacing_mut().item_spacing.y = 0.;
                 let palette = Palette::of(ui);
-                let mut scroll = ScrollArea::vertical()
-                    .id_salt(self.id.with("rows"))
-                    .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                    .min_scrolled_height(0.)
-                    .max_height(size.y)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        Frame::NONE
-                            .inner_margin(self.padding)
-                            .show(ui, content)
-                            .inner
-                    });
-                VerticalScrollBar::new()
-                    .interactive(false)
-                    .fade(false)
-                    .track_padding(Margin::symmetric(0, 16))
-                    .right_to_left(self.rtl)
-                    .attach(ui, &mut scroll);
-                (scroll.inner, scroll.id, palette)
+                let (inner, scroll) = popup_rows(ui, size.y, self.padding, self.rtl, content);
+                (inner, scroll, palette)
             });
         let (inner, scroll, palette) = area.inner;
         let settled = place(area.response.rect.height().min(size.y));
         let actual = self.clip(anchor, settled, state.motion.fraction());
         if actual.min.distance(frame.min) > 0.5 || (actual.height() - frame.height()).abs() > 0.5 {
+            ctx.request_discard("Align secondary menu to its measured rows");
             ctx.request_repaint();
         }
+        let rows = take_rows(ctx, layer, start);
         state.picture = Some(Picture {
             origin: area.response.rect.min,
             settled,
-            rows: take_rows(ctx, layer, start),
+            _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
+            rows,
             palette,
             scroll,
         });
@@ -510,16 +482,22 @@ fn take_rows(ctx: &Context, layer: LayerId, start: usize) -> Arc<[ClippedShape]>
 }
 
 impl Picture {
-    fn paint(&self, ctx: &Context, layer: LayerId, host: Rect, frame: Rect, surface: GlassSurface) {
-        let painter = ctx.layer_painter(layer).with_clip_rect(host);
-        painter.add(surface.popup_face(&painter, self.palette, frame));
+    fn paint(
+        &self,
+        painter: &egui::Painter,
+        transform: TSTransform,
+        frame: Rect,
+        surface: GlassSurface,
+    ) {
+        painter.add(surface.popup_face(painter, self.palette, transform * frame));
         let delta = frame.min - self.origin;
         for row in self.rows.iter() {
             let clip = row.clip_rect.translate(delta).intersect(frame);
             if clip.is_positive() {
                 let mut shape = row.shape.clone();
                 shape.translate(delta);
-                painter.with_clip_rect(clip).add(shape);
+                shape.transform(transform);
+                painter.with_clip_rect(transform * clip).add(shape);
             }
         }
     }

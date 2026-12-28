@@ -9,11 +9,25 @@ use miuix::GlassNavigationRail;
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub screen: Rect,
+    pub safe_top: f32,
     pub wide: bool,
     pub glass: bool,
     pub progress: f32,
     pub obstruction: Option<f32>,
     pub start: f32,
+}
+
+impl Layout {
+    /// Extra search clearance above the page's own safe inset (AppContent.kt).
+    pub(super) fn search_top(self) -> f32 {
+        if !self.glass {
+            return 0.;
+        }
+        let rail_inset = (GlassNavigationRail::MIN_TOP_INSET - self.safe_top).max(0.);
+        let capsule_bottom =
+            rail_inset + GlassNavigationRail::COLLAPSED_TOP + GlassNavigationRail::COLLAPSED_HEIGHT;
+        (capsule_bottom + 4.) * (1. - self.progress)
+    }
 }
 
 fn id() -> Id {
@@ -63,6 +77,8 @@ impl Demo {
         }
         Layout {
             screen,
+            // The 720x1563 reference has 80 pixels above the app bar.
+            safe_top: if self.readme { 80. / 1.75 } else { 0. },
             wide,
             glass,
             progress,
@@ -75,14 +91,24 @@ impl Demo {
         if !layout.glass {
             return;
         }
-        // Keep the overlay stationary across a swipe or expansion of either
-        // route. Menus and dialogs retain their foreground layer.
-        let layer = LayerId::new(Order::Middle, id().with("overlay"));
-        ctx.move_to_top(layer);
+        // Icon search belongs to the page in Compose. Keep the rail directly
+        // above its modal surface, below independent menus and dialogs.
+        let layer = if let Some(search) = self.catalog.icon_search_layer(ctx) {
+            let layer = LayerId::new(search.order, id().with("overlay"));
+            ctx.set_sublayer(search, layer);
+            layer
+        } else {
+            let layer = LayerId::new(Order::Middle, id().with("overlay"));
+            ctx.move_to_top(layer);
+            layer
+        };
+        // The rail's own margin already includes its minimum top inset.
+        let mut viewport = layout.screen;
+        viewport.min.y += (layout.safe_top - GlassNavigationRail::MIN_TOP_INSET).max(0.);
         let mut ui = Ui::new(
             ctx.clone(),
             layer.id,
-            UiBuilder::new().max_rect(layout.screen).layer_id(layer),
+            UiBuilder::new().max_rect(viewport).layer_id(layer),
         );
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let s = &mut self.settings;
@@ -162,7 +188,9 @@ mod tests {
         ctx.run(input, |ctx| demo.show(ctx))
     }
     fn click(ctx: &Context, demo: &mut Demo, p: Pos2) {
-        let size = vec2(1280., 800.);
+        click_at_size(ctx, demo, vec2(1280., 800.), p);
+    }
+    fn click_at_size(ctx: &Context, demo: &mut Demo, size: Vec2, p: Pos2) {
         for pressed in [true, false] {
             frame(
                 ctx,
@@ -183,6 +211,27 @@ mod tests {
             frame(ctx, demo, size, vec![]);
         }
     }
+
+    fn search_field(ctx: &Context) -> Rect {
+        let modal = ctx.memory(|m| m.top_modal_layer()).unwrap();
+        ctx.read_response(modal.id.with("query")).unwrap().rect
+    }
+
+    // egui swaps this_pass and prev_pass when run returns. Read the active
+    // editor before that swap to compare the rail and field on the same tick.
+    fn search_frame(ctx: &Context, demo: &mut Demo, size: Vec2) -> Rect {
+        let mut rect = Rect::NOTHING;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            demo.show(ctx);
+            rect = search_field(ctx);
+        });
+        rect
+    }
+
     #[test]
     fn secondary_routes_and_root_share_one_persistent_sidebar() {
         let ctx = Context::default();
@@ -246,5 +295,174 @@ mod tests {
                 "{size:?}"
             );
         }
+    }
+
+    #[test]
+    fn icon_search_tracks_the_capsule_in_both_directions_and_clears_inactive_insets() {
+        for glass in [false, true] {
+            let ctx = Context::default();
+            let mut demo = Demo::new(1, false, false);
+            demo.settings.glass_top = glass;
+            let gap = if glass { 4. } else { 12. };
+            let large = vec2(1280., 800.);
+            let small = vec2(840., 1130.);
+            frame(&ctx, &mut demo, small, vec![]);
+            let launch = ctx.read_response(Id::new("icon.search.launch"));
+            demo.catalog.toggle_search();
+            frame(&ctx, &mut demo, small, vec![]);
+            if !glass {
+                let edit = Id::new("icon.search.pager").with("query");
+                let start = ctx.read_response(edit).unwrap().rect.top();
+                assert_eq!(start, launch.unwrap().rect.top());
+            }
+            for _ in 0..24 {
+                frame(&ctx, &mut demo, small, vec![]);
+            }
+            assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap + 60.);
+            for (size, top) in [(large, gap), (small, gap + 60.)] {
+                let mut intermediate = false;
+                for _ in 0..24 {
+                    let field = search_frame(&ctx, &mut demo, size);
+                    let start = demo.routes.start_inset;
+                    intermediate |= start > 0. && start < 262.;
+                    let expected = gap + 60. * (1. - start / 262.);
+                    assert!((field.top() - expected).abs() < 1., "{glass} {start}");
+                    assert_eq!(field.left(), start + 12.);
+                }
+                assert!(intermediate);
+                assert_eq!(search_frame(&ctx, &mut demo, size).top(), top);
+            }
+            demo.settings.nav = false;
+            assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap);
+            demo.settings.nav = true;
+            demo.settings.glass_rail = false;
+            assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap);
+            // Compact classic titles restore their own 12-point search padding.
+            let compact = search_frame(&ctx, &mut demo, vec2(420., 840.));
+            assert_eq!(compact.top(), if glass { 4. } else { 24. });
+            assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap);
+        }
+    }
+
+    #[test]
+    fn search_keeps_the_rail_interactive_and_does_not_duplicate_host_padding() {
+        for glass in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut demo = Demo::new(1, false, true);
+            demo.settings.glass_top = glass;
+            let size = vec2(840., 1130.);
+            frame(&ctx, &mut demo, size, vec![]);
+            demo.catalog.toggle_search();
+            for _ in 0..3 {
+                frame(&ctx, &mut demo, size, vec![]);
+            }
+            let toggle = || ctx.read_response(id().with("toggle")).unwrap();
+            let field = || search_field(&ctx);
+            let top = 80. / 1.75 + if glass { 4. } else { 12. };
+            assert!((field().top() - top - 52.).abs() < 1.);
+            assert!((toggle().rect.center().y - (80. / 1.75 + 26.)).abs() < 1.);
+            assert_eq!(toggle().layer_id.order, Order::Foreground);
+            click_at_size(&ctx, &mut demo, size, toggle().rect.center());
+            assert!(demo.expanded && demo.catalog.icon_overlay_active());
+            assert!((field().top() - top).abs() < 1.);
+            // A dialog presented over the search page must still own input.
+            for _ in 0..3 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    demo.show(ctx);
+                    egui::Modal::new(Id::new("dialog")).show(ctx, |ui| ui.label("Confirm"));
+                });
+            }
+            let rail = toggle().layer_id;
+            assert!(!ctx.memory(|m| m.allows_interaction(rail)));
+            demo.catalog.toggle_search();
+            for _ in 0..3 {
+                frame(&ctx, &mut demo, size, vec![]);
+            }
+            assert_eq!(toggle().layer_id.order, Order::Middle);
+        }
+    }
+
+    #[test]
+    fn glass_search_blur_uses_its_own_gradient_and_covers_the_live_rail_clearance() {
+        use crate::effects::{Config, Preview};
+        use egui::{TextureId, epaint::Primitive};
+
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut demo = Demo::new(1, false, false);
+        let compact = vec2(840., 800.);
+        let texture = TextureId::User(u64::MAX - 3);
+        let inspect = |out: egui::FullOutput, size: Vec2, height: Option<f32>| {
+            let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let mut count = 0;
+            for (i, job) in jobs.iter().enumerate() {
+                let Primitive::Mesh(mesh) = &job.primitive else {
+                    continue;
+                };
+                if mesh.texture_id != texture {
+                    continue;
+                }
+                let Primitive::Callback(marker) = &jobs[i - 1].primitive else {
+                    panic!("missing search header capture");
+                };
+                let preview = marker.callback.downcast_ref::<Preview>().unwrap();
+                let config = preview.config;
+                assert_eq!((preview.texture, preview.blend), (texture, 0));
+                assert_eq!(
+                    (config.direction, config.radius, config.curve),
+                    (0, 20., 1.)
+                );
+                assert_eq!((config.start, config.end, config.noise), (0., 1., 0.));
+                assert_eq!(marker.rect, Rect::from_min_size(Pos2::ZERO, size));
+                let band = Rect::from_min_size(Pos2::ZERO, vec2(size.x, height.unwrap()));
+                assert_eq!(mesh.calc_bounds(), band);
+                for vertex in &mesh.vertices {
+                    assert_eq!(vertex.uv.to_vec2(), vertex.pos.to_vec2() / size);
+                }
+                count += 1;
+            }
+            assert_eq!(count, usize::from(height.is_some()));
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new("blur-configuration"),
+                Config {
+                    radius: 73.,
+                    direction: 3,
+                    curve: 2.,
+                    noise: 0.5,
+                    ..Default::default()
+                },
+            );
+        });
+        demo.catalog.toggle_search();
+        for _ in 0..3 {
+            frame(&ctx, &mut demo, compact, vec![]);
+        }
+        inspect(
+            frame(&ctx, &mut demo, compact, vec![Event::Text("S".into())]),
+            compact,
+            None,
+        );
+        frame(
+            &ctx,
+            &mut demo,
+            compact,
+            vec![
+                Event::PointerMoved(pos2(370., 290.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -240.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        for (size, height) in [(compact, 130.), (vec2(1280., 800.), 70.), (compact, 130.)] {
+            inspect(frame(&ctx, &mut demo, size, vec![]), size, Some(height));
+        }
+        assert_eq!(Config::get(&ctx).direction, 3);
+        demo.settings.blur = false;
+        inspect(frame(&ctx, &mut demo, compact, vec![]), compact, None);
     }
 }

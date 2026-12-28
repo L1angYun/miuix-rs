@@ -3,10 +3,12 @@
 // Rust adaptation of the Apache-2.0 example/shared ColorPickerSection.kt.
 
 use super::{channel, group};
-use egui::{Color32, CursorIcon, Frame, Margin, RichText, Sense, Ui};
+use egui::{
+    Align, Color32, CursorIcon, Frame, Margin, Response, Sense, Ui, WidgetInfo, WidgetType,
+};
 use miuix::{
-    ColorPalette, ColorPicker, Divider, Hsv, Palette, Preference, SpinnerPreference,
-    SwitchPreference, color::ColorSpace,
+    ColorPalette, ColorPicker, Divider, GlassDropdownPreference, Hsv, Palette, Preference,
+    SliderPreference, SwitchPreference, Text, color::ColorSpace, typography::TextStyles,
 };
 
 /// Keep straight RGB for the code rows. egui premultiplies Color32, so an
@@ -90,6 +92,63 @@ impl Default for Colors {
     }
 }
 
+// The code itself owns the long press. Keep keyboard/assistive activation
+// available without treating an ordinary pointer click as a copy command.
+fn copy_requested(hit: &Response) -> bool {
+    if !hit.enabled() {
+        return false;
+    }
+    if hit.clicked() && !hit.clicked_by(egui::PointerButton::Primary) {
+        return true;
+    }
+    let ctx = &hit.ctx;
+    let (timeout, slop) = ctx.options(|o| {
+        (
+            o.input_options.max_click_duration,
+            o.input_options.max_click_dist,
+        )
+    });
+    let Some((start, elapsed, pressed, cancel)) = ctx.input(|i| {
+        let origin = i.pointer.press_origin()?;
+        let start = i.pointer.press_start_time()?;
+        let cancel = !i.focused
+            || !i.pointer.primary_down()
+            || i.key_pressed(egui::Key::Escape)
+            || !hit.contains_pointer()
+            || i.pointer
+                .interact_pos()
+                .is_none_or(|p| p.distance(origin) > slop)
+            || i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        ..
+                    } | egui::Event::WindowFocused(false)
+                )
+            });
+        Some((start, i.time - start, i.pointer.primary_pressed(), cancel))
+    }) else {
+        return false;
+    };
+    // egui drops its potential click when the hold timeout expires. Capture
+    // ownership on the initial press and consume it once, including on cancel.
+    let key = hit.id.with("copy_press");
+    if pressed && hit.is_pointer_button_down_on() {
+        ctx.data_mut(|d| d.insert_temp(key, start));
+    }
+    if ctx.data(|d| d.get_temp::<f64>(key)) != Some(start) {
+        return false;
+    }
+    let remaining = timeout - elapsed;
+    if !cancel && !hit.long_touched() && remaining > 0. {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        return false;
+    }
+    ctx.data_mut(|d| d.remove::<f64>(key));
+    !cancel
+}
+
 impl Colors {
     pub(super) fn show(&mut self, ui: &mut Ui, palette: bool) -> Option<String> {
         let mut copied = None;
@@ -121,19 +180,26 @@ impl Colors {
         });
         group(ui, "Color Code", 0, |ui| {
             for (key, value) in ["HEX", "RGBA", "HSL"].into_iter().zip(selected.codes()) {
-                let row = Preference::new(key).clickable().show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&value)
-                                .size(14.)
-                                .color(Palette::of(ui).foreground_variant),
+                let row = Preference::new(key).show(ui, |ui| {
+                    let text = ui.add(
+                        Text::new(&value)
+                            .style(TextStyles::of(ui).body2)
+                            .text_align(Align::Max)
+                            .color(miuix::Colors::of(ui).on_surface_variant_actions),
+                    );
+                    let hit = ui
+                        .interact(text.rect, text.id.with("copy"), Sense::click())
+                        .on_hover_cursor(CursorIcon::Copy);
+                    hit.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            hit.enabled(),
+                            format!("Copy {key}"),
                         )
-                        .sense(Sense::click()),
-                    )
-                    .on_hover_cursor(CursorIcon::Copy)
-                    .on_hover_text(format!("Copy {key}"))
+                    });
+                    copy_requested(&hit)
                 });
-                if row.response.clicked() || row.inner.clicked() || row.inner.long_touched() {
+                if row.inner {
                     ui.ctx().copy_text(value.clone());
                     copied = Some(format!("Copied {value}"));
                 }
@@ -143,11 +209,14 @@ impl Colors {
             if palette {
                 ui.add(SwitchPreference::new("Grayscale Column", &mut self.gray));
             } else {
-                ui.add(SpinnerPreference::new(
-                    "Color Space",
-                    &mut self.space,
-                    &ColorSpace::LABELS,
-                ));
+                ui.add(
+                    GlassDropdownPreference::new(
+                        "Color Space",
+                        &mut self.space,
+                        &ColorSpace::LABELS,
+                    )
+                    .backdrop_texture(crate::gpu::OVERLAY_GLASS),
+                );
             }
             ui.add(SwitchPreference::new("Color Preview", &mut self.preview));
             if palette {
@@ -156,8 +225,21 @@ impl Colors {
                     .show(ui, |ui| {
                         ui.add(Divider);
                     });
-                channel(ui, "Rows", &mut self.rows, 3, 12, "");
-                channel(ui, "Hue Columns", &mut self.hues, 6, 18, "");
+                for (title, value, min, max) in [
+                    ("Rows", &mut self.rows, 3_u16, 12_u16),
+                    ("Hue Columns", &mut self.hues, 6, 18),
+                ] {
+                    let text = format!("{value:.0}");
+                    ui.add(
+                        SliderPreference::new(title, value, f32::from(min)..=f32::from(max))
+                            .inside_margin(Margin {
+                                bottom: 0,
+                                ..Margin::same(16)
+                            })
+                            .steps(max - min - 1)
+                            .value_text(&text),
+                    );
+                }
                 channel(ui, "Corner Radius", &mut self.radius, 0, 32, " dp");
             }
         });
@@ -193,14 +275,11 @@ mod tests {
         palette: bool,
         click: Option<Pos2>,
     ) -> Option<String> {
-        let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(386., 940.))),
-            ..Default::default()
-        };
+        let mut events = Vec::new();
         if let Some(pos) = click {
-            input.events.push(Event::PointerMoved(pos));
+            events.push(Event::PointerMoved(pos));
             for pressed in [true, false] {
-                input.events.push(Event::PointerButton {
+                events.push(Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
                     pressed,
@@ -208,6 +287,20 @@ mod tests {
                 });
             }
         }
+        step(ctx, state, palette, events).0
+    }
+
+    fn step(
+        ctx: &Context,
+        state: &mut Colors,
+        palette: bool,
+        events: Vec<Event>,
+    ) -> (Option<String>, egui::FullOutput) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(386., 940.))),
+            events,
+            ..Default::default()
+        };
         let mut message = None;
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default()
@@ -224,7 +317,7 @@ mod tests {
             assert!(output.platform_output.commands.iter().any(|command|
                 matches!(command, egui::OutputCommand::CopyText(text) if message == &format!("Copied {text}"))));
         }
-        message
+        (message, output)
     }
 
     #[test]
@@ -242,8 +335,45 @@ mod tests {
         // With the preview hidden the alpha channel is the fourth 26dp track.
         frame(&ctx, &mut demo, false, Some(pos2(193., 155.)));
         assert_eq!(demo.selected.unwrap().codes()[0], "#80FF0000");
-        let message = frame(&ctx, &mut demo, false, Some(pos2(48., 257.)));
-        assert_eq!(message.as_deref(), Some("Copied #80FF0000"));
+        let output = step(&ctx, &mut demo, false, vec![]).1;
+        let label = |text: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let code = label("#80FF0000");
+        assert!(frame(&ctx, &mut demo, false, Some(label("HEX"))).is_none());
+        assert!(frame(&ctx, &mut demo, false, Some(code)).is_none());
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        ctx.options_mut(|o| o.input_options.max_click_duration = 0.05);
+        for (point, expected) in [(label("HEX"), 0), (code, 1)] {
+            let down = vec![Event::PointerMoved(point), button(point, true)];
+            assert!(step(&ctx, &mut demo, false, down).0.is_none());
+            let messages = (0..8)
+                .filter_map(|_| frame(&ctx, &mut demo, false, None))
+                .collect::<Vec<_>>();
+            assert_eq!(messages.len(), expected);
+            if expected == 1 {
+                assert_eq!(messages[0], "Copied #80FF0000");
+            }
+            assert!(
+                step(&ctx, &mut demo, false, vec![button(point, false)])
+                    .0
+                    .is_none()
+            );
+        }
     }
 
     #[test]

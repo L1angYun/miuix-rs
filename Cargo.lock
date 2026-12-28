@@ -2176,6 +2176,7 @@ dependencies = [
  "egui",
  "material-colors",
  "rustybuzz",
+ "unicode-segmentation",
 ]
 
 [[package]]

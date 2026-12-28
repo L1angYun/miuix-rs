@@ -15,13 +15,16 @@ use miuix::{
     typography::{TextStyle, uses_platform_metrics},
 };
 
-mod about;
+pub(crate) mod about;
 mod brand;
 mod floating;
 mod licenses;
+mod navigation;
+pub(crate) use navigation::SettingsNavigation;
 #[cfg(test)]
 mod preview_tests;
 mod scale;
+pub(crate) use scale::digit;
 #[cfg(test)]
 mod tests;
 const REPOSITORY: &str = "https://github.com/L1angYun/miuix-rs";
@@ -61,7 +64,7 @@ pub struct Settings {
     pub dim: bool,
     pub block_input: bool,
     pub swipe_back: bool,
-    swipe_origin: Option<egui::Pos2>,
+    pending: Option<miuix::nav::NavTransitionSource>,
     about_state: about::About,
     about_inset: f32,
 }
@@ -103,7 +106,7 @@ impl Settings {
             dim: true,
             block_input: false,
             swipe_back: false,
-            swipe_origin: None,
+            pending: None,
             about_state: about::About::default(),
             about_inset: 0.,
         }
@@ -146,20 +149,20 @@ impl Settings {
         self.sub = if self.sub == 3 { 2 } else { 0 };
         self.license = false;
         self.scale_input = None;
-        self.swipe_origin = None;
+        self.pending = None;
     }
 
+    #[cfg(test)]
     pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
-        if self.sub < 2 {
-            self.about_state = about::About::default();
-        } else if self.sub == 3 {
-            self.about_state.pause();
-        }
+        self.show_entry(ui, self.sub)
+    }
+
+    pub(crate) fn show_entry(&mut self, ui: &mut Ui, sub: usize) -> Option<String> {
         let previous = self.sub;
         let message = ui
-            .push_id(("settings", self.sub), |ui| {
+            .push_id(("settings", sub), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                match self.sub {
+                match sub {
                     1 => self.theme(ui),
                     2 => self.about(ui),
                     3 => licenses::show(ui),
@@ -170,39 +173,9 @@ impl Settings {
                 }
             })
             .inner;
-        if self.sub != 0
-            && self.swipe_back
-            && !self.license
-            && !self.about_state.sheet
-            && self.scale_input.is_none()
-            && ui.memory(|m| m.top_modal_layer().is_none())
-            && !egui::Popup::is_any_open(ui.ctx())
-        {
-            ui.input(|i| {
-                for event in &i.events {
-                    if let egui::Event::PointerButton {
-                        pos,
-                        pressed,
-                        button: egui::PointerButton::Primary,
-                        ..
-                    } = event
-                    {
-                        if *pressed {
-                            self.swipe_origin = (pos.x <= 24.).then_some(*pos);
-                        } else if let Some(a) = self.swipe_origin.take()
-                            && pos.x - a.x > 64.
-                            && (pos.y - a.y).abs() < 48.
-                        {
-                            self.back();
-                        }
-                    }
-                }
-            });
-        }
         if previous != self.sub {
             self.license = false;
             self.scale_input = None;
-            self.swipe_origin = None;
             ui.ctx().request_repaint();
         }
         message
@@ -213,9 +186,7 @@ impl Settings {
         ui.add_space(dp(ui, 12.));
         group(ui, self.squircle, |ui| {
             toggle(ui, "Show FPS Monitor", &mut self.fps);
-            if arrow(ui, "Theme Settings", "", None).clicked() {
-                self.sub = 1;
-            }
+            self.destination(ui, 1, |ui| arrow(ui, "Theme Settings", "", None));
         });
         ui.add(SmallTitle::new("Layout"));
         group(ui, self.squircle, |ui| {
@@ -279,9 +250,9 @@ impl Settings {
         });
         ui.add(SmallTitle::new("Other"));
         group(ui, self.squircle, |ui| {
-            if arrow(ui, "About", "", Some("About this example App")).clicked() {
-                self.sub = 2;
-            }
+            self.destination(ui, 2, |ui| {
+                arrow(ui, "About", "", Some("About this example App"))
+            });
         });
     }
 

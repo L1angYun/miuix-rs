@@ -1,7 +1,7 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-//! Local OS2 / OS3 background textures for the About screen.
-//! A marker supplies the uniforms. Keeping the quad as an egui mesh preserves
+//! Local OS2 / OS3 background textures for About and Foreground Blur.
+//! A marker supplies the uniforms. Keeping the panel as an egui mesh preserves
 //! its UVs, clip, vertex opacity and navigation transforms through tessellation.
 
 use std::sync::Arc;
@@ -43,7 +43,7 @@ struct Request {
 impl Background {
     /// Return false for subpixel or oversized panels so the CPU field can
     /// render them without allocating a zero-sized or unbounded texture.
-    pub fn paint(self, ui: &Ui, rect: Rect, opacity: f32) -> bool {
+    pub(crate) fn paint(self, ui: &Ui, rect: Rect, opacity: f32, contour: Option<&[Pos2]>) -> bool {
         let density = ui.pixels_per_point();
         let size = (rect.size() * density).round();
         let viewport = (ui.ctx().screen_rect().size() * density).round();
@@ -66,12 +66,27 @@ impl Background {
             rect,
             callback: Arc::new(request),
         }));
-        painter.image(
-            IMAGE,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE.gamma_multiply(opacity),
-        );
+        let tint = Color32::WHITE.gamma_multiply(opacity);
+        if let Some(contour) = contour {
+            let mut path = egui::epaint::tessellator::Path::default();
+            path.add_line_loop(contour);
+            let mut mesh = egui::Mesh::with_texture(IMAGE);
+            path.fill_with_uv(
+                1. / density,
+                tint,
+                IMAGE,
+                |p| Pos2::ZERO + (p - rect.min) / rect.size(),
+                &mut mesh,
+            );
+            painter.add(mesh);
+        } else {
+            painter.image(
+                IMAGE,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                tint,
+            );
+        }
         true
     }
 }

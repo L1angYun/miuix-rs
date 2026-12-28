@@ -12,6 +12,8 @@ use crate::{
 };
 use egui::{Context, Event, FullOutput, PointerButton, Theme, pos2};
 use std::path::Path;
+mod replay;
+pub(crate) use replay::replay;
 
 struct Scene {
     ctx: Context,
@@ -24,9 +26,13 @@ struct Scene {
 
 impl Scene {
     fn new(dark: bool, kind: &str) -> Result<Self> {
+        Self::with_insets(dark, kind, true)
+    }
+
+    fn with_insets(dark: bool, kind: &str, readme: bool) -> Result<Self> {
         let ctx = Context::default();
         let mut gallery = Gallery::new(&ctx, dark);
-        let mut demo = Demo::new(0, dark, true);
+        let mut demo = Demo::new(0, dark, readme);
         demo.navigation(kind, false)?;
         gallery.demo = Some(demo);
         Ok(Self {

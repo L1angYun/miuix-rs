@@ -13,5 +13,16 @@ tasks.register("referenceRuntime") {
             "-Djava.awt.headless=true\n--enable-native-access=ALL-UNNAMED\n-cp\n\"" +
                 cp.replace('\\', '/') + "\"\nDesktopReferenceKt\n",
         )
+        // Only the gesture JVM uses the virtual timeout dispatcher.
+        val root = file("build/reference-dispatcher")
+        val service = root.resolve("META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory")
+        service.parentFile.mkdirs()
+        service.writeText("ProbeMainFactory\n")
+        val gestureClasspath = root.absolutePath + File.pathSeparator + cp
+        file("gestures.args").writeText(
+            "-Djava.awt.headless=true\n-Dkotlinx.coroutines.main.delay=true\n" +
+                "--enable-native-access=ALL-UNNAMED\n-cp\n\"" +
+                gestureClasspath.replace('\\', '/') + "\"\nGestureProbeKt\n",
+        )
     }
 }

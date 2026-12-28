@@ -4,10 +4,13 @@
 // and GlassMotion.kt in compose-miuix-ui/miuix.
 
 use super::{GlassPopup, MenuOptions};
-use crate::{Colors, DropdownEntry, DropdownItem, GlassSurface, Symbol, typography::TextStyles};
+use crate::{
+    Colors, DropdownEntry, DropdownItem, GlassSurface, Symbol,
+    typography::{TextStyle, TextStyles},
+};
 use egui::{
-    Align2, CursorIcon, Pos2, Rect, Response, Sense, Ui, Vec2, WidgetInfo, WidgetType,
-    emath::RectAlign, pos2, vec2,
+    Color32, CursorIcon, Pos2, Rect, Response, Sense, Shape, Ui, Vec2, WidgetInfo, WidgetType,
+    emath::Rot2, pos2, vec2,
 };
 
 /// Dropdown with independent size and position springs. Empty groups do not
@@ -58,17 +61,20 @@ impl<'a> GlassDropdownPopup<'a> {
         self.menu = self.menu.width(width);
         self
     }
+    /// Mirror menu rows. A supplied value still opens toward its nearest host edge.
+    pub fn right_to_left(mut self, rtl: bool) -> Self {
+        self.menu = self.menu.right_to_left(rtl);
+        self
+    }
+    pub fn window_bounds(mut self, bounds: Rect) -> Self {
+        self.menu = self.menu.window_bounds(bounds);
+        self
+    }
     /// Use the bounds of the displayed value in window coordinates, so a
     /// value on the left aligns to the start instead of the trailing edge.
     pub fn value_anchor(mut self, bounds: Rect) -> Self {
         if bounds.is_finite() && bounds.is_positive() {
             self.menu.value_anchor = Some(bounds);
-            self.menu.align = if bounds.center().x <= self.menu.anchor.ctx.screen_rect().center().x
-            {
-                RectAlign::BOTTOM_START
-            } else {
-                RectAlign::BOTTOM_END
-            };
         }
         self
     }
@@ -93,7 +99,7 @@ impl<'a> GlassDropdownPopup<'a> {
         self,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<egui::InnerResponse<R>> {
-        self.menu.show_with(self.options, content)
+        self.menu.show_with(self.options, |_| 0., content)
     }
 
     /// Return the activated group/item pair. A disabled group never reports
@@ -104,7 +110,15 @@ impl<'a> GlassDropdownPopup<'a> {
         let collapse = self.collapse.unwrap_or(entries.len() <= 1);
         let mut selected = None;
         let mut item_click = self.options.item.take();
-        self.show_content(|ui| {
+        let rtl = self.menu.rtl;
+        let measure = |ui: &Ui| {
+            entries
+                .iter()
+                .flat_map(|group| group.items)
+                .map(|item| row_width(ui, *item, false))
+                .fold(0., f32::max)
+        };
+        self.menu.show_with(self.options, measure, |ui| {
             let palette = Colors::of(ui);
             let mut divider = false;
             for (group, entry) in entries
@@ -130,7 +144,7 @@ impl<'a> GlassDropdownPopup<'a> {
                     let response = ui
                         .push_id((group, i), |ui| {
                             ui.add_enabled_ui(entry.enabled && item.enabled, |ui| {
-                                row(ui, item, &palette)
+                                row(ui, item, &palette, None, rtl)
                             })
                             .inner
                         })
@@ -151,9 +165,43 @@ impl<'a> GlassDropdownPopup<'a> {
     }
 }
 
-pub(crate) fn row(ui: &mut Ui, item: DropdownItem<'_>, p: &Colors) -> Response {
-    let height = if item.summary.is_some() { 62. } else { 44. };
-    let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+pub(crate) fn row_width(ui: &Ui, item: DropdownItem<'_>, arrow: bool) -> f32 {
+    let styles = TextStyles::of(ui);
+    let width = |style: TextStyle, text: &str| {
+        style.single_line_width(ui, text).unwrap_or_else(|| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), style.font_id(ui), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let label = width(styles.body1.medium(), item.text);
+    let summary = item.summary.map_or(0., |s| width(styles.body2, s));
+    40. + 24.
+        + f32::from(arrow) * 24.
+        + f32::from(item.icon.is_some()) * 32.
+        + label.max(summary).ceil()
+}
+
+pub(crate) fn row(
+    ui: &mut Ui,
+    item: DropdownItem<'_>,
+    p: &Colors,
+    arrow: Option<f32>,
+    rtl: bool,
+) -> Response {
+    let styles = TextStyles::of(ui);
+    let title = styles.body1.medium();
+    let title_height = title.line_height_for(ui);
+    let summary_height = item
+        .summary
+        .map_or(0., |_| styles.body2.line_height_for(ui));
+    let text_height = title_height + summary_height;
+    let height = (20. + text_height).max(if arrow.is_some() { 52. } else { 44. });
+    let (id, r) = ui.allocate_space(vec2(ui.available_width(), height));
+    let press = r.shrink2(vec2(7., 0.));
+    let mut hit = ui.interact(press, id, Sense::click());
+    hit.rect = r;
     hit.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::RadioButton,
@@ -162,16 +210,24 @@ pub(crate) fn row(ui: &mut Ui, item: DropdownItem<'_>, p: &Colors) -> Response {
             item.text,
         )
     });
-    if hit.is_pointer_button_down_on() || hit.hovered() || hit.has_focus() {
-        ui.painter().rect_filled(
-            r.shrink2(vec2(7., 0.)),
-            12.,
-            p.on_surface
-                .gamma_multiply(if hit.is_pointer_button_down_on() {
-                    0.1
-                } else {
-                    0.055
-                }),
+    let mut painter = ui.painter_at(r);
+    if !hit.enabled() {
+        painter.set_opacity(1.);
+    } else if hit.is_pointer_button_down_on() || hit.hovered() || hit.has_focus() {
+        let color = if p.dark {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        };
+        crate::geometry::fill_squircle(
+            &painter,
+            press,
+            15.,
+            color.gamma_multiply(if hit.is_pointer_button_down_on() {
+                0.1
+            } else {
+                0.055
+            }),
         );
     }
     let tint = if !hit.enabled() {
@@ -181,45 +237,69 @@ pub(crate) fn row(ui: &mut Ui, item: DropdownItem<'_>, p: &Colors) -> Response {
     } else {
         p.on_surface_container
     };
-    let mut x = r.left() + 20.;
+    let from_start = |dx| if rtl { r.right() - dx } else { r.left() + dx };
+    let center = r.center().y;
+    let mut leading = 20.;
     if let Some(icon) = item.icon {
         icon.paint(
-            ui.painter(),
-            Rect::from_center_size(pos2(x + 12., r.center().y), Vec2::splat(24.)),
+            &painter,
+            Rect::from_center_size(pos2(from_start(leading + 12.), center), Vec2::splat(24.)),
             tint,
         );
-        x += 32.;
+        leading += 32.;
     }
-    let styles = TextStyles::default();
-    let label = ui.painter_at(Rect::from_min_max(
-        pos2(x, r.top()),
-        pos2((r.right() - 44.).max(x), r.bottom()),
-    ));
-    let center = r.center().y;
-    let offset = if item.summary.is_some() { 9. } else { 0. };
-    label.text(
-        pos2(x, center - offset),
-        Align2::LEFT_CENTER,
-        item.text,
-        styles.body1.font_id(ui),
-        tint,
-    );
-    if let Some(summary) = item.summary {
-        label.text(
-            pos2(x, center + 10.),
-            Align2::LEFT_CENTER,
-            summary,
-            styles.body2.font_id(ui),
-            p.on_surface_container_variant,
-        );
+    let trailing = if arrow.is_some() { 68. } else { 44. };
+    let width = (r.width() - leading - trailing).max(0.);
+    let label = |style: TextStyle, text: &str, color, top| {
+        let mut job = style.layout_job(ui, text, color, width);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.break_on_newline = false;
+        let galley = painter.layout_job(job);
+        let x = from_start(leading) - if rtl { galley.size().x } else { 0. };
+        let origin = pos2(x, top) + style.galley_offset(ui, &galley);
+        painter.galley(origin, galley, color);
+    };
+    let top = center - text_height * 0.5;
+    if width > 0. {
+        label(title, item.text, tint, top);
+        if let Some(summary) = item.summary {
+            label(
+                styles.body2,
+                summary,
+                p.on_surface_container_variant,
+                top + title_height,
+            );
+        }
     }
     if item.selected {
         Symbol::Ok.paint_weighted(
-            ui.painter(),
-            Rect::from_center_size(r.right_center() - vec2(28., 0.), Vec2::splat(16.)),
+            &painter,
+            Rect::from_center_size(
+                pos2(from_start(r.width() - trailing + 16.), center),
+                Vec2::splat(16.),
+            ),
             p.primary,
             700.,
         );
+    }
+    if let Some(turn) = arrow {
+        let rect =
+            Rect::from_center_size(pos2(from_start(r.width() - 28.), center), vec2(16., 32.));
+        if painter.is_visible() && painter.clip_rect().intersects(rect) {
+            let layer = painter.layer_id();
+            let slot = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+            Symbol::Next.paint(&painter, rect, p.on_surface_container_variant);
+            let angle = if rtl { 2. + turn } else { -turn } * std::f32::consts::FRAC_PI_2;
+            ui.ctx().graphics_mut(|g| {
+                g.entry(layer).mutate_shape(slot, |item| {
+                    if let Shape::Mesh(mesh) = &mut item.shape {
+                        std::sync::Arc::make_mut(mesh)
+                            .rotate(Rot2::from_angle(angle), rect.center());
+                    }
+                });
+            });
+        }
     }
     hit.on_hover_cursor(CursorIcon::PointingHand)
 }

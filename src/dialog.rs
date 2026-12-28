@@ -5,7 +5,13 @@
 //! Bottom-aligned phone dialogs and centered desktop dialogs.
 
 mod motion;
-use crate::{Colors, geometry::squircle_shape, nav::NavSourceShape, typography::TextStyle};
+use crate::{
+    Colors,
+    geometry::squircle_shape,
+    glass_dialog::{GlassDialogSurface, align_backdrop},
+    nav::NavSourceShape,
+    typography::TextStyles,
+};
 use egui::{
     Align, Align2, Color32, Context, Frame, Id, Key, LayerId, Margin, Modal, ModalResponse,
     Modifiers, Order, Rect, ScrollArea, Shape, Ui, Vec2, emath::TSTransform, epaint::ClippedShape,
@@ -31,6 +37,9 @@ pub struct Dialog<'a> {
     max_width: f32,
     radius: f32,
     dim: bool,
+    dim_color: Option<Color32>,
+    glass: Option<GlassDialogSurface>,
+    before_scrim: Option<fn(&Ui)>,
     dismissible: bool,
     back: f32,
     scroll: bool,
@@ -39,6 +48,7 @@ pub struct Dialog<'a> {
     summary_color: Option<Color32>,
 }
 
+#[derive(Debug)]
 pub struct DialogResponse<R> {
     /// No live widgets are created during exit.
     pub inner: Option<R>,
@@ -53,6 +63,7 @@ pub struct DialogResponse<R> {
 struct State {
     motion: Motion,
     picture: Option<Picture>,
+    scroll: Option<Id>,
 }
 
 #[derive(Clone)]
@@ -61,6 +72,9 @@ struct Picture {
     radius: f32,
     slide: f32,
     content: Arc<[ClippedShape]>,
+    _textures: crate::icon::RecordedTextures,
+    before_scrim: usize,
+    glass: Option<GlassDialogSurface>,
     dim: Color32,
 }
 
@@ -129,6 +143,9 @@ impl<'a> Dialog<'a> {
             max_width: 420.,
             radius: 32.,
             dim: true,
+            dim_color: None,
+            glass: None,
+            before_scrim: None,
             dismissible: true,
             back: 0.,
             scroll: true,
@@ -192,6 +209,20 @@ impl<'a> Dialog<'a> {
     }
     pub fn enable_window_dim(mut self, value: bool) -> Self {
         self.dim = value;
+        self
+    }
+    /// Override the scrim color before the animation and back gesture are applied.
+    pub fn dim_color(mut self, color: Color32) -> Self {
+        self.dim_color = Some(color);
+        self
+    }
+    pub(crate) fn glass_surface(
+        mut self,
+        surface: GlassDialogSurface,
+        before_scrim: Option<fn(&Ui)>,
+    ) -> Self {
+        self.glass = Some(surface);
+        self.before_scrim = before_scrim;
         self
     }
     pub fn allow_dismiss(mut self, value: bool) -> Self {
@@ -263,7 +294,7 @@ impl<'a> Dialog<'a> {
             .show(ctx, |ui| {
                 let c = Colors::of(ui);
                 let dim = if self.dim {
-                    c.window_dimming
+                    self.dim_color.unwrap_or(c.window_dimming)
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -275,83 +306,117 @@ impl<'a> Dialog<'a> {
                 if record.is_none() {
                     ui.painter().rect_filled(screen, 0., dim);
                 }
+                // Capture commands stay in screen space and precede the scrim,
+                // including while replaying the last panel during dismissal.
+                let first = ctx.graphics_mut(|g| g.entry(layer).next_idx());
+                if let Some(capture) = self.before_scrim
+                    && self
+                        .glass
+                        .and_then(GlassDialogSurface::active_backdrop)
+                        .is_some()
+                    && !ui.is_sizing_pass()
+                    && (!b.centered || record.as_ref().is_some_and(|s| s.motion.position > 0.))
+                {
+                    capture(ui);
+                }
                 let start = ui.painter().add(Shape::Noop);
-                let body = Frame::NONE.inner_margin(b.margin).show(ui, |ui| {
-                    let max_h = (b.height - b.margin.sum().y).max(1.);
-                    ui.set_max_height(max_h);
-                    let width = ui.available_width().max(1.);
-                    let headers = [
-                        (
-                            self.title,
-                            TextStyle::new(18.).medium(),
-                            self.title_color.unwrap_or(c.on_background),
-                        ),
-                        (
-                            self.summary.unwrap_or(""),
-                            TextStyle::new(16.),
-                            self.summary_color.unwrap_or(c.on_surface_secondary),
-                        ),
-                    ]
-                    .map(|(label, style, ink)| {
-                        if label.is_empty() {
-                            return None;
+                let mut scroll = None;
+                let draw = |ui: &mut Ui| {
+                    Frame::NONE.inner_margin(b.margin).show(ui, |ui| {
+                        let max_h = (b.height - b.margin.sum().y).max(1.);
+                        ui.set_max_height(max_h);
+                        let width = ui.available_width().max(1.);
+                        let styles = TextStyles::of(ui);
+                        let headers = [
+                            (
+                                self.title,
+                                styles.title4.medium(),
+                                self.title_color.unwrap_or(c.on_background),
+                            ),
+                            (
+                                self.summary.unwrap_or(""),
+                                styles.body1,
+                                self.summary_color.unwrap_or(c.on_surface_secondary),
+                            ),
+                        ]
+                        .map(|(label, style, ink)| {
+                            if label.is_empty() {
+                                return None;
+                            }
+                            let mut job = style.layout_job(ui, label, ink, width);
+                            job.halign = Align::Center;
+                            let galley = ui.painter().layout_job(job);
+                            let offset = style.galley_offset(ui, &galley);
+                            Some((label, galley, ink, offset))
+                        });
+                        let header_h: f32 = headers
+                            .iter()
+                            .flatten()
+                            .map(|(_, g, _, _)| g.size().y + 12.)
+                            .sum();
+                        let draw = |ui: &mut Ui| {
+                            let old = ui.spacing().item_spacing.y;
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            for (label, galley, ink, offset) in headers.into_iter().flatten() {
+                                let (rect, hit) = ui.allocate_exact_size(
+                                    vec2(width, galley.size().y),
+                                    egui::Sense::hover(),
+                                );
+                                hit.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
+                                });
+                                ui.painter().galley(
+                                    rect.center() - galley.rect.center().to_vec2() + offset,
+                                    galley,
+                                    ink,
+                                );
+                                ui.add_space(12.);
+                            }
+                            ui.spacing_mut().item_spacing.y = old;
+                            content(ui)
+                        };
+                        if self.scroll || header_h + self.min_body_height > max_h {
+                            // A child with a fixed minimum width must not enlarge the
+                            // panel on a narrow viewport. Let it scroll if it cannot wrap.
+                            let area = ScrollArea::both()
+                                .min_scrolled_width(0.)
+                                .id_salt(self.id.with("body"))
+                                .max_height(max_h)
+                                .min_scrolled_height(0.)
+                                .auto_shrink([false, true])
+                                .show(ui, draw);
+                            scroll = Some(area.id);
+                            area.inner
+                        } else {
+                            draw(ui)
                         }
-                        let mut job = style.layout_job(ui, label, ink, width);
-                        job.halign = Align::Center;
-                        Some((label, ui.painter().layout_job(job), ink))
-                    });
-                    let header_h: f32 = headers
-                        .iter()
-                        .flatten()
-                        .map(|(_, g, _)| g.size().y + 12.)
-                        .sum();
-                    let draw = |ui: &mut Ui| {
-                        let old = ui.spacing().item_spacing.y;
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        for (label, galley, ink) in headers.into_iter().flatten() {
-                            let (rect, hit) = ui.allocate_exact_size(
-                                vec2(width, galley.size().y),
-                                egui::Sense::hover(),
-                            );
-                            hit.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
-                            });
-                            ui.painter().galley(
-                                rect.center() - galley.rect.center().to_vec2(),
-                                galley,
-                                ink,
-                            );
-                            ui.add_space(12.);
-                        }
-                        ui.spacing_mut().item_spacing.y = old;
-                        content(ui)
-                    };
-                    if self.scroll || header_h + self.min_body_height > max_h {
-                        ScrollArea::vertical()
-                            .id_salt(self.id.with("body"))
-                            .max_height(max_h)
-                            .min_scrolled_height(0.)
-                            .auto_shrink([false, true])
-                            .show(ui, draw)
-                            .inner
-                    } else {
-                        draw(ui)
-                    }
-                });
+                    })
+                };
+                let body = if let Some(surface) = self.glass {
+                    surface.show(ui, |ui| draw(ui).inner)
+                } else {
+                    draw(ui)
+                };
                 let rect = body.response.rect;
                 let radius = self.radius.min(rect.size().min_elem() * 0.5);
-                ui.painter().set(
-                    start,
-                    squircle_shape(rect, radius, self.fill.unwrap_or(c.background)),
-                );
+                if self.glass.is_none() {
+                    ui.painter().set(
+                        start,
+                        squircle_shape(rect, radius, self.fill.unwrap_or(c.background)),
+                    );
+                }
                 if let Some(state) = record {
-                    let content = ctx.graphics_mut(|g| {
+                    let (content, before_scrim) = ctx.graphics_mut(|g| {
                         let list = g.entry(layer);
                         let mut commands = Vec::new();
-                        for index in start.0..list.next_idx().0 {
+                        let mut before_scrim = 0;
+                        for index in first.0..list.next_idx().0 {
                             list.mutate_shape(ShapeIdx(index), |entry| {
                                 let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
                                 if !matches!(shape, Shape::Noop) {
+                                    if index < start.0 {
+                                        before_scrim += 1;
+                                    }
                                     commands.push(ClippedShape {
                                         clip_rect: entry.clip_rect,
                                         shape,
@@ -359,13 +424,17 @@ impl<'a> Dialog<'a> {
                                 }
                             });
                         }
-                        commands.into()
+                        (Arc::<[ClippedShape]>::from(commands), before_scrim)
                     });
+                    state.scroll = scroll.or(state.scroll);
                     state.picture = Some(Picture {
                         rect,
                         radius,
                         slide,
+                        _textures: crate::icon::RecordedTextures::capture(ctx, &content),
                         content,
+                        before_scrim,
+                        glass: self.glass,
                         dim,
                     });
                 }
@@ -387,12 +456,42 @@ impl<'a> Dialog<'a> {
             dismiss_requested: false,
             finished: false,
         };
-        let key = self.id.with("solid.dialog");
+        let key = self.id.with("miuix.dialog");
+        let focus_key = key.with("opener");
+        let layer = LayerId::new(Order::Foreground, self.id);
         let stored = ctx.data_mut(|d| d.remove_temp::<State>(key));
-        if !*open && stored.is_none() {
-            return out;
+        if !*open {
+            // egui restricts focus using the previous pass's modal layer.
+            // Restore it on the first pass without the modal, even when an
+            // immediate dismissal has already discarded the animation state.
+            if stored.is_some() {
+                release_focus(ctx, layer);
+            }
+            if let Some(opener) = ctx
+                .data_mut(|d| d.remove_temp::<Option<Id>>(focus_key))
+                .flatten()
+                && ctx.memory(|m| m.focused().is_none())
+                && !ctx.input(|i| i.pointer.any_pressed())
+                && let Some(response) = ctx.read_response(opener)
+                && response.enabled()
+                && response.sense.is_focusable()
+            {
+                response.request_focus();
+            }
+            if stored.is_none() {
+                return out;
+            }
+        } else if stored.as_ref().is_none_or(|s| !s.motion.is_open())
+            && let Some(id) = ctx.memory(|m| m.focused())
+            && ctx.read_response(id).is_some_and(|r| r.layer_id != layer)
+        {
+            ctx.data_mut(|d| d.insert_temp(focus_key, Some(id)));
+            ctx.memory_mut(|m| m.surrender_focus(id));
         }
-        let mut state = stored.unwrap_or_default();
+        let mut state = stored.unwrap_or_else(|| State {
+            motion: Motion::new(self.glass.is_some()),
+            ..State::default()
+        });
         let b = Bounds::new(&self, ctx.screen_rect().size());
         let distance = state.picture.as_ref().map_or(b.height, |p| p.rect.height()) + b.bottom;
         let back = if self.dismissible { self.back } else { 0. };
@@ -419,6 +518,7 @@ impl<'a> Dialog<'a> {
             if close {
                 out.dismiss_requested = true;
                 *open = false;
+                release_focus(ctx, layer);
                 state
                     .motion
                     .update(now, false, b.centered, back, distance, animate);
@@ -426,6 +526,9 @@ impl<'a> Dialog<'a> {
             }
         }
         if state.motion.finished() {
+            if let Some(id) = state.scroll {
+                ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+            }
             out.finished = true;
             return out;
         }
@@ -443,11 +546,25 @@ impl<'a> Dialog<'a> {
     }
 }
 
+fn release_focus(ctx: &Context, layer: LayerId) {
+    if let Some(id) = ctx.memory(|m| m.focused())
+        && ctx.read_response(id).is_some_and(|r| r.layer_id == layer)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
 impl Picture {
     fn paint(&self, ctx: &Context, id: Id, m: Motion, b: Bounds) -> Rect {
         let screen = ctx.screen_rect();
         let layer = LayerId::new(Order::Foreground, id);
         let mut painter = ctx.layer_painter(layer).with_clip_rect(screen);
+        let (capture, panel) = self.content.split_at(self.before_scrim);
+        for entry in capture {
+            painter
+                .with_clip_rect(entry.clip_rect)
+                .add(entry.shape.clone());
+        }
         painter.rect_filled(
             screen,
             0.,
@@ -465,20 +582,35 @@ impl Picture {
             (TSTransform::from_translation(vec2(0., dy)), 1.)
         };
         let visible = trans * self.rect;
-        if self.content.is_empty() || alpha <= 0. || !visible.intersects(screen) {
+        if panel.is_empty() || alpha <= 0. || !visible.intersects(screen) {
             return visible;
         }
-        let filter = crate::menus::popup_filter(ctx);
+        // GlassSurface already clips child meshes to its own outline.
+        let filter = if self.glass.is_some() {
+            None
+        } else {
+            crate::menus::popup_filter(ctx)
+        };
         let start = painter.add(Shape::Noop);
         if filter.is_none() {
             painter.set_opacity(alpha);
         }
-        for entry in self.content.iter() {
-            let clip = visible.intersect(trans * entry.clip_rect).intersect(screen);
+        let clip_bounds = if self.glass.is_some() {
+            screen
+        } else {
+            screen.intersect(visible)
+        };
+        for entry in panel {
+            let clip = clip_bounds.intersect(trans * entry.clip_rect);
             if clip.is_positive() {
                 let mut shape = entry.shape.clone();
                 if trans != TSTransform::IDENTITY {
                     shape.transform(trans);
+                    if let Some(texture) = self.glass.and_then(GlassDialogSurface::active_backdrop)
+                        && screen.is_positive()
+                    {
+                        align_backdrop(&mut shape, texture, screen);
+                    }
                 }
                 painter.with_clip_rect(clip).add(shape);
             }

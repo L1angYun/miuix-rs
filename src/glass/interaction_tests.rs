@@ -9,6 +9,25 @@ use egui::{
 
 const PRIMARY: Contact = (TouchDeviceId(1), TouchId(7));
 
+#[test]
+fn native_touch_without_pointer_echo_owns_one_ordered_gesture() {
+    let mut s = Scene::default();
+    s.frame(vec![]);
+    s.frame(vec![touch(PRIMARY, Start, 40.)]);
+    s.frame(vec![]);
+    s.frame(vec![touch(PRIMARY, Move, 200.)]);
+    s.frame(vec![touch(PRIMARY, End, 200.)]);
+    assert_eq!(s.activations, [2]);
+    s.frame(vec![
+        touch(PRIMARY, Start, 120.),
+        touch(PRIMARY, Cancel, 120.),
+    ]);
+    assert_eq!(s.activations, [2]);
+    s.frame(vec![touch(PRIMARY, Start, 120.), touch(PRIMARY, End, 120.)]);
+    assert_eq!(s.activations, [2, 1]);
+    assert_eq!(s.selected, 1);
+}
+
 fn touch((device_id, id): Contact, phase: TouchPhase, x: f32) -> Event {
     Event::Touch {
         device_id,
@@ -48,6 +67,8 @@ fn primary(phase: TouchPhase, x: f32) -> Vec<Event> {
 #[derive(Default)]
 struct Scene {
     ctx: Context,
+    controlled: bool,
+    translation: f32,
     selected: usize,
     activations: Vec<usize>,
     id: Option<egui::Id>,
@@ -92,8 +113,13 @@ impl Scene {
         let output = self.ctx.run(input, |ctx| {
             passes += 1;
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ctx.set_transform_layer(
+                    ui.layer_id(),
+                    egui::emath::TSTransform::from_translation(vec2(self.translation, 0.)),
+                );
                 let bar = GlassNavigationBar::new(&mut self.selected, &["A", "B", "C"])
                     .horizontal_margin(0.)
+                    .controlled(self.controlled)
                     .on_select(|index| self.activations.push(index));
                 let response = if self.rtl {
                     ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| ui.add(bar))
@@ -126,6 +152,50 @@ impl Scene {
                 }
             });
         });
+    }
+}
+
+#[test]
+fn controlled_selection_waits_for_parent_and_emits_rejected_request_once() {
+    let mut scene = Scene {
+        controlled: true,
+        ..Default::default()
+    };
+    scene.frame(vec![]);
+    scene.frame(mouse(Start, 120.));
+    let rejected = scene.render(mouse(End, 120.), true);
+    assert_eq!(scene.activations, [1]);
+    assert!(!scene.changed);
+    assert_eq!(scene.selected, 0);
+    assert_eq!(rejected.target, at_slot(0, 80.));
+    scene.selected = 1;
+    let accepted = scene.frame(vec![]);
+    assert_eq!(accepted.target, at_slot(1, 80.));
+    assert_eq!(scene.activations, [1]);
+}
+
+#[test]
+fn moving_parent_changes_preview_without_consuming_pointer_motion() {
+    for sign in [-1., 1.] {
+        let mut scene = Scene {
+            selected: 1,
+            ..Default::default()
+        };
+        scene.frame(vec![]);
+        scene.frame(mouse(Start, 128.));
+        scene.translation = sign * 24.;
+        let drag = scene.frame(vec![Event::PointerMoved(pos2(
+            128. + scene.translation,
+            24.,
+        ))]);
+        assert!(drag.gesture.unwrap().following);
+        assert_eq!(
+            drag.target,
+            if sign > 0. { [23., 173.] } else { [83., 233.] }
+        );
+        scene.translation = sign * 60.;
+        scene.frame(mouse(End, 128. + scene.translation));
+        assert_eq!(scene.activations, [if sign > 0. { 2 } else { 0 }]);
     }
 }
 
@@ -393,7 +463,9 @@ fn touch_move_and_its_pointer_echo_drive_the_trail_only_once() {
     let drag = scene.frame(primary(Move, 112.));
     assert_eq!(drag.target, [47., 185.]);
     assert_eq!(drag.specs, [FOLLOW; 2]);
-    assert!(drag.scale.value < 1. && drag.scale.value > 0.9);
+    assert_eq!(drag.scale.value, 1.);
+    let entering = scene.frame(vec![]);
+    assert!(entering.scale.value < 1. && entering.scale.value > 0.9);
     for _ in 0..30 {
         scene.frame(vec![]);
     }
@@ -401,8 +473,12 @@ fn touch_move_and_its_pointer_echo_drive_the_trail_only_once() {
     assert_eq!(held.scale.value, 0.9);
     assert_eq!(held.fill.value, 1.);
     let release = scene.frame(primary(End, 113.));
-    assert!(release.scale.value > held.scale.value && release.scale.value < 1.);
-    assert!(release.fill.value < held.fill.value && release.fill.value > 0.);
+    assert_eq!(release.scale.value, held.scale.value);
+    assert_eq!(release.fill.value, held.fill.value);
+    scene.frame(vec![]);
+    let exiting = scene.frame(vec![]);
+    assert!(exiting.scale.value > held.scale.value && exiting.scale.value < 1.);
+    assert!(exiting.fill.value < held.fill.value && exiting.fill.value > 0.);
     assert_eq!(release.target, at_slot(1, 80.));
     assert_eq!(scene.activations, [1]);
 }

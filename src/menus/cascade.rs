@@ -48,6 +48,7 @@ struct Panel {
     radius: [f32; 4],
     fill: Color32,
     content: Arc<[ClippedShape]>,
+    _textures: crate::icon::RecordedTextures,
 }
 
 impl Panel {
@@ -59,7 +60,7 @@ impl Panel {
         radius: [f32; 4],
         fill: Color32,
     ) -> Self {
-        let content = ui.ctx().graphics_mut(|g| {
+        let content: Arc<[ClippedShape]> = ui.ctx().graphics_mut(|g| {
             let list = g.entry(ui.layer_id());
             let mut commands = Vec::new();
             for i in start.0..list.next_idx().0 {
@@ -80,6 +81,7 @@ impl Panel {
             rect,
             radius,
             fill,
+            _textures: crate::icon::RecordedTextures::capture(ui.ctx(), &content),
             content,
         }
     }

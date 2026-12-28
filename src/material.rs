@@ -239,7 +239,10 @@ impl GlassSurface {
         } else {
             Sense::hover()
         };
-        let mut result = ui.scope_builder(UiBuilder::new().sense(sense), |ui| {
+        let builder = UiBuilder::new()
+            .sense(sense)
+            .ui_stack_info(crate::text::content_scope());
+        let mut result = ui.scope_builder(builder, |ui| {
             Frame::NONE
                 .inner_margin(self.padding)
                 .show(ui, |ui| {

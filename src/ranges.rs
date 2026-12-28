@@ -5,20 +5,18 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    controls::{SliderPoints, paint_slider_track, slider_pointer},
+    controls::{
+        SliderPointer, SliderPoints, SliderResponse, SliderScale as Scale, paint_slider_track,
+        reading_rtl, slider_fraction, slider_pointer, thumb_scale,
+    },
     egui::{
         EventFilter, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo,
         pos2, vec2,
     },
     geometry::fill_squircle,
-    motion::spring,
 };
 
 const HEIGHT: f32 = 28.0;
-const RADIUS: f32 = HEIGHT * 0.5;
-const KNOB_RADIUS: f32 = RADIUS * 0.72;
-const HIT_RADIUS: f32 = KNOB_RADIUS + RADIUS * 0.5;
-const ACTIVE_SCALE: f32 = 1.127;
 const POINT_RADIUS: f32 = 3.855;
 
 /// A horizontal Miuix slider for selecting an inclusive interval.
@@ -53,6 +51,7 @@ pub struct RangeSlider<'a> {
     values: &'a mut [f32; 2],
     scale: Scale,
     width: Option<f32>,
+    thickness: f32,
     show_key_points: bool,
     points: SliderPoints<'a>,
 }
@@ -61,7 +60,8 @@ impl<'a> RangeSlider<'a> {
     /// Creates a continuous slider that fills the available width.
     ///
     /// The first value is the lower endpoint and the second is the upper
-    /// endpoint. Out-of-range or unordered values are normalized for display.
+    /// endpoint. The lower endpoint is clamped first. An upper endpoint
+    /// below it collapses the interval at the lower endpoint for display.
     /// The backing array is written only when an interaction changes a value.
     ///
     /// # Panics
@@ -77,6 +77,7 @@ impl<'a> RangeSlider<'a> {
             values,
             scale: Scale { min, max, steps: 0 },
             width: None,
+            thickness: HEIGHT,
             show_key_points: false,
             points: SliderPoints::default(),
         }
@@ -94,6 +95,14 @@ impl<'a> RangeSlider<'a> {
     /// Sets the total width in logical points, including both rounded caps.
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Track height including the round caps. Defaults to 28 points.
+    pub fn thickness(mut self, points: f32) -> Self {
+        if points.is_finite() && points > 0. {
+            self.thickness = points;
+        }
         self
     }
 
@@ -120,13 +129,6 @@ impl<'a> RangeSlider<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Scale {
-    min: f32,
-    max: f32,
-    steps: u16,
-}
-
 impl Scale {
     fn normalized(self, [a, b]: [f32; 2]) -> [f32; 2] {
         let a = if a.is_nan() {
@@ -139,41 +141,7 @@ impl Scale {
         } else {
             b.clamp(self.min, self.max)
         };
-        [a.min(b), a.max(b)]
-    }
-
-    // Wider intermediates also support ranges spanning both extremes of f32.
-    fn fraction(self, value: f32) -> f64 {
-        (f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))
-    }
-
-    fn value(self, fraction: f64) -> f32 {
-        let mut t = fraction.clamp(0.0, 1.0);
-        if self.steps != 0 {
-            let intervals = f64::from(self.steps) + 1.0;
-            t = (t * intervals).round() / intervals;
-        }
-        (f64::from(self.min) * (1.0 - t) + f64::from(self.max) * t) as f32
-    }
-
-    fn shifted(self, value: f32, delta: i32) -> f32 {
-        let t = self.fraction(value);
-        if self.steps == 0 {
-            return self.value(t + f64::from(delta) / 100.0);
-        }
-
-        let intervals = f64::from(self.steps) + 1.0;
-        let position = t * intervals;
-        // An externally supplied off-grid value moves to the next tick in
-        // the requested direction, without skipping its nearest neighbor.
-        let base = if self.value(t) == value {
-            position.round()
-        } else if delta > 0 {
-            position.floor()
-        } else {
-            position.ceil()
-        };
-        self.value((base + f64::from(delta)) / intervals)
+        [a, b.max(a)]
     }
 }
 
@@ -193,14 +161,14 @@ struct Grab {
 }
 
 impl Grab {
-    fn new(centers: [f32; 2], origin: f32, current: f32, last: usize) -> Self {
+    fn new(centers: [f32; 2], origin: f32, current: f32, last: usize, hit_radius: f32) -> Self {
         let [left, right] = centers;
-        let thumb = if left == right && (origin - left).abs() <= HIT_RADIUS && current != origin {
+        let thumb = if left == right && (origin - left).abs() <= hit_radius && current != origin {
             // A collapsed interval can be reopened in either direction.
             usize::from(current > origin)
         } else if centers
             .iter()
-            .all(|&center| (origin - center).abs() <= HIT_RADIUS)
+            .all(|&center| (origin - center).abs() <= hit_radius)
         {
             last
         } else {
@@ -209,7 +177,7 @@ impl Grab {
         let offset = origin - centers[thumb];
         Self {
             thumb,
-            offset: (offset.abs() <= HIT_RADIUS).then_some(offset),
+            offset: (offset.abs() <= hit_radius).then_some(offset),
             last_x: origin,
         }
     }
@@ -221,8 +189,8 @@ fn pointer_edit(
     thumbs: &[Response; 2],
     centers: [f32; 2],
     logical: impl Fn(f32) -> f32,
-) -> Option<(usize, f32, bool)> {
-    let pointer = thumbs.iter().find_map(|r| slider_pointer(ui, r, false))?;
+    pointer: &SliderPointer,
+) -> Option<(usize, Option<f32>)> {
     let origin = logical(pointer.origin.x);
     let x = if pointer.tap {
         origin
@@ -235,7 +203,7 @@ fn pointer_edit(
         let last = ui
             .data(|d| d.get_temp::<usize>(last_id))
             .unwrap_or_default();
-        Grab::new(centers, origin, x, last)
+        Grab::new(centers, origin, x, last, thumbs[0].rect.height() * 0.61)
     } else {
         ui.data(|data| data.get_temp::<Grab>(grab_id))?
     };
@@ -259,10 +227,8 @@ fn pointer_edit(
         }
     });
     thumbs[grab.thumb].request_focus();
-    if pointer.tap && grab.offset.is_some() {
-        return None;
-    }
-    Some((grab.thumb, target, !pointer.released))
+    let tap_on_thumb = pointer.tap && grab.offset.is_some();
+    Some((grab.thumb, (!tap_on_thumb).then_some(target)))
 }
 
 fn keyboard_edit(ui: &Ui, response: &Response, scale: Scale, value: f32, rtl: bool) -> Option<f32> {
@@ -301,23 +267,33 @@ fn keyboard_edit(ui: &Ui, response: &Response, scale: Scale, value: f32, rtl: bo
 
 impl Widget for RangeSlider<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        self.show(ui).response
+    }
+}
+
+impl RangeSlider<'_> {
+    /// Show both thumbs and report a single edit completion, including a
+    /// drag that crosses the other thumb and transfers control to it.
+    pub fn show(self, ui: &mut Ui) -> SliderResponse {
         let width = self.width.unwrap_or_else(|| ui.available_width());
         let width = if width.is_finite() {
             width
         } else {
             ui.spacing().slider_width
         };
+        let height = self.thickness;
+        let radius = height * 0.5;
         let (rect, layout) =
-            ui.allocate_exact_size(vec2(width.max(HEIGHT), HEIGHT), Sense::hover());
+            ui.allocate_exact_size(vec2(width.max(height), height), Sense::hover());
 
         let scale = self.scale;
         let initial = scale.normalized(*self.values);
         let mut values = initial;
-        let start = rect.left() + RADIUS;
-        let travel = (rect.width() - HEIGHT).max(0.0);
+        let start = rect.left() + radius;
+        let travel = (rect.width() - height).max(0.0);
         let locate = |v| start + scale.fraction(v) as f32 * travel;
         let centers = values.map(locate);
-        let rtl = ui.layout().prefer_right_to_left();
+        let rtl = reading_rtl(ui);
         let mirror = |x| {
             if rtl {
                 rect.right() - (x - rect.left())
@@ -337,22 +313,43 @@ impl Widget for RangeSlider<'_> {
 
         let enabled = ui.is_enabled();
         let mut active = None;
-        let pointer = pointer_edit(ui, layout.id, &thumbs, centers, mirror);
+        let gesture = thumbs
+            .iter()
+            .map(|r| slider_pointer(ui, r, false, || self.points.gesture_key(scale, rtl)))
+            .find(|g| g.pressed || g.edit.is_some() || g.finished)
+            .unwrap_or_default();
+        let pointer = gesture.edit.as_ref();
         if enabled {
-            if let Some((i, x, dragging)) = pointer {
-                active = dragging.then_some(i);
+            let grabbed = gesture.grabbed(ui, layout.id, initial);
+            let grab_centers = if pointer.is_some_and(|p| p.started) {
+                grabbed.map(locate)
+            } else {
+                centers
+            };
+            if let Some(pointer) = pointer
+                && let Some((i, x)) =
+                    pointer_edit(ui, layout.id, &thumbs, grab_centers, mirror, pointer)
+            {
+                active = (!pointer.released).then_some(i);
                 if travel > 0.0 {
-                    let fraction = f64::from((x - start) / travel);
-                    let mut target = scale.value(fraction);
+                    let mut target = match x {
+                        Some(x) => scale.pointer_value((x - start) / travel),
+                        None if scale.steps == 0 => grabbed[i],
+                        None => scale.pointer_value(scale.fraction(grabbed[i]) as f32),
+                    };
                     if scale.steps == 0 {
                         target = self.points.snap(target, scale.min, scale.max);
                     }
                     move_thumb(&mut values, i, target);
+                    if !gesture.dispatch(ui, layout.id, initial, values) {
+                        values = initial;
+                    }
                 }
-            }
-            for (i, response) in thumbs.iter().enumerate() {
-                if let Some(value) = keyboard_edit(ui, response, scale, values[i], rtl) {
-                    move_thumb(&mut values, i, value);
+            } else {
+                for (i, response) in thumbs.iter().enumerate() {
+                    if let Some(value) = keyboard_edit(ui, response, scale, values[i], rtl) {
+                        move_thumb(&mut values, i, value);
+                    }
                 }
             }
         }
@@ -374,17 +371,27 @@ impl Widget for RangeSlider<'_> {
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
-            let physical = values.map(|v| mirror(locate(v)));
+            // The drag owns logical values, while both the fill and circles
+            // use the same independently animated pair of display fractions.
+            let physical = [0, 1].map(|i| {
+                let t = slider_fraction(
+                    ui,
+                    thumbs[i].id.with("range_fraction"),
+                    scale.fraction(values[i]) as f32,
+                    active.is_some(),
+                );
+                mirror(start + travel * t)
+            });
             let left = physical[usize::from(rtl)];
             let right = physical[usize::from(!rtl)];
             let y = rect.center().y;
             let (fill, knob, foreground, background) =
                 paint_slider_track(ui, &layout, rect, enabled, active.is_some());
             let selected = Rect::from_min_max(
-                pos2(left - RADIUS, rect.top()),
-                pos2(right + RADIUS, rect.bottom()),
+                pos2(left - radius, rect.top()),
+                pos2(right + radius, rect.bottom()),
             );
-            fill_squircle(painter, selected, RADIUS, fill);
+            fill_squircle(painter, selected, radius, fill);
 
             if self.show_key_points && travel > 0.0 {
                 self.points.ticks(
@@ -409,10 +416,9 @@ impl Widget for RangeSlider<'_> {
                 let center = pos2(physical[i], y);
                 let hovered = response
                     .hover_pos()
-                    .is_some_and(|p| (p.x - center.x).abs() <= HIT_RADIUS);
+                    .is_some_and(|p| (p.x - center.x).abs() <= radius * 1.22);
                 let expanded = enabled && active.map_or(hovered, |owner| owner == i);
-                let target = if expanded { ACTIVE_SCALE } else { 1.0 };
-                let radius = KNOB_RADIUS * spring(ui, response.id.with("scale"), target);
+                let radius = radius * 0.72 * thumb_scale(ui, response.id.with("scale"), expanded);
 
                 painter.circle_filled(center, radius, knob);
                 if enabled && response.has_focus() {
@@ -422,10 +428,14 @@ impl Widget for RangeSlider<'_> {
         }
 
         let [lower, upper] = thumbs;
-        if top == 1 {
+        let response = if top == 1 {
             upper | lower
         } else {
             lower | upper
+        };
+        SliderResponse {
+            finished: gesture.finished || (pointer.is_none() && response.changed()),
+            response,
         }
     }
 }
@@ -469,17 +479,22 @@ mod tests {
         assert_eq!(values, [8.0, 8.0]);
         move_thumb(&mut values, 1, 0.0);
         assert_eq!(values, [8.0, 8.0]);
-        assert_eq!(SCALE.normalized([12.0, -3.0]), [0.0, 10.0]);
+        assert_eq!(SCALE.normalized([12.0, -3.0]), [10.0, 10.0]);
+        assert_eq!(SCALE.normalized([8.0, 2.0]), [8.0, 8.0]);
         assert_eq!(SCALE.normalized([f32::NAN, f32::NAN]), [0.0, 10.0]);
     }
 
     #[test]
     fn grabbing_preserves_offset_and_resolves_overlap() {
-        let grab = Grab::new([30.0, 90.0], 35.0, 50.0, 0);
+        let hit_radius = HEIGHT * 0.61;
+        let grab = Grab::new([30.0, 90.0], 35.0, 50.0, 0, hit_radius);
         assert_eq!(grab.thumb, 0);
         assert_eq!(grab.offset, Some(5.0));
-        assert_eq!(Grab::new([30.0, 90.0], 65.0, 65.0, 0).offset, None);
-        assert_eq!(Grab::new([60.0; 2], 60.0, 45.0, 1).thumb, 0);
-        assert_eq!(Grab::new([60.0; 2], 60.0, 75.0, 0).thumb, 1);
+        assert_eq!(
+            Grab::new([30.0, 90.0], 65.0, 65.0, 0, hit_radius).offset,
+            None
+        );
+        assert_eq!(Grab::new([60.0; 2], 60.0, 45.0, 1, hit_radius).thumb, 0);
+        assert_eq!(Grab::new([60.0; 2], 60.0, 75.0, 0, hit_radius).thumb, 1);
     }
 }

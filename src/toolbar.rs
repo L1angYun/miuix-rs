@@ -56,6 +56,7 @@ pub struct Surface {
     blur: f32,
     padding: Vec2,
     clickable: bool,
+    indication: bool,
     feedback: PressFeedbackType,
     held: bool,
     enabled: bool,
@@ -77,6 +78,7 @@ impl Surface {
             blur: 0.,
             padding: Vec2::ZERO,
             clickable: false,
+            indication: true,
             feedback: PressFeedbackType::None,
             held: false,
             enabled: true,
@@ -119,6 +121,12 @@ impl Surface {
         self
     }
 
+    /// Control the hover, focus and press tint independently of click handling.
+    pub fn show_indication(mut self, enabled: bool) -> Self {
+        self.indication = enabled;
+        self
+    }
+
     /// Enable press tracking and transform the entire surface, including its
     /// shadow, border and child widgets. Use `clickable(true)` to also show tint.
     pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
@@ -158,14 +166,16 @@ impl Surface {
             Sense::hover()
         };
         // Register before the child controls, so their own clicks take precedence.
-        let mut builder = UiBuilder::new().sense(sense);
+        let mut builder = UiBuilder::new()
+            .sense(sense)
+            .ui_stack_info(crate::text::content_scope());
         if !self.enabled {
             builder = builder.disabled();
         }
         let base = ui.painter().add(Shape::Noop);
         let mut out = ui.scope_builder(builder, |ui| {
             ui.visuals_mut().override_text_color = Some(self.content_color.unwrap_or(p.on_surface));
-            if self.feedback != PressFeedbackType::None {
+            if interactive {
                 // Plain captions belong to the press target. Explicitly
                 // selectable labels and other child controls still win clicks.
                 ui.style_mut().interaction.selectable_labels = false;
@@ -176,6 +186,8 @@ impl Surface {
                 .inner
         });
         let rect = out.response.rect;
+        let path = squircle_points(rect, self.radius);
+        crate::material::clip::surface(ui, base, rect, &path);
         if !rect.is_positive() || !ui.is_rect_visible(rect) {
             return out;
         }
@@ -183,12 +195,12 @@ impl Surface {
         if self.blur > 0. {
             layers.push(shadow(rect, self.radius, self.blur, 26));
         }
-        layers.push(squircle_shape(
-            rect,
-            self.radius,
+        layers.push(Shape::convex_polygon(
+            path,
             self.color.unwrap_or(p.surface),
+            Stroke::NONE,
         ));
-        if self.clickable && out.response.enabled() {
+        if self.clickable && self.indication && out.response.enabled() {
             let hover = out.response.hovered() || out.response.has_focus();
             let active = self.held || out.response.is_pointer_button_down_on();
             let alpha = motion::spring(

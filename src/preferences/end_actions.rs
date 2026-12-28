@@ -83,22 +83,14 @@ fn group<R>(
         } else {
             Align::Min
         };
-        let mut text = Text::new(value)
-            .style(TextStyles::default().body2)
+        let text = Text::new(value)
+            .style(TextStyles::of(ui).body2)
             .color(tint)
             .text_align(align)
             .overflow(TextOverflow::Ellipsis);
-        if !platform && !dropdown {
-            text = text.max_lines(1);
-        }
-        // A desktop end slot starts with one title line of available height.
-        // All selected values participate in the actual row measurement.
-        let height = if platform {
-            f32::INFINITY
-        } else {
-            ui.available_height()
-        };
-        let layout = text.layout(ui, vec2(width, height));
+        // The slot's initial height only positions the content. Measure all
+        // wrapped lines before BasicComponent resolves the actual row height.
+        let layout = text.layout(ui, vec2(width, f32::INFINITY));
         let size = vec2(dp(layout.size.x).min(width), dp(layout.size.y));
         let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
         if layout.has_visual_overflow() {
@@ -114,6 +106,9 @@ fn group<R>(
             let slack = ((row.height() - slot.height()) * density).round();
             let top = row.top() + (0.5 * slack).round() / density;
             slot = slot.translate(vec2(0., top - slot.top()));
+        } else if ui.layout().vertical_align() == Align::Center {
+            // A tall value can grow the row after the icon was allocated.
+            slot = slot.translate(vec2(0., row.center().y - slot.center().y));
         }
         slot
     };

@@ -99,20 +99,101 @@ impl EdgeStroke {
         }
     }
 
-    fn at(self, normal: Vec2, d: f32) -> [f32; 3] {
+    fn at(self, profile: &StrokeProfile, coord: Vec2, normal: Vec2, d: f32) -> [f32; 3] {
         let band = smooth(d + self.width).powi(2);
-        let depth = smooth(1.0 + d / self.bevel);
-        let xy = (self.bevel + d).max(0.0);
-        let z = -(self.bevel.powi(2) - depth.powi(2)).max(0.0).sqrt();
-        let len = xy.hypot(z).max(1e-6);
-        let n = normal * (xy / len);
-        let a = self.primary.strength(n, z / len, self.peak, -1.0);
-        let b = self.secondary.strength(n, z / len, self.peak, 1.0);
+        let (n, z) = profile.rim_normal(coord, normal, d, self.bevel);
+        let a = self.primary.strength(n, z, self.peak, -1.0);
+        let b = self.secondary.strength(n, z, self.peak, 1.0);
         std::array::from_fn(|i| {
             self.color[i] as f32 * band
                 + self.primary.color[i] as f32 * a
                 + self.secondary.color[i] as f32 * b
         })
+    }
+}
+
+/// Local pixel coordinates for EdgeStrokeShader.kt. Only the normal folds
+/// about a pixel boundary. The silhouette and its corner references use the
+/// actual half size, including a possible half pixel on either axis.
+struct StrokeProfile {
+    half: Vec2,
+    fold: Vec2,
+    radii: [f32; 4],
+    smoothing: bool,
+}
+
+impl StrokeProfile {
+    fn corner(delta: Vec2) -> usize {
+        usize::from(delta.x >= 0.0) + 2 * usize::from(delta.y >= 0.0)
+    }
+
+    fn new(points: &[Pos2], rect: Rect, density: f32) -> Self {
+        let half = rect.size() * (0.5 * density);
+        // Undo roundoff from converting pixel-aligned layout to points and
+        // back before flooring. Keep fractional extents for animated shapes.
+        let tolerance = (rect.min.to_vec2().abs().max(rect.max.to_vec2().abs())
+            * (density * 2.0 * f32::EPSILON))
+            .min(Vec2::splat(0.001));
+        let fold = (half + tolerance).floor();
+
+        // GlassShape's contour always samples the circular diagonal, even
+        // for extended corners. The minimum of max(inset.x, inset.y) is
+        // exactly that anchor. Reading the four physical quadrants here
+        // also accounts for radius clamping and right-to-left mirroring.
+        let mut radii = [half.min_elem(); 4];
+        let mut spans = [0.0_f32; 4];
+        let diagonal = 1.0 - std::f32::consts::FRAC_1_SQRT_2;
+        for &pt in points {
+            let delta = (pt - rect.min) * density - half;
+            let corner = Self::corner(delta);
+            let inset = (pt - rect.min).min(rect.max - pt) * density;
+            let span = inset.max_elem();
+            radii[corner] = radii[corner].min(span / diagonal);
+            // A tangent on the centre line may belong to either neighbour.
+            if delta.x.abs() > tolerance.x && delta.y.abs() > tolerance.y {
+                spans[corner] = spans[corner].max(span);
+            }
+        }
+        let smoothing = (0..4).any(|i| spans[i] > radii[i] + tolerance.max_elem() / diagonal);
+        Self {
+            half,
+            fold,
+            radii,
+            smoothing,
+        }
+    }
+
+    fn rim_normal(&self, coord: Vec2, normal: Vec2, d: f32, inner: f32) -> (Vec2, f32) {
+        let radius = self.radii[Self::corner(coord - self.half)];
+        let bevel = radius.max(inner);
+        let offset = coord - self.fold;
+        let folded = offset.abs();
+        let mut reference = (self.half - Vec2::splat(bevel)).min(folded);
+        let to_point = folded - reference;
+        let length = to_point.length();
+        let direction = if length > 0.0001 {
+            to_point / length
+        } else {
+            vec2(0.0, 1.0)
+        };
+        reference += direction * (bevel - inner);
+        let xy = folded - reference;
+        if xy.min_elem() < 0.0 {
+            return (Vec2::ZERO, -1.0);
+        }
+        // Depth, band and coverage all use the original contour distance.
+        let depth = smooth(1.0 + d / inner);
+        let z = -(inner * inner - depth * depth).max(0.0).sqrt();
+        let length = (xy.length_sq() + z * z).sqrt().max(1e-6);
+        // AGSL's sign(0) is zero, including a sample on a fold axis.
+        let signed = |v: f32, axis: f32| if axis == 0.0 { 0.0 } else { v.copysign(axis) };
+        let mut n = vec2(signed(xy.x, offset.x), signed(xy.y, offset.y)) / length;
+        if self.smoothing && normal != Vec2::ZERO {
+            // alignRimNormal uses the silhouette gradient. The contour
+            // supplies its unit direction already.
+            n = normal * n.length();
+        }
+        (n, z / length)
     }
 }
 
@@ -194,14 +275,15 @@ pub(crate) fn lighting(
     let stroke = stroke.filter(|s| s.width > 0.0).map(|mut s| {
         s.width = (s.width * density + 0.5).min(limit).max(0.75);
         s.bevel = (s.bevel * density + 0.5).max(0.5).min(limit.max(0.5));
-        s
+        (s, StrokeProfile::new(points, rect, density))
     });
     let edge = rim.map_or(0.0, |(r, _)| {
         ((r.width * density / 3.0).min(limit) * 0.33).max(1.0)
     });
     let surface = rim.map(|(_, c)| c.to_opaque().to_array().map(|v| v as f32 / 255.0));
     let extent = stroke
-        .map_or(0.0, |s| s.width.max(s.bevel))
+        .as_ref()
+        .map_or(0.0, |(s, _)| s.width.max(s.bevel))
         .max(edge * 0.85)
         .min(limit);
     let mut mesh = Mesh::default();
@@ -222,19 +304,154 @@ pub(crate) fn lighting(
                 -extent * (j - 1) as f32 / steps as f32
             };
             let coverage = (0.5 - d).clamp(0.0, 1.0) * alpha;
-            let a = stroke.map_or([0.0; 3], |s| s.at(normal, d));
+            // Avoid inward folds at corners smaller than the bevel.
+            let inset = (d / density).max(-rect.size().min_elem() * 0.5);
+            let bounds = rect.expand(inset);
+            let pos = (pt + normal * inset).max(bounds.min).min(bounds.max);
+            let a = stroke.as_ref().map_or([0.0; 3], |(s, profile)| {
+                s.at(profile, (pos - rect.min) * density, normal, d)
+            });
             let b = match (rim, surface) {
                 (Some((r, _)), Some([x, y, z, _])) => r.at(normal, -d / edge, [x, y, z]),
                 _ => [0.0; 3],
             };
             let [r, g, b] = std::array::from_fn(|k| ((a[k] + b[k]) * coverage).round() as u8);
-            // Avoid inward folds at corners smaller than the bevel.
-            let inset = (d / density).max(-rect.size().min_elem() * 0.5);
-            let bounds = rect.expand(inset);
-            let pos = (pt + normal * inset).max(bounds.min).min(bounds.max);
             mesh.colored_vertex(pos, Color32::from_rgb_additive(r, g, b));
         }
     }
     connect_rings(&mut mesh, stride, false);
     mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GlassShape;
+    use egui::pos2;
+
+    fn check_normal((n, z): (Vec2, f32), xy: Vec2) {
+        // All samples below have inner = 4, sdf = -2, hence depth = 0.5.
+        let height = -(16.0_f32 - 0.25).sqrt();
+        let len = xy.length().hypot(height);
+        assert!(
+            (n - xy / len).length() < 1e-5,
+            "{n:?}, expected {:?}",
+            xy / len
+        );
+        assert!((z - height / len).abs() < 1e-5);
+    }
+
+    #[test]
+    fn each_odd_dimension_biases_only_the_corresponding_pair_of_edges() {
+        for w in [80.0, 81.0] {
+            for h in [40.0, 41.0] {
+                let size = vec2(w, h);
+                let rect = Rect::from_min_size(pos2(33.25, -6.75), size);
+                let points = GlassShape::new(10.0).contour(rect, false);
+                let profile = StrokeProfile::new(&points, rect, 1.0);
+                let half = size * 0.5;
+                assert_eq!(profile.half, half);
+                assert_eq!(profile.fold, vec2(40.0, 20.0));
+                for axis in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+                    let coord = half + axis * (half - Vec2::splat(2.0));
+                    let bias = axis.dot(half - half.floor());
+                    check_normal(
+                        profile.rim_normal(coord, axis, -2.0, 4.0),
+                        axis * (2.0 + bias),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_keeps_the_stroke_band_and_contour_when_the_highlight_shifts() {
+        // A symmetric blue light isolates the normal from the red stroke.
+        let mut stroke = EdgeStroke::middle(true);
+        stroke.bevel = 3.5;
+        stroke.peak = EdgePeak::Dual;
+        stroke.color = Color32::RED;
+        stroke.primary = EdgeLightSource::new(0.5, 0.2, 0.0, 1.0);
+        stroke.primary.color = Color32::BLUE;
+        stroke.secondary.intensity = 0.0;
+        for height in [40.0, 41.0] {
+            let rect = Rect::from_min_size(pos2(2.5, 4.25), vec2(81.0, height));
+            let points = GlassShape::CAPSULE.contour(rect, false);
+            let mesh = lighting(&points, rect, 1.0, 1.0, Some(stroke), None);
+            let stride = mesh.vertices.len() / points.len();
+            let sample = |y| {
+                let i = points.iter().position(|p| p.y == y).unwrap();
+                assert_eq!(mesh.vertices[i * stride + 1].pos, points[i]);
+                // First inward sample at a half pixel from the silhouette.
+                mesh.vertices[i * stride + 2].color
+            };
+            let top = sample(rect.top());
+            let bottom = sample(rect.bottom());
+            assert!(top.r() > 0 && top.r() == bottom.r());
+            if height == 40.0 {
+                assert_eq!(top.b(), bottom.b());
+            } else {
+                assert!(top.b() < bottom.b());
+            }
+        }
+    }
+
+    #[test]
+    fn corner_normal_folds_both_axes_before_aligning_to_the_smooth_contour() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(81.0, 41.0));
+        for extension in [1.0, 1.1] {
+            let path = GlassShape::new(10.0)
+                .extension(extension)
+                .contour(rect, false);
+            let profile = StrokeProfile::new(&path, rect, 1.0);
+            assert_eq!(profile.smoothing, extension > 1.0);
+            for x in [-1.0, 1.0] {
+                for y in [-1.0, 1.0] {
+                    let axis = vec2(0.6 * x, 0.8 * y);
+                    let centre = vec2(40.5 + x * 30.5, 20.5 + y * 10.5);
+                    let coord = centre + axis * 8.0;
+                    // The reference circle is six pixels from the corner
+                    // centre. The fold shifts the sampled point on both axes.
+                    let radial = axis * 8.0 + Vec2::splat(0.5);
+                    let direction = if extension > 1.0 {
+                        axis
+                    } else {
+                        radial.normalized()
+                    };
+                    check_normal(
+                        profile.rim_normal(coord, axis, -2.0, 4.0),
+                        direction * (radial.length() - 6.0),
+                    );
+                    assert_eq!(
+                        profile.rim_normal(centre + axis * 4.0, axis, -6.0, 4.0),
+                        (Vec2::ZERO, -1.0),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profile_uses_physical_corner_radii_and_tolerates_layout_roundoff() {
+        let density = 1.75;
+        let rect = Rect::from_min_size(pos2(149.5, 821.25), vec2(180.0, 90.0) / density);
+        let shape = GlassShape::corners(0.0, 6.0, 14.0, 10.0);
+        for rtl in [false, true] {
+            let points = shape.contour(rect, rtl);
+            let profile = StrokeProfile::new(&points, rect, density);
+            assert_eq!(profile.fold, vec2(90.0, 45.0));
+            let expected = if rtl {
+                [6.0, 0.0, 14.0, 10.0]
+            } else {
+                [0.0, 6.0, 10.0, 14.0]
+            };
+            for (actual, radius) in profile.radii.into_iter().zip(expected) {
+                assert!((actual - radius * density).abs() < 0.001);
+            }
+        }
+        let points = GlassShape::CAPSULE.contour(rect, false);
+        let profile = StrokeProfile::new(&points, rect, density);
+        assert!(profile.smoothing);
+        assert!(profile.radii.iter().all(|r| (r - 45.0).abs() < 0.001));
+    }
 }

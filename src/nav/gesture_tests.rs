@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
 struct Host {
     ctx: Context,
@@ -22,7 +22,11 @@ impl Host {
     }
 
     fn frame(&mut self, time: f64, events: Vec<Event>) {
-        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 600.0));
+        self.frame_with_width(time, 400., events);
+    }
+
+    fn frame_with_width(&mut self, time: f64, width: f32, events: Vec<Event>) {
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(width, 600.0));
         let _ = self.ctx.run(
             RawInput {
                 time: Some(time),
@@ -36,12 +40,293 @@ impl Host {
 }
 
 fn button(x: f32, pressed: bool) -> Event {
+    button_at(pos2(x, 200.0), pressed)
+}
+
+fn button_at(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
-        pos: pos2(x, 200.0),
+        pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
     }
+}
+
+fn key_down(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn discrete_back_during_swipe_pops_once_and_ignores_the_later_lift() {
+    for key in [Key::Escape, Key::BrowserBack] {
+        let mut h = Host::new();
+        h.nav.push(3);
+        h.frame(0., vec![button(10., true)]);
+        h.frame(0.2, vec![Event::PointerMoved(pos2(58., 200.))]);
+        assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+        h.frame(0.25, vec![key_down(key)]);
+        assert_eq!(h.display.driver().phase(), NavPhase::Commit);
+        assert_eq!(h.nav.back_stack, [1, 2]);
+        h.frame(0.26, vec![button(320., false)]);
+        assert_eq!(h.nav.back_stack, [1, 2]);
+        h.frame(1., vec![]);
+        assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+        assert!(!h.display.blocks_input());
+    }
+}
+
+#[test]
+fn delegating_discrete_back_keeps_the_outer_swipe_available() {
+    let mut h = Host::new();
+    h.display.system_back_enabled = false;
+    h.frame(0., vec![key_down(Key::Escape)]);
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert!(h.ctx.input(|i| i.key_pressed(Key::Escape)));
+    h.frame(0.1, vec![button(10., true)]);
+    h.frame(0.3, vec![Event::PointerMoved(pos2(318., 200.))]);
+    h.frame(0.5, vec![button(318., false)]);
+    assert_eq!(h.nav.back_stack, [1]);
+}
+
+#[test]
+fn resize_preserves_the_active_swipe_extent_and_resamples_it_on_next_down() {
+    let mut h = Host::new();
+    h.frame(0., vec![button(10., true)]);
+    h.frame_with_width(0.1, 800., vec![Event::PointerMoved(pos2(118., 200.))]);
+    assert_eq!(h.display.driver().progress(), 0.25);
+    h.frame_with_width(0.3, 800., vec![button(118., false)]);
+    h.frame_with_width(1., 800., vec![button(10., true)]);
+    h.frame_with_width(1.2, 800., vec![Event::PointerMoved(pos2(118., 200.))]);
+    assert_eq!(h.display.driver().progress(), 0.125);
+    h.frame_with_width(1.4, 800., vec![button(118., false)]);
+    assert_eq!(h.nav.back_stack, [1, 2]);
+}
+
+#[test]
+fn physical_swipe_tracks_the_requested_axis_and_freezes_the_edge_on_release() {
+    use NavSwipeDirection::*;
+    for (direction, start, end, edge) in [
+        (
+            LeftToRight,
+            pos2(20., 200.),
+            pos2(278., 250.),
+            CrossActivityEdge::Left,
+        ),
+        (
+            RightToLeft,
+            pos2(380., 200.),
+            pos2(122., 180.),
+            CrossActivityEdge::Right,
+        ),
+        (
+            TopToBottom,
+            pos2(200., 20.),
+            pos2(215., 403.),
+            CrossActivityEdge::None,
+        ),
+        (
+            BottomToTop,
+            pos2(200., 580.),
+            pos2(190., 197.),
+            CrossActivityEdge::None,
+        ),
+    ] {
+        let mut h = Host::new();
+        h.display.cross_activity = true;
+        h.display.swipe_direction = direction;
+        h.frame(0., vec![button_at(start, true)]);
+        h.frame(0.2, vec![Event::PointerMoved(end)]);
+        let sample = h.display.cross_activity_sample(&h.ctx, h.ctx.screen_rect());
+        assert_eq!(sample.phase, NavPhase::Gesture);
+        assert_eq!(
+            sample.gesture,
+            Some(CrossActivityGesture {
+                progress: 0.625,
+                edge,
+                touch_delta_y: end.y - start.y
+            })
+        );
+        // The UP coordinate is velocity evidence only, not another drag.
+        h.frame(0.4, vec![button_at(start, false)]);
+        h.display.swipe_direction = LeftToRight;
+        h.frame(0.45, vec![]);
+        let released = h.display.cross_activity_sample(&h.ctx, h.ctx.screen_rect());
+        assert_eq!(released.phase, NavPhase::Commit);
+        assert_eq!(released.gesture, sample.gesture);
+        assert_eq!(h.nav.back_stack, [1]);
+    }
+}
+
+#[test]
+fn changing_the_swipe_direction_cancels_the_old_pointer_sequence() {
+    let mut h = Host::new();
+    h.frame(0., vec![button(10., true)]);
+    h.frame(0.2, vec![Event::PointerMoved(pos2(330., 200.))]);
+    h.display.swipe_direction = NavSwipeDirection::RightToLeft;
+    h.frame(0.3, vec![button(330., false)]);
+    assert_cancel_stays_paused(h);
+}
+
+#[test]
+fn predictive_callbacks_publish_lifecycle_changes_before_the_next_frame() {
+    use NavEntryLifecycle::*;
+    let mut h = Host::new();
+    h.frame(0., vec![]);
+    let top = h.display.current_id().unwrap();
+    assert_eq!(h.display.lifecycle(top), Some(Resumed));
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    assert_eq!(h.display.lifecycle(top), Some(Started));
+    h.display.predict_back(&h.ctx, 0.8);
+    let lower = h.display.layers().next().unwrap().id;
+    assert_eq!(h.display.lifecycle(lower), Some(Started));
+    assert!(h.display.end_predictive_back(&h.ctx, &mut h.nav, true, 0.));
+    assert_eq!(h.display.lifecycle(top), Some(Created));
+    assert_eq!(h.display.lifecycle(lower), Some(Resumed));
+    h.frame(1., vec![]);
+    assert_eq!(h.display.lifecycle(top), None);
+}
+
+#[test]
+fn cancelled_platform_gesture_does_not_fling_the_top_offscreen() {
+    let mut h = Host::new();
+    h.frame(0., vec![]);
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    h.display.predict_back(&h.ctx, 0.95);
+    let released = h.display.driver().depth();
+    assert!(
+        !h.display
+            .end_predictive_back(&h.ctx, &mut h.nav, false, 12.)
+    );
+    h.frame(0.016, vec![]);
+    assert!(h.display.driver().depth() > released);
+    assert_eq!(h.display.layers().count(), 2);
+    assert_cancel_stays_paused(h);
+}
+
+#[test]
+fn stale_platform_callbacks_cannot_move_cancel_or_commit_the_new_stream() {
+    let mut h = Host::new();
+    h.frame(0., vec![]);
+    let first = h
+        .display
+        .begin_predictive_back_session(&h.ctx, &h.nav)
+        .unwrap();
+    assert!(!first.finish(&mut h.display, &h.ctx, &mut h.nav, false, 0.));
+    let second = h
+        .display
+        .begin_predictive_back_session(&h.ctx, &h.nav)
+        .unwrap();
+    let gesture = CrossActivityGesture {
+        progress: 0.25,
+        edge: CrossActivityEdge::Right,
+        touch_delta_y: 24.,
+    };
+    assert!(second.progress(&mut h.display, &h.ctx, gesture));
+    assert!(!first.progress(&mut h.display, &h.ctx, CrossActivityGesture::default()));
+    assert!(!first.finish(&mut h.display, &h.ctx, &mut h.nav, false, 0.));
+    assert!(!first.finish(&mut h.display, &h.ctx, &mut h.nav, true, 2.));
+    assert_eq!(h.nav.current(), Some(&2));
+    assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+    assert_eq!(h.display.driver().progress(), 0.25);
+    assert!(second.finish(&mut h.display, &h.ctx, &mut h.nav, true, 0.));
+    assert!(!second.finish(&mut h.display, &h.ctx, &mut h.nav, true, 0.));
+    let released = h.display.cross_activity_sample(&h.ctx, h.ctx.screen_rect());
+    assert_eq!(released.phase, NavPhase::Commit);
+    assert_eq!(released.gesture, Some(gesture));
+}
+
+#[test]
+fn predictive_stream_interrupting_a_push_keeps_raw_progress_separate_from_the_anchor() {
+    let mut h = Host::new();
+    h.nav.pop();
+    h.frame(0., vec![]);
+    h.nav.push(2);
+    h.frame(0.1, vec![]);
+    h.frame(0.2, vec![]);
+    let before = h.display.driver().depth();
+    assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+    h.display.predict_back(&h.ctx, 0.125);
+    assert!((h.display.driver().depth() - (before - 0.125)).abs() < 1e-6);
+    assert!(h.display.end_predictive_back(&h.ctx, &mut h.nav, true, 0.));
+    let sample = h.display.cross_activity_sample(&h.ctx, h.ctx.screen_rect());
+    assert_eq!(sample.gesture.unwrap().progress, 0.125);
+}
+
+#[test]
+fn a_same_depth_replacement_does_not_inherit_a_cancelled_or_committed_gesture() {
+    for commit in [false, true] {
+        let mut h = Host::new();
+        h.nav.push(3);
+        h.frame(0., vec![]);
+        assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+        h.display.predict_back(&h.ctx, 0.8);
+        assert_eq!(
+            h.display
+                .end_predictive_back(&h.ctx, &mut h.nav, commit, 0.),
+            commit
+        );
+        let replaced = h.display.current_id().unwrap();
+        h.nav.replace(4);
+        h.frame(0.02, vec![]);
+        assert_eq!(h.display.driver().phase(), NavPhase::Programmatic);
+        assert!(!h.display.contains(replaced));
+        assert!(
+            h.display
+                .cross_activity_sample(&h.ctx, h.ctx.screen_rect())
+                .gesture
+                .is_none()
+        );
+        h.frame(1., vec![]);
+        assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+        assert_eq!(h.display.driver().depth(), if commit { 1. } else { 2. });
+        assert!(h.display.layers().last().unwrap().resumed);
+    }
+}
+
+#[test]
+fn an_exposed_strip_under_an_incoming_page_blocks_unrelated_sibling_clicks() {
+    let mut h = Host::new();
+    h.nav.pop();
+    let mut sibling_clicks = 0;
+    for (time, push, events) in [
+        (0., false, vec![]),
+        (0.1, true, vec![]),
+        (0.15, false, vec![]),
+        (0.16, false, vec![button(30., true), button(30., false)]),
+    ] {
+        if push {
+            h.nav.push(2);
+        }
+        let _ = h.ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        if ui
+                            .interact(ui.max_rect(), ui.id().with("sibling"), egui::Sense::click())
+                            .clicked()
+                        {
+                            sibling_clicks += 1;
+                        }
+                        h.display
+                            .show(ui, &mut h.nav, egui::Color32::WHITE, |_, _, _| {});
+                    });
+            },
+        );
+    }
+    assert_eq!(sibling_clicks, 0);
 }
 
 fn assert_cancel_stays_paused(mut h: Host) {

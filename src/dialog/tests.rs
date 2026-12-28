@@ -415,3 +415,290 @@ fn short_window_preserves_wrapped_headers_and_scrolls_the_panel() {
     near(rect.bottom(), 138.);
     assert!(rect.top() >= 0. && rect.height() <= 138.);
 }
+
+#[test]
+fn glass_springs_share_centered_scale_and_stop_at_the_back_adjusted_edge() {
+    let mut state = Motion::new(true);
+    state.update(0., true, true, 0., 300., true);
+    near(state.scale(120.), 0.8);
+    near(state.scale(600.), 0.9);
+    state.update(0.05, true, true, 0., 300., true);
+    near(state.dim, 0.5);
+    assert!(state.position > 0. && state.position < 1.);
+    state.update(1., true, true, 1., 300., true);
+    assert!(!state.moving());
+    near(state.scale(600.), 0.8);
+    state.update(1., false, true, 0., 300., true);
+    state.update(1.11, false, false, 0., 300., true);
+    near(state.dim, 0.);
+    assert!(state.moving());
+    state.update(1.21, false, false, 0., 300., true);
+    assert!(state.finished() && !state.moving());
+
+    let mut sheet = Motion::new(true);
+    sheet.update(0., true, false, 0., 300., false);
+    let mut held = sheet;
+    held.update(0.5, true, false, 0.8, 300., true);
+    for motion in [&mut held, &mut sheet] {
+        motion.update(1., false, false, 0., 300., true);
+        motion.update(1.02, false, false, 0., 300., true);
+    }
+    near(sheet.dim, 0.8);
+    assert!(held.dim < sheet.dim && held.dim > 0.);
+    held.update(1.08, false, false, 0., 300., true);
+    sheet.update(1.08, false, false, 0., 300., true);
+    assert!(held.finished() && sheet.moving());
+    sheet.update(2., true, false, 0.6, 300., true);
+    sheet.update(3., true, false, 0., 300., true);
+    near(sheet.back, 0.6);
+    sheet.update(3.15, true, false, 0., 300., true);
+    near(sheet.back, 0.);
+    near(sheet.back_dim, 0.6);
+    sheet.update(3.3, true, false, 0., 300., true);
+    near(sheet.back_dim, 0.);
+}
+
+#[test]
+fn long_content_scrolls_inside_the_panel_and_reopening_resets_the_viewport() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let screen = Rect::from_min_size(pos2(10., 20.), vec2(240., 180.));
+        let frame = |time, events, mut open| {
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let content = |ui: &mut Ui| {
+                        let first = ui.cursor().min;
+                        ui.allocate_space(vec2(320., 450.));
+                        first
+                    };
+                    let title = "A title that wraps on narrow screens";
+                    result = Some(if glass {
+                        Dialog::glass(title)
+                            .summary("Summary")
+                            .show(ctx, &mut open, content)
+                    } else {
+                        Dialog::new(title)
+                            .summary("Summary")
+                            .show_open(ctx, &mut open, content)
+                    });
+                },
+            );
+            result.unwrap()
+        };
+        frame(0., vec![], true);
+        let rest = frame(0.1, vec![], true);
+        let bounds = rest.rect.unwrap();
+        near(bounds.top(), screen.top());
+        near(bounds.bottom(), screen.bottom() - 12.);
+        near(bounds.width(), 216.);
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -32.),
+            modifiers: Modifiers::NONE,
+        };
+        frame(0.2, vec![Event::PointerMoved(bounds.center()), wheel], true);
+        let scrolled = frame(0.3, vec![], true);
+        assert_eq!(scrolled.rect, rest.rect);
+        assert!(scrolled.inner.unwrap().y < rest.inner.unwrap().y);
+        assert!(frame(0.4, vec![], false).finished);
+        let reopened = frame(0.5, vec![], true);
+        assert_eq!(reopened.inner, rest.inner);
+    }
+}
+
+#[test]
+fn back_releases_only_the_focused_child_and_returns_focus_to_the_opener() {
+    for animate in [false, true] {
+        let ctx = Context::default();
+        if !animate {
+            ctx.style_mut(|s| s.animation_time = 0.);
+        }
+        let frame = |time, events, mut child: bool, allow| {
+            let mut parent = true;
+            let mut outcome = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let outer = Dialog::new("Outer").allow_dismiss(!child).show_open(
+                        ctx,
+                        &mut parent,
+                        |ui| {
+                            let trigger = ui.button("Open");
+                            if time == 1. {
+                                trigger.request_focus();
+                            }
+                            trigger.id
+                        },
+                    );
+                    let inner =
+                        Dialog::glass("Inner")
+                            .allow_dismiss(allow)
+                            .show(ctx, &mut child, |ui| {
+                                let close = ui.button("Close");
+                                if time == 2. {
+                                    close.request_focus();
+                                }
+                                close.id
+                            });
+                    assert!(parent);
+                    outcome = Some((outer.inner.unwrap(), inner.inner, inner.dismiss_requested));
+                },
+            );
+            outcome.unwrap()
+        };
+        frame(0., vec![], false, false);
+        let (opener, _, _) = frame(1., vec![], true, false);
+        let (_, focused, _) = frame(2., vec![], true, false);
+        assert!(focused.is_some());
+        assert_eq!(ctx.memory(|m| m.focused()), focused);
+        assert!(!frame(2.1, key(Key::BrowserBack), true, false).2);
+        assert!(frame(2.2, key(Key::BrowserBack), true, true).2);
+        assert_ne!(ctx.memory(|m| m.focused()), focused);
+        let (_, body, requested) = frame(2.25, vec![], false, true);
+        assert!(body.is_none() && !requested);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(opener));
+        assert_eq!(
+            ctx.memory(|m| m.top_modal_layer()),
+            Some(LayerId::new(Order::Foreground, Dialog::new("Outer").id))
+        );
+    }
+}
+
+#[test]
+fn themed_glass_and_solid_panels_share_insets_and_text_measurement() {
+    use crate::typography::TextStyle;
+    let render = |glass| {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        TextStyles {
+            title4: TextStyle::new(26.),
+            body1: TextStyle::new(21.),
+            button: TextStyle::new(19.),
+            ..TextStyles::default()
+        }
+        .apply(&ctx);
+        let mut colors = Colors::fixed(false);
+        colors.on_surface_secondary = Color32::GREEN;
+        colors.apply(&ctx);
+        let mut open = true;
+        let mut rect = Rect::NOTHING;
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let content = |ui: &mut Ui| {
+                        ui.add(crate::GlassDialogButton::new("Action"));
+                    };
+                    let result = if glass {
+                        Dialog::glass("Heading")
+                            .summary("Details")
+                            .window_insets(24., 60.)
+                            .horizontal_insets(30., 10.)
+                            .show(ctx, &mut open, content)
+                    } else {
+                        Dialog::new("Heading")
+                            .summary("Details")
+                            .window_insets(24., 60.)
+                            .horizontal_insets(30., 10.)
+                            .show_open(ctx, &mut open, content)
+                    };
+                    rect = result.rect.unwrap();
+                },
+            );
+            labels = out
+                .shapes
+                .into_iter()
+                .filter_map(|entry| {
+                    let Shape::Text(t) = entry.shape else {
+                        return None;
+                    };
+                    let format = &t.galley.job.sections[0].format;
+                    Some((format.font_id.size, format.color, t.pos))
+                })
+                .collect::<Vec<_>>();
+        }
+        (rect, labels)
+    };
+    let (rect, labels) = render(true);
+    assert!(rect.center().distance(pos2(490., 296.)) <= 0.5);
+    assert_eq!(
+        labels.iter().map(|l| l.0).collect::<Vec<_>>(),
+        [26., 21., 19.]
+    );
+    assert_eq!(labels[1].1, Color32::GREEN);
+    assert_eq!((rect, labels), render(false));
+}
+
+#[test]
+fn glass_capture_precedes_the_scrim_and_stays_in_screen_space_through_exit() {
+    fn capture(ui: &Ui) {
+        ui.painter()
+            .rect_filled(ui.ctx().screen_rect(), 0., Color32::GREEN);
+    }
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(pos2(16., 32.), DESKTOP);
+    let frame = |time, mut open, texture| {
+        let mut live = false;
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut host = Dialog::glass("Test").before_scrim(capture);
+                if texture {
+                    host = host.backdrop_texture(egui::TextureId::User(123));
+                }
+                host.show(ctx, &mut open, |ui| {
+                    live = true;
+                    ui.add_space(48.);
+                });
+            },
+        );
+        let layers = out
+            .shapes
+            .into_iter()
+            .filter_map(|entry| {
+                let Shape::Rect(r) = entry.shape else {
+                    return None;
+                };
+                (r.fill.a() > 0 && r.rect == screen).then_some(r.fill)
+            })
+            .collect::<Vec<_>>();
+        (live, layers)
+    };
+    frame(0., true, false);
+    let (_, fallback) = frame(1., true, false);
+    assert_eq!(fallback, [crate::GlassDialogDefaults::SCRIM_COLOR]);
+    let (live, glass) = frame(1.1, true, true);
+    assert!(live);
+    assert_eq!(
+        glass,
+        [Color32::GREEN, crate::GlassDialogDefaults::SCRIM_COLOR]
+    );
+    frame(1.2, false, true);
+    let (live, exiting) = frame(1.25, false, true);
+    assert!(!live);
+    assert_eq!(exiting[0], Color32::GREEN);
+    assert_eq!(exiting.len(), 2);
+    assert!(exiting[1].a() < glass[1].a());
+    assert_eq!(frame(1.5, false, true), (false, vec![]));
+}

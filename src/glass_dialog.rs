@@ -22,16 +22,14 @@
 //! ```
 
 use crate::{
-    Dialog, GlassSurface, Palette,
-    easing::{DecelerateEasing, folme_spring},
+    Colors, Dialog, GlassSurface, Palette,
     geometry::{fill_squircle, squircle_points},
     motion::spring,
     typography::TextStyles,
 };
 use egui::{
-    Align2, Color32, Context, CursorIcon, Frame, Id, InnerResponse, Margin, Modal, Rect, Response,
-    ScrollArea, Sense, Shape, Stroke, TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType,
-    emath::TSTransform, text::TextWrapping, vec2,
+    Color32, Context, CursorIcon, Id, InnerResponse, Rect, Response, Sense, Shape, Stroke,
+    TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType, text::TextWrapping, vec2,
 };
 
 /// Visual treatment for an action on a shared glass background.
@@ -60,27 +58,48 @@ impl GlassDialogButtonDefaults {
     pub const INSIDE_MARGIN: Vec2 = Vec2::new(24., 0.);
 
     pub fn button_colors(p: Palette, role: GlassDialogButtonRole) -> GlassDialogButtonColors {
+        Self::scheme_colors(&Colors::from(p), role)
+    }
+
+    fn dark(scheme: &Colors) -> bool {
+        let [r, g, b, _] = egui::Rgba::from(scheme.background).to_rgba_unmultiplied();
+        0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5
+    }
+
+    fn scheme_colors(scheme: &Colors, role: GlassDialogButtonRole) -> GlassDialogButtonColors {
         use GlassDialogButtonRole::{Destructive, Normal, Primary};
-        let ink = p.on_background.to_opaque();
-        let tonal = ink.gamma_multiply_u8(if p.dark { 36 } else { 15 });
-        let error = if p.dark {
-            Color32::from_rgb(0xf1, 0x25, 0x22)
+        let dark = Self::dark(scheme);
+        let ink = scheme.on_background.to_opaque();
+        let tonal = if !scheme.is_dynamic() {
+            ink.gamma_multiply_u8(if dark { 36 } else { 15 })
+        } else if dark {
+            scheme.secondary_container.to_opaque().gamma_multiply(0.50)
         } else {
-            Color32::from_rgb(0xe9, 0x46, 0x34)
+            crate::nav::mix_oklab(
+                scheme.secondary_container,
+                scheme.on_secondary_container,
+                0.14,
+            )
+            .to_opaque()
+            .gamma_multiply(0.72)
         };
         let (enabled, disabled) = match role {
             Normal => (
-                ink.gamma_multiply(if p.dark { 0.8 } else { 0.9 }),
+                ink.gamma_multiply(if dark { 0.8 } else { 0.9 }),
                 ink.gamma_multiply(0.38),
             ),
-            Primary => (p.on_primary, p.disabled_on_primary_button),
-            Destructive => (error, error.gamma_multiply(0.3)),
+            Primary => (scheme.on_primary, scheme.disabled_on_primary_button),
+            Destructive => (scheme.error, scheme.error.to_opaque().gamma_multiply(0.3)),
         };
         GlassDialogButtonColors {
-            color: if role == Primary { p.primary } else { tonal },
+            color: if role == Primary {
+                scheme.primary
+            } else {
+                tonal
+            },
             content_color: enabled,
             disabled_color: if role == Primary {
-                p.disabled_primary
+                scheme.disabled_primary_button
             } else {
                 tonal
             },
@@ -89,9 +108,14 @@ impl GlassDialogButtonDefaults {
     }
 
     pub fn pressed_color(p: Palette) -> Color32 {
-        p.on_background
+        Self::scheme_pressed(&Colors::from(p))
+    }
+
+    fn scheme_pressed(scheme: &Colors) -> Color32 {
+        scheme
+            .on_background
             .to_opaque()
-            .gamma_multiply_u8(if p.dark { 36 } else { 31 })
+            .gamma_multiply_u8(if Self::dark(scheme) { 36 } else { 31 })
     }
 }
 
@@ -171,16 +195,16 @@ impl<'a> GlassDialogButton<'a> {
 impl Widget for GlassDialogButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         use GlassDialogButtonDefaults as D;
-        let p = Palette::of(ui);
+        let p = Colors::of(ui);
         let colors = self
             .colors
-            .unwrap_or_else(|| D::button_colors(p, self.role));
+            .unwrap_or_else(|| D::scheme_colors(&p, self.role));
         let (fill, ink) = if crate::nav::paint_enabled(ui) {
             (colors.color, colors.content_color)
         } else {
             (colors.disabled_color, colors.disabled_content_color)
         };
-        let text = TextStyles::default().button;
+        let text = TextStyles::of(ui).button;
         let mut job = text.layout_job(ui, self.label, ink, f32::INFINITY);
         let limit = self
             .width
@@ -206,7 +230,7 @@ impl Widget for GlassDialogButton<'_> {
         let cropped = label.elided;
         let painter = ui.painter();
         fill_squircle(painter, rect, self.radius, fill);
-        let pos = rect.center() - label.size() * 0.5 + vec2(0., text.top_offset(ui));
+        let pos = rect.center() - label.size() * 0.5 + text.galley_offset(ui, &label);
         ui.painter_at(rect).galley(pos, label, ink);
         if response.enabled() {
             let target = if response.is_pointer_button_down_on() || response.clicked() {
@@ -218,7 +242,7 @@ impl Widget for GlassDialogButton<'_> {
             };
             let alpha = spring(ui, response.id.with("press"), target).clamp(0., 1.);
             if alpha > 0. {
-                let tint = self.pressed.unwrap_or_else(|| D::pressed_color(p));
+                let tint = self.pressed.unwrap_or_else(|| D::scheme_pressed(&p));
                 fill_squircle(painter, rect, self.radius, tint.gamma_multiply(alpha));
             }
             if response.has_focus() {
@@ -253,7 +277,7 @@ impl GlassDialogDefaults {
     }
 
     pub fn container_color(p: Palette) -> Color32 {
-        p.background
+        Colors::from(p).background
     }
 }
 
@@ -306,8 +330,11 @@ impl GlassDialogSurface {
         }
         self
     }
+    pub(crate) fn active_backdrop(self) -> Option<TextureId> {
+        self.backdrop.filter(|_| self.alpha > 0.)
+    }
     fn material(self, ui: &Ui) -> GlassSurface {
-        let p = Palette::of(ui);
+        let p = Colors::of(ui);
         let surface = GlassSurface::new()
             .corner_radius(self.radius)
             .shadow(false)
@@ -316,11 +343,7 @@ impl GlassDialogSurface {
         if let Some(texture) = self.backdrop {
             surface.backdrop_texture(texture).surface_alpha(self.alpha)
         } else {
-            surface.fill(
-                self.color
-                    .unwrap_or_else(|| GlassDialogDefaults::container_color(p))
-                    .to_opaque(),
-            )
+            surface.fill(self.color.unwrap_or(p.background).to_opaque())
         }
     }
     pub fn paint(self, ui: &Ui, rect: Rect) {
@@ -339,149 +362,17 @@ pub fn glass_dialog_surface(backdrop: Option<TextureId>) -> GlassDialogSurface {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Motion {
-    open: bool,
-    at: f64,
-    position: f32,
-    velocity: f32,
-    dim: f32,
-    from: f32,
-    dim_from: f32,
-    interrupted: bool,
-    height: f32,
-}
-
-impl Motion {
-    fn entering(now: f64, height: f32) -> Self {
-        Self {
-            open: true,
-            at: now,
-            position: 0.,
-            velocity: 0.,
-            dim: 0.,
-            from: 0.,
-            dim_from: 0.,
-            interrupted: false,
-            height,
-        }
-    }
-
-    fn target(&mut self, open: bool, now: f64) {
-        if self.open != open {
-            self.interrupted = self.position < 0.999;
-            self.open = open;
-            self.from = self.position;
-            self.dim_from = self.dim;
-            self.at = now;
-        }
-    }
-
-    fn advance(&mut self, now: f64, dt: f32, centered: bool, animate: bool) {
-        let elapsed = (now - self.at).max(0.) as f32;
-        let end = if self.open { 1. } else { 0. };
-        let dim_t = (elapsed / 0.10).min(1.);
-        self.dim = self.dim_from + (end - self.dim_from) * dim_t;
-        if !animate {
-            self.position = end;
-            self.dim = end;
-            self.velocity = 0.;
-        } else if centered && !self.open {
-            let t = (elapsed / 0.20).min(1.);
-            self.position = self.from * (1. - DecelerateEasing::new(1.5).transform(t));
-            self.velocity = 0.;
-        } else {
-            let (ratio, response) = match (self.open, centered) {
-                (true, true) => (0.8, 0.3),
-                (true, false) => (0.84, 0.3),
-                (false, _) => (0.97, if self.interrupted { 0.45 } else { 0.33 }),
-            };
-            // Analytic damped oscillator. Retain the current velocity on a
-            // reversal, including a dismissal during the opening rebound.
-            let spec = folme_spring(ratio, response, Some(0.001_f32));
-            let omega = spec.stiffness.sqrt();
-            let decay = spec.damping_ratio * omega;
-            let frequency = (spec.stiffness - decay * decay).sqrt();
-            let (s, c) = (frequency * dt).sin_cos();
-            let envelope = (-decay * dt).exp();
-            let x = self.position - end;
-            let v = self.velocity;
-            self.position = end + envelope * (x * c + (v + decay * x) * s / frequency);
-            self.velocity = envelope * (v * c - (decay * v + spec.stiffness * x) * s / frequency);
-            if (self.position - end).abs() < 0.001 && self.velocity.abs() < omega * 0.001 {
-                self.position = end;
-                self.velocity = 0.;
-            }
-        }
-    }
-
-    fn moving(self) -> bool {
-        let end = if self.open { 1. } else { 0. };
-        self.position != end || self.dim != end || self.velocity != 0.
-    }
-
-    fn scale(self, length_px: f32, back: f32) -> f32 {
-        let start = (1. - 60. / length_px.max(1.)).max(0.8);
-        (start + (1. - start) * self.position) * (1. - 0.2 * back)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Stored {
-    motion: Motion,
-    time: f64,
-    back: f32,
-    cancel_from: f32,
-    cancel_time: f64,
-}
-
-impl Stored {
-    /// Keep a committed gesture's offset during exit. A cancelled gesture
-    /// instead restores both the presentation and scrim over 150 ms.
-    fn gesture(&mut self, now: f64, progress: f32, animate: bool) -> f32 {
-        if progress > 0. || !animate {
-            self.cancel_from = progress;
-            self.cancel_time = now;
-            self.back = progress;
-        } else if self.motion.open && self.back > 0. {
-            let t = ((now - self.cancel_time) / 0.15).clamp(0., 1.) as f32;
-            self.back = self.cancel_from * (1. - t * t * (3. - 2. * t));
-        }
-        self.back
-    }
-}
-
-/// Returned on every frame, including the final frame of a dismissal.
-#[derive(Debug)]
-pub struct GlassDialogResponse<R> {
-    pub inner: Option<R>,
-    /// Current bounds after the entrance, dismissal and back transformations.
-    pub rect: Option<Rect>,
-    /// True on the frame when a click, Escape or the content changed the flag.
-    pub dismiss_requested: bool,
-    /// True once, when the last visible frame has completed.
-    pub finished: bool,
-}
+/// The shared dialog response. During dismissal the last captured panel is
+/// painted without re-running the content callback or registering input.
+pub type GlassDialogResponse<R> = crate::DialogResponse<R>;
 
 /// Adaptive modal dialog. On compact windows it slides up from the lower
 /// edge. Windows at least 840 × 480 points use a centered scale and fade.
 #[must_use = "Call show every frame, even during dismissal"]
 pub struct GlassDialog<'a> {
-    title: &'a str,
-    id: Id,
-    summary: Option<&'a str>,
-    title_color: Option<Color32>,
-    summary_color: Option<Color32>,
+    host: Dialog<'a>,
     surface: GlassDialogSurface,
-    max_width: f32,
-    inside: Vec2,
-    outside: Vec2,
-    centered: Option<bool>,
-    dim_color: Color32,
     before_scrim: Option<fn(&Ui)>,
-    dim: bool,
-    dismissible: bool,
-    back: f32,
 }
 
 impl<'a> Dialog<'a> {
@@ -494,40 +385,29 @@ impl<'a> Dialog<'a> {
 impl<'a> GlassDialog<'a> {
     /// Pass an empty string to omit the title. Use a unique id for dynamic or repeated titles.
     pub fn new(title: &'a str) -> Self {
-        use GlassDialogDefaults as D;
         Self {
-            title,
-            id: Id::new(("miuix_glass_dialog", title)),
-            summary: None,
-            title_color: None,
-            summary_color: None,
+            host: Dialog::new(title)
+                .id(Id::new(("miuix_glass_dialog", title)))
+                .dim_color(GlassDialogDefaults::SCRIM_COLOR),
             surface: GlassDialogSurface::new(),
-            max_width: D::MAX_WIDTH,
-            inside: D::INSIDE_MARGIN,
-            outside: D::OUTSIDE_MARGIN,
-            centered: None,
-            dim_color: D::SCRIM_COLOR,
             before_scrim: None,
-            dim: true,
-            dismissible: true,
-            back: 0.,
         }
     }
 
     pub fn id(mut self, id: Id) -> Self {
-        self.id = id;
+        self.host = self.host.id(id);
         self
     }
     pub fn summary(mut self, summary: &'a str) -> Self {
-        self.summary = Some(summary);
+        self.host = self.host.summary(summary);
         self
     }
     pub fn title_color(mut self, color: Color32) -> Self {
-        self.title_color = Some(color);
+        self.host = self.host.title_color(color);
         self
     }
     pub fn summary_color(mut self, color: Color32) -> Self {
-        self.summary_color = Some(color);
+        self.host = self.host.summary_color(color);
         self
     }
     pub fn surface(mut self, surface: GlassDialogSurface) -> Self {
@@ -556,32 +436,54 @@ impl<'a> GlassDialog<'a> {
     }
     pub fn max_width(mut self, points: f32) -> Self {
         if points.is_finite() {
-            self.max_width = points.max(1.);
+            self.host = self.host.max_width(points.max(1.));
         }
         self
     }
     pub fn inside_margin(mut self, margin: Vec2) -> Self {
         if margin.is_finite() {
-            self.inside = margin.max(Vec2::ZERO);
+            self.host = self.host.inside_margin(margin);
         }
         self
     }
     pub fn outside_margin(mut self, margin: Vec2) -> Self {
         if margin.is_finite() {
-            self.outside = margin.max(Vec2::ZERO);
+            self.host = self.host.outside_margin(margin);
         }
         self
     }
+    /// Apply the top safe area and bottom system bar or keyboard inset.
+    pub fn window_insets(mut self, top: f32, bottom: f32) -> Self {
+        self.host = self.host.window_insets(top, bottom);
+        self
+    }
+    pub fn horizontal_insets(mut self, left: f32, right: f32) -> Self {
+        self.host = self.host.horizontal_insets(left, right);
+        self
+    }
+    pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
+        self.host = self.host.default_window_insets_padding(enabled);
+        self
+    }
+    /// Disable when the content has its own scroll viewport and pinned actions.
+    pub fn scrollable(mut self, enabled: bool) -> Self {
+        self.host = self.host.scrollable(enabled);
+        self
+    }
+    pub fn min_body_height(mut self, points: f32) -> Self {
+        self.host = self.host.min_body_height(points);
+        self
+    }
     pub fn large_screen(mut self, enabled: bool) -> Self {
-        self.centered = Some(enabled);
+        self.host = self.host.large_screen(enabled);
         self
     }
     pub fn enable_window_dim(mut self, enabled: bool) -> Self {
-        self.dim = enabled;
+        self.host = self.host.enable_window_dim(enabled);
         self
     }
     pub fn dim_color(mut self, color: Color32) -> Self {
-        self.dim_color = color;
+        self.host = self.host.dim_color(color);
         self
     }
     /// Mark the end of the backdrop in a renderer which samples the current
@@ -590,17 +492,15 @@ impl<'a> GlassDialog<'a> {
         self.before_scrim = Some(capture);
         self
     }
-    /// Outside taps and Escape are ignored when disabled. Content can still use `ui.close()`.
+    /// Outside taps, Escape and Back are ignored when disabled. Content can still use `ui.close()`.
     pub fn allow_dismiss(mut self, enabled: bool) -> Self {
-        self.dismissible = enabled;
+        self.host = self.host.allow_dismiss(enabled);
         self
     }
     /// Optional host-provided predictive back gesture. Set the open flag
     /// to false on commitment or return this value to zero on cancellation.
     pub fn back_progress(mut self, fraction: f32) -> Self {
-        if fraction.is_finite() {
-            self.back = fraction.clamp(0., 1.);
-        }
+        self.host = self.host.back_progress(fraction);
         self
     }
 
@@ -612,201 +512,9 @@ impl<'a> GlassDialog<'a> {
         open: &mut bool,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> GlassDialogResponse<R> {
-        let screen = ctx.screen_rect();
-        let centered = self
-            .centered
-            .unwrap_or_else(|| GlassDialogDefaults::is_large_screen(screen.size()));
-        let width = (screen.width() - 2. * self.outside.x).clamp(1., self.max_width);
-        let max_h = (screen.height() - 2. * self.outside.y)
-            .max(1.)
-            .min(if centered {
-                (screen.height() * 2. / 3.).max(1.)
-            } else {
-                f32::INFINITY
-            });
-        let key = self.id.with("motion");
-        let now = ctx.input(|i| i.time);
-        let animate = ctx.style().animation_time > 0.;
-        let mut result = GlassDialogResponse {
-            inner: None,
-            rect: None,
-            dismiss_requested: false,
-            finished: false,
-        };
-        let previous = ctx.data(|data| data.get_temp::<Stored>(key));
-        if previous.is_none() && !*open {
-            return result;
-        }
-        let mut stored = previous.unwrap_or_else(|| Stored {
-            motion: Motion::entering(now, max_h),
-            time: now,
-            back: 0.,
-            cancel_from: 0.,
-            cancel_time: now,
-        });
-        // Never charge an idle frame interval to a newly requested exit.
-        let dt = if stored.motion.open == *open {
-            (now - stored.time).max(0.) as f32
-        } else {
-            0.
-        };
-        stored.time = now;
-        stored.motion.target(*open, now);
-        let requested_back = if self.dismissible { self.back } else { 0. };
-        let back = stored.gesture(now, requested_back, animate);
-        if *open && requested_back == 0. && back > 0. {
-            ctx.request_repaint();
-        }
-        let motion = &mut stored.motion;
-        motion.advance(now, dt, centered, animate);
-        if !*open && !motion.moving() {
-            ctx.data_mut(|d| d.remove::<Stored>(key));
-            result.finished = true;
-            return result;
-        }
-
-        let scrim = if self.dim {
-            self.dim_color.gamma_multiply(motion.dim * (1. - back))
-        } else {
-            Color32::TRANSPARENT
-        };
-        let align = if centered {
-            Align2::CENTER_CENTER
-        } else {
-            Align2::CENTER_BOTTOM
-        };
-        let offset = if centered {
-            0.
-        } else {
-            (1. - motion.position + back) * (motion.height + self.outside.y) - self.outside.y
-        };
-        let area = Modal::default_area(self.id)
-            .anchor(align, vec2(0., offset))
-            .default_size(vec2(width, max_h))
-            .fade_in(false)
-            .constrain(false);
-        let modal = Modal::new(self.id)
-            .area(area)
-            .frame(Frame::NONE)
-            .backdrop_color(Color32::TRANSPARENT)
-            .show(ctx, |ui| {
-                // Record on this modal's own layer, after the page and any
-                // lower dialogs, but before dimming the area behind the panel.
-                if let Some(capture) = self.before_scrim
-                    && self.surface.backdrop.is_some()
-                    && self.surface.alpha > 0.
-                    && !ui.is_sizing_pass()
-                    && (!centered || motion.position > 0.)
-                {
-                    capture(ui);
-                }
-                ui.painter().rect_filled(screen, 0., scrim);
-                if !*open {
-                    ui.disable();
-                }
-                if centered {
-                    ui.multiply_opacity(motion.position.clamp(0., 1.));
-                }
-                let p = Palette::of(ui);
-                ui.set_width(width);
-                ui.set_max_height(max_h);
-                let layer = ui.layer_id();
-                let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                let margin = Margin::symmetric(
-                    self.inside.x.min((width - 1.) / 2.) as i8,
-                    self.inside.y.min((max_h - 1.) / 2.) as i8,
-                );
-                let available = (max_h - 2. * f32::from(margin.top)).max(1.);
-                let panel = self.surface.show(ui, |ui| {
-                    Frame::NONE
-                        .inner_margin(margin)
-                        .show(ui, |ui| {
-                            ScrollArea::vertical()
-                                .id_salt("dialog_content")
-                                .min_scrolled_height(1.)
-                                .max_height(available)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let heading = TextStyles::default();
-                                    let title = self.title_color.unwrap_or(p.on_background);
-                                    let summary = self.summary_color.unwrap_or_else(|| {
-                                        p.on_background.to_opaque().gamma_multiply(0.8)
-                                    });
-                                    ui.scope(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 0.;
-                                        for (text, style, color) in [
-                                            (self.title, heading.title4, title),
-                                            (self.summary.unwrap_or(""), heading.body1, summary),
-                                        ] {
-                                            if !text.is_empty() {
-                                                let mut job = style.layout_job(
-                                                    ui,
-                                                    text,
-                                                    color,
-                                                    ui.available_width(),
-                                                );
-                                                job.halign = egui::Align::Center;
-                                                ui.vertical_centered(|ui| {
-                                                    ui.label(job);
-                                                });
-                                                ui.add_space(12.);
-                                            }
-                                        }
-                                    });
-                                    content(ui)
-                                })
-                                .inner
-                        })
-                        .inner
-                });
-                let rect = panel.response.rect;
-                let scale = if centered {
-                    motion.scale(rect.size().max_elem() * ui.pixels_per_point(), back)
-                } else {
-                    1.
-                };
-                let shown = if scale != 1. {
-                    let transform = TSTransform::new(rect.center().to_vec2() * (1. - scale), scale);
-                    // Only transform the panel, never the modal scrim. Correct the
-                    // screen-space UVs of the backing texture after scaling.
-                    ctx.graphics_mut(|graphics| {
-                        let list = graphics.entry(layer);
-                        list.transform_range(start, list.next_idx(), transform);
-                        if let Some(id) = self.surface.backdrop
-                            && screen.is_positive()
-                        {
-                            list.mutate_shape(start, |shape| {
-                                align_backdrop(&mut shape.shape, id, screen)
-                            });
-                        }
-                    });
-                    transform.mul_rect(rect)
-                } else {
-                    rect
-                };
-                (panel.inner, rect.height(), shown)
-            });
-        let close = modal.response.should_close() || (self.dismissible && modal.should_close());
-        if *open && close {
-            *open = false;
-            result.dismiss_requested = true;
-            motion.target(false, now);
-        }
-        let (body, height, shown) = modal.inner;
-        motion.height = height.max(1.);
-        result.inner = Some(body);
-        result.rect = Some(shown);
-        if !*open && !animate {
-            ctx.data_mut(|data| data.remove::<Stored>(key));
-            result.finished = true;
-            ctx.request_repaint();
-        } else {
-            if motion.moving() || result.dismiss_requested {
-                ctx.request_repaint();
-            }
-            ctx.data_mut(|data| data.insert_temp(key, stored));
-        }
-        result
+        self.host
+            .glass_surface(self.surface, self.before_scrim)
+            .show_open(ctx, open, content)
     }
 }
 
@@ -860,6 +568,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn actions_use_the_dynamic_tonal_fill_error_and_disabled_button_roles() {
+        use GlassDialogButtonRole::{Destructive, Normal, Primary};
+        for dark in [false, true] {
+            let mut scheme = Colors::platform_dynamic(dark);
+            scheme.error = Color32::GREEN;
+            scheme.disabled_primary_button = Color32::RED;
+            let color = |role| GlassDialogButtonDefaults::scheme_colors(&scheme, role);
+            let tonal = color(Normal);
+            assert_eq!(tonal.color.a(), if dark { 128 } else { 184 });
+            assert_eq!(tonal.disabled_color, tonal.color);
+            assert_eq!(color(Destructive).content_color, Color32::GREEN);
+            assert_eq!(color(Primary).disabled_color, Color32::RED);
+        }
+    }
+
     fn input(size: Vec2, time: f64, events: Vec<Event>) -> RawInput {
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -900,25 +624,10 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_layout_and_motion_follow_the_dialog_thresholds() {
+    fn adaptive_layout_follows_the_dialog_thresholds() {
         assert!(!GlassDialogDefaults::is_large_screen(vec2(839., 900.)));
         assert!(!GlassDialogDefaults::is_large_screen(vec2(850., 479.)));
         assert!(GlassDialogDefaults::is_large_screen(vec2(840., 480.)));
-        let mut state = Motion::entering(0., 300.);
-        assert_eq!(state.scale(120., 0.), 0.8);
-        assert!((state.scale(600., 0.) - 0.9).abs() < 1e-6);
-        state.advance(0.05, 0.05, true, true);
-        assert!((state.dim - 0.5).abs() < 1e-6);
-        assert!(state.position > 0. && state.position < 1.);
-        state.advance(1., 0.95, true, true);
-        assert!(!state.moving());
-        assert!((state.scale(600., 1.) - 0.8).abs() < 1e-6);
-        state.target(false, 1.);
-        state.advance(1.11, 0.11, true, true);
-        assert_eq!(state.dim, 0.);
-        assert!(state.moving());
-        state.advance(1.21, 0.10, true, true);
-        assert!(!state.moving());
     }
 
     #[test]

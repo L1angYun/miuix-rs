@@ -29,7 +29,7 @@ impl Destination {
                 ui.ctx(),
                 &mut self.inner,
                 viewport.intersect(ui.clip_rect()),
-                self.inner_owns_back,
+                self.inner_owns_system_back,
             );
             for layer in self.inner_display.layers() {
                 layer.show(ui, viewport, colors.surface_container, |ui| {

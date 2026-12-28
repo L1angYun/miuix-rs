@@ -4,9 +4,9 @@
 
 ## 上游如何选择字体
 
-[示例主题](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/example/shared/src/commonMain/kotlin/ui/Theme.kt)默认沿用主题的文字样式。[玻璃导航](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt)使用 [footnote2](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/TextStyles.kt)，没有为选中态额外加粗。标签在系统字体缩放低于 1.6 时为 11 dp，达到阈值后为 16 dp，最多两行。普通贴底栏的选中规则不同。
+[示例主题](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/example/shared/src/commonMain/kotlin/ui/Theme.kt)默认沿用主题的文字样式。[玻璃导航](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt)使用 [footnote2](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/TextStyles.kt)，没有为选中态额外加粗。标签在系统字体缩放低于 1.6 时为 11 dp，达到阈值后为 16 dp，最多两行。普通贴底栏的选中规则不同。
 
-[Web 示例](https://github.com/compose-miuix-ui/miuix/blob/853eaa33cd23378ad3e1857cedb794f1c841fb89/example/shared/src/webMain/kotlin/webfont/WebFontPreload.kt)提供自己的 MiSans 字体映射，其中 400 和 500 对应可变字体轴值 330 和 430。下表使用本机静态文件，Medium 文件的 OS/2 字重为 380。字体名称相同并不能保证轮廓和字距相同。
+[Web 示例](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/example/shared/src/webMain/kotlin/webfont/WebFontPreload.kt)提供自己的 MiSans 字体映射，其中 400 和 500 对应可变字体轴值 330 和 430。下表使用本机静态文件，Medium 文件的 OS/2 字重为 380。字体名称相同并不能保证轮廓和字距相同。
 
 ## 实测
 

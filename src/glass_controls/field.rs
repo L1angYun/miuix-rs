@@ -4,15 +4,20 @@
 // Rust adaptation of GlassTextField.kt and basic/TextField.kt.
 
 use super::{available_width, outline};
+use crate::controls::reading_rtl;
+use crate::input::transform::{self, EditCheck};
 use crate::{
-    Colors, GlassSurface, Palette, Symbol, geometry::squircle_shape, motion::spring,
-    typography::TextStyle,
+    Colors, GlassSurface, Palette, Symbol,
+    geometry::squircle_shape,
+    motion::spring,
+    typography::{TextStyle, TextStyles},
 };
 use egui::{
-    Align, Color32, Event, FontId, Id, ImeEvent, Key, Layout, Margin, Modifiers, Rect, Response,
-    RichText, ScrollArea, Shape, Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2,
-    Widget, pos2, scroll_area::ScrollBarVisibility, text_edit::TextEditState, vec2,
+    Align, Color32, FontId, Id, Layout, Margin, Rect, Response, RichText, ScrollArea, Shape,
+    Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2, Widget, pos2,
+    scroll_area::ScrollBarVisibility, text::CCursorRange, text_edit::TextEditState, vec2,
 };
+use std::sync::Arc;
 
 const FONT: f32 = 17.;
 const FLOATING: f32 = 10.;
@@ -43,12 +48,14 @@ pub struct GlassTextField<'a> {
     offset: Option<&'a mut f32>,
     transform: Option<Transform<'a>>,
     display: Option<Box<dyn Fn(char) -> char + 'a>>,
+    done: bool,
     action: Option<Box<dyn FnOnce() + 'a>>,
     password: bool,
     read_only: bool,
     limit: usize,
     reject_limit: Option<usize>,
     accept: Option<fn(&str) -> bool>,
+    edit_check: Option<Box<EditCheck<'a>>>,
     suffix: Option<&'a str>,
     leading: Option<Symbol>,
     trailing: Option<Symbol>,
@@ -80,12 +87,14 @@ impl<'a> GlassTextField<'a> {
             offset: None,
             transform: None,
             display: None,
+            done: false,
             action: None,
             password: false,
             read_only: false,
             limit: usize::MAX,
             reject_limit: None,
             accept: None,
+            edit_check: None,
             suffix: None,
             leading: None,
             trailing: None,
@@ -194,7 +203,15 @@ impl<'a> GlassTextField<'a> {
         self
     }
 
-    /// Handle plain Enter without surrendering focus or inserting a newline.
+    /// Submit on Enter and release focus, including after a custom action.
+    /// Shift+Enter still inserts a line break in a multiline field.
+    pub fn done(mut self, enabled: bool) -> Self {
+        self.done = enabled;
+        self
+    }
+
+    /// Handle plain Enter without inserting a newline. Focus stays in the
+    /// field unless [Self::done] is enabled or the callback moves it.
     /// IME confirmation and read-only editors do not dispatch an action.
     pub fn on_keyboard_action(mut self, action: impl FnOnce() + 'a) -> Self {
         self.action = Some(Box::new(action));
@@ -213,6 +230,8 @@ impl<'a> GlassTextField<'a> {
         self
     }
 
+    /// Truncate insertions at a complete grapheme within this scalar limit.
+    /// Use [Self::max_length_reject] for whole-edit rejection in UTF-16 units.
     pub fn char_limit(mut self, count: usize) -> Self {
         self.limit = count;
         self
@@ -228,6 +247,18 @@ impl<'a> GlassTextField<'a> {
     /// Validate each complete insertion, including paste and IME edits.
     pub fn accept_insertion(mut self, predicate: fn(&str) -> bool) -> Self {
         self.accept = Some(predicate);
+        self
+    }
+
+    /// Validate a complete edit after insertion transforms and length checks.
+    /// The arguments are the old text and selection, then the proposed text
+    /// and selection, in character indices. Rejecting preserves the original
+    /// selection, text and undo history. IME preedit is not committed text.
+    pub fn accept_edit(
+        mut self,
+        predicate: impl Fn(&str, CCursorRange, &str, CCursorRange) -> bool + 'a,
+    ) -> Self {
+        self.edit_check = Some(Box::new(predicate));
         self
     }
 
@@ -311,77 +342,39 @@ fn displayed(text: &str, map: Option<DisplayMap<'_>>) -> String {
     }
 }
 
-fn rewrite(ui: &Ui, transform: &Transform<'_>) -> Option<Vec<Event>> {
-    let mut events = ui.input(|i| i.events.clone());
-    let mut changed = false;
-    events.retain_mut(|event| {
-        let s = match event {
-            Event::Text(s) | Event::Paste(s) | Event::Ime(ImeEvent::Commit(s))
-                if !matches!(s.as_str(), "" | "\n" | "\r") =>
-            {
-                s
-            }
-            _ => return true,
-        };
-        changed = true;
-        *s = transform(s);
-        if !s.is_empty() {
-            return true;
-        }
-        if matches!(event, Event::Ime(_)) {
-            *event = Event::Ime(ImeEvent::Disabled);
-            return true;
-        }
-        false
-    });
-    changed.then(|| ui.input_mut(|i| std::mem::replace(&mut i.events, events)))
-}
-
-// The IME may deliver preedit, confirmation, and Enter in different frames.
-fn keyboard_action(ui: &Ui, id: Id) -> bool {
-    let key = id.with("composition");
-    if !ui.memory(|m| m.has_focus(id)) {
-        ui.data_mut(|d| d.remove::<bool>(key));
-        return false;
+// TextEdit aligns the galley as a whole. Align the shorter lines too, using
+// the same local coordinates for glyphs, cursor lookup and pointer hits.
+// Moving only PlacedRow::pos leaves egui's vertical cursor navigation behind.
+fn align_rows_to_end(galley: &mut Arc<egui::Galley>) {
+    if galley.rows.len() < 2 {
+        return;
     }
-    let mut preedit = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
-    let mut composing = preedit;
-    ui.input(|i| {
-        for event in &i.events {
-            match event {
-                Event::Ime(ImeEvent::Preedit(s)) => preedit = !s.is_empty(),
-                Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled) => preedit = false,
-                _ => {}
+    let galley = Arc::make_mut(galley);
+    let width = galley.size().x;
+    let mut bounds = Rect::NOTHING;
+    for placed in &mut galley.rows {
+        let dx = width - placed.size.x;
+        if dx > 0. {
+            let row = Arc::make_mut(&mut placed.row);
+            row.size.x = width;
+            for glyph in &mut row.glyphs {
+                glyph.pos.x += dx;
             }
-            composing |= preedit || matches!(event, Event::Ime(ImeEvent::Commit(_)));
+            let delta = vec2(dx, 0.);
+            row.visuals.mesh.translate(delta);
+            row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
         }
-    });
-    ui.data_mut(|d| d.insert_temp(key, preedit));
-    let submit = ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                Event::Key {
-                    key: Key::Enter,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                    ..
-                } if modifiers.is_none()
-            )
-        })
-    });
-    if submit {
-        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        bounds |= placed.visuals.mesh_bounds.translate(placed.pos.to_vec2());
     }
-    submit && !composing
+    galley.mesh_bounds = bounds;
 }
 
 fn slot(ui: &mut Ui, id: Id, rect: Rect, trailing: bool, enabled: bool, content: Slot<'_>) -> Vec2 {
     if !rect.is_positive() {
         return Vec2::ZERO;
     }
-    let layout = if trailing {
+    let rtl = reading_rtl(ui);
+    let layout = if trailing != rtl {
         Layout::right_to_left(Align::Center)
     } else {
         Layout::left_to_right(Align::Center)
@@ -389,6 +382,7 @@ fn slot(ui: &mut Ui, id: Id, rect: Rect, trailing: bool, enabled: bool, content:
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt((id, trailing))
+            .ui_stack_info(crate::menus::direction_info(rtl))
             .max_rect(rect)
             .layout(layout),
     );
@@ -431,7 +425,7 @@ impl Widget for GlassTextField<'_> {
         let [horizontal, vertical] = self.margin;
         let font = self
             .font
-            .unwrap_or_else(|| TextStyle::new(FONT).font_id(ui));
+            .unwrap_or_else(|| TextStyles::of(ui).main.font_id(ui));
         let line_height = ui.fonts(|fonts| fonts.row_height(&font));
         let vertical_pad = 2. * f32::from(vertical);
         let min_height = line_height * min_lines as f32 + vertical_pad;
@@ -465,38 +459,48 @@ impl Widget for GlassTextField<'_> {
             .layout()
             .align_size_within_rect(vec2(width, previous), available);
         let room = (width - EDITOR_MIN).max(0.);
-        let has_left = self.leading.is_some() || self.leading_slot.is_some();
-        let reserve = if has_left && room >= ICON * 2. {
+        let rtl = reading_rtl(ui);
+        let has_start = self.leading.is_some() || self.leading_slot.is_some();
+        let reserve = if has_start && room >= ICON * 2. {
             ICON
         } else {
             0.
         };
-        let mut right = Vec2::ZERO;
+        let mut end = Vec2::ZERO;
         if let Some(content) = self.trailing_slot {
-            let mut end = estimate;
-            end.min.x = end.right() - room + reserve;
-            right = slot(ui, id, end, true, enabled, content);
+            let mut area = estimate;
+            if rtl {
+                area.max.x = area.left() + room - reserve;
+            } else {
+                area.min.x = area.right() - room + reserve;
+            }
+            end = slot(ui, id, area, true, enabled, content);
         } else if let Some(g) = &suffix {
             if g.size().x <= room {
-                right = vec2(
+                end = vec2(
                     (g.size().x.ceil() + f32::from(horizontal)).min(room),
                     g.size().y,
                 );
             }
         } else if self.trailing.is_some() && room >= ICON {
-            right = Vec2::splat(ICON);
+            end = Vec2::splat(ICON);
         }
-        let remaining = room - right.x;
-        let mut left = Vec2::ZERO;
+        let remaining = room - end.x;
+        let mut start = Vec2::ZERO;
         if let Some(content) = self.leading_slot {
-            let mut start = estimate;
-            start.max.x = start.left() + remaining;
-            left = slot(ui, id, start, false, enabled, content);
+            let mut area = estimate;
+            if rtl {
+                area.min.x = area.right() - remaining;
+            } else {
+                area.max.x = area.left() + remaining;
+            }
+            start = slot(ui, id, area, false, enabled, content);
         } else if self.leading.is_some() && remaining >= ICON {
-            left = Vec2::splat(ICON);
+            start = Vec2::splat(ICON);
         }
+        let (left, right) = if rtl { (end, start) } else { (start, end) };
         let sides = i8::from(left.x == 0.) + i8::from(right.x == 0.);
-        let pad = horizontal.min(((remaining - left.x) / f32::from(sides.max(1))) as i8);
+        let pad = horizontal.min(((remaining - start.x).max(0.) / f32::from(sides.max(1))) as i8);
         let mut margin = Margin {
             left: if left.x == 0. { pad } else { 0 },
             right: if right.x == 0. { pad } else { 0 },
@@ -504,12 +508,20 @@ impl Widget for GlassTextField<'_> {
             bottom: 0,
         };
         let text_width = (width - left.x - right.x - margin.sum().x).max(EDITOR_MIN);
+        if let Some(state) = self.state.as_deref() {
+            TextEdit::store_state(ui.ctx(), id, state.clone());
+        }
+        let can_edit = enabled && !self.read_only;
+        let mut preview = transform::preview(ui, id, self.text, can_edit);
+        let visible = preview
+            .as_ref()
+            .map_or(self.text.as_str(), |p| p.text.as_str());
         let map = self.display.as_deref().filter(|_| !self.password);
-        let natural = if single || self.text.is_empty() {
+        let natural = if single || visible.is_empty() {
             line_height
         } else {
             ui.painter()
-                .layout(displayed(self.text, map), font.clone(), ink, text_width)
+                .layout(displayed(visible, map), font.clone(), ink, text_width)
                 .size()
                 .y
         };
@@ -545,14 +557,24 @@ impl Widget for GlassTextField<'_> {
         );
         let painter = ui.painter_at(rect);
         if let Some(galley) = suffix
-            && right.x > 0.
+            && end.x > 0.
         {
-            let pos = rect.right_center() - vec2(right.x, galley.size().y * 0.5);
+            let x = if rtl {
+                rect.left() + end.x - galley.size().x
+            } else {
+                rect.right() - end.x
+            };
+            let pos = pos2(x, rect.center().y - galley.size().y * 0.5);
             painter.galley(pos, galley, label);
         }
+        let (left_icon, right_icon) = if rtl {
+            (self.trailing, self.leading)
+        } else {
+            (self.leading, self.trailing)
+        };
         for (icon, space, x) in [
-            (self.leading, left.x, rect.left() + ICON / 2.),
-            (self.trailing, right.x, rect.right() - ICON / 2.),
+            (left_icon, left.x, rect.left() + ICON / 2.),
+            (right_icon, right.x, rect.right() - ICON / 2.),
         ] {
             if let Some(icon) = icon.filter(|_| space > 0.) {
                 icon.paint(
@@ -563,7 +585,7 @@ impl Widget for GlassTextField<'_> {
             }
         }
         let has_label = !self.placeholder && !self.label.is_empty();
-        let floating = has_label && !self.text.is_empty();
+        let floating = has_label && !visible.is_empty();
         let offset = vertical / 2;
         let mut edit_rect = rect.shrink2(vec2(0., (outer - height - vertical_pad) / 2.));
         edit_rect.min.x += left.x;
@@ -593,45 +615,66 @@ impl Widget for GlassTextField<'_> {
         visuals.selection.bg_fill = accent.gamma_multiply(0.22);
         visuals.selection.stroke.color = accent;
         visuals.text_cursor.stroke.color = self.cursor.unwrap_or(accent);
-        if let Some(state) = self.state.as_deref() {
-            TextEdit::store_state(ui.ctx(), id, state.clone());
-        }
-        let can_edit = enabled && !self.read_only;
-        let submit = can_edit && self.action.is_some() && keyboard_action(ui, id);
-        let events = self
-            .transform
-            .as_ref()
-            .filter(|_| can_edit && ui.memory(|m| m.has_focus(id)))
-            .and_then(|transform| rewrite(ui, transform));
-        let original = if enabled
-            && (self.read_only || self.reject_limit.is_some() || self.accept.is_some())
-        {
-            crate::input::transform::filter(
+        let layout = |ui: &Ui, value: &str, width: f32| {
+            let text = if self.password {
+                std::iter::repeat_n(
+                    egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
+                    value.chars().count(),
+                )
+                .collect()
+            } else {
+                displayed(value, map)
+            };
+            if single {
+                ui.painter()
+                    .layout_job(egui::text::LayoutJob::simple_singleline(
+                        text,
+                        font.clone(),
+                        ink,
+                    ))
+            } else {
+                let mut galley = ui.painter().layout(text, font.clone(), ink, width);
+                if rtl {
+                    align_rows_to_end(&mut galley);
+                }
+                galley
+            }
+        };
+        let batch = if enabled {
+            transform::filter(
                 &child,
                 id,
                 self.text,
-                self.read_only,
-                self.reject_limit,
-                self.accept,
+                transform::Rules {
+                    read_only: self.read_only,
+                    pending: preview.is_some(),
+                    margin,
+                    single,
+                    enter_inserts: !single && !self.done && self.action.is_none(),
+                    char_limit: self.limit,
+                    limit: self.reject_limit,
+                    accept: self.accept,
+                    edit: self.edit_check.as_deref(),
+                    transform: self.transform.as_deref(),
+                },
+                |value| layout(ui, value, text_width),
             )
         } else {
             None
         };
         let mut borrowed;
+        let mut editable;
         let buffer: &mut dyn TextBuffer = if self.read_only {
             borrowed = self.text.as_str();
             &mut borrowed
+        } else if let Some(preview) = &mut preview {
+            &mut preview.text
         } else {
-            &mut *self.text
+            editable = transform::Buffer(self.text);
+            &mut editable
         };
-        let mut layouter = |ui: &Ui, text: &dyn TextBuffer, width: f32| {
-            let text = displayed(text.as_str(), map);
-            if single {
-                ui.painter().layout_no_wrap(text, font.clone(), ink)
-            } else {
-                ui.painter().layout(text, font.clone(), ink, width)
-            }
-        };
+        let mut layouter =
+            |ui: &Ui, text: &dyn TextBuffer, width: f32| layout(ui, text.as_str(), width);
         let mut edit = if single {
             TextEdit::singleline(buffer)
         } else {
@@ -639,16 +682,15 @@ impl Widget for GlassTextField<'_> {
         }
         .id(id)
         .frame(false)
+        .horizontal_align(if rtl { Align::Max } else { Align::Min })
         .interactive(enabled)
         .password(self.password)
         .font(font.clone())
         .margin(margin)
         .text_color(ink)
         .char_limit(self.limit)
-        .desired_width(f32::INFINITY);
-        if self.action.is_some() || self.read_only {
-            edit = edit.return_key(None);
-        }
+        .desired_width(f32::INFINITY)
+        .return_key(None);
         if self.placeholder {
             edit = edit.hint_text(
                 RichText::new(self.label)
@@ -656,7 +698,7 @@ impl Widget for GlassTextField<'_> {
                     .color(label),
             );
         }
-        if map.is_some() {
+        if map.is_some() || (rtl && !single) {
             edit = edit.layouter(&mut layouter);
         }
         let layer_id = ui.layer_id();
@@ -680,11 +722,24 @@ impl Widget for GlassTextField<'_> {
         } else {
             edit.show(&mut child)
         };
-        if let Some(events) = events.or(original) {
-            ui.input_mut(|input| input.events = events);
+        if preview.is_none() {
+            transform::remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
         }
-        if let Some(state) = self.state {
-            *state = out.state;
+        let submit = batch.as_ref().is_some_and(|b| b.submit);
+        if let Some(batch) = batch {
+            ui.input_mut(|input| input.events = batch.original);
+        }
+        let filled = preview
+            .as_ref()
+            .map_or(!self.text.is_empty(), |p| !p.text.is_empty());
+        let state = if let Some(preview) = preview {
+            TextEdit::store_state(ui.ctx(), id, preview.state.clone());
+            preview.state
+        } else {
+            out.state
+        };
+        if let Some(external) = self.state {
+            *external = state;
         }
         let mut response = out.response;
         if self.read_only {
@@ -695,11 +750,18 @@ impl Widget for GlassTextField<'_> {
         if response.changed() {
             ui.ctx().request_repaint();
         }
-        if submit && let Some(action) = self.action {
-            action();
+        if submit && response.has_focus() {
+            let release = self.done || (single && self.action.is_none());
+            if let Some(action) = self.action {
+                action();
+            }
+            if release && response.has_focus() {
+                response.surrender_focus();
+                ui.output_mut(|o| o.ime = None);
+                ui.ctx().request_repaint();
+            }
         }
         if has_label {
-            let filled = !self.text.is_empty();
             if floating != filled {
                 // TextEdit handles input during painting. Move this editor's
                 // text, caret, clip and IME anchor together on the change frame.
@@ -713,8 +775,15 @@ impl Widget for GlassTextField<'_> {
                     );
                 });
                 if response.has_focus() {
+                    // IME output is already in viewport coordinates.
+                    let delta = delta
+                        * ui.ctx()
+                            .layer_transform_to_global(layer_id)
+                            .unwrap_or_default()
+                            .scaling;
                     ui.output_mut(|o| {
                         if let Some(ime) = &mut o.ime {
+                            ime.rect = ime.rect.translate(delta);
                             ime.cursor_rect = ime.cursor_rect.translate(delta);
                         }
                     });
@@ -731,7 +800,11 @@ impl Widget for GlassTextField<'_> {
             let galley = painter.layout_job(job);
             let position = rect.min
                 + vec2(
-                    left.x + f32::from(margin.left),
+                    if rtl {
+                        rect.width() - right.x - f32::from(margin.right) - galley.size().x
+                    } else {
+                        left.x + f32::from(margin.left)
+                    },
                     (outer - height) * 0.5 - f32::from(vertical) * 0.5 * up,
                 );
             painter.galley(position, galley, label);
@@ -754,5 +827,7 @@ impl Widget for GlassTextField<'_> {
     }
 }
 
+#[cfg(test)]
+mod rtl_tests;
 #[cfg(test)]
 mod tests;

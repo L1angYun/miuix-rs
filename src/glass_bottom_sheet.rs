@@ -41,13 +41,13 @@ pub type GlassBottomSheetResponse<R> = BottomSheetResponse<R>;
 pub struct GlassBottomSheet<'a> {
     sheet: BottomSheet<'a>,
     paint: Decoration,
-    insets: bool,
 }
 
 struct Decoration {
     surface: GlassBottomSheetSurface,
     overlay: bool,
     progressive: Option<TextureId>,
+    capture: Option<fn(&Ui, TextureId) -> egui::PaintCallback>,
     offset: Option<f32>,
     sample_scrim: bool,
 }
@@ -63,10 +63,10 @@ impl<'a> GlassBottomSheet<'a> {
                 surface: GlassBottomSheetSurface::new(),
                 overlay: false,
                 progressive: None,
+                capture: None,
                 offset: None,
                 sample_scrim: false,
             },
-            insets: true,
         }
     }
 
@@ -145,9 +145,27 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
+    /// Supply a renderer marker immediately before the progressive texture.
+    /// Only active bands with a live backdrop emit this callback. The marker
+    /// can scope blur settings to this sheet without affecting later layers.
+    pub fn progressive_capture(
+        mut self,
+        capture: fn(&Ui, TextureId) -> egui::PaintCallback,
+    ) -> Self {
+        self.paint.capture = Some(capture);
+        self
+    }
+
     /// Override the internal scroll reading, e.g. for the current pager tab.
     pub fn scroll_offset(mut self, offset: f32) -> Self {
         self.paint.offset = offset.is_finite().then_some(offset);
+        self
+    }
+
+    /// Preserve independent scroll positions when changing a sheet's active
+    /// page. See [BottomSheet::body_viewport] for the current offset.
+    pub fn body_scroll_id(mut self, id: impl Hash) -> Self {
+        self.sheet = self.sheet.body_scroll_id(id);
         self
     }
 
@@ -181,8 +199,9 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
+    /// Apply automatic keyboard padding. The top safe area remains independent.
     pub fn default_window_insets_padding(mut self, enabled: bool) -> Self {
-        self.insets = enabled;
+        self.sheet = self.sheet.default_window_insets_padding(enabled);
         self
     }
 
@@ -209,14 +228,11 @@ impl<'a> GlassBottomSheet<'a> {
     }
 
     pub fn show<R>(
-        mut self,
+        self,
         ctx: &Context,
         open: &mut bool,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> GlassBottomSheetResponse<R> {
-        if !self.insets {
-            self.sheet = self.sheet.window_insets(0., 0.);
-        }
         let blurred = self.paint.surface.texture.is_some();
         self.sheet.show_with(ctx, open, Some(&self.paint), |ui| {
             crate::material::GlassCard::sheet_content(ui, blurred, content)
@@ -236,7 +252,7 @@ impl SheetDecoration for Decoration {
         self.overlay
     }
 
-    fn header(&self, ui: &Ui, header: Rect, radius: f32, scroll_y: f32, slot: ShapeIdx) {
-        self.paint_band(ui, header, radius, self.offset.unwrap_or(scroll_y), slot);
+    fn header(&self, ui: &Ui, header: Rect, radius: f32, scroll_y: f32, slots: [ShapeIdx; 3]) {
+        self.paint_band(ui, header, radius, self.offset.unwrap_or(scroll_y), slots);
     }
 }

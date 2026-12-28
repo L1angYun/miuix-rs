@@ -161,6 +161,8 @@ impl Options<'_> {
         let mut hit = ui
             .interact(rect, id.with("expand"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        let input = interaction::Input::read(ui, hit.id, std::iter::once(&hit));
+        let pressed = input.update(ui, &mut hit);
         hit.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -168,7 +170,6 @@ impl Options<'_> {
                 self.descriptions[**expanded as usize],
             )
         });
-        let (pressed, activated) = activation(ui, &mut hit);
         let color = Palette::of(ui).on_surface_container;
         if hit.enabled() && (pressed || hit.hovered() || hit.has_focus()) {
             ui.painter().circle_filled(
@@ -182,7 +183,7 @@ impl Options<'_> {
             Rect::from_center_size(at, Vec2::splat(28.)),
             color,
         );
-        if activated {
+        if hit.clicked() {
             **expanded = !**expanded;
             ui.ctx().request_repaint();
         }

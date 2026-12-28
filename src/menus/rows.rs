@@ -4,7 +4,11 @@
 // and MorphHeaderRow.kt in compose-miuix-ui (Apache-2.0).
 
 use super::{DropdownItem, Row, navigate};
-use crate::{Colors, Symbol, geometry::fill_squircle, typography::TextStyle};
+use crate::{
+    Colors, Symbol,
+    geometry::fill_squircle,
+    typography::{TextStyle, TextStyles},
+};
 use egui::{
     Color32, CursorIcon, Galley, Id, Key, Modifiers, Painter, Rect, Response, Sense, Shape, Stroke,
     Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
@@ -37,9 +41,6 @@ impl Mode {
     }
 }
 
-const TITLE: TextStyle = TextStyle::new(16.).medium();
-const SUMMARY: TextStyle = TextStyle::new(14.);
-
 fn leading(item: DropdownItem<'_>, ppp: f32) -> f32 {
     let size = if item.swatch.is_some() {
         24.0_f32
@@ -57,6 +58,7 @@ fn trailing(ppp: f32) -> f32 {
 
 pub(super) fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
     let ppp = ui.pixels_per_point();
+    let styles = TextStyles::of(ui);
     let intrinsic = |style: TextStyle, text: &str| {
         let galley = style.layout_galley(ui, text, Color32::PLACEHOLDER, f32::INFINITY);
         (galley.size().x * ppp).ceil() / ppp
@@ -65,8 +67,10 @@ pub(super) fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
     rows.iter()
         .map(|row| {
             let item = row.item;
-            let title = intrinsic(TITLE, item.text);
-            let summary = item.summary.map_or(0., |text| intrinsic(SUMMARY, text));
+            let title = intrinsic(styles.body1.medium(), item.text);
+            let summary = item
+                .summary
+                .map_or(0., |text| intrinsic(styles.body2, text));
             let inner = title.max(summary) + leading(item, ppp);
             edges + inner.min(216.0_f32.round_to_pixels(ppp))
         })
@@ -93,6 +97,8 @@ pub(super) fn draw_divider(ui: &mut Ui) {
 }
 
 struct Layout {
+    title_style: TextStyle,
+    summary_style: TextStyle,
     title: Arc<Galley>,
     summary: Option<Arc<Galley>>,
     text_height: f32,
@@ -125,10 +131,13 @@ impl Layout {
             inner = inner.min(dp(216.));
         }
         let text_width = (inner - leading(item, ppp)).max(1. / ppp);
-        let title = TITLE.layout_galley(ui, item.text, Color32::PLACEHOLDER, text_width);
+        let styles = TextStyles::of(ui);
+        let title_style = styles.body1.medium();
+        let summary_style = styles.body2;
+        let title = title_style.layout_galley(ui, item.text, Color32::PLACEHOLDER, text_width);
         let summary = item
             .summary
-            .map(|text| SUMMARY.layout_galley(ui, text, Color32::PLACEHOLDER, text_width));
+            .map(|text| summary_style.layout_galley(ui, text, Color32::PLACEHOLDER, text_width));
         let text_height = dp(title.size().y) + summary.as_ref().map_or(0., |g| dp(g.size().y));
         // An unselected leaf reserves the same space as a checked leaf.
         let mut body = text_height.max(dp(if mode.chevron(item) { 32. } else { 16. }));
@@ -151,6 +160,8 @@ impl Layout {
             top = dp((height - body) * 0.5);
         }
         Self {
+            title_style,
+            summary_style,
             title,
             summary,
             text_height,
@@ -167,19 +178,49 @@ fn group_start(rows: &[Row<'_>], i: usize) -> bool {
     i > 0 && rows[i - 1].index.0 != rows[i].index.0
 }
 
+// ListPopupColumn takes intrinsic sizes from the first eight *children*.
+// A divider is a child of its own and can itself be the eighth one.
+fn popup_prefix(rows: &[Row<'_>]) -> (usize, usize) {
+    let mut dividers = 0;
+    for i in 0..rows.len() {
+        if i + dividers == 8 {
+            return (i, dividers);
+        }
+        if group_start(rows, i) {
+            dividers += 1;
+            if i + dividers == 8 {
+                return (i, dividers);
+            }
+        }
+    }
+    (rows.len(), dividers)
+}
+
+pub(super) fn popup_size(ui: &Ui, rows: &[Row<'_>], limit: f32) -> Vec2 {
+    let (count, _) = popup_prefix(rows);
+    let width = menu_width(ui, &rows[..count]).min(limit);
+    vec2(width, rows_height(ui, rows, width, false))
+}
+
 fn measure_rows(ui: &Ui, rows: &[Row<'_>], width: f32, mode: Mode) -> f32 {
-    rows.iter()
+    let (count, dividers) = if mode == Mode::Popup {
+        popup_prefix(rows)
+    } else {
+        (
+            rows.len(),
+            (1..rows.len()).filter(|&i| group_start(rows, i)).count(),
+        )
+    };
+    // Keep first/last padding relative to the complete list, even when only
+    // its first few items contribute to the initial viewport.
+    let height: f32 = rows[..count]
+        .iter()
         .enumerate()
         .map(|(i, row)| {
-            let separator = if group_start(rows, i) {
-                divider_height(ui)
-            } else {
-                0.
-            };
-            let layout = Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len());
-            separator + layout.height
+            Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len()).height
         })
-        .sum()
+        .sum();
+    height + dividers as f32 * divider_height(ui)
 }
 
 pub(super) fn rows_height(ui: &Ui, rows: &[Row<'_>], width: f32, dialog: bool) -> f32 {
@@ -293,9 +334,9 @@ impl Layout {
             text.galley(origin + style.galley_offset(ui, &galley), galley, color);
         };
         let summary_y = start_y + dp(self.title.size().y);
-        draw(TITLE, self.title, start_y, ink.title);
+        draw(self.title_style, self.title, start_y, ink.title);
         if let Some(summary) = self.summary {
-            draw(SUMMARY, summary, summary_y, ink.summary);
+            draw(self.summary_style, summary, summary_y, ink.summary);
         }
         let size = dp(16.);
         let center = pos2(from_start(rect.width() - self.pad - size * 0.5), y);

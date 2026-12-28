@@ -78,9 +78,10 @@ fn fonts(ctx: &Context) {
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     ];
-    if let Some((path, bytes)) = std::env::var_os("MIUIX_FONT")
-        .map(std::path::PathBuf::from)
-        .into_iter()
+    let chosen = std::env::var_os("MIUIX_FONT").map(std::path::PathBuf::from);
+    if let Some((path, bytes)) = chosen
+        .iter()
+        .cloned()
         .chain(paths.into_iter().map(std::path::PathBuf::from))
         .find_map(|p| std::fs::read(&p).ok().map(|data| (p, data)))
     {
@@ -114,9 +115,21 @@ fn fonts(ctx: &Context) {
                 vec!["MiSans-Demibold".into(), "CJK".into()],
             );
         }
-        // Only the typography scale opts into these faces. Keep the existing
-        // proportional, monospace and section-title stacks unchanged.
         let mut text = fonts.families[&FontFamily::Proportional].clone();
+        // ForegroundBlurDemo alone requests Black. Use an explicit MIUIX_FONT
+        // as-is, otherwise prefer Heavy if installed. Leaving the family
+        // unregistered falls back to the ordinary bold typography stack.
+        let foreground = crate::effects::foreground_family();
+        if chosen.as_ref() == Some(&path) {
+            fonts.families.insert(foreground, text.clone());
+        } else if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Heavy.ttf") {
+            fonts
+                .font_data
+                .insert("MiSans-Heavy".into(), FontData::from_owned(bytes).into());
+            let mut stack = text.clone();
+            stack.insert(0, "MiSans-Heavy".into());
+            fonts.families.insert(foreground, stack);
+        }
         if path.ends_with("MiSans-Medium.ttf") {
             fonts
                 .families
@@ -129,7 +142,7 @@ fn fonts(ctx: &Context) {
                 .insert(FontWeight::Normal.family(), text.clone());
             // A single explicit font also overrides the control face. Keep
             // the text scale and navigation captions on the system stack.
-            if std::env::var_os("MIUIX_FONT").is_none()
+            if chosen.is_none()
                 && let Ok(bytes) = std::fs::read(path.with_file_name("MiSans-Regular.ttf"))
             {
                 fonts
@@ -143,7 +156,7 @@ fn fonts(ctx: &Context) {
             }
         }
         if path.ends_with("MiSans-Medium.ttf")
-            && std::env::var_os("MIUIX_FONT").is_none()
+            && chosen.is_none()
             && let Ok(bytes) = std::fs::read(path.with_file_name("MiSans-Semibold.ttf"))
         {
             fonts

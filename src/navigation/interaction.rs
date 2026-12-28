@@ -1,0 +1,214 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//! Press ownership for selectable destinations and the rail toggle.
+
+use egui::{Event, Id, Key, PointerButton, Pos2, Response, TouchPhase, Ui, response::Flags};
+
+#[derive(Clone, Copy)]
+struct Press {
+    frame: u64,
+    target: Id,
+    origin: Pos2,
+    last: Pos2,
+    contact: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+
+#[derive(Default)]
+pub(super) struct Input {
+    held: Option<Id>,
+    tap: Option<Id>,
+    cancelled: bool,
+}
+
+impl Input {
+    // Read the group once. A second finger over another destination must
+    // neither move nor finish the original press.
+    pub(super) fn read<'a>(
+        ui: &Ui,
+        group: Id,
+        hits: impl Iterator<Item = &'a Response> + Clone,
+    ) -> Self {
+        let id = group.with("navigation-pointer");
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut press = ui.data(|d| d.get_temp::<Press>(id));
+        let mut result = Self::default();
+        if !ui.is_enabled()
+            || !ui.input(|i| i.focused)
+            || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        {
+            ui.data_mut(|d| d.remove::<Press>(id));
+            result.cancelled = true;
+            return result;
+        }
+        let events = ui.input(|input| {
+            let mut events = crate::glass::navigation_events(input);
+            // PointerGone also follows successful touch releases. Preserve
+            // the ordering so it only cancels a press still in flight.
+            let count = events.len();
+            for (order, event) in input.events.iter().enumerate() {
+                if matches!(event, Event::PointerGone | Event::WindowFocused(false)) {
+                    events.push((order, (Pos2::ZERO, TouchPhase::Cancel, None)));
+                }
+            }
+            if events.len() > count {
+                events.sort_unstable_by_key(|(order, _)| *order);
+            }
+            events
+        });
+        if press.is_none() && events.is_empty() {
+            return result;
+        }
+        let layer = ui.layer_id();
+        let to_local = ui
+            .ctx()
+            .layer_transform_from_global(layer)
+            .unwrap_or_default();
+        let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
+        let visible = |pos| {
+            ui.ctx().layer_id_at(pos).is_some_and(|top| {
+                top == layer || ui.memory(|m| m.areas().parent_layer(layer) == Some(top))
+            })
+        };
+        let target = |pos: Pos2| {
+            let local = to_local * pos;
+            hits.clone().find(|hit| {
+                let r = hit.interact_rect;
+                hit.enabled() && r.contains(local) && local.x < r.right() && local.y < r.bottom()
+            })
+        };
+        // Keep screen coordinates for movement thresholds. A scroll or a
+        // translated parent can move the target while the finger is still.
+        press = press.filter(|p| {
+            frame.wrapping_sub(p.frame) <= 1
+                && target(p.last).is_some_and(|hit| hit.id == p.target)
+                && visible(p.last)
+        });
+        for (order, (pos, phase, contact)) in events {
+            match phase {
+                TouchPhase::Start => {
+                    let Some(hit) = target(pos) else { continue };
+                    if press.is_some() {
+                        continue;
+                    }
+                    // Paired input must pass egui's hit test. Touch-only
+                    // hosts have no pointer capture, so check the layer and
+                    // the actual down position against the clipped cell.
+                    let raw_touch = ui.input(|i| matches!(i.events[order], Event::Touch { .. }));
+                    if (raw_touch && visible(pos))
+                        || hit.is_pointer_button_down_on()
+                        || hit.clicked_by(PointerButton::Primary)
+                    {
+                        press = Some(Press {
+                            frame,
+                            target: hit.id,
+                            origin: pos,
+                            last: pos,
+                            contact,
+                        });
+                    }
+                }
+                TouchPhase::Cancel => {
+                    // A pointer-first backend may send PointerGone just
+                    // before the initiating finger's Touch::End.
+                    if press.is_some_and(|p| p.contact.is_some())
+                        && ui.input(|i| matches!(i.events[order], Event::PointerGone))
+                    {
+                        continue;
+                    }
+                    if press.is_some_and(|p| {
+                        contact.is_none() || p.contact.is_none() || p.contact == contact
+                    }) {
+                        press = None;
+                    }
+                }
+                TouchPhase::Move | TouchPhase::End => {
+                    let Some(p) = &mut press else { continue };
+                    if contact != p.contact {
+                        continue;
+                    }
+                    if p.origin.distance(pos) > slop
+                        || target(pos).is_none_or(|hit| hit.id != p.target)
+                        || !visible(pos)
+                    {
+                        press = None;
+                    } else if phase == TouchPhase::End {
+                        result.tap = Some(p.target);
+                        press = None;
+                    } else {
+                        p.last = pos;
+                    }
+                }
+            }
+        }
+        ui.data_mut(|data| {
+            if let Some(mut press) = press {
+                press.frame = frame;
+                result.held = Some(press.target);
+                data.insert_temp(id, press);
+            } else {
+                data.remove::<Press>(id);
+            }
+        });
+        result
+    }
+
+    pub(super) fn update(&self, ui: &Ui, hit: &mut Response) -> bool {
+        let id = hit.id.with("navigation-keys");
+        if self.cancelled || !hit.enabled() {
+            hit.flags
+                .remove(Flags::FAKE_PRIMARY_CLICKED | Flags::CLICKED);
+            ui.data_mut(|d| d.remove::<(u64, [bool; 2])>(id));
+            return false;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        let previous = ui.data(|d| d.get_temp::<(u64, [bool; 2])>(id));
+        let mut held = [false; 2];
+        let mut key_up = false;
+        if hit.has_focus() {
+            if let Some((last, keys)) = previous
+                && frame.wrapping_sub(last) <= 1
+            {
+                held = keys;
+            }
+            // Commit on matching key release and preserve keyboard-independent actions.
+            ui.input(|input| {
+                for event in &input.events {
+                    if let Event::Key {
+                        key,
+                        pressed,
+                        repeat,
+                        ..
+                    } = *event
+                    {
+                        match key {
+                            Key::Enter | Key::Space => {
+                                let slot = &mut held[usize::from(key == Key::Space)];
+                                if pressed {
+                                    hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
+                                    *slot |= !repeat;
+                                } else {
+                                    key_up |= std::mem::take(slot);
+                                }
+                            }
+                            Key::Escape if pressed => held = [false; 2],
+                            _ => {}
+                        }
+                    }
+                }
+            });
+        }
+        if held.contains(&true) {
+            ui.data_mut(|d| d.insert_temp(id, (frame, held)));
+        } else if previous.is_some() {
+            ui.data_mut(|d| d.remove::<(u64, [bool; 2])>(id));
+        }
+        let tapped = self.tap == Some(hit.id);
+        if !tapped && hit.clicked_by(PointerButton::Primary) {
+            hit.flags.remove(Flags::CLICKED);
+        }
+        if key_up || (tapped && !hit.clicked()) {
+            hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+        }
+        held.contains(&true) || self.held == Some(hit.id)
+    }
+}

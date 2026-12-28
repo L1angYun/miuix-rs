@@ -5,7 +5,7 @@
 
 use egui::{
     Color32, ColorImage, Context, Id, Mesh, Painter, Pos2, Rect, TextureHandle, TextureOptions,
-    Vec2, pos2,
+    Vec2,
 };
 use miuix::geometry::squircle_points;
 
@@ -37,8 +37,9 @@ pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
     // Compose sizes the tile and the image in physical pixels before the
     // scroll animation scales their common graphics layer.
     let ppp = painter.pixels_per_point();
-    let side = |dp: f32| (dp * ppp).round() * scale / ppp;
-    let tile = Rect::from_center_size(center, Vec2::splat(side(88.)));
+    let tile_px = (88. * ppp).round();
+    let image_px = (74. * ppp).round();
+    let tile = Rect::from_center_size(center, Vec2::splat(tile_px * scale / ppp));
     if !painter.is_visible() || painter.opacity() <= 0. || !painter.clip_rect().intersects(tile) {
         return;
     }
@@ -46,6 +47,11 @@ pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
     if contour.len() < 3 {
         return;
     }
+    // Alignment.Center rounds the child's placement, too. For an odd
+    // remainder the extra pixel is on the left and top, before scaling.
+    let inset_px = ((tile_px - image_px) * 0.5).round();
+    let image_min = tile.min + Vec2::splat(inset_px * scale / ppp);
+    let image_side = image_px * scale / ppp;
     // All four edges of the original PNG are opaque white. ClampToEdge
     // extends them across the 7dp surround, so the artwork and its tile
     // fade together exactly once, like the single graphicsLayer in Kotlin.
@@ -54,10 +60,10 @@ pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
     path.add_line_loop(&contour);
     let mut mesh = Mesh::with_texture(handle.id());
     path.fill_with_uv(
-        painter.pixels_per_point().recip(),
+        ppp.recip(),
         Color32::WHITE,
         handle.id(),
-        |p| pos2(0.5, 0.5) + (p - center) / side(74.),
+        |p| ((p - image_min) / image_side).to_pos2(),
         &mut mesh,
     );
     painter.add(mesh);
@@ -66,7 +72,7 @@ pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{LayerId, Shape};
+    use egui::{LayerId, Shape, pos2};
 
     #[test]
     fn launcher_has_the_original_facets_and_white_surround() {
@@ -81,6 +87,44 @@ mod tests {
         assert_eq!(image[(240, 360)], Color32::from_rgb(47, 83, 155));
         assert_eq!(image[(360, 360)], Color32::from_rgb(233, 243, 255));
         assert_eq!(image[(360, 590)], Color32::from_rgb(37, 97, 203));
+    }
+
+    #[test]
+    fn image_placement_rounds_in_pixels_before_scroll_scaling() {
+        let ctx = Context::default();
+        let center = pos2(136., 239.2);
+        for (density, tile_px, image_px, inset_px) in [
+            (1., 88., 74., 7.),
+            (1.25, 110., 93., 9.),
+            (1.5, 132., 111., 11.),
+            (1.75, 154., 130., 12.),
+        ] {
+            for scale in [1., 0.975, 0.95] {
+                let mut input = egui::RawInput::default();
+                input
+                    .viewports
+                    .entry(input.viewport_id)
+                    .or_default()
+                    .native_pixels_per_point = Some(density);
+                let frame = ctx.run(input, |ctx| {
+                    paint(&ctx.layer_painter(LayerId::background()), center, scale);
+                });
+                assert_eq!(frame.pixels_per_point, density);
+                let Shape::Mesh(mesh) = &frame.shapes[0].shape else {
+                    panic!("expected launcher mesh")
+                };
+                // Reconstruct the image origin from the texture mapping in
+                // unscaled tile pixels, independently of the contour's AA.
+                for v in &mesh.vertices {
+                    let pixel = (v.pos - center) * (density / scale) + Vec2::splat(tile_px * 0.5);
+                    let origin = pixel - v.uv.to_vec2() * image_px;
+                    assert!(
+                        (origin - Vec2::splat(inset_px)).length() < 0.001,
+                        "density={density} scale={scale} origin={origin:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -21,13 +21,14 @@
 //! # }
 //! ```
 
-mod alignment;
+pub(crate) mod alignment;
 mod paint;
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    GlassBarFilter, GlassIcon, GlassPress, GlassSurface, Palette, remember_visibility_press_guard,
+    GlassBarFilter, GlassIcon, GlassPress, GlassSurface, Palette, appbar::Titles,
+    remember_visibility_press_guard, typography::platform_dp,
 };
 use egui::emath::GuiRounding;
 use egui::{
@@ -40,6 +41,7 @@ const ROW: f32 = 52.;
 const TITLE_INSET: f32 = 26.;
 const GAP: f32 = 12.;
 type Alternate<'a> = Box<dyn FnOnce(&mut GlassTopAppBarSlot) + 'a>;
+type ProgressiveCapture = fn(&Ui, TextureId, f32) -> egui::PaintCallback;
 
 /// Collapsible glass header. Omit the backdrop to use palette fills and a fading band.
 #[must_use = "Call show or show_with_bottom to display the header"]
@@ -61,6 +63,7 @@ pub struct GlassTopAppBar<'a> {
     overhang: f32,
     progressive: bool,
     progressive_texture: Option<TextureId>,
+    progressive_capture: Option<ProgressiveCapture>,
     backdrop: Option<TextureId>,
     buttons: Buttons,
     alternate: bool,
@@ -84,7 +87,9 @@ impl<'a> GlassTopAppBar<'a> {
     pub const HORIZONTAL_PADDING: f32 = 12.;
     pub const MIN_TOP_INSET: f32 = 8.;
     pub const BAND_OVERHANG: f32 = 10.;
-    pub const PROGRESSIVE_BLUR_RADIUS: f32 = 32.;
+    pub const PROGRESSIVE_BLUR_RADIUS: f32 = 20.;
+    /// Minimum extension below the covered row when progressive blur is available.
+    pub const PROGRESSIVE_BLUR_OVERHANG: f32 = 18.;
 
     /// Without a scroll source the expanded title and full material are both visible.
     pub fn new(title: &'a str) -> Self {
@@ -106,6 +111,7 @@ impl<'a> GlassTopAppBar<'a> {
             overhang: Self::BAND_OVERHANG,
             progressive: false,
             progressive_texture: None,
+            progressive_capture: None,
             backdrop: None,
             buttons: Buttons {
                 size: Self::BUTTON_SIZE,
@@ -225,6 +231,18 @@ impl<'a> GlassTopAppBar<'a> {
         self
     }
 
+    /// Prepare the host's [Self::progressive_texture] directly before the visible
+    /// band, including while fading out. The final argument is the fraction
+    /// covered by bottom content. The bar sets the returned callback's rectangle
+    /// to the measured band, including its overhang.
+    pub fn progressive_capture(
+        mut self,
+        capture: fn(&Ui, TextureId, f32) -> egui::PaintCallback,
+    ) -> Self {
+        self.progressive_capture = Some(capture);
+        self
+    }
+
     /// Optional isolated foreground blur for entering and exiting controls and titles.
     pub fn foreground_filter(mut self, filter: GlassBarFilter) -> Self {
         self.buttons.filter = Some(filter);
@@ -283,21 +301,42 @@ impl<'a> GlassTopAppBar<'a> {
     }
 
     /// Height reserved in an unscrolled list, excluding any bottom content.
+    /// Assumes empty control slots when measuring a wrapped compact subtitle.
     pub fn expanded_height(&self, ui: &Ui) -> f32 {
         let large = self.large(ui);
-        (self.fixed_height() + large.as_ref().map_or(0., paint::Titles::height)).round_ui()
+        let width = ui.available_width();
+        let padding = Self::HORIZONTAL_PADDING
+            .round_to_pixels(ui.pixels_per_point())
+            .min(width / 6.);
+        let remaining = width - 2. * (padding + GAP.round_to_pixels(ui.pixels_per_point()));
+        let compact_extra = if remaining > 0. {
+            let group = Titles::layout(ui, self.title, self.subtitle, remaining, false);
+            self.compact_extra(ui, &group)
+        } else {
+            0.
+        };
+        let expansion = large.as_ref().map_or(0., Titles::height);
+        (self.fixed_height(ui) + expansion.max(compact_extra)).round_ui()
     }
 
-    fn fixed_height(&self) -> f32 {
-        self.top + ROW + if self.subtitle.is_empty() { 4. } else { 8. }
+    fn compact_extra(&self, ui: &Ui, group: &Titles) -> f32 {
+        group.compact_top(ui, ROW) + group.height() - platform_dp(ui, ROW)
     }
 
-    fn floating(&self) -> bool {
-        self.overscroll < -1.
+    fn fixed_height(&self, ui: &Ui) -> f32 {
+        self.top
+            + platform_dp(ui, ROW)
+            + platform_dp(ui, if self.subtitle.is_empty() { 4. } else { 8. })
+    }
+
+    fn floating(&self, expansion: f32, density: f32) -> bool {
+        // Only list movement after title collapse contributes to contentOffset.
+        // Both thresholds in GlassTopAppBar.kt are one physical pixel.
+        self.overscroll * density < -1.
             || self.scrolled.unwrap_or_else(|| {
                 self.offset.map_or_else(
                     || self.fraction.is_none_or(|f| f > 0.),
-                    |offset| offset > 1.,
+                    |offset| offset > expansion + 1. / density,
                 )
             })
     }
@@ -332,13 +371,13 @@ impl<'a> GlassTopAppBar<'a> {
             let start = ui.available_rect_before_wrap().min;
             let width = ui.available_width().max(0.);
             let large = self.large(ui);
-            let expansion = large.as_ref().map_or(0., paint::Titles::height);
+            let expansion = large.as_ref().map_or(0., Titles::height);
             let fraction = self
                 .fraction
                 .unwrap_or_else(|| unit(self.offset.unwrap_or(0.) / expansion.max(1.)));
-            let height = self.fixed_height() + expansion * (1. - fraction);
+            let height = self.fixed_height(ui) + platform_dp(ui, expansion * (1. - fraction));
             let rect = Rect::from_min_size(start, vec2(width, height)).round_ui();
-            let floating = self.floating();
+            let floating = self.floating(expansion, ui.pixels_per_point());
             let animate = ui.style().animation_time > 0.;
             let fade = |name, time| {
                 ui.ctx().animate_bool_with_time(
@@ -352,8 +391,21 @@ impl<'a> GlassTopAppBar<'a> {
             let collapsible = self.expandable && (self.offset.is_some() || self.fraction.is_some());
             let band_alpha = self.background_alpha * if collapsible { fraction } else { mask };
             // Reserve the layer before controls so glass samples the finished band.
+            let capture = self
+                .progressive_capture
+                .zip(self.progressive_texture)
+                .filter(|_| {
+                    self.progressive && band_alpha > 0.001 && ui.ctx().screen_rect().is_positive()
+                })
+                .map(|(capture, texture)| (ui.painter().add(Shape::Noop), capture, texture));
             let background = ui.painter().add(Shape::Noop);
             let mut buttons = self.buttons;
+            if self.progressive
+                && self.backdrop.is_none()
+                && let Some(texture) = self.progressive_texture
+            {
+                buttons.surface = buttons.surface.backdrop_texture(texture);
+            }
             buttons.alpha *= material;
             let density = ui.pixels_per_point();
             let px = |points: f32| (points * density).round() / density;
@@ -399,7 +451,8 @@ impl<'a> GlassTopAppBar<'a> {
                 let available = px(x) - gap - inset(nav);
                 if available < px(48.) { 0. } else { available }
             });
-            self.titles(ui, rect, place(bounds), limit, large, fraction);
+            let rect = self.titles(ui, rect, place(bounds), limit, large, fraction);
+            let height = rect.height();
             let mut bottom_ui = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
                 Rect::from_min_max(
                     rect.left_bottom(),
@@ -410,13 +463,23 @@ impl<'a> GlassTopAppBar<'a> {
             let extra = bottom_ui.min_size().y;
             let total = Rect::from_min_size(start, vec2(width, height + extra)).round_ui();
             ui.expand_to_include_rect(total);
-            if band_alpha > 0.001 && ui.is_rect_visible(total.expand(self.overhang)) {
+            if band_alpha > 0.001 {
                 let covered = if collapsible {
-                    self.fixed_height()
+                    (height - expansion * (1. - fraction)).max(ROW)
                 } else {
                     height
-                };
-                let shape = self.band(ui, total, covered + extra, extra, band_alpha);
+                } + extra;
+                let band = self.band_rect(ui, total, covered);
+                if !ui.is_rect_visible(band) {
+                    return;
+                }
+                if let Some((index, capture, texture)) = capture {
+                    let start = (extra / band.height()).clamp(0., 0.95);
+                    let mut callback = capture(ui, texture, start);
+                    callback.rect = band;
+                    ui.painter().set(index, Shape::Callback(callback));
+                }
+                let shape = self.band(ui, total, covered, extra, band_alpha);
                 ui.painter().set(background, shape);
             }
         });

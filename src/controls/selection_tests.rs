@@ -35,6 +35,136 @@ fn run(
 }
 
 #[test]
+fn switch_uses_reading_direction_instead_of_slot_alignment() {
+    for (layout_rtl, reading, explicit, expected) in [
+        (true, None, None, true),
+        (true, Some(false), None, false),
+        (false, Some(true), None, true),
+        (true, Some(true), Some(false), false),
+        (false, None, Some(true), true),
+    ] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut checked = false;
+        let mut draw = |t, events| {
+            run(&ctx, t, events, |ui| {
+                let align = if layout_rtl {
+                    egui::Align::Max
+                } else {
+                    egui::Align::Min
+                };
+                let mut slot = egui::UiBuilder::new().layout(egui::Layout::top_down(align));
+                if let Some(rtl) = reading {
+                    slot = slot.ui_stack_info(crate::menus::direction_info(rtl));
+                }
+                ui.scope_builder(slot, |ui| {
+                    let mut switch = Switch::new(&mut checked);
+                    if let Some(rtl) = explicit {
+                        switch = switch.reverse_direction(rtl);
+                    }
+                    ui.add(switch)
+                })
+                .inner
+            })
+        };
+        let (hit, shapes) = draw(0., vec![]);
+        let start = hit.rect.left_center() + vec2(if expected { 35. } else { 14. }, 0.);
+        let end = hit.rect.left_center() + vec2(if expected { 14. } else { 35. }, 0.);
+        let thumb = |shapes: &[Shape], at| {
+            shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Circle(c) if c.center == at))
+        };
+        assert!(thumb(&shapes, start));
+        draw(0.1, vec![Event::PointerMoved(start), press(start, true)]);
+        assert!(!draw(0.2, vec![Event::PointerMoved(end)]).0.changed());
+        let (hit, shapes) = draw(0.3, vec![press(end, false)]);
+        assert!(hit.changed() && checked);
+        assert!(thumb(&shapes, end));
+    }
+}
+
+#[test]
+fn read_only_controls_leave_taps_to_the_row_and_keep_enabled_paint() {
+    for kind in 0..4 {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let draw = |t, events, passive, enabled| {
+            let mut row_clicked = false;
+            let (response, shapes) = run(&ctx, t, events, |ui| {
+                let row = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click()), |ui| {
+                    let mut checked = true;
+                    match (kind, passive) {
+                        (0, true) => ui.add_enabled(enabled, Switch::read_only(true)),
+                        (0, false) => ui.add_enabled(enabled, Switch::new(&mut checked)),
+                        (1 | 2, true) => ui.add_enabled(
+                            enabled,
+                            Checkbox::read_only(true).indeterminate(kind == 2),
+                        ),
+                        (1 | 2, false) => ui.add_enabled(
+                            enabled,
+                            Checkbox::new(&mut checked).indeterminate(kind == 2),
+                        ),
+                        (_, true) => ui.add_enabled(enabled, RadioButton::read_only(true)),
+                        (_, false) => ui.add_enabled(enabled, RadioButton::new(true)),
+                    }
+                });
+                row_clicked |= row.response.clicked();
+                row.inner
+            });
+            (response, row_clicked, shapes)
+        };
+        let (_, _, active) = draw(0., vec![], false, true);
+        let (hit, _, passive) = draw(0.1, vec![], true, true);
+        assert_eq!(active, passive, "kind {kind}");
+        assert!(hit.enabled() && !hit.sense.is_focusable() && !hit.sense.senses_click());
+        let p = if kind == 0 {
+            pos2(35., 14.)
+        } else {
+            hit.rect.center()
+        };
+        draw(
+            0.2,
+            vec![Event::PointerMoved(p), press(p, true)],
+            true,
+            true,
+        );
+        let (hit, row, _) = draw(0.3, vec![press(p, false)], true, true);
+        assert!(row, "kind {kind}");
+        assert!(!hit.clicked() && !hit.changed() && !hit.has_focus());
+        let (hit, _, _) = draw(0.4, vec![], true, false);
+        assert!(!hit.enabled());
+    }
+}
+
+#[test]
+fn a_control_becoming_read_only_cannot_replay_a_pending_click() {
+    for kind in 0..3 {
+        let ctx = Context::default();
+        let mut checked = false;
+        let mut draw = |time, events, interactive| {
+            run(&ctx, time, events, |ui| match (kind, interactive) {
+                (0, true) => ui.add(Switch::new(&mut checked)),
+                (0, false) => ui.add(Switch::read_only(checked)),
+                (1, true) => ui.add(Checkbox::new(&mut checked)),
+                (1, false) => ui.add(Checkbox::read_only(checked)),
+                (_, true) => ui.add(RadioButton::new(checked)),
+                (_, false) => ui.add(RadioButton::read_only(checked)),
+            })
+            .0
+        };
+        let hit = draw(0., vec![], true);
+        let p = hit.rect.center();
+        hit.request_focus();
+        draw(0.1, vec![Event::PointerMoved(p), press(p, true)], true);
+        let passive = draw(0.2, vec![press(p, false)], false);
+        assert!(!passive.clicked() && !passive.changed(), "kind {kind}");
+        assert!(!passive.has_focus(), "kind {kind}");
+        assert!(!checked);
+    }
+}
+
+#[test]
 fn only_the_twenty_point_thumb_can_begin_a_horizontal_drag() {
     for (origin, vertical) in [
         (pos2(30., 14.), false),
@@ -129,6 +259,102 @@ fn release_after_cancel_cannot_turn_a_press_into_a_click() {
         assert!(!stale.clicked() && !stale.changed());
         assert!(draw(0.04, vec![press(start, true), press(start, false)]).clicked());
         assert_eq!(checked, widget != 2);
+    }
+}
+
+#[test]
+fn temporarily_read_only_or_disabled_controls_drop_the_original_press() {
+    for widget in 0..4 {
+        for disable in [false, true] {
+            let ctx = Context::default();
+            let mut checked = false;
+            let mut draw = |time, events, interrupt| {
+                run(&ctx, time, events, |ui| {
+                    if disable && interrupt {
+                        ui.disable();
+                    }
+                    let passive = !disable && interrupt;
+                    match (widget, passive) {
+                        (0, true) => ui.add(Switch::read_only(checked)),
+                        (0, false) => ui.add(Switch::new(&mut checked)),
+                        (1, true) => ui.add(Checkbox::read_only(checked)),
+                        (1, false) => ui.add(Checkbox::new(&mut checked)),
+                        (2, true) => ui.add(RadioButton::read_only(checked)),
+                        (2, false) => ui.add(RadioButton::new(checked)),
+                        _ => {
+                            crate::Preference::new("Power")
+                                .interactive(!passive)
+                                .show(ui, |_| ())
+                                .response
+                        }
+                    }
+                })
+                .0
+            };
+            let hit = draw(0., vec![], false);
+            let at = if widget == 0 {
+                pos2(14., 14.)
+            } else {
+                hit.rect.center()
+            };
+            draw(0.01, vec![Event::PointerMoved(at), press(at, true)], false);
+            draw(0.02, vec![], true);
+            let stale = draw(0.03, vec![press(at, false)], false);
+            assert!(!stale.clicked() && !stale.changed(), "widget {widget}");
+            let next = draw(0.04, vec![press(at, true), press(at, false)], false);
+            assert!(next.clicked(), "widget {widget}");
+        }
+    }
+}
+
+#[test]
+fn preference_cancel_prevents_synthetic_click_and_held_keys_activate_once() {
+    for widget in 0..4 {
+        let ctx = Context::default();
+        let mut checked = false;
+        let mut draw = |time, events| {
+            run(&ctx, time, events, |ui| match widget {
+                0 => ui.add(Switch::new(&mut checked)),
+                1 => ui.add(Checkbox::new(&mut checked)),
+                2 => ui.add(RadioButton::new(checked)),
+                _ => {
+                    crate::Preference::new("Power")
+                        .clickable()
+                        .show(ui, |_| ())
+                        .response
+                }
+            })
+            .0
+        };
+        let at = draw(0., vec![]).rect.center();
+        draw(0.01, vec![Event::PointerMoved(at), press(at, true)]);
+        draw(
+            0.02,
+            vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(8),
+                phase: TouchPhase::Cancel,
+                pos: at,
+                force: None,
+            }],
+        );
+        let stale = draw(0.03, vec![press(at, false)]);
+        assert!(!stale.clicked() && !stale.changed());
+        stale.request_focus();
+        let key = |pressed, repeat| {
+            vec![Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        assert!(draw(0.04, key(true, false)).clicked());
+        assert!(!draw(0.05, key(true, true)).clicked());
+        assert!(!draw(0.06, key(false, false)).clicked());
+        assert!(draw(0.07, key(true, false)).clicked());
+        assert!(!checked);
     }
 }
 

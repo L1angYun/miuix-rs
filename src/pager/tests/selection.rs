@@ -167,3 +167,63 @@ fn user_takeover_and_click_back_to_the_old_target_supersede_previous_motion() {
     }
     assert_eq!(t.pager.position(), 4.);
 }
+
+#[test]
+fn navigation_matches_desktop_physical_offsets_at_sixty_hz() {
+    // HorizontalScrollAxisRange of a 720 px ImageComposeScene from
+    // GestureProbe, 60 Hz, starting at the Home -> Icon release.
+    let measured = [
+        25, 89, 170, 252, 335, 410, 472, 528, 574, 609, 638, 661, 678, 691, 700, 707, 712, 716,
+        718, 719,
+    ];
+    for rate in [60, 120, 240] {
+        let mut p = PagerState::new(0);
+        p.select(1);
+        for (i, x) in measured.iter().enumerate() {
+            for _ in 0..rate / 60 {
+                p.step(1. / rate as f32, 720., 4);
+            }
+            assert_eq!(
+                (p.position() * 720.).round() as i32,
+                *x,
+                "frame {} at {rate} Hz",
+                i + 1
+            );
+        }
+    }
+}
+
+#[test]
+fn wide_navigation_snap_never_short_circuits_a_manual_release() {
+    let mut t = Tabs::new(0);
+    t.pager.position = 0.65;
+    t.pager.release(0., 400.);
+    t.selected = 1;
+    let viewport = Rect::from_min_size(Pos2::ZERO, vec2(400., 500.));
+    let _ = t.ctx.run(RawInput::default(), |ctx| {
+        t.selected = t
+            .pager
+            .update_selection(ctx, t.selected, 5, viewport, Some(t.mode), true);
+    });
+    assert!((0.65..1.).contains(&t.pager.position()));
+    assert_eq!(t.selected, 1);
+    let _ = t.ctx.run(RawInput::default(), |ctx| {
+        t.selected = t
+            .pager
+            .update_selection(ctx, 3, 5, viewport, Some(t.mode), true);
+    });
+    assert_eq!(t.pager.position(), 3.);
+}
+
+#[test]
+fn velocity_is_transferred_in_pages_per_second_and_reset_on_retarget() {
+    let mut p = PagerState::new(0);
+    p.position = 0.25;
+    p.release(14_400., 720.);
+    assert_eq!(p.velocity, 20.);
+    p.step(1. / 60., 720., 4);
+    assert_ne!(p.spring_remainder_ns, 0);
+    p.select(0);
+    assert_eq!(p.spring_remainder_ns, 0);
+    assert_eq!(p.velocity, 0.);
+}

@@ -6,7 +6,7 @@ use super::Indication;
 use crate::{
     Colors, Palette, Symbol,
     geometry::{squircle_points_with_extension, squircle_shape},
-    typography::{TextStyle, TextStyles},
+    typography::{FontWeight, TextStyle, TextStyles},
 };
 use egui::{
     Align, Color32, CursorIcon, Galley, Id, Key, Layout, Margin, Rect, Response, ScrollArea, Sense,
@@ -239,7 +239,14 @@ struct Segment {
 impl BreadcrumbBar<'_> {
     fn layout(&self, ui: &Ui, enabled: bool, colors: BreadcrumbBarColors) -> Vec<Segment> {
         let mut x = 0.;
-        let normal = TextStyles::default().body2;
+        // BreadcrumbBar.kt overrides only fontSize and fontWeight on Text.
+        // The line height still comes from the enclosing main text style.
+        let styles = TextStyles::of(ui);
+        let normal = TextStyle {
+            font_size: styles.body2.font_size,
+            font_weight: FontWeight::Normal,
+            ..styles.main
+        };
         let padding = 2. * Self::ITEM_HORIZONTAL_PADDING;
         let available = (self.max_width - padding).max(0.);
         (0..self.items.len())
@@ -255,7 +262,6 @@ impl BreadcrumbBar<'_> {
                 };
                 let mut job = style.layout_job(ui, self.items.label(index), ink, available);
                 job.wrap = TextWrapping::truncate_at_width(available);
-                job.break_on_newline = false;
                 let label = ui.painter().layout_job(job);
                 let start = x;
                 let width = (label.size().x + padding).min(self.max_width);

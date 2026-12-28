@@ -7,7 +7,7 @@
 //! ```
 //! # fn example(ui: &mut egui::Ui) {
 //! use miuix::typography::TextStyles;
-//! let styles = TextStyles::default();
+//! let styles = TextStyles::of(ui);
 //! let job = styles.paragraph.layout_job(
 //!     ui, "A paragraph of text", ui.visuals().text_color(), ui.available_width(),
 //! );
@@ -23,6 +23,8 @@ use egui::{
 use std::sync::Arc;
 mod advances;
 pub(crate) mod mask;
+#[cfg(test)]
+mod theme_tests;
 
 /// Use the host font's own ascender, descender and advances for desktop
 /// text. Mobile layouts default to the more compact Miuix line boxes.
@@ -46,11 +48,23 @@ pub fn platform_dp(ui: &Ui, dp: f32) -> f32 {
     }
 }
 
+// An empty optional font stack is a valid egui registration, but it has
+// neither a usable glyph nor a baseline. Treat it like an absent family.
+fn installed(defs: &egui::FontDefinitions, family: &FontFamily) -> bool {
+    defs.families
+        .get(family)
+        .is_some_and(|stack| !stack.is_empty())
+}
+
+fn has_family(ctx: &egui::Context, family: &FontFamily) -> bool {
+    ctx.fonts(|fonts| installed(fonts.lock().fonts.definitions(), family))
+}
+
 fn platform_enabled(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<bool>(egui::Id::new("miuix::platform_font_metrics"))
             .unwrap_or(false)
-    }) && ctx.fonts(|fonts| fonts.families().contains(&FontWeight::Normal.family()))
+    }) && has_family(ctx, &FontWeight::Normal.family())
 }
 
 #[derive(Clone)]
@@ -110,6 +124,36 @@ impl FontWeight {
             .into(),
         )
     }
+
+    fn resolve(self, defs: &egui::FontDefinitions) -> FontFamily {
+        let requested = self.family();
+        if installed(defs, &requested) {
+            return requested;
+        }
+        if self == Self::Bold {
+            let subtitle = FontFamily::Name("Miuix Subtitle".into());
+            if installed(defs, &subtitle) {
+                return subtitle;
+            }
+        }
+        // A host can register only the regular Miuix face, or omit a
+        // weight. Keep the same family for measurement and painting. For
+        // weights above Medium prefer a heavier face before lighter ones.
+        let regular = Self::Normal.family();
+        if !installed(defs, &regular) {
+            return FontFamily::Proportional;
+        }
+        let alternatives: &[Self] = match self {
+            Self::Semibold => &[Self::Bold, Self::Medium],
+            Self::Bold => &[Self::Semibold, Self::Medium],
+            Self::Normal | Self::Medium => &[],
+        };
+        alternatives
+            .iter()
+            .map(|weight| weight.family())
+            .find(|family| installed(defs, family))
+            .unwrap_or(regular)
+    }
 }
 
 /// Optional regular face for small controls. The host can tune it separately
@@ -164,18 +208,7 @@ impl TextStyle {
 
     /// Resolve the face without requiring an application to bundle MiSans.
     pub fn font_id(self, ui: &Ui) -> FontId {
-        let family = ui.fonts(|fonts| {
-            let names = fonts.families();
-            let face = self.font_weight.family();
-            if names.contains(&face) {
-                return face;
-            }
-            let subtitle = FontFamily::Name("Miuix Subtitle".into());
-            if self.font_weight == FontWeight::Bold && names.contains(&subtitle) {
-                return subtitle;
-            }
-            FontFamily::Proportional
-        });
+        let family = ui.fonts(|fonts| self.font_weight.resolve(fonts.lock().fonts.definitions()));
         FontId::new(self.font_size, family)
     }
 
@@ -188,7 +221,7 @@ impl TextStyle {
             return None;
         }
         let font = self.font_id(ui);
-        if font.family != self.font_weight.family() {
+        if font.family == FontFamily::Proportional {
             return None;
         }
         advances::single_line_width(ui, &font, text)
@@ -198,7 +231,7 @@ impl TextStyle {
     pub fn control_font_id(self, ui: &Ui) -> FontId {
         if self.font_weight == FontWeight::Normal && !uses_platform_metrics(ui) {
             let family = control_family();
-            if ui.fonts(|fonts| fonts.families().contains(&family)) {
+            if has_family(ui.ctx(), &family) {
                 return FontId::new(self.font_size, family);
             }
         }
@@ -237,23 +270,24 @@ impl TextStyle {
     /// the actual rasterized baseline so rounding the em size cannot move
     /// Latin text and ideographs by different amounts at fractional scales.
     pub fn galley_offset(self, ui: &Ui, galley: &Galley) -> Vec2 {
-        let Some(row) = galley.rows.first() else {
+        // Glyph positions are relative to their row. Blank lines have no
+        // glyphs and must not disable baseline correction for later lines.
+        let Some(row) = galley.rows.iter().find(|row| !row.glyphs.is_empty()) else {
             return Vec2::ZERO;
         };
-        let Some(first) = row.glyphs.first() else {
-            return Vec2::ZERO;
-        };
-        let family = self.font_weight.family();
-        if !galley
-            .job
-            .sections
-            .iter()
-            .any(|section| section.format.font_id.family == family)
+        let first = &row.glyphs[0];
+        let font = self.font_id(ui);
+        if font.family == FontFamily::Proportional
+            || !galley
+                .job
+                .sections
+                .iter()
+                .any(|section| section.format.font_id.family == font.family)
         {
             return vec2(0., self.top_offset(ui));
         }
         if uses_platform_metrics(ui)
-            && let Some(info) = face_metrics(ui.ctx(), &self.font_id(ui))
+            && let Some(info) = face_metrics(ui.ctx(), &font)
         {
             let scale = ui.pixels_per_point();
             let leading = self
@@ -327,9 +361,14 @@ impl TextStyle {
         format.line_height = Some(self.line_height_for(ui));
         let mut job = LayoutJob::default();
         job.wrap.max_width = max_width;
-        if format.font_id.family == self.font_weight.family() && !text.is_empty() {
+        if format.font_id.family != FontFamily::Proportional && !text.is_empty() {
             if uses_platform_metrics(ui) {
-                advances::append(ui, text, &format, &mut job);
+                // Shaping can fall back for a missing glyph or a complex
+                // cluster. Keep that decision local to its paragraph so
+                // unrelated paragraphs retain their advances and wrapping.
+                for paragraph in text.split_inclusive('\n') {
+                    advances::append(ui, paragraph, &format, &mut job);
+                }
             } else {
                 layout_misans(ui, text, &format, &mut job);
             }
@@ -346,28 +385,28 @@ impl TextStyle {
 pub(crate) fn app_bar_line(
     ui: &Ui,
     text: &str,
-    size: f32,
+    style: TextStyle,
     color: Color32,
     width: f32,
-    large: bool,
+    wrap: bool,
 ) -> Arc<Galley> {
-    let style = TextStyle::new(size);
     let font = style.font_id(ui);
-    let mut job =
-        if font.family == FontWeight::Normal.family() && (large || !text.contains(['\n', '\r'])) {
-            let mut job = style.layout_job(ui, text, color, width);
-            let scale = ui.pixels_per_point();
-            let line = (style.line_height_for(ui) * scale).round() / scale;
-            for section in &mut job.sections {
-                section.format.line_height = Some(line);
-            }
-            job
-        } else if large {
-            LayoutJob::simple(text.to_owned(), font, color, width)
-        } else {
-            LayoutJob::simple_singleline(text.to_owned(), font, color)
-        };
-    if large {
+    let mut job = if (font.family != FontFamily::Proportional || style.line_height_em.is_some())
+        && (wrap || !text.contains(['\n', '\r']))
+    {
+        let mut job = style.layout_job(ui, text, color, width);
+        let scale = ui.pixels_per_point();
+        let line = (style.line_height_for(ui) * scale).round() / scale;
+        for section in &mut job.sections {
+            section.format.line_height = Some(line);
+        }
+        job
+    } else if wrap {
+        LayoutJob::simple(text.to_owned(), font, color, width)
+    } else {
+        LayoutJob::simple_singleline(text.to_owned(), font, color)
+    };
+    if wrap {
         if ui.layout().prefer_right_to_left() {
             job.halign = egui::Align::Max;
         }
@@ -381,14 +420,12 @@ pub(crate) fn app_bar_line(
 }
 
 /// Offset only the ink. The measured line box drives the collapse distance.
-pub(crate) fn app_bar_baseline(ui: &Ui, line: &Galley) -> f32 {
+pub(crate) fn app_bar_baseline(ui: &Ui, line: &Galley, style: TextStyle) -> f32 {
     let Some(section) = line.job.sections.first() else {
         return 0.;
     };
-    if section.format.font_id.family == FontWeight::Normal.family() {
-        TextStyle::new(section.format.font_id.size)
-            .galley_offset(ui, line)
-            .y
+    if section.format.font_id.family != FontFamily::Proportional || style.line_height_em.is_some() {
+        style.galley_offset(ui, line).y
     } else {
         0.
     }
@@ -467,7 +504,27 @@ fn layout_misans(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) 
     });
 }
 
+const TEXT_STYLES: &str = "miuix.text_styles";
+
 /// The same fourteen independently configurable roles as MiuixTheme.textStyles.
+///
+/// Install a context-wide scale with [Self::apply]. To change only some roles
+/// in a group, copy the current scale and call [Self::scope] on the result.
+///
+/// ```
+/// # fn example(ui: &mut egui::Ui) {
+/// use miuix::{Button, Text, typography::{TextStyle, TextStyles}};
+/// let styles = TextStyles {
+///     main: TextStyle::new(20.),
+///     button: TextStyle::new(18.).medium(),
+///     ..TextStyles::of(ui)
+/// };
+/// styles.scope(ui, |ui| {
+///     ui.add(Text::new("Display settings"));
+///     ui.add(Button::new("Apply"));
+/// });
+/// # }
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextStyles {
     pub main: TextStyle,
@@ -508,6 +565,43 @@ impl Default for TextStyles {
 }
 
 impl TextStyles {
+    /// Install the context-wide text scale. Changing the color scheme preserves
+    /// this setting. Apply [Self::default] to restore the original scale.
+    pub fn apply(self, ctx: &egui::Context) {
+        let changed = ctx.data_mut(|data| {
+            let id = egui::Id::new(TEXT_STYLES);
+            if data.get_temp::<Self>(id).unwrap_or_default() == self {
+                return false;
+            }
+            data.insert_temp(id, self);
+            true
+        });
+        if changed {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Read the nearest enclosing text scale, falling back to the context's
+    /// scale and then the Miuix defaults.
+    pub fn of(ui: &Ui) -> Self {
+        ui.stack()
+            .iter()
+            .find_map(|node| node.tags().get_downcast::<Self>(TEXT_STYLES).copied())
+            .or_else(|| ui.data(|data| data.get_temp::<Self>(egui::Id::new(TEXT_STYLES))))
+            .unwrap_or_default()
+    }
+
+    /// Use this scale for the closure and its child UIs, leaving sibling
+    /// widgets and the context-wide scale unchanged.
+    pub fn scope<R>(
+        self,
+        ui: &mut Ui,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let info = egui::UiStackInfo::default().with_tag_value(TEXT_STYLES, self);
+        ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), content)
+    }
+
     /// Named styles in the order used by TextStylePage.
     pub fn entries(&self) -> [(&'static str, TextStyle); 14] {
         [
@@ -532,6 +626,35 @@ impl TextStyles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_styles_survive_scheme_changes_and_reset_per_context() {
+        let ctx = egui::Context::default();
+        let other = egui::Context::default();
+        let custom = TextStyles {
+            main: TextStyle::new(19.).medium(),
+            subtitle: TextStyle::new(16.).bold(),
+            ..Default::default()
+        };
+        let check = |ctx: &egui::Context, expected: TextStyles| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(TextStyles::of(ui), expected);
+                    let layout = crate::Text::new("Main").layout(ui, Vec2::INFINITY);
+                    assert_eq!(layout.font_size, expected.main.font_size);
+                });
+            });
+        };
+        check(&ctx, TextStyles::default());
+        custom.apply(&ctx);
+        crate::Colors::fixed(true).apply(&ctx);
+        check(&ctx, custom);
+        check(&other, TextStyles::default());
+        crate::Palette::LIGHT.apply(&ctx);
+        check(&ctx, custom);
+        TextStyles::default().apply(&ctx);
+        check(&ctx, TextStyles::default());
+    }
 
     #[test]
     fn text_scale_matches_upstream() {
@@ -698,6 +821,124 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn text_styles_resolve_missing_weights_before_measuring_or_painting() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let stack = defs.families[&FontFamily::Monospace].clone();
+        for family in [
+            FontWeight::Normal.family(),
+            FontWeight::Bold.family(),
+            control_family(),
+        ] {
+            defs.families.insert(family, stack.clone());
+        }
+        defs.families.insert(FontWeight::Medium.family(), vec![]);
+        ctx.set_fonts(defs);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = TextStyle::new(17.);
+                let medium = style.medium();
+                assert_eq!(medium.font_id(ui), style.font_id(ui));
+                assert_eq!(style.semibold().font_id(ui), style.bold().font_id(ui));
+                for platform in [false, true, false] {
+                    set_platform_metrics(ctx, platform);
+                    assert_eq!(uses_platform_metrics(ui), platform);
+                    let control = if platform {
+                        FontWeight::Normal.family()
+                    } else {
+                        control_family()
+                    };
+                    assert_eq!(style.control_font_id(ui).family, control);
+                    assert_eq!(medium.control_font_id(ui), style.font_id(ui));
+                    let layout = |s: TextStyle| s.layout_galley(ui, "MMMM", Color32::WHITE, 120.);
+                    let line = layout(medium);
+                    assert_eq!(line.job, layout(style).job);
+                    assert_eq!(
+                        medium.galley_offset(ui, &line),
+                        style.galley_offset(ui, &line)
+                    );
+                    let width = medium.single_line_width(ui, "MMMM");
+                    assert_eq!(width.is_some(), platform);
+                    assert_eq!(width, style.single_line_width(ui, "MMMM"));
+                }
+            });
+        });
+        let mut empty = egui::FontDefinitions::default();
+        empty.families.insert(FontWeight::Normal.family(), vec![]);
+        empty.families.insert(control_family(), vec![]);
+        ctx.set_fonts(empty);
+        set_platform_metrics(&ctx, true);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(!uses_platform_metrics(ui));
+                let style = TextStyle::new(17.);
+                assert_eq!(style.control_font_id(ui), FontId::proportional(17.));
+                assert_eq!(style.medium().font_id(ui), FontId::proportional(17.));
+                assert_eq!(style.line_height_for(ui), style.line_height_points());
+            });
+        });
+    }
+
+    #[test]
+    fn text_styles_keep_the_first_visible_baseline_after_empty_lines() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let stack = defs.families[&FontFamily::Proportional].clone();
+        defs.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(defs);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for platform in [false, true] {
+                    set_platform_metrics(ctx, platform);
+                    let style = TextStyle::new(18.).line_height(2.);
+                    let measure = |text| style.layout_galley(ui, text, Color32::WHITE, 200.);
+                    let plain = measure("Heading");
+                    let spaced = measure("\n\nHeading");
+                    let baseline = |g: &Galley, index: usize| {
+                        style.galley_offset(ui, g).y + g.rows[index].glyphs[0].pos.y
+                    };
+                    assert_eq!(spaced.rows[2].pos.y, 72.);
+                    assert_eq!(baseline(&plain, 0), baseline(&spaced, 2));
+                    assert_eq!(style.galley_offset(ui, &measure("\n\n")), Vec2::ZERO);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn text_styles_keep_wrapping_when_other_paragraphs_need_fallback() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let stack = defs.families[&FontFamily::Proportional].clone();
+        defs.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(defs);
+        set_platform_metrics(&ctx, true);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = TextStyle::new(17.);
+                let measure = |text: &str| style.layout_galley(ui, text, Color32::WHITE, 84.);
+                let paragraph = "Wide labels on a narrow screen";
+                let reference = measure(paragraph);
+                assert!(reference.rows.len() > 1);
+                assert!(reference.job.sections.len() > 1);
+                for suffix in ["\u{10ffff}".to_owned(), "more content\n".repeat(400)] {
+                    let text = format!("{paragraph}\n{suffix}");
+                    let multi = measure(&text);
+                    assert_eq!(multi.text(), text);
+                    assert!(multi.rows[reference.rows.len() - 1].ends_with_newline);
+                    for (a, b) in reference.rows.iter().zip(&multi.rows) {
+                        assert_eq!(a.text(), b.text());
+                        assert_eq!(a.size, b.size);
+                        for (a, b) in a.glyphs.iter().zip(&b.glyphs) {
+                            assert_eq!(a.pos, b.pos);
+                        }
+                    }
+                }
+            });
+        });
     }
 
     #[test]

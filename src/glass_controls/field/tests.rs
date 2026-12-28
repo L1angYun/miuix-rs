@@ -2,7 +2,8 @@
 
 use super::*;
 use egui::{
-    CentralPanel, Context, Frame, FullOutput, PointerButton, Pos2, RawInput, Sense,
+    CentralPanel, Context, Event, Frame, FullOutput, ImeEvent, Key, Modifiers, PointerButton, Pos2,
+    RawInput, Sense,
     text::{CCursor, CCursorRange},
 };
 
@@ -63,6 +64,32 @@ fn colors_follow_linear_background_luminance_even_when_disabled() {
             .any(|s| matches!(&s.shape, Shape::Text(t)
         if t.galley.job.sections[0].format.color == label))
     );
+}
+
+#[test]
+fn scoped_main_style_applies_to_the_value_while_explicit_font_takes_precedence() {
+    let ctx = Context::default();
+    let output = frame(&ctx, vec![], |ui| {
+        let styles = TextStyles {
+            main: TextStyle::new(24.),
+            ..Default::default()
+        };
+        styles.scope(ui, |ui| {
+            ui.add(GlassTextField::new(&mut "glass".to_owned()));
+            ui.add(crate::TextField::new(&mut "regular".to_owned()));
+            ui.add(crate::TextField::new(&mut "override".to_owned()).font(FontId::monospace(19.)));
+        });
+        ui.add(GlassTextField::new(&mut "default".to_owned()));
+    });
+    for (value, size) in [
+        ("glass", 24.),
+        ("regular", 24.),
+        ("override", 19.),
+        ("default", 17.),
+    ] {
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text() == value && t.galley.job.sections[0].format.font_id.size == size)));
+    }
 }
 
 #[test]
@@ -197,6 +224,35 @@ fn typing_and_erasing_update_the_caret_and_label_in_the_same_frame() {
     let removed = draw(vec![key(Key::Backspace)]);
     assert_eq!(anchor(&removed), anchor(&before));
     assert_eq!(painted(&removed, "Name"), painted(&before, "Name"));
+}
+
+#[test]
+fn scaled_floating_field_keeps_ime_viewport_and_caret_stable_after_commit() {
+    let ctx = Context::default();
+    let id = Id::new("scaled field");
+    let mut text = String::new();
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ctx.set_transform_layer(
+                ui.layer_id(),
+                egui::emath::TSTransform::new(vec2(7., 11.), 1.5),
+            );
+            ui.add(GlassTextField::new(&mut text).id(id).label("Name"));
+        })
+        .platform_output
+        .ime
+    };
+    draw(vec![]);
+    ctx.memory_mut(|m| m.request_focus(id));
+    let before = draw(vec![]).unwrap();
+    let entered = draw(vec![Event::Ime(ImeEvent::Commit("名".into()))]).unwrap();
+    let settled = draw(vec![]).unwrap();
+    assert_eq!(entered.rect, settled.rect);
+    assert_eq!(entered.cursor_rect, settled.cursor_rect);
+    assert_eq!(entered.cursor_rect.top() - before.cursor_rect.top(), 12.);
+    let erased = draw(vec![key(Key::Backspace)]).unwrap();
+    assert_eq!(erased.rect, before.rect);
+    assert_eq!(erased.cursor_rect, before.cursor_rect);
 }
 
 #[test]
