@@ -78,6 +78,24 @@ fn standalone_clicks_ignore_disabled_rows_and_keep_sibling_focus_ids() {
 }
 
 #[test]
+fn disabling_a_pressed_standalone_choice_cancels_that_press() {
+    let ctx = Context::default();
+    let run = |enabled, events| {
+        let mut hit = None;
+        frame(&ctx, events, |ui| {
+            hit = Some(ui.add(DropdownRow::new("Choice").enabled(enabled)));
+        });
+        hit.unwrap()
+    };
+    let pos = run(true, vec![]).rect.center();
+    run(true, vec![Event::PointerMoved(pos), button(pos, true)]);
+    run(false, vec![]);
+    run(true, vec![]);
+    assert!(!run(true, vec![button(pos, false)]).clicked());
+    assert!(run(true, vec![button(pos, true), button(pos, false)]).clicked());
+}
+
+#[test]
 fn standalone_submenu_activates_on_the_logical_forward_arrow() {
     for rtl in [false, true] {
         let ctx = Context::default();

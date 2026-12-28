@@ -57,7 +57,7 @@ pub struct Settings {
     scale: f32,
     applied_scale: f32,
     scale_input: Option<scale::ScaleDialog>,
-    scroll_end_haptic: bool,
+    pub(crate) scroll_end_haptic: bool,
     license: bool,
     pub transition_style: usize,
     pub corner_clip: bool,

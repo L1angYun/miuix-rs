@@ -38,6 +38,9 @@ fn focus(ui: &Ui, response: &Response, color: Color32) {
     }
 }
 
+mod haptics;
+pub(crate) use haptics::SliderFeedback;
+pub use haptics::SliderHapticEffect;
 mod selection;
 pub(crate) use selection::cancel_press;
 
@@ -149,11 +152,21 @@ impl Widget for Checkbox<'_> {
             target.is_some(),
         );
         if let Some(value) = target
+            && response.enabled()
             && response.clicked()
         {
             checked = !checked;
             *value = checked;
             response.mark_changed();
+            if self.mixed {
+                crate::haptic::perform_haptic_feedback(
+                    ui.ctx(),
+                    response.id,
+                    crate::haptic::HapticFeedbackType::SegmentTick,
+                );
+            } else {
+                haptics::toggle(ui, response.id, checked);
+            }
         }
         let mixed = self.mixed && !response.changed();
         response.widget_info(|| {
@@ -201,6 +214,9 @@ impl Widget for RadioButton {
             Vec2::splat(crate::typography::platform_dp(ui, 26.)),
             self.interactive,
         );
+        if self.interactive && response.enabled() && response.clicked() {
+            haptics::toggle(ui, response.id, !self.selected);
+        }
         response.widget_info(|| {
             WidgetInfo::selected(
                 WidgetType::RadioButton,
@@ -428,6 +444,7 @@ struct SliderPress {
 pub(crate) struct SliderPointer {
     pub origin: Pos2,
     pub pos: Pos2,
+    pub input_index: usize,
     pub started: bool,
     pub moved: bool,
     pub tap: bool,
@@ -439,11 +456,18 @@ pub(crate) struct SliderGesture {
     pub pressed: bool,
     pub pending: Option<Pos2>,
     pub cancelled: bool,
+    earlier: Vec<SliderPointer>,
     pub edit: Option<SliderPointer>,
     pub finished: bool,
 }
 
 impl SliderGesture {
+    // Keep the common zero/one-move case allocation-free. The final sample
+    // also carries release, so an up event cannot repeat a rejected edit.
+    pub fn samples(&self) -> impl DoubleEndedIterator<Item = &SliderPointer> {
+        self.earlier.iter().chain(self.edit.iter())
+    }
+
     // Resolve the thumb and offset against the value at pointer down, even
     // when the caller updates it before we exceed touch slop.
     pub fn grabbed<T: Copy + Send + Sync + 'static>(&self, ui: &Ui, id: Id, current: T) -> T {
@@ -455,7 +479,9 @@ impl SliderGesture {
         }
         current
     }
+}
 
+impl SliderPointer {
     // Compose tracks the last value sent during the drag independently of
     // the value supplied by the caller. A rejected edit must not be retried
     // on idle frames, at the same discrete stop, or on pointer release.
@@ -466,19 +492,16 @@ impl SliderGesture {
         current: T,
         candidate: T,
     ) -> bool {
-        let Some(pointer) = &self.edit else {
-            return false;
-        };
-        if pointer.tap {
+        if self.tap {
             return current != candidate;
         }
-        if !pointer.moved {
+        if !self.moved {
             return false;
         }
         let id = id.with("slider-last-value");
         ui.data_mut(|data| {
             let last = data.get_temp_mut_or(id, current);
-            if pointer.started {
+            if self.started {
                 *last = current;
             }
             let changed = *last != candidate;
@@ -488,12 +511,15 @@ impl SliderGesture {
             changed
         })
     }
+}
 
+impl SliderGesture {
     pub fn clear_values<T: Send + Sync + 'static>(&self, ui: &Ui, id: Id) {
         if self.finished || self.cancelled {
             ui.data_mut(|d| {
                 d.remove::<T>(id.with("slider-down-value"));
                 d.remove::<T>(id.with("slider-last-value"));
+                d.remove::<haptics::State>(id);
             });
         }
     }
@@ -600,11 +626,9 @@ pub(crate) fn slider_pointer(
         // The Kotlin drag block invokes onValueChangeFinished in finally.
         // Losing a not-yet-accepted press to a scroll container is different.
         SliderGesture {
-            pressed: false,
-            pending: None,
             cancelled: press.is_some(),
-            edit: None,
             finished: press.is_some_and(|press| press.accepted),
+            ..Default::default()
         }
     };
     if !response.enabled() || !response.sense.senses_drag() || !(captured || released) {
@@ -650,60 +674,91 @@ pub(crate) fn slider_pointer(
     if press.key != key {
         return interrupt(Some(press));
     }
-    let started = !press.accepted;
     let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
     let first = origin.map_or(0, |(index, _)| index);
-    // The first movement beyond slop locks the axis. The last movement
-    // before release sets the drag value, even with coalesced native events.
-    let (pos, delta) = ui.input(|input| {
-        let mut pos = press.last;
-        let mut over_slop = None;
-        for event in &input.events[first..] {
-            match event {
-                egui::Event::PointerMoved(at) => {
-                    pos = local(*at);
-                    if started && over_slop.is_none() {
-                        let d = (pos - press.origin).abs();
-                        if d.max_elem() >= slop {
-                            over_slop = Some(d);
-                        }
-                    }
-                }
+    let mut gesture = SliderGesture {
+        pressed: down.is_some(),
+        finished: released,
+        ..Default::default()
+    };
+    let mut last_index = first;
+    // Lock the axis on the first movement beyond slop, then process every
+    // real delta. Even a trip back to the same coordinate can cross an
+    // endpoint, transfer a range thumb or unwind a clamped picker.
+    let accepted_axis = ui.input(|input| {
+        for (input_index, event) in input.events.iter().enumerate().skip(first) {
+            let (at, up) = match event {
+                egui::Event::PointerMoved(at) => (*at, false),
                 egui::Event::PointerButton {
                     pos: at,
                     button: PointerButton::Primary,
                     pressed: false,
                     ..
-                } => {
-                    if started && over_slop.is_none() {
-                        pos = local(*at);
-                    }
-                    break;
+                } => (*at, true),
+                _ => continue,
+            };
+            last_index = input_index;
+            // Once dragging, only moves can propose a new value. Ignore
+            // both the up position and any hover events following it.
+            if up && press.accepted {
+                break;
+            }
+            let pos = local(at);
+            let started = !press.accepted;
+            if started {
+                let d = (pos - press.origin).abs();
+                let (along, cross) = if vertical { (d.y, d.x) } else { (d.x, d.y) };
+                if cross >= slop && cross > along {
+                    return false;
                 }
-                _ => {}
+                press.accepted = along >= slop && along > 0.;
+            }
+            let moved = if vertical {
+                pos.y != press.last.y
+            } else {
+                pos.x != press.last.x
+            };
+            press.last = pos;
+            if press.accepted && (started || moved) {
+                let sample = SliderPointer {
+                    origin: press.origin,
+                    pos,
+                    input_index,
+                    started,
+                    moved: true,
+                    tap: false,
+                    released: false,
+                };
+                if let Some(previous) = gesture.edit.replace(sample) {
+                    gesture.earlier.push(previous);
+                }
+            }
+            if up {
+                break;
             }
         }
-        (pos, over_slop.unwrap_or_else(|| (pos - press.origin).abs()))
+        true
     });
-    if started {
-        let (along, cross) = if vertical {
-            (delta.y, delta.x)
-        } else {
-            (delta.x, delta.y)
-        };
-        if cross >= slop && cross > along {
-            return interrupt(Some(press));
-        }
-        press.accepted = along >= slop && along > 0.;
+    if !accepted_axis {
+        return interrupt(Some(press));
     }
-    let moved = started
-        || if vertical {
-            pos.y != press.last.y
-        } else {
-            pos.x != press.last.x
-        };
+    if let Some(last) = &mut gesture.edit {
+        last.released = released;
+    } else if press.accepted || released {
+        let tap = !press.accepted;
+        gesture.edit = Some(SliderPointer {
+            origin: press.origin,
+            pos: press.last,
+            input_index: last_index,
+            started: tap,
+            moved: tap,
+            tap,
+            released,
+        });
+    } else {
+        gesture.pending = Some(press.origin);
+    }
     press.frame = frame;
-    press.last = pos;
     ui.data_mut(|d| {
         if released {
             d.remove::<SliderPress>(id);
@@ -711,20 +766,7 @@ pub(crate) fn slider_pointer(
             d.insert_temp(id, press);
         }
     });
-    SliderGesture {
-        pressed: down.is_some(),
-        pending: (!press.accepted && !released).then_some(press.origin),
-        cancelled: false,
-        edit: (press.accepted || released).then_some(SliderPointer {
-            origin: press.origin,
-            pos,
-            started,
-            moved,
-            tap: !press.accepted,
-            released,
-        }),
-        finished: released,
-    }
+    gesture
 }
 
 /// A capsule slider. Use `Home` / `End` or the arrow keys along its axis.
@@ -740,6 +782,7 @@ pub struct Slider<'a> {
     show_points: bool,
     vertical: bool,
     reverse: bool,
+    haptic_effect: SliderHapticEffect,
 }
 
 impl<'a> Slider<'a> {
@@ -754,6 +797,7 @@ impl<'a> Slider<'a> {
             show_points: false,
             vertical: false,
             reverse: false,
+            haptic_effect: SliderHapticEffect::default(),
         }
     }
 
@@ -792,6 +836,12 @@ impl<'a> Slider<'a> {
     /// Show custom marks, or discrete stops if no custom marks were supplied.
     pub fn show_key_points(mut self, show: bool) -> Self {
         self.show_points = show;
+        self
+    }
+
+    /// Set pointer feedback. Defaults to [`SliderHapticEffect::Edge`].
+    pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
+        self.haptic_effect = effect;
         self
     }
 
@@ -964,7 +1014,9 @@ impl Slider<'_> {
         let track = Track::new(rect, self.vertical, reverse);
         let enabled = response.enabled() && valid;
         let gesture = slider_pointer(ui, &response, self.vertical, || {
-            self.points.gesture_key(self.scale(), reverse)
+            self.points
+                .gesture_key(self.scale(), reverse)
+                .with(self.haptic_effect)
         });
         gesture.filter_click(&mut response);
         let pointer = gesture.edit.as_ref();
@@ -977,7 +1029,12 @@ impl Slider<'_> {
             pressing = gesture.pending.is_some_and(|origin| {
                 track.near(origin, unit(self.scale().fraction(grabbed) as f32))
             });
-            let edit = if let Some(pointer) = pointer.filter(|p| p.moved) {
+            let mut edit = if pointer.is_none() {
+                self.keyboard(ui, &response, reverse)
+            } else {
+                None
+            };
+            for pointer in gesture.samples().filter(|p| p.moved) {
                 if pointer.started {
                     response.request_focus();
                 }
@@ -996,14 +1053,16 @@ impl Slider<'_> {
                 } else {
                     value
                 };
-                gesture
-                    .dispatch(ui, response.id, current_value, value)
-                    .then_some(value)
-            } else if pointer.is_none() {
-                self.keyboard(ui, &response, reverse)
-            } else {
-                None
-            };
+                SliderFeedback {
+                    effect: self.haptic_effect,
+                    scale: self.scale(),
+                    marks: self.points.values,
+                }
+                .sample(ui, response.id, None, pointer, current_value, value);
+                if pointer.dispatch(ui, response.id, current_value, value) {
+                    edit = Some(value);
+                }
+            }
             if let Some(value) = edit
                 && current_value != value
             {

@@ -32,8 +32,8 @@ use egui::{Rect, Sense, Vec2, vec2};
 #[cfg(test)]
 use crate::Palette;
 use crate::{
-    Checkbox, Preference, RadioButton, RangeSlider, Slider, SliderResponse, Switch,
-    surfaces::PreferenceAction, typography::platform_dp,
+    Checkbox, Preference, RadioButton, RangeSlider, Slider, SliderHapticEffect, SliderResponse,
+    Switch, surfaces::PreferenceAction, typography::platform_dp,
 };
 
 // Each convenience widget forwards the same header options to BasicComponent.
@@ -475,6 +475,12 @@ impl<'a> SliderSetting<'a, Slider<'a>> {
         self
     }
 
+    /// Configure pointer feedback on the track. Defaults to [`SliderHapticEffect::Edge`].
+    pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
+        self.slider = self.slider.haptic_effect(effect);
+        self
+    }
+
     /// Set the track thickness in logical points.
     pub fn thickness(self, thickness: f32) -> Self {
         self.with_track_height(thickness, Slider::thickness)
@@ -515,6 +521,12 @@ impl<'a> SliderSetting<'a, RangeSlider<'a>> {
 
     pub fn show_key_points(mut self, show: bool) -> Self {
         self.slider = self.slider.show_key_points(show);
+        self
+    }
+
+    /// Configure pointer feedback for both thumbs. Defaults to [`SliderHapticEffect::Edge`].
+    pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
+        self.slider = self.slider.haptic_effect(effect);
         self
     }
 

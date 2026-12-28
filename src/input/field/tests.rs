@@ -7,6 +7,8 @@ use egui::{
     vec2,
 };
 
+mod clipboard_history;
+mod ime_handoff;
 mod transactions;
 
 fn frame(

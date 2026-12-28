@@ -10,6 +10,7 @@ struct Grab {
     start: f32,
     position: f32,
     reverse: bool,
+    last_haptic: Option<bool>,
 }
 
 // Only a primary press that stayed interactive until release can click.
@@ -142,45 +143,62 @@ pub(super) fn show_switch(ui: &mut Ui, value: CheckValue<'_>, reverse: bool) -> 
             id.with("switch_thumb"),
             Sense::click_and_drag() - Sense::focusable_noninteractive(),
         );
-        let drag = slider_pointer(ui, &thumb, false, || id.with(reverse))
-            .edit
-            .filter(|g| !g.tap);
+        let drag = slider_pointer(ui, &thumb, false, || id.with(reverse));
         hit = hit.union(thumb);
         drag
     } else {
-        None
+        SliderGesture::default()
     };
     let cancelled = cancel_press(ui, &mut hit);
     let mut tracking = false;
-    if let Some(g) = drag {
-        let grab = if g.started {
+    if let Some(last) = drag.edit.as_ref().filter(|g| !g.tap) {
+        let started = drag.samples().next().is_some_and(|g| g.started);
+        let grab = if started {
+            let start = unit(position);
             Some(Grab {
-                start: unit(position),
-                position,
+                start,
+                position: start,
                 reverse,
+                last_haptic: None,
             })
         } else {
             previous.filter(|g| g.reverse == reverse)
         };
-        if let Some(grab) = grab {
+        if let Some(mut grab) = grab {
             // Keep the unclamped displacement so overdrag must be unwound.
-            let delta = (g.pos.x - g.origin.x) / TRAVEL;
-            position = unit(grab.start + if reverse { -delta } else { delta });
-            if g.started || position != grab.position {
+            // Record every endpoint but move the painted thumb only once.
+            for g in drag.samples().filter(|g| g.moved) {
+                let delta = (g.pos.x - g.origin.x) / TRAVEL;
+                position = unit(grab.start + if reverse { -delta } else { delta });
+                if position != grab.position && (position == 0. || position == 1.) {
+                    let on = position == 1.;
+                    haptics::toggle_at(ui, id, on, g.input_index);
+                    grab.last_haptic = Some(on);
+                }
+                grab.position = position;
+            }
+            if last.moved {
                 snap(ui, position_id, position);
-                if !g.released {
-                    ui.data_mut(|d| d.insert_temp(grab_id, Grab { position, ..grab }));
+                if !last.released {
+                    ui.data_mut(|d| d.insert_temp(grab_id, grab));
                 }
             }
-            if g.released {
+            if last.released {
                 checked = position >= 0.5;
+                // A released partial drag confirms its target after at least
+                // one point of travel, unless the endpoint already did so.
+                if grab.last_haptic != Some(checked) && (position - grab.start).abs() >= 1. / TRAVEL
+                {
+                    haptics::toggle_at(ui, id, checked, last.input_index);
+                }
                 ui.ctx().request_repaint();
             } else {
                 tracking = true;
             }
         }
-    } else if interactive && hit.clicked() {
+    } else if interactive && hit.enabled() && hit.clicked() {
         checked = !old;
+        haptics::toggle(ui, id, checked);
     }
     if !tracking {
         if previous.is_some() {

@@ -5,6 +5,92 @@ use crate::{Gallery, Result};
 use egui::{Context, Frame, Id, LayerId, Order, TextureHandle, Ui, UiBuilder};
 use miuix::{MIUIX_CAPTION_BAR_HEIGHT, MiuixCaptionBar, Palette, WindowAction, WindowResizeEdge};
 use tauri_runtime::ResizeDirection;
+use tauri_runtime_wry::{
+    WindowMessage,
+    tao::{event::WindowEvent, keyboard::Key},
+};
+
+/// One cache per owner, including when its popup is the presentation target.
+/// Wry allocates a response channel for each native status getter.
+#[derive(Clone, Copy)]
+pub(super) enum State {
+    Native,
+    Dirty,
+    Fullscreen,
+    Windowed { maximized: bool },
+}
+
+impl State {
+    pub(super) fn new(custom: bool) -> Self {
+        if custom { Self::Dirty } else { Self::Native }
+    }
+
+    pub(super) fn invalidate(&mut self) -> bool {
+        if matches!(self, Self::Native) {
+            return false;
+        }
+        *self = Self::Dirty;
+        true
+    }
+
+    pub(super) fn observe(&mut self, event: &WindowEvent<'_>, popup: bool) -> bool {
+        // Tao updates its maximize flag before forwarding WM_SIZE, including
+        // shell shortcuts and resize events with unchanged client dimensions.
+        let changed = match event {
+            WindowEvent::Focused(_) | WindowEvent::Resumed => true,
+            WindowEvent::Resized(_)
+            | WindowEvent::Moved(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::DecorationsClick => !popup,
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => !event.repeat && matches!(event.logical_key, Key::F11 | Key::Super | Key::Alt),
+            _ => false,
+        };
+        changed && self.invalidate()
+    }
+
+    /// None means the OS supplies the caption or the window is fullscreen.
+    pub(super) fn maximized_if_visible(&mut self, window: &tauri::Window) -> Result<Option<bool>> {
+        self.read(|| window.is_fullscreen(), || window.is_maximized())
+    }
+
+    fn read(
+        &mut self,
+        fullscreen: impl FnOnce() -> tauri::Result<bool>,
+        maximized: impl FnOnce() -> tauri::Result<bool>,
+    ) -> Result<Option<bool>> {
+        if matches!(self, Self::Dirty) {
+            *self = if fullscreen()? {
+                Self::Fullscreen
+            } else {
+                Self::Windowed {
+                    maximized: maximized()?,
+                }
+            };
+        }
+        Ok(match *self {
+            Self::Windowed { maximized } => Some(maximized),
+            _ => None,
+        })
+    }
+}
+
+pub(super) fn changes_mode(message: &WindowMessage) -> bool {
+    #[cfg(target_os = "macos")]
+    if matches!(message, WindowMessage::SetSimpleFullscreen(_)) {
+        return true;
+    }
+    matches!(
+        message,
+        WindowMessage::Maximize
+            | WindowMessage::Unmaximize
+            | WindowMessage::SetFullscreen(_)
+            | WindowMessage::SetFullscreenOnMonitor(_)
+    )
+}
 
 fn direction(edge: WindowResizeEdge) -> Option<ResizeDirection> {
     use WindowResizeEdge::*;
@@ -79,12 +165,11 @@ pub(super) fn render(
     ctx: &Context,
     mut raw: egui::RawInput,
     gallery: &mut Gallery,
-    custom_caption: bool,
+    state: &mut State,
 ) -> Result<egui::FullOutput> {
-    if !custom_caption || window.is_fullscreen()? {
+    let Some(maximized) = state.maximized_if_visible(window)? else {
         return Ok(ctx.run(raw, |ctx| gallery.show(ctx)));
-    }
-    let maximized = window.is_maximized()?;
+    };
     let border = if maximized { 0. } else { 5. };
     let mut resize = None;
     // The system owns a press on a resize grip. Never also send it to a
@@ -117,6 +202,11 @@ pub(super) fn render(
             ctx.set_cursor_icon(cursor);
         }
     });
+    // Wry handles commands issued on the event thread synchronously. They
+    // need not pass through Host::on_event before the next egui pass.
+    if resize.is_some() || action.is_some() {
+        state.invalidate();
+    }
     if let Some(direction) = resize {
         window.start_resize_dragging(direction)?;
     } else if let Some(action) = action {
@@ -135,6 +225,114 @@ pub(super) fn render(
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    #[test]
+    fn native_getters_are_cached_per_owner_and_not_per_egui_pass() {
+        let calls = std::cell::Cell::new(0);
+        let read = |state: &mut State, fullscreen, maximized| {
+            state
+                .read(
+                    || {
+                        calls.set(calls.get() + 1);
+                        Ok(fullscreen)
+                    },
+                    || {
+                        calls.set(calls.get() + 1);
+                        Ok(maximized)
+                    },
+                )
+                .unwrap()
+        };
+        let mut main = State::new(true);
+        let mut child = State::new(true);
+        let mut native = State::new(false);
+        assert_eq!(read(&mut main, false, false), Some(false));
+        assert_eq!(read(&mut child, false, true), Some(true));
+        assert_eq!(calls.get(), 4);
+        let mut size = tauri::PhysicalSize::new(840, 1680);
+        for _ in 0..120 {
+            assert!(!main.observe(&WindowEvent::Resized(size), true));
+            assert_eq!(read(&mut main, false, false), Some(false));
+            assert_eq!(read(&mut child, false, true), Some(true));
+            assert!(!native.observe(&WindowEvent::Focused(true), false));
+            assert_eq!(read(&mut native, false, false), None);
+        }
+        assert_eq!(calls.get(), 4);
+        assert!(main.observe(
+            &WindowEvent::ScaleFactorChanged {
+                scale_factor: 2.,
+                new_inner_size: &mut size,
+            },
+            false,
+        ));
+        assert_eq!(read(&mut main, true, false), None);
+        assert_eq!(read(&mut main, true, false), None);
+        assert_eq!(read(&mut child, false, true), Some(true));
+        assert_eq!(calls.get(), 5, "fullscreen never needs a maximize getter");
+        // Several signals before the next draw require only one refresh.
+        assert!(main.observe(&WindowEvent::Focused(false), false));
+        assert!(main.observe(&WindowEvent::Focused(true), false));
+        assert_eq!(read(&mut main, false, true), Some(true));
+        assert_eq!(calls.get(), 7);
+    }
+
+    #[test]
+    fn mode_messages_cover_both_directions_and_monitor_fullscreen() {
+        for message in [
+            WindowMessage::Maximize,
+            WindowMessage::Unmaximize,
+            WindowMessage::SetFullscreen(true),
+            WindowMessage::SetFullscreen(false),
+            WindowMessage::SetFullscreenOnMonitor(tauri::PhysicalPosition::new(-1., 0.)),
+        ] {
+            assert!(changes_mode(&message));
+        }
+        assert!(!changes_mode(&WindowMessage::RequestRedraw));
+    }
+
+    #[test]
+    fn same_size_system_resize_refreshes_the_double_click_action() {
+        let mut state = State::new(true);
+        let size = tauri::PhysicalSize::new(600, 800);
+        for (maximized, expected) in [
+            (false, WindowAction::Maximize),
+            (true, WindowAction::Restore),
+            (false, WindowAction::Maximize),
+        ] {
+            assert!(state.observe(&WindowEvent::Resized(size), false));
+            let ctx = Context::default();
+            let mut ui = Gallery::new(&ctx, false);
+            let screen =
+                Rect::from_min_size(Pos2::ZERO, vec2(size.width as f32, size.height as f32));
+            let pos = pos2(screen.center().x, MIUIX_CAPTION_BAR_HEIGHT / 2.);
+            let mut frame = |click: bool| {
+                let maximized = state.read(|| Ok(false), || Ok(maximized)).unwrap().unwrap();
+                let mut raw = RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                raw.events.push(Event::PointerMoved(pos));
+                if click {
+                    for pressed in [true, false] {
+                        raw.events.push(Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+                let mut action = None;
+                let _ = ctx.run(raw, |ctx| {
+                    action = show(ctx, &mut ui, maximized).or(action);
+                });
+                action
+            };
+            assert_eq!(frame(false), None);
+            assert_eq!(frame(true), None);
+            assert_eq!(frame(true), Some(expected));
+        }
+    }
 
     #[test]
     fn resize_edges_keep_their_native_compass_direction() {

@@ -8,6 +8,7 @@ use miuix::{
     SliderPreference, SmallTitle, SwitchPreference, geometry::squircle_points,
     typography::TextStyles,
 };
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -67,6 +68,139 @@ pub(crate) fn foreground_family() -> egui::FontFamily {
     egui::FontFamily::Name("Miuix Foreground Black".into())
 }
 
+// The desktop Compose font family ends at Bold. Skia synthesizes Black
+// without changing the advances. The gallery's explicit MIUIX_FONT override
+// is registered as the foreground family with the regular text stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForegroundFace {
+    Registered,
+    SyntheticBlack,
+    Fallback,
+}
+
+fn foreground_face(ui: &Ui) -> ForegroundFace {
+    let platform = miuix::typography::uses_platform_metrics(ui);
+    ui.fonts(|fonts| {
+        let lock = fonts.lock();
+        let families = &lock.fonts.definitions().families;
+        let black = families.get(&foreground_family());
+        let bold = families.get(&miuix::typography::FontWeight::Bold.family());
+        let synthesize = platform
+            && black.is_none_or(|stack| stack.first().is_some_and(|name| name == "MiSans-Heavy"))
+            && bold.is_some_and(|stack| stack.first().is_some_and(|name| name == "MiSans-Bold"));
+        if synthesize {
+            ForegroundFace::SyntheticBlack
+        } else if black.is_some() {
+            ForegroundFace::Registered
+        } else {
+            ForegroundFace::Fallback
+        }
+    })
+}
+
+// A single local coverage bitmap keeps the card's alpha intact where strokes
+// overlap. Reuse it as the field animates, leaving the shared fonts untouched.
+struct BlackMask {
+    source: Arc<egui::Galley>,
+    texture: TextureHandle,
+    offset: egui::Vec2,
+}
+
+impl BlackMask {
+    fn new(ui: &Ui, source: Arc<egui::Galley>) -> Option<Self> {
+        let scale = source.pixels_per_point;
+        // Approximate the large-type synthetic stroke (1/32 em wide)
+        // by spreading the outline half that distance on either side.
+        let radius = source.job.sections.first()?.format.font_id.size * scale / 64.;
+        let pad = egui::Vec2::splat(radius.ceil());
+        let min = (source.mesh_bounds.min.to_vec2() * scale).round() - pad;
+        let max = (source.mesh_bounds.max.to_vec2() * scale).round() + pad;
+        let size = max - min;
+        if !size.is_finite()
+            || size.min_elem() <= 0.
+            || size.max_elem() > ui.input(|i| i.max_texture_side) as f32
+        {
+            return None;
+        }
+        let [w, h] = [size.x as usize, size.y as usize];
+        let mut ink = vec![0_u8; w * h];
+        {
+            let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+            let atlas = atlas.lock();
+            let image = atlas.image();
+            for row in &source.rows {
+                for glyph in &row.glyphs {
+                    let uv = glyph.uv_rect;
+                    if uv.is_nothing() {
+                        continue;
+                    }
+                    let start = ((row.pos.to_vec2() + glyph.pos.to_vec2() + uv.offset) * scale)
+                        .round()
+                        - min;
+                    let [x, y] = [start.x as usize, start.y as usize];
+                    let [sx, sy] = uv.min.map(usize::from);
+                    let [ex, ey] = uv.max.map(usize::from);
+                    if x + ex - sx > w
+                        || y + ey - sy > h
+                        || ex > image.width()
+                        || ey > image.height()
+                    {
+                        return None;
+                    }
+                    for j in 0..ey - sy {
+                        for i in 0..ex - sx {
+                            let dest = &mut ink[(y + j) * w + x + i];
+                            *dest = (*dest).max(image[(sx + i, sy + j)].a());
+                        }
+                    }
+                }
+            }
+        }
+        let pixels = expand_coverage(&ink, [w, h], radius);
+        let texture =
+            ui.ctx()
+                .load_texture("Foreground Black", pixels, egui::TextureOptions::LINEAR);
+        Some(Self {
+            source,
+            texture,
+            offset: min,
+        })
+    }
+}
+
+fn expand_coverage(ink: &[u8], [w, h]: [usize; 2], radius: f32) -> egui::ColorImage {
+    let pad = radius.ceil() as isize;
+    let mut taps = Vec::new();
+    for y in -pad..=pad {
+        for x in -pad..=pad {
+            let weight = (1. + radius - (x as f32).hypot(y as f32)).clamp(0., 1.);
+            if weight > 0. {
+                taps.push((x, y, weight));
+            }
+        }
+    }
+    let mut pixels = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
+    for (i, &alpha) in ink.iter().enumerate() {
+        if alpha == 0 {
+            continue;
+        }
+        for &(dx, dy, weight) in &taps {
+            let x = (i % w).wrapping_add_signed(dx);
+            let y = (i / w).wrapping_add_signed(dy);
+            if x >= w || y >= h {
+                continue;
+            }
+            let from = ink[y * w + x] as f32;
+            let value = (from + weight * (alpha as f32 - from)).round() as u8;
+            let out = &mut pixels[(x, y)];
+            if value > out.a() {
+                *out = Color32::from_white_alpha(value);
+            }
+        }
+    }
+    pixels
+}
+
 /// A draw-list marker scopes settings to this preview, even while two pages
 /// are visible during a route transition. Foreground text follows the marker.
 #[derive(Clone, Copy)]
@@ -109,6 +243,7 @@ fn edge(index: usize, dark: bool) -> Option<EdgeStroke> {
 pub struct Effects {
     settings: [Config; 3],
     wallpaper: Option<TextureHandle>,
+    black: Option<BlackMask>,
     blend: [usize; 3],
     stroke: usize,
     dynamic: bool,
@@ -135,6 +270,7 @@ impl Default for Effects {
                 },
             ],
             wallpaper: None,
+            black: None,
             blend: [5, 0, 1],
             stroke: 3,
             dynamic: true,
@@ -161,12 +297,23 @@ fn wallpaper(ctx: &Context) -> TextureHandle {
     };
     ctx.load_texture("blur_test", pixels, egui::TextureOptions::LINEAR)
 }
+
+// ContentScale.Crop followed by Alignment.Center. Both extents participate in
+// integer layout. For an odd overhang, Kotlin rounds the negative tie up.
+fn crop_uv(container_px: egui::Vec2, native: egui::Vec2) -> Rect {
+    let size = container_px.round().max(egui::Vec2::splat(1.));
+    let image = (native * (size / native).max_elem()).round().max(size);
+    let origin = ((size - image) * 0.5 + egui::Vec2::splat(0.5)).floor();
+    Rect::from_min_size((-origin / image).to_pos2(), size / image)
+}
+
 impl Effects {
     pub fn background(&mut self, ui: &Ui, rect: Rect) {
+        if !rect.is_positive() || !rect.is_finite() {
+            return;
+        }
         let tex = self.wallpaper.get_or_insert_with(|| wallpaper(ui.ctx()));
-        let native = tex.size_vec2();
-        let cover = (rect.size() / native).max_elem();
-        let uv = Rect::from_center_size(pos2(0.5, 0.5), rect.size() / native / cover);
+        let uv = crop_uv(rect.size() * ui.pixels_per_point(), tex.size_vec2());
         let mut path = egui::epaint::tessellator::Path::default();
         path.add_line_loop(&squircle_points(rect, 16.));
         let mut mesh = egui::Mesh::with_texture(tex.id());
@@ -235,9 +382,9 @@ impl Effects {
             // its alpha participates in DstIn (0xe6 in the dark palette).
             let coverage =
                 Color32::from_white_alpha(miuix::Colors::of(ui).on_surface_container.a());
-            let family = foreground_family();
-            let mut job = if ui.fonts(|f| f.families().contains(&family)) {
-                let font = egui::FontId::new(styles.title1.font_size, family);
+            let face = foreground_face(ui);
+            let mut job = if face == ForegroundFace::Registered {
+                let font = egui::FontId::new(styles.title1.font_size, foreground_family());
                 let mut job =
                     egui::text::LayoutJob::simple(MESSAGE.into(), font, coverage, rect.width());
                 job.sections[0].format.line_height = Some(styles.title1.line_height_for(ui));
@@ -250,13 +397,26 @@ impl Effects {
             };
             job.halign = egui::Align::Center;
             let galley = ui.painter().layout_job(job);
-            let pos = center - galley.rect.center().to_vec2();
+            let mut pos = center - galley.rect.center().to_vec2();
+            if face == ForegroundFace::SyntheticBlack {
+                pos += styles.title1.bold().galley_offset(ui, &galley);
+                let reusable = self.black.as_ref().is_some_and(|mask| {
+                    Arc::ptr_eq(&mask.source, &galley)
+                        || (mask.source.pixels_per_point == galley.pixels_per_point
+                            && mask.source.rows == galley.rows)
+                });
+                if !reusable {
+                    self.black = BlackMask::new(ui, galley.clone());
+                }
+            } else {
+                self.black = None;
+            }
             area = galley
                 .rect
                 .translate(pos.to_vec2())
                 .expand(2.)
                 .intersect(rect);
-            (pos, galley)
+            (pos, galley, coverage)
         });
         // A scrolled-out text mask must not leave a marker that can claim
         // the next page's foreground during a transition.
@@ -268,8 +428,20 @@ impl Effects {
                 texture,
             }
             .begin(ui.painter(), rect);
-            if let Some((pos, galley)) = mask {
-                ui.painter_at(rect).galley(pos, galley, Color32::WHITE);
+            if let Some((pos, galley, coverage)) = mask {
+                let painter = ui.painter_at(rect);
+                if let Some(mask) = &self.black {
+                    let scale = galley.pixels_per_point;
+                    let min = ((pos.to_vec2() * scale).round() + mask.offset) / scale;
+                    painter.image(
+                        mask.texture.id(),
+                        Rect::from_min_size(min.to_pos2(), mask.texture.size_vec2() / scale),
+                        Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+                        coverage,
+                    );
+                } else {
+                    painter.galley(pos, galley, Color32::WHITE);
+                }
             }
             let mut effect = GlassEffect::new().shading(false).backdrop_texture(texture);
             if i == 0 {
@@ -387,6 +559,9 @@ fn slider_label(name: &str, value: f32) -> String {
     let truncated = (value * factor) as i32;
     format!("{:?}", truncated as f32 / factor)
 }
+
+#[cfg(test)]
+mod preview_tests;
 
 #[cfg(test)]
 mod tests {

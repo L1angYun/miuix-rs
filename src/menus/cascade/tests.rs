@@ -19,7 +19,9 @@ struct Scene {
     window: bool,
     enabled: bool,
     parent_enabled: bool,
+    date_enabled: bool,
     child_count: usize,
+    styles: Option<crate::typography::TextStyles>,
     back: f32,
     behind: Option<Rect>,
     behind_clicks: usize,
@@ -37,7 +39,9 @@ impl Scene {
             window: false,
             enabled: true,
             parent_enabled: true,
+            date_enabled: true,
             child_count: 3,
+            styles: None,
             back: 0.,
             behind: None,
             behind_clicks: 0,
@@ -47,7 +51,9 @@ impl Scene {
     fn frame(&mut self, events: Vec<Event>) -> CascadingDropdownResponse {
         let children = [
             DropdownItem::new("Disabled").enabled(false),
-            DropdownItem::new("Date").selected(true),
+            DropdownItem::new("Date")
+                .selected(true)
+                .enabled(self.date_enabled),
             DropdownItem::new("Name"),
         ];
         let actions = [
@@ -79,15 +85,19 @@ impl Scene {
                     ui.add_space(40.);
                     ui.horizontal(|ui| {
                         ui.add_space(300.);
-                        result = Some(
+                        let show = |ui: &mut Ui| {
                             IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
                                 .content_description("File actions")
                                 .collapse_on_selection(self.collapse)
                                 .window(self.window)
                                 .enabled(self.enabled)
                                 .back_progress(self.back)
-                                .show(ui),
-                        );
+                                .show(ui)
+                        };
+                        result = Some(match self.styles {
+                            Some(styles) => styles.scope(ui, show).inner,
+                            None => show(ui),
+                        });
                     });
                     if let Some(rect) = self.behind {
                         let behind = ui.put(
@@ -352,6 +362,183 @@ fn keyboard_can_open_navigate_and_choose_a_child() {
     let chosen = s.key(Key::Enter);
     assert_eq!(chosen.activated, Some((2, 1, Some(2))));
     assert!(!chosen.expanded);
+}
+
+#[test]
+fn confirm_opens_one_level_at_a_time_even_after_reopening() {
+    for key in [Key::Enter, Key::Space] {
+        let mut s = Scene::new();
+        s.open();
+        let child = s.fast_key(key);
+        assert_eq!(child.activated, None);
+        assert_eq!(child.submenu, Some(PARENT));
+        s.settle();
+        let choice = s.fast_key(key);
+        assert_eq!(choice.activated, Some((2, 1, Some(1))));
+        assert!(!choice.expanded && choice.response.has_focus());
+        let reopened = s.fast_key(key);
+        assert!(reopened.expanded);
+        assert_eq!(reopened.activated, None);
+        assert_eq!(reopened.submenu, None);
+    }
+}
+
+#[test]
+fn confirm_does_not_activate_a_newly_focused_header() {
+    let mut s = Scene::new();
+    s.child_count = 1; // Only the disabled item remains.
+    s.open();
+    let opened = s.fast_key(Key::Enter);
+    assert_eq!(opened.submenu, Some(PARENT));
+    assert_eq!(opened.activated, None);
+    s.settle();
+    let closed = s.fast_key(Key::Enter);
+    assert!(closed.expanded && closed.submenu.is_none());
+}
+
+#[test]
+fn simultaneous_arrow_does_not_discard_or_move_a_confirmed_action() {
+    let mut s = Scene::new();
+    s.collapse = false;
+    s.expand();
+    let result = s.frame(vec![
+        Scene::key_event(Key::Enter, true),
+        Scene::key_event(Key::ArrowDown, true),
+        Scene::key_event(Key::ArrowDown, false),
+        Scene::key_event(Key::Enter, false),
+    ]);
+    assert_eq!(result.activated, Some((2, 1, Some(1))));
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(1)));
+}
+
+#[test]
+fn a_touch_and_confirm_in_one_frame_choose_only_the_touched_row() {
+    use egui::{TouchDeviceId, TouchId, TouchPhase};
+    for collapse in [false, true] {
+        let mut s = Scene::new();
+        s.collapse = collapse;
+        s.expand();
+        s.fast_key(Key::ArrowDown);
+        assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(2)));
+        let pos = s
+            .ctx
+            .read_response(s.child_id(1))
+            .unwrap()
+            .interact_rect
+            .center();
+        let touch = |phase| Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let selected = s.frame(vec![
+            touch(TouchPhase::Start),
+            Event::PointerMoved(pos),
+            button(true),
+            Scene::key_event(Key::Enter, true),
+            Scene::key_event(Key::Enter, false),
+            touch(TouchPhase::End),
+            button(false),
+            Event::PointerGone,
+        ]);
+        assert_eq!(selected.activated, Some((2, 1, Some(1))));
+        assert_eq!(selected.expanded, !collapse);
+    }
+}
+
+#[test]
+fn briefly_disabling_a_pressed_child_invalidates_the_release_on_both_paths() {
+    for collapse in [false, true] {
+        let mut s = Scene::new();
+        s.collapse = collapse;
+        s.expand();
+        let pos = s
+            .ctx
+            .read_response(s.child_id(1))
+            .unwrap()
+            .interact_rect
+            .center();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        s.frame(vec![Event::PointerMoved(pos), button(true)]);
+        s.date_enabled = false;
+        s.frame(vec![]);
+        s.date_enabled = true;
+        s.frame(vec![]);
+        let released = s.frame(vec![button(false)]);
+        assert_eq!(released.activated, None);
+        assert_eq!(released.submenu, Some(PARENT));
+        assert_eq!(s.click(pos).activated, Some((2, 1, Some(1))));
+    }
+}
+
+#[test]
+fn both_cascade_levels_use_the_triggers_local_text_scale() {
+    use crate::typography::{TextStyle, TextStyles};
+    let heights = |styles| {
+        let mut s = Scene::new();
+        s.styles = styles;
+        s.expand();
+        [s.id.with(PARENT), s.child_id(1)].map(|id| s.ctx.read_response(id).unwrap().rect.height())
+    };
+    let normal = heights(None);
+    let large = heights(Some(TextStyles {
+        body1: TextStyle::new(30.),
+        ..Default::default()
+    }));
+    assert!(large[0] > normal[0] && large[1] > normal[1]);
+}
+
+#[test]
+fn frozen_panels_fit_the_same_smaller_host_and_refresh_text_at_new_density() {
+    let mut s = Scene::new();
+    s.expand();
+    let mut frozen = s
+        .ctx
+        .data(|d| d.get_temp::<State>(s.id.with("cascade")))
+        .unwrap();
+    let host = Rect::from_min_size(pos2(12., 16.), vec2(120., 144.));
+    let old_density = s.ctx.pixels_per_point();
+    s.ctx.set_pixels_per_point(1.5);
+    let output = s.ctx.run(RawInput::default(), |ctx| {
+        let fit = frozen.prepare_exit(ctx, host);
+        assert!(fit.scaling > 0. && fit.scaling < 1.);
+        let painter = ctx
+            .layer_painter(LayerId::new(Order::Foreground, s.id))
+            .with_clip_rect(host);
+        for panel in [
+            frozen.primary.as_ref().unwrap(),
+            frozen.child.as_ref().unwrap(),
+        ] {
+            assert!(host.expand(0.001).contains_rect(fit * panel.layout.rect));
+            panel.paint(&painter, 1., 1., 1., None, fit);
+        }
+    });
+    assert_ne!(s.ctx.pixels_per_point(), old_density);
+    for label in ["Refresh", "Date"] {
+        assert!(
+            output.shapes.iter().any(|entry| {
+                matches!(&entry.shape, Shape::Text(text)
+                if text.galley.text() == label
+                && text.galley.pixels_per_point == s.ctx.pixels_per_point()
+                && host.contains_rect(entry.clip_rect)
+                && entry.clip_rect.contains(text.pos + text.galley.size() * 0.5))
+            }),
+            "{label} should be visible inside the resized host"
+        );
+    }
 }
 
 #[test]

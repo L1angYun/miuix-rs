@@ -63,6 +63,47 @@ fn key_down(key: Key) -> Event {
 }
 
 #[test]
+fn holding_a_back_key_cannot_pop_again_until_release() {
+    for key in [Key::Escape, Key::BrowserBack] {
+        let mut h = Host::new();
+        h.nav.push(3);
+        h.frame(0., vec![key_down(key)]);
+        assert_eq!(h.nav.back_stack, [1, 2]);
+        // egui flags subsequent key downs as repeats until it sees a key up.
+        for time in [0.1, 0.8] {
+            h.frame(time, vec![key_down(key)]);
+            assert!(!h.ctx.input(|i| i.key_pressed(key)));
+            assert_eq!(h.nav.back_stack, [1, 2]);
+        }
+        let mut up = key_down(key);
+        if let Event::Key { pressed, .. } = &mut up {
+            *pressed = false;
+        }
+        h.frame(1., vec![up, key_down(key)]);
+        assert_eq!(h.nav.back_stack, [1]);
+    }
+}
+
+#[test]
+fn back_keeps_modified_shortcuts_and_accepts_a_fresh_alias_alongside_a_repeat() {
+    let mut h = Host::new();
+    h.nav.push(3);
+    let mut modified = key_down(Key::Escape);
+    if let Event::Key { modifiers, .. } = &mut modified {
+        *modifiers = Modifiers::SHIFT;
+    }
+    h.frame(0., vec![modified]);
+    assert!(h.ctx.input(|i| i.key_pressed(Key::Escape)));
+    assert_eq!(h.nav.back_stack, [1, 2, 3]);
+    h.frame(0.1, vec![key_down(Key::BrowserBack), key_down(Key::Escape)]);
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert!(
+        !h.ctx
+            .input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack))
+    );
+}
+
+#[test]
 fn discrete_back_during_swipe_pops_once_and_ignores_the_later_lift() {
     for key in [Key::Escape, Key::BrowserBack] {
         let mut h = Host::new();

@@ -382,6 +382,7 @@ pub struct PullToRefreshState {
     pub drag_offset: f32,
     gesture: Option<pull::Gesture>,
     edge: pull::Edge,
+    haptic: crate::haptic::ScrollEndHaptic,
     frame: Option<u64>,
     offset: f32,
     content_height: f32,

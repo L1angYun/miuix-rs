@@ -53,6 +53,7 @@ private fun newClock() = ReferenceClock().also { ProbeMain.clock = it }
 private class Probe(
     val out: File, val width: Int, val height: Int, val scale: Float,
     val theme: String, val mode: String, val action: String,
+    val timeline: Appendable,
 ) {
     val prefix = if (action == "click") "$theme-$mode" else "$theme-$mode-$action"
     val trace = StringBuilder()
@@ -74,9 +75,10 @@ private class Probe(
     val labels = listOf("Home", "Icon", "Color", "TextStyle", "Settings")
     val targets = mutableMapOf<String, Offset>()
 
-    fun inspect(stage: String) {
+    fun inspect(stage: String?) {
         val choices = linkedMapOf<String, Boolean>()
         var position: Float? = null
+        var bodyTop: Float? = null
         fun visit(n: SemanticsNode, parent: Pair<Rect,Boolean>? = null) {
             val c = n.config
             val text = c.getOrNull(SemanticsProperties.Text)?.joinToString(" ") { it.text }
@@ -98,14 +100,30 @@ private class Probe(
                     if (stage == "idle") targets[label] = item.first.center
                     choices[label] = item.second
                 }
-                trace.appendLine("node\t$frame\t$selected\t$b\t" + label.replace('\n', ' ').take(90))
+                // This heading stays fully visible throughout both wheel impulses.
+                // Measure the list that was laid out, independent of title motion.
+                if (action == "scroll" && label == "Basic Component") {
+                    check(bodyTop == null) { "$prefix frame $frame: ambiguous body anchor" }
+                    bodyTop = b.top
+                }
+                if (stage != null) {
+                    trace.appendLine("node\t$frame\t$selected\t$b\t" + label.replace('\n', ' ').take(90))
+                }
             }
             n.children.forEach { visit(it, item) }
         }
         scene.semanticsOwners.forEach { visit(it.unmergedRootSemanticsNode) }
-        val selected = choices.filterValues { it }.keys.singleOrNull()
+        val selected = checkNotNull(choices.filterValues { it }.keys.singleOrNull()) {
+            "$prefix frame $frame: ambiguous selection $choices"
+        }
+        val offset = checkNotNull(position) { "$prefix frame $frame: missing pager" }
+        val top = if (action == "scroll") {
+            checkNotNull(bodyTop) { "$prefix frame $frame: missing body anchor" }.toString()
+        } else ""
+        timeline.appendLine("$prefix\t$frame\t$selected\t$offset\t$top")
+        if (stage == null) return
         trace.appendLine("selected\t$frame\t$stage\t$selected")
-        trace.appendLine("position\t$frame\t$stage\t" + checkNotNull(position))
+        trace.appendLine("position\t$frame\t$stage\t$offset")
         if (stage == "idle") {
             require(targets.keys.containsAll(labels)) { "Missing bottom items: $targets" }
             targets.forEach { (name, point) -> trace.appendLine("target\t$name\t$point") }
@@ -136,9 +154,10 @@ private class Probe(
             if (stage != null) {
                 image.encodeToData()!!.use { out.resolve("$prefix-$stage.png").writeBytes(it.bytes) }
                 trace.appendLine("capture\t$frame\t$ns\t$stage")
-                inspect(stage)
                 println("$prefix $stage frame=$frame ns=$ns")
             }
+            // The first three frames bootstrap the scene before idle.
+            if (frame >= 3) inspect(stage)
         }
         frame++
     }
@@ -251,10 +270,13 @@ fun main(args: Array<String>) {
     val folder = File(args[0]).apply { mkdirs() }
     checkTimer(folder)
     if (args[6] == "timer") return
-    for (theme in choices(args[4], "light", "dark")) {
-        for (mode in choices(args[5], "glass", "original", "docked")) {
-            for (action in choices(args[6], "click", "hold", "drag", "scroll")) {
-                Probe(folder, args[1].toInt(), args[2].toInt(), args[3].toFloat(), theme, mode, action).run()
+    folder.resolve("timeline.tsv").bufferedWriter().use { timeline ->
+        timeline.appendLine("scene\tframe\tpage\tposition\tbodyTopPx")
+        for (theme in choices(args[4], "light", "dark")) {
+            for (mode in choices(args[5], "glass", "original", "docked")) {
+                for (action in choices(args[6], "click", "hold", "drag", "scroll")) {
+                    Probe(folder, args[1].toInt(), args[2].toInt(), args[3].toFloat(), theme, mode, action, timeline).run()
+                }
             }
         }
     }

@@ -16,7 +16,7 @@
 //! ```
 
 use crate::{
-    Badge, EdgeStroke, GlassPress, GlassShadow, GlassShape, GlassSurface, Palette, Symbol,
+    Badge, GlassPress, Palette, Symbol,
     geometry::{fill_squircle, squircle_points},
     glass::{Badges, nav_content},
 };
@@ -26,6 +26,7 @@ use egui::{
 };
 
 mod interaction;
+mod panel;
 use interaction::{Edge, Gesture, PressTargets};
 
 const MARGIN: f32 = GlassNavigationRail::MARGIN;
@@ -820,23 +821,16 @@ impl Widget for GlassNavigationRail<'_> {
         let dynamic = self
             .dynamic
             .unwrap_or_else(|| crate::Colors::of(ui).is_dynamic());
-        let shape = GlassShape::new(egui::lerp(22.0..=20.0, morph));
-        let mut surface = GlassSurface::new()
-            .shape(shape)
-            .shadow(false)
-            .edge_stroke(EdgeStroke::middle(p.dark));
-        if let Some(texture) = self.texture {
-            surface = surface.backdrop_texture(texture);
-        }
-        // The desktop host samples the backdrop at the first texture mesh.
-        // Paint only the outer rings afterwards so neither the glass nor its
-        // blur source can pick up the panel's own floating shadow.
-        if ui.is_rect_visible(panel) {
-            let face = surface.popup_face(ui.painter(), p, panel);
-            let shadow = GlassShadow::FLOAT.hollow_mesh(&shape.contour(panel, rtl), scale, 1.);
-            ui.painter()
-                .add(Shape::Vec(vec![face, Shape::mesh(shadow)]));
-        }
+        let contour = ui.is_rect_visible(panel).then(|| {
+            panel::paint(
+                ui,
+                panel,
+                egui::lerp(22.0..=20.0, morph),
+                rtl,
+                p,
+                self.texture,
+            )
+        });
         let panel_bg = ui.painter().add(Shape::Noop);
 
         let body = Rect::from_min_max(panel.min + vec2(0., HEADER * morph), panel.max);
@@ -1419,7 +1413,7 @@ impl Widget for GlassNavigationRail<'_> {
             ui,
             panel_bg,
             panel,
-            &squircle_points(panel, egui::lerp(22.0..=20.0, morph)),
+            contour.as_deref().map_or(&[][..], Vec::as_slice),
             false,
         );
         if moving {

@@ -51,7 +51,13 @@ impl BlendPass {
     }
 
     pub fn apply(&self, pixel: Color32, ramp: Option<f32>) -> Color32 {
-        let mut original = pixel.to_array().map(|v| f32::from(v) / 255.);
+        self.apply_sample(pixel.to_array().map(f32::from), ramp)
+    }
+
+    /// Premultiplied byte-range samples may still carry fractional coverage
+    /// from the final blur tap. Keep it through the ramp's alpha test.
+    pub fn apply_sample(&self, sample: Rgba, ramp: Option<f32>) -> Color32 {
+        let mut original = sample.map(|v| v / 255.);
         // The ramp shader recovers coverage from a filtered input, including
         // its clear end. Flat blends preserve the incoming alpha instead.
         if ramp.is_some() && original[3] > 0.0039 && original[3] < 0.996 {
@@ -92,6 +98,8 @@ impl BlendPass {
             Plus => from_fn(|i| (src[i] + dst[i]).min(1.)),
             Modulate => from_fn(|i| src[i] * dst[i]),
             Screen => from_fn(|i| src[i] + (1. - src[i]) * dst[i]),
+            SoftLight if da == 0. => src,
+            SoftLight => rgba(from_fn(|i| soft_light(src[i], sa, dst[i], da)), alpha),
             Hue | Saturation | Color | Luminosity => {
                 let s = from_fn(|i| src[i] * da);
                 let d = from_fn(|i| dst[i] * sa);
@@ -143,8 +151,6 @@ impl BlendPass {
                         ColorDodge => sa * da.min(d * sa / (sa - s + EPSILON)),
                         ColorBurn if s.abs() < MIN_NORMAL_HALF => 0.,
                         ColorBurn => sa * (da - da.min((da - d) * sa / (s + EPSILON))),
-                        SoftLight if da == 0. => 0.,
-                        SoftLight => sa * da * soft_light(layer.source[i], d / da),
                         Difference => (s * da - d * sa).abs(),
                         Exclusion => s * da + d * sa - 2. * s * d,
                         Multiply => s * d,
@@ -235,7 +241,13 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
 }
 
 fn linear_light(base: f32, blend: f32) -> f32 {
-    (base + 2. * blend - 1.).clamp(0., 1.)
+    // Earlier brightness, saturation or plus modes can put the straight
+    // backdrop outside [0, 1]. Burn and dodge each bound just one side.
+    if blend < 0.5 {
+        (base + 2. * blend - 1.).max(0.)
+    } else {
+        (base + 2. * (blend - 0.5)).min(1.)
+    }
 }
 
 fn overlay(s: f32, sa: f32, d: f32, da: f32) -> f32 {
@@ -246,16 +258,22 @@ fn overlay(s: f32, sa: f32, d: f32, da: f32) -> f32 {
     }
 }
 
-fn soft_light(s: f32, d: f32) -> f32 {
-    if s <= 0.5 {
-        return d - (1. - 2. * s) * d * (1. - d);
-    }
-    let curve = if d <= 0.25 {
-        ((16. * d - 12.) * d + 4.) * d
+// Shaders.kt guards the *premultiplied* denominator. Factoring this into
+// a straight-color curve loses the guard when earlier masks make da tiny.
+fn soft_light(s: f32, sa: f32, d: f32, da: f32) -> f32 {
+    let delta = sa - 2. * s;
+    if delta >= 0. {
+        d * d * delta / (da + EPSILON) + (1. - da) * s + d * (1. - delta)
+    } else if 4. * d <= da {
+        let da2 = da * da;
+        let d2 = d * d;
+        let numerator = da2 * (s - d * (3. * delta - 1.)) + 12. * da * d2 * delta
+            - 16. * d2 * d * delta
+            - da2 * da * s;
+        numerator / (da2 + EPSILON)
     } else {
-        d.sqrt()
-    };
-    d + (2. * s - 1.) * (curve - d)
+        d * (1. + delta) + s - (da * d).sqrt() * delta - da * s
+    }
 }
 
 fn luminance([r, g, b]: Rgb) -> f32 {

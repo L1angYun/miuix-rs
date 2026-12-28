@@ -26,19 +26,17 @@ use crate::{
     GlassSurface, Palette,
     glass_popup::{
         OutsidePress, clear_transform, dismiss_layer, outside_release, popup_rows, release_targets,
-        replay_layer, replay_rows, spring, take_rows,
+        replay_layer, spring,
     },
+    list_popup::{RecordedRows, fit_recording, replay_rows},
 };
 use egui::{
     Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
-    Ui, Vec2, emath::TSTransform, epaint::ClippedShape, pos2, vec2,
+    Ui, Vec2, emath::TSTransform, pos2, vec2,
 };
 use std::{
     hash::Hash,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 #[cfg(test)]
@@ -165,8 +163,7 @@ impl Motion {
 struct Picture {
     origin: egui::Pos2,
     settled: Rect,
-    rows: Arc<[ClippedShape]>,
-    _textures: crate::icon::RecordedTextures,
+    rows: RecordedRows,
     palette: Palette,
     scroll: Id,
 }
@@ -419,9 +416,27 @@ impl<'a> GlassSecondaryPopup<'a> {
             }
             return output;
         }
-        if let Some(picture) = &state.picture {
+        if let Some(picture) = &mut state.picture {
+            if output.is_none() {
+                picture.rows.refresh(ctx);
+            }
             let clip = self.clip(anchor, picture.settled, state.motion.fraction());
-            let transform = self.parent_transform(anchor);
+            let place = if host == picture.rows.host || !allowed {
+                TSTransform::IDENTITY
+            } else {
+                // The row anchor and the collapsing panel must move together.
+                let size = picture.settled.size();
+                let fit = fit_recording(size, host.size() - Vec2::splat(self.safe_margin * 2.));
+                let end = place_glass_secondary_popup(
+                    anchor,
+                    size * fit,
+                    self.safe_margin,
+                    host,
+                    self.rtl,
+                );
+                TSTransform::new(end.min.to_vec2() - picture.settled.min.to_vec2() * fit, fit)
+            };
+            let transform = self.parent_transform(place * anchor) * place;
             state.frame = Some(transform * clip);
             // The independent clip returns to the row. Closing both levels
             // also scales and fades it around the original toolbar icon.
@@ -533,12 +548,11 @@ impl<'a> GlassSecondaryPopup<'a> {
                 ctx.request_repaint();
             }
         }
-        let rows = take_rows(ctx, layer, start);
+        let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
             origin: area.response.rect.min,
             settled,
-            _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
-            rows,
+            rows: RecordedRows::capture(ctx, layer, start, host, previous),
             palette,
             scroll,
         });
@@ -564,7 +578,7 @@ impl Picture {
         let delta = frame.min - self.origin;
         replay_rows(
             painter,
-            &self.rows,
+            &self.rows.shapes,
             panel,
             transform * TSTransform::from_translation(delta),
         );

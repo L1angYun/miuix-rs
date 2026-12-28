@@ -130,19 +130,25 @@ pub enum FontWeight {
     Bold,
 }
 
+// A name is constant across contexts, while the registered font stack can
+// change between frames. Share only the string allocation for each name.
+macro_rules! named_family {
+    ($name:literal) => {{
+        static NAME: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from($name));
+        FontFamily::Name(Arc::clone(&NAME))
+    }};
+}
+
 impl FontWeight {
     /// The optional Miuix family for this weight. The regular face uses the
     /// MiSans metrics when registered. Other hosts can use the default stack.
     pub fn family(self) -> FontFamily {
-        FontFamily::Name(
-            match self {
-                Self::Normal => "Miuix Text",
-                Self::Medium => "Miuix Medium",
-                Self::Semibold => "Miuix Semibold",
-                Self::Bold => "Miuix Bold",
-            }
-            .into(),
-        )
+        match self {
+            Self::Normal => named_family!("Miuix Text"),
+            Self::Medium => named_family!("Miuix Medium"),
+            Self::Semibold => named_family!("Miuix Semibold"),
+            Self::Bold => named_family!("Miuix Bold"),
+        }
     }
 
     fn resolve(self, defs: &egui::FontDefinitions) -> FontFamily {
@@ -151,7 +157,7 @@ impl FontWeight {
             return requested;
         }
         if self == Self::Bold {
-            let subtitle = FontFamily::Name("Miuix Subtitle".into());
+            let subtitle = named_family!("Miuix Subtitle");
             if installed(defs, &subtitle) {
                 return subtitle;
             }
@@ -179,14 +185,14 @@ impl FontWeight {
 /// Optional regular face for small controls. The host can tune it separately
 /// from the main text scale, for example with static MiSans weights.
 pub fn control_family() -> FontFamily {
-    FontFamily::Name("Miuix Control".into())
+    named_family!("Miuix Control")
 }
 
 /// Register the host's MiSans Medium face here to enable fractional placement
 /// of short, single-line Latin labels on the glass navigation bar. The ordinary
 /// proportional stack still handles wrapping, fallback fonts and other scripts.
 pub fn navigation_family() -> FontFamily {
-    FontFamily::Name("Miuix Navigation".into())
+    named_family!("Miuix Navigation")
 }
 
 /// A scalable style. Only the paragraph has an explicit line-height override.
@@ -711,6 +717,36 @@ impl TextStyles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_names_share_storage_but_registration_is_resolved_again() {
+        let check = |first, second, expected: &str| {
+            let (FontFamily::Name(a), FontFamily::Name(b)) = (first, second) else {
+                panic!("expected a named family");
+            };
+            assert_eq!(&*a, expected);
+            assert!(Arc::ptr_eq(&a, &b));
+        };
+        for (weight, name) in [
+            (FontWeight::Normal, "Miuix Text"),
+            (FontWeight::Medium, "Miuix Medium"),
+            (FontWeight::Semibold, "Miuix Semibold"),
+            (FontWeight::Bold, "Miuix Bold"),
+        ] {
+            check(weight.family(), weight.family(), name);
+        }
+        check(control_family(), control_family(), "Miuix Control");
+        check(navigation_family(), navigation_family(), "Miuix Navigation");
+
+        let mut defs = egui::FontDefinitions::default();
+        let stack = defs.families[&FontFamily::Proportional].clone();
+        let bold = FontWeight::Bold;
+        defs.families
+            .insert(FontFamily::Name("Miuix Subtitle".into()), stack.clone());
+        check(bold.resolve(&defs), bold.resolve(&defs), "Miuix Subtitle");
+        defs.families.insert(bold.family(), stack);
+        check(bold.resolve(&defs), bold.family(), "Miuix Bold");
+    }
 
     #[test]
     fn text_styles_survive_scheme_changes_and_reset_per_context() {

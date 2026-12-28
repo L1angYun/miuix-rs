@@ -385,7 +385,7 @@ impl Options<'_> {
         preview: f32,
     ) -> Rect {
         let start = origin(popup.anchor);
-        let end = picture.area;
+        let end = picture.replay_area(popup);
         if !start.is_positive() || !end.is_positive() {
             return end;
         }
@@ -443,8 +443,8 @@ impl Options<'_> {
             rect,
             motion.content * progress * panel,
             |painter| {
-                let transform = super::row_transform(end, rect);
-                super::replay_rows(painter, &picture.rows, rect, transform);
+                let transform = super::row_transform(picture.area, rect);
+                super::replay_rows(painter, &picture.rows.shapes, rect, transform);
             },
         );
         if panel > 0. && push > 1. / 256. {

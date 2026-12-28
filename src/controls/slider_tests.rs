@@ -39,6 +39,230 @@ fn tap(pos: Pos2) -> Vec<Event> {
     events
 }
 
+fn haptics(ctx: &Context) -> Vec<crate::haptic::HapticFeedbackType> {
+    crate::haptic::take_haptic_events(ctx)
+        .into_iter()
+        .map(|event| event.kind)
+        .collect()
+}
+
+#[test]
+fn slider_haptics_use_pointer_proposals_and_ignore_repaints_external_and_keyboard_changes() {
+    use crate::haptic::HapticFeedbackType::{GestureThresholdActivate, TextHandleMove};
+    for vertical in [false, true] {
+        let ctx = Context::default();
+        let at = |t: f32| {
+            if vertical {
+                pos2(14., 214. - 200. * t)
+            } else {
+                pos2(14. + 200. * t, 14.)
+            }
+        };
+        let draw = |events, mut supplied, effect, enabled| {
+            frame(&ctx, events, |ui| {
+                let slider = Slider::new(&mut supplied, 0.0..=1.)
+                    .width(228.)
+                    .steps(3)
+                    .haptic_effect(effect);
+                ui.add_enabled(enabled, if vertical { slider.vertical() } else { slider });
+            });
+            haptics(&ctx)
+        };
+        let edge = SliderHapticEffect::default();
+        assert!(draw(vec![], 0.5, edge, true).is_empty());
+        assert!(draw(vec![], 0., edge, true).is_empty());
+        assert_eq!(
+            draw(tap(at(1.)), 0., edge, true),
+            [GestureThresholdActivate]
+        );
+        assert!(draw(tap(at(1.)), 1., edge, true).is_empty());
+        assert!(draw(key(Key::Home), 1., edge, true).is_empty());
+        assert!(draw(tap(at(1.)), 0., edge, false).is_empty());
+        assert!(draw(vec![], 0.25, edge, true).is_empty());
+        assert!(draw(tap(at(1.)), 0., SliderHapticEffect::None, true).is_empty());
+        // Hold the controlled value fixed to reject every proposal.
+        let edit = |events| draw(events, 0.25, SliderHapticEffect::Step, true);
+        let move_to = |t| edit(vec![Event::PointerMoved(at(t))]);
+        assert!(edit(press(at(0.25))).is_empty());
+        assert!(move_to(0.5).is_empty()); // reset on drag start
+        assert_eq!(move_to(0.75), [TextHandleMove]);
+        assert!(move_to(0.77).is_empty());
+        assert!(edit(vec![]).is_empty());
+        assert_eq!(move_to(1.), [GestureThresholdActivate]);
+        assert!(move_to(1.04).is_empty());
+        assert!(edit(vec![button(at(1.04), false)]).is_empty());
+    }
+}
+
+#[test]
+fn slider_packets_keep_step_reversals_and_the_last_repeated_proposal_once() {
+    use crate::haptic::HapticFeedbackType::{GestureThresholdActivate, TextHandleMove};
+    for vertical in [false, true] {
+        let ctx = Context::default();
+        let at = |t: f32| {
+            if vertical {
+                pos2(14., 214. - 200. * t)
+            } else {
+                pos2(14. + 200. * t, 14.)
+            }
+        };
+        // Reject the previous frame's proposal. Returning to that same
+        // coordinate after other stops must still propose it again.
+        let draw = |events, repeat| {
+            let mut supplied = 0.25;
+            let mut finishes = 0;
+            let output = frame(&ctx, events, |ui| {
+                let slider = Slider::new(&mut supplied, 0.0..=1.)
+                    .width(228.)
+                    .steps(3)
+                    .haptic_effect(SliderHapticEffect::Step);
+                let edit = if vertical { slider.vertical() } else { slider }.show(ui);
+                finishes += usize::from(edit.finished);
+                if repeat && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("repeat slider layout");
+                }
+            });
+            if repeat {
+                assert_eq!(output.platform_output.num_completed_passes, 2);
+            }
+            (supplied, finishes, haptics(&ctx))
+        };
+        draw(vec![], false);
+        draw(press(at(0.25)), false);
+        assert_eq!(
+            draw(vec![Event::PointerMoved(at(0.5))], false),
+            (0.5, 0, vec![])
+        );
+        let mut packet = [0.75, 0.75, 0.5, 1., 0.75, 1., 0.5]
+            .into_iter()
+            .map(|t| Event::PointerMoved(at(t)))
+            .collect::<Vec<_>>();
+        packet.extend([button(at(1.), false), Event::PointerMoved(at(0.))]);
+        assert_eq!(
+            draw(packet, true),
+            (
+                0.5,
+                1,
+                vec![
+                    TextHandleMove,
+                    TextHandleMove,
+                    GestureThresholdActivate,
+                    TextHandleMove,
+                    GestureThresholdActivate,
+                    TextHandleMove,
+                ]
+            )
+        );
+        assert_eq!(draw(vec![], false), (0.25, 0, vec![]));
+    }
+}
+
+#[test]
+fn range_can_transfer_between_both_thumbs_in_a_single_packet() {
+    use crate::haptic::{HapticFeedbackType::GestureThresholdActivate, take_haptic_events};
+    let ctx = Context::default();
+    let at = |t: f32| pos2(14. + 200. * t, 14.);
+    let mut values = [0.25, 0.5];
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+        });
+        (values, take_haptic_events(&ctx))
+    };
+    draw(vec![]);
+    draw(press(at(0.25)));
+    let packet = [0.5, 1., 0.75, 0.5, 0., 0.25, 0.5, 1.]
+        .into_iter()
+        .map(|t| Event::PointerMoved(at(t)))
+        .collect();
+    let (values, events) = draw(packet);
+    assert_eq!(values, [0.5, 1.]);
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|e| e.kind == GestureThresholdActivate));
+    assert_ne!(events[0].source, events[1].source);
+    assert_eq!(events[0].source, events[2].source);
+    assert_eq!(draw(vec![button(at(1.), false)]), (values, vec![]));
+}
+
+#[test]
+fn step_feedback_uses_a_separate_key_point_threshold_and_cancels_on_effect_changes() {
+    use crate::haptic::HapticFeedbackType::TextHandleMove;
+    let ctx = Context::default();
+    let at = |t: f32| pos2(14. + 200. * t, 14.);
+    let draw = |events, effect| {
+        let mut value = 0.25;
+        frame(&ctx, events, |ui| {
+            ui.add(
+                Slider::new(&mut value, 0.0..=1.)
+                    .width(228.)
+                    .key_points(&[0.5])
+                    .magnet_threshold(0.)
+                    .show_key_points(false)
+                    .haptic_effect(effect),
+            );
+        });
+        (value, haptics(&ctx))
+    };
+    let step = SliderHapticEffect::Step;
+    let move_to = |t| draw(vec![Event::PointerMoved(at(t))], step).1;
+    assert!(draw(vec![], step).1.is_empty());
+    assert_eq!(draw(tap(at(0.5)), step).1, [TextHandleMove]);
+    assert!(draw(press(at(0.25)), step).1.is_empty());
+    assert!(move_to(0.4).is_empty());
+    assert!(move_to(0.49).is_empty());
+    assert_eq!(move_to(0.4975), [TextHandleMove]);
+    assert!(move_to(0.501).is_empty());
+    assert!(move_to(0.51).is_empty());
+    assert_eq!(move_to(0.5), [TextHandleMove]);
+    assert_eq!(
+        draw(vec![Event::PointerMoved(at(1.))], SliderHapticEffect::Edge),
+        (0.25, vec![])
+    );
+    assert_eq!(draw(vec![button(at(1.), false)], step), (0.25, vec![]));
+}
+
+#[test]
+fn range_feedback_tracks_outer_edges_and_inherits_the_mark_on_thumb_handoff() {
+    use crate::haptic::HapticFeedbackType::{GestureThresholdActivate, TextHandleMove};
+    for upper in [false, true] {
+        let ctx = Context::default();
+        let at = |t: f32| pos2(14. + 200. * if upper { 1. - t } else { t }, 14.);
+        let mut values = if upper { [0.5, 0.75] } else { [0.25, 0.5] };
+        let mut draw = |events| {
+            let mut source = Id::NULL;
+            frame(&ctx, events, |ui| {
+                source = ui
+                    .add(
+                        RangeSlider::new(&mut values, 0.0..=1.)
+                            .width(228.)
+                            .key_points(&[0.5])
+                            .haptic_effect(SliderHapticEffect::Step),
+                    )
+                    .id;
+            });
+            let events = crate::haptic::take_haptic_events(&ctx);
+            assert!(events.iter().all(|event| event.source == source));
+            events
+                .into_iter()
+                .map(|event| event.kind)
+                .collect::<Vec<_>>()
+        };
+        assert!(draw(vec![]).is_empty());
+        assert!(draw(press(at(0.25))).is_empty());
+        assert!(draw(vec![Event::PointerMoved(at(0.4))]).is_empty());
+        assert_eq!(draw(vec![Event::PointerMoved(at(0.5))]), [TextHandleMove]);
+        assert!(draw(vec![Event::PointerMoved(at(0.51))]).is_empty());
+        assert_eq!(
+            draw(vec![Event::PointerMoved(at(1.))]),
+            [GestureThresholdActivate]
+        );
+        assert!(draw(vec![button(at(1.), false)]).is_empty());
+        // Unlike a single slider, a range tap resets its edge from the
+        // new bound before sampling it.
+        assert!(draw(tap(at(0.))).is_empty());
+    }
+}
+
 fn drawn_thumbs(output: FullOutput) -> Vec<(Pos2, f32)> {
     output
         .shapes

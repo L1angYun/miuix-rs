@@ -4,7 +4,8 @@
 //! frames go through the same input, layout, animation and output pipeline.
 
 use super::{Event, Gpu, Path, PointerButton, Result, Scene, SnapshotViewport};
-use egui::{MouseWheelUnit, pos2, vec2};
+use egui::{FullOutput, MouseWheelUnit, Shape, pos2, vec2};
+use miuix::typography::MeshLabels;
 use std::fmt::Write;
 
 #[derive(Default)]
@@ -78,6 +79,30 @@ fn parse(input: &str) -> Result<Vec<Frame>> {
     Ok(frames)
 }
 
+// Measure the final painted heading, not the scroll state queued for the
+// next layout. Each renderer's displacement is relative to its idle frame,
+// so different font bearings do not become apparent list movement.
+fn body_top(output: &FullOutput, labels: &MeshLabels) -> Result<i32> {
+    const ANCHOR: &str = "Basic Component";
+    let mut matches = output.shapes.iter().filter_map(|s| {
+        let bounds = match &s.shape {
+            Shape::Text(t) if t.galley.text() == ANCHOR => t.visual_bounding_rect(),
+            Shape::Mesh(m) if labels.get(m)?.text() == ANCHOR => m.calc_bounds(),
+            _ => return None,
+        };
+        s.clip_rect
+            .contains(bounds.center())
+            .then_some(bounds.top())
+    });
+    let top = matches
+        .next()
+        .ok_or("Missing visible Basic Component heading")?;
+    if matches.next().is_some() || !top.is_finite() {
+        return Err("Invalid or ambiguous Basic Component heading".into());
+    }
+    Ok((top * output.pixels_per_point).round() as i32)
+}
+
 pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     if source.canonicalize()? == dest.canonicalize()? {
@@ -85,6 +110,12 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
     }
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let mut log = String::from("name\tframe\tpage\tposition\n");
+    // Older input sets have only the sparse captures. Never mix them with
+    // measurements taken against a different reference.
+    let mut timeline = source
+        .join("timeline.tsv")
+        .try_exists()?
+        .then(|| String::from("scene\tframe\tpage\tposition\tbodyTopPx\n"));
     for (theme, dark) in [("light", false), ("dark", true)] {
         for kind in ["glass", "original", "docked"] {
             for suffix in ["", "-hold", "-drag", "-scroll"] {
@@ -92,16 +123,26 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
                 let events = std::fs::read_to_string(source.join(format!("{stem}.tsv")))?;
                 let mut scene = Scene::with_insets(dark, kind, false)?;
                 for (i, frame) in parse(&events)?.into_iter().enumerate() {
-                    scene.advance(frame.events);
+                    let top = if timeline.is_some() && suffix == "-scroll" && i >= 3 {
+                        let ((), labels) = MeshLabels::capture(|| scene.advance(frame.events));
+                        let y = body_top(&scene.output, &labels)
+                            .map_err(|e| format!("{stem} frame {i}: {e}"))?;
+                        y.to_string()
+                    } else {
+                        scene.advance(frame.events);
+                        String::new()
+                    };
+                    let demo = scene.gallery.demo.as_ref().unwrap();
+                    let page = super::super::LABELS[demo.page];
+                    let position = demo.pager.position();
+                    if let Some(rows) = &mut timeline
+                        && i >= 3
+                    {
+                        writeln!(rows, "{stem}\t{i}\t{page}\t{position}\t{top}")?;
+                    }
                     if let Some(stage) = frame.capture {
                         let name = format!("{stem}-{stage}");
-                        let demo = scene.gallery.demo.as_ref().unwrap();
-                        writeln!(
-                            log,
-                            "{name}\t{i}\t{}\t{}",
-                            super::super::LABELS[demo.page],
-                            demo.pager.position()
-                        )?;
+                        writeln!(log, "{name}\t{i}\t{page}\t{position}")?;
                         gpu.snapshot(
                             &dest.join(format!("{name}.png")),
                             SnapshotViewport::README.size,
@@ -114,12 +155,88 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
         }
     }
     std::fs::write(dest.join("frames.tsv"), log)?;
+    if let Some(rows) = timeline {
+        std::fs::write(dest.join("timeline.tsv"), rows)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn desktop_wheel_tracks_the_rendered_heading_on_both_passes() -> Result<()> {
+        let mut scene = Scene::with_insets(false, "glass", false)?;
+        let mut measured = Vec::new();
+        let mut origin = None;
+        for index in 0..=72 {
+            let events = if matches!(index, 4 | 65) {
+                vec![
+                    Event::PointerMoved(pos2(246.86, 446.57)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0., if index == 4 { -3. } else { 3. }),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            let ((), labels) = MeshLabels::capture(|| scene.advance(events));
+            if matches!(index, 3..=11 | 65..=72) {
+                let current = body_top(&scene.output, &labels)?;
+                let initial = *origin.get_or_insert(current);
+                if index != 3 {
+                    measured.push(initial - current);
+                }
+            }
+        }
+        assert_eq!(measured.len(), 16);
+        assert_eq!(measured[0], 0);
+        assert!(measured[..7].windows(2).all(|p| p[1] > p[0]));
+        assert_eq!(measured[6], measured[7]);
+        assert!(measured[7..].windows(2).all(|p| p[1] < p[0]));
+        assert_eq!(measured[15], 0);
+        // These exact pixels are the MiSans reference. Other fonts can
+        // change the height of the large title and the baseline phase.
+        if std::env::var_os("MIUIX_FONT").is_none()
+            && Path::new("C:/Windows/Fonts/MiSans-Medium.ttf").is_file()
+        {
+            assert_eq!(
+                measured,
+                [
+                    0, 11, 48, 111, 149, 186, 223, 223, 213, 175, 138, 101, 74, 63, 26, 0
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn scroll_anchor_measures_paint_and_rejects_missing_or_ambiguous_headings() -> Result<()> {
+        let ctx = egui::Context::default();
+        let draw = |positions: &[f32]| {
+            let output = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                for &y in positions {
+                    painter.text(
+                        pos2(30., y),
+                        egui::Align2::LEFT_TOP,
+                        "Basic Component",
+                        egui::FontId::default(),
+                        egui::Color32::WHITE,
+                    );
+                }
+            });
+            body_top(&output, &MeshLabels::default())
+        };
+        assert_eq!(draw(&[170.])? - draw(&[140.])?, 30);
+        assert!(draw(&[]).is_err());
+        assert!(draw(&[170., 140.]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn preserve_original_event_order_and_intervening_empty_frames() -> Result<()> {

@@ -85,6 +85,7 @@ fn desktop_hint_disappears_on_the_input_frame_and_returns_on_deletion() {
                 GlassTextField::new(&mut value)
                     .single_line(true)
                     .id(id)
+                    .font(FontId::proportional(40.))
                     .hint("Hint"),
             );
         })
@@ -94,7 +95,27 @@ fn desktop_hint_disappears_on_the_input_frame_and_returns_on_deletion() {
     let typed = draw(vec![Event::Text("a".into())]);
     assert!(painted(&typed, "Hint").is_none());
     assert!(painted(&typed, "a").is_some());
-    assert!(painted(&draw(vec![key(Key::Backspace)]), "Hint").is_some());
+    let hint = |out: &FullOutput| {
+        let mut found = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Hint" => Some((t.pos, s.clip_rect)),
+            _ => None,
+        });
+        let geometry = found.next().unwrap();
+        assert!(found.next().is_none(), "duplicate hint");
+        geometry
+    };
+    let deleted = draw(vec![key(Key::Backspace)]);
+    let idle = draw(vec![]);
+    assert_eq!(hint(&deleted), hint(&idle));
+    assert!(ctx.memory(|m| m.has_focus(id)));
+    assert_eq!(
+        deleted.platform_output.ime.unwrap().cursor_rect,
+        idle.platform_output.ime.unwrap().cursor_rect
+    );
+    assert!(deleted.platform_output.events.iter().any(|e| {
+        let info = e.widget_info();
+        info.current_text_value.as_deref() == Some("") && info.hint_text.as_deref() == Some("Hint")
+    }));
 }
 
 #[test]

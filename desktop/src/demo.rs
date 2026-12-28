@@ -37,6 +37,7 @@ pub struct Demo {
     pager: miuix::PagerState,
     fps: fps::Monitor,
     expanded: bool,
+    original_rail_expanded: Option<bool>,
     expand_by_default: Option<bool>,
 }
 impl Demo {
@@ -57,6 +58,7 @@ impl Demo {
             pager: miuix::PagerState::new(page.min(4)),
             fps: Default::default(),
             expanded: false,
+            original_rail_expanded: None,
             expand_by_default: None,
         }
     }
@@ -89,6 +91,7 @@ impl Demo {
     pub fn show(&mut self, ctx: &Context) {
         miuix::typography::set_platform_metrics(ctx, !self.readme);
         self.settings.sync_system(ctx);
+        miuix::set_scroll_end_haptic(ctx, self.settings.scroll_end_haptic);
         let s = &mut self.settings;
         let controller = s.controller(s.dark);
         let colors = controller.resolve(ctx);
@@ -198,11 +201,12 @@ impl Demo {
                     safe_bottom
                 };
                 let bottom = (bounds.bottom() - height).max(bounds.top());
-                let gesture = (s.page_scroll && s.sub == 0).then_some(if s.cross_axis {
-                    miuix::PagerGesture::CrossAxis
-                } else {
-                    miuix::PagerGesture::Horizontal
-                });
+                let gesture = (s.page_scroll && s.sub == 0 && routes.home_gestures_enabled())
+                    .then_some(if s.cross_axis {
+                        miuix::PagerGesture::CrossAxis
+                    } else {
+                        miuix::PagerGesture::Horizontal
+                    });
                 let viewport = Rect::from_min_max(bounds.min, pos2(bounds.right(), bottom));
                 self.page = self.pager.update_selection(
                     ctx,
@@ -283,7 +287,14 @@ impl Demo {
                     ui.interact(viewport, ui.id().with("paging_click"), Sense::CLICK);
                     ui.interact(viewport, ui.id().with("paging_drag"), Sense::DRAG);
                 }
-                bar.show(ui, &mut self.page, s);
+                // The Skiko probe covers the desktop consumer. Keep the mobile
+                // preview on its original screen-wide material path.
+                let bar_texture = if self.readme {
+                    BACKDROP
+                } else {
+                    crate::gpu::NAV_GLASS
+                };
+                bar.show(ui, &mut self.page, s, bar_texture);
                 if s.sub == 0 {
                     // Floating items paint above both the pager and the navigation
                     // bar. EndOverlay is allowed to overlap the bottom bar.
@@ -417,7 +428,7 @@ mod tests {
             let bounds = jobs
                 .iter()
                 .find_map(|j| match &j.primitive {
-                    egui::epaint::Primitive::Mesh(m) if m.texture_id == BACKDROP => {
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == crate::gpu::NAV_GLASS => {
                         Some(m.calc_bounds())
                     }
                     _ => None,
@@ -542,7 +553,7 @@ mod layout_tests {
                     match job.primitive {
                         Primitive::Callback(_) => markers += 1,
                         Primitive::Mesh(m)
-                            if m.texture_id == BACKDROP
+                            if m.texture_id == crate::gpu::NAV_GLASS
                                 && m.calc_bounds().width() > screen.width() * 0.5 =>
                         {
                             for v in &m.vertices {
@@ -605,7 +616,7 @@ mod layout_tests {
                     .into_iter()
                     .find_map(|job| match job.primitive {
                         egui::epaint::Primitive::Mesh(m)
-                            if m.texture_id == BACKDROP
+                            if m.texture_id == crate::gpu::NAV_GLASS
                                 && m.calc_bounds().width() > width * 0.5 =>
                         {
                             Some(m.calc_bounds())

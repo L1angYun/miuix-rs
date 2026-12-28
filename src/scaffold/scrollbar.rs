@@ -585,7 +585,15 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             let held =
                 response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
             let dragging = response.dragged_by(primary);
-            let released = response.drag_stopped_by(primary) || response.clicked_by(primary);
+            // A press on the thumb is already owned before crossing egui's
+            // click slop. If the first Move and Up share a frame, egui emits
+            // neither clicked nor drag_stopped. Still consume that last Move.
+            let released = response.drag_stopped_by(primary)
+                || response.clicked_by(primary)
+                || (state.drag.is_some()
+                    && ui.input(|i| i.pointer.button_released(primary))
+                    && ui.ctx().drag_stopped_id().is_none()
+                    && ui.ctx().dragged_id().is_none());
             let mut next = offset;
             if held || dragging || released {
                 let transform = ui.ctx().layer_transform_from_global(response.layer_id);

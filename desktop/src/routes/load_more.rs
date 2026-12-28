@@ -258,7 +258,7 @@ struct Contact {
 }
 
 impl Contact {
-    fn sample(&mut self, y: f32, now: f64) -> f32 {
+    fn sample(&mut self, y: f32, now: f64) {
         let delta = y - self.y;
         let dt = now - self.time;
         if delta != 0. {
@@ -270,7 +270,6 @@ impl Contact {
         }
         self.y = y;
         self.time = now;
-        delta
     }
 
     fn velocity(&self, average: f32) -> f32 {
@@ -519,7 +518,8 @@ impl Motion {
             return;
         }
         let was_flinging = self.fling != 0.;
-        if held && hit.drag_started() {
+        let started = held && hit.drag_started();
+        if started {
             self.contact = ui
                 .input(|input| input.pointer.press_origin())
                 .map(|origin| Contact {
@@ -529,20 +529,54 @@ impl Motion {
                 });
         }
         let mut release_velocity = 0.;
-        if let Some(contact) = &mut self.contact
-            && let Some(y) = position
-        {
+        if let Some(mut contact) = self.contact.take() {
             let scale = ui
                 .ctx()
                 .layer_transform_from_global(hit.layer_id)
                 .map_or(1., |t| t.scaling);
-            let delta = contact.sample(y, now) * scale;
+            // A frame may contain moves on both sides of a press or lift.
+            // Apply each owned delta in order, but take a single velocity
+            // sample because egui gives the entire batch one timestamp.
+            let mut y = contact.y;
+            ui.input(|input| {
+                let mut active = !started || !input.pointer.primary_pressed();
+                for event in &input.events {
+                    let (next, up) = match *event {
+                        egui::Event::PointerButton {
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } => {
+                            active = true;
+                            continue;
+                        }
+                        egui::Event::PointerButton {
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            pos,
+                            ..
+                        } if active => (pos.y, true),
+                        egui::Event::PointerMoved(pos) if active => (pos.y, false),
+                        _ => continue,
+                    };
+                    let delta = (next - y) * scale;
+                    if delta.is_finite() && delta != 0. {
+                        self.shift(delta, max, range);
+                        y = next;
+                    }
+                    if up {
+                        break;
+                    }
+                }
+            });
+            contact.sample(y, now);
             if released {
-                release_velocity = contact.velocity(velocity) * scale;
-                self.contact = None;
-            }
-            if delta.is_finite() && delta != 0. {
-                self.shift(delta, max, range);
+                // PointerState includes hover events after UP. Their
+                // displacement cannot contribute to the list's fling.
+                let average = if position == Some(y) { velocity } else { 0. };
+                release_velocity = contact.velocity(average) * scale;
+            } else {
+                self.contact = Some(contact);
             }
         }
         let drag = self.contact.is_some();

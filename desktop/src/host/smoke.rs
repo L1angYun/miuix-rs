@@ -4,6 +4,33 @@
 
 use super::{COLORS, MAIN};
 use std::time::{Duration, Instant};
+use tauri_runtime_wry::tao::event::WindowEvent;
+
+/// Never forward real keyboard or pointer events to a hidden editor. Some
+/// key combinations read the clipboard before egui receives the event.
+pub(super) fn accepts_event(event: &WindowEvent<'_>) -> bool {
+    matches!(
+        event,
+        WindowEvent::Moved(_)
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Resumed
+    )
+}
+
+pub(super) fn check_hidden(window: &tauri::Window) -> crate::Result<()> {
+    if window.is_visible()? || window.is_focused()? {
+        return Err(format!("Smoke window {} became visible or focused", window.label()).into());
+    }
+    Ok(())
+}
+
+pub(super) fn check_output(output: &egui::PlatformOutput) -> crate::Result<()> {
+    if !output.commands.is_empty() {
+        return Err("Unexpected platform command in hidden smoke test".into());
+    }
+    Ok(())
+}
 
 /// Check native client geometry before the first popup frame is acquired.
 pub(super) fn check_popup(
@@ -196,8 +223,53 @@ enum Phase {
     Complete,
 }
 
+/// Request a physical resize after the initial owner presentation. The next
+/// menu must align with the resized client and return to a resized swapchain.
+struct Resize {
+    original: [u32; 2],
+    requested: [u32; 2],
+    observed: Option<[u32; 2]>,
+    peer: Option<[u32; 2]>,
+}
+
+impl Resize {
+    fn new(original: [u32; 2], scale: f32, peer: Option<[u32; 2]>) -> Self {
+        let [width, height] = original;
+        let min = (super::MIN_WIDTH * f64::from(scale)).ceil() as u32;
+        let width = if width > min {
+            min + (width - min) / 2
+        } else {
+            (super::DEMO_SIZE.0 * f64::from(scale)).round() as u32
+        };
+        Self {
+            original,
+            requested: [width, height],
+            observed: None,
+            peer,
+        }
+    }
+
+    fn observe(&mut self, slot: usize, dialog: bool, size: [u32; 2]) {
+        if slot == MAIN && !dialog && size != self.original && !size.contains(&0) {
+            self.observed = Some(size);
+        }
+    }
+
+    fn verify(&self, actual: [u32; 2], peer: Option<[u32; 2]>) -> crate::Result<()> {
+        if self.observed != Some(self.requested) || actual != self.requested || peer != self.peer {
+            return Err(format!(
+                "Hidden resize {:?} -> {:?}, event {:?}, client {actual:?}, peer {:?} -> {peer:?}",
+                self.original, self.requested, self.observed, self.peer,
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Smoke {
     phase: Phase,
+    resize: Option<Resize>,
     pub deadline: Instant,
 }
 
@@ -205,8 +277,53 @@ impl Smoke {
     pub fn new(pair: bool) -> Self {
         Self {
             phase: if pair { Phase::Pair } else { Phase::Single },
+            resize: None,
             deadline: Instant::now() + Duration::from_secs(60),
         }
+    }
+
+    pub fn waiting_for_resize(&self, slot: usize) -> bool {
+        slot == MAIN && self.resize.as_ref().is_some_and(|r| r.observed.is_none())
+    }
+
+    pub fn resized(&mut self, slot: usize, dialog: bool, size: [u32; 2]) {
+        if let Some(resize) = &mut self.resize {
+            resize.observe(slot, dialog, size);
+        }
+    }
+
+    pub fn check_resize(&mut self, views: &[Option<Box<super::View>>; 2]) -> crate::Result<()> {
+        let Some(main) = &views[MAIN] else {
+            return Ok(());
+        };
+        let client_size = |view: &super::View| -> crate::Result<[u32; 2]> {
+            let actual = view.window.inner_size()?.into();
+            if actual != view.size {
+                return Err(format!("Stale client size on {}", view.window.label()).into());
+            }
+            Ok(actual)
+        };
+        if main.frames == 1 && self.resize.is_none() {
+            let size = client_size(main)?;
+            let peer = views[COLORS].as_deref().map(client_size).transpose()?;
+            let resize = Resize::new(size, main.scale, peer);
+            let [width, height] = resize.requested;
+            self.resize = Some(resize);
+            main.window
+                .set_size(tauri::PhysicalSize::new(width, height))?;
+            check_hidden(&main.window)?;
+        } else if main.frames == 2
+            && let Some(resize) = self.resize.take()
+        {
+            let size = client_size(main)?;
+            let peer = views[COLORS].as_deref().map(client_size).transpose()?;
+            resize.verify(size, peer)?;
+            println!(
+                "Tauri native smoke test: hidden client resized from {:?} to {size:?}",
+                resize.original
+            );
+        }
+        Ok(())
     }
 
     /// A view that finishes first must not present again while its peer catches up.
@@ -253,6 +370,69 @@ impl Smoke {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_rejects_clipboard_and_link_commands_without_executing_them() {
+        let mut output = egui::PlatformOutput::default();
+        check_output(&output).unwrap();
+        for command in [
+            egui::OutputCommand::CopyText("sample".into()),
+            egui::OutputCommand::OpenUrl(egui::OpenUrl::new_tab("https://example.invalid/")),
+        ] {
+            output.commands = vec![command];
+            assert!(check_output(&output).is_err());
+        }
+    }
+
+    #[test]
+    fn hidden_windows_only_forward_geometry_to_the_input_adapter() {
+        use tauri_runtime_wry::tao::keyboard::ModifiersState;
+        let mut size = tauri::PhysicalSize::new(840, 1680);
+        assert!(accepts_event(&WindowEvent::Resized(size)));
+        assert!(accepts_event(&WindowEvent::ScaleFactorChanged {
+            scale_factor: 2.,
+            new_inner_size: &mut size,
+        }));
+        assert!(!accepts_event(&WindowEvent::ReceivedImeText("输入".into())));
+        assert!(!accepts_event(&WindowEvent::ModifiersChanged(
+            ModifiersState::SHIFT
+        )));
+        assert!(!accepts_event(&WindowEvent::Focused(false)));
+        assert!(!accepts_event(&WindowEvent::DecorationsClick));
+    }
+
+    #[test]
+    fn resize_waits_for_the_main_client_and_leaves_the_peer_unchanged() {
+        use super::super::{DEMO_SIZE, MIN_WIDTH};
+        for scale in [1., 1.25, 1.75, 2.] {
+            let min = (MIN_WIDTH * scale).ceil() as u32;
+            let peer = [(DEMO_SIZE.0 * scale) as u32, (DEMO_SIZE.1 * scale) as u32];
+            for width in [min, peer[0]] {
+                let mut test = Smoke::new(true);
+                let before = [width, peer[1]];
+                let probe = Resize::new(before, scale as f32, Some(peer));
+                let after = probe.requested;
+                assert_ne!(before, after);
+                assert!(after[0] >= min);
+                assert_eq!(after[1], before[1]);
+                assert!(probe.verify(after, Some(peer)).is_err());
+                test.resize = Some(probe);
+                test.resized(MAIN, true, after);
+                test.resized(COLORS, false, after);
+                test.resized(MAIN, false, before);
+                test.resized(MAIN, false, [0, 0]);
+                assert!(test.waiting_for_resize(MAIN));
+                assert!(!test.waiting_for_resize(COLORS));
+                test.resized(MAIN, false, after);
+                assert!(!test.waiting_for_resize(MAIN));
+                let probe = test.resize.unwrap();
+                assert!(probe.verify(before, Some(peer)).is_err());
+                assert!(probe.verify(after, None).is_err());
+                assert!(probe.verify(after, Some([peer[0] + 1, peer[1]])).is_err());
+                probe.verify(after, Some(peer)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn slow_frames_retain_the_dialog_until_the_exit_finishes() {

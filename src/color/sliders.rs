@@ -9,7 +9,10 @@ use crate::{
         Hsv, OkHsv, OkLab, OkLch, generate_hsv_hue_colors, generate_ok_hsv_hue_colors,
         generate_ok_lch_hue_colors,
     },
-    controls::{slider_fraction, slider_pointer},
+    controls::{
+        SliderFeedback, SliderHapticEffect, SliderScale, reading_rtl, slider_fraction,
+        slider_pointer,
+    },
     geometry::{fill_squircle, squircle_points},
     typography::platform_dp,
 };
@@ -223,6 +226,7 @@ pub(super) fn show(
     space: ColorSpace,
     show_preview: bool,
     alpha: bool,
+    haptic_effect: SliderHapticEffect,
 ) -> Response {
     let pitch = pitch(ui);
     let track_height = platform_dp(ui, HEIGHT);
@@ -236,7 +240,13 @@ pub(super) fn show(
     let tracks: [_; 3] = std::array::from_fn(|i| {
         let y = pitch * (i as f32 + f32::from(show_preview));
         let area = Rect::from_min_size(rect.min + vec2(0., y), vec2(width, track_height));
-        let track = interact(ui, id.with((space, i)), area, &mut selection.channels[i]);
+        let track = interact(
+            ui,
+            id.with((space, i)),
+            area,
+            &mut selection.channels[i],
+            haptic_effect,
+        );
         describe(&track.0, selection.channels[i], names[i]);
         track
     });
@@ -252,7 +262,14 @@ pub(super) fn show(
         response |= hit;
     }
     if alpha {
-        response |= alpha_slider(ui, id.with("alpha"), bottom(rect), selection.base, color);
+        response |= alpha_slider(
+            ui,
+            id.with("alpha"),
+            bottom(rect),
+            selection.base,
+            color,
+            haptic_effect,
+        );
     }
     if show_preview {
         preview(ui, rect, *color);
@@ -310,11 +327,12 @@ pub(super) fn alpha_slider(
     mut rect: Rect,
     base: Color32,
     color: &mut Color32,
+    haptic_effect: SliderHapticEffect,
 ) -> Response {
     rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
     let mut alpha = old;
-    let (hit, dragging) = interact(ui, id, rect, &mut alpha);
+    let (hit, dragging) = interact(ui, id, rect, &mut alpha, haptic_effect);
     describe(&hit, alpha, "Alpha");
     if alpha != old {
         *color = with_alpha(base, (255. * alpha).round() as u8);
@@ -368,15 +386,26 @@ fn describe(hit: &Response, value: f32, name: &str) {
     hit.widget_info(|| WidgetInfo::slider(hit.enabled(), f64::from(value), name));
 }
 
-fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32) -> (Response, bool) {
-    let hit = ui
-        .interact(rect, id, Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    let rtl = ui.layout().prefer_right_to_left();
-    let travel = rect.width() - HEIGHT;
-    let gesture = slider_pointer(ui, &hit, false, || id.with(rtl));
-    let dragging = gesture.edit.as_ref().is_some_and(|p| !p.tap && !p.released);
-    if hit.enabled() {
+fn interact(
+    ui: &Ui,
+    id: Id,
+    rect: Rect,
+    value: &mut f32,
+    haptic_effect: SliderHapticEffect,
+) -> (Response, bool) {
+    let mut hit = if rect.is_positive() {
+        ui.interact(rect, id, Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        ui.interact(rect, id, Sense::hover())
+    };
+    let rtl = reading_rtl(ui);
+    let travel = (rect.width() - HEIGHT).max(0.);
+    let gesture = slider_pointer(ui, &hit, false, || id.with((rtl, haptic_effect)));
+    gesture.filter_click(&mut hit);
+    let pointer = gesture.edit.as_ref();
+    let dragging = pointer.is_some_and(|p| !p.tap && !p.released);
+    if hit.enabled() && rect.is_positive() {
         let logical_x = |p: Pos2| {
             if rtl {
                 rect.right() - p.x
@@ -384,27 +413,57 @@ fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32) -> (Response, bool) {
                 p.x - rect.left()
             }
         };
-        // Hit-test the visible thumb on down, including mid-animation.
-        let progress = if gesture.pressed {
-            ui.data(|d| d.get_temp::<f32>(id.with("painted_progress")))
-                .unwrap_or(*value)
-        } else {
-            *value
-        }
-        .clamp(0., 1.);
-        let thumb_x = gesture.grabbed(ui, id, CAP + travel * progress);
+        let position = |x: f32| {
+            if travel > 0. {
+                ((x - CAP) / travel).clamp(0., 1.)
+            } else {
+                0.
+            }
+        };
+        // ColorPicker.kt captures the local position, width and visible
+        // thumb on down. A reflow before release must not redirect a tap.
+        let down = gesture
+            .pending
+            .or_else(|| pointer.filter(|p| p.tap).map(|p| p.origin));
+        let tap = down.and_then(|origin| {
+            let target = if gesture.pressed {
+                let progress = ui
+                    .data(|d| d.get_temp::<f32>(id.with("painted_progress")))
+                    .unwrap_or(*value)
+                    .clamp(0., 1.);
+                let x = logical_x(origin);
+                let thumb_x = CAP + travel * progress;
+                ((x - thumb_x).abs() > 10.).then(|| position(x))
+            } else {
+                None
+            };
+            gesture.grabbed(ui, id, target)
+        });
         // A controlled picker can change externally during a drag. Only a
         // new horizontal delta may override it, never an idle frame or up.
-        if let Some(pointer) = gesture.edit.filter(|p| p.moved) {
+        if pointer.is_some_and(|p| p.moved) {
             hit.request_focus();
-            let x = logical_x(if pointer.tap {
-                pointer.origin
+        }
+        for pointer in gesture.samples().filter(|p| p.moved) {
+            let previous = *value;
+            if pointer.tap {
+                if let Some(target) = tap {
+                    *value = target;
+                }
             } else {
-                pointer.pos
-            });
-            let on_thumb = pointer.tap && (x - thumb_x).abs() <= 10.;
-            if travel > 0. && !on_thumb {
-                *value = ((x - CAP) / travel).clamp(0., 1.);
+                *value = position(logical_x(pointer.pos));
+            }
+            if !pointer.tap || *value != previous {
+                SliderFeedback {
+                    effect: haptic_effect,
+                    scale: SliderScale {
+                        min: 0.,
+                        max: 1.,
+                        steps: 0,
+                    },
+                    marks: None,
+                }
+                .sample(ui, id, None, pointer, previous, *value);
             }
         }
         if hit.has_focus() {
@@ -421,6 +480,7 @@ fn interact(ui: &Ui, id: Id, rect: Rect, value: &mut f32) -> (Response, bool) {
             keyboard(ui, rtl, value);
         }
     }
+    gesture.clear_values::<Option<f32>>(ui, id);
     (hit, dragging)
 }
 
@@ -458,17 +518,21 @@ fn keyboard(ui: &Ui, rtl: bool, value: &mut f32) {
     });
 }
 
-fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool) {
-    let rect = hit.rect;
-    let rtl = ui.layout().prefer_right_to_left();
-    let travel = rect.width() - HEIGHT;
+fn paint_gradient(ui: &Ui, rect: Rect, stops: &[Color32], rtl: bool) {
+    // The brush keeps its two half-height insets even when the endpoints
+    // meet or cross. Only the thumb's travel is clamped to zero.
+    let span = rect.width() - HEIGHT;
     let color_at = |i: usize| stops[if rtl { stops.len() - 1 - i } else { i }];
+    if span == 0. {
+        fill_squircle(ui.painter(), rect, CAP, color_at(stops.len() - 1));
+        return;
+    }
     // Constant endpoint caps flank the gradient's full thumb travel.
     let mut mesh = Mesh::default();
     mesh.reserve_vertices(2 * stops.len());
     mesh.reserve_triangles(2 * (stops.len() - 1));
     for i in 0..stops.len() {
-        let x = rect.left() + CAP + travel * i as f32 / (stops.len() - 1) as f32;
+        let x = rect.left() + CAP + span * i as f32 / (stops.len() - 1) as f32;
         let color = color_at(i);
         mesh.colored_vertex(pos2(x, rect.top()), color);
         mesh.colored_vertex(pos2(x, rect.bottom()), color);
@@ -479,6 +543,23 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool)
         }
     }
     ui.painter().add(mesh);
+    if span < 0. {
+        let edge = rect.width() - CAP;
+        if edge > 0. {
+            let size = vec2(edge, rect.height());
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min, size),
+                0.,
+                color_at(stops.len() - 1),
+            );
+            ui.painter().rect_filled(
+                Rect::from_min_size(rect.min + vec2(CAP, 0.), size),
+                0.,
+                color_at(0),
+            );
+        }
+        return;
+    }
     let left = rect.left_center() + vec2(CAP, 0.);
     let right = rect.right_center() - vec2(CAP, 0.);
     for (center, color, start) in [
@@ -492,20 +573,20 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool)
         ui.painter_at(Rect::from_min_size(start, vec2(CAP, rect.height())))
             .circle_filled(center, rect.height() * 0.5, color);
     }
+}
+
+fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool) {
+    let rect = hit.rect;
+    let rtl = reading_rtl(ui);
+    let travel = (rect.width() - HEIGHT).max(0.);
+    let clip = (rect.width() < HEIGHT).then(|| ui.painter().add(egui::Shape::Noop));
+    paint_gradient(ui, rect, stops, rtl);
     ui.painter().rect_stroke(
         rect,
         13,
         Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(128, 128, 128, 26)),
         StrokeKind::Inside,
     );
-    if hit.has_focus() {
-        ui.painter().rect_stroke(
-            rect.expand(2.),
-            15,
-            Stroke::new(1.5_f32, Palette::of(ui).primary),
-            StrokeKind::Outside,
-        );
-    }
     let target = value.clamp(0., 1.);
     let progress = slider_fraction(ui, hit.id.with("indicator"), target, dragging);
     ui.data_mut(|d| d.insert_temp(hit.id.with("painted_progress"), progress));
@@ -523,6 +604,17 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool)
     };
     let center = rect.min + vec2(if rtl { rect.width() - x } else { x }, y);
     indicator(ui, center, 25.);
+    if let Some(first) = clip {
+        crate::material::clip::children(ui, first, rect, &squircle_points(rect, CAP), false);
+    }
+    if hit.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.),
+            15,
+            Stroke::new(1.5_f32, Palette::of(ui).primary),
+            StrokeKind::Outside,
+        );
+    }
 }
 
 // Like PaletteGrid's normalized glow brush, the angular samples and their

@@ -3,12 +3,32 @@
 use super::*;
 
 #[test]
+fn host_adjusted_faces_require_eguis_glyph_placement() {
+    let defs = egui::FontDefinitions::default();
+    let mut data = (*defs.font_data["Hack"]).clone();
+    assert!(mask_face(&data).is_some());
+    data.tweak.scale = 0.9;
+    assert!(mask_face(&data).is_none());
+    data.tweak = Default::default();
+    data.tweak.y_offset_factor = 0.1;
+    assert!(mask_face(&data).is_none());
+    data.tweak = Default::default();
+    data.tweak.y_offset = 1.;
+    assert!(mask_face(&data).is_none());
+    data.tweak = Default::default();
+    data.tweak.baseline_offset_factor = -0.1;
+    assert!(mask_face(&data).is_none());
+}
+
+#[test]
 fn subpixel_carry_preserves_the_signed_position() {
     for (x, expected) in [
         (0., (0., 0)),
         (0.125, (0., 1)),
         (0.7, (0., 3)),
         (0.9, (1., 0)),
+        (-0.125, (0., 0)),
+        (-0.375, (-1., 3)),
         (-1.25, (-2., 3)),
         (-0.75, (-1., 1)),
     ] {
@@ -29,31 +49,180 @@ fn shelves_keep_empty_texels_and_do_not_advance_after_failure() {
 }
 
 #[test]
-fn a_full_atlas_keeps_tiles_used_by_this_frame_and_recycles_afterwards() {
+fn a_full_atlas_keeps_tiles_used_by_this_pass_and_recycles_afterwards() {
     let ctx = Context::default();
     let font = egui::FontDefinitions::default();
     let face = font.font_data.values().next().unwrap();
     let mut cache = Atlas::default();
-    let mut r = Request {
-        manager: ctx.tex_manager(),
-        face,
-        epoch: 0,
-        em: 24.,
-        ink: 1,
-    };
+    let r = Request::new(&ctx, face, 24., 1);
     let full = [PAGE - 2; 2];
     for index in 0..LIMIT {
         assert_eq!(cache.place(&r, full), Some((index, [1, 1])));
     }
     assert!(cache.place(&r, [1; 2]).is_none());
-    r.epoch = 5;
-    cache.pages[0].last_use = 5;
+    cache.finish_pass();
+    cache.pages[0].last_use = cache.pass;
     let original = cache.pages[0].image.id();
     let replaced = cache.pages[1].image.id();
     assert_eq!(cache.place(&r, full), Some((1, [1, 1])));
     assert_eq!(original, cache.pages[0].image.id());
     assert_ne!(replaced, cache.pages[1].image.id());
     assert_eq!(cache.pages.len(), LIMIT);
+}
+
+#[test]
+fn clipping_uses_signed_mesh_bounds_and_preserves_fractional_edges() {
+    let at = Placement {
+        pen: pos2(6., 10.),
+        density: 1.25,
+        clip: Rect::from_min_max(pos2(0., 0.), pos2(4., 12.)),
+    };
+    let rect = at.rect(vec2(-2., -8.), vec2(17., 10.));
+    assert!(at.pen.x / at.density > at.clip.right());
+    assert!(at.clip.intersects(rect));
+    assert_eq!(rect.right(), 4_f32 / 1.25 + 17_f32 / 1.25);
+    assert!(rect.right() > 21_f32 / 1.25);
+    let touching = Rect::from_min_size(rect.right_center(), vec2(1., 1.));
+    assert!(rect.intersects(touching));
+}
+
+#[test]
+fn hidden_glyphs_neither_allocate_nor_pin_pages() {
+    let ctx = Context::default();
+    let defs = egui::FontDefinitions::default();
+    let face = &defs.font_data["Hack"];
+    let font = FontRef::try_from_slice_and_index(&face.font, face.index).unwrap();
+    let r = Request::new(&ctx, face, 24., 1);
+    let mut cache = Atlas::default();
+    let at = |x| Placement {
+        pen: pos2(x, 20.),
+        density: 1.75,
+        clip: Rect::from_min_size(Pos2::ZERO, vec2(100., 100.)),
+    };
+    let mut count = 0;
+    for (id, _) in font
+        .codepoint_ids()
+        .filter(|(id, _)| font.outline(*id).is_some())
+        .take(1024)
+    {
+        assert!(matches!(
+            cache.tile(&r, id.0, 0, at(-32. * (1024 - count) as f32)),
+            Some(Lookup::Outside)
+        ));
+        count += 1;
+    }
+    assert_eq!(count, 1024);
+    assert!(cache.pages.is_empty());
+    assert!(cache.tile(&r, font.glyph_id(' ').0, 0, at(0.)).is_none());
+
+    let id = font.glyph_id('A').0;
+    let Some(Lookup::Ready { rect, .. }) = cache.tile(&r, id, 0, at(174.)) else {
+        panic!("the visible edge of A must reach the atlas");
+    };
+    assert!(rect.left() < 100. && rect.right() > 100.);
+    assert_eq!(cache.pages[0].pending.len(), 1);
+    cache.finish_pass();
+    let next = Request::new(&ctx, face, 24., 1);
+    assert!(matches!(
+        cache.tile(&next, id, 0, at(256.)),
+        Some(Lookup::Outside)
+    ));
+    assert_ne!(cache.pages[0].last_use, cache.pass);
+    assert!(matches!(
+        cache.tile(&next, id, 0, at(174.)),
+        Some(Lookup::Ready { rect: other, .. }) if other == rect
+    ));
+    assert_eq!(cache.pages[0].last_use, cache.pass);
+    assert!(cache.pages[0].pending.is_empty());
+    assert!(next.font.get().is_none());
+}
+
+#[test]
+fn prepared_meshes_require_the_same_face_page_and_visible_range() {
+    let ctx = Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let line =
+            ctx.fonts(|f| f.layout_no_wrap("ABC".into(), egui::FontId::default(), Color32::WHITE));
+        let key = Arc::as_ptr(&line) as usize;
+        let face = egui::FontDefinitions::default()
+            .font_data
+            .remove("Hack")
+            .unwrap();
+        let new_face = Arc::new((*face).clone());
+        let weak = Arc::downgrade(&face);
+        let mut cache = Atlas::default();
+        let full = [PAGE - 2; 2];
+        let request = Request::new(ctx, &face, 24., 1);
+        cache.place(&request, full).unwrap();
+        let mesh = Arc::new(Mesh::with_texture(cache.pages[0].image.id()));
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(20., 20.));
+        let prepared = || Prepared {
+            source: Arc::downgrade(&line),
+            face: weak.clone(),
+            baseline: Pos2::ZERO,
+            partial_clip: Some(clip),
+            mesh: mesh.clone(),
+            color: Color32::WHITE,
+            scale: 1.25,
+            pass: 0,
+        };
+        cache.lines.insert(key, prepared());
+        cache.finish_pass();
+        let reuse = |c: &mut Atlas, font: &Weak<FontData>, at, scissor| {
+            c.reuse(&line, font, at, Color32::WHITE, 1.25, scissor)
+        };
+        assert!(reuse(&mut cache, &Arc::downgrade(&new_face), Pos2::ZERO, clip).is_none());
+        assert!(reuse(&mut cache, &weak, Pos2::ZERO, Rect::EVERYTHING).is_none());
+        assert!(reuse(&mut cache, &weak, pos2(1., 0.), clip).is_none());
+        assert_ne!(cache.pages[0].last_use, cache.pass);
+        let hit = reuse(&mut cache, &weak, Pos2::ZERO, clip).unwrap();
+        assert!(Arc::ptr_eq(&mesh, &hit));
+        assert_eq!(cache.pages[0].last_use, cache.pass);
+        cache.lines.get_mut(&key).unwrap().partial_clip = None;
+        assert!(reuse(&mut cache, &weak, pos2(1., 0.), Rect::EVERYTHING).is_some());
+        assert!(reuse(&mut cache, &weak, pos2(0.25, 0.), clip).is_none());
+
+        drop(request);
+        drop(face);
+        assert!(reuse(&mut cache, &weak, Pos2::ZERO, clip).is_none());
+        cache.finish_pass();
+        assert!(cache.lines.is_empty());
+
+        // Replacing a full page also releases its prepared line immediately.
+        cache.lines.insert(
+            key,
+            Prepared {
+                face: Arc::downgrade(&new_face),
+                pass: cache.pass,
+                ..prepared()
+            },
+        );
+        let next = Request::new(ctx, &new_face, 24., 1);
+        for _ in 0..LIMIT {
+            cache.place(&next, full).unwrap();
+        }
+        assert_ne!(cache.pages[0].image.id(), mesh.texture_id);
+        assert!(cache.lines.is_empty());
+    });
+}
+
+#[test]
+fn invisible_painters_leave_the_atlas_idle() {
+    let ctx = Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let line =
+            ctx.fonts(|f| f.layout_no_wrap("ABC".into(), egui::FontId::default(), Color32::WHITE));
+        ctx.memory_mut(|m| m.caches.cache::<Pool>().idle = 1);
+        let mut invisible = ctx.debug_painter();
+        invisible.set_invisible();
+        let mut transparent = ctx.debug_painter();
+        transparent.set_opacity(0.);
+        let empty = ctx.debug_painter().with_clip_rect(Rect::NOTHING);
+        for painter in [invisible, transparent, empty] {
+            assert!(paint(&painter, Pos2::ZERO, &line, Color32::WHITE).is_some());
+        }
+        assert_eq!(ctx.memory_mut(|m| m.caches.cache::<Pool>().idle), 1);
+    });
 }
 
 #[test]
@@ -64,13 +233,7 @@ fn a_page_uploads_once_then_merges_glyphs_by_shelf_and_expires() {
     let append = |colors: &[Color32]| {
         let mut texture = None;
         let out = ctx.run(Default::default(), |ctx| {
-            let r = Request {
-                manager: ctx.tex_manager(),
-                face,
-                epoch: ctx.cumulative_frame_nr(),
-                em: 16.,
-                ink: 0,
-            };
+            let r = Request::new(ctx, face, 16., 0);
             let shared = shared(ctx);
             let mut atlas = shared.lock().unwrap();
             for &color in colors {

@@ -28,7 +28,9 @@ nav{margin:22px 0 12px;border-bottom:1px solid var(--tap);padding-bottom:16px}
 #stages{margin:0 0 6px;gap:6px}
 #stages button{font-size:14px;padding:6px 12px;min-height:38px}
 #selection{margin:8px 0 18px;font-variant-numeric:tabular-nums}
-#selection[data-error=true]{color:#e04d47;font-weight:600}
+#selection[data-error=true],#timeline[data-error=true]{color:#e04d47;font-weight:600}
+#timeline,#exceptions{font-size:14px;font-variant-numeric:tabular-nums;margin:8px 0}
+#exceptions pre{white-space:pre-wrap;max-height:16em;overflow:auto}
 fieldset{margin:0;border:0;padding:0;min-width:0}
 .scores{margin:10px 0 16px;gap:8px 22px;font-variant-numeric:tabular-nums;color:var(--sub);font-size:14px}
 b{font-size:18px;font-weight:600;color:var(--ink);margin-inline-start:6px}
@@ -53,7 +55,7 @@ details{margin-top:22px}summary{cursor:pointer}code{font:13px ui-monospace,monos
 <p id="revs"></p>
 <div id="gestures" role="navigation" aria-label="手势类型" hidden>
 <a id="g-click" href="click.html">点按</a>
-<a id="g-hold" href="hold.html">长按</a>
+<a id="g-hold" href="hold.html">持续按压</a>
 <a id="g-drag" href="drag.html">横拖</a>
 <a id="g-scroll" href="scroll.html">滚动</a>
 </div>
@@ -64,6 +66,8 @@ details{margin-top:22px}summary{cursor:pointer}code{font:13px ui-monospace,monos
 <p id="routeInfo" aria-live="polite"></p>
 </nav>
 <div id="motion" hidden>
+<p id="timeline"></p>
+<details id="exceptions" hidden><summary>查看逐帧差异</summary><pre id="differences"></pre></details>
 <div id="stages" role="group" aria-label="采样时刻"></div>
 <p id="selection" aria-live="polite"></p>
 </div>
@@ -102,7 +106,24 @@ if(gesture){
   $("gestures").hidden=false;
   $("g-"+gesture).setAttribute("aria-current","page");
   $("motion").hidden=false;
-  $("method").textContent="同一组 Kotlin 指针事件按帧输入 Rust，两端都从首页开始，每帧推进 1/60 秒。在关键帧保存原始画面，并分别读取实际选中页面和横向位移。";
+  $("method").textContent="同一组 Kotlin 鼠标事件按帧输入 Rust，两端都从首页开始，每帧推进 1/60 秒。关键帧保存原始画面。";
+  const series=payload.timeline;
+  if(series){
+    $("method").textContent+="从第 3 帧起逐帧对照选中页和分页横移。";
+    if(series.verticalFrames)$("method").textContent+="正文上移量取 Basic Component 标题相对各自初始位置的物理像素位移，Kotlin 读语义节点，Rust 读实际绘制位置。";
+    $("timeline").textContent="本动作全部主题和底栏　·　选中页相同 "+series.selectionMatches+"/"+series.frames+
+      "　·　横移相同 "+series.positionMatches+"/"+series.frames+
+      (series.verticalFrames?"　·　正文位移相同 "+series.verticalMatches+"/"+series.verticalFrames:"");
+    if(series.mismatches.length){
+      $("timeline").dataset.error="true";
+      $("exceptions").hidden=false;
+      $("differences").textContent=series.mismatches.map(r=>r.scene+" · 第 "+r.frame+" 帧　Kotlin / Rust　"+
+        r.expected+" / "+r.page+"　横移 "+r.expectedPixels+" / "+r.pixels+" px"+
+        (r.verticalPixels==null?"":"　正文上移 "+r.expectedVerticalPixels+" / "+r.verticalPixels+" px")).join("\n");
+    }
+  }else{
+    $("timeline").textContent="旧版采集仅包含关键帧，未记录逐帧轨迹。";
+  }
   const samples=payload.items.filter(e=>e.mode==="light"&&e.key===key);
   stage=samples[0].stage;
   for(const sample of samples){
@@ -164,8 +185,9 @@ async function refresh(){
   if(gesture){
     for(const child of $("stages").children)set(child.id,child.id==="stage-"+stage);
     const dx=item.expectedPixels==null?"":"　·　横向位移　Kotlin "+item.expectedPixels+" px ／ Rust "+item.pixels+" px";
-    const same=item.match&&(!dx||item.deltaPixels===0);
-    $("selection").textContent="选中页　Kotlin "+item.expected+" ／ Rust "+item.page+dx;
+    const dy=item.expectedVerticalPixels==null?"":"　·　正文上移　Kotlin "+item.expectedVerticalPixels+" px ／ Rust "+item.verticalPixels+" px";
+    const same=item.match&&(!dx||item.deltaPixels===0)&&(!dy||item.deltaVerticalPixels===0);
+    $("selection").textContent="选中页　Kotlin "+item.expected+" ／ Rust "+item.page+dx+dy;
     $("selection").setAttribute("data-error",String(!same));
   }
   document.body.classList.toggle("dark",mode==="dark");

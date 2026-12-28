@@ -17,7 +17,10 @@ mod sliders;
 
 pub use sliders::{ColorSlider, ColorSpace, HsvChannel, OkLabChannel, OkLchChannel};
 
-use crate::{color_space::Hsv, geometry::fill_squircle, motion::spring, theme::Palette};
+use crate::{
+    color_space::Hsv, controls::SliderHapticEffect, geometry::fill_squircle, motion::spring,
+    theme::Palette,
+};
 use egui::{
     Color32, CursorIcon, EventFilter, Key, Mesh, PointerButton, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
@@ -186,7 +189,14 @@ impl Widget for ColorPalette<'_> {
         ui.data_mut(|d| d.insert_temp(memory, base));
         if self.alpha {
             let id = response.id.with("alpha");
-            response |= sliders::alpha_slider(ui, id, sliders::bottom(rect), base, self.selected);
+            response |= sliders::alpha_slider(
+                ui,
+                id,
+                sliders::bottom(rect),
+                base,
+                self.selected,
+                SliderHapticEffect::default(),
+            );
         }
         if self.preview {
             sliders::preview(ui, rect, *self.selected);
@@ -208,6 +218,7 @@ pub struct ColorPicker<'a> {
     space: Option<ColorSpace>,
     preview: bool,
     alpha: bool,
+    haptic_effect: SliderHapticEffect,
 }
 
 impl<'a> ColorPicker<'a> {
@@ -218,6 +229,7 @@ impl<'a> ColorPicker<'a> {
             space: None,
             preview: true,
             alpha: true,
+            haptic_effect: SliderHapticEffect::default(),
         }
     }
 
@@ -230,6 +242,14 @@ impl<'a> ColorPicker<'a> {
     /// Show a 26-point slider per channel, plus preview and alpha by default.
     pub fn color_space(mut self, space: ColorSpace) -> Self {
         self.space = Some(space);
+        self
+    }
+
+    /// Select the channel layout and set pointer feedback on all its tracks.
+    /// Defaults to [`SliderHapticEffect::Edge`].
+    pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
+        self.space.get_or_insert_default();
+        self.haptic_effect = effect;
         self
     }
 
@@ -392,7 +412,15 @@ impl Widget for ColorPicker<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let width = picker_width(ui, self.width);
         if let Some(space) = self.space {
-            return sliders::show(ui, self.color, width, space, self.preview, self.alpha);
+            return sliders::show(
+                ui,
+                self.color,
+                width,
+                space,
+                self.preview,
+                self.alpha,
+                self.haptic_effect,
+            );
         }
         let height = (width * 0.6).clamp(96.0, 180.0);
         let (rect, mut response) =

@@ -1,6 +1,6 @@
 # 偏好设置与菜单
 
-这里把 Miuix [`miuix-preference` 的 commonMain 源码](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain)（`b461048b`）映射到 [`miuix` 的公开接口](../src/lib.rs#L123)。两张表覆盖 19 个 Kotlin 文件，其中 `StartActionSlot` 和 `DropdownEntriesContent` 是内部实现。玻璃下拉来自 `miuix-glass`，单独说明。
+这里把 Miuix [`miuix-preference` 的 commonMain 源码](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain)（`b461048b`）映射到 [`miuix` 的公开接口](../src/lib.rs#L128)。两张表覆盖 19 个 Kotlin 文件，其中 `StartActionSlot` 和 `DropdownEntriesContent` 是内部实现。玻璃下拉来自 `miuix-glass`，单独说明。
 
 **按交互选入口。** 直接修改布尔值用 `SwitchPreference` 或 `CheckboxPreference`。从列表选择并在行尾显示结果用 `SpinnerPreference`。只需要菜单箭头用 `DropdownMenu`。需要区分重复选择、展开状态或标题点击时，调用控件的 `.show(...)` 读取详细结果。
 
@@ -13,10 +13,10 @@
 | [RadioButtonPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/RadioButtonPreference.kt#L50) | [RadioButtonPreference](../src/preferences.rs#L310) | 传入当前是否选中，在 `clicked()` 时由调用方更新选择。可用 `.clickable(false)` 保留选中配色并关闭行点击。 |
 | [ArrowPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/ArrowPreference.kt#L50) | [ArrowPreference](../src/preferences.rs#L366) | 可添加 `.value_text(...)`。默认可点击，`.clickable(false)` 保留箭头。`.show(ui, actions)` 的 `response` 表示行响应，`inner` 是尾部闭包返回值。 |
 | [SliderPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SliderPreference.kt#L84-L333) | [SliderPreference](../src/preferences.rs#L426) 和 [RangeSliderPreference](../src/preferences.rs#L449) | 分别绑定 `&mut f32` 与 `&mut [f32; 2]`。`.clickable()` 单独启用标题点击。 |
-| [OverlayDropdownPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/OverlayDropdownPreference.kt#L58) | [SpinnerPreference::new](../src/menus.rs#L483) | 传入标题、`&mut usize` 和 `&[&str]`。默认显示选中值，`.show_value(false)` 隐藏值。 |
-| [WindowDropdownPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/WindowDropdownPreference.kt#L56) | [SpinnerPreference::window](../src/menus.rs#L556) | 在上面的构造器后加 `.window(true)`，请求宿主提供窗口。 |
-| [OverlaySpinnerPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/OverlaySpinnerPreference.kt#L60) | [SpinnerPreference::from_items](../src/menus.rs#L487) 和 [from_entries](../src/menus.rs#L495) | 选项可带图标和摘要。默认弹出列表，`.dialog("完成")` 改为选择对话框。 |
-| [WindowSpinnerPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/WindowSpinnerPreference.kt#L57) | [SpinnerPreference::dialog](../src/menus.rs#L562) | `.window(true)` 适用于弹出列表，也能与 `.dialog(...)` 组合。 |
+| [OverlayDropdownPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/OverlayDropdownPreference.kt#L58) | [SpinnerPreference::new](../src/menus.rs#L523) | 传入标题、`&mut usize` 和 `&[&str]`。默认显示选中值，`.show_value(false)` 隐藏值。 |
+| [WindowDropdownPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/WindowDropdownPreference.kt#L56) | [SpinnerPreference::window](../src/menus.rs#L596) | 在上面的构造器后加 `.window(true)`，请求宿主提供窗口。 |
+| [OverlaySpinnerPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/OverlaySpinnerPreference.kt#L60) | [SpinnerPreference::from_items](../src/menus.rs#L527) 和 [from_entries](../src/menus.rs#L535) | 选项可带图标和摘要。默认弹出列表，`.dialog("完成")` 改为选择对话框。 |
+| [WindowSpinnerPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/WindowSpinnerPreference.kt#L57) | [SpinnerPreference::dialog](../src/menus.rs#L602) | `.window(true)` 适用于弹出列表，也能与 `.dialog(...)` 组合。 |
 | [internal/StartActionSlot.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/internal/StartActionSlot.kt#L16) | [choice_row](../src/preferences.rs#L160) | 前置控件和非空自定义前置内容各自带 5 个逻辑点的尾间距。空插槽不增加间距。 |
 
 ### 插槽、只读状态和 RTL
@@ -43,9 +43,9 @@ fn sync_status(ui: &mut egui::Ui, synced: bool) {
 
 单值与范围偏好行都接受 `.thickness(points)`、`.steps(n)`、`.key_points(&values)`、`.show_key_points(true)` 和 `.magnet_threshold(fraction)`。默认轨道厚度为 28 个逻辑点。`steps` 统计两端之间的停靠点，`0` 为连续调节。连续模式的指针操作可吸附到自定义关键值，默认阈值是整个范围的 2%。`.value_text(...)` 显示调用方提供的字符串，`.bottom_action(...)` 插在标题与轨道之间。
 
-- [单值滑块](../src/controls.rs#L963)的 `.reverse_direction(true)` 会反转当前水平阅读方向。在 RTL 下开启反转后，值由左向右增加。
-- [范围滑块](../src/ranges.rs#L70)需要有限且严格递增的区间，两端点按下限、上限排列。两个滑块可重合，显示时会约束越界值，单纯绘制不会改写数组。它跟随阅读方向，没有单独的反转选项。
-- `.clickable()` 在标题区增加箭头。用 [`.show(ui)`](../src/preferences.rs#L567) 区分 `response.clicked()` 和 `inner.changed()`。要处理编辑结束，对[单值](../src/preferences.rs#L489)或[范围](../src/preferences.rs#L527)调用 `.show_with_finished(ui)`，读取 [SliderResponse](../src/controls.rs#L513)。点击当前值、已接受的拖动结束或被取消、键盘改变数值都可能报告 `finished`。它与数值是否改变是两件事。
+- [单值滑块](../src/controls.rs#L1013)的 `.reverse_direction(true)` 会反转当前水平阅读方向。在 RTL 下开启反转后，值由左向右增加。
+- [范围滑块](../src/ranges.rs#L72)需要有限且严格递增的区间，两端点按下限、上限排列。两个滑块可重合，显示时会约束越界值，单纯绘制不会改写数组。它跟随阅读方向，没有单独的反转选项。
+- `.clickable()` 在标题区增加箭头。用 [`.show(ui)`](../src/preferences.rs#L579) 区分 `response.clicked()` 和 `inner.changed()`。要处理编辑结束，对[单值](../src/preferences.rs#L495)或[范围](../src/preferences.rs#L539)调用 `.show_with_finished(ui)`，读取 [SliderResponse](../src/controls.rs#L539)。点击当前值、已接受的拖动结束或被取消、键盘改变数值都可能报告 `finished`。它与数值是否改变是两件事。
 
 ```rust
 use miuix::{egui, RangeSliderPreference};
@@ -62,7 +62,7 @@ fn price_range(ui: &mut egui::Ui, range: &mut [f32; 2]) -> bool {
 }
 ```
 
-只需要轨道时，直接使用 [Slider::show](../src/controls.rs#L938) 或 [RangeSlider::show](../src/ranges.rs#L278)。此时直接读取 `result.response.changed()` 与 `result.finished`。
+只需要轨道时，直接使用 [Slider::show](../src/controls.rs#L988) 或 [RangeSlider::show](../src/ranges.rs#L287)。此时直接读取 `result.response.changed()` 与 `result.finished`。
 
 ## 菜单、弹窗与对话框
 
@@ -73,10 +73,10 @@ fn price_range(ui: &mut egui::Ui, range: &mut [f32; 2]) -> bool {
 | [OverlayIconDropdownMenu.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/menu/OverlayIconDropdownMenu.kt#L28) | [IconDropdownMenu](../src/menus/icon.rs#L17) | `new(symbol, &entries)` 创建图标触发器。`.content_description(...)` 指定无障碍名称。普通列表忽略子项。 |
 | [WindowIconDropdownMenu.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/menu/WindowIconDropdownMenu.kt#L28) | [IconDropdownMenu::window](../src/menus/icon.rs#L78) | 图标触发器加 `.window(true)`。 |
 | [OverlayIconCascadingDropdownMenu.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/menu/OverlayIconCascadingDropdownMenu.kt#L30) | [IconCascadingDropdownMenu](../src/menus/icon.rs#L21) | [`DropdownItem::children`](../src/menus.rs#L78) 提供一级子菜单。选择父项时打开子菜单，更深层子项会被忽略。 |
-| [WindowIconCascadingDropdownMenu.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/menu/WindowIconCascadingDropdownMenu.kt#L30) | [IconCascadingDropdownMenu::show](../src/menus/icon.rs#L210) | 加 `.window(true)`，主菜单和子菜单共用窗口呈现方式。 |
-| [OverlayDropdownPopup.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/popup/OverlayDropdownPopup.kt#L38) | [列表入口](../src/menus.rs#L421) 和 [对话框入口](../src/menus.rs#L356) | 同一文件还定义 OverlayDropdownDialog。Rust 行触发器用 `SpinnerPreference`，需要对话框时加 `.dialog("完成")`。 |
-| [WindowDropdownPopup.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/popup/WindowDropdownPopup.kt#L39) | [ListPopup::window](../src/list_popup.rs#L98) 和 [Dialog::window](../src/dialog.rs#L256) | 上游同时定义 WindowDropdownDialog。行触发器用 `.window(true)`，按需配合 `.dialog(...)`。 |
-| [DropdownEntriesContent.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/popup/DropdownEntriesContent.kt#L24) | [菜单行与分组分隔线](../src/menus/rows.rs#L506) | 弹出列表和对话框共用绘制逻辑。公开数据类型为 [DropdownEntry](../src/menus.rs#L96) 和 [DropdownItem](../src/menus.rs#L37)。 |
+| [WindowIconCascadingDropdownMenu.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/menu/WindowIconCascadingDropdownMenu.kt#L30) | [IconCascadingDropdownMenu::show](../src/menus/icon.rs#L212) | 加 `.window(true)`，主菜单和子菜单共用窗口呈现方式。 |
+| [OverlayDropdownPopup.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/popup/OverlayDropdownPopup.kt#L38) | [列表入口](../src/menus.rs#L423) 和 [对话框入口](../src/menus.rs#L358) | 同一文件还定义 OverlayDropdownDialog。Rust 行触发器用 `SpinnerPreference`，需要对话框时加 `.dialog("完成")`。 |
+| [WindowDropdownPopup.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/popup/WindowDropdownPopup.kt#L39) | [ListPopup::window](../src/list_popup.rs#L97) 和 [Dialog::window](../src/dialog.rs#L256) | 上游同时定义 WindowDropdownDialog。行触发器用 `.window(true)`，按需配合 `.dialog(...)`。 |
+| [DropdownEntriesContent.kt](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/popup/DropdownEntriesContent.kt#L24) | [菜单行与分组分隔线](../src/menus/rows.rs#L507) | 弹出列表和对话框共用绘制逻辑。公开数据类型为 [DropdownEntry](../src/menus.rs#L96) 和 [DropdownItem](../src/menus.rs#L37)。 |
 
 ### 构造和选择
 
@@ -116,15 +116,15 @@ fn columns(ui: &mut egui::Ui, visible: &mut [bool; 2]) {
 
 ### 键盘与两级菜单
 
-普通菜单打开时优先聚焦[首个已选且可用的选项](../src/menus.rs#L620)，没有时选择首个可用项。上下方向键循环移动焦点并跳过禁用项。按 Enter 激活。级联菜单在从左到右的布局中按右方向键进入子菜单、左方向键返回，RTL 时左右键互换。子菜单展开时，按 Esc、返回键或点击面板外侧先[退回主菜单](../src/menus/cascade.rs#L410)。
+普通菜单打开时优先聚焦[首个已选且可用的选项](../src/menus.rs#L660)，没有时选择首个可用项。上下方向键循环移动焦点并跳过禁用项。按 Enter 激活。级联菜单在从左到右的布局中按右方向键进入子菜单、左方向键返回，RTL 时左右键互换。子菜单展开时，按 Esc、返回键或点击面板外侧先[退回主菜单](../src/menus/cascade.rs#L425)。
 
 [CascadingDropdownResponse](../src/menus/icon.rs#L24) 的 `activated` 对一级叶子项返回 `Some((group, item, None))`，对子项返回 `Some((group, parent, Some(child)))`。`submenu` 记录当前展开子菜单的父项。级联菜单默认在激活叶子项后收起，即使有多组也如此。
 
 ### 宿主和自定义弹出层
 
-- `DropdownMenu`、`SpinnerPreference` 的列表模式、普通 `IconDropdownMenu` 以及标准玻璃下拉行默认覆盖宿主窗口。`.render_in_root_scaffold(false)` 将弹层和外围点击范围限制到[最近的 Scaffold](../src/menus.rs#L642)。参见[多面板示例](../desktop/src/routes/multi.rs#L99)。普通级联图标菜单没有这个方法。普通菜单的窗口模式和选择对话框也不读取该局部范围。
+- `DropdownMenu`、`SpinnerPreference` 的列表模式、普通 `IconDropdownMenu` 以及标准玻璃下拉行默认覆盖宿主窗口。`.render_in_root_scaffold(false)` 将弹层和外围点击范围限制到[最近的 Scaffold](../src/menus.rs#L682)。参见[多面板示例](../desktop/src/routes/multi.rs#L99)。普通级联图标菜单没有这个方法。普通菜单的窗口模式和选择对话框也不读取该局部范围。
 - Rust 用行和图标构造器组合上游的 Overlay 与 Window 变体。普通菜单未逐项提供上游的 `onClick` 和 `onExpandedChange` 回调，调用方读取 `activated` 和 `expanded`。普通图标触发器要求传入 `Symbol`，未提供任意内容闭包或级联 `surface` 重载。各行也未逐一开放上游的颜色对象和触觉反馈参数。
-- 需要自定义触发器时用 [ListPopup::new(&trigger)](../src/list_popup.rs#L77)，每帧调用 `.show(...)` 或 `.show_rows(count, row)`。`.open(&mut open)` 绑定可见状态，点击锚点仍会切换该值。`.bounds(rect)` 接收屏幕坐标，`.rtl(true)` 镜像水平对齐与滚动条。可分别通过 `.on_dismiss_request(...)` 和 `.on_dismiss_finished(...)` 处理关闭请求与退场完成。
+- 需要自定义触发器时用 [ListPopup::new(&trigger)](../src/list_popup.rs#L76)，每帧调用 `.show(...)` 或 `.show_rows(count, row)`。`.open(&mut open)` 绑定可见状态，点击锚点仍会切换该值。`.bounds(rect)` 接收屏幕坐标，`.rtl(true)` 镜像水平对齐与滚动条。可分别通过 `.on_dismiss_request(...)` 和 `.on_dismiss_finished(...)` 处理关闭请求与退场完成。
 
 ## 玻璃下拉与受控开合
 
@@ -141,11 +141,11 @@ fn columns(ui: &mut egui::Ui, visible: &mut [bool; 2]) {
 玻璃图标菜单有两种[子菜单数据来源](../src/glass_icon_dropdown.rs#L125)，均只展开一层。
 
 - `.submenu((0, 1), 1)` 将第 1 组挂到第 0 组的第 1 项下。子项仍通过 `activated` 和 `.on_item_click(...)` 报告原始组号与项号。`.selected(&mut pair)` 可绑定单选结果。默认是否选后收起按扣除已挂接子组后的主组数量决定。
-- `DropdownItem::children` 内联子项通过 `.on_child_click(...)` 报告 `(group, parent, child)`，不会写入两级索引的 `activated`。子菜单使用[独立弹层](../src/glass_secondary_popup.rs#L195)，可用 `.secondary_surface(...)` 指定材质。返回主菜单时恢复父项焦点。若选后保留展开，也可调用 [`GlassIconDropdownMenu::back(&result.response)`](../src/glass_icon_dropdown.rs#L295)。
+- `DropdownItem::children` 内联子项通过 `.on_child_click(...)` 报告 `(group, parent, child)`，不会写入两级索引的 `activated`。子菜单使用[独立弹层](../src/glass_secondary_popup.rs#L192)，可用 `.secondary_surface(...)` 指定材质。返回主菜单时恢复父项焦点。若选后保留展开，也可调用 [`GlassIconDropdownMenu::back(&result.response)`](../src/glass_icon_dropdown.rs#L295)。
 
 ### 关闭请求与动画结束
 
-三种玻璃入口共用[开合接口](../src/glass_popup.rs#L61)。默认点击触发器切换开合。传入 `.open(bool)` 后由调用方决定可见状态。主菜单收到外围点击、返回或选后收起时调用 `.on_dismiss_request(...)`。继续传入 `true` 可保持菜单打开。程序直接传入 `false` 不额外发出关闭请求。`.on_item_click(...)` 会在关闭请求之前报告选择，重复选中也会报告。
+三种玻璃入口共用[开合接口](../src/glass_popup.rs#L64)。默认点击触发器切换开合。传入 `.open(bool)` 后由调用方决定可见状态。主菜单收到外围点击、返回或选后收起时调用 `.on_dismiss_request(...)`。继续传入 `true` 可保持菜单打开。程序直接传入 `false` 不额外发出关闭请求。`.on_item_click(...)` 会在关闭请求之前报告选择，重复选中也会报告。
 
 ```rust
 use miuix::{egui, DropdownEntry, DropdownItem, GlassDropdownPopup};
@@ -175,13 +175,13 @@ fn sort_popup(ui: &mut egui::Ui, open: &mut bool, selected: &mut usize) {
 
 [普通对话框](../src/dialog.rs#L178)默认最大宽度为 420 个逻辑点，视口宽度至少 840 且高度至少 480 时居中，否则靠底显示。`.large_screen(true)` 可强制居中，`.max_width(...)` 改变宽度上限。只需要同步接口时，在可见时调用 [`Dialog::show(ctx, content)`](../src/dialog.rs#L352)，并检查 `ModalResponse::should_close()`。
 
-默认 Overlay 由当前界面绘制。普通菜单、`ListPopup` 和 `Dialog` 的 `.window(true)` 需要宿主配合。每帧在 `Context::run` 返回后立即读取一次 [`take_window_popup(&ctx)`](../src/menus.rs#L609)，读取会取走该帧标记。带动画的窗口对话框在退场过程中继续请求窗口。桌面示例由[宿主](../desktop/src/host.rs#L302)管理与主窗口客户区等大的 [Tauri 从属窗口](../desktop/src/host/dialog.rs#L21)。其他宿主需要自行实现窗口呈现。
+默认 Overlay 由当前界面绘制。普通菜单、`ListPopup` 和 `Dialog` 的 `.window(true)` 需要宿主配合。每帧在 `Context::run` 返回后立即读取一次 [`take_window_popup(&ctx)`](../src/menus.rs#L649)，读取会取走该帧标记。带动画的窗口对话框在退场过程中继续请求窗口。桌面示例由[宿主](../desktop/src/host.rs#L302)管理与主窗口客户区等大的 [Tauri 从属窗口](../desktop/src/host/dialog.rs#L21)。其他宿主需要自行实现窗口呈现。
 
 ## 示例与验证范围
 
 - 在桌面示例的[组件分组](../desktop/src/routes.rs#L49)选择 **miuix-preference → Preferences**。上方是[偏好行](../desktop/src/examples.rs#L570)，下方是[菜单示例](../desktop/src/examples/preference_menus.rs#L169)。按 End 到底部，在 **Cascading Menus** 中点击更多按钮，选择 **Sort by → Newest**。也可在子菜单中按 Esc 检查是否先返回一级。
 - 玻璃示例见 **miuix-glass → [Glass Component](../desktop/src/glass_page.rs#L554)**。独立[对话框示例](../desktop/src/examples/dialog.rs#L58)位于 **miuix-ui → Dialog**，可用 **GlassDialog → Show Another Dialog** 检查嵌套。
-- 源码中的回归用例覆盖[只读与禁用](../src/preferences/interaction_tests.rs#L306)、[多行值与 RTL](../src/preferences/end_actions/tests.rs#L213)、[滑块结束事件](../src/preferences/interaction_tests.rs#L573)和[局部玻璃弹层的外围点击](../src/preferences/interaction_tests.rs#L250)。
+- 源码中的回归用例覆盖[只读与禁用](../src/preferences/interaction_tests.rs#L306)、[多行值与 RTL](../src/preferences/end_actions/tests.rs#L258)、[滑块结束事件](../src/preferences/interaction_tests.rs#L640)和[局部玻璃弹层的外围点击](../src/preferences/interaction_tests.rs#L250)。
 
 ```sh
 cargo run --locked -p miuix-desktop -- --route=Preferences

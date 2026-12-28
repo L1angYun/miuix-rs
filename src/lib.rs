@@ -42,6 +42,7 @@ pub mod glass_popup;
 pub mod glass_press;
 pub mod glass_rail;
 pub mod glass_search;
+pub mod haptic;
 pub mod icon;
 pub mod input;
 pub mod list_popup;
@@ -75,6 +76,10 @@ pub use glass_controls::*;
 pub use glass_popup::{
     GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassTransformPopup,
 };
+pub use haptic::{
+    HapticEvent, HapticFeedbackType, ScrollBoundary, ScrollEndHaptic, perform_haptic_feedback,
+    set_scroll_end_haptic, take_haptic_events, take_haptic_events_for,
+};
 pub mod glass_top_app_bar;
 pub use glass_top_app_bar::*;
 pub mod glass_secondary_popup;
@@ -101,8 +106,8 @@ pub use actions::{
 pub use color::{ColorPalette, ColorPicker, ColorSlider, HsvChannel, OkLabChannel, OkLchChannel};
 pub use color_space::*;
 pub use controls::{
-    Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider, SliderResponse,
-    Switch,
+    Checkbox, InfiniteProgressIndicator, ProgressIndicator, RadioButton, Slider,
+    SliderHapticEffect, SliderResponse, Switch,
 };
 pub use dialog::DialogResponse;
 pub use dismiss::*;

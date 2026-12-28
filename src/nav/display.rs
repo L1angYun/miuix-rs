@@ -55,6 +55,21 @@ impl<K> NavLayer<'_, K> {
         background: Color32,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> R {
+        let layer = ui.layer_id();
+        self.show_on_layer(ui, viewport, background, layer, content)
+    }
+
+    /// Render in a separate egui layer while keeping the same page and
+    /// widget IDs. Hosts that composite a scaled or translated page can
+    /// register its transform on this layer for matching pointer coordinates.
+    pub fn show_on_layer<R>(
+        &self,
+        ui: &mut Ui,
+        viewport: Rect,
+        background: Color32,
+        layer: egui::LayerId,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> R {
         if self.scrim > 0.0 {
             ui.painter().rect_filled(
                 viewport,
@@ -76,13 +91,31 @@ impl<K> NavLayer<'_, K> {
             x
         };
         let rect = viewport.translate(vec2(x, 0.0));
-        let mut builder = UiBuilder::new().id_salt(self.id).max_rect(rect);
+        let mut builder = UiBuilder::new()
+            .id_salt(self.id)
+            .layer_id(layer)
+            .max_rect(rect);
         if !self.interactive && super::paint_enabled(ui) {
             builder =
                 builder.ui_stack_info(egui::UiStackInfo::default().with_tag(super::PAINT_ENABLED));
         }
         let mut page = ui.new_child(builder);
-        page.set_clip_rect(ui.clip_rect().intersect(viewport).intersect(rect));
+        let clip = ui.clip_rect().intersect(viewport);
+        let mut page_clip = clip.intersect(rect);
+        if layer != ui.layer_id() {
+            // A transformed child must not acquire a pointer outside its
+            // parent's viewport, e.g. under a persistent navigation rail.
+            let global = ui
+                .ctx()
+                .layer_transform_to_global(ui.layer_id())
+                .unwrap_or_default();
+            let local = ui
+                .ctx()
+                .layer_transform_from_global(layer)
+                .unwrap_or_default();
+            page_clip = page_clip.intersect(local * (global * clip));
+        }
+        page.set_clip_rect(page_clip);
         if !self.removing {
             // Every live surface is opaque to pointer hits, including the
             // uncovered strip below a push. A leaving page instead lets the
@@ -178,6 +211,35 @@ struct Swipe {
     frame: u64,
     last_seen: f64,
     history: GestureVelocity,
+}
+
+// A side button can report both a pointer event and keyboard aliases.
+// Consume all matching presses once, including repeats, but a held key
+// must not pop the newly revealed destination on the following frames.
+fn take_discrete_back(input: &mut egui::InputState) -> bool {
+    let mut back = false;
+    input.events.retain(|event| match event {
+        Event::Key {
+            key: Key::Escape | Key::BrowserBack,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } if *modifiers == Modifiers::NONE => {
+            back |= !*repeat;
+            false
+        }
+        Event::PointerButton {
+            button: PointerButton::Extra1,
+            pressed: true,
+            ..
+        } => {
+            back = true;
+            false
+        }
+        _ => true,
+    });
+    back
 }
 
 /// Stateful presenter for a NavController. Keep one instance per stack.
@@ -676,29 +738,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         if !enabled {
             self.release(nav, now, false, 0.0);
         } else if ctx.current_pass_index() == 0 {
-            let back = self.system_back_enabled
-                && ctx.input_mut(|i| {
-                    // Hosts may report a side button and its BrowserBack
-                    // alias together. Consume the whole action once so a
-                    // second update or enclosing stack cannot pop again.
-                    let escape = i.consume_key(Modifiers::NONE, Key::Escape);
-                    let browser = i.consume_key(Modifiers::NONE, Key::BrowserBack);
-                    let side = i.pointer.button_pressed(PointerButton::Extra1) && {
-                        let count = i.events.len();
-                        i.events.retain(|event| {
-                            !matches!(
-                                event,
-                                Event::PointerButton {
-                                    button: PointerButton::Extra1,
-                                    pressed: true,
-                                    ..
-                                }
-                            )
-                        });
-                        i.events.len() != count
-                    };
-                    escape || browser || side
-                });
+            let back = self.system_back_enabled && ctx.input_mut(take_discrete_back);
             if back {
                 if self.driver.phase() == NavPhase::Gesture {
                     // A discrete completion is authoritative even if the

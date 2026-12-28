@@ -23,12 +23,25 @@ struct Padding {
     logical: f32,
 }
 
+impl Padding {
+    fn measured(self, density: f32) -> f32 {
+        // The scaffold measures its title at an integer pixel height.
+        // Only the previous layout is rounded. Keep the logical wheel
+        // offset at full precision across all ticks.
+        (self.visible * density).round() / density
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Travel {
     start: f64,
     total: f32,
     applied: f32,
     duration: f64,
+}
+
+fn viewport_points(extent: f32, density: f32) -> f32 {
+    (extent * density).round() / density
 }
 
 fn lines(ui: &Ui) -> f32 {
@@ -135,7 +148,7 @@ impl Wheel {
         if let Some(p) = self.deferred
             && p.frame == frame
         {
-            return p.visible;
+            return p.measured(ui.pixels_per_point());
         }
         self.deferred = None;
         if self.motion.is_none() {
@@ -148,7 +161,8 @@ impl Wheel {
         if self.motion.is_some() || self.deferred.is_some() {
             ui.ctx().request_repaint();
         }
-        visible
+        self.deferred
+            .map_or(visible, |p| p.measured(ui.pixels_per_point()))
     }
 
     pub(super) fn after(
@@ -175,6 +189,10 @@ impl Wheel {
         }
         self.last_event = Some(frame);
         let animated = ui.style().animation_time > 0.;
+        // Compose computes a line from the integral viewport in pixels.
+        // An egui logical rectangle may span a fraction of a pixel after
+        // layout rounding; it can even change a half-pixel tie on return.
+        let extent = viewport_points(extent, ui.pixels_per_point());
         let delta = self.start(ui.input(|i| i.time), amount * extent / 20., animated);
         let origin = deferred.unwrap_or(previous);
         let offset = if animated {
@@ -202,6 +220,16 @@ impl Wheel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_title_padding_rounds_half_pixels_without_drifting() {
+        let mut motion = Wheel::default();
+        motion.advance(5, 6., 42., 21.3, true);
+        let padding = motion.deferred.unwrap();
+        assert_eq!(padding.measured(1.75), 11. / 1.75);
+        assert_eq!(padding.measured(1.25), 8. / 1.25);
+        assert_eq!(padding.logical, 27.3);
+    }
 
     #[test]
     fn terminal_tick_only_requests_a_frame_if_padding_is_still_deferred() {
@@ -263,7 +291,8 @@ mod tests {
     fn check_trace(glass: bool, reverse: bool, body: [i32; 8]) {
         let scale = 1.75_f32;
         let travel = 74. / scale;
-        let extent = 1563. / scale;
+        let extent = viewport_points(893.15625, scale);
+        assert_eq!(extent, 1563. / scale);
         let (first, lines, mut offset, title, list) = if reverse {
             (
                 65,

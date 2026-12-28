@@ -2,7 +2,7 @@
 
 //! Desktop text shares masks by face, physical size, glyph and phase.
 //! Each page has one pixel of transparent padding around every allocation.
-//! Pages used in this frame cannot be recycled while commands reference them.
+//! Pages used in this pass cannot be recycled while commands reference them.
 
 use super::{desktop, plain_run};
 use crate::typography::{advances, face_metrics, platform_enabled};
@@ -14,6 +14,7 @@ use egui::{
     pos2, vec2,
 };
 use std::{
+    cell::OnceCell,
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
@@ -23,22 +24,29 @@ const LIMIT: usize = 3;
 const PAD: usize = 1;
 
 pub(in crate::typography) fn supports(data: &FontData) -> bool {
-    use rustybuzz::ttf_parser::{Face, Tag, name_id};
-    if !cfg!(windows) {
-        return false;
-    }
-    let Ok(face) = Face::parse(&data.font, data.index) else {
-        return false;
-    };
-    let raw = face.raw_face();
-    raw.table(Tag::from_bytes(b"glyf")).is_some()
-        && raw
-            .table(Tag::from_bytes(b"gasp"))
-            .is_some_and(|t| t.starts_with(&[0, 1]))
-        && face.names().into_iter().any(|name| {
-            name.name_id == name_id::FAMILY
-                && name.to_string().is_some_and(|s| s.starts_with("MiSans"))
+    use rustybuzz::ttf_parser::name_id;
+    cfg!(windows)
+        && mask_face(data).is_some_and(|face| {
+            face.names().into_iter().any(|name| {
+                name.name_id == name_id::FAMILY
+                    && name.to_string().is_some_and(|s| s.starts_with("MiSans"))
+            })
         })
+}
+
+fn mask_face(data: &FontData) -> Option<rustybuzz::ttf_parser::Face<'_>> {
+    use rustybuzz::ttf_parser::{Face, Tag};
+    // Platform masks use the face's original scale and baseline. Let
+    // egui apply any visual or layout adjustments requested by the host.
+    if data.tweak != Default::default() {
+        return None;
+    }
+    let face = Face::parse(&data.font, data.index).ok()?;
+    let raw = face.raw_face();
+    raw.table(Tag::from_bytes(b"glyf"))?;
+    raw.table(Tag::from_bytes(b"gasp"))?
+        .starts_with(&[0, 1])
+        .then_some(face)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -111,7 +119,10 @@ const MAX_LINES: usize = 128;
 
 struct Prepared {
     source: Weak<Galley>,
+    face: Weak<FontData>,
     baseline: Pos2,
+    // A clipped mesh is only reusable at this exact origin and scissor.
+    partial_clip: Option<Rect>,
     mesh: Arc<Mesh>,
     color: Color32,
     scale: f32,
@@ -122,15 +133,21 @@ impl Atlas {
     fn reuse(
         &mut self,
         line: &Arc<Galley>,
+        face: &Weak<FontData>,
         baseline: Pos2,
         color: Color32,
         density: f32,
-        epoch: u64,
+        clip: Rect,
     ) -> Option<Arc<Mesh>> {
         let entry = self.lines.get_mut(&(Arc::as_ptr(line) as usize))?;
-        if entry.color != color
+        if !entry.face.ptr_eq(face)
+            || entry.face.strong_count() == 0
+            || entry.color != color
             || entry.scale != density
             || (baseline.x - entry.baseline.x).fract() != 0.
+            || entry
+                .partial_clip
+                .is_some_and(|old| old != clip || entry.baseline != baseline)
         {
             return None;
         }
@@ -138,7 +155,7 @@ impl Atlas {
             .pages
             .iter_mut()
             .find(|p| p.image.id() == entry.mesh.texture_id)?;
-        page.last_use = epoch;
+        page.last_use = self.pass;
         entry.pass = self.pass;
         let mut mesh = entry.mesh.clone();
         if entry.baseline != baseline {
@@ -149,9 +166,14 @@ impl Atlas {
         Some(mesh)
     }
 
-    fn retain_lines(&mut self) {
+    fn finish_pass(&mut self) {
+        for page in &mut self.pages {
+            page.flush();
+        }
         self.lines.retain(|_, line| {
-            line.source.strong_count() > 0 && self.pass.wrapping_sub(line.pass) < 2
+            line.source.strong_count() > 0
+                && line.face.strong_count() > 0
+                && self.pass.wrapping_sub(line.pass) < 2
         });
         self.pass = self.pass.wrapping_add(1);
     }
@@ -173,10 +195,7 @@ impl egui::cache::CacheTrait for Pool {
     fn update(&mut self) {
         if self.idle == 0 {
             let mut atlas = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
-            for page in &mut atlas.pages {
-                page.flush();
-            }
-            atlas.retain_lines();
+            atlas.finish_pass();
         }
         self.idle = self.idle.saturating_add(1);
     }
@@ -260,21 +279,54 @@ impl Page {
 struct Request<'a> {
     manager: Arc<egui::epaint::mutex::RwLock<egui::epaint::TextureManager>>,
     face: &'a Arc<FontData>,
-    epoch: u64,
+    font: OnceCell<Option<FontRef<'a>>>,
     em: f32,
     ink: u8,
 }
 
-impl Request<'_> {
-    fn rasterize(&self, key: Key) -> Option<(ColorImage, Vec2)> {
-        let font = FontRef::try_from_slice_and_index(&self.face.font, self.face.index).ok()?;
+impl<'a> Request<'a> {
+    fn new(ctx: &Context, face: &'a Arc<FontData>, em: f32, ink: u8) -> Self {
+        Self {
+            manager: ctx.tex_manager(),
+            face,
+            font: OnceCell::new(),
+            em,
+            ink,
+        }
+    }
+
+    fn outline(&self, key: Key) -> Option<ab_glyph::OutlinedGlyph> {
+        // Reuse the parsed face across misses without parsing on cache hits.
+        let face: &'a FontData = self.face;
+        let font = self
+            .font
+            .get_or_init(|| FontRef::try_from_slice_and_index(&face.font, face.index).ok())
+            .as_ref()?;
         let size = font.height_unscaled() * self.em / font.units_per_em()?;
         let x = f32::from(key.phase) * 0.25;
-        let outline =
-            font.outline_glyph(GlyphId(key.id).with_scale_and_position(size, point(x, 0.)))?;
-        let bb = outline.px_bounds();
-        let bounds = Rect::from_min_max(pos2(bb.min.x, bb.min.y), pos2(bb.max.x, bb.max.y));
-        desktop::rasterize(self.face, &[outline], bounds, self.em, key.ink)
+        font.outline_glyph(GlyphId(key.id).with_scale_and_position(size, point(x, 0.)))
+    }
+}
+
+enum Lookup {
+    Outside,
+    Ready {
+        texture: TextureId,
+        uv: Rect,
+        rect: Rect,
+    },
+}
+
+struct Placement {
+    pen: Pos2,
+    density: f32,
+    clip: Rect,
+}
+
+impl Placement {
+    fn rect(&self, offset: Vec2, size: Vec2) -> Rect {
+        // Keep signed bearings and use the mesh's exact f32 operations.
+        Rect::from_min_size((self.pen + offset) / self.density, size / self.density)
     }
 }
 
@@ -282,6 +334,7 @@ impl Atlas {
     fn place(&mut self, r: &Request<'_>, size: [usize; 2]) -> Option<(usize, [usize; 2])> {
         for (index, page) in self.pages.iter_mut().enumerate().rev() {
             if let Some(pos) = page.shelf.allocate(size) {
+                page.last_use = self.pass;
                 return Some((index, pos));
             }
         }
@@ -296,7 +349,9 @@ impl Atlas {
                 .pages
                 .iter()
                 .enumerate()
-                .filter(|(_, page)| page.last_use != r.epoch)
+                // The pool is shared by viewports, whose frame counters
+                // advance independently. Use its own end-of-pass clock.
+                .filter(|(_, page)| page.last_use != self.pass)
                 .min_by_key(|(_, page)| page.last_use)?;
             Some(index)
         };
@@ -314,9 +369,11 @@ impl Atlas {
             fresh: true,
             shelf,
             entries: HashMap::new(),
-            last_use: r.epoch,
+            last_use: self.pass,
         };
         if let Some(index) = replace {
+            let evicted = self.pages[index].image.id();
+            self.lines.retain(|_, line| line.mesh.texture_id != evicted);
             self.pages[index] = page;
             Some((index, pos))
         } else {
@@ -325,7 +382,7 @@ impl Atlas {
         }
     }
 
-    fn tile(&mut self, r: &Request<'_>, id: u16, phase: u8) -> Option<(TextureId, Tile)> {
+    fn tile(&mut self, r: &Request<'_>, id: u16, phase: u8, at: Placement) -> Option<Lookup> {
         let key = Key {
             face: Arc::as_ptr(r.face) as usize,
             em: r.em.to_bits(),
@@ -335,11 +392,28 @@ impl Atlas {
         };
         for page in self.pages.iter_mut().rev() {
             if let Some((_, tile)) = page.entries.get(&key) {
-                page.last_use = r.epoch;
-                return Some((page.image.id(), *tile));
+                let rect = at.rect(tile.offset, tile.size);
+                if !at.clip.intersects(rect) {
+                    return Some(Lookup::Outside);
+                }
+                page.last_use = self.pass;
+                return Some(Lookup::Ready {
+                    texture: page.image.id(),
+                    uv: tile.uv,
+                    rect,
+                });
             }
         }
-        let (bitmap, offset) = r.rasterize(key)?;
+        // Only a known outline outside the clip is safe to omit. A missing
+        // outline still requests the original whole-galley fallback.
+        let outline = r.outline(key)?;
+        let bb = outline.px_bounds();
+        let bounds = Rect::from_min_max(pos2(bb.min.x, bb.min.y), pos2(bb.max.x, bb.max.y));
+        let rect = at.rect(bounds.min.to_vec2(), bounds.size());
+        if !at.clip.intersects(rect) {
+            return Some(Lookup::Outside);
+        }
+        let (bitmap, offset) = desktop::rasterize(r.face, &[outline], bounds, r.em, key.ink)?;
         let (index, pos) = self.place(r, bitmap.size)?;
         let page = &mut self.pages[index];
         let size = vec2(bitmap.width() as f32, bitmap.height() as f32);
@@ -351,13 +425,17 @@ impl Atlas {
         };
         page.pending.push(Upload { pos, bitmap });
         page.entries.insert(key, (Arc::downgrade(r.face), tile));
-        page.last_use = r.epoch;
-        Some((page.image.id(), tile))
+        debug_assert_eq!(at.rect(tile.offset, tile.size), rect);
+        Some(Lookup::Ready {
+            texture: page.image.id(),
+            uv: tile.uv,
+            rect,
+        })
     }
 }
 
 fn quarter(x: f32) -> (f32, u8) {
-    let units = (x * 4.).round() as i32;
+    let units = (x * 4. + 0.5).floor() as i32;
     (units.div_euclid(4) as f32, units.rem_euclid(4) as u8)
 }
 
@@ -367,7 +445,7 @@ fn quarter(x: f32) -> (f32, u8) {
 fn anchor_x(origin: f32, first: f32, align: egui::Align) -> f32 {
     match align {
         egui::Align::Min => first.round(),
-        egui::Align::Center | egui::Align::Max => (origin * 4.).round() * 0.25,
+        egui::Align::Center | egui::Align::Max => (origin * 4. + 0.5).floor() * 0.25,
     }
 }
 
@@ -413,6 +491,10 @@ pub(in crate::typography) fn paint(
     line: &Arc<Galley>,
     fallback: Color32,
 ) -> Option<()> {
+    let clip = painter.clip_rect();
+    if painter.opacity() == 0. || !clip.is_positive() || !painter.is_visible() {
+        return Some(());
+    }
     let ctx = painter.ctx();
     let text = line.text();
     if !cfg!(windows)
@@ -437,7 +519,6 @@ pub(in crate::typography) fn paint(
     } else {
         fmt.color
     };
-    let clip = painter.clip_rect();
     if color.a() == 0 || !clip.intersects(line.mesh_bounds.translate(origin.to_vec2())) {
         return Some(());
     }
@@ -447,7 +528,6 @@ pub(in crate::typography) fn paint(
         return None;
     }
     let atlas = shared(ctx);
-    let epoch = ctx.cumulative_frame_nr();
     let anchor = if line.rows.len() == 1 && line.rows[0].glyphs.len() <= 256 {
         let row = &line.rows[0];
         row.glyphs.first().map(|first| {
@@ -461,7 +541,10 @@ pub(in crate::typography) fn paint(
         None
     };
     if let Some(base) = anchor {
-        let prepared = atlas.lock().ok()?.reuse(line, base, color, density, epoch);
+        let prepared = atlas
+            .lock()
+            .ok()?
+            .reuse(line, &metrics.data, base, color, density, clip);
         if let Some(mesh) = prepared {
             crate::typography::labels::record(&mesh, line);
             painter.add(egui::Shape::Mesh(mesh));
@@ -470,16 +553,16 @@ pub(in crate::typography) fn paint(
     }
     let face = metrics.data.upgrade()?;
     let text = displayed_text(line)?;
-    let shaped = advances::cached(ctx, &face, &text)?;
-    let mut glyphs = shaped.positions.iter();
-    let r = Request {
-        manager: ctx.tex_manager(),
-        face: &face,
-        epoch,
-        em,
-        ink: desktop::ink(color),
+    let shaped = if line.elided {
+        advances::elided(ctx, &face, line.text(), &text)
+            .or_else(|| advances::cached(ctx, &face, &text))?
+    } else {
+        advances::cached(ctx, &face, &text)?
     };
+    let mut glyphs = shaped.positions.iter();
+    let r = Request::new(ctx, &face, em, desktop::ink(color));
     let mut meshes: Vec<Mesh> = Vec::new();
+    let mut partial_clip = None;
     let mut cache = atlas.lock().ok()?;
     for placed in &line.rows {
         let at = origin + placed.pos.to_vec2();
@@ -500,14 +583,15 @@ pub(in crate::typography) fn paint(
                     return None;
                 }
                 let (x, phase) = quarter((pos.em - start) * em + phase_offset);
-                let (texture, tile) = cache.tile(&r, pos.id, phase)?;
-                let rect = Rect::from_min_size(
-                    (base + vec2(x, 0.) + tile.offset) / density,
-                    tile.size / density,
-                );
-                if anchor.is_none() && !clip.intersects(rect) {
+                let at = Placement {
+                    pen: base + vec2(x, 0.),
+                    density,
+                    clip,
+                };
+                let Lookup::Ready { texture, uv, rect } = cache.tile(&r, pos.id, phase, at)? else {
+                    partial_clip = Some(clip);
                     continue;
-                }
+                };
                 if meshes.last().is_none_or(|m| m.texture_id != texture) {
                     let mut mesh = Mesh::with_texture(texture);
                     let n = placed.glyphs.len().min(128);
@@ -515,7 +599,7 @@ pub(in crate::typography) fn paint(
                     mesh.reserve_triangles(2 * n);
                     meshes.push(mesh);
                 }
-                meshes.last_mut()?.add_rect_with_uv(rect, tile.uv, color);
+                meshes.last_mut()?.add_rect_with_uv(rect, uv, color);
             }
         }
         if placed.ends_with_newline {
@@ -527,7 +611,8 @@ pub(in crate::typography) fn paint(
     }
     if let Some(baseline) = anchor
         && meshes.len() == 1
-        && cache.lines.len() < MAX_LINES
+        && (cache.lines.len() < MAX_LINES
+            || cache.lines.contains_key(&(Arc::as_ptr(line) as usize)))
     {
         let mesh = Arc::new(meshes.pop()?);
         let pass = cache.pass;
@@ -535,8 +620,10 @@ pub(in crate::typography) fn paint(
             Arc::as_ptr(line) as usize,
             Prepared {
                 source: Arc::downgrade(line),
+                face: metrics.data,
                 mesh: mesh.clone(),
                 baseline,
+                partial_clip,
                 scale: density,
                 color,
                 pass,

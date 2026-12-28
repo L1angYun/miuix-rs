@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::typography::{FontWeight, TextStyle, set_platform_metrics};
+use crate::{GlassShadow, GlassShape};
 use egui::{Context, Frame, FullOutput, Id, RawInput, ViewportId};
 
 const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];

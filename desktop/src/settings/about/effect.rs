@@ -60,22 +60,82 @@ impl Clock {
     }
 }
 
-// Colors follow 2 -> 1 -> 2 -> 3 -> 2, with a half-period pause and a
-// damping 0.9, stiffness 35 spring between stages. At 0.9 s the transition
-// is within 1% of its target.
-fn colors(preset: &presets::Preset, time: f32) -> [[f32; 4]; 4] {
-    let Some([first, third]) = preset.cycle else {
-        return preset.colors;
-    };
-    let delay = preset.period * 0.5;
+// BgEffectBackground remembers the interpolated stage across effect changes.
+// Relaunching the animation waits half a period before moving to floor(stage)+1.
+#[derive(Default)]
+pub(super) struct PaletteCycle {
+    active: Option<(bool, bool)>,
+    started: f32,
+    from: f32,
+    stage: f32,
+}
+
+impl PaletteCycle {
+    pub(super) fn pause(&mut self) {
+        self.active = None;
+    }
+
+    pub(super) fn sample(
+        &mut self,
+        phase: Phase,
+        playing: bool,
+        preset: &presets::Preset,
+        layout_and_theme: (bool, bool),
+    ) -> [[f32; 4]; 4] {
+        if !playing || preset.cycle.is_none() {
+            self.pause();
+        } else {
+            if self.active != Some(layout_and_theme) {
+                self.active = Some(layout_and_theme);
+                self.started = phase.palette;
+                self.from = self.stage;
+            }
+            self.stage = color_stage(self.from, phase.palette - self.started, preset.period);
+        }
+        colors_at_stage(preset, self.stage)
+    }
+}
+
+// Damping 0.9, stiffness 35. At 0.9 s the spring is within 1% of its target.
+// Only the first spring after a restart can begin at a fractional stage.
+fn color_stage(from: f32, elapsed: f32, period: f32) -> f32 {
+    let delay = period * 0.5;
     let step = delay + 0.9;
-    let cycle = [preset.colors, first, preset.colors, third];
-    let i = (time / step) as usize % cycle.len();
-    let t = (time % step - delay).max(0.);
+    let completed = (elapsed / step).floor();
+    let start = if completed == 0. {
+        from
+    } else {
+        (from.floor() + completed) % 4.
+    };
+    let t = elapsed - completed * step - delay;
+    if t <= 0. {
+        return start;
+    }
     let damping = 0.9 * 35_f32.sqrt();
     let frequency = (35. - damping * damping).sqrt();
     let (sin, cos) = (frequency * t).sin_cos();
     let mix = 1. - (-damping * t).exp() * (cos + damping / frequency * sin);
+    start + (start.floor() + 1. - start) * mix
+}
+
+fn colors(preset: &presets::Preset, time: f32) -> [[f32; 4]; 4] {
+    if preset.cycle.is_none() {
+        return preset.colors;
+    }
+    colors_at_stage(preset, color_stage(0., time, preset.period))
+}
+
+// BgEffectPainter maps stage indices to color sets 2 -> 1 -> 2 -> 3 -> 2.
+fn colors_at_stage(preset: &presets::Preset, stage: f32) -> [[f32; 4]; 4] {
+    let Some([first, third]) = &preset.cycle else {
+        return preset.colors;
+    };
+    let cycle = [&preset.colors, first, &preset.colors, third];
+    let i = stage as usize % cycle.len();
+    let mix = stage.fract();
+    if mix == 0. {
+        return *cycle[i];
+    }
     std::array::from_fn(|n| {
         std::array::from_fn(|c| {
             let from = cycle[i][n][c];
@@ -96,8 +156,26 @@ pub(crate) struct Field {
 
 impl Field {
     pub fn new(os3: bool, wide: bool, dark: bool, full: bool, size: Vec2, phase: Phase) -> Self {
-        let time = phase.points;
         let preset = presets::get(os3, wide, dark);
+        Self::with_colors(
+            preset,
+            dark,
+            full,
+            size,
+            phase,
+            colors(preset, phase.palette),
+        )
+    }
+
+    pub(super) fn with_colors(
+        preset: &'static presets::Preset,
+        dark: bool,
+        full: bool,
+        size: Vec2,
+        phase: Phase,
+        colors: [[f32; 4]; 4],
+    ) -> Self {
+        let time = phase.points;
         let points = preset.points.map(|[x, y, r]| {
             let x = x + (time + y).sin() * preset.offset;
             (vec2(x, y + (time + x).cos() * preset.offset), r)
@@ -108,7 +186,7 @@ impl Field {
             points,
             time,
             dark,
-            colors: colors(preset, phase.palette),
+            colors,
             center: height / 2.,
             height: if size.x > size.y {
                 size.x / size.y.max(1.)
@@ -436,6 +514,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn restarting_the_about_effect_holds_its_interpolated_colors_for_half_a_period() {
+        let phone = presets::get(true, false, false);
+        let delay = f64::from(phone.period) * 0.5;
+        for switch_to_os2 in [false, true] {
+            let ctx = egui::Context::default();
+            let mut clock = Clock::default();
+            let mut cycle = PaletteCycle::default();
+            let mut sample = |time, playing, os3| {
+                let mut result = None;
+                let _ = ctx.run(
+                    egui::RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let phase = clock.sample(ui, playing, true, os3);
+                            let preset = presets::get(os3, false, false);
+                            result = Some(cycle.sample(phase, playing, preset, (false, false)));
+                        });
+                    },
+                );
+                result.unwrap()
+            };
+            assert_eq!(sample(0., true, true), phone.colors);
+            let mid = delay + 0.5;
+            let held = sample(mid, true, true);
+            assert_eq!(held, colors(phone, mid as f32));
+            assert_ne!(held, phone.colors);
+            let stopped = sample(mid + 0.5, switch_to_os2, !switch_to_os2);
+            if switch_to_os2 {
+                assert_eq!(stopped, presets::get(false, false, false).colors);
+            } else {
+                assert_eq!(stopped, held);
+            }
+
+            let resume = mid + 10.;
+            assert_eq!(sample(resume, true, true), held);
+            assert_eq!(sample(resume + delay, true, true), held);
+            let next = phone.cycle.unwrap()[0];
+            let moving = sample(resume + delay + 0.25, true, true);
+            assert_ne!(moving, held);
+            assert_ne!(moving, next);
+            assert_eq!(sample(resume + delay + 1., true, true), next);
+        }
+    }
+
+    #[test]
+    fn changing_theme_or_layout_keeps_the_stage_and_starts_a_new_delay() {
+        let mut cycle = PaletteCycle::default();
+        let mut sample = |palette, wide, dark| {
+            let phase = Phase {
+                palette,
+                ..Phase::default()
+            };
+            let preset = presets::get(true, wide, dark);
+            cycle.sample(phase, true, preset, (wide, dark))
+        };
+        let phone = presets::get(true, false, false);
+        let dark = presets::get(true, false, true);
+        let wide = presets::get(true, true, true);
+        let t = phone.period * 0.5 + 0.5;
+        sample(0., false, false);
+        sample(t, false, false);
+        let stage = color_stage(0., t, phone.period);
+        assert!(stage > 0. && stage < 1.);
+        assert_eq!(sample(t, false, true), colors_at_stage(dark, stage));
+        let switch = t + dark.period * 0.5;
+        assert_eq!(sample(switch, false, true), colors_at_stage(dark, stage));
+        assert_eq!(sample(switch, true, true), colors_at_stage(wide, stage));
+        assert_eq!(
+            sample(switch + wide.period * 0.5, true, true),
+            colors_at_stage(wide, stage)
+        );
     }
 
     #[test]

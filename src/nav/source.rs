@@ -8,6 +8,7 @@ use egui::{
     epaint::ClippedShape, layers::ShapeIdx,
 };
 use std::{
+    collections::HashMap,
     ops::Range,
     sync::{Arc, Weak},
 };
@@ -31,6 +32,35 @@ pub struct NavTransitionSource {
 
 // A single request and its optional answer, consumed together by live().
 type LiveRequest = (u64, Option<NavTransitionSource>);
+
+#[derive(Default)]
+struct LiveRequests {
+    pending: HashMap<(ViewportId, Id), LiveRequest>,
+    installed: bool,
+}
+
+// An egui Memory snapshot can be installed in a different Context. Its
+// callbacks and in-flight drawings belong exclusively to the original host.
+impl Clone for LiveRequests {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+fn requests<R>(ctx: &Context, f: impl FnOnce(&mut LiveRequests) -> R) -> R {
+    ctx.data_mut(|data| f(data.get_temp_mut_or_default(Id::NULL)))
+}
+
+// Temporary egui data normally lives until the context is destroyed. An
+// unanswered request or an abandoned capture must instead expire with its
+// pass. An immediate child viewport can finish before the parent calls live.
+fn finish_requests(ctx: &Context) {
+    let viewport = ctx.viewport_id();
+    requests(ctx, |state| {
+        state.installed = true;
+        state.pending.retain(|(owner, _), _| *owner != viewport);
+    });
+}
 
 // A restored context may start at the same viewport, pass and texture IDs.
 // Keep only the manager's allocation identity. A strong Context here would
@@ -105,18 +135,17 @@ impl NavTransitionSource {
             viewport: ctx.viewport_id(),
             pass: ctx.cumulative_pass_nr(),
         };
-        let key = source.request_key();
-        ctx.data_mut(|data| {
-            // Also retire an unconsumed answer from a discarded pass,
-            // releasing its retained texture handles without cloning it.
-            if let Some((pass, answer)) = data.remove_temp::<LiveRequest>(key)
-                && pass == source.pass
-            {
-                let answer =
-                    answer.or_else(|| source.bounds.is_live_visible.then(|| source.clone()));
-                data.insert_temp(key, (pass, answer));
-            }
-        });
+        if source.bounds.is_live_visible {
+            requests(ctx, |state| {
+                if let Some((pass, answer)) =
+                    state.pending.get_mut(&(source.viewport, source.anchor))
+                    && *pass == source.pass
+                    && answer.is_none()
+                {
+                    *answer = Some(source.clone());
+                }
+            });
+        }
         (hit, source)
     }
 
@@ -139,17 +168,21 @@ impl NavTransitionSource {
         });
     }
 
-    fn request_key(&self) -> Id {
-        self.anchor.with(("miuix-nav-source", self.viewport))
-    }
-
     /// Call immediately before drawing the underlying page. Only a new
     /// capture of this anchor in the same pass may answer the request.
     /// A restored host may request a new recording in its own context.
     pub fn request_live(&self, ctx: &Context) {
         if self.viewport == ctx.viewport_id() {
-            let request: LiveRequest = (ctx.cumulative_pass_nr(), None);
-            ctx.data_mut(|data| data.insert_temp(self.request_key(), request));
+            let pass = ctx.cumulative_pass_nr();
+            let install = requests(ctx, |state| {
+                state
+                    .pending
+                    .insert((self.viewport, self.anchor), (pass, None));
+                !std::mem::replace(&mut state.installed, true)
+            });
+            if install {
+                ctx.on_end_pass("miuix::nav::live_sources", Arc::new(finish_requests));
+            }
         }
     }
 
@@ -160,8 +193,9 @@ impl NavTransitionSource {
         if self.viewport != ctx.viewport_id() {
             return None;
         }
-        let (pass, source) =
-            ctx.data_mut(|data| data.remove_temp::<LiveRequest>(self.request_key()))?;
+        let (pass, source) = requests(ctx, |state| {
+            state.pending.remove(&(self.viewport, self.anchor))
+        })?;
         source.filter(|s| {
             pass == ctx.cumulative_pass_nr() && s.bounds.is_live_visible && s.belongs_to(ctx)
         })
@@ -318,18 +352,83 @@ mod tests {
     }
 
     #[test]
-    fn unconsumed_live_recording_is_released_on_the_next_capture() {
+    fn unconsumed_live_recording_and_texture_expire_even_if_the_anchor_disappears() {
         let ctx = Context::default();
         let original = pass(&ctx, |ui| card(ui, "item", 10.));
-        let retained = pass(&ctx, |ui| {
+        let (retained, texture) = pass(&ctx, |ui| {
             original.request_live(&ctx);
-            Arc::downgrade(&card(ui, "item", 120.).recording)
+            let image = ctx.load_texture(
+                "trigger",
+                egui::ColorImage::filled([2; 2], Color32::RED),
+                egui::TextureOptions::LINEAR,
+            );
+            let texture = image.id();
+            let (_, captured) = NavTransitionSource::capture(
+                ui,
+                NavSourceShape::Corners([8.; 4]),
+                Color32::RED,
+                |ui| {
+                    let r = rect(120.);
+                    ui.painter().image(
+                        texture,
+                        r,
+                        Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    ui.interact(r, original.anchor, Sense::click())
+                },
+            );
+            let retained = Arc::downgrade(&captured.recording);
+            drop((image, captured));
+            assert!(retained.upgrade().is_some());
+            assert!(ctx.tex_manager().read().meta(texture).is_some());
+            (retained, texture)
         });
-        assert!(retained.upgrade().is_some());
+        assert!(retained.upgrade().is_none());
+        assert!(ctx.tex_manager().read().meta(texture).is_none());
         pass(&ctx, |ui| {
             card(ui, "item", 150.);
             assert!(retained.upgrade().is_none());
             assert!(original.live(&ctx).is_none());
+        });
+    }
+
+    #[test]
+    fn restoring_memory_does_not_copy_a_pending_recording_or_its_cleanup_registration() {
+        let ctx = Context::default();
+        let original = pass(&ctx, |ui| card(ui, "item", 10.));
+        let (memory, held) = pass(&ctx, |ui| {
+            original.request_live(&ctx);
+            let held = Arc::downgrade(&card(ui, "item", 80.).recording);
+            (ctx.memory(Clone::clone), held)
+        });
+        assert!(held.upgrade().is_none());
+        let restored = Context::default();
+        restored.memory_mut(|state| *state = memory);
+        let held = pass(&restored, |ui| {
+            original.request_live(&restored);
+            Arc::downgrade(&card(ui, "item", 120.).recording)
+        });
+        assert!(held.upgrade().is_none());
+    }
+
+    #[test]
+    fn ending_a_nested_viewport_keeps_the_parent_pass_live() {
+        let ctx = Context::default();
+        let original = pass(&ctx, |ui| card(ui, "item", 10.));
+        pass(&ctx, |ui| {
+            original.request_live(&ctx);
+            let moved = card(ui, "item", 100.);
+            let mut child = RawInput {
+                viewport_id: ViewportId::from_hash_of("child"),
+                ..Default::default()
+            };
+            child.viewports.entry(child.viewport_id).or_default().parent = Some(ctx.viewport_id());
+            ctx.begin_pass(child);
+            assert!(original.live(&ctx).is_none());
+            let _ = ctx.end_pass();
+            let answer = original.live(&ctx).unwrap();
+            assert!(Arc::ptr_eq(&answer.recording, &moved.recording));
         });
     }
 

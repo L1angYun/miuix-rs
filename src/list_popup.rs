@@ -22,12 +22,14 @@
 
 mod layout;
 mod motion;
+mod recording;
 #[cfg(test)]
 mod tests;
 
 pub use layout::ListPopupAlign;
 pub(crate) use layout::pivot;
 pub(crate) use motion::{Motion, fade};
+pub(crate) use recording::{RecordedRows, fit_recording, replay_rows};
 
 use crate::{
     Colors, Palette,
@@ -38,13 +40,10 @@ use egui::{
     Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modifiers, Order, Popup,
     PopupCloseBehavior, Rect, Response, ScrollArea, Shape, Ui, Vec2,
     emath::{RectAlign, TSTransform},
-    epaint::ClippedShape,
-    layers::ShapeIdx,
     pos2,
     scroll_area::ScrollBarVisibility,
     vec2,
 };
-use std::sync::Arc;
 
 pub(crate) fn present(anchor: &Response) -> bool {
     let key = Popup::default_response_id(anchor).with("miuix.list");
@@ -317,12 +316,15 @@ impl<'a> ListPopup<'a> {
         if self.window {
             crate::menus::request_window(ctx);
         }
-        if let Some(picture) = &state.picture {
+        if let Some(picture) = &mut state.picture {
+            if response.is_none() {
+                picture.rows.refresh(ctx);
+            }
             // Replay in host coordinates so the compositor, dim and retained
             // exit drawing are independent of the live hit-test transform.
             let replay = LayerId::new(layer.order, id.with("list.picture"));
             ctx.set_sublayer(layer, replay);
-            picture.paint(ctx, replay, self.bounds, &state.motion, self.dim);
+            picture.paint(ctx, replay, &self, &state.motion);
         }
         if state.motion.moving() {
             ctx.request_repaint();
@@ -427,29 +429,13 @@ impl<'a> ListPopup<'a> {
         {
             ctx.request_repaint();
         }
-        let rows: Arc<[ClippedShape]> = ctx.graphics_mut(|g| {
-            let list = g.entry(layer);
-            let mut rows = Vec::new();
-            for index in start..list.next_idx().0 {
-                list.mutate_shape(ShapeIdx(index), |entry| {
-                    let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
-                    if !matches!(shape, Shape::Noop) {
-                        rows.push(ClippedShape {
-                            clip_rect: entry.clip_rect,
-                            shape,
-                        });
-                    }
-                });
-            }
-            rows.into()
-        });
+        let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
             layout: MenuLayout::resolve(anchor, area),
             scroll,
             surface,
             dim,
-            _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
-            rows,
+            rows: RecordedRows::capture(ctx, layer, start, self.bounds, previous),
         });
         Some(InnerResponse {
             inner,
@@ -470,21 +456,49 @@ struct Picture {
     scroll: Id,
     surface: Color32,
     dim: Color32,
-    rows: Arc<[ClippedShape]>,
-    _textures: crate::icon::RecordedTextures,
+    rows: RecordedRows,
 }
 
 impl Picture {
-    fn paint(&self, ctx: &Context, layer: LayerId, bounds: Rect, motion: &Motion, dim: bool) {
+    fn reveal(&self, popup: &ListPopup<'_>, progress: f32) -> (TSTransform, Rect) {
+        if self.rows.host == popup.bounds {
+            return self.layout.reveal(progress);
+        }
+        // During dismissal there is no live layout. Resolve the pivot again
+        // against the current anchor, then map the original rows and clips.
+        let anchor = Popup::from_response(popup.anchor)
+            .get_anchor_rect()
+            .unwrap_or(popup.anchor.rect);
+        let area = self.layout.rect;
+        let fit = fit_recording(area.size(), popup.bounds.size());
+        let size = area.size() * fit;
+        let min = popup.align.position(
+            anchor,
+            popup.bounds,
+            size,
+            popup.margin.unwrap_or_else(|| popup.align.margins()),
+            popup.rtl,
+        );
+        let place = TSTransform::new(min.to_vec2() - area.min.to_vec2() * fit, fit);
+        let layout = MenuLayout::resolve(anchor, Rect::from_min_size(min, size));
+        let (reveal, visible) = layout.reveal(progress);
+        (reveal * place, visible)
+    }
+
+    fn paint(&self, ctx: &Context, layer: LayerId, popup: &ListPopup<'_>, motion: &Motion) {
+        let bounds = popup.bounds;
+        if !bounds.is_positive() {
+            return;
+        }
         let (progress, alpha, dim_alpha) = motion.values();
         let mut painter = ctx.layer_painter(layer).with_clip_rect(bounds);
-        if dim && dim_alpha > 0. {
+        if popup.dim && dim_alpha > 0. {
             painter.rect_filled(bounds, 0., self.dim.gamma_multiply(dim_alpha));
         }
         if progress <= 0. || alpha <= 0. {
             return;
         }
-        let (transform, visible) = self.layout.reveal(progress);
+        let (transform, visible) = self.reveal(popup, progress);
         let scale = transform.scaling;
         let filter = crate::menus::popup_filter(ctx);
         let start = painter.add(Shape::Noop);
@@ -492,16 +506,7 @@ impl Picture {
             painter.set_opacity(alpha);
         }
         fill_squircle(&painter, visible, 16. * scale, self.surface);
-        for row in self.rows.iter() {
-            let clip = visible.intersect(transform.mul_rect(row.clip_rect));
-            if clip.is_positive() {
-                let mut shape = row.shape.clone();
-                if scale != 1. {
-                    shape.transform(transform);
-                }
-                painter.with_clip_rect(clip).add(shape);
-            }
-        }
+        replay_rows(&painter, &self.rows.shapes, visible, transform);
         if let Some(filter) = filter {
             let path = crate::nav::NavSourceShape::Corners([16. * scale; 4]).outline(visible, true);
             if path.len() >= 3 {

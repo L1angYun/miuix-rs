@@ -16,6 +16,8 @@ const RESULT_PADDING: f32 = 4.;
 /// Offsets allow a scrollbar jump without laying out the preceding titles.
 #[derive(Default)]
 pub(super) struct ResultRows {
+    active_frame: Option<u64>,
+    has_keyword: bool,
     scroll: Option<Id>,
     block_press: bool,
     metrics: Option<(f32, f32, bool, miuix::typography::TextStyle)>,
@@ -119,6 +121,16 @@ impl Pages {
         self.search_offset = 0.;
     }
 
+    /// IconPage's remembered editor and delayed jump leave composition together.
+    pub(super) fn dispose_icon_search(&mut self) {
+        self.searching = false;
+        self.reset_query();
+        self.search_pager = Default::default();
+        self.pending_icon = None;
+        self.jump_after = 0.;
+        self.icon_jump = None;
+    }
+
     pub(super) fn take_search_target(&mut self, ctx: &Context, overlay: bool) -> Option<Symbol> {
         if self.searching {
             self.icon_jump = None;
@@ -205,12 +217,10 @@ impl Pages {
         } else {
             self.plain_search(ctx)
         };
-        if !overlay
-            && !self.searching
-            && (self.search_rows.scroll.is_some()
-                || !self.query.is_empty()
-                || !self.last_query.is_empty())
-        {
+        if overlay {
+            self.search_rows.active_frame = Some(ctx.cumulative_frame_nr());
+        } else if !self.searching && self.search_rows.active_frame.is_some() {
+            // Even a cleared query can still own the last search's buffers.
             self.reset_query();
         }
         overlay
@@ -237,16 +247,36 @@ impl Pages {
             .blur_enabled(self.blur_icons);
         let top = overlay.content_top();
         let mut open = self.searching;
+        // The pager retains its neighbor, but egui skips its invisible frames.
+        // GlassSearchOverlay treats that gap as a fresh mount and clears the
+        // editor. Keep the retained query and list until its editor is ready.
+        let resumed = open
+            && !self.query.is_empty()
+            && self
+                .search_rows
+                .active_frame
+                .is_some_and(|frame| ctx.cumulative_frame_nr().wrapping_sub(frame) > 1);
+        let mut retained = resumed.then(|| std::mem::take(&mut self.query));
         let mut query = std::mem::take(&mut self.query);
         let result = overlay.show(ctx, &mut open, &mut query, |ui, text| {
             self.search_pager.layer = Some((ctx.cumulative_pass_nr(), ui.layer_id()));
             let area = bounds.intersect(ui.max_rect());
             let mut results = ui.new_child(egui::UiBuilder::new().max_rect(area));
             results.shrink_clip_rect(area);
+            let text = if let Some(saved) = retained.as_mut() {
+                saved.push_str(text);
+                saved.as_str()
+            } else {
+                text
+            };
             self.search_results(&mut results, text, top)
         });
         self.searching = open;
-        self.query = query;
+        self.query = if open {
+            retained.unwrap_or(query)
+        } else {
+            query
+        };
         let Some(response) = result else {
             return false;
         };
@@ -264,22 +294,25 @@ impl Pages {
                 ctx.request_repaint();
             }
         }
-        if let Some(word) = response.inner
-            && self.searching
-        {
-            self.query = word.to_owned();
+        if open && (resumed || response.inner.is_some()) {
+            if let Some(word) = response.inner {
+                word.clone_into(&mut self.query);
+            }
             let id = response.field.id;
             let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
             state
                 .cursor
                 .set_char_range(Some(egui::text::CCursorRange::one(
-                    egui::text::CCursor::new(word.chars().count()),
+                    egui::text::CCursor::new(self.query.chars().count()),
                 )));
             TextEdit::store_state(ctx, id, state);
             response.field.request_focus();
-        }
-        if self.searching && self.last_query != self.query {
-            ctx.request_repaint();
+            if resumed {
+                ctx.request_discard("Restore the retained icon query in the remounted editor");
+            }
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
         }
         true
     }
@@ -291,15 +324,19 @@ impl Pages {
         top: f32,
     ) -> Option<&'static str> {
         if query != self.last_query {
+            // IconPage scrolls to the top on every edit, but ranking ignores
+            // surrounding whitespace and the case of ASCII icon names.
+            let keyword = query.trim();
+            if !keyword.eq_ignore_ascii_case(self.last_query.trim()) {
+                self.matches = icon_catalog::search(keyword);
+                self.search_rows.offsets.clear();
+            }
+            self.search_rows.has_keyword = !keyword.is_empty();
             query.clone_into(&mut self.last_query);
-            self.matches = icon_catalog::search(query);
-            // Reuse only the storage across keystrokes. reset_query releases
-            // it when this search session ends.
-            self.search_rows.offsets.clear();
             self.search_rows.scroll = None;
             self.search_rows.block_press = false;
         }
-        let suggestions = self.glass_top && query.trim().is_empty();
+        let suggestions = self.glass_top && !self.search_rows.has_keyword;
         let count = if suggestions {
             SUGGESTIONS.len()
         } else {
@@ -416,6 +453,77 @@ mod tests {
     use super::*;
     use egui::{CentralPanel, Frame, Pos2, RawInput, Rect, scroll_area::ScrollBarVisibility, vec2};
 
+    fn pager_frame(ctx: &Context, pages: &mut Pages, position: f32) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 640.))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            pages.retain_pager_resources(position, miuix::Colors::fixed(false));
+            if position == 1. {
+                pages.show_icon_search(ctx);
+            }
+        });
+    }
+
+    #[test]
+    fn pager_retains_the_query_only_while_icons_are_within_one_neighbor() {
+        for glass in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut pages = Pages::default();
+            pages.icon_options(glass, false);
+            pages.toggle_search();
+            pager_frame(&ctx, &mut pages, 1.);
+            pages.query.push_str("Search");
+            pager_frame(&ctx, &mut pages, 1.);
+            assert_eq!(pages.matches.first(), Some(&Symbol::Search));
+            let matches = pages.matches.as_ptr();
+            for neighbor in [0., 2., 2.99] {
+                pager_frame(&ctx, &mut pages, neighbor);
+                pager_frame(&ctx, &mut pages, 1.);
+                assert!(pages.searching);
+                assert_eq!(pages.query, "Search");
+                assert_eq!(pages.matches.as_ptr(), matches);
+            }
+            pager_frame(&ctx, &mut pages, 3.);
+            assert!(!pages.searching);
+            assert_eq!(pages.query.capacity(), 0);
+            assert_eq!(pages.matches.capacity(), 0);
+            pager_frame(&ctx, &mut pages, 1.);
+            assert!(!pages.searching && pages.query.is_empty());
+            assert!(pages.search_pager.layer.is_none());
+
+            pages.pending_icon = Some(Symbol::Search);
+            pages.jump_after = 0.4;
+            pager_frame(&ctx, &mut pages, 2.);
+            assert_eq!(pages.pending_icon, Some(Symbol::Search));
+            pager_frame(&ctx, &mut pages, 3.);
+            assert!(pages.pending_icon.is_none());
+        }
+    }
+
+    #[test]
+    fn closing_a_cleared_plain_search_releases_its_buffers() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        pager_frame(&ctx, &mut pages, 1.);
+        pages.query.push('S');
+        pager_frame(&ctx, &mut pages, 1.);
+        pages.query.clear();
+        pager_frame(&ctx, &mut pages, 1.);
+        assert!(pages.last_query.is_empty() && pages.search_rows.scroll.is_none());
+        assert!(pages.search_rows.offsets.capacity() > 0);
+        pages.toggle_search();
+        pager_frame(&ctx, &mut pages, 1.);
+        assert_eq!(pages.query.capacity(), 0);
+        assert_eq!(pages.last_query.capacity(), 0);
+        assert_eq!(pages.search_rows.offsets.capacity(), 0);
+    }
+
     #[test]
     fn filtering_reuses_empty_row_storage_only_until_the_search_closes() {
         let ctx = Context::default();
@@ -435,6 +543,10 @@ mod tests {
         draw(&mut pages, "S");
         let capacity = pages.search_rows.offsets.capacity();
         assert!(capacity > SUGGESTIONS.len() + 1);
+        let matches = pages.matches.as_ptr();
+        draw(&mut pages, " s \t");
+        assert_eq!(pages.matches.as_ptr(), matches);
+        assert_eq!(pages.last_query, " s \t");
         draw(&mut pages, "NoSuchIconName");
         assert!(pages.search_rows.offsets.is_empty());
         assert_eq!(pages.search_rows.scroll, None);

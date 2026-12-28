@@ -152,10 +152,10 @@ impl NavExpansion<'_> {
                 frame.page_alpha,
             );
         }
-        let outline = self
-            .source
-            .shape
-            .morph(frame, self.squircle, ui.pixels_per_point());
+        let outline =
+            self.source
+                .shape
+                .morph_cached(ui.ctx(), frame, self.squircle, ui.pixels_per_point());
         (self.filter)(&painter, start, &outline, frame.container_alpha);
         Some(result)
     }

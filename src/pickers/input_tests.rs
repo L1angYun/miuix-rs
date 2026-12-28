@@ -10,11 +10,13 @@ struct Scene {
     ctx: Context,
     value: i32,
     changes: Vec<i32>,
+    ticks: usize,
     center: Pos2,
     labels: Vec<(i32, f32)>,
     info: Option<WidgetInfo>,
     focused: bool,
     enabled: bool,
+    wrap: bool,
     remeasure: bool,
     pitch: f32,
 }
@@ -25,11 +27,13 @@ impl Scene {
             ctx: Context::default(),
             value,
             changes: Vec::new(),
+            ticks: 0,
             center: Pos2::ZERO,
             labels: vec![],
             info: None,
             focused: true,
             enabled: true,
+            wrap: false,
             remeasure: false,
             pitch: 40.,
         };
@@ -39,6 +43,7 @@ impl Scene {
 
     fn frame(&mut self, events: Vec<Event>) -> f32 {
         let mut leftover = 0.;
+        let mut source = egui::Id::NULL;
         let remeasure = self.remeasure && !events.is_empty();
         let out = self.ctx.run(
             RawInput {
@@ -55,8 +60,10 @@ impl Scene {
                         self.enabled,
                         NumberPicker::new(&mut self.value, 0..=10)
                             .width(160.)
+                            .wrap_around(self.wrap)
                             .item_height(self.pitch),
                     );
+                    source = response.id;
                     self.center = response.rect.center();
                     if response.changed() {
                         self.changes.push(self.value);
@@ -71,6 +78,12 @@ impl Scene {
         );
         if remeasure {
             assert_eq!(out.platform_output.num_completed_passes, 2);
+        }
+        for tick in crate::haptic::take_haptic_events(&self.ctx) {
+            assert_eq!(tick.source, source);
+            assert_eq!(tick.kind, HapticFeedbackType::TextHandleMove);
+            assert!(tick.boundary.is_none());
+            self.ticks += 1;
         }
         self.info = out
             .platform_output
@@ -149,6 +162,79 @@ fn button(pos: Pos2, pressed: bool) -> Event {
     }
 }
 
+fn touch(phase: egui::TouchPhase, pos: Pos2) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(2),
+        phase,
+        pos,
+        force: None,
+    }
+}
+
+#[test]
+fn a_touch_tap_does_not_select_the_adjacent_row_or_catch_a_fling() {
+    for (fling, batched) in [(false, false), (false, true), (true, false)] {
+        let mut s = Scene::new(5);
+        if fling {
+            s.flick(-16.);
+        }
+        let at = s.center - vec2(0., s.pitch);
+        let mut events = vec![
+            touch(egui::TouchPhase::Start, at),
+            Event::PointerMoved(at),
+            button(at, true),
+        ];
+        if !batched {
+            s.frame(std::mem::take(&mut events));
+            s.idle(3);
+        }
+        events.extend([
+            touch(egui::TouchPhase::End, at),
+            button(at, false),
+            Event::PointerGone,
+        ]);
+        s.frame(events);
+        if fling {
+            s.assert_rest(7, &[7]);
+            assert_eq!(s.ticks, 2);
+        } else {
+            s.assert_rest(5, &[]);
+            assert_eq!(s.ticks, 0);
+            s.down(at);
+            s.frame(vec![button(at, false)]);
+            s.assert_rest(4, &[4]);
+        }
+    }
+}
+
+#[test]
+fn touch_drag_still_previews_and_commits_after_a_short_hold() {
+    let mut s = Scene::new(5);
+    let at = s.center;
+    let end = at - vec2(0., s.pitch);
+    s.frame(vec![
+        touch(egui::TouchPhase::Start, at),
+        Event::PointerMoved(at),
+        button(at, true),
+    ]);
+    s.idle(3);
+    s.frame(vec![
+        touch(egui::TouchPhase::Move, end),
+        Event::PointerMoved(end),
+    ]);
+    s.idle(12);
+    assert_eq!(s.ticks, 1);
+    assert!(s.changes.is_empty());
+    s.frame(vec![
+        touch(egui::TouchPhase::End, end),
+        button(end, false),
+        Event::PointerGone,
+    ]);
+    s.assert_rest(6, &[6]);
+    assert_eq!(s.ticks, 1);
+}
+
 #[test]
 fn catching_a_fling_keeps_the_visible_fraction_without_an_intermediate_commit() {
     let mut s = Scene::new(5);
@@ -225,6 +311,7 @@ fn changing_the_bound_value_during_a_drag_or_fling_discards_the_old_preview() {
             s.frame(vec![button(end, false)]);
         }
         s.assert_rest(3, &[]);
+        assert_eq!(s.ticks, 1);
     }
 }
 
@@ -271,6 +358,63 @@ fn coalesced_vertical_move_and_release_preserve_the_final_drag_delta() {
 }
 
 #[test]
+fn each_coalesced_move_clamps_before_reversing_or_wrapping() {
+    for remeasure in [false, true] {
+        for (start, sign, expected) in [(0, 1., 1), (10, -1., 9)] {
+            let mut s = Scene::new(start);
+            s.remeasure = remeasure;
+            s.pitch = 42.;
+            s.idle(1);
+            s.down(s.center);
+            let end = s.center + vec2(0., sign * s.pitch);
+            s.frame(vec![
+                Event::PointerMoved(s.center + vec2(0., 2. * sign * s.pitch)),
+                Event::PointerMoved(end),
+            ]);
+            assert!(s.changes.is_empty());
+            assert!(s.y(expected).abs() < 0.01);
+            assert_eq!(s.ticks, 1);
+            s.idle(12);
+            s.frame(vec![button(end, false)]);
+            s.assert_rest(expected, &[expected]);
+            assert_eq!(s.ticks, 1);
+        }
+        let mut s = Scene::new(10);
+        s.remeasure = remeasure;
+        s.wrap = true;
+        s.idle(1);
+        s.down(s.center);
+        let row = vec2(0., s.pitch);
+        // The effective index changes 10 -> 0 -> 1 -> 10 in one packet.
+        s.frame(vec![
+            Event::PointerMoved(s.center - row),
+            Event::PointerMoved(s.center - row * 2.),
+            Event::PointerMoved(s.center),
+        ]);
+        assert_eq!(s.ticks, 3);
+        s.idle(12);
+        s.frame(vec![button(s.center, false)]);
+        s.assert_rest(10, &[]);
+        assert_eq!(s.ticks, 3);
+    }
+}
+
+#[test]
+fn hover_motion_after_pointer_up_does_not_change_release_velocity() {
+    for (pixels, idle, target, ticks) in [(-16., 0, 7, 2), (-40., 12, 6, 1)] {
+        let mut s = Scene::new(5);
+        let end = s.drag(pixels);
+        s.idle(idle);
+        s.frame(vec![
+            button(end, false),
+            Event::PointerMoved(s.center + vec2(0., 88.)),
+        ]);
+        s.assert_rest(target, &[target]);
+        assert_eq!(s.ticks, ticks);
+    }
+}
+
+#[test]
 fn a_horizontal_swipe_cannot_become_a_vertical_fling() {
     let mut s = Scene::new(5);
     s.down(s.center);
@@ -287,21 +431,48 @@ fn a_horizontal_swipe_cannot_become_a_vertical_fling() {
 fn previewing_another_row_then_returning_does_not_fire_a_change() {
     let mut s = Scene::new(5);
     s.drag(-45.);
+    assert_eq!(s.ticks, 1);
     assert!((s.y(6) + 5.).abs() < 0.01);
     s.frame(vec![Event::PointerMoved(s.center)]);
+    assert_eq!(s.ticks, 2);
     s.idle(12);
     s.frame(vec![button(s.center, false)]);
     s.assert_rest(5, &[]);
+    assert_eq!(s.ticks, 2);
+}
+
+#[test]
+fn drag_feedback_follows_the_nearest_row_after_clamping_or_wrapping() {
+    for wrap in [false, true] {
+        let mut s = Scene::new(10);
+        s.wrap = wrap;
+        s.idle(1);
+        s.drag(-19.);
+        assert_eq!(s.ticks, 0);
+        let end = s.center - vec2(0., s.pitch * 0.5);
+        s.frame(vec![Event::PointerMoved(end)]);
+        let count = usize::from(wrap);
+        assert_eq!(s.ticks, count);
+        assert!(s.changes.is_empty());
+        s.idle(12);
+        s.frame(vec![button(end, false)]);
+        s.idle(100);
+        assert_eq!(s.value, if wrap { 0 } else { 10 });
+        assert_eq!(s.ticks, count);
+    }
 }
 
 #[test]
 fn a_free_fling_commits_once_after_snap_and_stays_settled() {
     let mut s = Scene::new(5);
     s.flick(-16.);
+    assert_eq!(s.ticks, 0);
     s.idle(8);
     assert!(s.changes.is_empty());
+    assert!(s.ticks > 0);
     assert!(s.y(6) < 0.);
     s.assert_rest(7, &[7]);
+    assert_eq!(s.ticks, 2);
 }
 
 #[test]
@@ -351,6 +522,7 @@ fn a_second_layout_pass_does_not_replay_a_drag_a_wheel_packet_or_a_click() {
     let mut s = Scene::new(5);
     s.remeasure = true;
     let pos = s.drag(-28.);
+    assert_eq!(s.ticks, 1);
     assert!((s.y(6) - 12.).abs() < 0.01);
     s.idle(12);
     s.frame(vec![button(pos, false)]);
@@ -364,6 +536,7 @@ fn a_second_layout_pass_does_not_replay_a_drag_a_wheel_packet_or_a_click() {
         button(pos, false),
     ]);
     s.assert_rest(6, &[6, 7, 6]);
+    assert_eq!(s.ticks, 1);
 }
 
 #[test]
@@ -386,16 +559,50 @@ fn trackpad_packets_share_one_half_row_tie_and_commit_only_the_next_increment() 
 }
 
 #[test]
+fn one_point_packets_keep_exact_half_row_ties_at_both_wrap_boundaries() {
+    for (start, pitch, sign, half_value, next) in [(0, 42., 1., 0, 10), (10, 38., -1., 0, 0)] {
+        for batched in [false, true] {
+            let mut s = Scene::new(start);
+            s.pitch = pitch;
+            s.wrap = true;
+            s.idle(1);
+            let half = pitch as usize / 2;
+            if batched {
+                s.wheel(sign, half);
+            } else {
+                for _ in 0..half {
+                    s.wheel(sign, 1);
+                }
+            }
+            assert_eq!(s.value, half_value);
+            s.wheel(sign, 1);
+            s.assert_rest(next, &[next]);
+            assert_eq!(s.ticks, 0);
+        }
+        let mut s = Scene::new(start);
+        s.pitch = pitch;
+        s.wrap = true;
+        s.idle(1);
+        s.down(s.center);
+        let mut pos = s.center;
+        for _ in 0..pitch as usize / 2 {
+            pos.y += sign;
+            s.frame(vec![Event::PointerMoved(pos)]);
+        }
+        assert_eq!(s.ticks, usize::from(half_value != start));
+        pos.y += sign;
+        s.frame(vec![Event::PointerMoved(pos)]);
+        s.idle(12);
+        s.frame(vec![button(pos, false)]);
+        s.assert_rest(next, &[next]);
+        assert_eq!(s.ticks, 1);
+    }
+}
+
+#[test]
 fn interrupted_drags_never_restart_on_stale_movement_or_release() {
     for interruption in ["touch", "focus", "refocus", "escape", "disabled", "stolen"] {
         let mut s = Scene::new(5);
-        let touch = |phase, pos| Event::Touch {
-            device_id: egui::TouchDeviceId(1),
-            id: egui::TouchId(2),
-            phase,
-            pos,
-            force: None,
-        };
         let pos = if interruption == "touch" {
             let start = s.center;
             let end = start - vec2(0., 48.);

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! AppContent.kt's nested bottom navigation visibility transitions.
 
-use super::{BACKDROP, ICONS, LABELS, Settings, destinations};
+use super::{ICONS, LABELS, Settings, destinations};
 use egui::{Align, Layout, Rect, Sense, Shape, Ui, UiBuilder, emath::GuiRounding, pos2, vec2};
 use miuix::{
     Badge, FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationBarDisplayMode,
@@ -177,7 +177,13 @@ impl State {
 }
 
 impl Bottom {
-    pub(super) fn show(self, ui: &mut Ui, page: &mut usize, s: &Settings) {
+    pub(super) fn show(
+        self,
+        ui: &mut Ui,
+        page: &mut usize,
+        s: &Settings,
+        glass_texture: egui::TextureId,
+    ) {
         if self.height <= 0. {
             return;
         }
@@ -244,7 +250,7 @@ impl Bottom {
                     bar = bar.badge(1, Badge::new("8")).badge(3, Badge::dot());
                 }
                 if s.blur {
-                    bar = bar.backdrop_texture(BACKDROP);
+                    bar = bar.backdrop_texture(glass_texture);
                 }
                 nav.add(bar);
             } else {

@@ -336,6 +336,8 @@ impl<'a> DropdownMenu<'a> {
             })
             .inner;
         let mut response = row.response;
+        // Preference already checked the pointer press before drawing feedback.
+        filter_confirmation(ui, &mut response);
         let id = Popup::default_response_id(&response);
         let ctx = ui.ctx();
         let options = Options {
@@ -455,18 +457,56 @@ pub(crate) fn block_popup_background(ui: &Ui, id: Id, bounds: Rect) {
     ui.interact(bounds, id.with("dismiss"), Sense::CLICK | Sense::DRAG);
 }
 
+fn filter_activation(ui: &Ui, hit: &mut Response) {
+    crate::controls::cancel_press(ui, hit);
+    filter_confirmation(ui, hit);
+}
+
+// egui derives a keyboard click each time a focused response is read. A menu
+// can move focus to a newly built panel before the input pass has finished.
+// Deliver the press once and let an actual tap win over a different focus.
+fn filter_confirmation(ui: &Ui, hit: &mut Response) {
+    use egui::response::Flags;
+    if hit.flags.contains(Flags::FAKE_PRIMARY_CLICKED) {
+        let elsewhere = ui
+            .ctx()
+            .interaction_snapshot(|s| s.clicked.is_some_and(|id| id != hit.id));
+        let pointer_wins = ui.input_mut(|input| {
+            // Match egui's key_pressed, including modified presses.
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Space | Key::Enter,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            elsewhere && input.pointer.primary_clicked()
+        });
+        if pointer_wins {
+            hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
+        }
+    }
+}
+
 fn popup_activation<'a>(
-    ctx: &egui::Context,
+    ui: &Ui,
     id: Id,
     mut rows: impl Iterator<Item = Row<'a>>,
 ) -> Option<Row<'a>> {
+    let ctx = ui.ctx();
     let target = ctx
         .interaction_snapshot(|i| i.clicked)
         .or_else(|| ctx.memory(|m| m.focused()))?;
-    if !ctx.read_response(target)?.clicked() {
+    let mut hit = ctx.read_response(target)?;
+    if !hit.clicked() {
         return None;
     }
-    rows.find(|row| row.item.enabled && id.with(row.index) == target)
+    let row = rows.find(|row| row.item.enabled && id.with(row.index) == target)?;
+    filter_activation(ui, &mut hit);
+    hit.clicked().then_some(row)
 }
 
 impl Widget for DropdownMenu<'_> {
@@ -653,7 +693,16 @@ pub(crate) fn scaffold_bounds(ui: &Ui) -> Option<Rect> {
 }
 
 // A popup or dialog creates a new root Ui. Preserve the trigger's text styles
-// and reading direction so intrinsic measurement and live rows agree.
+// for both intrinsic measurement and live rows, including nested menus.
+fn with_owner_text_styles<R>(owner: &Ui, panel: &mut Ui, render: impl FnOnce(&mut Ui) -> R) -> R {
+    let styles = crate::typography::TextStyles::of(owner);
+    if styles == crate::typography::TextStyles::of(panel) {
+        render(panel)
+    } else {
+        styles.scope(panel, render).inner
+    }
+}
+
 fn draw_options(
     owner: &Ui,
     panel: &mut Ui,
@@ -662,9 +711,8 @@ fn draw_options(
     dialog: bool,
     colors: Option<DropdownColors>,
 ) -> Option<(usize, usize)> {
-    let styles = crate::typography::TextStyles::of(owner);
     let rtl = menu_rtl(owner);
-    let render = |ui: &mut Ui| {
+    with_owner_text_styles(owner, panel, |ui| {
         if rtl == menu_rtl(ui) {
             draw_rows(ui, id, rows, dialog, colors)
         } else {
@@ -673,12 +721,7 @@ fn draw_options(
             ui.advance_cursor_after_rect(list.min_rect());
             hit
         }
-    };
-    if styles == crate::typography::TextStyles::of(panel) {
-        render(panel)
-    } else {
-        styles.scope(panel, render).inner
-    }
+    })
 }
 
 fn show_options(

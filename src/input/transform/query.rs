@@ -38,7 +38,7 @@ pub(crate) fn edit_query(
     font: FontId,
     configure: impl for<'a> FnOnce(TextEdit<'a>) -> TextEdit<'a>,
 ) -> (Response, bool, bool) {
-    let mut preview = preview_with_mode(ui, id, query, enabled, true);
+    let mut preview = preview_with_mode(ui, id, query, enabled, true, false);
     let pending = preview.is_some();
     let needs_filter = pending
         || ui.input(|i| {
@@ -60,6 +60,7 @@ pub(crate) fn edit_query(
             query,
             Rules {
                 read_only: false,
+                password: false,
                 pending,
                 margin,
                 single: true,

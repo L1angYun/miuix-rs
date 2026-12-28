@@ -210,6 +210,51 @@ fn label<'a>(output: &'a FullOutput, value: &str) -> (&'a egui::Galley, Rect) {
 }
 
 #[test]
+fn replaying_a_disabled_dropdown_preserves_its_value_layout_and_clip() {
+    use crate::list_popup::{RecordedRows, replay_rows};
+    use egui::emath::TSTransform;
+
+    const VALUE: &str = "One\nTwo";
+    for rtl in [false, true] {
+        let draw = |record: bool| {
+            let (output, labels) = crate::typography::MeshLabels::capture(|| {
+                frame(true, 1.25, 320., rtl, |ui| {
+                    let layer = ui.layer_id();
+                    let host = ui.clip_rect();
+                    let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
+                    ui.add_enabled(false, SpinnerPreference::new("Mode", &mut 0, &[VALUE]));
+                    if record {
+                        let rows = RecordedRows::capture(ui.ctx(), layer, start, host, None);
+                        replay_rows(ui.painter(), &rows.shapes, host, TSTransform::IDENTITY);
+                    }
+                })
+            });
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let galley = match &shape.shape {
+                        Shape::Text(text) => text.galley.as_ref(),
+                        Shape::Mesh(mesh) => labels.get(mesh)?,
+                        _ => return None,
+                    };
+                    (galley.text() == VALUE).then(|| {
+                        assert_eq!(galley.rows.len(), 2);
+                        assert_eq!(galley.job.halign, if rtl { Align::Min } else { Align::Max });
+                        (
+                            galley.job.sections[0].format.clone(),
+                            galley.size(),
+                            shape.clip_rect,
+                        )
+                    })
+                })
+                .expect("selected value")
+        };
+        assert_eq!(draw(true), draw(false));
+    }
+}
+
+#[test]
 fn multiline_values_use_scoped_body2_and_center_the_icon_in_both_directions() {
     const VALUE: &str = "One\nTwo\nThree\nFour";
     for platform in [false, true] {

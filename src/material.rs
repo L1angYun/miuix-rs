@@ -335,6 +335,27 @@ impl GlassSurface {
         surface.painted(painter, colors, rect, Kind::Popup, 0., &path)
     }
 
+    // The rail already resolved this outline for its edge, shadow and clip.
+    // Rebuild the fill with the live palette and screen-relative UVs.
+    pub(crate) fn popup_face_with_edge(
+        self,
+        painter: &Painter,
+        colors: Palette,
+        rect: Rect,
+        path: &[Pos2],
+        edge: std::sync::Arc<Mesh>,
+    ) -> Shape {
+        let mut face = self
+            .stroke(false)
+            .painted(painter, colors, rect, Kind::Popup, 0., path);
+        if let Shape::Vec(layers) = &mut face
+            && !edge.vertices.is_empty()
+        {
+            layers.push(Shape::Mesh(edge));
+        }
+        face
+    }
+
     fn painted(
         self,
         painter: &Painter,

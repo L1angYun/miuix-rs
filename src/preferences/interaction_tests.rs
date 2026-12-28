@@ -570,6 +570,73 @@ fn narrow_slider_insets_allow_the_configured_track_and_preserve_asymmetry() {
 }
 
 #[test]
+fn slider_preferences_forward_track_haptics_and_keep_headers_silent() {
+    use crate::HapticFeedbackType::{GestureThresholdActivate, TextHandleMove};
+    for range in [false, true] {
+        for effect in [
+            None,
+            Some(SliderHapticEffect::None),
+            Some(SliderHapticEffect::Step),
+        ] {
+            let ctx = Context::default();
+            let mut value = 0.25;
+            let mut values = [0.25, 0.75];
+            let mut draw = |events| {
+                let (row, _) = frame(&ctx, events, |ui| {
+                    if range {
+                        let mut row = RangeSliderPreference::new("Bounds", &mut values, 0.0..=1.)
+                            .clickable()
+                            .key_points(&[0.5]);
+                        if let Some(mode) = effect {
+                            row = row.haptic_effect(mode);
+                        }
+                        row.show_with_finished(ui)
+                    } else {
+                        let mut row = SliderPreference::new("Level", &mut value, 0.0..=1.)
+                            .clickable()
+                            .key_points(&[0.5]);
+                        if let Some(mode) = effect {
+                            row = row.haptic_effect(mode);
+                        }
+                        row.show_with_finished(ui)
+                    }
+                });
+                let events = crate::take_haptic_events(&ctx);
+                assert!(events.iter().all(|e| e.source == row.inner.response.id));
+                (row, events.into_iter().map(|e| e.kind).collect::<Vec<_>>())
+            };
+            let (initial, idle) = draw(vec![]);
+            assert!(idle.is_empty());
+            let title = initial.response.rect.center();
+            assert!(draw(pointer(title, true)).1.is_empty());
+            let (header, events) = draw(pointer(title, false));
+            assert!(header.response.clicked() && events.is_empty());
+            let track = initial.inner.response.rect;
+            let at = |t: f32| {
+                let x = track.height() * 0.5 + t * (track.width() - track.height());
+                track.left_center() + vec2(x, 0.)
+            };
+            assert!(draw(pointer(at(0.25), true)).1.is_empty());
+            assert!(draw(vec![Event::PointerMoved(at(0.4))]).1.is_empty());
+            let (_, mark) = draw(vec![Event::PointerMoved(at(0.5))]);
+            if effect == Some(SliderHapticEffect::Step) {
+                assert_eq!(mark, [TextHandleMove]);
+            } else {
+                assert!(mark.is_empty());
+            }
+            let (_, edge) = draw(vec![Event::PointerMoved(at(0.))]);
+            if effect == Some(SliderHapticEffect::None) {
+                assert!(edge.is_empty());
+            } else {
+                assert_eq!(edge, [GestureThresholdActivate]);
+            }
+            let (release, events) = draw(pointer(at(0.), false));
+            assert!(release.inner.finished && events.is_empty());
+        }
+    }
+}
+
+#[test]
 fn slider_and_range_report_completion_on_unchanged_taps_but_not_header_clicks() {
     for range in [false, true] {
         let ctx = Context::default();

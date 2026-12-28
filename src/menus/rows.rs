@@ -417,19 +417,6 @@ fn show_row(
         ui.new_child(UiBuilder::new().max_rect(rect).disabled())
             .interact(rect, id, Sense::click())
     };
-    response.widget_info(|| {
-        let role = if mode.chevron(item) {
-            WidgetType::Button
-        } else {
-            WidgetType::RadioButton
-        };
-        let mut info =
-            WidgetInfo::selected(role, response.enabled(), header || item.selected, item.text);
-        if let Some(summary) = item.summary {
-            info.label = Some(format!("{}, {summary}", item.text));
-        }
-        info
-    });
     if response.gained_focus() {
         response.scroll_to_me(None);
     }
@@ -459,6 +446,20 @@ fn show_row(
                 .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         }
     }
+    super::filter_activation(ui, &mut response);
+    response.widget_info(|| {
+        let role = if mode.chevron(item) {
+            WidgetType::Button
+        } else {
+            WidgetType::RadioButton
+        };
+        let mut info =
+            WidgetInfo::selected(role, response.enabled(), header || item.selected, item.text);
+        if let Some(summary) = item.summary {
+            info.label = Some(format!("{}, {summary}", item.text));
+        }
+        info
+    });
     if ui.is_rect_visible(rect) {
         let ink = Ink::new(colors, item, mode, item.enabled || header);
         if ink.background != Color32::TRANSPARENT {
@@ -546,7 +547,11 @@ fn draw_list(
                     },
                 )
             });
-            navigate(ui, id, rows, i);
+            // Moving focus requests a second pass. Do not discard an action
+            // that already belongs to this pass.
+            if activated.is_none() {
+                navigate(ui, id, rows, i);
+            }
         }
     }
     activated

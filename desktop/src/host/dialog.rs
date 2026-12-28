@@ -18,7 +18,7 @@ pub(super) struct Dialog {
 }
 
 impl Dialog {
-    pub fn new(owner: &Window, slot: usize) -> Result<Self> {
+    pub fn new(owner: &Window, slot: usize, smoke: bool) -> Result<Self> {
         let size = owner.inner_size()?.to_logical::<f64>(owner.scale_factor()?);
         let window = WindowBuilder::new(owner, LABELS[slot])
             .parent(owner)?
@@ -29,8 +29,13 @@ impl Dialog {
             .skip_taskbar(true)
             .focused(false)
             .visible(false)
-            .inner_size(size.width.max(1.), size.height.max(1.))
-            .build()?;
+            .inner_size(size.width.max(1.), size.height.max(1.));
+        let window = if smoke {
+            window.focusable(false)
+        } else {
+            window
+        }
+        .build()?;
         Ok(Self {
             window,
             active: false,

@@ -156,8 +156,12 @@ fn group<R>(
             if layout.has_visual_overflow() {
                 ui.interact(rect, id, Sense::hover()).on_hover_text(value);
             }
-            ui.painter_at(rect)
-                .galley(rect.min + layout.offset, layout.galley, tint);
+            crate::typography::paint_galley(
+                &ui.painter_at(rect),
+                rect.min + layout.offset,
+                layout.galley,
+                tint,
+            );
         }
     }
     (anchor, result)

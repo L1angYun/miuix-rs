@@ -520,7 +520,7 @@ impl Widget for GlassTextField<'_> {
             TextEdit::store_state(ui.ctx(), id, state.clone());
         }
         let can_edit = enabled && !self.read_only;
-        let mut preview = transform::preview(ui, id, self.text, can_edit);
+        let mut preview = transform::preview(ui, id, self.text, can_edit, self.password);
         let visible = preview
             .as_ref()
             .map_or(self.text.as_str(), |p| p.text.as_str());
@@ -611,12 +611,7 @@ impl Widget for GlassTextField<'_> {
         }
         let has_label = !self.placeholder && !self.label.is_empty();
         let floating = has_label && !visible.is_empty();
-        let atlas_hint = paint
-            && single
-            && self.placeholder
-            && !self.label.is_empty()
-            && visible.is_empty()
-            && uses_platform_metrics(ui);
+        let empty = visible.is_empty();
         let offset = vertical / 2;
         let mut edit_rect = rect.shrink2(vec2(0., (outer - height - vertical_pad) / 2.));
         edit_rect.min.x += left.x;
@@ -678,6 +673,7 @@ impl Widget for GlassTextField<'_> {
                 self.text,
                 transform::Rules {
                     read_only: self.read_only,
+                    password: self.password,
                     pending: preview.is_some(),
                     margin,
                     single,
@@ -725,7 +721,15 @@ impl Widget for GlassTextField<'_> {
         let mut decoration = 0..0;
         if self.placeholder {
             let style = TextStyle::new(FONT).medium();
-            if atlas_hint {
+            // When this batch deletes the last character, use the same
+            // baseline and clip as the following idle frame. Otherwise egui
+            // briefly top-aligns its own hint inside the value's line box.
+            if paint
+                && single
+                && !self.label.is_empty()
+                && (empty || batch.as_ref().is_some_and(|batch| batch.clears_text))
+                && uses_platform_metrics(ui)
+            {
                 // Paint only the decoration. TextEdit still owns selection,
                 // composition, the caret and the accessible hint string.
                 let bounds = edit_rect - margin;

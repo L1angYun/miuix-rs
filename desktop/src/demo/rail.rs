@@ -37,11 +37,14 @@ fn id() -> Id {
 impl Demo {
     pub(super) fn rail_layout(&mut self, ctx: &Context) -> Layout {
         let screen = ctx.available_rect();
+        // AdaptiveUtils.kt compares the rounded Float ratio. Multiplying
+        // first can make a 660 × 792 dp window switch one pixel too soon.
         let wide = screen.width() >= 840.
-            || (screen.width() >= 600. && screen.height() < 1.2 * screen.width());
+            || (screen.width() >= 600. && screen.height() / screen.width() < 1.2);
         let default = screen.width() >= 1200.;
         if self.expand_by_default != Some(default) {
             self.expanded = default;
+            self.original_rail_expanded = None;
             self.expand_by_default = Some(default);
         }
         let s = &mut self.settings;
@@ -63,17 +66,21 @@ impl Demo {
         } else {
             0.
         };
+        // AppContent remembers the glass state outside the layout branch.
+        // PersistentNavigationRail owns a separate state only while visible.
         if wide && s.nav && !glass {
-            let expanded = self.expanded;
-            let bar =
-                NavigationRail::new(&mut self.page, &LABELS).expanded_state(&mut self.expanded);
+            let expanded = self.original_rail_expanded.get_or_insert(default);
+            let before = *expanded;
+            let bar = NavigationRail::new(&mut self.page, &LABELS).expanded_state(expanded);
             let response = destinations(bar, s.badges).show_side_panel(ctx, "sidebar");
-            if response.changed() || (response.clicked() && expanded == self.expanded) {
+            if response.changed() || (response.clicked() && before == *expanded) {
                 self.routes.return_to_main();
                 s.sub = 0;
                 self.pager.request_page(self.page);
                 ctx.request_repaint();
             }
+        } else {
+            self.original_rail_expanded = None;
         }
         Layout {
             screen,
@@ -268,6 +275,65 @@ mod tests {
         assert_eq!(demo.settings.sub, 0);
         assert_eq!(demo.page, 4);
         assert!(demo.routes.home_active());
+    }
+
+    #[test]
+    fn split_pane_uses_the_window_ratio_at_the_physical_pixel_boundary() {
+        let ctx = Context::default();
+        let mut demo = Demo::new(0, false, false);
+        let mut input = crate::events::Input::default();
+        for (size, wide) in [
+            ([1049, 1199], false),
+            ([1050, 1199], true),
+            ([1155, 1385], true),
+            ([1155, 1386], false),
+            ([1155, 1387], false),
+            ([1469, 1880], false),
+            ([1470, 1880], true),
+        ] {
+            let raw = input.take(size, 1.75, ctx.input(|i| i.time) + 1. / 60.);
+            let _ = ctx.run(raw, |ctx| {
+                let layout = demo.rail_layout(ctx);
+                assert_eq!(layout.wide, wide, "{size:?}");
+                assert_eq!(layout.glass, wide, "{size:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn original_rail_initializes_from_width_without_overwriting_the_glass_toggle() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut demo = Demo::new(0, false, false);
+        let size = vec2(900., 720.);
+        frame(&ctx, &mut demo, size, vec![]);
+        let toggle = ctx.read_response(id().with("toggle")).unwrap();
+        click_at_size(&ctx, &mut demo, size, toggle.rect.center());
+        assert!(demo.expanded);
+
+        demo.rail_style("original").unwrap();
+        frame(&ctx, &mut demo, size, vec![]);
+        assert_eq!(demo.original_rail_expanded, Some(false));
+        demo.rail_style("glass").unwrap();
+        frame(&ctx, &mut demo, size, vec![]);
+        assert_eq!(demo.original_rail_expanded, None);
+        assert_eq!(
+            demo.routes.start_inset,
+            GlassNavigationRail::expanded_inset()
+        );
+
+        demo.rail_style("original").unwrap();
+        frame(&ctx, &mut demo, size, vec![]);
+        click_at_size(&ctx, &mut demo, size, pos2(40., 28.));
+        assert_eq!(demo.original_rail_expanded, Some(true));
+        frame(&ctx, &mut demo, vec2(480., 720.), vec![]);
+        assert_eq!(demo.original_rail_expanded, None);
+        frame(&ctx, &mut demo, size, vec![]);
+        assert_eq!(demo.original_rail_expanded, Some(false));
+        frame(&ctx, &mut demo, vec2(1200., 720.), vec![]);
+        assert_eq!(demo.original_rail_expanded, Some(true));
+        frame(&ctx, &mut demo, vec2(1199., 720.), vec![]);
+        assert_eq!(demo.original_rail_expanded, Some(false));
     }
 
     #[test]

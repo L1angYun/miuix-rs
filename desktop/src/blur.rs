@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Inline glass shares one half-resolution backdrop. Overlays and ordinary blurs capture the
-//! draw list up to its own marker, sharing full-resolution horizontal scratch
-//! space and retaining only a cropped output for the final egui pass.
+//! Inline glass shares one half-resolution backdrop. Ordinary navigation
+//! captures its own draw-list prefix and reduces a padded crop before blur.
+//! Overlays and isolated transitions still share full-resolution scratch.
 
 use crate::effects::{Config, Preview};
 use egui::{ClippedPrimitive, Rect, TextureId, epaint::Primitive};
@@ -26,6 +26,8 @@ const FOREGROUND: TextureId = TextureId::User(u64::MAX - 4);
 pub(super) const OVERLAY: TextureId = TextureId::User(u64::MAX - 5);
 pub(super) const BAR: TextureId = TextureId::User(u64::MAX - 6);
 pub(super) const NAV: TextureId = TextureId::User(u64::MAX - 7);
+// Skiko clips each floating glass bar's reduced input independently.
+pub(super) const GLASS_NAV: TextureId = TextureId::User(u64::MAX - 9);
 
 /// Draw-list boundaries, consumed before issuing any egui render commands.
 #[derive(Clone)]
@@ -114,26 +116,43 @@ impl GlassMaterial {
 // Seven vec4f uniforms, in the order declared by BlurParams in blur.wgsl.
 type Params = [f32; 28];
 
-/// BlurEffect.computeProgressiveGradient in physical framebuffer coordinates.
-/// Keep the full, transformed band even when the output is clipped or rounded
-/// to whole texels. For feathered contours the edge lies between each pair of
-/// vertices emitted by epaint's fill_with_uv, not at the transparent fringe.
-fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4] {
+// The actual contour lies halfway between each pair of vertices emitted
+// by epaint's fill_with_uv. Including the AA fringe shifts the recording grid.
+fn layout_bounds(mesh: &egui::Mesh, point: impl Fn(&egui::epaint::Vertex) -> egui::Pos2) -> Rect {
     let (pairs, tail) = mesh.vertices.as_chunks::<2>();
-    let bounds = if tail.is_empty()
+    let mut bounds = Rect::NOTHING;
+    if tail.is_empty()
         && pairs.len() >= 3
         && pairs
             .iter()
             .all(|[a, b]| a.color.a() > 0 && b.color.a() == 0)
     {
-        let mut bounds = Rect::NOTHING;
         for [a, b] in pairs {
-            bounds.extend_with(a.pos.lerp(b.pos, 0.5));
+            bounds.extend_with(point(a).lerp(point(b), 0.5));
         }
-        bounds
     } else {
-        mesh.calc_bounds()
-    };
+        for vertex in &mesh.vertices {
+            bounds.extend_with(point(vertex));
+        }
+    }
+    bounds
+}
+
+/// Keep the sampling grid anchored to the bar through reveal clips. The
+/// route host already transforms its screen-space UVs along with the page.
+fn navigation_region(mesh: &egui::Mesh, size: [u32; 2]) -> Rect {
+    let pixels = egui::vec2(size[0] as f32, size[1] as f32);
+    let bounds = layout_bounds(mesh, |v| v.uv);
+    let min = (bounds.min.to_vec2() * pixels).round();
+    let max = (bounds.max.to_vec2() * pixels).round();
+    Rect::from_min_max((min / pixels).to_pos2(), (max / pixels).to_pos2())
+}
+
+/// BlurEffect.computeProgressiveGradient in physical framebuffer coordinates.
+/// Keep the full, transformed band even when the output is clipped or rounded
+/// to whole texels.
+fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4] {
+    let bounds = layout_bounds(mesh, |v| v.pos);
     let horizontal = config.direction >= 2;
     let axis = usize::from(!horizontal);
     let reverse = matches!(config.direction, 1 | 3);
@@ -152,7 +171,7 @@ fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4]
 }
 
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
-    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV))
+    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV | GLASS_NAV))
         || boundary(job).is_some()
 }
 
@@ -167,8 +186,10 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
             continue;
         };
         let count = mesh.vertices.len() / 4;
-        if !matches!(mesh.texture_id, PROGRESSIVE | FOREGROUND | BAR)
-            || count < 2
+        if !matches!(
+            mesh.texture_id,
+            PROGRESSIVE | FOREGROUND | BAR | NAV | GLASS_NAV
+        ) || count < 2
             || count * 4 != mesh.vertices.len()
             || count * 6 != mesh.indices.len()
         {
@@ -233,6 +254,7 @@ struct Layer {
 
 enum LayerFilters {
     Screen(Box<[FilterPass; 2]>),
+    // Fixed-radius textureBlur uses the same levels with or without DstIn.
     Foreground(Foreground),
     Progressive(Box<Progressive>),
 }
@@ -625,9 +647,15 @@ impl Blur {
             // A moving page has its own inline backdrop. The global shared
             // capture may belong to a different page or an earlier group.
             let inline = mesh.texture_id == BACKDROP && !navigation.is_empty();
-            let material = if inline { t.material } else { overlay };
+            let glass_nav = mesh.texture_id == GLASS_NAV;
+            let material = if inline || glass_nav {
+                t.material
+            } else {
+                overlay
+            };
             let (overlay_dark, overlay_preset) = material.uniforms();
             let mode = match mesh.texture_id {
+                GLASS_NAV => 5.0 + f32::from(overlay_dark),
                 BACKDROP if inline => 5.0 + f32::from(overlay_dark),
                 BACKDROP => {
                     if !glass {
@@ -677,6 +705,7 @@ impl Blur {
             let mask_start = demo
                 .filter(|_| mesh.texture_id == FOREGROUND)
                 .map(|(start, _, _)| start);
+            let nav = glass_nav || (mesh.texture_id == NAV && demo.is_none());
             let config = if let Some((_, effect, _)) = demo {
                 effect.config
             } else if progressive {
@@ -685,7 +714,7 @@ impl Blur {
                     radius: miuix::GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS,
                     ..Default::default()
                 }
-            } else if mesh.texture_id == NAV {
+            } else if nav {
                 Config {
                     radius: 25.,
                     ..Default::default()
@@ -697,7 +726,7 @@ impl Blur {
             };
             let mut sigma = if let Some((_, radius)) = isolated {
                 radius * RADIUS_TO_SIGMA
-            } else if popup || inline {
+            } else if popup || inline || glass_nav {
                 material.sigma()
             } else {
                 config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
@@ -715,7 +744,9 @@ impl Blur {
             };
             let padding = reach.ceil() as u32 + 1;
             let mut region = Rect::NOTHING;
-            if isolated.is_some() || mask_start.is_some() || progressive {
+            if nav {
+                region = navigation_region(mesh, t.size);
+            } else if isolated.is_some() || mask_start.is_some() || progressive {
                 // A fractional crop would resample sharp text edges and the
                 // clear end of a progressive band twice.
                 let pixels = egui::vec2(t.size[0] as f32, t.size[1] as f32);
@@ -742,7 +773,8 @@ impl Blur {
                 ((size[i] * t.size[i] as f32).round() as u32).clamp(1, t.size[i])
             });
             let tiered = progressive && progressive::exponent(sigma) != 0;
-            needs_scratch |= mask_start.is_none() && !tiered;
+            let fixed = nav || mask_start.is_some();
+            needs_scratch |= !fixed && !tiered;
             if t.layers
                 .get(count)
                 .is_some_and(|l| l.mask.is_some() != mask_start.is_some())
@@ -752,7 +784,7 @@ impl Blur {
                 }
             }
             let mut filters = || {
-                if mask_start.is_some() {
+                if fixed {
                     LayerFilters::Foreground(Foreground::new(device))
                 } else if tiered {
                     LayerFilters::Progressive(Box::default())
@@ -783,9 +815,11 @@ impl Blur {
                     id,
                     passes: filters(),
                 });
-            } else if matches!(t.layers[count].passes, LayerFilters::Progressive(_)) != tiered {
-                // Crossing the first level threshold changes the inputs, not
-                // the output texture sampled by the already registered mesh.
+            } else if matches!(t.layers[count].passes, LayerFilters::Progressive(_)) != tiered
+                || matches!(t.layers[count].passes, LayerFilters::Foreground(_)) != fixed
+            {
+                // A slot may switch between an ordinary bar, a transition
+                // and a progressive band while retaining its output texture.
                 t.layers[count].passes = filters();
             }
             let layer = &mut t.layers[count];
@@ -823,7 +857,7 @@ impl Blur {
             ]);
             if let Some(ramp) = ramp {
                 params[8..12].copy_from_slice(&ramp);
-            } else if popup || inline {
+            } else if popup || inline || glass_nav {
                 params[8] = overlay_preset;
             }
             params[12..16].copy_from_slice(&[
@@ -860,7 +894,7 @@ impl Blur {
                 if !self.full_region && (mask_start.is_none() || ink.is_some()) {
                     recorded = Some(Rect::from_min_max(lo.to_pos2(), hi.to_pos2()));
                 }
-            } else if popup || inline {
+            } else if popup || inline || glass_nav {
                 params[24..].copy_from_slice(&material.tint(dialog));
             }
             match &mut layer.passes {

@@ -87,6 +87,41 @@ fn desktop_and_mobile_measure_the_same_spacer_as_their_rendered_labels() {
 }
 
 #[test]
+fn narrow_about_links_wrap_the_full_value_in_the_scoped_body_size() {
+    for desktop in [false, true] {
+        let ctx = context(desktop);
+        let mut raw = input();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(176., 340.)));
+        let mut row = Rect::NOTHING;
+        let out = ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut styles = typography::TextStyles::of(ui);
+                styles.body2 = TextStyle::new(21.);
+                styles.scope(ui, |ui| {
+                    let response = link(ui, "License", "GPL-3.0-only");
+                    assert!(response.sense.senses_click());
+                    row = response.rect;
+                });
+            });
+        });
+        let (text, clip) = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == "GPL-3.0-only" => {
+                    Some((&t.galley, shape.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(text.job.sections[0].format.font_id.size, 21.);
+        assert!(text.rows.len() > 1 && !text.elided);
+        assert!(row.expand(0.02).contains_rect(clip));
+        assert!((text.size().y - clip.height()).abs() < 1.);
+    }
+}
+
+#[test]
 fn glass_band_tracks_initial_scroll_but_classic_blur_waits_for_the_last_pixel() {
     fn uses(shape: &Shape, texture: egui::TextureId) -> bool {
         match shape {

@@ -52,7 +52,7 @@ impl Scene {
                 bar = self
                     .nav
                     .measure(ui, &self.s, self.page, self.wide, self.safe);
-                bar.show(ui, &mut self.page, &self.s);
+                bar.show(ui, &mut self.page, &self.s, crate::gpu::NAV_GLASS);
             });
         });
         bar

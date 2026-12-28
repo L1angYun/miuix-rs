@@ -86,6 +86,7 @@ impl Pages {
     pub fn retain_pager_resources(&mut self, position: f32, colors: miuix::Colors) {
         if (position - 1.).abs() >= 2. {
             self.icon_labels.clear();
+            self.dispose_icon_search();
         }
         if (position - 2.).abs() < 2. {
             self.retained_colors.get_or_insert(colors);
@@ -139,7 +140,7 @@ impl Pages {
 
     fn icons(&mut self, ui: &mut Ui, copied: &mut Option<String>) {
         let p = Palette::of(ui);
-        let styles = miuix::typography::TextStyles::default();
+        let styles = miuix::typography::TextStyles::of(ui);
         let density = ui.pixels_per_point();
         let native = miuix::typography::uses_platform_metrics(ui);
         let snap = |dp: f32| (dp * density).round() / density;
@@ -482,7 +483,7 @@ impl IconPreview {
             let p = Palette::of(ui);
             let tint = self.icon.default_color().unwrap_or(p.on_background);
             let muted = miuix::Colors::of(ui).on_surface_variant_actions;
-            let footnote = miuix::typography::TextStyles::default().footnote2;
+            let footnote = miuix::typography::TextStyles::of(ui).footnote2;
             let width = ui.available_width();
             ui.add_space(8.0);
             let (_, preview) = ui.allocate_space(vec2(width, 56.0));
@@ -866,7 +867,7 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
                     width,
                     line_px * text.rows.len() as f32,
                 );
-                pos.x -= text.rect.center().x;
+                // text_origin already centers the measured paragraph in physical pixels.
             }
             let pos = pos + style.galley_offset(ui, &text);
             paint_galley(&ui.painter_at(label_rect), pos, text, fg);

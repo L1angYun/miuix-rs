@@ -141,6 +141,30 @@ fn back_is_consumed_once_and_returns_focus_to_the_trigger() {
 }
 
 #[test]
+fn keyboard_reopen_does_not_choose_the_focused_option() {
+    for spinner in [false, true] {
+        let mut scene = Scene::new(spinner);
+        scene.open();
+        let key = |key| {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .into()
+        };
+        let closed = scene.frame(key(Key::Escape)).0;
+        assert!(!closed.expanded && closed.response.has_focus());
+        let opened = scene.frame(key(Key::Enter)).0;
+        assert!(opened.expanded);
+        assert_eq!(opened.activated, None);
+    }
+}
+
+#[test]
 fn a_scoped_text_scale_is_preserved_when_the_panel_uses_another_ui() {
     use crate::typography::{TextStyle, TextStyles};
     let ctx = Context::default();

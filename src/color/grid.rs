@@ -235,7 +235,7 @@ impl Grid {
         if state.last != old && with_alpha(colors[state.selected], old.a()) != old {
             state.selected = self.nearest(old, colors);
         }
-        let rtl = ui.layout().prefer_right_to_left();
+        let rtl = crate::controls::reading_rtl(ui);
         let mirror = |column: usize| if rtl { cols - 1 - column } else { column };
         let grid = ui
             .interact(area, id.with("grid"), Sense::click_and_drag())
@@ -337,8 +337,14 @@ impl Grid {
         }
         response |= grid;
         if alpha {
-            response |=
-                sliders::alpha_slider(ui, id.with("alpha"), sliders::bottom(rect), base, color);
+            response |= sliders::alpha_slider(
+                ui,
+                id.with("alpha"),
+                sliders::bottom(rect),
+                base,
+                color,
+                crate::controls::SliderHapticEffect::default(),
+            );
         }
         if preview {
             sliders::preview(ui, rect, *color);

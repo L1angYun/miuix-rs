@@ -6,8 +6,9 @@ use std::ops::RangeInclusive;
 
 use crate::{
     controls::{
-        SliderPointer, SliderPoints, SliderResponse, SliderScale as Scale, paint_slider_track,
-        reading_rtl, slider_fraction, slider_hover, slider_pointer, thumb_scale,
+        SliderFeedback, SliderHapticEffect, SliderPointer, SliderPoints, SliderResponse,
+        SliderScale as Scale, paint_slider_track, reading_rtl, slider_fraction, slider_hover,
+        slider_pointer, thumb_scale,
     },
     egui::{
         EventFilter, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo,
@@ -54,6 +55,7 @@ pub struct RangeSlider<'a> {
     thickness: f32,
     show_key_points: bool,
     points: SliderPoints<'a>,
+    haptic_effect: SliderHapticEffect,
 }
 
 impl<'a> RangeSlider<'a> {
@@ -80,6 +82,7 @@ impl<'a> RangeSlider<'a> {
             thickness: HEIGHT,
             show_key_points: false,
             points: SliderPoints::default(),
+            haptic_effect: SliderHapticEffect::default(),
         }
     }
 
@@ -125,6 +128,12 @@ impl<'a> RangeSlider<'a> {
     /// Shows custom marks or discrete step indicators.
     pub fn show_key_points(mut self, show: bool) -> Self {
         self.show_key_points = show;
+        self
+    }
+
+    /// Set pointer feedback. Defaults to [`SliderHapticEffect::Edge`].
+    pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
+        self.haptic_effect = effect;
         self
     }
 }
@@ -317,29 +326,33 @@ impl RangeSlider<'_> {
         let mut pressing = None;
         let gesture = thumbs
             .iter()
-            .map(|r| slider_pointer(ui, r, false, || self.points.gesture_key(scale, rtl)))
+            .map(|r| {
+                slider_pointer(ui, r, false, || {
+                    self.points.gesture_key(scale, rtl).with(self.haptic_effect)
+                })
+            })
             .find(|g| g.pending.is_some() || g.edit.is_some() || g.cancelled)
             .unwrap_or_default();
         let pointer = gesture.edit.as_ref();
         if enabled {
             let grabbed = gesture.grabbed(ui, layout.id, initial);
-            let grab_centers = if gesture.pending.is_some() || pointer.is_some_and(|p| p.started) {
-                grabbed.map(locate)
-            } else {
-                centers
-            };
             if let Some(origin) = gesture.pending {
                 let x = mirror(origin.x);
                 let last = ui
                     .data(|d| d.get_temp::<usize>(layout.id.with("last-thumb")))
                     .unwrap_or_default();
-                let grab = Grab::new(grab_centers, x, x, last, radius * 1.22);
+                let grab = Grab::new(grabbed.map(locate), x, x, last, radius * 1.22);
                 pressing = grab.offset.map(|_| grab.thumb);
             }
-            if let Some(pointer) = pointer
-                && let Some((i, x)) =
+            for pointer in gesture.samples() {
+                // A previous sample may have collapsed the interval. Evaluate
+                // handoff against the new centers, even within one frame.
+                let grab_centers = if pointer.started { grabbed } else { values }.map(locate);
+                let Some((i, x)) =
                     pointer_edit(ui, layout.id, &thumbs, grab_centers, mirror, pointer)
-            {
+                else {
+                    continue;
+                };
                 active = (!pointer.released).then_some(i);
                 if travel > 0.0 && pointer.moved {
                     let mut target = match x {
@@ -350,12 +363,27 @@ impl RangeSlider<'_> {
                     if scale.steps == 0 {
                         target = self.points.snap(target, scale.min, scale.max);
                     }
+                    let previous = values;
                     move_thumb(&mut values, i, target);
-                    if !gesture.dispatch(ui, layout.id, initial, values) {
-                        values = initial;
+                    SliderFeedback {
+                        effect: self.haptic_effect,
+                        scale,
+                        marks: self.points.values,
+                    }
+                    .sample(
+                        ui,
+                        layout.id,
+                        Some(i),
+                        pointer,
+                        previous[i],
+                        values[i],
+                    );
+                    if !pointer.dispatch(ui, layout.id, previous, values) {
+                        values = previous;
                     }
                 }
-            } else {
+            }
+            if pointer.is_none() {
                 for (i, response) in thumbs.iter().enumerate() {
                     if let Some(value) = keyboard_edit(ui, response, scale, values[i], rtl) {
                         move_thumb(&mut values, i, value);

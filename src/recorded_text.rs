@@ -67,11 +67,45 @@ fn refresh_shape(fonts: &Fonts, shape: &mut Shape) {
             if !copy_texels(Arc::make_mut(&mut text.galley), &fresh) {
                 // A changed face can also change which characters are
                 // visible (e.g. an ellipsis). Never mix different glyphs.
+                let scale = recorded_scale(&text.galley);
                 text.galley = fresh;
+                if scale != 1. {
+                    // Only the new galley needs the recorded scale. The
+                    // shape origin and underline are already transformed.
+                    let (pos, underline) = (text.pos, text.underline);
+                    text.transform(egui::emath::TSTransform::from_scaling(scale));
+                    text.pos = pos;
+                    text.underline = underline;
+                }
             }
         }
         _ => {}
     }
+}
+
+// TextShape::transform scales the mesh but leaves glyph metrics and the
+// layout job untouched. A quad's height gives the original scale even if
+// the new typeface has different line heights, widths or line breaks.
+fn recorded_scale(galley: &Galley) -> f32 {
+    galley
+        .rows
+        .iter()
+        .find_map(|row| {
+            let glyph = row.glyphs.iter().find(|g| !g.uv_rect.is_nothing())?;
+            let vertices = row
+                .visuals
+                .mesh
+                .vertices
+                .get(row.visuals.glyph_vertex_range.clone())?
+                .first_chunk::<4>()?;
+            let height = vertices[2].pos.y - vertices[0].pos.y;
+            if glyph.uv_rect.size.y > 0. {
+                Some(height / glyph.uv_rect.size.y)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1.)
 }
 
 /// Keep the old line breaks, pre-transformed vertex positions and colors.
@@ -128,6 +162,52 @@ mod tests {
             panic!()
         };
         text
+    }
+
+    #[test]
+    fn elided_text_keeps_its_scale_when_a_named_family_is_removed() {
+        use egui::{FontDefinitions, text::LayoutJob};
+
+        let ctx = Context::default();
+        let mut fonts = FontDefinitions::default();
+        let family = FontFamily::Name("temporary mono".into());
+        let mono = fonts.families[&FontFamily::Monospace].clone();
+        fonts.families.insert(family.clone(), mono);
+        ctx.set_fonts(fonts);
+        let mut recording = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            let mut job = LayoutJob::simple(
+                "i".repeat(64),
+                FontId::new(17., family.clone()),
+                Color32::BLUE,
+                80.,
+            );
+            job.wrap.max_rows = 1;
+            let galley = ctx.fonts(|fonts| fonts.layout_job(job));
+            assert!(galley.elided);
+            let count = galley.rows[0].glyphs.len();
+            let mut label = TextShape::new(pos2(30., 20.), galley, Color32::BLUE);
+            label.underline = egui::Stroke::new(2_f32, Color32::BLUE);
+            label.transform(TSTransform::from_scaling(0.8));
+            let shapes: Arc<[ClippedShape]> = vec![ClippedShape {
+                clip_rect: Rect::EVERYTHING,
+                shape: Shape::Vec(vec![Shape::Text(label)]),
+            }]
+            .into();
+            recording = Some((RecordedText::capture(ctx), shapes, count));
+        });
+        let (mut record, mut shapes, count) = recording.unwrap();
+        let before = shapes.clone();
+        ctx.set_fonts(FontDefinitions::default());
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            record.refresh(ctx, &mut shapes);
+            let label = text(&shapes);
+            let fresh = ctx.fonts(|fonts| fonts.layout_job((*label.galley.job).clone()));
+            assert_ne!(label.galley.rows[0].glyphs.len(), count);
+            assert_eq!(label.pos, text(&before).pos);
+            assert_eq!(label.underline, text(&before).underline);
+            assert!((label.galley.size() - fresh.size() * 0.8).length() < 0.001);
+        });
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod blur;
 
 pub const OVERLAY_GLASS: egui::TextureId = blur::OVERLAY;
 pub const NAV_BLUR: egui::TextureId = blur::NAV;
+pub const NAV_GLASS: egui::TextureId = blur::GLASS_NAV;
 
 fn marker(rect: egui::Rect, boundary: blur::Boundary) -> egui::Shape {
     egui::Shape::Callback(egui::epaint::PaintCallback {

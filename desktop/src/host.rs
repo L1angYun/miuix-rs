@@ -4,11 +4,13 @@
 mod dialog;
 #[cfg(windows)]
 mod ime;
+#[cfg(test)]
+mod isolated_input;
 mod smoke;
 #[cfg(test)]
 mod tests;
 
-use crate::{Gallery, Gpu, Input, Result};
+use crate::{Gallery, Gpu, Input, Result, caption};
 use dialog::Dialog;
 use smoke::Smoke;
 use std::{
@@ -80,6 +82,11 @@ pub fn run(
         .inner_size(w, h)
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
         .visible(!smoke);
+    let main = if smoke {
+        main.focused(false).focusable(false).skip_taskbar(true)
+    } else {
+        main
+    };
     let main = match positions {
         Some((x, _, y)) => main.position(x, y),
         None => main.center(),
@@ -96,6 +103,11 @@ pub fn run(
             .inner_size(cw, ch)
             .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
             .visible(!smoke);
+        let builder = if smoke {
+            builder.focused(false).focusable(false).skip_taskbar(true)
+        } else {
+            builder
+        };
         let window = match positions {
             Some((_, x, y)) => builder.position(x, y),
             None => builder,
@@ -106,15 +118,21 @@ pub fn run(
         color_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut color_ui = Gallery::new(&color_ctx, dark);
         color_ui.demo = Some(crate::demo::Demo::new(2, dark, false));
-        Some(View::new(COLORS, window, color_ctx, color_ui)?)
+        Some(View::new(
+            COLORS,
+            window,
+            color_ctx,
+            color_ui,
+            smoke,
+            custom_caption,
+        )?)
     } else {
         None
     };
-    let main = View::new(MAIN, main, ctx, ui)?;
+    let main = View::new(MAIN, main, ctx, ui, smoke, custom_caption)?;
     let completed = smoke.then(|| Arc::new(AtomicBool::new(false)));
     app.wry_plugin(Host {
         views: [Some(main), child],
-        custom_caption,
         smoke: completed
             .as_ref()
             .map(|done| (Smoke::new(two_windows), Arc::clone(done))),
@@ -241,6 +259,7 @@ impl Visibility {
 
 struct View {
     window: Window,
+    caption: caption::State,
     dialog: Option<Dialog>,
     ctx: egui::Context,
     ui: Gallery,
@@ -260,15 +279,27 @@ struct View {
     repaint: Repaint,
     close_requested: bool,
     closing: bool,
+    smoke: bool,
     probe: smoke::Probe,
     frames: u64,
 }
 
 impl View {
-    fn new(slot: usize, window: Window, ctx: egui::Context, ui: Gallery) -> Result<Box<Self>> {
+    fn new(
+        slot: usize,
+        window: Window,
+        ctx: egui::Context,
+        ui: Gallery,
+        smoke: bool,
+        custom_caption: bool,
+    ) -> Result<Box<Self>> {
         // Wry cannot synchronously create a new native window from a plugin
         // callback. Prebuild its hidden surface before entering the event loop.
-        let dialog = Dialog::new(&window, slot)?;
+        let dialog = Dialog::new(&window, slot, smoke)?;
+        if smoke {
+            smoke::check_hidden(&window)?;
+            smoke::check_hidden(&dialog.window)?;
+        }
         let mut gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
         gpu.attach_dialog(dialog.window.clone())?;
         let start = Instant::now();
@@ -276,6 +307,7 @@ impl View {
             size: window.inner_size()?.into(),
             scale: window.scale_factor()? as f32,
             window,
+            caption: caption::State::new(custom_caption),
             dialog: Some(dialog),
             ctx,
             ui,
@@ -296,6 +328,7 @@ impl View {
             },
             close_requested: false,
             closing: false,
+            smoke,
             probe: smoke::Probe::new(),
             frames: 0,
         }))
@@ -339,8 +372,11 @@ impl View {
     }
 
     fn handle(&mut self, event: &WindowEvent<'_>, dialog: bool) {
-        if self.closing {
+        if self.closing || (self.smoke && !smoke::accepts_event(event)) {
             return;
+        }
+        if self.caption.observe(event, dialog) {
+            self.repaint.invalidate_layout();
         }
         #[cfg(windows)]
         if self.ime.drain(&mut self.input) {
@@ -423,7 +459,7 @@ impl View {
         }
     }
 
-    fn output(&mut self, custom_caption: bool, probe: bool) -> Result<(egui::FullOutput, bool)> {
+    fn output(&mut self, probe: bool) -> Result<(egui::FullOutput, bool)> {
         let mut raw = self
             .input
             .take(self.size, self.scale, self.start.elapsed().as_secs_f64());
@@ -431,31 +467,31 @@ impl View {
             dialog::send_escape(&mut raw);
         }
         #[cfg(windows)]
-        let out = ime::dispatch(raw, |input| self.draw(input, custom_caption, probe))?;
+        let out = ime::dispatch(raw, |input| self.draw(input, probe))?;
         #[cfg(not(windows))]
-        let out = self.draw(raw, custom_caption, probe)?;
+        let out = self.draw(raw, probe)?;
         let popup = miuix::take_window_popup(&self.ctx);
-        self.input.output(&out.platform_output);
+        if self.smoke {
+            // No clipboard writes or external links, including the owner-only
+            // frames before and after the popup probe.
+            smoke::check_output(&out.platform_output)?;
+        } else {
+            self.input.output(&out.platform_output);
+        }
         Ok((out, popup))
     }
 
-    fn draw(
-        &mut self,
-        mut raw: egui::RawInput,
-        custom_caption: bool,
-        probe: bool,
-    ) -> Result<egui::FullOutput> {
-        if self.dialog_active() || probe {
+    fn draw(&mut self, mut raw: egui::RawInput, probe: bool) -> Result<egui::FullOutput> {
+        if self.dialog_active() || self.smoke {
             // Draw the same client area, but leave drag, resize and caption
             // actions to the owner after the popup has fully disappeared.
-            let caption = custom_caption && !self.window.is_fullscreen()?;
-            let maximized = caption && self.window.is_maximized()?;
+            let maximized = self.caption.maximized_if_visible(&self.window)?;
             if probe {
                 self.probe.begin(&mut raw);
             }
             Ok(self.ctx.run(raw, |ctx| {
-                if caption {
-                    let _ = crate::caption::show(ctx, &mut self.ui, maximized);
+                if let Some(maximized) = maximized {
+                    let _ = caption::show(ctx, &mut self.ui, maximized);
                 } else {
                     self.ui.show(ctx);
                 }
@@ -464,11 +500,18 @@ impl View {
                 }
             }))
         } else {
-            crate::caption::render(&self.window, &self.ctx, raw, &mut self.ui, custom_caption)
+            caption::render(
+                &self.window,
+                &self.ctx,
+                raw,
+                &mut self.ui,
+                &mut self.caption,
+            )
         }
     }
 
-    fn render(&mut self, custom_caption: bool, smoke: bool) -> Result<()> {
+    fn render(&mut self) -> Result<()> {
+        let smoke = self.smoke;
         let started = Instant::now();
         self.repaint.next = None;
         // A Tauri close listener may veto the request. An accepted request
@@ -498,6 +541,7 @@ impl View {
             }
         }
         if suspended {
+            self.caption.invalidate();
             #[cfg(windows)]
             self.ime.clear(&mut self.input);
             self.focus_dirty = true;
@@ -522,7 +566,7 @@ impl View {
         let ((out, requested), after_present) = match self.repaint.pending.take() {
             Some(saved) if !saved.stale || smoke => (saved.output, saved.after_present),
             stale => {
-                let mut frame = self.output(custom_caption, probe)?;
+                let mut frame = self.output(probe)?;
                 if let Some(saved) = stale {
                     frame = saved.refresh(frame);
                 }
@@ -548,6 +592,17 @@ impl View {
                 .timed_out(Instant::now(), (out, requested), after_present);
             return Ok(());
         };
+        if smoke {
+            let texture = frame.texture.size();
+            let physical = self.ctx.screen_rect().size() * out.pixels_per_point;
+            let layout = [physical.x.round() as u32, physical.y.round() as u32];
+            if [texture.width, texture.height] != self.size || layout != self.size {
+                return Err(format!(
+                    "Smoke presentation size mismatch: client {:?}, texture {texture:?}, layout {layout:?}",
+                    self.size
+                ).into());
+            }
+        }
         let cursor = out.platform_output.cursor_icon;
         let target = self
             .dialog
@@ -561,7 +616,7 @@ impl View {
         } else {
             self.ime.clear(&mut self.input);
         }
-        if cursor != self.cursor || popup != was_dialog {
+        if !smoke && (cursor != self.cursor || popup != was_dialog) {
             target.set_cursor_icon(native_cursor(cursor))?;
             self.cursor = cursor;
         }
@@ -571,6 +626,10 @@ impl View {
         }
         if let Some(d) = &mut self.dialog {
             d.presented(&self.window, popup, smoke)?;
+            if smoke {
+                smoke::check_hidden(&self.window)?;
+                smoke::check_hidden(&d.window)?;
+            }
         }
         if probe {
             let d = self.dialog.as_ref().ok_or("Missing smoke popup window")?;
@@ -631,7 +690,6 @@ fn native_cursor(cursor: egui::CursorIcon) -> tauri::CursorIcon {
 
 struct Host {
     views: [Option<Box<View>>; 2],
-    custom_caption: bool,
     smoke: Option<(Smoke, Arc<AtomicBool>)>,
 }
 
@@ -642,8 +700,13 @@ impl Host {
             .as_ref()
             .map_or(u64::MAX, |(test, _)| test.target());
         let mut owner_visibility_changed = false;
-        for view in self.views.iter_mut().flatten() {
-            if view.closing || view.frames >= target {
+        for (slot, view) in self.views.iter_mut().enumerate() {
+            let Some(view) = view else { continue };
+            let waiting = self
+                .smoke
+                .as_ref()
+                .is_some_and(|(test, _)| test.waiting_for_resize(slot));
+            if view.closing || view.frames >= target || waiting {
                 view.repaint.next = None;
                 continue;
             }
@@ -660,7 +723,7 @@ impl Host {
             if view.repaint.next.is_some_and(|t| t <= Instant::now()) {
                 let before = view.frames;
                 let suspended = view.visibility.suspended;
-                view.render(self.custom_caption, self.smoke.is_some())?;
+                view.render()?;
                 owner_visibility_changed = cfg!(windows) && view.visibility.suspended != suspended;
                 if self.smoke.is_some() && view.frames != before {
                     view.repaint.next = (view.frames < target).then(Instant::now);
@@ -671,6 +734,7 @@ impl Host {
             if Instant::now() >= test.deadline {
                 return Err("Tauri native smoke test stalled".into());
             }
+            test.check_resize(&self.views)?;
             let frames = self
                 .views
                 .each_ref()
@@ -793,6 +857,9 @@ impl Plugin<AppEvent> for Host {
                 | WindowMessage::Minimize
                 | WindowMessage::Unminimize,
             )) => Some(*id),
+            Event::UserEvent(Message::Window(id, message)) if caption::changes_mode(message) => {
+                Some(*id)
+            }
             _ => None,
         };
         let route = id.and_then(|id| {
@@ -812,6 +879,19 @@ impl Plugin<AppEvent> for Host {
         let Some((slot, dialog)) = route else {
             return false;
         };
+        if let Some((test, _)) = &mut self.smoke
+            && let Event::WindowEvent { event, .. } = event
+        {
+            match event {
+                WindowEvent::Focused(true) => {
+                    eprintln!("A hidden smoke window received native focus");
+                    *flow = ControlFlow::ExitWithCode(1);
+                    return true;
+                }
+                WindowEvent::Resized(size) => test.resized(slot, dialog, [size.width, size.height]),
+                _ => {}
+            }
+        }
         if let Some(view) = &mut self.views[slot] {
             match event {
                 Event::WindowEvent {
@@ -851,7 +931,18 @@ impl Plugin<AppEvent> for Host {
                     | WindowMessage::Unminimize,
                 )) if !dialog => {
                     view.visibility.checked = false;
+                    if view.caption.invalidate() {
+                        view.repaint.invalidate_layout();
+                    }
                     view.redraw();
+                }
+                Event::UserEvent(Message::Window(_, message))
+                    if !dialog && caption::changes_mode(message) =>
+                {
+                    if view.caption.invalidate() {
+                        view.repaint.invalidate_layout();
+                        view.redraw();
+                    }
                 }
                 Event::WindowEvent { event, .. } => view.handle(event, dialog),
                 Event::RedrawRequested(_) if !view.closing && (!dialog || view.dialog_active()) => {

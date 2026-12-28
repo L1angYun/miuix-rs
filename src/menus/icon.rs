@@ -124,13 +124,15 @@ impl<'a, const C: bool> IconMenu<'a, C> {
         };
         let side = 40.0_f32.round_to_pixels(ui.pixels_per_point());
         let (id, rect) = ui.allocate_space(Vec2::splat(side));
-        let response = if self.enabled && self.entries.iter().any(|group| !group.items.is_empty()) {
-            ui.interact(rect, id, Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand)
-        } else {
-            ui.new_child(UiBuilder::new().max_rect(rect).disabled())
-                .interact(rect, id, Sense::click())
-        };
+        let mut response =
+            if self.enabled && self.entries.iter().any(|group| !group.items.is_empty()) {
+                ui.interact(rect, id, Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                ui.new_child(UiBuilder::new().max_rect(rect).disabled())
+                    .interact(rect, id, Sense::click())
+            };
+        super::filter_activation(ui, &mut response);
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.description)
         });

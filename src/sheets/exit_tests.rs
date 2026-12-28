@@ -1,0 +1,173 @@
+// Copyright 2026, compose-miuix-ui contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+
+fn settled(height: f32) -> State {
+    let mut state = State::new(height);
+    state.advance(1., 860., SheetMotion::Default, false);
+    state
+}
+
+fn near(got: f32, expected: f32) {
+    assert!((got - expected).abs() < 0.0001, "{got} != {expected}");
+}
+
+#[test]
+fn the_actual_modal_paints_the_two_distinct_scrim_curves() {
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 860.));
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing.y = 0.;
+            style.animation_time = 0.;
+        });
+        let mut open = true;
+        for frame in 0..=4 {
+            if frame == 4 {
+                ctx.style_mut(|style| style.animation_time = 0.2);
+                open = false;
+            }
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame) * 0.05),
+                predicted_dt: 0.05,
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                let body = |ui: &mut Ui| ui.add_space(406.);
+                let response = if glass {
+                    crate::GlassBottomSheet::new("scrim")
+                        .dim_color(Color32::BLACK)
+                        .show(ctx, &mut open, body)
+                } else {
+                    BottomSheet::new("scrim")
+                        .dim_color(Color32::BLACK)
+                        .show(ctx, &mut open, body)
+                };
+                if frame >= 3 {
+                    near(response.rect.unwrap().height(), 430.);
+                }
+            });
+            if frame == 4 {
+                let alpha = out.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Rect(r) if r.rect == screen => Some(r.fill.a()),
+                    _ => None,
+                });
+                // At 50 ms the standard exit has 46 ms remaining. The
+                // glass slide still has its own accelerated 250 ms fade.
+                assert_eq!(alpha, Some(if glass { 253 } else { 28 }));
+            }
+        }
+    }
+}
+
+#[test]
+fn standard_scrim_uses_the_first_crossing_for_short_and_full_sheets() {
+    // The 0.9 / 0.38 s slide with zero initial velocity passes 429 dp
+    // during millisecond 96 and 859 dp during millisecond 359.
+    for (height, ms) in [(430., 96.), (860., 359.)] {
+        let mut s = settled(height);
+        s.close(true);
+        s.advance(0.050, 860., SheetMotion::Default, true);
+        near(s.dim, (1.0_f32 - 50. / ms).powi(3));
+        s.advance((ms - 51.) / 1000., 860., SheetMotion::Default, true);
+        assert!(s.y < height - 1.);
+        s.advance(0.001, 860., SheetMotion::Default, true);
+        assert!(s.y >= height - 1.);
+        near(s.dim, 0.);
+    }
+}
+
+#[test]
+fn glass_accelerates_to_the_cap_or_a_shorter_drag_interrupted_exit() {
+    let mut s = settled(430.);
+    s.close(true);
+    s.advance(0.125, 860., SheetMotion::Glass, true);
+    near(s.dim, 0.875);
+    s.advance(0.125, 860., SheetMotion::Glass, true);
+    near(s.dim, 0.);
+    assert!(s.y < s.exit_limit(860.));
+
+    let mut s = settled(430.);
+    s.begin(Phase::Settling);
+    s.y = 90.;
+    s.velocity = -200.;
+    let initial = s.opacity(true);
+    s.close(true);
+    // The frozen 90 dp drag leaves 339 dp of a 430 dp slide, 161 ms.
+    s.advance(0.0805, 860., SheetMotion::Glass, true);
+    near(s.dim, initial * 0.875);
+    s.advance(0.0805, 860., SheetMotion::Glass, true);
+    assert!(s.y >= s.exit_limit(860.));
+    near(s.dim, 0.);
+}
+
+#[test]
+fn reversing_entry_includes_its_velocity_and_reopening_preserves_alpha() {
+    let mut s = State::new(860.);
+    s.natural_height = Some(430.);
+    s.advance(0.1, 860., SheetMotion::Default, true);
+    let (y, v, dim) = (s.y, s.velocity, s.dim);
+    assert!(y < 429. && v < 0.);
+    s.close(true);
+    assert_eq!((s.y, s.velocity, s.dim), (y, v, dim));
+    // Reversing this entry takes 64 ms. Dropping its velocity would
+    // dismiss the panel before the midpoint of this exit.
+    s.advance(0.032, 860., SheetMotion::Default, true);
+    assert!(s.y < 429.);
+    near(s.dim, dim * 0.125);
+    let (y, dim) = (s.y, s.dim);
+    s.begin(Phase::Opening);
+    s.advance(0., 860., SheetMotion::Default, true);
+    near(s.y, y);
+    near(s.dim, dim);
+    s.advance(1., 860., SheetMotion::Default, true);
+    near(s.dim, 1.);
+    s.close(true);
+    s.advance(0.048, 860., SheetMotion::Default, true);
+    near(s.dim, 0.125);
+}
+
+#[test]
+fn resizing_retimes_only_the_remaining_fade_without_restarting_the_glass_cap() {
+    let mut s = settled(430.);
+    s.close(true);
+    s.advance(0.05, 860., SheetMotion::Default, true);
+    let (y, dim) = (s.y, s.dim);
+    s.advance(0., 600., SheetMotion::Default, true);
+    near(s.y, y);
+    near(s.dim, dim);
+    // With the current position and velocity, 62 ms now remain.
+    s.advance(0.031, 600., SheetMotion::Default, true);
+    near(s.dim, dim * 0.125);
+    s.advance(0.031, 600., SheetMotion::Default, true);
+    assert!(s.y >= s.exit_limit(600.));
+    near(s.dim, 0.);
+
+    let mut glass = settled(430.);
+    glass.close(true);
+    glass.advance(0.05, 860., SheetMotion::Glass, true);
+    glass.natural_height = Some(900.);
+    glass.advance(0.075, 900., SheetMotion::Glass, true);
+    near(glass.dim, 0.875);
+    glass.advance(0.125, 900., SheetMotion::Glass, true);
+    near(glass.dim, 0.);
+    assert!(glass.y < glass.exit_limit(900.));
+}
+
+#[test]
+fn fling_uses_drag_opacity_and_reduced_motion_finishes_immediately() {
+    for motion in [SheetMotion::Default, SheetMotion::Glass] {
+        let mut s = settled(430.);
+        s.begin(Phase::Fling);
+        s.advance(0.05, 860., motion, true);
+        assert_eq!(s.exit_limit(860.), 430.);
+        near(s.opacity(true), 1. - s.y / 430.);
+        let mut s = settled(430.);
+        s.close(true);
+        s.advance(0., 860., motion, false);
+        near(s.dim, 0.);
+        assert!(s.y >= s.exit_limit(860.));
+    }
+}

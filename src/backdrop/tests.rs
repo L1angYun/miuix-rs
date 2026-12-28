@@ -516,6 +516,48 @@ fn blend_modes_match_reference_values_on_translucent_inputs() {
 }
 
 #[test]
+fn linear_light_retains_overbright_and_negative_channels_for_the_next_layer() {
+    use BlurBlendMode::*;
+    // MiBrightness takes white to 2, or black to -1. The burn branch only
+    // bounds the low end, the dodge branch only the high end. SrcOver then
+    // brings those intermediate values back into the displayable range.
+    for (pixel, brightness, linear, top, expected) in [
+        (Color32::WHITE, 1., 0xff404040, 0x80000000, 191),
+        (Color32::BLACK, -1., 0xffbfbfbf, 0x80ffffff, 64),
+    ] {
+        let colors = BlurColors::new([
+            BlendColorEntry::new(Color32::WHITE, MiBrightness),
+            BlendColorEntry::from_argb(linear, LinearLight),
+            BlendColorEntry::from_argb(top, SrcOver),
+        ])
+        .with_controls(brightness, 1., 1.);
+        let mut image = ColorImage::filled([1, 1], pixel);
+        BackdropEffects::new()
+            .blend_colors(colors)
+            .apply(&mut image, 1.);
+        assert_eq!(image[(0, 0)], Color32::from_gray(expected));
+    }
+}
+
+#[test]
+fn soft_light_guards_the_squared_destination_alpha_inside_the_layer_stack() {
+    // White SoftLight on a masked black backdrop takes the second branch
+    // of Shaders.kt: da²·(1-da)/(da²+1e-8). The mask must stay in float.
+    for (alpha, expected) in [(1, 6), (2, 70), (3, 168)] {
+        let mask = Color32::from_black_alpha(alpha);
+        let colors = BlurColors::new([
+            BlendColorEntry::new(mask, BlurBlendMode::DstIn),
+            BlendColorEntry::new(Color32::WHITE, BlurBlendMode::SoftLight),
+        ]);
+        let mut image = ColorImage::filled([1, 1], mask);
+        BackdropEffects::new()
+            .blend_colors(colors)
+            .apply(&mut image, 1.);
+        assert_eq!(image[(0, 0)], Color32::from_gray(expected));
+    }
+}
+
+#[test]
 fn texture_colors_reuse_glass_layers_and_only_consume_eight_entries() {
     let glass = crate::GlassMaterial::pured_thin_glass(true);
     let colors = BlurColors::from(glass);
@@ -580,8 +622,7 @@ fn progressive_blending_mixes_the_completed_stack_once() {
     assert!(image[(0, 0)].r() < image[(1, 0)].r());
     assert!(image[(1, 0)].r() < image[(2, 0)].r());
 
-    // An empty blend has no effect on the pending ramp. Only the first
-    // non-empty stack consumes it, even when that stack contains a clear.
+    // An empty blend is a no-op. Multiple post passes retain their order.
     let clear = BlendColorEntry::new(Color32::TRANSPARENT, BlurBlendMode::Clear);
     BackdropEffects::new()
         .progressive_blur(Vec2::ZERO, ProgressiveBlur::LEFT)
@@ -590,6 +631,202 @@ fn progressive_blending_mixes_the_completed_stack_once() {
         .blend_colors(BlurColors::new([Color32::BLUE.into()]))
         .apply(&mut image, 1.);
     assert!(image.pixels.iter().all(|p| *p == Color32::BLUE));
+}
+
+#[test]
+fn progressive_blend_falls_back_to_ordered_flat_passes_when_another_effect_follows() {
+    let clear = BlurColors::new([BlendColorEntry::new(
+        Color32::TRANSPARENT,
+        BlurBlendMode::Clear,
+    )]);
+    let dst = BlurColors::new([BlendColorEntry::new(Color32::WHITE, BlurBlendMode::Dst)]);
+    let ramp = BackdropEffects::new()
+        .progressive_blur(Vec2::splat(4.), ProgressiveBlur::LEFT)
+        .blend_colors(BlurColors::default())
+        .blend_colors(clear);
+    let mut single = ColorImage::filled([9, 7], Color32::WHITE);
+    ramp.apply(&mut single, 1.);
+    assert_eq!(single[(4, 3)].to_array(), [128; 4]);
+    for chain in [
+        ramp.clone().blend_colors(dst),
+        ramp.color_controls(0., 1., 0.),
+    ] {
+        let mut image = ColorImage::filled([9, 7], Color32::WHITE);
+        chain.apply(&mut image, 1.);
+        // Dst and desaturation both preserve alpha and expose any residual
+        // coverage left by an incorrectly ramped Clear.
+        assert!(image.pixels.iter().all(|p| *p == Color32::TRANSPARENT));
+    }
+}
+
+#[test]
+fn zero_radius_progressive_tint_recovers_translucent_backdrop_like_a_src_over_layer() {
+    let ramp = BackdropEffects::new().progressive_blur(Vec2::ZERO, ProgressiveBlur::LEFT);
+    for chain in [
+        ramp.clone().tint(Color32::WHITE),
+        ramp.blend_colors(BlurColors::new([Color32::WHITE.into()])),
+    ] {
+        let mut image = ColorImage::filled([1, 1], Color32::from_rgba_premultiplied(32, 0, 0, 128));
+        chain.apply(&mut image, 1.);
+        assert_eq!(image[(0, 0)].to_array(), [159, 128, 128, 255]);
+    }
+}
+
+#[test]
+fn progressive_tint_does_not_turn_faint_outer_taps_opaque() {
+    // The final tap at x=9 has coverage 0.803 / 255, below Shaders.kt's
+    // 0.0039 cutoff. Quantizing to 1 / 255 before the tint would recover a
+    // fully opaque white pixel instead of adding the half-strength tint.
+    let tint = Color32::from_black_alpha(8);
+    let blur = BackdropEffects::new().progressive_blur(vec2(8., 0.), ProgressiveBlur::TOP);
+    for chain in [
+        blur.clone().tint(tint),
+        blur.blend_colors(BlurColors::new([tint.into()])),
+    ] {
+        let mut image = ColorImage::filled([11, 1], Color32::TRANSPARENT);
+        image[(5, 0)] = Color32::WHITE;
+        chain.apply(&mut image, 1.);
+        assert_eq!(image[(5, 0)], Color32::from_gray(251));
+        assert_eq!(image[(9, 0)].to_array(), [1, 1, 1, 5]);
+        assert_eq!(image[(1, 0)], image[(9, 0)]);
+        assert_eq!(image[(10, 0)], Color32::from_black_alpha(4));
+    }
+}
+
+#[test]
+fn progressive_primary_replays_at_its_recorded_scale_after_rounding() {
+    // At level 8× these widths all round to three texels. A vertical blur
+    // keeps the same horizontal step [black, black, white] in each case.
+    let full = ProgressiveBlur {
+        start_fraction: 1.,
+        end_fraction: 2.,
+        ..ProgressiveBlur::TOP
+    };
+    let chain = BackdropEffects::new().progressive_blur(vec2(0., 80.), full);
+    for width in [20, 24, 27] {
+        let mut image = ColorImage::filled([width, 8], Color32::BLACK);
+        for row in image.pixels.chunks_exact_mut(width) {
+            row[16..].fill(Color32::WHITE);
+        }
+        chain.apply(&mut image, 1.);
+        // Center x=15.5 is 7/16 of the way from x=12 to x=20.
+        assert_eq!(image[(15, 4)], Color32::from_gray(112));
+        assert_eq!(image[(width - 1, 4)].a(), 255);
+    }
+}
+
+#[test]
+fn fully_clear_opaque_ramps_leave_storage_intact_but_still_honor_coverage_and_effects() {
+    let clear = ProgressiveBlur {
+        start_fraction: -1.,
+        end_fraction: 0.,
+        ..ProgressiveBlur::LEFT
+    };
+    let original = striped_backdrop(63, 16);
+    for radius in [vec2(8., 0.), Vec2::splat(30.)] {
+        let mut image = original.clone();
+        let storage = image.pixels.as_ptr();
+        let chain = BackdropEffects::new().progressive_blur(radius, clear);
+        chain.apply(&mut image, 1.);
+        assert_eq!(image.pixels.as_ptr(), storage);
+        assert_eq!(image, original);
+        let mut translucent =
+            ColorImage::filled([63, 16], Color32::from_rgba_premultiplied(32, 0, 0, 128));
+        chain.apply(&mut translucent, 1.);
+        assert_eq!(translucent[(32, 8)], Color32::from_rgb(64, 0, 0));
+        chain.color_controls(0.25, 1., 1.).apply(&mut image, 1.);
+        assert_ne!(image, original);
+    }
+}
+
+#[test]
+fn progressive_bridge_replays_only_a_single_src_over_tint() {
+    let sample = |mode| {
+        let mut image = ColorImage::filled([400, 32], Color32::WHITE);
+        let colors = BlurColors::new([BlendColorEntry::new(Color32::BLACK, mode)]);
+        BackdropEffects::new()
+            .progressive_texture_blur(Vec2::splat(30.), ProgressiveBlur::LEFT, 0., colors)
+            .apply(&mut image, 1.);
+        assert_eq!(image[(0, 16)], Color32::BLACK);
+        image[(300, 16)]
+    };
+    // sigma 13.5 selects the 4× primary and a 2× overlay starting at 0.60.
+    // At x=300.5 smoothRaw is 0.845, so the overlay fully covers the base.
+    assert_eq!(sample(BlurBlendMode::Src), Color32::WHITE);
+    let inline = sample(BlurBlendMode::SrcOver);
+    assert!(inline.r().abs_diff(216) <= 1);
+    assert_eq!(inline, Color32::from_gray(inline.r()));
+}
+
+fn striped_backdrop(w: usize, h: usize) -> ColorImage {
+    let mut image = ColorImage::filled([w, h], Color32::BLACK);
+    for row in image.pixels.chunks_exact_mut(w) {
+        for pixel in row.iter_mut().skip(1).step_by(2) {
+            *pixel = Color32::WHITE;
+        }
+    }
+    image
+}
+
+#[test]
+fn progressive_pre_controls_operate_on_each_level_and_use_the_unclipped_ramp() {
+    let chain = BackdropEffects::new()
+        .color_controls(0.25, 1., 1.)
+        .progressive_blur(
+            Vec2::splat(30.),
+            ProgressiveBlur {
+                end_fraction: 0.7,
+                ..ProgressiveBlur::LEFT
+            },
+        );
+    let mut image = striped_backdrop(96, 24);
+    chain.apply(&mut image, 1.);
+    // The coarse box filter averages to 128 before the nonlinear brightness
+    // operation. Brightening the full-resolution stripes first would give 192.
+    assert_eq!(image[(2, 12)], Color32::from_gray(169));
+    assert_eq!(image[(86, 12)], Color32::from_gray(128));
+    assert_eq!(image[(87, 12)], Color32::WHITE);
+
+    // A small odd-sized crop covering only the clear end must not restart
+    // the gradient from zero at the first visible column.
+    let mut crop = striped_backdrop(31, 11);
+    let rect = Rect::from_min_size(pos2(-105., -4.), vec2(136., 16.));
+    chain.apply_region(&mut crop, 1., rect);
+    for row in crop.pixels.as_chunks::<31>().0 {
+        for (i, &color) in row.iter().enumerate() {
+            let expected = if i % 2 == 0 {
+                Color32::from_gray(128)
+            } else {
+                Color32::WHITE
+            };
+            assert_eq!(color, expected);
+        }
+    }
+}
+
+#[test]
+fn progressive_levels_recover_pixel_detail_at_the_clear_end_in_both_directions() {
+    let stripes = striped_backdrop(96, 16);
+    // Include the dense, small-radius path where a mask replaces the 1× loop.
+    for (density, radius) in [(1., 10.), (4., 3.), (1., 30.), (1., 80.), (3., 100.)] {
+        for (direction, clear, blurred) in [
+            (ProgressiveBlur::LEFT, 86, 2),
+            (ProgressiveBlur::RIGHT, 2, 86),
+        ] {
+            let mut image = stripes.clone();
+            let band = ProgressiveBlur {
+                start_fraction: 0.2,
+                end_fraction: 0.8,
+                ..direction
+            };
+            BackdropEffects::new()
+                .progressive_blur(Vec2::splat(radius), band)
+                .apply(&mut image, density);
+            assert_eq!(image[(blurred, 8)], Color32::from_gray(128));
+            assert_eq!(image[(clear, 8)], Color32::BLACK);
+            assert_eq!(image[(clear + 1, 8)], Color32::WHITE);
+        }
+    }
 }
 
 #[test]

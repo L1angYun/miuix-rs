@@ -13,6 +13,7 @@ use egui::{
 
 use crate::{
     Colors,
+    haptic::{HapticFeedbackType, perform_haptic_feedback, perform_haptic_feedback_at},
     typography::{FontWeight, TextStyle, TextStyles},
 };
 
@@ -60,9 +61,12 @@ impl NumberPickerColors {
 
 /// An integer picker with an emphasized center selection.
 ///
-/// Click a visible row, scroll, or drag vertically to change the value.
+/// Drag vertically to change the value. A touch tap leaves the wheel alone.
+/// With a mouse, you can also click a visible row or scroll.
 /// When focused, use ↑/↓ for single steps, Page Up/Down for ten steps,
 /// and Home/End to jump to the bounds.
+/// During a drag or its fling, changes of the nearest row request
+/// `TextHandleMove` feedback even before the selection is committed.
 ///
 /// Enabled pickers normalize out-of-range values. An empty range displays
 /// a dash and leaves the value untouched. Disabled pickers never mutate it.
@@ -165,12 +169,15 @@ const FLING_STOP: f64 = 0.1; // rows per second
 struct PickerState {
     value: i32,
     drag: f64,
-    wheel: f64,
+    // Keep the unrounded remainder in points across physical input packets.
+    // Only animation and painting use a fractional number of rows.
+    input_points: f64,
     last_wheel: f64,
     last_y: Option<f32>,
     // Only the primary press acquired by this picker may finish a drag.
     // egui may keep reporting the same drag after a touch cancellation.
     held: bool,
+    touch: bool,
     // Changes during touch drags belong to the wheel until fling and snap finish.
     preview: Option<i32>,
     from: f32,
@@ -208,7 +215,7 @@ impl PickerState {
         self.velocity = 0.;
         self.drag = -f64::from(self.painted_offset);
         self.from = 0.;
-        self.wheel = 0.;
+        self.input_points = 0.;
     }
 
     fn sample(&mut self, now: f64, animate: bool) -> f32 {
@@ -245,21 +252,29 @@ fn nearest_row(position: f64) -> f64 {
     }
 }
 
-// Keep fractional movement between frames. Every i32 is exactly
-// representable as f64, including both ends of the full integer range.
-fn advance(value: i32, rows: f64, carry: &mut f64, lo: i32, hi: i32) -> i32 {
-    if !rows.is_finite() {
-        return value;
-    }
-    // Accumulate relative to the current row. Adding each small wheel delta
-    // to the absolute value first can change a tie with large integer bounds.
-    let distance = (*carry + rows).clamp(
-        f64::from(lo) - f64::from(value),
-        f64::from(hi) - f64::from(value),
-    );
-    let whole = nearest_row(distance);
-    *carry = distance - whole;
-    (i64::from(value) + whole as i64) as i32
+// Use egui's velocity window with only the captured pointer positions.
+// PointerState::velocity includes hover motion after release in the same
+// packet. Samples are already in the layer's local coordinate system.
+fn drag_velocity(ui: &Ui, id: egui::Id, pressed: bool, y: f32) -> f64 {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    ui.data_mut(|data| {
+        let (last_frame, history) = data.get_temp_mut_or_insert_with(id, || {
+            (frame, egui::util::History::<f32>::new(2..1000, 0.1))
+        });
+        if pressed {
+            history.clear();
+        }
+        if *last_frame != frame || history.is_empty() {
+            history.add(now, y);
+            *last_frame = frame;
+        }
+        if history.len() >= 3 && history.duration() > 0.01 {
+            f64::from(history.velocity().unwrap_or_default())
+        } else {
+            0.
+        }
+    })
 }
 
 fn step(value: i32, delta: i32, lo: i32, hi: i32) -> i32 {
@@ -304,16 +319,31 @@ impl Wheel {
     }
 
     fn advance(self, value: i32, rows: f64, carry: &mut f64) -> i32 {
-        if !self.wrap {
-            return advance(value, rows, carry, self.lo, self.hi);
-        }
-        if !rows.is_finite() {
+        self.advance_points(value, rows, 1., carry)
+    }
+
+    // Sum displacement before dividing by pitch. For example, 21 separate
+    // -1/42 row packets would add up to slightly less than -0.5. Work relative
+    // to the current row even at the ends of the full integer range.
+    fn advance_points(self, value: i32, delta: f64, pitch: f64, carry: &mut f64) -> i32 {
+        if !delta.is_finite() {
             return value;
         }
-        let distance = *carry + rows % self.len() as f64;
-        let whole = nearest_row(distance);
-        *carry = distance - whole;
-        self.wrapped(value, whole as i64)
+        let distance = if self.wrap {
+            *carry + delta % (self.len() as f64 * pitch)
+        } else {
+            (*carry + delta).clamp(
+                (f64::from(self.lo) - f64::from(value)) * pitch,
+                (f64::from(self.hi) - f64::from(value)) * pitch,
+            )
+        };
+        let whole = nearest_row(distance / pitch);
+        *carry = distance - whole * pitch;
+        if self.wrap {
+            self.wrapped(value, whole as i64)
+        } else {
+            (i64::from(value) + whole as i64) as i32
+        }
     }
 
     fn at_edge(self, value: i32, fraction: f64, direction: f64) -> bool {
@@ -407,8 +437,9 @@ impl Widget for NumberPicker<'_> {
         // first vertical movement past slop. The helper also preserves the
         // last movement when it and pointer-up arrive in the same packet.
         let gesture = crate::controls::slider_pointer(ui, &response, true, || config);
-        let drag = gesture.edit.filter(|p| !p.tap);
-        let (pressed, down, cancelled) = ui.input(|i| {
+        gesture.filter_click(&mut response);
+        let drag = gesture.edit.as_ref().filter(|p| !p.tap);
+        let (pressed, down, cancelled, touch_start) = ui.input(|i| {
             let cancel = !i.focused
                 || (state.held && i.key_pressed(Key::Escape))
                 || i.events.iter().any(|event| {
@@ -424,6 +455,17 @@ impl Widget for NumberPicker<'_> {
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
                 cancel,
+                i.pointer.primary_pressed()
+                    && (i.any_touches()
+                        || i.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Touch {
+                                    phase: egui::TouchPhase::Start,
+                                    ..
+                                }
+                            )
+                        })),
             )
         });
         // A parent can take pointer capture or call stop_dragging without
@@ -435,13 +477,20 @@ impl Widget for NumberPicker<'_> {
         state.frame = frame;
         let owns_press = state.held || (pressed && response.is_pointer_button_down_on());
         let drag = drag.filter(|_| owns_press);
-        let dragging = drag.as_ref().is_some_and(|p| !p.released);
+        let dragging = drag.is_some_and(|p| !p.released);
+        // NumberPicker.kt installs only a vertical draggable. A touch that
+        // never clears slop must not select a label or interrupt a fling.
+        let touch = if pressed { touch_start } else { state.touch };
+        if touch && response.clicked_by(egui::PointerButton::Primary) {
+            response.flags.remove(egui::response::Flags::CLICKED);
+        }
         let clicked = (owns_press || pressed) && response.clicked_by(egui::PointerButton::Primary);
         state.held = active
             && !cancelled
             && owns_press
             && down
             && (dragging || response.is_pointer_button_down_on());
+        state.touch = state.held && touch;
         value = state.preview.unwrap_or(bound);
         let before = value;
         let mut defer = state.preview.is_some();
@@ -453,7 +502,12 @@ impl Widget for NumberPicker<'_> {
                 CursorIcon::Grab
             });
 
-            if clicked || drag.as_ref().is_some_and(|p| p.started) {
+            if clicked
+                || gesture
+                    .samples()
+                    .next()
+                    .is_some_and(|p| !p.tap && p.started && owns_press)
+            {
                 response.request_focus();
             }
             if response.has_focus() {
@@ -468,25 +522,39 @@ impl Widget for NumberPicker<'_> {
                 });
             }
 
+            let velocity = drag
+                .map(|p| p.pos)
+                .or(gesture.pending.filter(|_| state.held))
+                .map_or(0., |pos| drag_velocity(ui, id, pressed, pos.y));
             if let Some(pointer) = drag {
                 defer = true;
-                if pointer.started || state.last_y.is_none() {
-                    state.hold();
-                    state.last_y = Some(pointer.origin.y);
+                let pitch = f64::from(pitch);
+                for sample in gesture.samples() {
+                    if sample.started || state.last_y.is_none() {
+                        state.hold();
+                        state.input_points = state.drag * pitch;
+                        state.last_y = Some(sample.origin.y);
+                    }
+                    let previous = state
+                        .last_y
+                        .replace(sample.pos.y)
+                        .unwrap_or(sample.origin.y);
+                    let delta = f64::from(previous) - f64::from(sample.pos.y);
+                    let next = wheel.advance_points(value, delta, pitch, &mut state.input_points);
+                    if next != value {
+                        perform_haptic_feedback_at(
+                            ui.ctx(),
+                            response.id,
+                            HapticFeedbackType::TextHandleMove,
+                            sample.input_index,
+                        );
+                        value = next;
+                    }
                 }
-                let previous = state
-                    .last_y
-                    .replace(pointer.pos.y)
-                    .unwrap_or(pointer.origin.y);
-                let rows = f64::from(previous - pointer.pos.y) / f64::from(pitch);
-                value = wheel.advance(value, rows, &mut state.drag);
+                state.drag = state.input_points / pitch;
                 if pointer.released {
-                    let scale = ui
-                        .ctx()
-                        .layer_transform_from_global(response.layer_id)
-                        .map_or(1., |transform| transform.scaling);
-                    let velocity =
-                        -f64::from(ui.input(|i| i.pointer.velocity().y) * scale) / f64::from(pitch);
+                    state.input_points = 0.;
+                    let velocity = -velocity / pitch;
                     if ui.style().animation_time > 0.
                         && velocity.is_finite()
                         && velocity.abs() > FLING_STOP
@@ -506,7 +574,7 @@ impl Widget for NumberPicker<'_> {
 
                 if clicked {
                     defer = false;
-                    state.wheel = 0.0;
+                    state.input_points = 0.;
                     if let Some(pos) = response.interact_pointer_pos() {
                         let dy = pos.y - rect.center().y;
                         let delta = state.click_delta(dy, pitch, half);
@@ -529,24 +597,29 @@ impl Widget for NumberPicker<'_> {
                             state.held = false;
                         }
                         if input.time - state.last_wheel > 0.3 {
-                            state.wheel = 0.0;
+                            state.input_points = 0.;
                         }
                         if defer || state.velocity != 0. {
                             // Changing input source cancels the old fling even
                             // when this wheel event belongs to the parent.
-                            state.wheel = -f64::from(state.painted_offset);
+                            state.input_points =
+                                -f64::from(state.painted_offset) * f64::from(pitch);
                             state.snap(0., now);
                             defer = false;
                         }
                         // Let an enclosing scroll area continue at the bounds.
-                        if wheel.at_edge(value, state.wheel, -f64::from(delta)) {
+                        if wheel.at_edge(value, state.input_points, -f64::from(delta)) {
                             return;
                         }
                         input.smooth_scroll_delta.y = 0.0;
                         state.last_wheel = input.time;
-                        let rows = -f64::from(delta) / f64::from(pitch);
-                        direction = rows.signum() as f32;
-                        value = wheel.advance(value, rows, &mut state.wheel);
+                        direction = -delta.signum();
+                        value = wheel.advance_points(
+                            value,
+                            -f64::from(delta),
+                            f64::from(pitch),
+                            &mut state.input_points,
+                        );
                     });
                 }
 
@@ -554,7 +627,7 @@ impl Widget for NumberPicker<'_> {
                     && let Some((next, sign)) = keyboard(ui, value, wheel)
                 {
                     state.held = false;
-                    state.wheel = 0.0;
+                    state.input_points = 0.;
                     value = next;
                     direction = sign;
                 }
@@ -565,7 +638,7 @@ impl Widget for NumberPicker<'_> {
                     // must not select the next row as though it were still.
                     let step = if value == before { 0. } else { direction };
                     state.snap((state.painted_offset + step).clamp(-1., 1.), now);
-                } else if state.held {
+                } else if state.held && !touch {
                     state.hold();
                 } else if state.velocity != 0. {
                     // Integrate the exponential decay once per frame, even during
@@ -593,12 +666,18 @@ impl Widget for NumberPicker<'_> {
             }
         }
 
+        // NumberPicker.kt observes the distinct effective index during a
+        // user scroll. Only a drag and its fling own a deferred preview.
+        // Compare after clamping/wrapping and before the final snap commits.
+        if drag.is_none() && defer && value != before {
+            perform_haptic_feedback(ui.ctx(), response.id, HapticFeedbackType::TextHandleMove);
+        }
         let offset = state.sample(now, animate);
         let settling = state.from != 0. || state.velocity != 0.;
         if settling {
             ui.ctx().request_repaint();
         }
-        let pending = defer && (state.held || settling);
+        let pending = defer && ((state.held && (!touch || dragging)) || settling);
         state.preview = pending.then_some(value);
         let committed = if pending { bound } else { value };
         if ui.is_enabled() && !empty && committed != *self.value {
@@ -701,6 +780,15 @@ mod input_tests;
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, Rect};
+
+    fn advance(value: i32, rows: f64, carry: &mut f64, lo: i32, hi: i32) -> i32 {
+        Wheel {
+            lo,
+            hi,
+            wrap: false,
+        }
+        .advance(value, rows, carry)
+    }
 
     #[test]
     fn cyclic_motion_crosses_negative_and_full_integer_bounds() {

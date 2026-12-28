@@ -15,17 +15,20 @@
 //! }
 //! ```
 
-use crate::{GlassSurface, Palette, VerticalScrollBar, typography::TextStyles};
+use crate::{
+    GlassSurface, Palette, VerticalScrollBar,
+    list_popup::{RecordedRows, fit_recording, replay_rows},
+    typography::TextStyles,
+};
 use egui::{
     Align, Context, Event, Frame, Id, InnerResponse, LayerId, Margin, Order, PointerButton, Popup,
     PopupCloseBehavior, Rect, Response, ScrollArea, Sense, TouchPhase, Ui,
     emath::{RectAlign, TSTransform},
-    epaint::ClippedShape,
     pos2,
     scroll_area::ScrollBarVisibility,
     vec2,
 };
-use std::{f32::consts::TAU, sync::Arc};
+use std::f32::consts::TAU;
 
 mod back;
 pub use back::*;
@@ -102,8 +105,7 @@ struct Picture {
     palette: Palette,
     mask: egui::Color32,
     scroll: Id,
-    rows: Arc<[ClippedShape]>,
-    _textures: crate::icon::RecordedTextures,
+    rows: RecordedRows,
 }
 
 #[derive(Clone, Default)]
@@ -293,52 +295,6 @@ pub(crate) fn popup_rows<R>(
     (scroll.inner, scroll.id)
 }
 
-// Move the display list out of the input layer. The retained copy lives only
-// through this opening and its exit, including any interrupted dismissal.
-pub(crate) fn take_rows(ctx: &Context, layer: LayerId, start: usize) -> Arc<[ClippedShape]> {
-    ctx.graphics_mut(|graphics| {
-        let list = graphics.entry(layer);
-        let end = list.next_idx().0;
-        let mut rows = Vec::with_capacity(end - start);
-        for i in start..end {
-            list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
-                let shape = std::mem::replace(&mut item.shape, egui::Shape::Noop);
-                if !matches!(shape, egui::Shape::Noop) {
-                    rows.push(ClippedShape {
-                        clip_rect: item.clip_rect,
-                        shape,
-                    });
-                }
-            });
-        }
-        rows.into()
-    })
-}
-
-// Transforming even by the identity makes epaint copy a shared mesh, which
-// would detach each settled text run from its cached glyph atlas geometry.
-pub(crate) fn replay_rows(
-    painter: &egui::Painter,
-    rows: &[ClippedShape],
-    panel: Rect,
-    transform: TSTransform,
-) {
-    let panel = panel.intersect(painter.clip_rect());
-    if !panel.is_positive() || painter.opacity() <= 0. || !painter.is_visible() {
-        return;
-    }
-    for row in rows {
-        let clip = panel.intersect(transform * row.clip_rect);
-        if clip.is_positive() {
-            let mut shape = row.shape.clone();
-            if transform != TSTransform::IDENTITY {
-                shape.transform(transform);
-            }
-            painter.with_clip_rect(clip).add(shape);
-        }
-    }
-}
-
 // GlassPopupDefaults keys both the pressed ink and the stack mask to the
 // actual background luminance, including custom and dynamic schemes.
 fn dark_background(background: egui::Color32) -> bool {
@@ -434,6 +390,15 @@ pub(crate) fn clear_transform(ctx: &Context, layer: LayerId) {
 }
 
 impl Picture {
+    fn replay_area(&self, popup: &GlassPopup<'_>) -> Rect {
+        let host = popup.host();
+        if self.rows.host == host || !host.is_positive() {
+            return self.area;
+        }
+        let fit = fit_recording(self.area.size(), available_size(host));
+        popup.placement(host)(self.area.size() * fit)
+    }
+
     fn paint(
         &self,
         ctx: &Context,
@@ -446,7 +411,7 @@ impl Picture {
         }
         let alpha = motion.back.popup_fraction(motion.alpha);
         let t = motion.back.popup_fraction(motion.progress).max(0.);
-        let rect = popup.frame(self.area, motion);
+        let rect = popup.frame(self.replay_area(popup), motion);
         if ctx.will_discard() || (popup.dropdown && (alpha <= 0. || (motion.open && t <= 0.1))) {
             return rect;
         }
@@ -464,9 +429,13 @@ impl Picture {
         let transform = row_transform(self.area, rect);
         // Sample the texture again at the current panel bounds. Scale
         // only the row display list, including the scroll thumb.
-        replay_rows(&paint, &self.rows, rect, transform);
+        replay_rows(&paint, &self.rows.shapes, rect, transform);
         rect
     }
+}
+
+fn available_size(host: Rect) -> egui::Vec2 {
+    (host.size() - vec2(24., 24.)).max(egui::Vec2::splat(1.))
 }
 
 /// Miuix menu with automatic anchor toggling and an inert exit animation.
@@ -537,6 +506,12 @@ impl<'a> GlassPopup<'a> {
     fn origin(&self) -> Rect {
         self.value_anchor
             .unwrap_or_else(|| transform::origin(self.anchor))
+    }
+    fn placement(&self, host: Rect) -> impl Fn(egui::Vec2) -> Rect {
+        let gap = self.transform.as_ref().map_or(0., |t| t.gap);
+        let origin = self.origin().translate(vec2(0., gap));
+        let edge = self.edge();
+        move |size| transform::place(origin, host, size, edge, false)
     }
     fn frame(&self, area: Rect, motion: &Reveal) -> Rect {
         if !area.is_positive() {
@@ -670,7 +645,7 @@ impl<'a> GlassPopup<'a> {
         state.update(now, open, animate);
         let mut response = None;
         if open && host.is_positive() && (!stacked || state.picture.is_none()) {
-            let available = (host.size() - vec2(24., 24.)).max(egui::Vec2::splat(1.));
+            let available = available_size(host);
             let height = available.y.min(416.);
             let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
             let mut captured = None;
@@ -680,9 +655,7 @@ impl<'a> GlassPopup<'a> {
                 .width
                 .unwrap_or(expected.x.clamp(200., 288.))
                 .min(available.x);
-            let gap = self.transform.as_ref().map_or(0., |t| t.gap);
-            let origin = self.origin().translate(vec2(0., gap));
-            let placement = |size| transform::place(origin, host, size, self.edge(), false);
+            let placement = self.placement(host);
             let bounds = placement(vec2(width, expected.y.min(height)));
             let visible = self.frame(bounds, &state);
             let transform = row_transform(bounds, visible);
@@ -746,14 +719,13 @@ impl<'a> GlassPopup<'a> {
                 {
                     ctx.request_discard("Align measured glass popup to its anchor");
                 }
-                let rows = take_rows(ctx, layer, start);
+                let previous = state.picture.take().map(|p| p.rows);
                 state.picture = Some(Picture {
                     area: r.response.rect,
                     palette,
                     mask,
                     scroll,
-                    _textures: crate::icon::RecordedTextures::capture(ctx, &rows),
-                    rows,
+                    rows: RecordedRows::capture(ctx, layer, start, host, previous),
                 });
             }
         }
@@ -805,6 +777,12 @@ impl<'a> GlassPopup<'a> {
             }
             return response;
         }
+        // Stacked primaries stay visible without running their row callbacks.
+        if response.is_none()
+            && let Some(picture) = &mut state.picture
+        {
+            picture.rows.refresh(ctx);
+        }
         if let Some(picture) = &state.picture {
             state.frame = Some(picture.paint(ctx, replay_layer(ctx, layer), &self, &state));
         }
@@ -829,7 +807,10 @@ impl<'a> GlassPopup<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{CentralPanel, Event, Modifiers, PointerButton, Pos2, RawInput, Sense};
+    use egui::{
+        CentralPanel, Event, Modifiers, PointerButton, Pos2, RawInput, Sense, epaint::ClippedShape,
+    };
+    use std::sync::Arc;
 
     #[test]
     fn settled_replay_keeps_the_shared_mesh_and_zero_opacity_emits_nothing() {

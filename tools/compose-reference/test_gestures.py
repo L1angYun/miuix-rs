@@ -44,6 +44,10 @@ def script(action):
         page, pixels = sample(action, stage)
         records.append((frame, f"capture\t{frame}\t{g.nanos(frame)}\t{stage}"))
         records.append((frame, f"node\t{frame}\tnull\tRect.fromLTRB(0.0, 0.0, 1.0, 1.0)\tTitle"))
+        if action == "scroll":
+            y = 260 if stage in ("early", "middle", "settled") else 360
+            rect = f"Rect.fromLTRB(49.0, {y}.0, 270.0, {y+32}.0)"
+            records.append((frame, f"node\t{frame}\tnull\t{rect}\tBasic Component"))
         records.append((frame, f"selected\t{frame}\t{stage}\t{page}"))
         records.append((frame, f"position\t{frame}\t{stage}\t{pixels}"))
         if stage == "idle":
@@ -55,6 +59,22 @@ def script(action):
 def redraw(dest):
     for name in g.capture_names(dest.parent):
         (dest / name).write_bytes((dest.parent / name).read_bytes())
+
+
+def timeline_text(compose):
+    # Exercise distinct font bearings with the same displacement at each frame.
+    lines = ["scene\tframe\tpage\tposition\tbodyTopPx"]
+    for prefix, (_, _, action) in g.SCENES.items():
+        stages = {frame: stage for stage, frame in g.STAGES[action].items()}
+        for i in range(3, max(stages) + 1):
+            if i in stages:
+                page, pixels = sample(action, stages[i])
+            top = ""
+            if action == "scroll":
+                top = (360 if compose else 368) - (100 if 5 <= i <= 64 else 0)
+            position = pixels if compose else pixels / 720
+            lines.append(f"{prefix}\t{i}\t{page}\t{position}\t{top}")
+    return "\n".join(lines) + "\n"
 
 
 class GesturesTest(unittest.TestCase):
@@ -75,6 +95,9 @@ class GesturesTest(unittest.TestCase):
             self.assertIn(name, names)
         self.assertEqual(list(g.STAGES["hold"].values()), [3, 9, 46, 47, 52, 59, 107, 169])
         self.assertEqual(g.nanos(22), 366666667)
+        timeline = timeline_text(True).splitlines()[1:]
+        self.assertEqual(len(timeline), 3000)
+        self.assertEqual(sum("-scroll\t" in row for row in timeline), 738)
 
     def test_capture_selection_event_and_position_must_be_well_formed(self):
         path = self.root / "click.tsv"
@@ -148,7 +171,7 @@ class GesturesTest(unittest.TestCase):
         self.assertEqual(g.pager_pixels(.464979), 335)
         self.assertEqual(g.pager_pixels(1.8363379), 1322)
 
-    def setup_capture(self, all_actions=False):
+    def setup_capture(self, all_actions=False, continuous=False):
         # Keep one scene per gesture. Use real 720 x 1563 PNGs and the production crop.
         scenes = {prefix: scene for prefix, scene in g.SCENES.items()
                   if prefix == "light-original" or (all_actions and prefix.startswith("light-original-"))}
@@ -168,6 +191,9 @@ class GesturesTest(unittest.TestCase):
             page, pixels = sample(action, stage)
             frames.append(f"{name}\t{frame}\t{page}\t{pixels / 720}")
         (self.rust / "frames.tsv").write_text("\n".join(frames) + "\n", encoding="utf-8")
+        if continuous:
+            for folder in (self.compose, self.rust):
+                (folder / g.TIMELINE).write_text(timeline_text(folder == self.compose), encoding="utf-8")
         ref = g.record(self.compose, "compose", g.REVISION, redraw)
         g.record(self.rust, "rust", "a" * 64, redraw, ref)
         return ref
@@ -205,6 +231,120 @@ class GesturesTest(unittest.TestCase):
                 g.record(self.rust, "rust", "b" * 64, incomplete, reference)
             self.assertFalse((self.rust / "manifest.json").exists())
             self.assertTrue((self.rust / missing).exists())
+
+    def test_new_recordings_require_a_matching_timeline_on_both_sides(self):
+        legacy = self.setup_capture()
+        with self.assertRaisesRegex(ValueError, "timeline.tsv"):
+            g.record(self.compose, "compose", g.REVISION, redraw, require_timeline=True)
+        (self.compose / g.TIMELINE).write_text(timeline_text(True))
+        reference = g.record(self.compose, "compose", g.REVISION, redraw, require_timeline=True)
+        self.assertIn(g.TIMELINE, reference["sha256"])
+        with self.assertRaisesRegex(ValueError, "timeline.tsv"):
+            g.record(self.rust, "rust", "a" * 64, redraw, reference)
+        (self.rust / g.TIMELINE).write_text(timeline_text(False))
+        with self.assertRaisesRegex(ValueError, "timeline.tsv"):
+            g.record(self.rust, "rust", "a" * 64, redraw, legacy)
+        g.record(self.rust, "rust", "a" * 64, redraw, reference)
+        (self.rust / g.TIMELINE).write_text(timeline_text(False) + "\n")
+        with self.assertRaisesRegex(ValueError, "timeline.tsv"):
+            g.compare(self.root)
+
+    def test_timeline_requires_ordered_frames_valid_body_anchors_and_agreement_with_png_samples(self):
+        self.setup_capture(all_actions=True, continuous=True)
+        path = self.compose / g.TIMELINE
+        original = path.read_text()
+        captures = g.reference_frames(self.compose)
+        for before, after in [
+            ("bodyTopPx", "unused"),
+            ("light-original\t4\tHome\t0\t\n", ""),
+            ("light-original\t4", "light-original\t3"),
+            ("light-original\t4", "light-docked\t4"),
+            ("\t4\tHome\t0\t", "\t4\tHome\t0\t360"),
+            ("\t4\tHome\t0", "\t4\tHome\tNaN"),
+            ("\t4\tHome\t0", "\t4\tMissing\t0"),
+            ("\t10\tIcon\t0", "\t10\tHome\t0"),
+            ("\t15\tIcon\t180", "\t15\tIcon\t181"),
+            ("\t5\tHome\t0\t260", "\t5\tHome\t0\t"),
+            ("\t5\tHome\t0\t260", "\t5\tHome\t0\t1563"),
+            ("\t5\tHome\t0\t260", "\t5\tHome\t0\t360.5"),
+            ("\t9\tHome\t0\t260", "\t9\tHome\t0\t259"),
+            ("\t64\tHome\t0\t260", "\t64\tHome\t0\t360"),
+            ("\t125\tHome\t0\t360", "\t125\tHome\t0\t361"),
+            ("\t125\tHome\t0\t360", "\t125\tHome\t0\t360\nextra"),
+        ]:
+            with self.subTest(before=before, after=after):
+                self.assertIn(before, original)
+                path.write_text(original.replace(before, after, 1))
+                with self.assertRaisesRegex(ValueError, "timeline.tsv"):
+                    g.timeline(self.compose, "compose", captures)
+
+    def test_no_scroll_cannot_pass_even_with_matching_selected_page_and_pager(self):
+        self.setup_capture(all_actions=True, continuous=True)
+        expected = g.timeline(self.compose, "compose", g.reference_frames(self.compose))
+        replay = g.timeline(self.rust, "rust", g.rust_frames(self.rust))
+        exact = g.timeline_summary(list(g.timeline_rows(expected, replay)))
+        self.assertEqual(exact["mismatches"], [])
+        self.assertEqual(exact["frames"], 500)
+        self.assertEqual(exact["verticalMatches"], 123)
+        for key, (page, pos, y) in replay.items():
+            if y is not None:
+                replay[key] = page, pos, 0
+        actual = g.timeline_summary(list(g.timeline_rows(expected, replay)))
+        self.assertEqual(actual["selectionMatches"], actual["frames"])
+        self.assertEqual(actual["positionMatches"], actual["frames"])
+        self.assertEqual(actual["verticalMatches"], 63)
+        self.assertEqual(actual["maxAbsDeltaVerticalPixels"], 100)
+        self.assertEqual(actual["mismatches"][0]["frame"], 5)
+
+    def test_reverse_endpoint_is_measured_not_forced_to_idle(self):
+        self.setup_capture(all_actions=True, continuous=True)
+        records = self.compose / "light-original-scroll.tsv"
+        track = self.compose / g.TIMELINE
+        node_text, track_text = records.read_text(), track.read_text()
+        for top in (359, 260):
+            records.write_text(node_text.replace("125\tnull\tRect.fromLTRB(49.0, 360.0, 270.0, 392.0)",
+                                                 f"125\tnull\tRect.fromLTRB(49.0, {top}.0, 270.0, {top+32}.0)"))
+            track.write_text(track_text.replace("125\tHome\t0\t360", f"125\tHome\t0\t{top}"))
+            captures = g.reference_frames(self.compose)
+            if top == 260:
+                with self.assertRaisesRegex(ValueError, "Reverse wheel"):
+                    g.timeline(self.compose, "compose", captures)
+                continue
+            expected = g.timeline(self.compose, "compose", captures)
+            replay = g.timeline(self.rust, "rust", g.rust_frames(self.rust))
+            wrong = g.timeline_summary(list(g.timeline_rows(expected, replay)))["mismatches"]
+            self.assertEqual([(row["frame"], row["deltaVerticalPixels"]) for row in wrong], [(125, -1)])
+
+    def test_transient_errors_fail_even_when_all_png_samples_agree(self):
+        reference = self.setup_capture(all_actions=True, continuous=True)
+        path = self.rust / g.TIMELINE
+        path.write_text(path.read_text()
+                        .replace("light-original\t11\tIcon", "light-original\t11\tHome")
+                        .replace("light-original\t12\tIcon\t0.0", "light-original\t12\tIcon\t0.25")
+                        .replace("-scroll\t65\tHome\t0.0\t368", "-scroll\t65\tHome\t0.0\t367"))
+        g.record(self.rust, "rust", "a" * 64, redraw, reference)
+        html = self.root / "reports"
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+            self.assertEqual(g.main(["--output", str(self.root), "--html", str(html)]), 1)
+        self.assertIn("light-original-scroll frame 65", err.getvalue())
+        report = json.loads((self.root / "metrics.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["mismatches"], [])
+        self.assertEqual(report["positionMismatches"], [])
+        stats = report["timeline"]
+        self.assertEqual((stats["selectionMatches"], stats["positionMatches"]), (499, 499))
+        self.assertEqual((stats["verticalMatches"], stats["verticalFrames"]), (122, 123))
+        self.assertEqual((stats["maxAbsDeltaPixels"], stats["maxAbsDeltaVerticalPixels"]), (180, 1))
+        self.assertEqual([row["frame"] for row in stats["mismatches"]], [11, 12, 65])
+        for action, wrong in [("click", [11, 12]), ("scroll", [65]), ("drag", []), ("hold", [])]:
+            page = (html / (action + ".html")).read_text(encoding="utf-8")
+            payload = json.loads(re.search(r"const payload\s*=\s*([^\n]+);", page)[1])
+            self.assertEqual([row["frame"] for row in payload["timeline"]["mismatches"]], wrong)
+            early = next(row for row in payload["items"] if row["stage"] == "early")
+            if action == "scroll":
+                self.assertEqual((early["expectedVerticalPixels"], early["verticalPixels"]), (100, 100))
+                self.assertEqual(early["deltaVerticalPixels"], 0)
+            else:
+                self.assertNotIn("verticalPixels", early)
 
     def test_clock_check_and_missing_extra_or_misaligned_samples_fail_closed(self):
         self.setup_capture()
@@ -313,7 +453,7 @@ class GesturesTest(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
     def test_source_preparation_and_reuse_call_the_dedicated_entry_point(self):
-        self.setup_capture()
+        self.setup_capture(continuous=True)
         build = self.root / "build"
         app = build / "example/shared"
         harness = app / "src/desktopMain/kotlin/GestureProbe.kt"

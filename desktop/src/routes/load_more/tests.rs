@@ -373,6 +373,25 @@ fn last_drag_sample_on_release_is_applied_once() {
 }
 
 #[test]
+fn hover_after_lift_in_the_same_input_batch_never_reverses_a_fling() {
+    let mut s = Scene::new(false);
+    let start = pos2(160., 300.);
+    let end = pos2(160., 200.);
+    s.step(vec![Event::PointerMoved(start), button(start, true)]);
+    s.step(vec![Event::PointerMoved(pos2(160., 250.))]);
+    s.step(vec![
+        Event::PointerMoved(end),
+        button(end, false),
+        Event::PointerMoved(pos2(160., 430.)),
+    ]);
+    assert_eq!(s.page.motion.scroll, 100.);
+    assert_eq!(s.page.motion.over, 0.);
+    assert!(s.page.motion.fling < 0.);
+    s.step(vec![]);
+    assert!(s.page.motion.scroll > 100.);
+}
+
+#[test]
 fn a_held_overscroll_can_resume_into_the_appended_rows_without_a_reset() {
     let mut s = Scene::new(false);
     let initial = s.rows();

@@ -4,6 +4,8 @@
 // GlassDialogDemo and GlassBottomSheetDemo.
 
 pub(crate) mod action_frames;
+#[cfg(test)]
+mod search_tests;
 
 use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
@@ -168,7 +170,11 @@ impl GlassPage {
             page.disable();
         }
         page.set_opacity(ui.opacity() * opacity);
-        let back = self.content(&mut page, effects, scale, blur);
+        // The search surface and modal stack draw independently. Keep their
+        // material, but skip the page (including blur callbacks) at zero alpha.
+        // The scroll area restores its offset from the same ID on fade-in.
+        crate::gpu::glass_preview(ui.ctx(), self.material);
+        let back = page.opacity() > 0. && self.content(&mut page, effects, scale, blur);
         if ui.is_enabled() {
             self.overlays(ui);
             // GlassPage.kt leaves the results slot empty. Applications with
@@ -180,7 +186,6 @@ impl GlassPage {
 
     fn content(&mut self, ui: &mut Ui, effects: &mut Effects, scale: f32, blur: f32) -> bool {
         let screen = ui.max_rect();
-        crate::gpu::glass_preview(ui.ctx(), self.material);
         if self.wallpaper {
             effects.background(ui, screen.expand(5.));
         }
@@ -226,7 +231,7 @@ impl GlassPage {
         let layer = ui.layer_id();
         let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
         let (back, band) = self.top_bar(ui, screen, offset);
-        if scale < 1. && ui.opacity() > 0. {
+        if scale < 1. {
             let transform =
                 egui::emath::TSTransform::new(band.center().to_vec2() * (1. - scale), scale);
             ui.ctx().graphics_mut(|graphics| {

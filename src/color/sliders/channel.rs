@@ -6,6 +6,7 @@ use super::{ALPHA, ColorSpace, HEIGHT, checkerboard, describe, interact, paint};
 use crate::{
     color::picker_width,
     color_space::{Hsv, OkHsv, OkLab, OkLch},
+    controls::SliderHapticEffect,
     typography::platform_dp,
 };
 use egui::{Response, Sense, Ui, Widget, vec2};
@@ -66,6 +67,7 @@ pub struct ColorSlider<'a> {
     channel: usize,
     channels: [f32; 3],
     width: Option<f32>,
+    haptic_effect: SliderHapticEffect,
 }
 
 impl<'a> ColorSlider<'a> {
@@ -105,10 +107,16 @@ impl<'a> ColorSlider<'a> {
         )
     }
 
-    /// Use a fixed width in points. The default fills the available width,
-    /// with the same 52-point minimum as [`crate::ColorPicker`].
+    /// Use a fixed width in points, limited to the space in the row.
+    /// The default fills the available width.
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
+        self
+    }
+
+    /// Set pointer feedback. Defaults to [`SliderHapticEffect::Edge`].
+    pub fn haptic_effect(mut self, effect: SliderHapticEffect) -> Self {
+        self.haptic_effect = effect;
         self
     }
 
@@ -130,19 +138,26 @@ impl<'a> ColorSlider<'a> {
             channel,
             channels,
             width: None,
+            haptic_effect: SliderHapticEffect::default(),
         }
     }
 }
 
 impl Widget for ColorSlider<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let width = picker_width(ui, self.width);
+        // The standalone slider fills its slot, including slots too narrow
+        // for thumb travel. The composite picker has its own minimum width.
+        let width = self
+            .width
+            .filter(|n| n.is_finite())
+            .unwrap_or_else(|| picker_width(ui, None))
+            .clamp(0., ui.available_width().max(0.));
         let size = vec2(width, platform_dp(ui, HEIGHT));
         let (rect, slot) = ui.allocate_exact_size(size, Sense::hover());
         let id = slot.id.with(("color_slider", self.space, self.channel));
         let before = self.space.position(self.channel, *self.value);
         let mut position = before;
-        let (mut hit, dragging) = interact(ui, id, rect, &mut position);
+        let (mut hit, dragging) = interact(ui, id, rect, &mut position, self.haptic_effect);
         if position != before {
             let next = self.space.component(self.channel, position);
             if next != *self.value {
@@ -156,7 +171,7 @@ impl Widget for ColorSlider<'_> {
             self.space.names()[self.channel]
         };
         describe(&hit, *self.value, name);
-        if ui.is_rect_visible(rect) {
+        if rect.is_positive() && ui.is_rect_visible(rect) {
             if self.channel == ALPHA {
                 checkerboard(ui, rect);
             }

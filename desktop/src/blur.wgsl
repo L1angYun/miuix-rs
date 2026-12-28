@@ -54,9 +54,8 @@ fn luminosity(d: vec3f, l: f32) -> vec3f {
 }
 
 // GlassMaterials.kt applies ordered blends to straight, gamma-encoded channels.
-fn material(rgb: vec3f) -> vec3f {
+fn material(rgb: vec3f, light: bool) -> vec3f {
     let preset = params.ramp.x;
-    let light = params.kernel.w == 0.0 || params.kernel.w == 5.0;
     if preset == 2.0 {
         if light {
             // Overlay #33f9f9f9 then hard light #b3ffffff.
@@ -353,7 +352,10 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
             if color.a > 0.0039 && color.a < 0.996 {
                 color = vec4f(color.rgb / color.a, 1.0);
             }
-            if params.demo.x != 0.0 {
+            if params.demo.w >= 5.0 && color.a > 0.0 {
+                let rgb = material(color.rgb / color.a, params.demo.w == 5.0);
+                color = floor(vec4f(rgb * color.a, color.a) * 255.0 + 0.5) / 255.0;
+            } else if params.demo.x != 0.0 {
                 color = vec4f(demo_blend(color.rgb), color.a);
             }
         }
@@ -362,11 +364,18 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
     // The original scale, not the ratio of rounded dimensions, sets the
     // upsample phase. Noise and DstIn stay at the full output resolution.
     let uv = mix(params.region.xy, params.region.zw, v.uv);
-    let mask = textureSampleLevel(coverage, bilinear, uv, 0.0).a;
-    if params.demo.z == 2.0 && mask == 0.0 { return vec4f(0.0); }
+    // Ordinary navigation uses the fixed Gaussian without a coverage pass.
+    var mask = 1.0;
+    if params.demo.z != 0.0 {
+        mask = textureSampleLevel(coverage, bilinear, uv, 0.0).a;
+        if params.demo.z == 2.0 && mask == 0.0 { return vec4f(0.0); }
+    }
     var color: vec4f;
-    if stage == 4.0 {
-        let at = (uv - params.ramp.xy) * params.ramp.zw;
+    if stage == 4.0 || stage == 6.0 {
+        var at = (uv - params.ramp.xy) * params.ramp.zw;
+        // The final upscale clamps to the glass consumer's pixel centers.
+        // Transparent padding belongs to the blur, not the upsample.
+        if stage == 6.0 { at = clamp(at, params.bounds.xy, params.bounds.zw); }
         color = textureSampleLevel(source, bilinear, at, 0.0);
     } else {
         let at = clamp(uv, params.bounds.xy, params.bounds.zw);
@@ -538,6 +547,7 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
     // Resolve to the same eight-bit grid as the Rgba8Unorm intermediate.
     // A surface close to a half step can otherwise round differently at
     // the render target boundary on different adapters.
-    let result = vec4f(material(sum.rgb / sum.a) * sum.a, sum.a);
+    let light = kernel.w == 0.0 || kernel.w == 5.0;
+    let result = vec4f(material(sum.rgb / sum.a, light) * sum.a, sum.a);
     return floor(result * 255.0 + 0.5) / 255.0;
 }

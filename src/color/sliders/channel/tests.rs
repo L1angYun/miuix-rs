@@ -51,6 +51,218 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
+fn picker_and_palette_alpha_tracks_share_the_standalone_edge_feedback() {
+    use crate::haptic::{HapticFeedbackType::GestureThresholdActivate, take_haptic_events};
+    for kind in 0..3 {
+        let ctx = Context::default();
+        let mut tint = Hsv::new(120., 100., 100.).with_alpha(0.5);
+        let mut color = tint.to_color();
+        let mut draw = |events, effect| {
+            let (hit, _) = frame(&ctx, events, |ui| match kind {
+                0 => ui.add(ColorSlider::hsv(&mut tint, HsvChannel::Alpha).haptic_effect(effect)),
+                1 => ui.add(
+                    crate::ColorPicker::new(&mut color)
+                        .show_preview(false)
+                        .haptic_effect(effect),
+                ),
+                _ => ui.add(crate::ColorPalette::grid(&mut color).show_preview(false)),
+            });
+            let events = take_haptic_events(&ctx)
+                .into_iter()
+                .map(|e| e.kind)
+                .collect::<Vec<_>>();
+            (hit, events)
+        };
+        let edge = SliderHapticEffect::default();
+        let (initial, events) = draw(vec![], edge);
+        assert!(events.is_empty());
+        let alpha = crate::color::sliders::bottom(initial.rect);
+        if kind == 2 {
+            let grid = Rect::from_min_max(
+                initial.rect.min,
+                egui::pos2(initial.rect.right(), alpha.top() - 12.),
+            );
+            assert!(draw(click(grid, 0.3), edge).1.is_empty());
+        }
+        assert_eq!(draw(click(alpha, 1.), edge).1, [GestureThresholdActivate]);
+        assert!(draw(click(alpha, 1.), edge).1.is_empty());
+        if kind != 2 {
+            let (hit, events) = draw(click(alpha, 0.), SliderHapticEffect::None);
+            assert!(hit.changed() && events.is_empty());
+        }
+    }
+}
+
+#[test]
+fn batched_color_drag_preserves_edge_reentry_when_the_pointer_returns_to_its_start() {
+    use crate::haptic::{HapticFeedbackType::GestureThresholdActivate, take_haptic_events};
+    let ctx = Context::default();
+    let mut color = Hsv::new(120., 100., 100.).with_alpha(0.25);
+    let mut draw = |events| {
+        let (hit, _) = frame(&ctx, events, |ui| {
+            ui.add(ColorSlider::hsv(&mut color, HsvChannel::Alpha).width(266.))
+        });
+        (hit, color, take_haptic_events(&ctx))
+    };
+    let rect = draw(vec![]).0.rect;
+    let mut down = click(rect, 0.25);
+    down.pop();
+    draw(down);
+    let mid = rect.center();
+    let (hit, previous, events) = draw(vec![Event::PointerMoved(mid)]);
+    assert!(hit.changed() && events.is_empty());
+    let (hit, after, events) = draw(vec![
+        Event::PointerMoved(rect.right_center()),
+        Event::PointerMoved(mid),
+        Event::PointerMoved(rect.left_center()),
+        Event::PointerMoved(mid),
+    ]);
+    assert!(!hit.changed());
+    assert_eq!(after, previous);
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.source == hit.id && e.kind == GestureThresholdActivate)
+    );
+}
+
+#[test]
+fn trailing_slots_keep_the_parents_reading_direction_for_paint_pointer_and_keys() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut color = Hsv::new(0., 100., 0.);
+        let mut draw = |events| {
+            let (hit, output) = frame(&ctx, events, |ui| {
+                let row = egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                ui.scope_builder(row, |ui| {
+                    crate::Preference::new("Value")
+                        .show(ui, |ui| {
+                            // Trailing actions are packed from the end of the row.
+                            assert_ne!(ui.layout().prefer_right_to_left(), rtl);
+                            ui.add(ColorSlider::hsv(&mut color, HsvChannel::Value).width(146.))
+                        })
+                        .inner
+                })
+                .inner
+            });
+            (hit, output, color.v)
+        };
+        let (hit, output, _) = draw(vec![]);
+        let first = if rtl { Color32::RED } else { Color32::BLACK };
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Mesh(m) if m.vertices.len() == 4 && m.vertices[0].color == first
+        )));
+        let selected = draw(click(hit.rect, 0.25)).2;
+        assert_eq!(selected, if rtl { 75. } else { 25. });
+        let next = draw(vec![key(Key::ArrowRight, Modifiers::NONE)]).2;
+        assert!((next - if rtl { 74. } else { 26. }).abs() < 0.001);
+    }
+}
+
+#[test]
+fn pending_taps_keep_the_down_geometry_and_thumb_hit_across_reflow() {
+    for on_thumb in [false, true] {
+        let ctx = Context::default();
+        let draw = |events, left, width, value| {
+            let mut color = Hsv::new(0., 100., value);
+            let (hit, _) = frame(&ctx, events, |ui| {
+                let area = Rect::from_min_size(egui::pos2(left, 0.), vec2(width, HEIGHT));
+                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                row.add(ColorSlider::hsv(&mut color, HsvChannel::Value))
+            });
+            (hit, color.v)
+        };
+        let initial = if on_thumb { 25. } else { 0. };
+        let rect = draw(vec![], 0., 266., initial).0.rect;
+        let mut down = click(rect, 0.25);
+        let up = down.pop().unwrap();
+        assert!(!draw(down, 0., 266., initial).0.changed());
+        let (hit, value) = draw(vec![up], if on_thumb { 20. } else { 0. }, 146., 80.);
+        assert_eq!(hit.changed(), !on_thumb);
+        assert_eq!(value, if on_thumb { 80. } else { 25. });
+    }
+}
+
+#[test]
+fn cancelled_touch_cannot_replay_a_click_and_releases_its_press_data() {
+    let ctx = Context::default();
+    let mut color = Hsv::new(120., 20., 50.);
+    let mut draw = |events| {
+        frame(&ctx, events, |ui| {
+            ui.add(ColorSlider::hsv(&mut color, HsvChannel::Saturation))
+        })
+        .0
+    };
+    let initial = draw(vec![]);
+    let key = initial.id.with("slider-down-value");
+    let held = || ctx.data(|d| d.get_temp::<Option<f32>>(key)).is_some();
+    let mut down = click(initial.rect, 0.5);
+    let up = down.pop().unwrap();
+    draw(down);
+    assert!(held());
+    draw(vec![Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos: initial.rect.center(),
+        force: None,
+    }]);
+    assert!(!held());
+    let stale = draw(vec![up]);
+    assert!(!stale.clicked() && !stale.changed());
+    let fresh = draw(click(initial.rect, 0.5));
+    assert!(fresh.clicked() && fresh.changed() && !held());
+    assert_eq!(color.s, 50.);
+}
+
+#[test]
+fn narrow_slots_never_expand_or_reverse_thumb_travel() {
+    for (available, requested, width) in [
+        (0., None, 0.),
+        (12., Some(160.), 12.),
+        (160., Some(20.), 20.),
+        (HEIGHT, None, HEIGHT),
+        (32., None, 32.),
+        (51., None, 51.),
+    ] {
+        let ctx = Context::default();
+        let mut color = Hsv::new(0., 100., 80.);
+        let mut draw = |events| {
+            let (hit, output) = frame(&ctx, events, |ui| {
+                let area = Rect::from_min_size(Pos2::ZERO, vec2(available, HEIGHT));
+                let mut row = ui.new_child(egui::UiBuilder::new().max_rect(area));
+                let mut slider = ColorSlider::hsv(&mut color, HsvChannel::Value);
+                if let Some(width) = requested {
+                    slider = slider.width(width);
+                }
+                row.add(slider)
+            });
+            for shape in ctx.tessellate(output.shapes, output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(m) = shape.primitive {
+                    assert!(m.is_valid() && m.vertices.iter().all(|v| v.pos.is_finite()));
+                }
+            }
+            (hit, color.v)
+        };
+        let (hit, value) = draw(vec![]);
+        assert_eq!(hit.rect.width(), width);
+        assert_eq!(value, 80.);
+        if width == 0. {
+            assert!(!hit.sense.is_focusable());
+            continue;
+        }
+        let mut down = click(hit.rect, 0.5);
+        let _ = down.pop();
+        draw(down);
+        let beyond = hit.rect.right_center() + vec2(30., 0.);
+        let (hit, value) = draw(vec![Event::PointerMoved(beyond)]);
+        assert!(hit.changed());
+        assert_eq!(value, if width <= HEIGHT { 0. } else { 100. });
+    }
+}
+
+#[test]
 fn all_standalone_channels_use_the_picker_gradient_and_only_edit_the_bound_field() {
     let hsv = [
         HsvChannel::Hue,

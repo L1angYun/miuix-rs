@@ -19,6 +19,7 @@ pub(crate) type EditCheck<'a> = dyn Fn(&str, CCursorRange, &str, CCursorRange) -
 
 pub(crate) struct Rules<'a> {
     pub read_only: bool,
+    pub password: bool,
     pub pending: bool,
     pub margin: egui::Margin,
     pub single: bool,
@@ -30,10 +31,50 @@ pub(crate) struct Rules<'a> {
     pub transform: Option<&'a dyn Fn(&str) -> String>,
 }
 
+impl Rules<'_> {
+    fn checks_history(&self) -> bool {
+        self.edit.is_some()
+            || self.accept.is_some()
+            || self.limit.is_some()
+            || self.char_limit < usize::MAX
+    }
+
+    // A historical snapshot already includes any insertion transform. Never
+    // run it twice or truncate the snapshot when the constraints have changed.
+    fn allows_restore(&self, before: &str, after: &str) -> bool {
+        if self
+            .limit
+            .is_some_and(|limit| after.encode_utf16().count() > limit)
+            || (self.char_limit < usize::MAX && after.chars().count() > self.char_limit)
+        {
+            return false;
+        }
+        self.accept.is_none_or(|accept| {
+            let inserted = restored_fragment(before, after);
+            inserted.is_empty() || accept(inserted)
+        })
+    }
+}
+
+// Validate only the replacement, excluding any unchanged prefix or suffix
+// (for instance a fixed unit alongside editable digits).
+fn restored_fragment<'a>(before: &str, after: &'a str) -> &'a str {
+    fn common_bytes(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b)
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum()
+    }
+    let start = common_bytes(before.chars(), after.chars());
+    let tail = common_bytes(before[start..].chars().rev(), after[start..].chars().rev());
+    &after[start..after.len() - tail]
+}
+
 /// Marked IME text lives in the editor, not the borrowed model or its undo
 /// history. Keep the exact pre-composition selection, including its direction.
 #[derive(Clone, Default)]
 struct Mark {
+    frame: u64,
     base: Option<(String, CCursorRange)>,
     text: String,
 }
@@ -46,6 +87,7 @@ pub(crate) struct Preview {
 pub(crate) struct Batch {
     pub original: Vec<Event>,
     pub submit: bool,
+    pub clears_text: bool,
 }
 
 fn selection(state: &TextEditState, text: &str) -> CCursorRange {
@@ -61,8 +103,14 @@ fn selection(state: &TextEditState, text: &str) -> CCursorRange {
 
 /// Use a temporary native editor for preedit, so even a long composition
 /// cannot create a checkpoint containing partially typed phonetic input.
-pub(crate) fn preview(ui: &Ui, id: Id, text: &str, active: bool) -> Option<Preview> {
-    preview_with_mode(ui, id, text, active, false)
+pub(crate) fn preview(
+    ui: &Ui,
+    id: Id,
+    text: &str,
+    active: bool,
+    password: bool,
+) -> Option<Preview> {
+    preview_with_mode(ui, id, text, active, false, password)
 }
 
 fn preview_with_mode(
@@ -71,6 +119,7 @@ fn preview_with_mode(
     text: &str,
     active: bool,
     single_line: bool,
+    password: bool,
 ) -> Option<Preview> {
     let key = id.with("marked-input");
     if !active || !ui.memory(|m| m.has_focus(id)) || !ui.input(|i| i.focused) {
@@ -88,6 +137,7 @@ fn preview_with_mode(
                 })
             }
             Event::Ime(ImeEvent::Preedit(s)) => Some(s.clone()),
+            Event::Cut if password => None,
             Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled)
             | Event::PointerButton { pressed: true, .. }
             | Event::WindowFocused(false)
@@ -105,6 +155,16 @@ fn preview_with_mode(
     if mark.as_deref() == Some("") || (mark.is_none() && pending.is_none()) {
         return None;
     }
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pending = pending.filter(|pending| {
+        // A layout retry belongs to the same frame. A later mount or a
+        // focus transfer must never revive another editor's phonetic input.
+        let elapsed = frame.wrapping_sub(pending.frame);
+        elapsed == 0 || (elapsed == 1 && ui.memory(|m| m.had_focus_last_frame(id)))
+    });
+    if mark.is_none() && pending.is_none() {
+        return None;
+    }
     let state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     let range = selection(&state, text);
     let pending = pending.filter(|p| {
@@ -115,6 +175,7 @@ fn preview_with_mode(
     let mut pending = if let Some(mark) = mark {
         // Keep one copy of the original query through successive updates.
         let mut pending = pending.unwrap_or_default();
+        pending.frame = frame;
         pending.text = mark;
         // A commit can be followed by the next preedit in the same OS batch.
         // Apply the commit first, then anchor the new mark to its actual result.
@@ -122,8 +183,8 @@ fn preview_with_mode(
             i.events.iter().any(|e| {
                 matches!(
                     e,
-                    Event::Ime(ImeEvent::Commit(_)) | Event::Text(_) | Event::Paste(_) | Event::Cut
-                )
+                    Event::Ime(ImeEvent::Commit(_)) | Event::Text(_) | Event::Paste(_)
+                ) || (!password && matches!(e, Event::Cut))
             })
         }) {
             pending.base = None;
@@ -133,7 +194,9 @@ fn preview_with_mode(
         }
         pending
     } else {
-        pending?
+        let mut pending = pending?;
+        pending.frame = frame;
+        pending
     };
     pending.base.get_or_insert_with(|| (text.into(), range));
     let mut display = text.to_owned();
@@ -186,8 +249,25 @@ fn editing_key(event: &Event) -> bool {
     )
 }
 
-/// Temporarily filter only this editor's events. Restore everything except
-/// handled Enter presses immediately after TextEdit.
+fn candidate_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::Enter
+                | Key::Backspace
+                | Key::Delete
+                | Key::ArrowLeft
+                | Key::ArrowRight
+                | Key::ArrowUp
+                | Key::ArrowDown,
+            pressed: true,
+            ..
+        }
+    )
+}
+
+/// Temporarily filter this editor's events. Handled IME input and Enter
+/// presses must not reach a second editor focused later in the same pass.
 pub(crate) fn filter(
     ui: &Ui,
     id: Id,
@@ -197,7 +277,10 @@ pub(crate) fn filter(
 ) -> Option<Batch> {
     if !ui.input(|i| {
         !i.events.is_empty()
-            && (rules.pending || i.events.iter().any(|e| mutates(e) || editing_key(e)))
+            && (rules.pending
+                || i.events.iter().any(|e| {
+                    mutates(e) || editing_key(e) || (rules.password && matches!(e, Event::Copy))
+                }))
     }) {
         return None;
     }
@@ -227,6 +310,17 @@ pub(crate) fn filter(
     if !focused {
         return None;
     }
+    // egui suppresses copying a password to the clipboard but still deletes
+    // the selected text on Cut. Consume both commands before simulating edits.
+    // Leave selection changes and intentional erasures in their original order.
+    if rules.password
+        && ui.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, Event::Cut | Event::Copy));
+            i.events.is_empty()
+        })
+    {
+        return None;
+    }
     let events = if rules.pending {
         // Nothing is dispatched to the temporary editor, so avoid copying
         // the IME strings and allocating a second event list for it.
@@ -234,6 +328,26 @@ pub(crate) fn filter(
     } else {
         ui.input(|i| i.events.clone())
     };
+    let mut shortcuts = events
+        .iter()
+        .filter(|e| history_action(e).is_some())
+        .count();
+    if shortcuts > 0
+        && !rules.read_only
+        && !rules.checks_history()
+        && events
+            .iter()
+            .all(|e| history_action(e).is_some() || !(mutates(e) || editing_key(e)))
+    {
+        // TextEditState::undoer() deep-clones every snapshot. Let TextEdit
+        // handle plain undo/redo in place. Prepare the hint in case it clears
+        // the text; the caller removes it if the resulting value is nonempty.
+        return Some(Batch {
+            original: events,
+            submit: false,
+            clears_text: !text.is_empty(),
+        });
+    }
     let ime = rules.pending
         || events.iter().any(|e| {
             matches!(
@@ -242,13 +356,14 @@ pub(crate) fn filter(
             )
         });
     let mut submit = false;
+    let mut clears_text = false;
     let mut filtered = Vec::with_capacity(events.len());
     // The shadow selection over a phonetic mark is for rendering only.
     // Never let clipboard commands, arrows or deletes act on it.
     if !rules.pending {
         let mut cursor = selection(&state, text);
         let mut proposal = text.to_owned();
-        let mut history = events.iter().any(|e| history_action(e).is_some()).then(|| {
+        let mut history = (shortcuts > 0 && !rules.read_only).then(|| {
             let mut history = state.undoer();
             history.feed_state(ui.input(|i| i.time), &(cursor, proposal.clone()));
             history
@@ -279,19 +394,9 @@ pub(crate) fn filter(
                 Event::Ime(_) => return false,
                 // As in egui's native IME mode, candidate selection and
                 // correction keystrokes belong to the IME, not the buffer.
-                Event::Key {
-                    key:
-                        Key::Enter
-                        | Key::Backspace
-                        | Key::Delete
-                        | Key::ArrowLeft
-                        | Key::ArrowRight
-                        | Key::ArrowUp
-                        | Key::ArrowDown,
-                    ..
-                }
-                | Event::Key { repeat: true, .. }
-                    if ime =>
+                _ if ime
+                    && (candidate_key(event)
+                        || matches!(event, Event::Key { repeat: true, .. })) =>
                 {
                     return false;
                 }
@@ -320,23 +425,27 @@ pub(crate) fn filter(
                     .is_none_or(|f| f(&proposal, previous, next, range))
             };
             if let (Some(redo), Some(history)) = (history_action(event), history.as_mut()) {
-                // A rejected undo must stay available to the next shortcut.
-                let mut copy = history.clone();
+                // The mirror can be discarded after the last shortcut. Only
+                // save it for rollback if another shortcut might need it.
+                shortcuts -= 1;
+                let rollback = (shortcuts > 0 && rules.checks_history()).then(|| history.clone());
                 let current = (cursor, proposal.clone());
                 let target = if redo {
-                    copy.redo(&current)
+                    history.redo(&current)
                 } else {
-                    copy.undo(&current)
+                    history.undo(&current)
                 };
                 let Some((range, next)) = target else {
                     return true;
                 };
-                if !accept(next, *range) {
+                if !rules.allows_restore(&proposal, next) || !accept(next, *range) {
+                    if let Some(previous) = rollback {
+                        *history = previous;
+                    }
                     return false;
                 }
                 cursor = *range;
                 proposal.clone_from(next);
-                *history = copy;
                 return true;
             }
             let (next, range) = match event {
@@ -417,17 +526,27 @@ pub(crate) fn filter(
                 filtered.push(event);
             }
         }
+        clears_text = !text.is_empty() && proposal.is_empty();
     }
     let mut original = ui.input_mut(|i| std::mem::replace(&mut i.events, filtered));
     if !rules.read_only {
         original.retain(|event| {
+            // Include the very first preedit and its correction keys, even
+            // when the preview was painted entirely on the shadow buffer.
+            if matches!(event, Event::Ime(_)) || (ime && (mutates(event) || candidate_key(event))) {
+                return false;
+            }
             !matches!(event,
                 Event::Key { key: Key::Enter, pressed: true, modifiers, .. }
-                if ime || modifiers.is_none() || (!rules.single && *modifiers == Modifiers::SHIFT)
+                if modifiers.is_none() || (!rules.single && *modifiers == Modifiers::SHIFT)
             )
         });
     }
-    Some(Batch { original, submit })
+    Some(Batch {
+        original,
+        submit,
+        clears_text,
+    })
 }
 
 fn history_action(event: &Event) -> Option<bool> {

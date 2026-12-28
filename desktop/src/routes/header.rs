@@ -5,15 +5,21 @@
 use super::{Destination, NESTED_ROUTE};
 use egui::{Id, Rect, ScrollArea, Sense, TextureId, Ui, UiBuilder, Vec2, vec2};
 use miuix::{
-    Colors, GlassTopAppBar, IconButton, LazyListScrollAdapter, Symbol, TopAppBar,
+    Colors, GlassTopAppBar, IconButton, LazyListScrollAdapter, ScrollEndHaptic, Symbol, TopAppBar,
     VerticalScrollAdapter, VerticalScrollBar,
 };
 use std::time::Duration;
 
+#[cfg(test)]
+mod haptic_tests;
+#[cfg(test)]
+mod input_tests;
 mod measure;
 #[cfg(test)]
 mod tests;
 mod wheel;
+
+const WHEEL_SETTLE_DELAY: f64 = 0.18;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TitleMotion {
@@ -23,6 +29,25 @@ pub(crate) struct TitleMotion {
     idle_at: f64,
     snap: Option<(f64, f32)>,
     wheel: wheel::Wheel,
+    boundary: ScrollEndHaptic,
+    corrected_velocity: f32,
+}
+
+// Match egui's 100 ms velocity window, but keep the owned release
+// position available separately from any later hover in its input batch.
+#[derive(Clone)]
+struct DragSamples {
+    positions: egui::util::History<f32>,
+    stationary: Option<egui::scroll_area::State>,
+}
+
+impl Default for DragSamples {
+    fn default() -> Self {
+        Self {
+            positions: egui::util::History::new(2..1000, 0.1),
+            stationary: None,
+        }
+    }
 }
 
 impl TitleMotion {
@@ -42,7 +67,15 @@ impl TitleMotion {
             self.travel = travel;
             self.snap = None;
         }
-        self.scroll = self.wheel.before(ui, self.scroll, travel, glass);
+        let previous = self.scroll;
+        self.scroll = self.wheel.before(ui, previous, travel, glass);
+        // TopAppBar.kt restarts its idle delay on each consumed title
+        // displacement, including the final tick of a line-wheel tween.
+        // A glass title can move while its list padding is still deferred.
+        if self.wheel.padding_pending() || previous.min(travel) != self.scroll.min(travel) {
+            self.idle_at = ui.input(|i| i.time) + WHEEL_SETTLE_DELAY;
+            self.snap = None;
+        }
         if self.scrolling || travel == 0. || self.scroll <= 0. || self.scroll >= travel {
             self.snap = None;
             return self.scroll;
@@ -79,11 +112,130 @@ impl TitleMotion {
     // viewport can reschedule settling. Other controls share the same input.
     fn record(&mut self, ui: &Ui, offset: f32, wheel: bool, scrolling: bool) {
         if wheel || scrolling || self.scrolling {
-            self.idle_at = ui.input(|i| i.time) + if wheel { 0.18 } else { 0. };
+            self.idle_at = ui.input(|i| i.time) + if wheel { WHEEL_SETTLE_DELAY } else { 0. };
             self.snap = None;
         }
         self.scroll = offset;
         self.scrolling = scrolling;
+    }
+
+    // ScrollArea integrates velocity after laying out its children. Keep
+    // that order and use the same friction only for a contaminated release.
+    fn kinetic(
+        &mut self,
+        ui: &Ui,
+        out: &mut egui::scroll_area::ScrollAreaOutput<bool>,
+        offset: f32,
+        dragging: bool,
+        wheel: bool,
+    ) -> f32 {
+        use egui::{Event, PointerButton};
+        let area = out.id.with("area");
+        if dragging {
+            self.corrected_velocity = 0.;
+            let (time, y) = ui.input(|i| (i.time, i.pointer.latest_pos().map(|p| p.y)));
+            let started = ui.ctx().drag_started_id() == Some(area);
+            ui.data_mut(|data| {
+                let samples = data.get_temp_mut_or_default::<DragSamples>(area);
+                if started {
+                    samples.positions.clear();
+                    samples.stationary = None;
+                }
+                if let Some(y) = y {
+                    samples.positions.add(time, y);
+                }
+                if out.state.velocity().y == 0. {
+                    samples.stationary = Some(out.state);
+                }
+            });
+            return out.state.velocity().y;
+        }
+        if wheel || !ui.is_enabled() {
+            self.corrected_velocity = 0.;
+        }
+        if ui.ctx().drag_stopped_id() == Some(area) {
+            let (time, up, mut initial, cancelled) = ui.input(|input| {
+                let mut events = input.events.iter();
+                let up = events.find_map(|event| match event {
+                    Event::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        pos,
+                        ..
+                    } => Some(pos.y),
+                    _ => None,
+                });
+                let moved_after = events.any(|event| {
+                    matches!(event, Event::PointerMoved(_) | Event::PointerButton { .. })
+                });
+                let cancelled = !input.focused
+                    || up.is_none()
+                    || input.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            Event::Touch {
+                                phase: egui::TouchPhase::Cancel,
+                                ..
+                            } | Event::WindowFocused(false)
+                        )
+                    });
+                (
+                    input.time,
+                    up.filter(|_| moved_after),
+                    input.pointer.velocity().y,
+                    cancelled,
+                )
+            });
+            let samples = ui.data_mut(|data| data.remove_temp::<DragSamples>(area));
+            if !wheel && (up.is_some() || cancelled) {
+                let mut samples = samples.unwrap_or_default();
+                initial = 0.;
+                if let Some(y) = up.filter(|y| ui.is_enabled() && !cancelled && y.is_finite()) {
+                    samples.positions.add(time, y);
+                    if samples.positions.len() >= 3 && samples.positions.duration() > 0.01 {
+                        initial = samples.positions.velocity().unwrap_or_default();
+                    }
+                }
+                // egui's kinetic velocity is private. Restore the last
+                // non-flinging state to remove both the wrong first step
+                // and its stored momentum without touching global input.
+                out.state = samples.stationary.unwrap_or_else(|| {
+                    // A drag can interrupt a previous fling before egui
+                    // clears its velocity. Rebuild the area's hit rectangle.
+                    ui.ctx().request_discard("Restore interrupted scroll area");
+                    Default::default()
+                });
+                out.state.offset.y = offset;
+                self.corrected_velocity = initial;
+                if initial == 0. {
+                    out.state.store(ui.ctx(), out.id);
+                }
+            }
+            self.boundary.begin_fling(initial);
+        }
+        if self.corrected_velocity == 0. {
+            return out.state.velocity().y;
+        }
+        let dt = ui.input(|i| i.stable_dt.clamp(0., 0.1));
+        let speed = self.corrected_velocity.abs();
+        let velocity = if speed < 20. {
+            0.
+        } else {
+            self.corrected_velocity.signum() * (speed - 1000. * dt).max(0.)
+        };
+        let next = offset - velocity * dt;
+        let max = (out.content_size.y - out.inner_rect.height()).max(0.);
+        out.state.offset.y = next.clamp(0., max);
+        out.state.store(ui.ctx(), out.id);
+        self.corrected_velocity = if out.state.offset.y == next {
+            velocity
+        } else {
+            0.
+        };
+        if self.corrected_velocity != 0. || out.state.offset.y != offset {
+            ui.ctx().request_repaint();
+        }
+        velocity
     }
 
     pub(crate) fn finish(
@@ -98,6 +250,15 @@ impl TitleMotion {
         let wheel = out.inner
             && out.state.offset.y != offset
             && ui.input(|i| i.smooth_scroll_delta.y == 0.);
+        let list_drag = ui.ctx().is_being_dragged(out.id.with("area"));
+        let first_pass = self.boundary.begin_frame(ui.ctx());
+        let velocity = if first_pass {
+            self.kinetic(ui, out, offset, list_drag, wheel)
+        } else if self.corrected_velocity != 0. {
+            self.corrected_velocity
+        } else {
+            out.state.velocity().y
+        };
         let before = out.state.offset.y;
         let title_changed = wheel || self.wheel.padding_pending();
         let extent = out.inner_rect.height();
@@ -151,12 +312,32 @@ impl TitleMotion {
         if before != out.state.offset.y || thumb.as_ref().is_some_and(|r| r.changed()) {
             out.state.store(ui.ctx(), out.id);
         }
-        let dragging = ui.ctx().is_being_dragged(out.id.with("area"))
-            || thumb.is_some_and(|r| r.dragged() || r.changed());
+        let thumb_drag = thumb.is_some_and(|r| r.dragged() || r.changed());
+        let dragging = list_drag || thumb_drag;
+        if first_pass && (dragging || wheel || velocity != 0.) {
+            // Observe the list itself, before wheel interpolation or thumb
+            // correction. A jump, snap or drag alone is never a post-fling.
+            if !thumb_drag {
+                self.boundary
+                    .on_pre_scroll((offset - before) * ui.pixels_per_point());
+            }
+            if dragging || wheel || !ui.is_enabled() {
+                self.corrected_velocity = 0.;
+                self.boundary.begin_fling(0.);
+            } else {
+                // With hidden egui scrollbars the offset is clamped but
+                // the remaining finger velocity continues to decay.
+                let max = out.content_size.y - extent;
+                if max > 0. && ((velocity > 0. && before <= 0.) || (velocity < 0. && before >= max))
+                {
+                    self.boundary.finish_overscroll(ui.ctx(), out.id, velocity);
+                }
+            }
+        }
         // A drag-only sense can capture a stationary down immediately.
         // Wait for actual vertical displacement before taking over a snap.
-        let scrolling = out.state.velocity().y != 0.
-            || (dragging && (self.scrolling || out.state.offset.y != offset));
+        let scrolling =
+            velocity != 0. || (dragging && (self.scrolling || out.state.offset.y != offset));
         self.record(ui, out.state.offset.y, wheel, scrolling);
         ui.data_mut(|d| *d.get_temp_mut_or_default::<Self>(key) = self);
         if title_changed {

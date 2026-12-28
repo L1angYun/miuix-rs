@@ -12,6 +12,8 @@ use std::{f64::consts::TAU, sync::LazyLock};
 
 mod concave;
 #[cfg(test)]
+mod projection_tests;
+#[cfg(test)]
 mod tests;
 
 const PLANES: usize = 64;
@@ -26,7 +28,7 @@ static NORMALS: LazyLock<[Vec2; PLANES]> = LazyLock::new(|| {
 });
 
 /// The source's physical outline, independent of text direction.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum NavSourceShape {
     /// Top left, top right, bottom right, bottom left in logical points.
     Corners([f32; 4]),
@@ -37,7 +39,142 @@ pub enum NavSourceShape {
     Polygon(Vec<Pos2>),
 }
 
+// One expansion is normally visible per host. Keep at most one source per
+// context and let egui discard it after one unused pass. Larger user paths
+// still use the exact same geometry, without retaining a copy of their points.
+const MAX_CACHED_POINTS: usize = PLANES * 2;
+
+#[derive(Default)]
+struct ProjectionCache {
+    entry: Option<Box<CachedSource>>,
+    used: bool,
+}
+
+impl egui::cache::CacheTrait for ProjectionCache {
+    fn update(&mut self) {
+        if !std::mem::take(&mut self.used) {
+            self.entry = None;
+        }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.entry.is_some())
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+struct CachedSource {
+    shape: NavSourceShape,
+    size: Vec2,
+    squircle: bool,
+    projection: Projection,
+}
+
+struct Projection {
+    polygon: Vec<Pos2>,
+    kernel: Option<Pos2>,
+    full: Supports,
+    coverage: Option<Coverage>,
+}
+
+struct Coverage {
+    clip: Rect,
+    points: Vec<Pos2>,
+    supports: Supports,
+}
+
+impl ProjectionCache {
+    fn get(
+        &mut self,
+        shape: &NavSourceShape,
+        size: Vec2,
+        squircle: bool,
+    ) -> Option<&mut Projection> {
+        if self
+            .entry
+            .as_ref()
+            .is_none_or(|e| e.size != size || e.squircle != squircle || e.shape != *shape)
+        {
+            let projection = Projection::new(shape, size, squircle)?;
+            self.entry = Some(Box::new(CachedSource {
+                shape: shape.clone(),
+                size,
+                squircle,
+                projection,
+            }));
+        }
+        self.used = true;
+        Some(&mut self.entry.as_mut()?.projection)
+    }
+}
+
+impl Projection {
+    fn new(shape: &NavSourceShape, size: Vec2, squircle: bool) -> Option<Self> {
+        let mut polygon = Vec::new();
+        let mut kernel = None;
+        if let NavSourceShape::Polygon(_) = shape {
+            polygon = shape.outline(Rect::from_min_size(Pos2::ZERO, size), false);
+            if polygon.is_empty() {
+                return None;
+            }
+            if !concave::convex(&polygon) {
+                kernel = Some(concave::kernel(&polygon)?);
+            }
+        }
+        #[cfg(test)]
+        projection_tests::record_full();
+        let full = NORMALS.map(|n| shape.source_support(&polygon, size, squircle, n));
+        Some(Self {
+            polygon,
+            kernel,
+            full,
+            coverage: None,
+        })
+    }
+
+    // Ancestor clipping can move independently of the source. Intersect the
+    // enclosing planes and project the visible polygon only when it changes.
+    fn update_clip(&mut self, clip: Option<Rect>) {
+        if self.coverage.as_ref().map(|c| c.clip) == clip {
+            return;
+        }
+        self.coverage = clip.map(|clip| {
+            #[cfg(test)]
+            projection_tests::record_clip();
+            let points = clip_all(rectangle(clip), &self.full);
+            let supports = NORMALS.map(|n| support(&points, n));
+            Coverage {
+                clip,
+                points,
+                supports,
+            }
+        });
+    }
+}
+
 impl NavSourceShape {
+    fn source_support(&self, polygon: &[Pos2], size: Vec2, squircle: bool, n: Vec2) -> f32 {
+        match self {
+            Self::Polygon(_) => support(polygon, n),
+            Self::Circle => {
+                let radius = size.min_elem() * 0.5;
+                box_support(size, n) - corner_gap(size, n, radius, false)
+            }
+            Self::Corners(radii) => {
+                let corner = match (n.x > 0., n.y > 0.) {
+                    (false, false) => 0,
+                    (true, false) => 1,
+                    (true, true) => 2,
+                    (false, true) => 3,
+                };
+                box_support(size, n) - corner_gap(size, n, radii[corner], squircle)
+            }
+        }
+    }
+
     /// Resolve the source's outline in window coordinates, without a repeated
     /// closing vertex. Concave polygons require a concave-capable fill.
     pub fn outline(&self, rect: Rect, squircle: bool) -> Vec<Pos2> {
@@ -80,6 +217,44 @@ impl NavSourceShape {
         squircle: bool,
         pixels_per_point: f32,
     ) -> Vec<Pos2> {
+        self.morph_with(frame, squircle, pixels_per_point, None)
+    }
+
+    pub(super) fn morph_cached(
+        &self,
+        ctx: &egui::Context,
+        frame: &NavExpandFrame,
+        squircle: bool,
+        pixels_per_point: f32,
+    ) -> Vec<Pos2> {
+        if matches!(self, Self::Polygon(points) if points.len() > MAX_CACHED_POINTS) {
+            return self.morph(frame, squircle, pixels_per_point);
+        }
+        // Move the single slot out while doing geometry. No tessellation or
+        // support computation runs under egui's context lock.
+        let mut cache = ctx.memory_mut(|m| std::mem::take(m.caches.cache::<ProjectionCache>()));
+        let path = self.morph_with(frame, squircle, pixels_per_point, Some(&mut cache));
+        // A clipped rectangle normally has at most PLANES + 4 vertices.
+        // Bound even anomalous allocations without truncating the drawn path.
+        if cache
+            .entry
+            .as_ref()
+            .and_then(|e| e.projection.coverage.as_ref())
+            .is_some_and(|c| c.points.capacity() > MAX_CACHED_POINTS)
+        {
+            cache.entry = None;
+        }
+        ctx.memory_mut(|m| *m.caches.cache::<ProjectionCache>() = cache);
+        path
+    }
+
+    fn morph_with(
+        &self,
+        frame: &NavExpandFrame,
+        squircle: bool,
+        pixels_per_point: f32,
+        cache: Option<&mut ProjectionCache>,
+    ) -> Vec<Pos2> {
         if !valid(frame.bounds) {
             return Vec::new();
         }
@@ -98,54 +273,33 @@ impl NavSourceShape {
         if !valid(frame.origin) {
             return round(radius);
         }
-        let relative = Rect::from_min_size(Pos2::ZERO, source.size());
-        let polygon = match self {
-            Self::Polygon(_) => self.outline(relative, false),
-            _ => Vec::new(),
-        };
-        let mut kernel = None;
-        if matches!(self, Self::Polygon(_)) {
-            if polygon.is_empty() {
-                return round(radius);
-            }
-            if !concave::convex(&polygon) {
-                kernel = concave::kernel(&polygon);
-                if kernel.is_none() {
-                    return round(radius);
-                }
-            }
+        if fraction <= 0. && !matches!(self, Self::Polygon(_)) {
+            return self.outline(source, squircle);
         }
+        let mut fresh;
+        let projection = match cache {
+            Some(cache) => cache.get(self, source.size(), squircle),
+            None => {
+                fresh = Projection::new(self, source.size(), squircle);
+                fresh.as_mut()
+            }
+        };
+        let Some(projection) = projection else {
+            return round(radius);
+        };
         if fraction <= 0. {
             return self.outline(source, squircle);
         }
 
-        // Compute the source support in source-local points. For an ancestor
-        // clip, intersect the 64 enclosing half-planes with the visible box
-        // before projecting it. The invisible portion cannot constrain the page.
-        let full_support = |n: Vec2| match self {
-            Self::Polygon(_) => support(&polygon, n),
-            Self::Circle => {
-                let radius = source.size().min_elem() * 0.5;
-                box_support(source.size(), n) - corner_gap(source.size(), n, radius, false)
-            }
-            Self::Corners(radii) => {
-                let corner = match (n.x > 0., n.y > 0.) {
-                    (false, false) => 0,
-                    (true, false) => 1,
-                    (true, true) => 2,
-                    (false, true) => 3,
-                };
-                box_support(source.size(), n)
-                    - corner_gap(source.size(), n, radii[corner], squircle)
-            }
-        };
-        let full = NORMALS.map(full_support);
         let clip = frame.origin.translate(-source.min.to_vec2());
-        let coverage = (frame.origin != source).then(|| clip_all(rectangle(clip), &full));
-        if coverage.as_ref().is_some_and(Vec::is_empty) {
+        projection.update_clip((frame.origin != source).then_some(clip));
+        let coverage = projection.coverage.as_ref();
+        if coverage.is_some_and(|c| c.points.is_empty()) {
             return round(radius);
         }
+        let support_limits = coverage.map_or(&projection.full, |c| &c.supports);
 
+        // Translation, reveal scaling and pixel clearance remain frame-local.
         let offset = source.min - frame.bounds.min;
         let target = radius.min(size.min_elem() / (2. * extension));
         let pixel = if pixels_per_point.is_finite() && pixels_per_point > 0. {
@@ -158,12 +312,17 @@ impl NavSourceShape {
         for (i, &n) in NORMALS.iter().enumerate() {
             let page = box_support(size, n);
             let source_gap = if fraction < 1. {
-                let projected = match &coverage {
-                    Some(points) => {
+                let projected = match coverage {
+                    Some(c) => {
                         let axis = n * (size / clip.size());
-                        support(points, axis) - clip.min.to_vec2().dot(axis)
+                        support(&c.points, axis) - clip.min.to_vec2().dot(axis)
                     }
-                    None => full_support(n * (size / source.size())),
+                    None => self.source_support(
+                        &projection.polygon,
+                        source.size(),
+                        squircle,
+                        n * (size / source.size()),
+                    ),
                 };
                 (page - projected).max(0.)
             } else {
@@ -177,8 +336,7 @@ impl NavSourceShape {
             let gap = lerp(source_gap..=page_gap * target, fraction);
             limits[i] = gap;
             if gap > 0. {
-                let source_limit =
-                    offset.dot(n) + coverage.as_ref().map_or(full[i], |v| support(v, n));
+                let source_limit = offset.dot(n) + support_limits[i];
                 // Fit a single corner scale in every direction. Reserve up to
                 // one physical pixel for the source's antialiased edge.
                 let clearance = (page - source_limit - fraction * pixel).max(0.);
@@ -192,8 +350,8 @@ impl NavSourceShape {
             *limit = box_support(size, n) - *limit * corner_scale;
         }
         let fill = nav_expand_fraction(frame.progress, 0., 0.18);
-        let seed = if let Some(center) = kernel.filter(|_| fill < 1.) {
-            concave::expand(&polygon, center, offset, &limits, fill)
+        let seed = if let Some(center) = projection.kernel.filter(|_| fill < 1.) {
+            concave::expand(&projection.polygon, center, offset, &limits, fill)
         } else {
             rectangle(Rect::from_min_size(Pos2::ZERO, size))
         };

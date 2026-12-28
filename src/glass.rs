@@ -1255,7 +1255,14 @@ impl GlassNavigationBar<'_> {
                 theme.is_dynamic().then_some(theme.surface_container_high),
             )
         });
-        surface(ui.painter(), bar, body, p.dark, &self);
+        // Compact hosts still measure in dp. Snap only the raster layer,
+        // keeping the safe margin, pointer targets and label baselines fixed.
+        let mut surface_rect = bar;
+        if !platform && self.backdrop_texture.is_some() && pixels(height) > 0. {
+            surface_rect.max.y = pixels(bar.bottom());
+            surface_rect.min.y = surface_rect.max.y - pixels(height);
+        }
+        surface(ui.painter(), surface_rect, body, p.dark, &self);
         let chip = indicator_rect(
             bar,
             state.edges.map(|edge| edge.value),

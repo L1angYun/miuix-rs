@@ -18,11 +18,11 @@ from capture import BUILD, HERE, REVISION, TARGET, check_prepared, compile_refer
 from compare import CASES, embed, measure, read
 
 SIZE = (720, 1563, 1.75)
-ACTIONS = {"click": "点按", "hold": "长按", "drag": "横拖", "scroll": "滚动"}
-LABELS = {"idle": "初始", "press": "按下", "held": "保持按压", "release": "松开",
+ACTIONS = {"click": "点按", "hold": "持续按压", "drag": "横拖", "scroll": "滚动"}
+LABELS = {"idle": "初始", "press": "按下后 5 帧", "held": "保持按压", "release": "松开",
           "early": "动画前段", "middle": "动画中段", "settled": "稳定", "restored": "返回",
-          "drag1": "横拖过半", "drag2": "横拖至终点", "wheel": "滚轮输入"}
-# The render schedule is sparse. In particular, hold shifts every sample after press.
+          "drag1": "横拖至中点", "drag2": "横拖至终点", "wheel": "滚轮输入"}
+# PNGs are sparse. Both timelines run from idle through the last PNG, inclusive.
 STAGES = {
     "click": dict(idle=3, press=9, release=10, early=15, middle=22, settled=70, restored=132),
     "hold": dict(idle=3, press=9, held=46, release=47, early=52, middle=59, settled=107, restored=169),
@@ -36,6 +36,7 @@ SCENES = {
     for action in ACTIONS
 }
 PAGES = ("Home", "Icon", "Color", "TextStyle", "Settings")
+TIMELINE = "timeline.tsv"
 
 
 def samples():
@@ -201,6 +202,75 @@ def rust_frames(folder):
     return rows
 
 
+def body_samples(path):
+    """Cross-check the timeline against the visible nodes saved with each PNG."""
+    anchors = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.startswith("node\t") or not line.endswith("\tBasic Component"):
+            continue
+        _, frame, _, bounds, _ = line.split("\t")
+        rect = re.fullmatch(r"Rect\.fromLTRB\(([^,]+), ([^,]+), ([^,]+), ([^)]+)\)", bounds)
+        if not rect or int(frame) in anchors:
+            raise ValueError(f"Invalid or duplicate body anchor in {path} at frame {frame}")
+        anchors[int(frame)] = number(rect[2])
+    return anchors
+
+
+def timeline(folder, engine, captures):
+    """Read each renderer's observations, including the frames between PNGs.
+
+    Keep page units on the Rust side until converting to physical pixels.
+    Compare the body heading's travel from idle, not absolute font bearings.
+    """
+    path = folder / TIMELINE
+    lines = iter(path.read_text(encoding="utf-8-sig").splitlines())
+    if next(lines, None) != "scene\tframe\tpage\tposition\tbodyTopPx":
+        raise ValueError(f"Invalid header in {path}")
+    result = {}
+    limit = (len(PAGES) - 1) * (SIZE[0] if engine == "compose" else 1)
+    for prefix, (_, _, action) in SCENES.items():
+        stages = {frame: stage for stage, frame in STAGES[action].items()}
+        nodes = body_samples(folder / f"{prefix}.tsv") if action == "scroll" and engine == "compose" else {}
+        anchor = None
+        for frame in range(STAGES[action]["idle"], max(stages) + 1):
+            try:
+                scene, index, page, position, top = next(lines, "").split("\t")
+                if scene != prefix or int(index) != frame:
+                    raise ValueError(f"Unexpected row for {scene} frame {index}")
+                pos = number(position)
+                if page not in PAGES or not 0 <= pos <= limit:
+                    raise ValueError(f"Invalid page or position: {page} {pos}")
+                if frame in stages and captures[f"{prefix}-{stages[frame]}"] != (page, pos):
+                    raise ValueError("Disagrees with the captured page or position")
+                vertical = None
+                if action == "scroll":
+                    y = number(top)
+                    if not y.is_integer() or not 0 <= y < SIZE[1]:
+                        raise ValueError(f"Invalid body anchor: {top}")
+                    if anchor is None:
+                        anchor = int(y)
+                    vertical = anchor - int(y)
+                    if engine == "compose":
+                        if frame in stages and nodes.get(frame) != y:
+                            raise ValueError(f"Basic Component top {y} disagrees with captured node {nodes.get(frame)}")
+                        if stages.get(frame) == "settled" and vertical <= 0:
+                            raise ValueError(f"Reference wheel did not move the body upwards: {anchor} to {y}")
+                        if stages.get(frame) == "restored":
+                            # The reverse impulse must move the content back. The exact
+                            # endpoint is observed and scored, never assumed to be idle.
+                            settled = nodes[STAGES[action]["settled"]]
+                            if y <= settled:
+                                raise ValueError(f"Reverse wheel did not move the body back: {settled} to {y}")
+                elif top:
+                    raise ValueError("Unexpected body anchor outside a scroll gesture")
+                result[prefix, frame] = (page, pos, vertical)
+            except ValueError as exc:
+                raise ValueError(f"{path}: {prefix} frame {frame}: {exc}") from exc
+    if next(lines, None) is not None:
+        raise ValueError(f"Unexpected rows at end of {path}")
+    return result
+
+
 def capture_names(folder):
     return {p.name for p in folder.iterdir() if p.suffix.lower() in (".png", ".tsv") or p.name == "timer.txt"}
 
@@ -211,8 +281,12 @@ def manifest(folder, engine, revision, reference=None):
         if revision != REVISION:
             raise ValueError("Wrong Compose revision")
         files = {"timer.txt", *(prefix + ".tsv" for prefix in SCENES)}
+        if (folder / TIMELINE).is_file():
+            files.add(TIMELINE)
     elif engine == "rust" and reference and re.fullmatch(r"[a-f0-9]{64}", revision):
         files = {"frames.tsv"}
+        if TIMELINE in reference["sha256"]:
+            files.add(TIMELINE)
     else:
         raise ValueError(f"Unexpected engine, revision or missing reference: {engine}")
     files.update(name + ".png" for name, *_ in samples())
@@ -230,7 +304,7 @@ def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def record(dest, engine, revision, draw, reference=None):
+def record(dest, engine, revision, draw, reference=None, *, require_timeline=False):
     """Only publish files produced by this run, with the manifest written last."""
     dest.mkdir(parents=True, exist_ok=True)
     path = dest / "manifest.json"
@@ -241,7 +315,11 @@ def record(dest, engine, revision, draw, reference=None):
         fresh = Path(work)
         draw(fresh)
         info = manifest(fresh, engine, revision, reference)
-        (reference_frames if engine == "compose" else rust_frames)(fresh)
+        captures = (reference_frames if engine == "compose" else rust_frames)(fresh)
+        if TIMELINE in info["sha256"]:
+            timeline(fresh, engine, captures)
+        elif require_timeline:
+            raise ValueError("Missing timeline.tsv. Rebuild the prepared probe with --source.")
         for name, *_ in samples():
             with Image.open(fresh / (name + ".png")) as image:
                 if image.format != "PNG" or image.size != SIZE[:2]:
@@ -278,7 +356,7 @@ def outcomes(items):
                              maxAbsDeltaPixels=max((abs(row["deltaPixels"]) for row in items), default=0)))
 
 
-def report(directory, data, compose, rust):
+def report(directory, data, compose, rust, motion=None):
     directory.mkdir(parents=True, exist_ok=True)
     template = (HERE / "desktop.html").read_text(encoding="utf-8-sig")
     for gesture, label in ACTIONS.items():
@@ -288,6 +366,8 @@ def report(directory, data, compose, rust):
                 filename = row["name"] + ".png"
                 items.append(dict(row, a=embed(compose / filename), b=embed(rust / filename)))
         payload = dict(data, gesture=gesture, actionLabel=label, items=items, **outcomes(items))
+        if motion is not None:
+            payload["timeline"] = timeline_summary([row for row in motion if SCENES[row["scene"]][2] == gesture])
         html = template.replace("__DATA__", json.dumps(payload, allow_nan=False).replace("<", "\\u003c"))
         (directory / (gesture + ".html")).write_text(html, encoding="utf-8")
 
@@ -302,11 +382,43 @@ def pager_pixels(position):
     return page * SIZE[0] + math.floor(shift + .5)
 
 
+def timeline_rows(expected, replay):
+    for (prefix, frame), (selected, offset, travel) in expected.items():
+        page, position, vertical = replay[prefix, frame]
+        pixels = pager_pixels(position)
+        row = dict(scene=prefix, frame=frame, page=page, expected=selected,
+                   pixels=pixels, expectedPixels=offset, deltaPixels=pixels - offset)
+        if travel is not None:
+            row.update(verticalPixels=vertical, expectedVerticalPixels=travel,
+                       deltaVerticalPixels=vertical - travel)
+        yield row
+
+
+def timeline_summary(rows):
+    vertical = [row["deltaVerticalPixels"] for row in rows if "deltaVerticalPixels" in row]
+    mismatches = [row for row in rows if row["page"] != row["expected"] or row["deltaPixels"]
+                  or row.get("deltaVerticalPixels")]
+    return dict(frames=len(rows),
+                selectionMatches=sum(row["page"] == row["expected"] for row in rows),
+                positionMatches=sum(row["deltaPixels"] == 0 for row in rows),
+                maxAbsDeltaPixels=max((abs(row["deltaPixels"]) for row in rows), default=None),
+                verticalFrames=len(vertical), verticalMatches=vertical.count(0),
+                maxAbsDeltaVerticalPixels=max(map(abs, vertical), default=None),
+                mismatches=mismatches)
+
+
 def compare(output, html=None):
     compose, rust = output / "compose", output / "rust"
     upstream = load_manifest(compose, "compose")
     port = load_manifest(rust, "rust", upstream)
     expected, replay = reference_frames(compose), rust_frames(rust)
+    motion = None
+    scroll = {}
+    if TIMELINE in upstream["sha256"]:
+        motion = list(timeline_rows(timeline(compose, "compose", expected), timeline(rust, "rust", replay)))
+        scroll = {(row["scene"], row["frame"]): row for row in motion if "verticalPixels" in row}
+    else:
+        print("Legacy capture: only keyframe selection and horizontal offsets were checked.")
     rows = []
     for name, mode, key, action, stage, frame in samples():
         page, position = replay[name]
@@ -320,18 +432,30 @@ def compare(output, html=None):
                          position=position, pixels=pixels, expectedPixels=offset,
                          deltaPixels=pixels - offset, positionMatch=pixels == offset,
                          match=page == selected, **scores))
+        if action == "scroll" and motion is not None:
+            sample = scroll[name.rsplit("-", 1)[0], frame]
+            rows[-1].update({k: sample[k] for k in ("verticalPixels", "expectedVerticalPixels", "deltaVerticalPixels")})
         if page != selected:
             print(f"Selection mismatch: {name} frame {frame}: Compose={selected}, Rust={page}", file=sys.stderr)
         if pixels != offset:
             print(f"Position mismatch: {name} frame {frame}: Compose={offset}, Rust={pixels} px", file=sys.stderr)
     data = dict(upstream=REVISION, rust=port["revision"], reference=port["reference"],
                 density=SIZE[2], fps=upstream["fps"], wide=False, items=rows, **outcomes(rows))
+    if motion is not None:
+        stats = data["timeline"] = timeline_summary(motion)
+        print(f"Timeline: {stats['frames']} frames, {stats['selectionMatches']} selection matches, "
+              f"{stats['positionMatches']} horizontal matches, "
+              f"{stats['verticalMatches']}/{stats['verticalFrames']} vertical matches.")
+        for row in stats["mismatches"][:8]:
+            dy = f", dy={row['deltaVerticalPixels']} px" if "verticalPixels" in row else ""
+            print(f"Timeline mismatch: {row['scene']} frame {row['frame']}: "
+                  f"Compose={row['expected']}, Rust={row['page']}, dx={row['deltaPixels']} px{dy}", file=sys.stderr)
     write_json(output / "metrics.json", data)
     if html:
-        report(html, data, compose, rust)
+        report(html, data, compose, rust, motion)
     print(f"{len(rows)} pairs, {len(data['mismatches'])} selection mismatches, "
           f"{len(data['positionMismatches'])} position mismatches. Results: {output / 'metrics.json'}")
-    return bool(data["mismatches"] or data["positionMismatches"])
+    return bool(data["mismatches"] or data["positionMismatches"] or data.get("timeline", {}).get("mismatches"))
 
 
 def main(argv=None):
@@ -360,12 +484,15 @@ def main(argv=None):
             compile_reference(BUILD, args.gradle.resolve() if args.gradle else None, args.offline)
         java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe" if "JAVA_HOME" in os.environ else "java"
         record(compose, "compose", REVISION,
-               lambda dest: run(java, "@gestures.args", dest, *SIZE, "all", "all", "all", cwd=app))
+               lambda dest: run(java, "@gestures.args", dest, *SIZE, "all", "all", "all", cwd=app),
+               require_timeline=True)
         if not args.rust and not args.html:
             return 0
     if args.rust:
         reference = load_manifest(compose, "compose")
-        reference_frames(compose)
+        captures = reference_frames(compose)
+        if TIMELINE in reference["sha256"]:
+            timeline(compose, "compose", captures)
         binary = args.rust.resolve()
         record(rust, "rust", digest(binary), lambda dest: run(binary, "--replay-bars", compose, dest), reference)
     return int(compare(root, args.html))

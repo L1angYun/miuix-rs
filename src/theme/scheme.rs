@@ -22,7 +22,7 @@ use egui::{Color32, Context, Id, Ui};
 pub use material_colors::dynamic_color::Variant as ThemePaletteStyle;
 use material_colors::{
     color::Rgb,
-    dynamic_color::{DynamicScheme, Platform, SpecVersion},
+    dynamic_color::{DynamicScheme, Platform, SchemePalette, SpecVersion},
     hct::Hct,
 };
 
@@ -103,11 +103,10 @@ macro_rules! roles {
                 $($(translucent[$slot] = if dark {$dark}else{$light};)?)+
                 Self {dark, dynamic: false, translucent, $($field: from_argb(if dark {$dark}else{$light}),)+}
             }
-            fn tonal(scheme:&DynamicScheme)->Self {
-                let dark=scheme.is_dark;
+            fn map_tones(dark:bool, mut tone:impl FnMut(SchemePalette,usize)->Rgb)->Self {
                 let mut translucent = [0; 6];
                 Self{dark,dynamic: true,$($field: {
-                    let c=scheme.$palette.tone(if dark {$dt}else{$lt});
+                    let c=tone(SchemePalette::$palette,if dark {$dt}else{$lt});
                     let a=roles!(@alpha dark $(,$la,$da)?);
                     $(translucent[$slot] = u32::from_be_bytes([a,c.red,c.green,c.blue]);)?
                     Color32::from_rgba_unmultiplied(c.red,c.green,c.blue,a)
@@ -132,62 +131,72 @@ macro_rules! roles {
 }
 
 roles! {
-    primary: 0xff3482ff, 0xff277af7, primary_palette(42, 78) => "Primary", Some(1);
-    on_primary: 0xffffffff, 0xffffffff, primary_palette(100, 14) => "On Primary", Some(0);
-    primary_variant: 0xff3482ff, 0xff0073dd, primary_palette(36, 85) => "Primary Variant", Some(3);
-    on_primary_variant: 0xffaecdff, 0xff99c7f1, primary_palette(100, 14) => "On Primary Variant", Some(2);
-    error: 0xffe94634, 0xfff12522, error_palette(40, 80) => "Error", Some(5);
-    on_error: 0xffffffff, 0xffffffff, error_palette(100, 20) => "On Error", Some(4);
-    error_container: 0xfffdf6f4, 0xff2e0603, error_palette(92, 28) => "Error Container", Some(7);
-    on_error_container: 0xff410002, 0xffffdad6, error_palette(15, 94) => "On Error Container", Some(6);
-    disabled_primary: 0xffc2d9ff, 0xff253e64, neutral_palette(90, 24) => "Disabled Primary", None;
-    disabled_on_primary: 0xfff3f8ff, 0xff677993, neutral_palette(72, 43) => "Disabled On Primary", None;
-    disabled_primary_button: 0xffc2d9ff, 0xff253e64, neutral_palette(90, 24) => "Disabled Primary Button", None;
-    disabled_on_primary_button: 0xffffffff, 0xff677893, neutral_palette(72, 43) => "Disabled On Primary Button", None;
-    disabled_primary_slider: 0xffb8cff5, 0xff44587c, neutral_palette(83, 32) => "Disabled Primary Slider", None;
-    primary_container: 0xff5d9bff, 0xff338fe4, primary_palette(90, 32) => "Primary Container", Some(14);
-    on_primary_container: 0xffffffff, 0xffffffff, primary_palette(15, 94) => "On Primary Container", Some(13);
-    secondary: 0xffe6e6e6, 0xff505050, neutral_variant_palette(88, 32) => "Secondary", Some(16);
-    on_secondary: 0xffffffff, 0xffffffff, neutral_variant_palette(47, 78) => "On Secondary", Some(15);
-    secondary_variant: 0xfff0f0f0, 0xff434343, neutral_palette(92, 17) => "Secondary Variant", Some(18);
-    on_secondary_variant: 0xff303030, 0xffd9d9d9, neutral_palette(10, 94) => "On Secondary Variant", Some(17);
-    disabled_secondary: 0xfff0f0f0, 0xff3f3f3f, neutral_palette(91, 21) => "Disabled Secondary", None;
-    disabled_on_secondary: 0xfffcfcfc, 0xff797979, neutral_palette(72, 43) => "Disabled On Secondary", None;
-    disabled_secondary_variant: 0xfff2f2f2, 0xff404040, neutral_palette(95, 14) => "Disabled Secondary Variant", None;
-    disabled_on_secondary_variant: 0xffb2b2b2, 0xff707170, neutral_palette(72, 43) => "Disabled On Secondary Variant", None;
-    secondary_container: 0xfff0f0f0, 0xff434343, neutral_palette(90, 25) => "Secondary Container", Some(24);
-    on_secondary_container: 0xffa9a9a9, 0xff7c7c7c, neutral_palette(68, 50) => "On Secondary Container", Some(23);
-    secondary_container_variant: 0xfff0f0f0, 0xff4f4f4f, secondary_palette(86, 35) => "Secondary Container Variant", Some(26);
-    on_secondary_container_variant: 0xffa8a8a8, 0xff959595, secondary_palette(25, 90) => "On Secondary Container Variant", Some(25);
-    tertiary_container: 0xffeaf2ff, 0xff2b3b54, tertiary_palette(91, 29) => "Tertiary Container", Some(28);
-    on_tertiary_container: 0xff3482ff, 0xff4788ff, tertiary_palette(22, 91) => "On Tertiary Container", Some(27);
-    tertiary_container_variant: 0xffeaf2ff, 0xff505050, tertiary_palette(86, 35) => "Tertiary Container Variant", None;
-    background: 0xffffffff, 0xff242424, neutral_palette(98, 6) => "Background", Some(31);
-    on_background: 0xff000000, 0xe6ffffff, neutral_palette(10, 94) => "On Background", Some(30);
-    on_background_variant: 0xff8c93b0, 0xff787e96, primary_palette(42, 78) => "On Background Variant", None;
-    surface: 0xfff7f7f7, 0xff000000, neutral_palette(97, 7) => "Surface", Some(34);
-    on_surface: 0xff000000, 0xfff2f2f2, neutral_palette(10, 94) => "On Surface", Some(33);
-    surface_variant: 0xffffffff, 0xff242424, neutral_palette(89, 9) => "Surface Variant", None;
-    on_surface_secondary: 0xcc000000, 0xccffffff, neutral_palette(10, 94), alpha(0, 204, 204) => "On Surface Secondary", None;
-    on_surface_variant_summary: 0x99000000, 0x80ffffff, neutral_palette(10, 94), alpha(1, 166, 166) => "On Surface Variant Summary", None;
-    on_surface_variant_actions: 0x66000000, 0x66ffffff, neutral_palette(10, 94), alpha(2, 115, 115) => "On Surface Variant Actions", None;
-    disabled_on_surface: 0xffb2b2b2, 0xff666666, neutral_palette(72, 43) => "Disabled On Surface", None;
-    surface_container: 0xffffffff, 0xff242424, neutral_palette(94, 15) => "Surface Container", Some(41);
-    on_surface_container: 0xff000000, 0xe6ffffff, neutral_palette(10, 94) => "On Surface Container", Some(40);
-    on_surface_container_variant: 0xff959595, 0xff737373, neutral_variant_palette(42, 77) => "On Surface Container Variant", None;
-    surface_container_high: 0xfff0f0f0, 0xff292929, neutral_palette(92, 17) => "Surface Container High", Some(44);
-    on_surface_container_high: 0xffa2a2a2, 0xff666666, neutral_variant_palette(42, 77) => "On Surface Container High", Some(43);
-    surface_container_highest: 0xffe8e8e8, 0xff2d2d2d, neutral_palette(87, 22) => "Surface Container Highest", Some(46);
-    on_surface_container_highest: 0xff000000, 0xffe9e9e9, neutral_palette(10, 94) => "On Surface Container Highest", Some(45);
-    outline: 0xffd9d9d9, 0xff404040, neutral_variant_palette(54, 57) => "Outline", None;
-    divider_line: 0xffe0e0e0, 0xff393939, neutral_palette(83, 25) => "Divider Line", None;
-    window_dimming: 0x4d000000, 0x99000000, neutral_palette(0, 0), alpha(3, 77, 153) => "Window Dimming", None;
-    slider_key_point: 0x4da3b3cd, 0x4d7a8aa6, neutral_variant_palette(65, 55), alpha(4, 77, 77) => "Slider Key Point", None;
-    slider_key_point_foreground: 0xff6eb5ff, 0xff5daaff, primary_palette(70, 62) => "Slider Key Point Foreground", None;
-    slider_background: 0x0f000000, 0x26ffffff, neutral_palette(10, 94), alpha(5, 15, 38) => "Slider Background", None;
+    primary: 0xff3482ff, 0xff277af7, Primary(42, 78) => "Primary", Some(1);
+    on_primary: 0xffffffff, 0xffffffff, Primary(100, 14) => "On Primary", Some(0);
+    primary_variant: 0xff3482ff, 0xff0073dd, Primary(36, 85) => "Primary Variant", Some(3);
+    on_primary_variant: 0xffaecdff, 0xff99c7f1, Primary(100, 14) => "On Primary Variant", Some(2);
+    error: 0xffe94634, 0xfff12522, Error(40, 80) => "Error", Some(5);
+    on_error: 0xffffffff, 0xffffffff, Error(100, 20) => "On Error", Some(4);
+    error_container: 0xfffdf6f4, 0xff2e0603, Error(92, 28) => "Error Container", Some(7);
+    on_error_container: 0xff410002, 0xffffdad6, Error(15, 94) => "On Error Container", Some(6);
+    disabled_primary: 0xffc2d9ff, 0xff253e64, Neutral(90, 24) => "Disabled Primary", None;
+    disabled_on_primary: 0xfff3f8ff, 0xff677993, Neutral(72, 43) => "Disabled On Primary", None;
+    disabled_primary_button: 0xffc2d9ff, 0xff253e64, Neutral(90, 24) => "Disabled Primary Button", None;
+    disabled_on_primary_button: 0xffffffff, 0xff677893, Neutral(72, 43) => "Disabled On Primary Button", None;
+    disabled_primary_slider: 0xffb8cff5, 0xff44587c, Neutral(83, 32) => "Disabled Primary Slider", None;
+    primary_container: 0xff5d9bff, 0xff338fe4, Primary(90, 32) => "Primary Container", Some(14);
+    on_primary_container: 0xffffffff, 0xffffffff, Primary(15, 94) => "On Primary Container", Some(13);
+    secondary: 0xffe6e6e6, 0xff505050, NeutralVariant(88, 32) => "Secondary", Some(16);
+    on_secondary: 0xffffffff, 0xffffffff, NeutralVariant(47, 78) => "On Secondary", Some(15);
+    secondary_variant: 0xfff0f0f0, 0xff434343, Neutral(92, 17) => "Secondary Variant", Some(18);
+    on_secondary_variant: 0xff303030, 0xffd9d9d9, Neutral(10, 94) => "On Secondary Variant", Some(17);
+    disabled_secondary: 0xfff0f0f0, 0xff3f3f3f, Neutral(91, 21) => "Disabled Secondary", None;
+    disabled_on_secondary: 0xfffcfcfc, 0xff797979, Neutral(72, 43) => "Disabled On Secondary", None;
+    disabled_secondary_variant: 0xfff2f2f2, 0xff404040, Neutral(95, 14) => "Disabled Secondary Variant", None;
+    disabled_on_secondary_variant: 0xffb2b2b2, 0xff707170, Neutral(72, 43) => "Disabled On Secondary Variant", None;
+    secondary_container: 0xfff0f0f0, 0xff434343, Neutral(90, 25) => "Secondary Container", Some(24);
+    on_secondary_container: 0xffa9a9a9, 0xff7c7c7c, Neutral(68, 50) => "On Secondary Container", Some(23);
+    secondary_container_variant: 0xfff0f0f0, 0xff4f4f4f, Secondary(86, 35) => "Secondary Container Variant", Some(26);
+    on_secondary_container_variant: 0xffa8a8a8, 0xff959595, Secondary(25, 90) => "On Secondary Container Variant", Some(25);
+    tertiary_container: 0xffeaf2ff, 0xff2b3b54, Tertiary(91, 29) => "Tertiary Container", Some(28);
+    on_tertiary_container: 0xff3482ff, 0xff4788ff, Tertiary(22, 91) => "On Tertiary Container", Some(27);
+    tertiary_container_variant: 0xffeaf2ff, 0xff505050, Tertiary(86, 35) => "Tertiary Container Variant", None;
+    background: 0xffffffff, 0xff242424, Neutral(98, 6) => "Background", Some(31);
+    on_background: 0xff000000, 0xe6ffffff, Neutral(10, 94) => "On Background", Some(30);
+    on_background_variant: 0xff8c93b0, 0xff787e96, Primary(42, 78) => "On Background Variant", None;
+    surface: 0xfff7f7f7, 0xff000000, Neutral(97, 7) => "Surface", Some(34);
+    on_surface: 0xff000000, 0xfff2f2f2, Neutral(10, 94) => "On Surface", Some(33);
+    surface_variant: 0xffffffff, 0xff242424, Neutral(89, 9) => "Surface Variant", None;
+    on_surface_secondary: 0xcc000000, 0xccffffff, Neutral(10, 94), alpha(0, 204, 204) => "On Surface Secondary", None;
+    on_surface_variant_summary: 0x99000000, 0x80ffffff, Neutral(10, 94), alpha(1, 166, 166) => "On Surface Variant Summary", None;
+    on_surface_variant_actions: 0x66000000, 0x66ffffff, Neutral(10, 94), alpha(2, 115, 115) => "On Surface Variant Actions", None;
+    disabled_on_surface: 0xffb2b2b2, 0xff666666, Neutral(72, 43) => "Disabled On Surface", None;
+    surface_container: 0xffffffff, 0xff242424, Neutral(94, 15) => "Surface Container", Some(41);
+    on_surface_container: 0xff000000, 0xe6ffffff, Neutral(10, 94) => "On Surface Container", Some(40);
+    on_surface_container_variant: 0xff959595, 0xff737373, NeutralVariant(42, 77) => "On Surface Container Variant", None;
+    surface_container_high: 0xfff0f0f0, 0xff292929, Neutral(92, 17) => "Surface Container High", Some(44);
+    on_surface_container_high: 0xffa2a2a2, 0xff666666, NeutralVariant(42, 77) => "On Surface Container High", Some(43);
+    surface_container_highest: 0xffe8e8e8, 0xff2d2d2d, Neutral(87, 22) => "Surface Container Highest", Some(46);
+    on_surface_container_highest: 0xff000000, 0xffe9e9e9, Neutral(10, 94) => "On Surface Container Highest", Some(45);
+    outline: 0xffd9d9d9, 0xff404040, NeutralVariant(54, 57) => "Outline", None;
+    divider_line: 0xffe0e0e0, 0xff393939, Neutral(83, 25) => "Divider Line", None;
+    window_dimming: 0x4d000000, 0x99000000, Neutral(0, 0), alpha(3, 77, 153) => "Window Dimming", None;
+    slider_key_point: 0x4da3b3cd, 0x4d7a8aa6, NeutralVariant(65, 55), alpha(4, 77, 77) => "Slider Key Point", None;
+    slider_key_point_foreground: 0xff6eb5ff, 0xff5daaff, Primary(70, 62) => "Slider Key Point Foreground", None;
+    slider_background: 0x0f000000, 0x26ffffff, Neutral(10, 94), alpha(5, 15, 38) => "Slider Background", None;
 }
 
 impl Colors {
+    fn cached_tones(dark: bool, mut resolve: impl FnMut(SchemePalette, i32) -> Rgb) -> Self {
+        // Several roles use the same tonal color with different opacities.
+        // Keep straight RGB until each role applies its alpha. The table is
+        // local to this scheme and bounded by the six palettes and 0..=100.
+        let mut tones = [[None; 101]; SchemePalette::COUNT];
+        Self::map_tones(dark, |palette, level| {
+            *tones[palette as usize][level].get_or_insert_with(|| resolve(palette, level as i32))
+        })
+    }
+
     /// Whether the color roles were generated from a dynamic tonal palette.
     /// Static palettes, including a custom `Palette`, retain fixed materials.
     pub fn is_dynamic(&self) -> bool {
@@ -226,7 +235,9 @@ impl Colors {
             Platform::Phone,
             spec,
         );
-        Self::tonal(&scheme)
+        Self::cached_tones(scheme.is_dark, |palette, level| {
+            scheme.palette(palette).tone(level)
+        })
     }
 
     /// Upstream desktop fallback used when there is no key color.
@@ -419,6 +430,44 @@ impl From<Palette> for Colors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_dynamic_tone_is_resolved_once_and_matches_uncached_roles() {
+        for style in PALETTE_STYLES {
+            for (seed, spec) in [
+                (Rgb::new(0x67, 0x50, 0xa4), ThemeColorSpec::Spec2021),
+                (Rgb::new(0x34, 0x82, 0xff), ThemeColorSpec::Spec2025),
+                (Rgb::new(0xff, 0x58, 0x18), ThemeColorSpec::Spec2025),
+            ] {
+                let version = match spec.effective_year(style) {
+                    2026 => SpecVersion::Spec2026,
+                    2025 => SpecVersion::Spec2025,
+                    _ => SpecVersion::Spec2021,
+                };
+                for dark in [false, true] {
+                    let scheme = DynamicScheme::from_spec(
+                        Hct::new(seed),
+                        style,
+                        dark,
+                        Some(0.),
+                        Platform::Phone,
+                        version,
+                    );
+                    let direct = Colors::map_tones(dark, |palette, level| {
+                        scheme.palette(palette).tone(level as i32)
+                    });
+                    let mut seen = std::collections::HashSet::new();
+                    let cached = Colors::cached_tones(dark, |palette, level| {
+                        assert!(seen.insert((palette, level)));
+                        scheme.palette(palette).tone(level)
+                    });
+                    assert_eq!(cached, direct, "{style:?} {spec:?} {seed:?} dark={dark}");
+                    assert_eq!(cached.swatches(), direct.swatches());
+                    assert!(seen.len() < direct.swatches().len());
+                }
+            }
+        }
+    }
 
     #[test]
     fn dynamic_materials_follow_the_installed_scheme_not_its_rgb_values() {

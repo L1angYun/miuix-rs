@@ -423,9 +423,212 @@ fn cancelled_swipe_keeps_the_star_destination_then_a_committed_swipe_releases_it
 }
 
 #[test]
-fn transition_shield_blocks_a_second_push_on_the_newly_revealed_page() {
+fn tab_cannot_reactivate_a_covered_editor_during_push_or_a_shielded_pop() {
+    for style in [0, 1] {
+        let ctx = Context::default();
+        let mut routes = Routes {
+            style,
+            ..Default::default()
+        };
+        let home = Id::new("home-editor");
+        let mut value = String::new();
+        let mut draw = |routes: &mut Routes, time, typing| {
+            let events = if typing {
+                let mut events = [true, false]
+                    .map(|pressed| Event::Key {
+                        key: Key::Tab,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    })
+                    .to_vec();
+                events.push(Event::Text("a".into()));
+                events
+            } else {
+                vec![]
+            };
+            let mut painted = false;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    routes.present(ctx, Palette::LIGHT, |_| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let hit = ui.add(egui::TextEdit::singleline(&mut value).id(home));
+                            assert!(hit.enabled());
+                            if typing {
+                                assert!(!hit.has_focus());
+                                assert!(!hit.changed());
+                            }
+                            painted = true;
+                        });
+                    });
+                },
+            );
+            if typing {
+                assert!(painted);
+                assert_ne!(ctx.memory(|m| m.focused()), Some(home));
+            }
+        };
+        draw(&mut routes, 0., false);
+        ctx.memory_mut(|m| m.request_focus(home));
+        routes.open("Navigation test").unwrap();
+        draw(&mut routes, 0.1, false);
+        draw(&mut routes, 0.18, true);
+        draw(&mut routes, 0.8, false);
+        routes.block_input = true;
+        routes.return_to_main();
+        draw(&mut routes, 0.9, false);
+        draw(&mut routes, 0.98, true);
+        assert!(value.is_empty());
+    }
+}
+
+#[test]
+fn covered_home_preserves_tab_text_ime_and_modified_mouse_input_for_the_foreground() {
+    use egui::{ImeEvent, TextEdit};
+    let ctx = Context::default();
+    let mut routes = Routes::default();
+    let mut old = String::new();
+    let mut current = String::new();
+    let editor = Id::new("foreground-editor");
+    let covered = Id::new("background-editor");
+    let mut target = Pos2::ZERO;
+    for step in 0..5 {
+        let modifiers = if step == 4 {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        };
+        let button = |pressed| Event::PointerButton {
+            pos: target,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let events = match step {
+            0 => [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .into(),
+            1 => vec![Event::Text("x".into())],
+            2 => vec![
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit("zi".into())),
+            ],
+            3 => vec![Event::Ime(ImeEvent::Commit("字".into()))],
+            _ => vec![Event::PointerMoved(target), button(true), button(false)],
+        };
+        let _ = ctx.run(
+            RawInput {
+                events: events.clone(),
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    routes.paint_covered_home(ctx, |_| {
+                        assert!(ui.input(|i| i.events.is_empty()
+                            && i.raw.events.is_empty()
+                            && i.modifiers.is_none()
+                            && i.raw.modifiers.is_none()
+                            && !i.pointer.any_pressed()));
+                        // A controlled search bar can request focus a frame
+                        // after expanding, when the new route already owns it.
+                        if step > 0 {
+                            ui.memory_mut(|m| m.request_focus(covered));
+                        }
+                        let hit = ui.add(TextEdit::singleline(&mut old).id(covered));
+                        assert!(hit.enabled() && !hit.changed());
+                    });
+                    assert!(ctx.output(|o| o.ime.is_none()));
+                    ui.input(|i| {
+                        assert_eq!(i.events, events);
+                        assert_eq!(i.raw.events, events);
+                        assert_eq!(i.modifiers, modifiers);
+                        assert_eq!(i.raw.modifiers, modifiers);
+                    });
+                    let hit = ui.add(TextEdit::singleline(&mut current).id(editor));
+                    assert!(hit.has_focus());
+                    target = hit.rect.center();
+                    if step == 4 {
+                        assert!(hit.clicked());
+                    }
+                });
+            },
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+        assert!(old.is_empty());
+    }
+    assert_eq!(current, "x字");
+}
+
+#[test]
+fn covered_home_keeps_horizontal_wheel_available_to_the_opening_route() {
+    let ctx = Context::default();
+    let mut app = crate::demo::Demo::new(0, false, false);
+    let draw = |app: &mut crate::demo::Demo, time, events| {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.show(ctx),
+        );
+    };
+    draw(&mut app, 0., vec![]);
+    assert!(app.routes.home_gestures_enabled());
+    app.routes.open("Overscroll + Load More Test").unwrap();
+    draw(&mut app, 0.1, vec![]);
+    draw(
+        &mut app,
+        0.28,
+        vec![
+            Event::PointerMoved(pos2(300., 360.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(-6., 0.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(app.routes.display.layers().count(), 2);
+    assert!(!app.routes.home_gestures_enabled());
+    assert_eq!(ctx.input(|i| i.raw_scroll_delta.x), -6.);
+}
+
+#[test]
+fn home_horizontal_gestures_resume_only_when_unshielded_and_interactive() {
     for block in [false, true] {
         let mut s = Screen::new();
+        s.routes.block_input = block;
+        assert!(!s.routes.home_gestures_enabled());
+        s.escape();
+        s.wait(0.08);
+        assert_eq!(s.phase(), NavPhase::Programmatic);
+        assert_eq!(s.routes.home_gestures_enabled(), !block);
+        s.wait(0.6);
+        assert!(s.routes.home_gestures_enabled());
+    }
+}
+
+#[test]
+fn transition_shield_blocks_a_second_push_on_the_newly_revealed_page() {
+    for (style, block) in [(0, false), (0, true), (1, false), (1, true)] {
+        let mut s = Screen::new();
+        s.routes.style = style;
         s.routes.block_input = block;
         s.tap(SINGLE);
         s.wait(0.016);

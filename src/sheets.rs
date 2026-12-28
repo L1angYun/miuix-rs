@@ -14,11 +14,13 @@ use egui::{
     Align, Align2, Color32, Context, CursorIcon, Frame, Id, LayerId, Layout, Modal, Order, Popup,
     Rect, ScrollArea, Sense, Shape, Ui, UiBuilder, Vec2, vec2,
 };
-use std::{f32::consts::TAU, hash::Hash};
+use std::hash::Hash;
 
 mod header;
+mod motion;
 use header::HeaderMotion;
 pub(crate) use header::material_progress;
+use motion::{Exit, Spring};
 
 /// The standard sheet travels the viewport height. The launcher variant
 /// travels just its own measured height and has a firmer rebound.
@@ -345,7 +347,7 @@ impl<'a> BottomSheet<'a> {
         if *open && state.phase == Phase::Closing {
             state.begin(Phase::Opening);
         } else if !*open && state.phase != Phase::Closing {
-            state.begin(Phase::Closing);
+            state.close(self.dismissible);
         }
         let handle_id = self.id.with("handle");
         let body_id = self.id.with("body");
@@ -379,7 +381,7 @@ impl<'a> BottomSheet<'a> {
             // makes the visible body shorter than its natural height.
             state.advance(dt, screen.height().max(1.), self.motion, animate);
         }
-        if state.phase.closing() && (!animate || state.y >= state.height().min(screen.height())) {
+        if state.phase.closing() && (!animate || state.y >= state.exit_limit(screen.height())) {
             if state.phase == Phase::Fling {
                 result.dismiss_requested = true;
                 *open = false;
@@ -590,7 +592,7 @@ impl<'a> BottomSheet<'a> {
         {
             *open = false;
             result.dismiss_requested = true;
-            state.begin(Phase::Closing);
+            state.close(self.dismissible);
         }
         result.rect = Some(rect);
         result.inner = Some(modal.inner);
@@ -784,6 +786,7 @@ struct State {
     body_offset: Option<f32>,
     scroll_area: Option<Id>,
     drag: Option<Drag>,
+    exit: Exit,
     dim_start: f32,
     dim: f32,
     elapsed: f32,
@@ -806,6 +809,7 @@ impl State {
             body_offset: None,
             scroll_area: None,
             drag: None,
+            exit: Exit::default(),
             dim_start: 0.,
             dim: 0.,
             elapsed: 0.,
@@ -821,12 +825,36 @@ impl State {
         self.scroll_area.map(|id| id.with("area"))
     }
 
-    fn begin(&mut self, phase: Phase) {
-        if phase == Phase::Closing {
-            // A scrim tap must stop an active rebound without jumping upward.
-            self.dim = self.opacity(true);
-            self.velocity = self.velocity.max(0.);
+    fn close(&mut self, dismissible: bool) {
+        self.dim = self.opacity(dismissible);
+        // Retain an interrupted slide's velocity, but stop a positive drag
+        // rebound at its current offset before sliding the sheet down.
+        let held = if self.phase == Phase::Opening {
+            0.
+        } else {
+            self.velocity = if self.y > 0. {
+                0.
+            } else {
+                self.velocity.max(0.)
+            };
+            self.y.max(0.)
+        };
+        self.exit = Exit::new(held);
+        self.begin(Phase::Closing);
+    }
+
+    fn exit_limit(&self, viewport: f32) -> f32 {
+        // BottomSheetContentLayout ends a slide with one dp remaining.
+        // A user fling owns the scrim until the entire panel has cleared.
+        let height = self.height().min(viewport);
+        if self.phase == Phase::Closing {
+            (height - 1.).max(0.)
+        } else {
+            height
         }
+    }
+
+    fn begin(&mut self, phase: Phase) {
         self.dim_start = self.dim;
         self.elapsed = 0.;
         self.phase = phase;
@@ -981,23 +1009,34 @@ impl State {
             return;
         }
         let glass = motion == SheetMotion::Glass;
-        let closing = self.phase.closing();
+        let target = match self.phase {
+            Phase::Closing => {
+                let travel = if glass { self.height() } else { viewport };
+                let limit = self.exit_limit(viewport);
+                if !animate || self.y >= limit {
+                    self.dim = 0.;
+                    self.y = self.y.max(travel);
+                    self.velocity = 0.;
+                    return;
+                }
+                self.exit
+                    .target(travel, limit, glass, self.elapsed, (self.y, self.velocity))
+            }
+            Phase::Fling => viewport,
+            _ => 0.,
+        };
         self.elapsed += dt;
-        let duration = if closing { 0.25 } else { 0.30 };
-        let t = if animate {
-            (self.elapsed / duration).min(1.)
-        } else {
-            1.
-        };
-        let fade = if closing && glass {
-            t.powi(3)
-        } else {
-            1. - (1. - t).powi(3)
-        };
         self.dim = match self.phase {
             Phase::Fling => self.dim_start,
-            Phase::Closing => self.dim_start * (1. - fade),
-            _ => self.dim_start + (1. - self.dim_start) * fade,
+            Phase::Closing => self.dim_start * self.exit.alpha(self.elapsed),
+            _ => {
+                let t = if animate {
+                    (self.elapsed / 0.30).min(1.)
+                } else {
+                    1.
+                };
+                self.dim_start + (1. - self.dim_start) * (1. - (1. - t).powi(3))
+            }
         };
         if self.phase == Phase::Back || self.drag.is_some_and(|d| !d.pending) {
             return;
@@ -1014,11 +1053,6 @@ impl State {
             }
             return;
         }
-        let target = match self.phase {
-            Phase::Closing if glass => self.height(),
-            Phase::Closing | Phase::Fling => viewport,
-            _ => 0.,
-        };
         if !animate {
             self.y = target;
             self.velocity = 0.;
@@ -1027,28 +1061,13 @@ impl State {
         if self.y == target && self.velocity == 0. {
             return;
         }
-        let (damping, response) = match self.phase {
-            Phase::Settling if glass => (0.85, 0.35),
-            Phase::Settling => (0.85, 0.4),
-            Phase::Fling if !glass => (0.85, 0.4),
-            _ => (0.9, 0.38),
+        let spring = match self.phase {
+            Phase::Settling if glass => Spring::new(0.85, 0.35),
+            Phase::Settling => Spring::new(0.85, 0.4),
+            Phase::Fling if !glass => Spring::new(0.85, 0.4),
+            _ => Spring::slide(),
         };
-        // Exact underdamped response of the upstream Folme springs. Keep the
-        // incoming velocity so an interrupted slide continues smoothly.
-        let omega = TAU / response;
-        let decay = damping * omega;
-        let frequency = (omega * omega - decay * decay).sqrt();
-        let envelope = (-decay * dt).exp();
-        let (sin, cos) = (frequency * dt).sin_cos();
-        let s = sin / frequency;
-        let x = self.y - target;
-        let v = self.velocity;
-        self.y = target + envelope * (x * cos + (v + decay * x) * s);
-        self.velocity = envelope * (v * cos - (omega * omega * x + decay * v) * s);
-        if (self.y - target).abs() < 0.01 && self.velocity.abs() < 0.01 * omega {
-            self.y = target;
-            self.velocity = 0.;
-        }
+        (self.y, self.velocity) = spring.step(self.y, self.velocity, target, dt);
     }
 }
 
@@ -1068,6 +1087,9 @@ fn should_dismiss(offset: f32, velocity: f32, allow: bool) -> bool {
 
 #[cfg(test)]
 mod interaction_tests;
+
+#[cfg(test)]
+mod exit_tests;
 
 #[cfg(test)]
 mod host_tests;
@@ -1097,7 +1119,7 @@ mod tests {
         s.advance(0.02, 600., SheetMotion::Default, true);
         assert!(s.velocity < 0.);
         let (y, dim) = (s.y, s.opacity(true));
-        s.begin(Phase::Closing);
+        s.close(true);
         assert_eq!(s.opacity(true), dim);
         s.advance(0.016, 600., SheetMotion::Default, true);
         assert!(s.y > y);

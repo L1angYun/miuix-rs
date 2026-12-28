@@ -35,6 +35,128 @@ fn run(
 }
 
 #[test]
+fn selection_haptics_follow_user_activation_once_across_layout_passes() {
+    use crate::haptic::{
+        HapticFeedbackType::{SegmentTick, ToggleOff, ToggleOn},
+        take_haptic_events,
+    };
+    for widget in 0..4 {
+        let ctx = Context::default();
+        let draw = |time, events, mut selected, enabled, read_only, again| {
+            let mut passes = 0;
+            let (hit, _) = run(&ctx, time, events, |ui| {
+                passes += 1;
+                let hit = match (widget, read_only) {
+                    (0, false) => ui.add_enabled(enabled, Switch::new(&mut selected)),
+                    (0, true) => ui.add_enabled(enabled, Switch::read_only(selected)),
+                    (1 | 2, false) => ui.add_enabled(
+                        enabled,
+                        Checkbox::new(&mut selected).indeterminate(widget == 2),
+                    ),
+                    (1 | 2, true) => ui.add_enabled(
+                        enabled,
+                        Checkbox::read_only(selected).indeterminate(widget == 2),
+                    ),
+                    (_, false) => ui.add_enabled(enabled, RadioButton::new(selected)),
+                    (_, true) => ui.add_enabled(enabled, RadioButton::read_only(selected)),
+                };
+                if again && passes == 1 {
+                    ui.ctx().request_discard("repeat selection layout");
+                }
+                hit
+            });
+            if again {
+                assert_eq!(passes, 2);
+            }
+            let feedback = take_haptic_events(&ctx);
+            assert!(feedback.iter().all(|event| event.source == hit.id));
+            feedback.into_iter().map(|e| e.kind).collect::<Vec<_>>()
+        };
+        let at = pos2(13., 13.);
+        let tap = || vec![Event::PointerMoved(at), press(at, true), press(at, false)];
+        assert!(draw(0., vec![], false, true, false, false).is_empty());
+        assert!(draw(0.1, vec![], true, true, false, false).is_empty());
+        let on = if widget == 2 { SegmentTick } else { ToggleOn };
+        let off = if widget == 2 { SegmentTick } else { ToggleOff };
+        assert_eq!(draw(0.2, tap(), true, true, false, true), [off]);
+        assert_eq!(draw(0.3, tap(), false, true, false, false), [on]);
+        assert!(draw(0.4, tap(), true, false, false, false).is_empty());
+        assert!(draw(0.5, tap(), true, true, true, false).is_empty());
+    }
+}
+
+#[test]
+fn switch_haptics_distinguish_edges_partial_releases_and_cancellation() {
+    use crate::haptic::{
+        HapticFeedbackType::{ToggleOff, ToggleOn},
+        take_haptic_events,
+    };
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut checked = false;
+    let mut draw = |time, events| {
+        run(&ctx, time, events, |ui| ui.add(Switch::new(&mut checked)));
+        take_haptic_events(&ctx)
+            .into_iter()
+            .map(|e| e.kind)
+            .collect::<Vec<_>>()
+    };
+    let left = pos2(14., 14.);
+    let right = pos2(35., 14.);
+    let middle = pos2(20., 14.);
+    let down = |p| vec![Event::PointerMoved(p), press(p, true)];
+    assert!(draw(0., vec![]).is_empty());
+    assert!(draw(0.1, down(left)).is_empty());
+    assert_eq!(draw(0.2, vec![Event::PointerMoved(right)]), [ToggleOn]);
+    assert!(draw(0.3, vec![]).is_empty());
+    assert!(draw(0.4, vec![press(right, false)]).is_empty());
+    assert!(draw(0.5, down(right)).is_empty());
+    assert!(draw(0.6, vec![Event::PointerMoved(middle)]).is_empty());
+    assert_eq!(draw(0.7, vec![press(middle, false)]), [ToggleOff]);
+    assert!(draw(0.8, down(left)).is_empty());
+    let partial = pos2(29., 14.);
+    assert!(draw(0.9, vec![Event::PointerMoved(partial)]).is_empty());
+    assert!(draw(1., vec![Event::WindowFocused(false), press(partial, false)]).is_empty());
+    assert!(!checked);
+}
+
+#[test]
+fn switch_reports_each_edge_before_release_without_repeating_the_last_target() {
+    use crate::haptic::{
+        HapticFeedbackType::{ToggleOff, ToggleOn},
+        take_haptic_events,
+    };
+    let ctx = Context::default();
+    let mut checked = false;
+    let mut draw = |time, events| {
+        run(&ctx, time, events, |ui| ui.add(Switch::new(&mut checked)));
+        let events = take_haptic_events(&ctx)
+            .into_iter()
+            .map(|e| e.kind)
+            .collect::<Vec<_>>();
+        (checked, events)
+    };
+    let left = pos2(14., 14.);
+    let right = pos2(35., 14.);
+    let partial = pos2(25., 14.);
+    draw(0., vec![]);
+    draw(0.1, vec![Event::PointerMoved(left), press(left, true)]);
+    let packet = vec![
+        Event::PointerMoved(right),
+        Event::PointerMoved(left),
+        Event::PointerMoved(right),
+        Event::PointerMoved(partial),
+        press(partial, false),
+        Event::PointerMoved(left),
+    ];
+    assert_eq!(
+        draw(0.2, packet),
+        (true, vec![ToggleOn, ToggleOff, ToggleOn])
+    );
+    assert_eq!(draw(0.3, vec![]), (true, vec![]));
+}
+
+#[test]
 fn switch_uses_reading_direction_instead_of_slot_alignment() {
     for (layout_rtl, reading, explicit, expected) in [
         (true, None, None, true),

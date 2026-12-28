@@ -14,7 +14,7 @@ use egui::{
 };
 use miuix::{
     ArrowPreference, Button, Colors, Dialog, GlassBottomSheet, GlassDropdownPreference,
-    GlassTopAppBar, SwitchPreference, Text,
+    GlassTopAppBar, SwitchPreference,
     typography::{self, TextStyle},
 };
 use std::sync::Arc;
@@ -31,6 +31,7 @@ pub(super) struct About {
     background: Option<Rect>,
     obstruction: Option<f32>,
     clock: effect::Clock,
+    palette: effect::PaletteCycle,
 }
 
 impl Default for About {
@@ -43,6 +44,7 @@ impl Default for About {
             background: None,
             obstruction: None,
             clock: effect::Clock::default(),
+            palette: effect::PaletteCycle::default(),
         }
     }
 }
@@ -314,16 +316,20 @@ impl Settings {
         let header = Header::measure(ui, self.about_inset, colors, self.about_state.background);
         let progress = header.progress(ui);
         let state = &mut self.about_state;
-        let phase = state
-            .clock
-            .sample(ui, state.dynamic, progress < 1., state.variant == 1);
-        let field = effect::Field::new(
-            state.variant == 1,
-            self.wide,
+        let os3 = state.variant == 1;
+        let playing = state.dynamic && ui.style().animation_time > 0.;
+        let phase = state.clock.sample(ui, playing, progress < 1., os3);
+        let preset = presets::get(os3, self.wide, colors.dark);
+        let palette = state
+            .palette
+            .sample(phase, playing, preset, (self.wide, colors.dark));
+        let field = effect::Field::with_colors(
+            preset,
             colors.dark,
             state.full,
             header.background.size(),
             phase,
+            palette,
         );
         // Paint one field before the logo, preferences and sidebar, so the
         // glass samples the same frame and coordinate space as the title.
@@ -400,14 +406,8 @@ impl Settings {
 }
 
 fn link(ui: &mut Ui, name: &str, value: &str) -> Response {
-    let tint = Colors::of(ui).on_surface_variant_actions;
-    let response = ArrowPreference::new(name)
-        .show(ui, |ui| {
-            if !value.is_empty() {
-                ui.add(Text::new(value).font_size(14.).color(tint).max_lines(1));
-            }
-        })
-        .response;
+    // The value inherits body2 and can wrap within the measured end slot.
+    let response = ui.add(ArrowPreference::new(name).value_text(value));
     if response.gained_focus() {
         response.scroll_to_me(Some(Align::Center));
     }
@@ -417,6 +417,7 @@ fn link(ui: &mut Ui, name: &str, value: &str) -> Response {
 impl About {
     pub(super) fn pause(&mut self) {
         self.clock.pause();
+        self.palette.pause();
     }
 
     fn overlays(&mut self, ui: &Ui, blur: bool, license: &mut bool) {

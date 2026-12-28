@@ -128,6 +128,47 @@ pub(super) fn cached(ctx: &egui::Context, face: &Arc<FontData>, text: &str) -> O
     crate::presented::get::<Layout, Shaper, _>(ctx, Key { font: face, text }).run
 }
 
+// SkParagraph breaks the original shaped run, then appends the ellipsis.
+// Shaping "prefix…" together loses pair positioning with the first omitted
+// glyph. Keep the exact prefix of one-to-one runs, and treat the suffix as
+// a separate cluster. Other forms of elision keep the normal fallback.
+pub(super) fn elided(
+    ctx: &egui::Context,
+    face: &Arc<FontData>,
+    source: &str,
+    shown: &str,
+) -> Option<Run> {
+    let prefix = shown.strip_suffix('…')?;
+    if !source.starts_with(prefix) || source.contains('\n') {
+        return None;
+    }
+    let original = cached(ctx, face, source)?;
+    let suffix = cached(ctx, face, "…")?;
+    original.append_ellipsis(prefix.chars().count(), &suffix)
+}
+
+impl Run {
+    fn append_ellipsis(&self, count: usize, suffix: &Self) -> Option<Self> {
+        let next = self.positions.get(count)?;
+        let [mut dot] = *suffix.positions.as_ref() else {
+            return None;
+        };
+        if next.id == 0 || dot.id == 0 || self.units != suffix.units {
+            return None;
+        }
+        let mut visible = Vec::with_capacity(count + 1);
+        visible.extend_from_slice(&self.positions[..count]);
+        dot.em += next.em;
+        visible.push(dot);
+        let advance = (f64::from(next.em) * f64::from(self.units)).round() as i64;
+        Some(Self {
+            positions: visible.into(),
+            advance: advance + suffix.advance,
+            units: self.units,
+        })
+    }
+}
+
 pub(super) fn single_line_width(ui: &Ui, font: &egui::FontId, text: &str) -> Option<f32> {
     if !font.size.is_finite()
         || font.size <= 0.
@@ -212,4 +253,35 @@ pub(super) fn append(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJ
         leading = delta;
     }
     job.append(&text[start..], leading, format.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elision_keeps_the_source_pair_advance_and_a_separate_ellipsis_run() {
+        let run = Run {
+            positions: Arc::from([
+                Placed { id: 13, em: 0. },
+                Placed { id: 16, em: 0.476 },
+                Placed { id: 11, em: 0.976 },
+            ]),
+            advance: 1500,
+            units: 1000,
+        };
+        let mark = Run {
+            positions: Arc::from([Placed { id: 40, em: 0. }]),
+            advance: 1000,
+            units: 1000,
+        };
+        let visible = run.append_ellipsis(1, &mark).unwrap();
+        assert_eq!(visible.positions.len(), 2);
+        assert_eq!(visible.positions[0].id, 13);
+        assert_eq!(visible.positions[1].id, 40);
+        assert_eq!(visible.positions[1].em, run.positions[1].em);
+        assert_eq!(visible.advance, 1476);
+        assert!(run.append_ellipsis(3, &mark).is_none());
+        assert!(run.append_ellipsis(1, &run).is_none());
+    }
 }

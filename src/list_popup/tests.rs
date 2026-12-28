@@ -8,6 +8,114 @@ use egui::{
 };
 
 #[test]
+fn frozen_menu_rows_follow_the_host_and_the_current_font_atlas() {
+    use crate::{
+        GlassDropdownPopup, GlassSecondaryPopup, GlassTransformPopup, glass_popup::MenuOptions,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Menu {
+        List,
+        Dropdown,
+        Stacked,
+        Secondary,
+    }
+    for menu in [Menu::List, Menu::Dropdown, Menu::Stacked, Menu::Secondary] {
+        let ctx = Context::default();
+        let frame = |time, frozen: bool, width, side| {
+            let host = Rect::from_min_size(pos2(20., 30.), vec2(width, 430.));
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                    max_texture_side: Some(side),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        if side == 1024 {
+                            // Move the text's texels even at unchanged DPI.
+                            let _ = ui.painter().layout_no_wrap(
+                                "ABCDE".into(),
+                                egui::FontId::proportional(40.),
+                                Color32::WHITE,
+                            );
+                        }
+                        let rect =
+                            Rect::from_min_size(pos2(host.right() - 64., 70.), vec2(44., 36.));
+                        let anchor = ui.interact(rect, ui.id().with("anchor"), Sense::click());
+                        let mut open = !frozen;
+                        let content = |ui: &mut Ui| {
+                            assert!(!frozen, "frozen {menu:?} reran its content");
+                            ui.label("Frozen");
+                        };
+                        let _ = match menu {
+                            Menu::List => ListPopup::new(&anchor)
+                                .open(&mut open)
+                                .window(true)
+                                .bounds(host)
+                                .min_width(240.)
+                                .show(content),
+                            Menu::Dropdown => GlassDropdownPopup::new(&anchor)
+                                .open(open)
+                                .window_bounds(host)
+                                .width(240.)
+                                .show_content(content),
+                            Menu::Stacked => GlassTransformPopup::new(&anchor)
+                                .window_bounds(host)
+                                .width(240.)
+                                .stacked(frozen)
+                                .show_with(
+                                    MenuOptions {
+                                        open: Some(true),
+                                        ..Default::default()
+                                    },
+                                    |_| 0.,
+                                    content,
+                                ),
+                            Menu::Secondary => GlassSecondaryPopup::new("child", rect)
+                                .window_bounds(host)
+                                .width(240.)
+                                .show(ctx, &mut open, content),
+                        };
+                    });
+                },
+            );
+            if frozen {
+                let (clip, text) = out
+                    .shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        Shape::Text(text) if text.galley.text() == "Frozen" => {
+                            Some((entry.clip_rect, text))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {menu:?} at {time}"));
+                let center = text.pos + text.galley.rect.center().to_vec2();
+                assert!(
+                    host.contains(center) && clip.contains(center),
+                    "{menu:?}: {center:?} in {clip:?}"
+                );
+                assert_eq!(text.galley.pixels_per_point, ctx.pixels_per_point());
+                let fresh = ctx.fonts(|fonts| fonts.layout_job((*text.galley.job).clone()));
+                let vertices = &text.galley.rows[0].visuals.mesh.vertices;
+                let expected = &fresh.rows[0].visuals.mesh.vertices;
+                assert!(!vertices.is_empty() && vertices.len() == expected.len());
+                assert!(vertices.iter().zip(expected).all(|(a, b)| a.uv == b.uv));
+            }
+        };
+        for time in [0., 0.1, 0.8, 1.] {
+            frame(time, false, 840., 2048);
+        }
+        frame(1.1, true, 340., 2048);
+        ctx.set_pixels_per_point(1.5);
+        frame(1.11, true, 160., 2048);
+        frame(1.12, true, 160., 1024);
+    }
+}
+
+#[test]
 fn placement_accounts_for_host_offset_edges_and_the_actual_pivot() {
     use ListPopupAlign::*;
     let host = Rect::from_min_size(pos2(20., 30.), vec2(400., 400.));

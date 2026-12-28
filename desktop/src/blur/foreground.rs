@@ -2,12 +2,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Apache-2.0 BlurEffect.kt, BackdropEffects.kt and DrawBackdropModifier.kt.
 
-//! The backdrop and its Gaussian can be reduced. The text coverage, noise and
-//! final compositing always use physical pixels. A layer owns only the images
-//! of its current level, never a cache of every radius it has displayed.
+//! Fixed Gaussian for foreground text and ordinary navigation. The backdrop
+//! can be reduced. Optional text coverage and the final composite stay at
+//! physical resolution. Each layer holds only its current recording levels.
 
 use super::levels::{MAX_SIDE, Step, adjusted_variance, reduction_steps};
 use super::{Blur, Extra, FilterPass, Layer, Params, Recording, TextureView, blur_image};
+
+// DrawBackdropModifier.clampBlurPaddingToBackdrop limits each halo to the
+// available page. Preserve a partly translated bar's own extent even when
+// its origin is outside the page. The screen sampler clamps those samples.
+fn navigation_bounds(params: &mut Params, screen: [f32; 2]) {
+    for i in 0..2 {
+        let half = 0.5 / screen[i];
+        params[20 + i] = params[4 + i].min(0.) + half;
+        params[22 + i] = params[6 + i].max(1.) - half;
+    }
+}
 
 fn level(sigma: f32, longest: f32) -> f32 {
     let bucket = ((sigma / 2.5).clamp(1., 16.).log2() * 4.).round();
@@ -70,7 +81,7 @@ fn recording_bounds(params: &Params, screen: [f32; 2]) -> ([f32; 2], [u32; 2]) {
         let right = (params[6 + i] * screen[i]).round() + reach * scale;
         origin[i] = left.clamp(min, max - 1.);
         let mut end = right.min(max);
-        if end - origin[i] > screen[i] {
+        if end - origin[i] > screen[i] && params[3] == 4. {
             // For an oversized recording, spend the texture budget on visible
             // pixels before repeating any off-screen halo.
             origin[i] = origin[i].max(0.);
@@ -116,11 +127,71 @@ impl Plan {
     }
 }
 
+// Skiko requests only the output bounds from a runtime shader's child.
+// Round out at each recording grid. H and V both read transparent padding.
+fn glass_demand(
+    scissors: &mut Vec<[u32; 4]>,
+    steps: &[Step],
+    params: &Params,
+    screen: [f32; 2],
+    origin: [f32; 2],
+) -> [f32; 4] {
+    let mut centers = [0.; 4];
+    let Some(last) = steps.last() else {
+        return centers;
+    };
+    let halo = if adjusted_variance(params[2], last.scale) <= 9. {
+        9.
+    } else {
+        13.
+    };
+    let mut lo = [0.; 2];
+    let mut hi = [0.; 2];
+    for axis in 0..2 {
+        let start = (screen[axis] * params[4 + axis]).round();
+        let end = (screen[axis] * params[6 + axis]).round();
+        // Reuse the integer halo for an unconstrained edge. Subtracting
+        // close screen coordinates can drift across a whole texel.
+        lo[axis] = if origin[axis] == start - halo * last.scale {
+            halo
+        } else {
+            (start - origin[axis]) / last.scale
+        };
+        hi[axis] = lo[axis] + (end - start).max(1.) / last.scale;
+    }
+    scissors.resize(steps.len() + 2, [0; 4]);
+    for (n, step) in steps.iter().enumerate().rev() {
+        let mut clip = [0; 4];
+        for axis in 0..2 {
+            let extent = step.size[axis];
+            let min = (lo[axis].floor() as u32).min(extent - 1);
+            let max = (hi[axis].ceil() as u32).clamp(min + 1, extent);
+            clip[axis] = min;
+            clip[axis + 2] = max - min;
+            if n == steps.len() - 1 {
+                centers[axis] = (min as f32 + 0.5) / extent as f32;
+                centers[axis + 2] = (max as f32 - 0.5) / extent as f32;
+            }
+            if n > 0 {
+                let ratio = step.scale / steps[n - 1].scale;
+                lo[axis] = min as f32 * ratio;
+                hi[axis] = max as f32 * ratio;
+            }
+        }
+        scissors[n] = clip;
+        if n == steps.len() - 1 {
+            scissors[n + 1..].fill(clip);
+        }
+    }
+    centers
+}
+
 pub(super) struct Foreground {
     plan: Option<Plan>,
     weights: wgpu::Buffer,
     images: Vec<(TextureView, [u32; 2])>,
     passes: Vec<FilterPass>,
+    scissors: Vec<[u32; 4]>,
 }
 
 impl Foreground {
@@ -135,6 +206,7 @@ impl Foreground {
             }),
             images: Vec::new(),
             passes: Vec::new(),
+            scissors: Vec::new(),
         }
     }
 
@@ -186,13 +258,20 @@ impl Foreground {
         self.plan = Some(plan);
     }
 
-    pub fn prepare(&mut self, rec: Recording<'_>, params: Params) {
+    pub fn prepare(&mut self, rec: Recording<'_>, mut params: Params) {
         let screen = rec.screen.map(|n| n as f32);
-        // The preview marker records the backdrop, while the output rectangle
-        // may be only a few glyphs. Anchor the level grid to the recording.
+        if rec.mask.is_none() {
+            navigation_bounds(&mut params, screen);
+        }
+        // A foreground preview supplies its own recording rectangle. The
+        // final glyph or bar clip must never become the input sampling clamp.
         let (origin, size) = recording_bounds(&params, screen);
         self.configure(&rec, params[2], size);
         let plan = self.plan.as_ref().expect("foreground plan");
+        self.scissors.clear();
+        let glass = params[3] >= 5.;
+        let centers =
+            glass.then(|| glass_demand(&mut self.scissors, &plan.steps, &params, screen, origin));
         let mut passes = self.passes.iter_mut();
         let mut previous = rec.screen;
         let mut covered = 1.;
@@ -225,13 +304,23 @@ impl Foreground {
                 p[3] = 2. + axis as f32;
                 if axis == 1 {
                     p[16..18].copy_from_slice(&params[16..18]);
+                    if glass {
+                        p[19] = params[3]; // reserve kernel.w for the vertical stage
+                        p[8] = params[8];
+                        p[24..].copy_from_slice(&params[24..]);
+                    }
                 }
                 passes.next().unwrap().update(rec.queue, p);
                 resolve[8 + axis] = origin[axis] / screen[axis];
                 resolve[10 + axis] = screen[axis] / (last.size[axis] as f32 * last.scale);
             }
             resolve[2] = 0.;
-            resolve[3] = 4.;
+            resolve[3] = if let Some(centers) = centers {
+                resolve[20..24].copy_from_slice(&centers);
+                6.
+            } else {
+                4.
+            };
             resolve[12..15].copy_from_slice(&[0., 1., 1.]);
             resolve[16..18].fill(0.); // The vertical shader already applied the blend.
         } else {
@@ -248,8 +337,9 @@ impl Foreground {
         ink: Option<egui::Rect>,
         screen: [u32; 2],
     ) {
-        for (pass, (view, [w, h])) in self.passes.iter().zip(&self.images) {
-            Blur::draw_pass(pipeline, encoder, &pass.bind, view, [[0, 0, *w, *h]]);
+        for (n, (pass, (view, [w, h]))) in self.passes.iter().zip(&self.images).enumerate() {
+            let area = self.scissors.get(n).copied().unwrap_or([0, 0, *w, *h]);
+            Blur::draw_pass(pipeline, encoder, &pass.bind, view, [area]);
         }
         let [w, h] = layer.size;
         let mut crop = [0, 0, w, h];
@@ -273,3 +363,7 @@ impl Foreground {
 #[cfg(test)]
 #[path = "foreground_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "nav_tests.rs"]
+mod nav_tests;

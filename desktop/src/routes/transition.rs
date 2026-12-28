@@ -25,7 +25,7 @@ fn align_home_glass(shape: &mut egui::Shape, screen: egui::Rect, transform: TSTr
         egui::Shape::Mesh(mesh)
             if matches!(
                 mesh.texture_id,
-                crate::demo::BACKDROP | crate::gpu::NAV_BLUR
+                crate::demo::BACKDROP | crate::gpu::NAV_BLUR | crate::gpu::NAV_GLASS
             ) =>
         {
             for vertex in &mut std::sync::Arc::make_mut(mesh).vertices {
@@ -94,6 +94,60 @@ pub(crate) struct Transition<'a> {
 }
 
 impl Transition<'_> {
+    // The compositor transforms recorded paint commands after layout.
+    // Give egui the same transform for hit testing, without transforming
+    // the other page, the stationary backdrop or the navigation rail.
+    fn show_moving_page<K>(
+        &self,
+        host: &mut Ui,
+        layer: &NavLayer<'_, K>,
+        transform: TSTransform,
+        content: impl FnOnce(&mut Ui),
+    ) {
+        let surface = self.palette.page_surface;
+        if !layer.interactive || !host.is_enabled() || transform == TSTransform::IDENTITY {
+            layer.show(host, self.screen, surface, content);
+            return;
+        }
+        let ctx = host.ctx().clone();
+        let parent = host.layer_id();
+        let hits = LayerId::new(
+            parent.order,
+            host.id()
+                .with(("moving-page-input", parent, ctx.viewport_id())),
+        );
+        let outer = ctx.layer_transform_to_global(parent).unwrap_or_default();
+        ctx.set_transform_layer(hits, outer * transform);
+        let clip = host.clip_rect().intersect(self.screen);
+        let local = clip.intersect(transform.inverse() * clip);
+        if local.is_positive() {
+            // rect_contains_pointer (used by wheel scrolling) also checks
+            // the area stack. Register just the visible part of this page.
+            egui::Area::new(hits.id)
+                .order(hits.order)
+                .fixed_pos(local.min)
+                .default_size(local.size())
+                .constrain(false)
+                .fade_in(false)
+                .sense(Sense::hover())
+                .show(&ctx, |ui| ui.set_min_size(local.size()));
+            ctx.set_sublayer(parent, hits);
+        }
+        // Move the paint list handles, not their contents. This keeps the
+        // original group order, UVs and mask coordinates. The input layer
+        // is empty again before egui applies its transforms at end of pass.
+        let swap_paint = || {
+            ctx.graphics_mut(|graphics| {
+                let previous = std::mem::take(graphics.entry(parent));
+                let other = std::mem::replace(graphics.entry(hits), previous);
+                *graphics.entry(parent) = other;
+            })
+        };
+        swap_paint();
+        layer.show_on_layer(host, self.screen, surface, hits, content);
+        swap_paint();
+    }
+
     pub(crate) fn show<K>(
         &self,
         host: &mut Ui,
@@ -155,7 +209,8 @@ impl Transition<'_> {
             layer.opacity = 1.;
             layer.scrim = 0.;
             let start = host.painter().add(egui::Shape::Noop);
-            layer.show(host, screen, p.page_surface, |ui| content(ui, &layer));
+            let transform = frame.transform(screen);
+            self.show_moving_page(host, &layer, transform, |ui| content(ui, &layer));
             if frame.opacity <= 0. {
                 // The incoming page can already receive input during its
                 // opening delay. Discard its paint without copying shared
@@ -163,7 +218,6 @@ impl Transition<'_> {
                 crate::gpu::nav_filter(host.painter(), start, &[], 0.);
                 return;
             }
-            let transform = frame.transform(screen);
             if transform != TSTransform::IDENTITY {
                 nav_transform_group(host.painter(), start, transform);
             }
@@ -197,6 +251,129 @@ impl Transition<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_activity_hit_bounds_follow_the_painted_button_without_covering_the_rail() {
+        use egui::{Color32, Event, Modifiers, PointerButton, Pos2, RawInput, Shape, pos2};
+        for predictive in [false, true] {
+            let ctx = Context::default();
+            let window = Rect::from_min_size(Pos2::ZERO, vec2(640., 620.));
+            let screen = Rect::from_min_max(pos2(140., 60.), pos2(580., 540.));
+            let outer = if predictive {
+                TSTransform::new(vec2(10., 12.), 0.95)
+            } else {
+                TSTransform::IDENTITY
+            };
+            let mut driver = NavDriver::new(1);
+            driver.set_cross_activity(true);
+            if predictive {
+                assert!(driver.begin_back(0.));
+                driver.predict_back(0.35);
+                driver.release_back(0., true, 1.2);
+            } else {
+                driver.animate_to(0, 0.);
+            }
+            let t = 0.075;
+            driver.advance(t);
+            let sample = driver.cross_activity_sample(screen.size(), 1., t);
+            let transform = sample
+                .frame_at_depth(driver.depth(), false)
+                .transform(screen);
+            let button = Rect::from_center_size(screen.center(), Vec2::splat(24.));
+            let visual = outer * (transform * button);
+            let rail = pos2(screen.left() - 12., screen.center().y);
+            let host_layer = LayerId::background();
+            let draw = |events| {
+                let mut result = (false, false, false);
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(window),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        ctx.set_transform_layer(host_layer, outer);
+                        let mut host = Ui::new(
+                            ctx.clone(),
+                            Id::new("pane"),
+                            UiBuilder::new().max_rect(window),
+                        );
+                        result.1 = host
+                            .interact(
+                                Rect::from_center_size(rail, Vec2::splat(20.)),
+                                Id::new("rail-control"),
+                                Sense::click(),
+                            )
+                            .clicked();
+                        let effect = Transition {
+                            screen,
+                            palette: Palette::LIGHT,
+                            upper_id: Some(Id::new("closing")),
+                            expansion: None,
+                            cross: Some(sample),
+                            driver: &driver,
+                            dim: true,
+                            corner_clip: true,
+                            squircle: true,
+                        };
+                        let layer = NavLayer {
+                            key: &1,
+                            id: Id::new("open"),
+                            index: 0,
+                            translation: 0.,
+                            opacity: 1.,
+                            scrim: 0.,
+                            interactive: true,
+                            resumed: false,
+                            removing: false,
+                        };
+                        effect.show(&mut host, &mut NavLifecycle::default(), layer, |ui, _| {
+                            ui.painter().rect_filled(button, 0., Color32::RED);
+                            result.0 = ui
+                                .interact(button, Id::new("button"), Sense::click())
+                                .clicked();
+                            result.2 = ui.rect_contains_pointer(button);
+                            // This would overlap the rail after translation without
+                            // a clip in the moving layer's own coordinate space.
+                            ui.interact(
+                                Rect::from_center_size(
+                                    transform.inverse() * rail,
+                                    Vec2::splat(20.),
+                                ),
+                                Id::new("edge"),
+                                Sense::click(),
+                            );
+                        });
+                    },
+                );
+                let painted = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Rect(r) if r.fill == Color32::RED => Some(r.rect),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(visual.min.distance(painted.min) < 0.001);
+                assert!(visual.max.distance(painted.max) < 0.001);
+                result
+            };
+            draw(vec![]);
+            let click = |pos| {
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(vec![Event::PointerMoved(pos), button(true)]);
+                draw(vec![button(false)])
+            };
+            assert_eq!(click(visual.center()), (true, false, true));
+            assert_eq!(click(outer * rail), (false, true, false));
+            assert_eq!(click(outer * button.center()), (false, false, false));
+        }
+    }
 
     #[test]
     fn home_scale_moves_backdrop_samples_but_preserves_icon_uvs() {

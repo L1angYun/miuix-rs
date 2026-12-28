@@ -8,15 +8,14 @@ use super::{
 };
 use crate::{
     Colors,
-    list_popup::{Motion, paint_thumb},
+    list_popup::{Motion, RecordedRows, fit_recording, paint_thumb, replay_rows},
     nav::{NavFilter, NavSourceShape},
 };
 use egui::{
     Area, Color32, Context, Id, Key, LayerId, Modifiers, Order, Popup, Rect, Response, ScrollArea,
-    Sense, Shape, Ui, UiBuilder, Vec2, emath::TSTransform, epaint::ClippedShape, layers::ShapeIdx,
+    Sense, Shape, Ui, UiBuilder, Vec2, emath::TSTransform, layers::ShapeIdx,
     scroll_area::ScrollBarVisibility, vec2,
 };
-use std::sync::Arc;
 
 type Index = (usize, usize);
 type Activation = (usize, usize, Option<usize>);
@@ -49,8 +48,7 @@ struct Panel {
     rect: Rect,
     radius: [f32; 4],
     fill: Color32,
-    content: Arc<[ClippedShape]>,
-    _textures: crate::icon::RecordedTextures,
+    rows: RecordedRows,
 }
 
 impl Panel {
@@ -61,30 +59,20 @@ impl Panel {
         rect: Rect,
         radius: [f32; 4],
         fill: Color32,
+        previous: Option<Self>,
     ) -> Self {
-        let content: Arc<[ClippedShape]> = ui.ctx().graphics_mut(|g| {
-            let list = g.entry(ui.layer_id());
-            let mut commands = Vec::new();
-            for i in start.0..list.next_idx().0 {
-                list.mutate_shape(ShapeIdx(i), |entry| {
-                    let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
-                    if !matches!(shape, Shape::Noop) {
-                        commands.push(ClippedShape {
-                            clip_rect: entry.clip_rect,
-                            shape,
-                        });
-                    }
-                });
-            }
-            commands.into()
-        });
         Self {
             layout,
             rect,
             radius,
             fill,
-            _textures: crate::icon::RecordedTextures::capture(ui.ctx(), &content),
-            content,
+            rows: RecordedRows::capture(
+                ui.ctx(),
+                ui.layer_id(),
+                start.0,
+                rect,
+                previous.map(|panel| panel.rows),
+            ),
         }
     }
 
@@ -95,14 +83,15 @@ impl Panel {
         alpha: f32,
         scale: f32,
         primary_mask: Option<Color32>,
+        fit: TSTransform,
     ) {
         if progress <= 0. || alpha <= 0. {
             return;
         }
         let (enter, reveal) = self.layout.reveal(progress);
         let local = TSTransform::new(self.layout.pivot.to_vec2() * (1. - scale), scale);
-        let transform = enter * local;
-        let rect = (transform * self.rect).intersect(reveal);
+        let transform = fit * enter * local;
+        let rect = (transform * self.rect).intersect(fit * reveal);
         if !rect.is_positive() {
             return;
         }
@@ -134,17 +123,10 @@ impl Panel {
             self.fill,
             egui::Stroke::NONE,
         ));
-        for cmd in self.content.iter() {
-            let clip = rect.intersect(transform * cmd.clip_rect);
-            if !clip.is_positive() {
-                continue;
-            }
-            let mut shape = cmd.shape.clone();
-            if transform != TSTransform::IDENTITY {
-                shape.transform(transform);
-            }
-            painter.with_clip_rect(clip).add(shape);
-        }
+        // The child morph keeps moving after dismiss. Translate its recorded
+        // rows during replay so the frozen text and clips stay unchanged.
+        let shift = TSTransform::from_translation(self.rect.min - self.rows.host.min);
+        replay_rows(&painter, &self.rows.shapes, rect, transform * shift);
         if let Some(mask) = primary_mask
             && mask.a() > 0
         {
@@ -210,6 +192,23 @@ fn start(ui: &Ui) -> ShapeIdx {
 }
 
 impl State {
+    fn prepare_exit(&mut self, ctx: &Context, screen: Rect) -> TSTransform {
+        // Both panels share one fit so the shrinking child still meets its
+        // anchor after a resize. The child's layout includes the full morph.
+        let mut bounds = Rect::NOTHING;
+        for panel in [&mut self.primary, &mut self.child].into_iter().flatten() {
+            panel.rows.refresh(ctx);
+            bounds = bounds.union(panel.layout.rect);
+        }
+        if !bounds.is_positive() || !screen.is_positive() || screen.contains_rect(bounds) {
+            return TSTransform::IDENTITY;
+        }
+        let scale = fit_recording(bounds.size(), screen.size());
+        let last = (screen.max - bounds.size() * scale).max(screen.min);
+        let origin = bounds.min.clamp(screen.min, last);
+        TSTransform::new(origin.to_vec2() - bounds.min.to_vec2() * scale, scale)
+    }
+
     fn release_child(&mut self, ctx: &Context) {
         self.child = None;
         self.child_geometry = None;
@@ -255,7 +254,15 @@ impl State {
             |ui| draw_primary(ui, id, rows, colors),
         );
         self.primary_scroll = Some(scroll);
-        self.primary = Some(Panel::capture(ui, begin, layout, rect, [16.; 4], fill));
+        self.primary = Some(Panel::capture(
+            ui,
+            begin,
+            layout,
+            rect,
+            [16.; 4],
+            fill,
+            self.primary.take(),
+        ));
 
         let sub = id.with("children");
         let was_collapsed = self.open.is_none();
@@ -278,7 +285,7 @@ impl State {
         if self.open.is_some() {
             ui.interact(rect, id.with("mask"), Sense::CLICK | Sense::DRAG);
         }
-        self.child = None;
+        let previous_child = self.child.take();
         if let Some(pos) = self.displayed
             && let Some(i) = rows
                 .iter()
@@ -339,7 +346,15 @@ impl State {
                 pivot: data.union.min + data.union.size() * layout.pivot_fraction,
                 ..layout
             };
-            self.child = Some(Panel::capture(ui, begin, union, frame.rect, radius, fill));
+            self.child = Some(Panel::capture(
+                ui,
+                begin,
+                union,
+                frame.rect,
+                radius,
+                fill,
+                previous_child,
+            ));
             if self.open.is_some() {
                 if header.clicked() {
                     self.collapse(ui.ctx(), id);
@@ -434,13 +449,18 @@ pub(super) fn show(
             if let Some(parent) = state.open {
                 if let Some(row) = rows.iter().find(|r| r.index == parent && r.item.enabled) {
                     let children = Items::Single(row.item.children).rows(None);
-                    activated = popup_activation(ctx, id.with("children"), children)
+                    activated = popup_activation(ui, id.with("children"), children)
                         .map(|child| (parent.0, parent.1, Some(child.index.1)));
                 }
             } else {
-                activated = popup_activation(ctx, id, rows.iter().copied())
-                    .filter(|row| row.item.children.is_empty())
-                    .map(|row| (row.index.0, row.index.1, None));
+                // Submenu triggers must handle their key in the live layout,
+                // before focus moves into the newly opened children.
+                let leaves = rows
+                    .iter()
+                    .copied()
+                    .filter(|row| row.item.children.is_empty());
+                activated =
+                    popup_activation(ui, id, leaves).map(|row| (row.index.0, row.index.1, None));
             }
             if activated.is_some() {
                 host.close(ctx);
@@ -490,11 +510,13 @@ pub(super) fn show(
             .fade_in(false)
             .default_size(screen.size())
             .sense(Sense::click())
-            .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
-                ui.set_clip_rect(screen);
-                super::block_popup_background(ui, id, screen);
-                state.layout(ui, &response, placement, rtl, rows, items.colors)
+            .show(ctx, |area| {
+                area.set_min_size(screen.size());
+                area.set_clip_rect(screen);
+                super::block_popup_background(area, id, screen);
+                super::with_owner_text_styles(ui, area, |panel| {
+                    state.layout(panel, &response, placement, rtl, rows, items.colors)
+                })
             })
             .inner;
         host.consume_scroll(ctx);
@@ -517,7 +539,6 @@ pub(super) fn show(
         && let (Some(child), Some((data, first, last))) = (&mut state.child, state.child_geometry)
     {
         let frame = data.morph(state.morph.values().0, first, last);
-        let delta = frame.rect.min - child.rect.min;
         child.rect = frame.rect;
         child.radius = [
             frame.top_radius,
@@ -525,12 +546,6 @@ pub(super) fn show(
             frame.bottom_radius,
             frame.bottom_radius,
         ];
-        if delta != Vec2::ZERO {
-            for cmd in Arc::make_mut(&mut child.content) {
-                cmd.shape.translate(delta);
-                cmd.clip_rect = cmd.clip_rect.translate(delta);
-            }
-        }
     }
     if !expanded && state.motion.open {
         response.request_focus();
@@ -547,16 +562,28 @@ pub(super) fn show(
         let (fraction, _) = state.morph.values();
         let painter = ctx.layer_painter(layer).with_clip_rect(screen);
         painter.rect_filled(screen, 0., colors.window_dimming.gamma_multiply(dim));
+        let fit = if expanded {
+            TSTransform::IDENTITY
+        } else {
+            state.prepare_exit(ctx, screen)
+        };
         if let Some(panel) = &state.primary {
             let mask = if submenu.is_some() {
                 colors.window_dimming.gamma_multiply(0.5 * fraction)
             } else {
                 Color32::TRANSPARENT
             };
-            panel.paint(&painter, progress, alpha, 1. - 0.05 * fraction, Some(mask));
+            panel.paint(
+                &painter,
+                progress,
+                alpha,
+                1. - 0.05 * fraction,
+                Some(mask),
+                fit,
+            );
         }
         if let Some(panel) = &state.child {
-            panel.paint(&painter, progress, alpha, 1., None);
+            panel.paint(&painter, progress, alpha, 1., None, fit);
         }
         if state.motion.moving() || state.morph.moving() {
             ctx.request_repaint();

@@ -94,7 +94,20 @@ impl Visible<'_> {
             }
             job.halign = Align::Center;
             let galley = ui.painter().layout_job(job);
-            let offset = format.label.galley_offset(ui, &galley);
+            let mut offset = format.label.galley_offset(ui, &galley);
+            if format.native && !galley.elided {
+                // Center the paragraph's integer layout box, then apply its
+                // subpixel glyph offsets within that box. This only affects
+                // spare space with an odd number of physical pixels.
+                let scale = format.density;
+                let cell = (width * scale).round();
+                let advance = format
+                    .label
+                    .single_line_width(ui, icon.name())
+                    .unwrap_or(galley.size().x);
+                let margin = 0.5 * (cell - (advance * scale).round().min(cell));
+                offset.x += (margin.round() - margin) / scale;
+            }
             Caption {
                 width,
                 galley,

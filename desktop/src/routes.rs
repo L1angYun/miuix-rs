@@ -66,6 +66,7 @@ const GROUPS: &[(&str, &[&str])] = &[
 pub struct Routes {
     nav: NavController<&'static str>,
     display: NavDisplay<&'static str>,
+    covered_home: Option<Box<egui::Memory>>,
     pages: HashMap<Id, Destination>,
     pub swipe_back: bool,
     pub style: usize,
@@ -90,6 +91,7 @@ impl Default for Routes {
             start_inset: 0.,
             title_obstruction: None,
             display: NavDisplay::new("component-routes"),
+            covered_home: None,
             pages: HashMap::new(),
             swipe_back: true,
             style: 0,
@@ -160,6 +162,69 @@ impl Destination {
 }
 
 impl Routes {
+    // Tab and Shift+Tab have already been translated to focus traversal by
+    // egui at begin_pass. Hiding just the events would still register Home's
+    // editors in that traversal. Give the covered shell its own interaction
+    // memory but keep widget state, layout, style and paint in the live pass.
+    fn paint_covered_home(&mut self, ctx: &Context, shell: impl FnOnce(&mut Self)) {
+        use std::mem::{swap, take};
+
+        let mut covered = self.covered_home.take().unwrap_or_default();
+        let mut swap_interaction = |memory: &mut egui::Memory| {
+            swap(memory, &mut *covered);
+            swap(&mut memory.data, &mut covered.data);
+            swap(&mut memory.options, &mut covered.options);
+            swap(&mut memory.caches, &mut covered.caches);
+            swap(&mut memory.to_global, &mut covered.to_global);
+            swap(memory.areas_mut(), covered.areas_mut());
+        };
+        ctx.memory_mut(&mut swap_interaction);
+        // Move the event buffers and pointer history, including the raw view
+        // of the same batch. The foreground receives them exactly once.
+        let input = ctx.input_mut(|i| {
+            (
+                take(&mut i.events),
+                take(&mut i.raw.events),
+                take(&mut i.pointer),
+                take(&mut i.keys_down),
+                take(&mut i.modifiers),
+                take(&mut i.raw.modifiers),
+                take(&mut i.raw_scroll_delta),
+                take(&mut i.smooth_scroll_delta),
+            )
+        });
+        let (ime, mutable, cursor, events) = ctx.output(|o| {
+            (
+                o.ime,
+                o.mutable_text_under_cursor,
+                o.cursor_icon,
+                o.events.len(),
+            )
+        });
+        shell(self);
+        ctx.output_mut(|o| {
+            o.ime = ime;
+            o.mutable_text_under_cursor = mutable;
+            o.cursor_icon = cursor;
+            o.events.truncate(events);
+        });
+        ctx.input_mut(|i| {
+            (
+                i.events,
+                i.raw.events,
+                i.pointer,
+                i.keys_down,
+                i.modifiers,
+                i.raw.modifiers,
+                i.raw_scroll_delta,
+                i.smooth_scroll_delta,
+            ) = input;
+        });
+        ctx.memory_mut(swap_interaction);
+        covered.stop_text_input();
+        self.covered_home = Some(covered);
+    }
+
     pub fn links(&mut self, ui: &mut Ui, search: &str, mut begin_item: impl FnMut(&Ui)) -> bool {
         let mut any = false;
         for &(group, links) in GROUPS {
@@ -224,6 +289,16 @@ impl Routes {
 
     pub(crate) fn home_active(&self) -> bool {
         self.nav.current() == Some(&"Home")
+    }
+
+    fn transition_shield(&self) -> bool {
+        self.block_input && self.display.driver().depth().fract() != 0.
+    }
+
+    /// The pager reads raw touch and wheel events before egui hit testing
+    /// can redirect them to a page being painted above Home.
+    pub(crate) fn home_gestures_enabled(&self) -> bool {
+        self.home_active() && !self.transition_shield() && !self.display.blocks_input()
     }
 
     pub(crate) fn current_route(&self) -> &'static str {
@@ -296,6 +371,9 @@ impl Routes {
             });
         }
         let moving = self.display.driver().phase() != NavPhase::Idle;
+        if !moving {
+            self.covered_home = None;
+        }
         let home = self.display.layers().find(|layer| layer.index == 0);
         let upper = self.display.layers().nth(1);
         let expansion = upper
@@ -333,7 +411,7 @@ impl Routes {
             shell(self);
             return false;
         }
-        let shield = self.block_input && depth.fract() != 0.;
+        let shield = self.transition_shield();
         if blocked || shield {
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = Vec2::ZERO;
@@ -360,18 +438,26 @@ impl Routes {
             egui::Painter::new(ctx.clone(), LayerId::background(), bounds)
                 .rect_filled(bounds, 0., p.surface);
         }
+        let (corner_clip, squircle) = (self.corner_clip, self.squircle);
+        let render_home = || {
+            if home_interactive && !shield {
+                shell(self);
+            } else {
+                self.paint_covered_home(ctx, shell);
+            }
+        };
         if lower.is_some() {
             transition::show_cross_activity_home(
                 ctx,
                 screen,
                 depth,
                 transform,
-                self.corner_clip,
-                self.squircle,
-                || shell(self),
+                corner_clip,
+                squircle,
+                render_home,
             );
         } else if has_home {
-            shell(self);
+            render_home();
         }
         let id = Id::new("component-viewport");
         let overlay = LayerId::new(Order::Middle, id);
@@ -418,7 +504,7 @@ impl Routes {
                 .entry(layer.id)
                 .or_insert_with(|| Destination::new(layer.id));
             // Pick a single system-back owner before disabling pointer input.
-            // Extra1, unlike Escape, cannot be consumed in egui's InputState.
+            // The pointer snapshot remains readable after consuming a side key.
             page.inner_owns_system_back = inner_owns_system_back && layer.interactive;
             page.show_top_app_bar = self.show_top_app_bar;
             page.title_obstruction = self.title_obstruction;
@@ -581,14 +667,16 @@ mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
 
-    fn escape() -> Event {
-        Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
-        }
+    fn escape() -> Vec<Event> {
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .into()
     }
 
     fn draw_with_hit(
@@ -649,7 +737,7 @@ mod tests {
         assert!(draw(&ctx, &mut routes, 0.2, click()));
         assert!(!draw(&ctx, &mut routes, 0.7, vec![]));
         let id = routes.display.current_id().unwrap();
-        draw(&ctx, &mut routes, 0.8, vec![escape()]);
+        draw(&ctx, &mut routes, 0.8, escape());
         assert_eq!(routes.nav.current(), Some(&"Home"));
         assert!(draw(&ctx, &mut routes, 0.88, vec![]));
         assert!(routes.pages.contains_key(&id));
@@ -684,9 +772,9 @@ mod tests {
         routes.open("Navigation test").unwrap();
         draw(&ctx, &mut routes, 0.8, vec![]);
         draw(&ctx, &mut routes, 1.4, vec![]);
-        draw(&ctx, &mut routes, 1.5, vec![escape()]);
+        draw(&ctx, &mut routes, 1.5, escape());
         assert_eq!(routes.display.current_id(), Some(page));
-        draw(&ctx, &mut routes, 1.58, vec![escape()]);
+        draw(&ctx, &mut routes, 1.58, escape());
         assert_eq!(routes.display.driver().phase(), NavPhase::Programmatic);
         assert_eq!(routes.display.current_id(), Some(page));
         assert_eq!(routes.pages[&page].inner.current(), Some(&1));
@@ -704,13 +792,13 @@ mod tests {
         draw(&ctx, &mut routes, 0.1, vec![]);
         routes.open("Navigation test").unwrap();
         draw(&ctx, &mut routes, 0.2, vec![]);
-        draw(&ctx, &mut routes, 0.3, vec![escape()]);
+        draw(&ctx, &mut routes, 0.3, escape());
         assert_eq!(routes.display.current_id(), Some(page));
         assert_eq!(routes.pages[&page].inner.current(), Some(&2));
-        draw(&ctx, &mut routes, 0.4, vec![escape()]);
+        draw(&ctx, &mut routes, 0.4, escape());
         assert_eq!(routes.display.current_id(), Some(page));
         assert_eq!(routes.pages[&page].inner.current(), Some(&1));
-        assert!(draw(&ctx, &mut routes, 0.5, vec![escape()]));
+        assert!(draw(&ctx, &mut routes, 0.5, escape()));
     }
     #[test]
     fn expansion_sources_match_the_visible_ends_of_each_catalog_card() {
@@ -781,13 +869,7 @@ mod tests {
                     ..Default::default()
                 };
                 if index == 3 {
-                    input.events.push(egui::Event::Key {
-                        key: egui::Key::Escape,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    });
+                    input.events = escape();
                 }
                 let _ = ctx.run(input, |ctx| {
                     r.show(ctx, Palette::LIGHT);

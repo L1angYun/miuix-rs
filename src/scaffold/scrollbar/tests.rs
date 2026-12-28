@@ -446,6 +446,33 @@ fn residual_distance_is_in_track_pixels_while_the_thumb_length_changes() {
 }
 
 #[test]
+fn a_first_move_batched_with_the_lift_still_scrolls_the_held_thumb() {
+    let mut s = Scene::default();
+    let bar = VerticalScrollBar::new().fade(false);
+    s.step(bar, 200., 0., vec![]);
+    s.step(bar, 200., 0.02, press(pos2(114., 20.)));
+    let (response, _) = s.step(
+        bar,
+        200.,
+        0.02,
+        vec![
+            Event::PointerMoved(pos2(114., 50.)),
+            Event::PointerButton {
+                pos: pos2(114., 53.),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+            Event::PointerMoved(pos2(114., 100.)),
+        ],
+    );
+    assert!(response.changed());
+    assert_eq!(s.offset, 150.);
+    s.step(bar, 200., 0.02, vec![]);
+    assert_eq!(s.offset, 150.);
+}
+
+#[test]
 fn drag_updates_come_from_move_events_not_the_lift_coordinate() {
     let mut s = Scene::default();
     let bar = VerticalScrollBar::new().fade(false);
