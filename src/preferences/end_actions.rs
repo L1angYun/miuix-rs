@@ -26,7 +26,7 @@ pub(crate) fn dropdown_arrow(ui: &mut Ui, tint: Color32) -> egui::Response {
     if platform && ui.layout().is_horizontal() && ui.layout().vertical_align() == Align::Min {
         slot = center_in_row(slot, ui.min_rect(), ui.pixels_per_point());
     }
-    paint_arrow(ui, Symbol::CallOutMenu, slot, tint, false, platform);
+    paint_arrow(ui, Symbol::CallOutMenu, slot, || tint, false, platform);
     ui.interact(slot, id, Sense::hover())
 }
 
@@ -67,12 +67,11 @@ fn group<R>(
     before_value: Option<PreferenceAction<'_>>,
     after_value: impl FnOnce(&mut Ui) -> R,
 ) -> (Rect, R) {
-    let tint = if icon.is_some() || !value.is_empty() {
+    let enabled = crate::nav::paint_enabled(ui);
+    let resolve_tint = |ui: &Ui| {
         colors
             .unwrap_or_else(|| EndActionColors::of(ui))
-            .resolve(crate::nav::paint_enabled(ui))
-    } else {
-        Color32::TRANSPARENT
+            .resolve(enabled)
     };
     let platform = uses_platform_metrics(ui);
     let density = ui.pixels_per_point();
@@ -89,7 +88,7 @@ fn group<R>(
         .find_map(|s| s.tags().get_downcast::<bool>("miuix.reading.rtl").copied())
         .unwrap_or(ui.layout().main_dir == Direction::LeftToRight);
     let dropdown = icon == Some(Symbol::CallOutMenu);
-    ui.spacing_mut().item_spacing.x = dp(8.);
+    super::horizontal_gap(ui, dp(8.));
     // Decorative slots participate in layout and consume their usual auto
     // ids, but the preference owns the hit target. Only an actual tooltip
     // needs a separate interaction.
@@ -107,18 +106,23 @@ fn group<R>(
     if let Some(before) = before_value {
         // SliderPreference puts the value and custom actions in a separate
         // Row. Only the gap from that group to the chevron is eight dp.
-        ui.spacing_mut().item_spacing.x = 0.;
+        super::horizontal_gap(ui, 0.);
         before(ui);
     }
     let width = ui.available_width();
     let text = (!value.is_empty() && width > 0.).then(|| {
+        let tint = resolve_tint(ui);
         let align = if dropdown != rtl {
             Align::Max
         } else {
             Align::Min
         };
+        // Both slider and dropdown preferences override only the font size
+        // of Text's main style, retaining its weight and line height.
+        let styles = TextStyles::of(ui);
         let text = Text::new(value)
-            .style(TextStyles::of(ui).body2)
+            .style(styles.main)
+            .font_size(styles.body2.font_size)
             .color(tint)
             .text_align(align)
             .overflow(TextOverflow::Ellipsis);
@@ -128,7 +132,7 @@ fn group<R>(
         let size = vec2(dp(layout.size.x).min(width), dp(layout.size.y));
         let (id, space) = ui.allocate_space(size);
         let rect = ui.layout().align_size_within_rect(size, space);
-        (id, rect, layout)
+        (id, rect, layout, tint)
     });
     // Keep custom actions on the same ids when the bound value appears,
     // disappears or is squeezed out. This reserves no visual space.
@@ -151,9 +155,12 @@ fn group<R>(
     if let Some((symbol, slot)) = arrow {
         let slot = center(slot);
         anchor = slot;
+        // Long lists often have no trailing value. Resolve an arrow-only
+        // theme after culling, but reuse the text ink when it was measured.
+        let tint = || text.as_ref().map_or_else(|| resolve_tint(ui), |t| t.3);
         paint_arrow(ui, symbol, slot, tint, rtl && !dropdown, platform);
     }
-    if let Some((id, rect, layout)) = text {
+    if let Some((id, rect, layout, tint)) = text {
         let rect = center(rect);
         // A scrolled-out popup trigger still needs its measured anchor,
         // but the clipped galley can stay out of the display list.
@@ -173,7 +180,14 @@ fn group<R>(
     (anchor, result)
 }
 
-fn paint_arrow(ui: &Ui, symbol: Symbol, slot: Rect, tint: Color32, mirror: bool, platform: bool) {
+fn paint_arrow(
+    ui: &Ui,
+    symbol: Symbol,
+    slot: Rect,
+    tint: impl FnOnce() -> Color32,
+    mirror: bool,
+    platform: bool,
+) {
     if !slot.is_positive() {
         return;
     }
@@ -219,7 +233,7 @@ fn fitted_image(slot: Rect, frame: Vec2, ratio: f32, scale: f32, mirror: bool) -
     Rect::from_min_size(slot.min + (origin + inset) / scale, size / scale)
 }
 
-fn paint(ui: &Ui, symbol: Symbol, rect: Rect, tint: Color32, mirror: bool) {
+fn paint(ui: &Ui, symbol: Symbol, rect: Rect, tint: impl FnOnce() -> Color32, mirror: bool) {
     // The Image is allowed to overhang the action's bounds, but never the
     // viewport of the containing preference (including any scrolling clip).
     let viewport = ui
@@ -237,7 +251,7 @@ fn paint(ui: &Ui, symbol: Symbol, rect: Rect, tint: Color32, mirror: bool) {
     painter.set_clip_rect(viewport);
     let layer = ui.layer_id();
     let start = mirror.then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
-    symbol.paint_weighted(&painter, rect, tint, 250.);
+    symbol.paint_weighted(&painter, rect, tint(), 250.);
     if let Some(index) = start {
         // Mirror just the Next image. Keep the original texture and its
         // native side bearings, as in the Kotlin graphicsLayer transform.

@@ -5,7 +5,7 @@
 use super::*;
 use egui::TouchPhase;
 
-type Contact = (egui::TouchDeviceId, egui::TouchId);
+pub(super) type Contact = (egui::TouchDeviceId, egui::TouchId);
 
 pub(super) struct PressTargets(Vec<(usize, Response)>);
 
@@ -85,6 +85,22 @@ impl State {
             .unwrap_or_default();
         let mut committed = None;
         for (_, (global, phase, contact)) in ui.input(crate::glass::navigation_events) {
+            // A pointer-only down may receive a native cancel without an
+            // echoed touch start. Distinguish that from another finger whose
+            // own down we did observe during this press, even across frames.
+            if self.drag.is_some_and(|drag| drag.contact.is_none())
+                && let Some(other) = contact
+            {
+                if phase == TouchPhase::Start && !self.other_touches.contains(&other) {
+                    self.other_touches.push(other);
+                }
+                if matches!(phase, TouchPhase::Cancel | TouchPhase::End)
+                    && let Some(index) = self.other_touches.iter().position(|c| *c == other)
+                {
+                    self.other_touches.swap_remove(index);
+                    continue;
+                }
+            }
             match phase {
                 TouchPhase::Start => {
                     let Some(targets) = targets else { continue };
@@ -102,6 +118,7 @@ impl State {
                     };
                     let grab =
                         (x / row.width().max(1.)).clamp(0., 1.) * (slots[index + 1] - slots[index]);
+                    self.other_touches.clear();
                     self.drag = Some(Gesture {
                         contact,
                         density: ui.pixels_per_point(),

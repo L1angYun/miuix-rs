@@ -189,7 +189,7 @@ fn one_indicator_override_preserves_the_other_dynamic_theme_endpoint() {
                 GlassNavigationBar::new(&mut active, &["A", "B"]).indicator_pressed_color(target),
             );
             let id = output.id.with(("glass", 2usize, false, false));
-            amount.set(ui.data(|d| d.get_temp::<Motion>(id).unwrap().fill.value));
+            amount.set(session::Session::motion(ui.ctx(), id).unwrap().fill.value);
         })
     };
     let first = draw(vec![]);

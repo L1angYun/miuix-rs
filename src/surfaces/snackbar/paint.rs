@@ -123,8 +123,11 @@ impl Snackbar {
             if drag.horizontal {
                 swipe.offset = (drag.initial + delta.x / width).clamp(-1., 1.);
             } else if max_scroll > 0. {
-                *scroll = (drag.scroll + delta.y).clamp(0., max_scroll);
-                ui.ctx().request_repaint();
+                let next = (drag.scroll + delta.y).clamp(0., max_scroll);
+                if *scroll != next {
+                    *scroll = next;
+                    ui.ctx().request_repaint();
+                }
             }
         }
         if !cancelled && !released && hit.dragged_by(PointerButton::Primary) {
@@ -170,15 +173,22 @@ impl Layout {
         } else {
             0.
         };
-        let action = bar.action.as_ref().map(|label| {
-            let limit = (available - close * 1.4) * 0.6;
-            let text = ACTION_STYLE.layout_galley(ui, label, p.on_primary, (limit - 24.).max(1.));
-            let size = vec2(
-                (text.size().x + 24.).max(26.).min(limit),
-                text.size().y.max(26.),
-            );
-            (text, size)
-        });
+        // The nullable label influences the accessibility timeout even
+        // when an empty string suppresses the default action button.
+        let action = bar
+            .action
+            .as_ref()
+            .filter(|label| !label.is_empty())
+            .map(|label| {
+                let limit = (available - close * 1.4) * 0.6;
+                let text =
+                    ACTION_STYLE.layout_galley(ui, label, p.on_primary, (limit - 24.).max(1.));
+                let size = vec2(
+                    (text.size().x + 24.).max(26.).min(limit),
+                    text.size().y.max(26.),
+                );
+                (text, size)
+            });
         let action_size = action.as_ref().map_or(Vec2::ZERO, |(_, size)| *size);
         let gap = if action.is_some() { inset } else { 0. };
         let remaining = (available - action_size.x - gap - close * 1.4).max(1.);

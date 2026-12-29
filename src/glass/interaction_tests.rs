@@ -138,7 +138,7 @@ impl Scene {
                 self.id = Some(id);
                 self.changed = response.changed();
                 self.clicked = response.clicked();
-                state = ui.data(|data| data.get_temp::<Motion>(id));
+                state = session::Session::motion(ctx, id);
             });
             if repeat && ctx.current_pass_index() == 0 {
                 ctx.request_discard("Repeat navigation layout");
@@ -509,6 +509,71 @@ fn lifting_the_initiating_finger_commits_even_if_another_remains_down() {
     assert_eq!(scene.activations, [1]);
     scene.frame(vec![touch(other, End, 210.)]);
     assert_eq!(scene.activations, [1]);
+}
+
+#[test]
+fn another_gesture_waits_until_the_last_finger_leaves_the_bar() {
+    for finish in [End, Cancel] {
+        let mut scene = Scene::default();
+        let other = (PRIMARY.0, TouchId(8));
+        scene.frame(vec![]);
+        scene.frame(primary(Start, 32.));
+        scene.frame(vec![touch(other, Start, 210.)]);
+        scene.frame(primary(End, 120.));
+        assert_eq!(scene.activations, [1]);
+        assert!(scene.frame(primary(Start, 32.)).gesture.is_none());
+        scene.frame(vec![touch(other, finish, 210.)]);
+        scene.frame(primary(End, 210.));
+        assert_eq!(scene.activations, [1]);
+        scene.frame(primary(Start, 32.));
+        scene.frame(primary(End, 210.));
+        assert_eq!(scene.activations, [1, 2]);
+    }
+}
+
+#[test]
+fn leaving_the_window_before_a_batched_synthetic_release_cancels_the_drag() {
+    let mut scene = Scene::default();
+    scene.frame(vec![]);
+    scene.frame(mouse(Start, 120.));
+    let outside = pos2(-100., -100.);
+    let state = scene.frame(vec![
+        Event::PointerGone,
+        Event::PointerMoved(outside),
+        Event::PointerButton {
+            pos: outside,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        },
+        Event::PointerGone,
+    ]);
+    assert!(state.gesture.is_none());
+    assert!(scene.activations.is_empty() && !scene.clicked);
+    scene.frame(mouse(Start, 210.));
+    scene.frame(mouse(End, 210.));
+    assert_eq!(scene.activations, [2]);
+}
+
+#[test]
+fn opposing_arrow_keys_between_redraws_do_not_move_focus_twice() {
+    for rtl in [false, true] {
+        let mut scene = Scene {
+            rtl,
+            ..Default::default()
+        };
+        scene.frame(vec![]);
+        scene.focus(1);
+        scene.frame(vec![
+            key(Key::ArrowRight, true),
+            key(Key::ArrowRight, false),
+            key(Key::ArrowLeft, true),
+            key(Key::ArrowLeft, false),
+        ]);
+        assert!(scene.focused(1));
+        scene.frame(vec![key(Key::Enter, true), key(Key::Enter, false)]);
+        assert_eq!(scene.activations, [1]);
+    }
 }
 
 #[test]

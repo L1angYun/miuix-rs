@@ -456,6 +456,18 @@ fn noise_is_deterministic_and_preserves_premultiplied_coverage() {
     assert_eq!(a, dither_pixel(src, 0.5, 0.5, 0.25));
     assert_ne!(a, dither_pixel(src, 1.5, 0.5, 0.25));
     assert_eq!(a.a(), 88);
+    // MaterialAgsl.HashDither uses the same triangular offset for every
+    // channel. In particular, negative coordinates wrap with shader fract.
+    assert_eq!(a.to_array(), [40, 28, 56, 88]);
+    assert_eq!(
+        dither_pixel(src, -0.5, -1.5, 0.25).to_array(),
+        [64, 52, 80, 88]
+    );
+    for x in 0..64 {
+        let gray = dither_pixel(Color32::from_gray(128), x as f32 + 0.5, 0.5, 0.25);
+        assert_eq!(gray.r(), gray.g());
+        assert_eq!(gray.g(), gray.b());
+    }
     assert_eq!(
         dither_pixel(Color32::TRANSPARENT, 0.5, 0.5, 0.25),
         Color32::TRANSPARENT

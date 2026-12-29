@@ -29,7 +29,7 @@ mod tests;
 
 pub use layout::ListPopupAlign;
 pub(crate) use layout::pivot;
-pub(crate) use lifecycle::{store_popup_state, viewport_key};
+pub(crate) use lifecycle::{store_popup_state, store_popup_with_input, viewport_key};
 pub(crate) use motion::{Motion, fade};
 pub(crate) use recording::{RecordedRows, fit_recording, replay_rows};
 
@@ -39,8 +39,8 @@ use crate::{
     menus::{MenuLayout, MenuPlacement, host::Host},
 };
 use egui::{
-    Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modifiers, Order, Popup,
-    PopupCloseBehavior, Rect, Response, ScrollArea, Shape, Ui, Vec2,
+    Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modifiers, Popup, PopupCloseBehavior,
+    Rect, Response, ScrollArea, Shape, Ui, Vec2,
     emath::{RectAlign, TSTransform},
     pos2,
     scroll_area::ScrollBarVisibility,
@@ -73,6 +73,7 @@ pub struct ListPopup<'a> {
     min_width: f32,
     max_height: Option<f32>,
     back: f32,
+    pub(crate) expansion: Option<Box<dyn FnOnce(bool) + 'a>>,
     dismiss: Option<Box<dyn FnOnce() + 'a>>,
     finished: Option<Box<dyn FnOnce() + 'a>>,
 }
@@ -92,6 +93,7 @@ impl<'a> ListPopup<'a> {
             min_width: 200.,
             max_height: None,
             back: 0.,
+            expansion: None,
             dismiss: None,
             finished: None,
         }
@@ -225,13 +227,25 @@ impl<'a> ListPopup<'a> {
         let host = self.host();
         let id = host.id;
         let key = viewport_key(ctx, id.with("miuix.list"));
-        let layer = LayerId::new(Order::Foreground, id);
-        let mut state = ctx
-            .data_mut(|d| d.remove_temp::<State>(key))
-            .unwrap_or_default();
+        let layer = host.layer;
+        let stored = ctx.data_mut(|d| d.remove_temp::<State>(key));
+        let was_open = host.is_open(ctx);
+        if stored.is_none()
+            && !was_open
+            && !self.anchor.clicked()
+            && self.open.as_deref() != Some(&true)
+        {
+            // A custom row may have closed without animation and left its
+            // hit layer offscreen for exactly one input pass.
+            if ctx.layer_transform_to_global(layer).is_some() {
+                ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+            }
+            return None;
+        }
+        let mut state = stored.unwrap_or_default();
         let now = ctx.input(|i| i.time);
         let animate = ctx.style().animation_time > 0.;
-        let was_open = host.is_open(ctx);
+        let was_visible = state.motion.open;
         let allowed = self.anchor.enabled() && self.bounds.is_positive();
         let external_close = self.open.as_deref() == Some(&false) && !self.anchor.clicked();
         if !allowed || external_close || (was_open && self.anchor.clicked()) {
@@ -282,6 +296,11 @@ impl<'a> ListPopup<'a> {
             host.consume_scroll(ctx);
         }
         let live = host.is_open(ctx);
+        if was_visible != live
+            && let Some(changed) = self.expansion.take()
+        {
+            changed(live);
+        }
         if let Some(open) = self.open.as_deref_mut() {
             *open = live;
         }
@@ -319,6 +338,9 @@ impl<'a> ListPopup<'a> {
             if let Some(picture) = state.picture {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
             }
+            if response.is_some() {
+                store_popup_with_input(ctx, key, None::<State>, [None; 2], Some(layer));
+            }
             if let Some(finished) = self.finished {
                 finished();
             }
@@ -333,7 +355,7 @@ impl<'a> ListPopup<'a> {
             }
             // Replay in host coordinates so the compositor, dim and retained
             // exit drawing are independent of the live hit-test transform.
-            let replay = LayerId::new(layer.order, id.with("list.picture"));
+            let replay = LayerId::new(layer.order, layer.id.with("list.picture"));
             ctx.set_sublayer(layer, replay);
             picture.paint(ctx, replay, &self, &state.motion);
         }
@@ -341,7 +363,8 @@ impl<'a> ListPopup<'a> {
             ctx.request_repaint();
         }
         let scroll = state.picture.as_ref().map(|picture| picture.scroll);
-        store_popup_state(ctx, key, state, [scroll, None]);
+        let transformed = ctx.layer_transform_to_global(layer).map(|_| layer);
+        store_popup_with_input(ctx, key, Some(state), [scroll, None], transformed);
         response
     }
 
@@ -353,7 +376,7 @@ impl<'a> ListPopup<'a> {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
         let ctx = &self.anchor.ctx;
-        let popup = Popup::from_response(self.anchor);
+        let popup = Popup::from_response(self.anchor).id(layer.id);
         let anchor = popup.get_anchor_rect()?;
         let placement = MenuPlacement::new(anchor, self.bounds)
             .align(self.align)

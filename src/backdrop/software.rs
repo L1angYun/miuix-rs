@@ -33,15 +33,31 @@ impl BackdropSample<'_> {
     /// Sampling uses bilinear filtering and clamped edges.
     pub fn image_with<'a>(
         &self,
-        mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
+        texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<ColorImage> {
-        let grid = PixelGrid::new(self)?;
+        self.image_with_filter(texture, |image, origin| {
+            let density = self.pixels_per_point;
+            let to_pixels = TSTransform::new(-self.screen_rect.min.to_vec2() * density, density);
+            let surface = (to_pixels * self.rect).translate(-origin.to_vec2());
+            self.effects.apply_region(image, density, surface);
+        })
+    }
+
+    // Glass reuses this capture and its padding, but combines its own optics
+    // with the blur before upscaling. The origin is in physical screen pixels.
+    pub(crate) fn image_with_filter<'a>(
+        &self,
+        mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
+        filter: impl FnOnce(&mut ColorImage, Pos2),
+    ) -> Option<ColorImage> {
+        let grid = PixelGrid::new(self, 1.)?;
         let size = grid.screen.size();
         if size.max_elem() > grid.limit {
             return None;
         }
-        let bounds = self.filter_bounds(&grid, grid.surface)?;
-        let region = self.filtered(&grid, bounds, &mut texture)?;
+        let (bounds, _) = self.filter_bounds(&grid, grid.surface)?;
+        let mut region = self.capture_region(&grid, bounds, &mut texture)?;
+        filter(&mut region, bounds.min);
         if bounds == grid.screen {
             return Some(region);
         }
@@ -54,15 +70,63 @@ impl BackdropSample<'_> {
         Some(image)
     }
 
-    pub(super) fn filter_bounds(&self, grid: &PixelGrid, visible: Rect) -> Option<Rect> {
-        // One extra texel for bilinear interpolation and contour feathering.
-        let padded = visible.expand2(self.effects.padding(self.pixels_per_point) + Vec2::splat(1.));
-        let crop = padded.intersect(grid.input);
-        let bounds = Rect::from_min_max(crop.min.round(), crop.max.round());
-        bounds.is_positive().then_some(bounds)
+    pub(super) fn filter_bounds(&self, grid: &PixelGrid, visible: Rect) -> Option<(Rect, Vec2)> {
+        // A scissor may reduce the input, but cannot change the phase of its
+        // box prefilter or dither. Preserve the full recording's origin.
+        let reach = self.effects.padding(grid.effect_density);
+        // Pointwise ramps (including zero-radius tints) have no spatial
+        // dependencies. Never request an adjacent texture just for them.
+        let padding = if reach != Vec2::ZERO {
+            reach + Vec2::splat(1.)
+        } else {
+            Vec2::ZERO
+        };
+        let padded = |rect: Rect| {
+            let crop = rect.expand2(padding).intersect(grid.input);
+            Rect::from_min_max(crop.min.round(), crop.max.round())
+        };
+        let full = padded(grid.surface);
+        if visible == grid.surface {
+            return full.is_positive().then_some((full, Vec2::ZERO));
+        }
+        let mut bounds = padded(visible);
+        if !bounds.is_positive() {
+            return None;
+        }
+        if reach != Vec2::ZERO && bounds != full {
+            let step = self.effects.tile_step(grid.effect_density);
+            if step.max_elem() > 1. {
+                // Include the complete neighbouring cells needed by bilinear
+                // replay. The source boundary itself still clamps the taps.
+                let extra = step - Vec2::splat(1.);
+                let lo = ((bounds.min - full.min - extra) / step).floor();
+                let hi = ((bounds.max - full.min + extra) / step).ceil();
+                bounds =
+                    Rect::from_min_max(full.min + lo * step, full.min + hi * step).intersect(full);
+            }
+        }
+        Some((bounds, bounds.min - full.min))
     }
 
     pub(super) fn filtered<'a>(
+        &self,
+        grid: &PixelGrid,
+        (bounds, offset): (Rect, Vec2),
+        source_over: bool,
+        texture: &mut impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<ColorImage> {
+        let mut region = self.capture_region(grid, bounds, texture)?;
+        self.effects.apply_tile(
+            &mut region,
+            grid.effect_density,
+            grid.surface.translate(-bounds.min.to_vec2()),
+            offset,
+            source_over,
+        );
+        Some(region)
+    }
+
+    fn capture_region<'a>(
         &self,
         grid: &PixelGrid,
         bounds: Rect,
@@ -71,16 +135,10 @@ impl BackdropSample<'_> {
         if bounds.size().max_elem() > grid.limit {
             return None;
         }
-        let origin = bounds.min.to_vec2();
         let extent = bounds.size();
         let mut region =
             ColorImage::filled([extent.x as usize, extent.y as usize], Color32::TRANSPARENT);
         self.draw_into(&mut region, grid.local(bounds), texture)?;
-        self.effects.apply_region(
-            &mut region,
-            self.pixels_per_point,
-            grid.surface.translate(-origin),
-        );
         Some(region)
     }
 
@@ -121,6 +179,9 @@ impl BackdropSample<'_> {
 
 pub(super) struct PixelGrid {
     pub to_pixels: TSTransform,
+    // Layer-local radii include zoom. egui's font atlas and tessellator use
+    // the viewport density, even for text on transformed layers.
+    effect_density: f32,
     pub screen: Rect,
     pub surface: Rect,
     pub input: Rect,
@@ -128,11 +189,12 @@ pub(super) struct PixelGrid {
 }
 
 impl PixelGrid {
-    pub fn new(sample: &BackdropSample<'_>) -> Option<Self> {
+    pub fn new(sample: &BackdropSample<'_>, layer_scale: f32) -> Option<Self> {
         let density = sample.pixels_per_point;
+        let effect_density = density * layer_scale;
         let view = sample.screen_rect;
-        if !density.is_finite()
-            || density <= 0.
+        if !effect_density.is_finite()
+            || effect_density <= 0.
             || !valid_area(view)
             || !valid_area(sample.rect)
             || !valid_area(sample.source_rect)
@@ -150,6 +212,7 @@ impl PixelGrid {
         let limit = sample.ctx.input(|i| i.max_texture_side) as f32;
         Some(Self {
             to_pixels,
+            effect_density,
             screen,
             surface,
             input,
@@ -238,7 +301,12 @@ fn triangle(target: &mut ColorImage, clip: Rect, mut vertices: [Vertex; 3], imag
 
 pub(super) fn bilinear(image: &ColorImage, uv: Pos2) -> Color32 {
     let size = vec2(image.width() as f32, image.height() as f32);
-    let p = (uv.to_vec2() * size - Vec2::splat(0.5))
+    bilinear_at(image, uv.to_vec2() * size)
+}
+
+pub(super) fn bilinear_at(image: &ColorImage, center: Vec2) -> Color32 {
+    let size = vec2(image.width() as f32, image.height() as f32);
+    let p = (center - Vec2::splat(0.5))
         .max(Vec2::ZERO)
         .min(size - Vec2::splat(1.));
     let x = p.x as usize;

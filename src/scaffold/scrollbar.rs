@@ -8,7 +8,7 @@ use std::{hash::Hash, time::Duration};
 
 use egui::{
     Color32, CursorIcon, Id, Key, Margin, PointerButton, Rect, Response, Sense, Ui, WidgetInfo,
-    pos2, scroll_area::ScrollAreaOutput, vec2,
+    epaint::MarginF32, pos2, scroll_area::ScrollAreaOutput, vec2,
 };
 
 use super::scroll_area;
@@ -129,7 +129,7 @@ pub type VerticalScrollBar = ScrollBar<false>;
 pub struct ScrollBar<const HORIZONTAL: bool> {
     fade: bool,
     pub(super) interactive: bool,
-    padding: Margin,
+    padding: [f32; 2],
     color: Option<Color32>,
     track: Option<Color32>,
     width: f32,
@@ -146,7 +146,7 @@ impl<const HORIZONTAL: bool> Default for ScrollBar<HORIZONTAL> {
         Self {
             fade: true,
             interactive: true,
-            padding: Margin::ZERO,
+            padding: [0.; 2],
             color: None,
             track: None,
             width: THUMB_WIDTH,
@@ -328,8 +328,18 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
 
     /// Trim the track along the scrolling axis. Use `end_padding` for the
     /// distance from the viewport's outer edge.
-    pub fn track_padding(mut self, padding: Margin) -> Self {
-        self.padding = padding;
+    pub fn track_padding(self, padding: Margin) -> Self {
+        self.track_padding_f32(padding.into())
+    }
+
+    /// Keep fractional track insets and offsets larger than 127 points,
+    /// for example below a pinned toolbar and several rows of tabs.
+    pub fn track_padding_f32(mut self, padding: MarginF32) -> Self {
+        self.padding = if HORIZONTAL {
+            [padding.left, padding.right]
+        } else {
+            [padding.top, padding.bottom]
+        };
         self
     }
 
@@ -475,13 +485,9 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             .rtl
             .unwrap_or_else(|| ui.layout().prefer_right_to_left());
         let low_edge = !HORIZONTAL && rtl;
-        let (before, after) = if HORIZONTAL {
-            (self.padding.left, self.padding.right)
-        } else {
-            (self.padding.top, self.padding.bottom)
-        };
-        let start = view.min[Self::AXIS] + f32::from(before.max(0));
-        let span = view.max[Self::AXIS] - f32::from(after.max(0)) - start;
+        let [before, after] = self.padding;
+        let start = view.min[Self::AXIS] + before.max(0.);
+        let span = view.max[Self::AXIS] - after.max(0.) - start;
         let edge = if low_edge {
             view.min[Self::CROSS]
         } else {
@@ -490,6 +496,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         let available = view.size()[Self::CROSS];
         if !view.is_finite()
             || !view.is_positive()
+            || (!ui.is_rect_visible(view) && !ui.ctx().is_being_dragged(id))
             || !max.is_finite()
             || max <= 0.
             || !viewport.is_finite()
@@ -710,7 +717,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         state.active = active;
         state.offset = offset;
         let highlight = state.highlight.sample(ui, now, f32::from(active), 0., None);
-        ui.data_mut(|d| d.insert_temp(id, state));
+        ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || state) = state);
 
         let elapsed = (now - state.activity).max(0.);
         let opacity = if !self.fade || active {

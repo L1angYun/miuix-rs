@@ -14,12 +14,15 @@ struct Indication {
     value: f32,
     velocity: f32,
     spring: (f32, f32),
+    press_alpha: Option<f32>,
 }
 
-fn target([press, hover, focus]: [bool; 3]) -> f32 {
+fn target([press, hover, focus]: [bool; 3], press_alpha: Option<f32>) -> f32 {
     // The glass item supplies pressAlpha but leaves the two other arguments
     // at the MiuixIndication constructor defaults in either theme.
-    f32::from(press) * 0.1 + f32::from(hover) * 0.08 + f32::from(focus) * 0.08
+    f32::from(press) * press_alpha.unwrap_or(0.1)
+        + f32::from(hover) * 0.08
+        + f32::from(focus) * 0.08
 }
 
 impl Indication {
@@ -51,7 +54,7 @@ impl Indication {
                 &mut self.value,
                 &mut self.velocity,
                 dt,
-                target(active),
+                target(active, self.press_alpha),
                 damping,
                 response,
             );
@@ -59,18 +62,24 @@ impl Indication {
     }
 
     fn moving(&self) -> bool {
-        self.value != target(self.active) || self.velocity != 0.
+        self.value != target(self.active, self.press_alpha) || self.velocity != 0.
     }
 }
 
-pub(super) fn overlay(ui: &Ui, hit: &Response, background: Color32) -> Option<Color32> {
+pub(super) fn overlay(
+    ui: &Ui,
+    hit: &Response,
+    background: Color32,
+    pressed: Option<Color32>,
+) -> Option<Color32> {
     let active = [
         hit.is_pointer_button_down_on() && hit.contains_pointer(),
         hit.hovered(),
         hit.has_focus(),
     ];
+    let press_alpha = pressed.map(|color| f32::from(color.a()) / 255.);
     let alpha = if ui.style().animation_time <= 0. {
-        target(active)
+        target(active, press_alpha)
     } else {
         let frame = ui.ctx().cumulative_frame_nr();
         let id = hit.id.with("glass.indication");
@@ -81,6 +90,7 @@ pub(super) fn overlay(ui: &Ui, hit: &Response, background: Color32) -> Option<Co
             return None;
         }
         let mut state = prior.unwrap_or_default();
+        state.press_alpha = press_alpha;
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
         state.sample(active, hit.clicked(), now, frame, dt);
         if state.moving() {
@@ -97,7 +107,9 @@ pub(super) fn overlay(ui: &Ui, hit: &Response, background: Color32) -> Option<Co
     if alpha <= 0. {
         return None;
     }
-    let ink = if dark_background(background) {
+    let ink = if let Some(color) = pressed {
+        color.to_opaque()
+    } else if dark_background(background) {
         Color32::WHITE
     } else {
         Color32::BLACK
@@ -118,7 +130,8 @@ mod tests {
         s.sample([false, true, true], false, 0., 0, 0.05);
         assert_eq!(s.value, first);
         s.sample([true; 3], false, 0.1, 1, 0.1);
-        assert!((target(s.active) - 0.26).abs() < 1e-5);
+        assert!((target(s.active, None) - 0.26).abs() < 1e-5);
+        assert!((target(s.active, Some(0.5)) - 0.66).abs() < 1e-5);
         s.sample([false; 3], false, 0.2, 2, 0.1);
         assert!(s.release.is_none() && !s.active[0]);
         s.sample([false; 3], true, 0.3, 3, 0.1);

@@ -116,8 +116,14 @@ impl Motion {
         moving
     }
 
-    pub(super) fn animate(&mut self, ui: &Ui, min_height: f32, rest: [f32; 2]) -> ContentFrame {
-        let frame = ui.ctx().cumulative_frame_nr();
+    pub(super) fn animate(
+        &mut self,
+        ui: &Ui,
+        min_height: f32,
+        rest: [f32; 2],
+        frame: u64,
+        density: f32,
+    ) -> ContentFrame {
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
         let immediate = ui.style().animation_time <= 0.;
         let mut moving = false;
@@ -139,7 +145,7 @@ impl Motion {
                 ..Timing::default()
             };
         } else if self.frame != frame {
-            moving = self.advance(dt, pressed_scale, rest, ui.pixels_per_point());
+            moving = self.advance(dt, pressed_scale, rest, density);
         }
         self.frame = frame;
         ContentFrame {
@@ -208,6 +214,9 @@ impl<T: Copy + PartialEq> ContentTween<T> {
 
 // One clock and one repaint request for the entire bar. Each destination
 // still owns independent tint and press transitions, including reversals.
+#[derive(Clone, Default)]
+pub(super) struct Content(Option<(ContentTween<Color32>, ContentTween<f32>)>);
+
 pub(super) struct ContentFrame {
     frame: u64,
     now: f64,
@@ -218,29 +227,26 @@ pub(super) struct ContentFrame {
 impl ContentFrame {
     pub(super) fn sample(
         &mut self,
-        ui: &Ui,
-        id: egui::Id,
+        item: &mut Content,
         target: Color32,
         held: bool,
     ) -> (Color32, f32) {
         let strength = f32::from(held);
-        ui.data_mut(|data| {
-            let initial = (
+        if self.immediate {
+            item.0 = None;
+        }
+        let (color, press) = item.0.get_or_insert_with(|| {
+            (
                 ContentTween::still(target, self.frame),
                 ContentTween::still(strength, self.frame),
-            );
-            let pair = data.get_temp_mut_or(id, initial);
-            if self.immediate {
-                *pair = initial;
-            }
-            let (color, press) = pair;
-            let tint = color.sample(target, self.frame, self.now, crate::nav::mix_oklab);
-            let alpha = press.sample(strength, self.frame, self.now, |a, b, t| {
-                egui::lerp(a..=b, t)
-            });
-            self.moving |= color.from != color.to || press.from != press.to;
-            (tint, alpha)
-        })
+            )
+        });
+        let tint = color.sample(target, self.frame, self.now, crate::nav::mix_oklab);
+        let alpha = press.sample(strength, self.frame, self.now, |a, b, t| {
+            egui::lerp(a..=b, t)
+        });
+        self.moving |= color.from != color.to || press.from != press.to;
+        (tint, alpha)
     }
 }
 
@@ -251,32 +257,28 @@ mod tests {
 
     #[test]
     fn a_still_neighbor_cannot_cancel_the_shared_content_repaint() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let sample = |frame, now, held, immediate| {
-                    let mut clock = ContentFrame {
-                        frame,
-                        now,
-                        immediate,
-                        moving: false,
-                    };
-                    let target = if held { Color32::RED } else { Color32::BLUE };
-                    let result = clock.sample(ui, ui.id().with(0), target, held);
-                    let still = clock.sample(ui, ui.id().with(1), Color32::WHITE, false);
-                    assert_eq!(still, (Color32::WHITE, 0.));
-                    (result, clock.moving)
-                };
-                assert_eq!(sample(1, 0., false, false), ((Color32::BLUE, 0.), false));
-                assert_eq!(sample(2, 0.01, true, false), ((Color32::BLUE, 0.), true));
-                assert_eq!(sample(3, 0.02, true, false), ((Color32::BLUE, 0.), true));
-                let ((color, strength), moving) = sample(4, 0.095, true, false);
-                assert!(moving && color != Color32::RED && color != Color32::BLUE);
-                assert!((strength - 0.5).abs() < 0.0001);
-                assert_eq!(sample(5, 0.18, true, false), ((Color32::RED, 1.), false));
-                assert_eq!(sample(6, 0.2, false, true), ((Color32::BLUE, 0.), false));
-            });
-        });
+        let mut tabs = [super::Content::default(), super::Content::default()];
+        let mut sample = |frame, now, held, immediate| {
+            let mut clock = ContentFrame {
+                frame,
+                now,
+                immediate,
+                moving: false,
+            };
+            let target = if held { Color32::RED } else { Color32::BLUE };
+            let result = clock.sample(&mut tabs[0], target, held);
+            let still = clock.sample(&mut tabs[1], Color32::WHITE, false);
+            assert_eq!(still, (Color32::WHITE, 0.));
+            (result, clock.moving)
+        };
+        assert_eq!(sample(1, 0., false, false), ((Color32::BLUE, 0.), false));
+        assert_eq!(sample(2, 0.01, true, false), ((Color32::BLUE, 0.), true));
+        assert_eq!(sample(3, 0.02, true, false), ((Color32::BLUE, 0.), true));
+        let ((color, strength), moving) = sample(4, 0.095, true, false);
+        assert!(moving && color != Color32::RED && color != Color32::BLUE);
+        assert!((strength - 0.5).abs() < 0.0001);
+        assert_eq!(sample(5, 0.18, true, false), ((Color32::RED, 1.), false));
+        assert_eq!(sample(6, 0.2, false, true), ((Color32::BLUE, 0.), false));
     }
 
     #[test]

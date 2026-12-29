@@ -20,7 +20,21 @@ fn navigation_bounds(params: &mut Params, screen: [f32; 2]) {
     }
 }
 
-fn level(sigma: f32, longest: f32) -> f32 {
+// Select a single dither site. Anti-banding must not become visible
+// enlarged texels. Grain gets a full-resolution layer within budget.
+fn dither_sites(coeff: f32, scale: f32, longest: f32) -> (f32, f32) {
+    if scale <= 1. {
+        (coeff, 0.)
+    } else if coeff <= super::NOISE_GRAIN_THRESHOLD {
+        (0., 0.)
+    } else if longest > MAX_SIDE {
+        (coeff, 0.)
+    } else {
+        (0., coeff)
+    }
+}
+
+pub(super) fn level(sigma: f32, longest: f32) -> f32 {
     let bucket = ((sigma / 2.5).clamp(1., 16.).log2() * 4.).round();
     let scale = (bucket * 0.25).exp2();
     if scale > 1. {
@@ -157,63 +171,42 @@ impl Plan {
     }
 }
 
-// Skiko requests only the output bounds from a runtime shader's child.
-// Round out at each recording grid. H and V both read transparent padding.
-fn glass_demand(
-    scissors: &mut Vec<[u32; 4]>,
-    steps: &[Step],
+// Skiko's preserveInputBounds keeps the full padded recording available to
+// every reduction and the Gaussian. Only the vertical result is a crop.
+// The upsampler clamps to the centers of these output texels.
+fn glass_crop(
+    last: &Step,
     params: &Params,
     screen: [f32; 2],
     origin: [f32; 2],
-) -> [f32; 4] {
-    let mut centers = [0.; 4];
-    let Some(last) = steps.last() else {
-        return centers;
-    };
+) -> ([u32; 4], [f32; 4]) {
     let halo = if adjusted_variance(params[2], last.scale) <= 9. {
         9.
     } else {
         13.
     };
-    let mut lo = [0.; 2];
-    let mut hi = [0.; 2];
+    let mut centers = [0.; 4];
+    let mut crop = [0; 4];
     for axis in 0..2 {
         let start = (screen[axis] * params[4 + axis]).round();
         let end = (screen[axis] * params[6 + axis]).round();
-        // Reuse the integer halo for an unconstrained edge. Subtracting
-        // close screen coordinates can drift across a whole texel.
-        lo[axis] = if origin[axis] == start - halo * last.scale {
+        // Avoid moving the origin across a texel when subtracting nearby
+        // floating-point coordinates at a fractional recording scale.
+        let lo = if origin[axis] == start - halo * last.scale {
             halo
         } else {
             (start - origin[axis]) / last.scale
         };
-        hi[axis] = lo[axis] + (end - start).max(1.) / last.scale;
+        let hi = lo + (end - start).max(1.) / last.scale;
+        let extent = last.size[axis];
+        let min = (lo.floor() as u32).min(extent - 1);
+        let max = (hi.ceil() as u32).clamp(min + 1, extent);
+        crop[axis] = min;
+        crop[axis + 2] = max - min;
+        centers[axis] = (min as f32 + 0.5) / extent as f32;
+        centers[axis + 2] = (max as f32 - 0.5) / extent as f32;
     }
-    scissors.resize(steps.len() + 2, [0; 4]);
-    for (n, step) in steps.iter().enumerate().rev() {
-        let mut clip = [0; 4];
-        for axis in 0..2 {
-            let extent = step.size[axis];
-            let min = (lo[axis].floor() as u32).min(extent - 1);
-            let max = (hi[axis].ceil() as u32).clamp(min + 1, extent);
-            clip[axis] = min;
-            clip[axis + 2] = max - min;
-            if n == steps.len() - 1 {
-                centers[axis] = (min as f32 + 0.5) / extent as f32;
-                centers[axis + 2] = (max as f32 - 0.5) / extent as f32;
-            }
-            if n > 0 {
-                let ratio = step.scale / steps[n - 1].scale;
-                lo[axis] = min as f32 * ratio;
-                hi[axis] = max as f32 * ratio;
-            }
-        }
-        scissors[n] = clip;
-        if n == steps.len() - 1 {
-            scissors[n + 1..].fill(clip);
-        }
-    }
-    centers
+    (crop, centers)
 }
 
 pub(super) struct Foreground {
@@ -221,7 +214,7 @@ pub(super) struct Foreground {
     weights: wgpu::Buffer,
     images: Vec<(TextureView, [u32; 2])>,
     passes: Vec<FilterPass>,
-    scissors: Vec<[u32; 4]>,
+    output_crop: Option<[u32; 4]>,
 }
 
 impl Foreground {
@@ -236,7 +229,7 @@ impl Foreground {
             }),
             images: Vec::new(),
             passes: Vec::new(),
-            scissors: Vec::new(),
+            output_crop: None,
         }
     }
 
@@ -300,10 +293,8 @@ impl Foreground {
         let (origin, size) = recording_bounds(&params, screen);
         self.configure(&rec, params[2], size);
         let plan = self.plan.as_ref().expect("foreground plan");
-        self.scissors.clear();
+        self.output_crop = None;
         let clipped_material = params[3] >= 5.;
-        let centers = clipped_material
-            .then(|| glass_demand(&mut self.scissors, &plan.steps, &params, screen, origin));
         let mut passes = self.passes.iter_mut();
         let mut previous = rec.screen;
         let mut covered = 1.;
@@ -318,6 +309,11 @@ impl Foreground {
                 }
             }
             p[2] = step.offset;
+            // A translated half-size glass recording spans three source
+            // texels along a fractional axis. Aligned axes need one tap.
+            if index == 0 && step.scale == 2. && matches!(params[3], 5. | 6.) {
+                p[2] = f32::from(origin[0].fract() != 0.) + 2. * f32::from(origin[1].fract() != 0.);
+            }
             p[3] = f32::from(index > 0);
             if index + 1 == plan.steps.len() {
                 p[12..15].copy_from_slice(&params[12..15]);
@@ -330,11 +326,17 @@ impl Foreground {
         }
         let mut resolve = params;
         if let Some(last) = plan.steps.last() {
+            let longest = ((params[6] - params[4]) * screen[0])
+                .max((params[7] - params[5]) * screen[1])
+                .round();
+            let (inline, grain) = dither_sites(params[15], last.scale, longest);
+            resolve[15] = grain;
             for axis in 0..2 {
                 let mut p = Params::default();
                 p[axis] = 1. / last.size[axis] as f32;
                 p[3] = 2. + axis as f32;
                 if axis == 1 {
+                    p[15] = inline;
                     p[16..18].copy_from_slice(&params[16..18]);
                     if clipped_material {
                         p[19] = params[3]; // reserve kernel.w for the vertical stage
@@ -347,7 +349,9 @@ impl Foreground {
                 resolve[10 + axis] = screen[axis] / (last.size[axis] as f32 * last.scale);
             }
             resolve[2] = 0.;
-            resolve[3] = if let Some(centers) = centers {
+            resolve[3] = if clipped_material {
+                let (crop, centers) = glass_crop(last, &params, screen, origin);
+                self.output_crop = Some(crop);
                 resolve[20..24].copy_from_slice(&centers);
                 6.
             } else {
@@ -397,7 +401,10 @@ impl Foreground {
         recorder: &mut impl super::work::Recorder,
     ) {
         for (n, (pass, (view, [w, h]))) in self.passes.iter().zip(&self.images).enumerate() {
-            let area = self.scissors.get(n).copied().unwrap_or([0, 0, *w, *h]);
+            let area = self
+                .output_crop
+                .filter(|_| n + 1 == self.images.len())
+                .unwrap_or([0, 0, *w, *h]);
             Blur::draw_pass(
                 pipeline,
                 encoder,

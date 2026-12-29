@@ -106,12 +106,9 @@ impl NavLifecycle {
         layer: &NavLayer<'_, K>,
         driver: &NavDriver,
     ) -> NavEntryLifecycle {
-        self.update(
-            layer.id,
-            driver.depth() - layer.index as f32,
-            layer.removing,
-            driver.gesture_dragging(),
-        )
+        let state = driver.lifecycle_for(layer.index, layer.removing);
+        self.entries.entry(layer.id).or_default().lifecycle = state;
+        state
     }
 
     /// None before the first observation and after the host unloads an entry.

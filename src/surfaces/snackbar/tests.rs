@@ -59,6 +59,10 @@ impl Scene {
         self.rows[&id]
     }
 
+    fn repaint_delay(&self) -> Duration {
+        self.output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
     fn drag(&mut self, id: Id, distance: f32, fast: bool) -> Vec<SnackbarEvent> {
         let start = self.row(id).center();
         self.step(0.02, vec![Event::PointerMoved(start), button(start, true)]);
@@ -255,6 +259,133 @@ fn covered_rows_have_a_full_timeout_when_they_first_appear() {
         assert!(s.step(3.99, vec![]).is_empty());
         assert_eq!(s.step(0.02, vec![])[0].id, old);
     }
+}
+
+#[test]
+fn expanding_a_burst_never_starts_or_announces_rows_behind_the_front() {
+    let mut s = Scene::default();
+    s.ctx.memory_mut(|m| m.options.screen_reader = true);
+    for _ in 0..32 {
+        s.host.enqueue(Snackbar::new("Covered"));
+    }
+    let next = s.host.newest().unwrap();
+    let front = s.host.enqueue(Snackbar::new("Front").indefinite());
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(400., 66.));
+    // The intermediate frames exercise the compressed, overlapping slots.
+    for dt in [0., 0.016, 0.025, 0.05, 0.1, 0.25, 4.5] {
+        assert!(s.step_in(dt, vec![], bounds).is_empty());
+        assert!(
+            s.host
+                .entries
+                .iter()
+                .all(|bar| { bar.id == front || (bar.start.is_none() && !bar.announced) })
+        );
+    }
+    assert!(s.host.dismiss(front));
+    assert_eq!(s.step_in(0., vec![], bounds)[0].id, front);
+    assert!(s.step_in(0.4, vec![], bounds).is_empty());
+    assert_eq!(s.host.newest(), Some(next));
+    assert!(s.step_in(3.99, vec![], bounds).is_empty());
+    assert_eq!(s.step_in(0.02, vec![], bounds)[0].id, next);
+}
+
+#[test]
+fn enqueuing_a_burst_keeps_the_previously_visible_row_during_expansion() {
+    let mut s = Scene::default();
+    let old = s
+        .host
+        .enqueue(Snackbar::new("Already visible").indefinite());
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(400., 66.));
+    for dt in [0., 0.4, 0.02] {
+        assert!(s.step_in(dt, vec![], bounds).is_empty());
+    }
+    let rest = s.row(old);
+    s.host.enqueue(Snackbar::new("Covered"));
+    s.host.enqueue(Snackbar::new("Front"));
+    assert!(s.step_in(0., vec![], bounds).is_empty());
+    assert!(s.step_in(0.05, vec![], bounds).is_empty());
+    assert!(s.row(old).top() < rest.top());
+    assert!(s.output.shapes.iter().any(|shape| matches!(
+        &shape.shape, Shape::Text(text) if text.galley.text() == "Already visible"
+    )));
+}
+
+#[test]
+fn idle_deadline_includes_the_final_subframe_and_late_wake_does_not_replay_exit() {
+    let mut s = Scene::default();
+    let id = s.host.enqueue(Snackbar::new("Timed"));
+    s.ready();
+    for _ in 0..3 {
+        assert!(s.step(0., vec![]).is_empty());
+    }
+    assert_eq!(s.repaint_delay(), Duration::from_millis(3580));
+    assert!(s.step(3.575, vec![]).is_empty());
+    assert_eq!(s.repaint_delay(), Duration::from_millis(5));
+    assert_eq!(
+        s.step(30., vec![]),
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::Dismissed
+        }]
+    );
+    assert!(s.host.is_empty());
+    assert!(!s.output.shapes.iter().any(|shape| matches!(
+        &shape.shape, Shape::Text(text) if text.galley.text() == "Timed"
+    )));
+}
+
+#[test]
+fn clipped_exit_wakes_once_to_release_the_entry_without_animating_offscreen() {
+    let mut s = Scene::default();
+    let id = s.host.enqueue(Snackbar::new("Offscreen").indefinite());
+    s.ready();
+    assert!(s.host.dismiss(id));
+    assert_eq!(s.step_in(0., vec![], Rect::NOTHING)[0].id, id);
+    for _ in 0..3 {
+        assert!(s.step_in(0.01, vec![], Rect::NOTHING).is_empty());
+    }
+    let delay = s.repaint_delay();
+    assert!(!s.host.is_empty() && !delay.is_zero() && delay < Duration::from_millis(400));
+    assert!(
+        s.step_in(delay.as_secs_f64(), vec![], Rect::NOTHING)
+            .is_empty()
+    );
+    assert!(s.host.is_empty());
+    assert_eq!(s.repaint_delay(), Duration::MAX);
+}
+
+#[test]
+fn external_actions_do_not_require_a_button_and_drained_bursts_release_capacity() {
+    let mut s = Scene::default();
+    for _ in 0..128 {
+        let id = s.host.enqueue(Snackbar::new("Queued"));
+        assert!(s.host.perform_action(id));
+        assert!(!s.host.dismiss(id));
+    }
+    let peak = s.host.entries.capacity();
+    let events = s.step_in(0., vec![], Rect::NOTHING);
+    assert_eq!(events.len(), 128);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.result == SnackbarResult::ActionPerformed)
+    );
+    assert!(s.host.is_empty());
+    assert!(s.host.entries.capacity() < peak);
+    assert!(s.step(0., vec![]).is_empty());
+}
+
+#[test]
+fn empty_action_label_affects_accessibility_timeout_but_creates_no_button() {
+    let mut s = Scene {
+        host: SnackbarHostState::new().timeout_policy(|d, action| (!action).then_some(d)),
+        ..Default::default()
+    };
+    let id = s.host.enqueue(Snackbar::new("Message").action(""));
+    s.ready();
+    assert!(s.ctx.read_response(id.with("action")).is_none());
+    assert!(s.step(5., vec![]).is_empty());
+    assert_eq!(s.host.newest(), Some(id));
 }
 
 #[test]
@@ -579,6 +710,25 @@ fn vertical_drag_reveals_older_messages_without_swiping_them() {
     assert!(has(&s, "Message 1"));
     assert!(!has(&s, "Message 15"));
     assert_eq!(s.host.entries.len(), 15);
+}
+
+#[test]
+fn holding_a_vertical_drag_still_does_not_request_continuous_repaints() {
+    let mut s = Scene::default();
+    for _ in 0..15 {
+        s.host.enqueue(Snackbar::new("Message").indefinite());
+    }
+    s.ready();
+    let from = egui::pos2(140., 120.);
+    let to = from + vec2(0., 64.);
+    s.step(0.02, vec![Event::PointerMoved(from), button(from, true)]);
+    s.step(0.02, vec![Event::PointerMoved(to)]);
+    for _ in 0..5 {
+        assert!(s.step(0.05, vec![]).is_empty());
+    }
+    assert_eq!(s.host.scroll, 64.);
+    assert_eq!(s.repaint_delay(), Duration::MAX);
+    assert!(s.step(0.02, vec![button(to, false)]).is_empty());
 }
 
 #[test]

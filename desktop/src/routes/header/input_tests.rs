@@ -3,6 +3,7 @@
 use super::*;
 use egui::{CentralPanel, Context, Event, Frame, PointerButton, Pos2, RawInput, pos2};
 use miuix::{ScrollBoundary, take_haptic_events};
+use std::time::Duration;
 
 fn frame(ctx: &Context, index: u32, events: Vec<Event>, travel: f32, glass: bool) -> TitleMotion {
     let key = Id::new("shared-title");
@@ -62,7 +63,7 @@ fn hover_after_pointer_up_preserves_the_owned_kinetic_path_and_boundary_feedback
                 input.push(Event::PointerMoved(pos2(120., 590.)));
             }
             let motion = frame(&ctx, index, input, 0., true);
-            offsets.push(motion.scroll);
+            offsets.push(motion.state.scroll_offset());
             for event in take_haptic_events(&ctx) {
                 hits.push((index, event.boundary));
             }
@@ -112,6 +113,35 @@ fn partial_title_sleeps_until_the_wheel_settle_deadline() {
 
 #[cfg(target_os = "windows")]
 #[test]
+fn an_extra_layout_during_a_short_wheel_impulse_keeps_the_logical_deadline() {
+    let ctx = Context::default();
+    let mut motion = TitleMotion::default();
+    let raw = RawInput {
+        time: Some(1.),
+        events: vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., -0.125),
+            modifiers: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let mut samples = Vec::new();
+    let _ = ctx.run(raw, |ctx| {
+        let ui = Ui::new(ctx.clone(), Id::new("short-wheel"), UiBuilder::new());
+        let visible = motion.offset(&ui, 40., true);
+        let first = ctx.current_pass_index() == 0;
+        let logical = motion.wheel.after(&ui, first, visible, visible, 40., 800.);
+        motion.record(&ui, logical, first, false);
+        samples.push((visible, logical, motion.state.settle_deadline()));
+        if first {
+            ctx.request_discard("Remeasure a nested list");
+        }
+    });
+    assert_eq!(samples, [(0., 5., Some(1.18)); 2]);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
 fn a_partial_line_wheel_snap_waits_for_the_terminal_title_tick() {
     for glass in [true, false] {
         let ctx = Context::default();
@@ -133,11 +163,11 @@ fn a_partial_line_wheel_snap_waits_for_the_terminal_title_tick() {
                 // One 30-point line starts with 6 and finishes the remaining
                 // 24 ms tween on frame 3. Frame 12 is already 180 ms from
                 // the raw event but still only 150 ms from the final tick.
-                assert!((motion.scroll - 30.).abs() < 0.01);
-                assert!((motion.idle_at - (3. / 60. + 0.18)).abs() < 1e-6);
-                assert!(motion.snap.is_none());
+                assert!((motion.state.scroll_offset() - 30.).abs() < 0.01);
+                assert!((motion.state.settle_deadline().unwrap() - (3. / 60. + 0.18)).abs() < 1e-6);
+                assert!(!motion.state.is_snapping());
             } else if index == 15 {
-                assert!(motion.scroll > 30.);
+                assert!(motion.state.scroll_offset() > 30.);
             }
         }
     }

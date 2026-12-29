@@ -138,6 +138,101 @@ fn pinned_measurement_effect_and_frame_clock_follow_the_center_spring() {
 }
 
 #[test]
+fn title_filter_uses_a_physical_pixel_cutoff_and_preserves_logical_radius() {
+    let marker = Id::new("title-filter-opacity");
+    for (density, enabled) in [(1., false), (2., true)] {
+        let ctx = Context::default();
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                // The large title is halfway through its fade. The 0.06 point
+                // blur is visible at 2x, but below the 0.1 px cutoff at 1x.
+                GlassTopAppBar::new("Title")
+                    .collapsed_fraction(1. / 6.)
+                    .title_blur_radius(0.12)
+                    .foreground_filter(|ui, _, _, opacity| {
+                        ui.data_mut(|d| d.insert_temp(Id::new("title-filter-opacity"), opacity));
+                    })
+                    .show(ui, |_| {}, |_| {});
+            });
+        });
+        let opacity = ctx.data(|d| d.get_temp::<f32>(marker));
+        assert_eq!(opacity.is_some(), enabled);
+        if let Some(opacity) = opacity {
+            assert!(((1. - opacity) * 18. - 0.06).abs() < 1e-5);
+        }
+    }
+}
+
+#[test]
+fn interrupted_overlap_keeps_both_linear_fades_on_the_same_clock() {
+    let ctx = Context::default();
+    let sample = |time, raised| {
+        let mut value = [0.; 2];
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    value = paint::float_progress(ui, ui.id(), raised);
+                    assert_eq!(paint::float_progress(ui, ui.id(), raised), value);
+                });
+            },
+        );
+        value
+    };
+    assert_eq!(sample(0., false), [0.; 2]);
+    assert_eq!(sample(10., true), [0.; 2]);
+    let halfway = sample(10.05, true);
+    assert_eq!(halfway[0], 0.5);
+    assert!((halfway[1] - 1. / 7.).abs() < 1e-6);
+    assert_eq!(sample(10.05, false), halfway);
+    assert_eq!(sample(10.10, false)[0], 0.25);
+    let reversed = sample(10.225, false);
+    assert_eq!(reversed[0], 0.);
+    assert!((reversed[1] - halfway[1] * 0.5).abs() < 1e-6);
+    assert_eq!(sample(10.4, false), [0.; 2]);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(sample(10.5, true), [1.; 2]);
+}
+
+#[test]
+fn button_blur_stops_at_half_a_physical_pixel() {
+    for (scale, enabled) in [(1., false), (2., true)] {
+        let ctx = Context::default();
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let bar = GlassTopAppBar::new("Title").foreground_filter(|ui, _, _, progress| {
+                    ui.data_mut(|d| d.insert_temp(Id::new("button-blur"), progress));
+                });
+                let mut slot = GlassTopAppBarSlot {
+                    ui: ui.new_child(UiBuilder::new()),
+                    buttons: bar.buttons,
+                    progress: 0.98,
+                };
+                slot.set_opacity(0.98);
+                slot.icon_button(Symbol::Search, "Search");
+            });
+        });
+        let progress = ctx.data(|d| d.get_temp::<f32>(Id::new("button-blur")));
+        assert_eq!(progress, enabled.then_some(0.98));
+    }
+}
+
+#[test]
 fn progressive_blur_has_a_minimum_extension_and_linear_fallback() {
     let ctx = Context::default();
     assert_eq!(GlassTopAppBar::PROGRESSIVE_BLUR_RADIUS, 20.);
@@ -145,7 +240,10 @@ fn progressive_blur_has_a_minimum_extension_and_linear_fallback() {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(300., 100.));
         for overhang in [0_f32, 10., 24.] {
             let bar = || GlassTopAppBar::new("Header").band_overhang(overhang);
-            let Shape::Mesh(plain) = bar().progressive_blur(true).band(ui, rect, 64., 0., 1.)
+            let Shape::Mesh(plain) = bar()
+                .progressive_blur(true)
+                .band(ui, rect, 64., 0.)
+                .shape(ui, 1.)
             else {
                 panic!("expected gradient without any texture")
             };
@@ -157,7 +255,7 @@ fn progressive_blur_has_a_minimum_extension_and_linear_fallback() {
                 } else {
                     bar().progressive_blur(true).backdrop_texture(texture)
                 };
-                let Shape::Vec(layers) = header.band(ui, rect, 64., 0., 1.) else {
+                let Shape::Vec(layers) = header.band(ui, rect, 64., 0.).shape(ui, 1.) else {
                     panic!("expected progressive band")
                 };
                 let Shape::Mesh(image) = &layers[0] else {
@@ -172,6 +270,112 @@ fn progressive_blur_has_a_minimum_extension_and_linear_fallback() {
             }
         }
     });
+}
+
+#[test]
+fn progressive_image_and_scrim_fade_as_a_single_layer() {
+    let ctx = Context::default();
+    let _ = frame(&ctx, vec![], |ui| {
+        let rect = Rect::from_min_size(pos2(12., 9.), vec2(320., 64.));
+        for (alpha, parent) in [(0.5, 1.), (1., 0.5), (0.6, 0.75)] {
+            ui.set_opacity(parent);
+            for color in [Color32::WHITE, Color32::from_white_alpha(140)] {
+                let bar = GlassTopAppBar::new("Title")
+                    .band_color(color)
+                    .progressive_texture(TextureId::User(23));
+                let Shape::Vec(layers) = bar.band(ui, rect, 64., 0.).shape(ui, alpha) else {
+                    panic!("expected two progressive layers")
+                };
+                let [Shape::Mesh(image), Shape::Mesh(mask)] = layers.as_slice() else {
+                    panic!("expected texture and scrim")
+                };
+                assert_eq!(image.vertices.len(), 12);
+                for (image, mask) in image.vertices.iter().zip(&mask.vertices) {
+                    assert_eq!(image.pos, mask.pos);
+                    let source = parent * f32::from(image.color.a()) / 255.;
+                    let tint = parent * f32::from(mask.color.a()) / 255.;
+                    assert!((source * (1. - tint) + tint - alpha * parent).abs() <= 1. / 255.);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn stationary_band_reuses_only_meshes_and_evicted_or_hidden_bands_do_not_capture() {
+    use egui::cache::CacheTrait;
+    use std::sync::Arc;
+
+    let ctx = Context::default();
+    let draw = |opacity, texture| {
+        let out = frame(&ctx, vec![], |ui| {
+            ui.set_opacity(opacity);
+            GlassTopAppBar::new("Title")
+                .expandable(false)
+                .progressive_texture(texture)
+                .progressive_capture(|_, id, _| egui::PaintCallback {
+                    rect: Rect::NOTHING,
+                    callback: Arc::new(id),
+                })
+                .show(ui, |_| {}, |_| {});
+        });
+        let captures = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, Shape::Callback(_)))
+            .count();
+        assert_eq!(captures, usize::from(opacity > 0.));
+        out.shapes.into_iter().find_map(|s| {
+            let Shape::Vec(layers) = s.shape else {
+                return None;
+            };
+            match layers.into_iter().next()? {
+                Shape::Mesh(image) if image.texture_id == texture => Some(image),
+                _ => None,
+            }
+        })
+    };
+    let texture = TextureId::User(9);
+    let first = draw(1., texture).unwrap();
+    let second = draw(1., texture).unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(!Arc::ptr_eq(
+        &first,
+        &draw(1., TextureId::User(10)).unwrap()
+    ));
+    assert!(draw(0., texture).is_none());
+    ctx.memory_mut(|m| assert_eq!(m.caches.cache::<band::BandCache>().len(), 0));
+}
+
+#[test]
+fn wrapped_title_taller_than_the_bar_preserves_the_remaining_coverage() {
+    let ctx = Context::default();
+    let mut height = 0.;
+    let out = frame(&ctx, vec![], |ui| {
+        let bar = GlassTopAppBar::new("Title")
+            .large_title("One\nTwo\nThree\nFour\nFive")
+            .collapsed_fraction(0.85)
+            .progressive_texture(TextureId::User(37))
+            .progressive_capture(|_, _, _| egui::PaintCallback {
+                rect: Rect::NOTHING,
+                callback: std::sync::Arc::new(()),
+            });
+        let travel = bar.large(ui, ui.available_width()).unwrap().height();
+        height = bar.show(ui, |_| {}, |_| {}).rect.height();
+        assert!(travel > height);
+    });
+    let band = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Callback(callback) => Some(callback.rect),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        band.height(),
+        (height + GlassTopAppBar::PROGRESSIVE_BLUR_OVERHANG).round()
+    );
 }
 
 #[test]
@@ -224,6 +428,37 @@ fn capture_precedes_the_measured_progressive_band_and_survives_fade_out() {
     }
     assert_eq!(sample(false, true, 40.), None);
     assert_eq!(sample(true, false, 40.), None);
+}
+
+#[test]
+fn shared_scroll_state_separates_title_and_material_on_classic_and_glass_bars() {
+    use crate::appbar::{TopAppBar, TopAppBarState};
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let _ = frame(&ctx, vec![], |ui| {
+        let classic = || TopAppBar::new("Title");
+        let glass = || GlassTopAppBar::new("Title").top_inset(0.);
+        let travel = classic().title_travel(ui);
+        assert!(travel > 0.);
+        assert_eq!(glass().title_travel(ui), travel);
+        assert_eq!(classic().small().title_travel(ui), 0.);
+        assert_eq!(glass().expandable(false).title_travel(ui), 0.);
+        for t in [0., 0.25, 0.75, 1.] {
+            let state = TopAppBarState::from_scroll_offset(travel, t * travel);
+            let bar = glass().scroll_state(&state);
+            assert!(!bar.floating(travel, 1.));
+            let first = classic().scroll_state(&state).show(ui, |_| {}, |_| {});
+            let second = bar.show(ui, |_| {}, |_| {});
+            assert!((first.rect.height() - second.rect.height()).abs() < 0.1);
+        }
+        let mut state = TopAppBarState::from_scroll_offset(travel, travel + 1.);
+        assert!(!glass().scroll_state(&state).floating(travel, 1.));
+        assert!(glass().scroll_state(&state).floating(travel, 2.));
+        state.jump_to(0.);
+        state.set_overscroll_offset(-2.);
+        assert!(glass().scroll_state(&state).floating(travel, 1.));
+        assert_eq!(state.collapsed_fraction(), 0.);
+    });
 }
 
 #[test]
@@ -462,6 +697,39 @@ fn explicit_overlap_and_short_page_overscroll_control_button_material() {
 }
 
 #[test]
+fn nested_controls_inherit_material_only_inside_the_three_header_slots() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let glass = TextureId::User(149);
+    for raised in [false, true, false] {
+        let output = frame(&ctx, vec![], |ui| {
+            let icon = |child: &mut Ui| {
+                let material = crate::sheets::header_material(child).unwrap();
+                assert_eq!(material.backdrop, Some(glass));
+                assert_eq!(material.alpha, if raised { 0.6 } else { 0. });
+                child.add(crate::material::GlassIconButton::new(
+                    Symbol::Search,
+                    "Search",
+                ));
+            };
+            GlassTopAppBar::new("Header")
+                .is_content_scrolled(raised)
+                .backdrop_texture(glass)
+                .progressive_texture(TextureId::User(150))
+                .background_alpha(0.)
+                .surface_alpha(0.6)
+                .show_with_bottom(ui, |slot| icon(slot), |slot| icon(slot), icon);
+            assert!(crate::sheets::header_material(ui).is_none());
+        });
+        let has_glass = ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .iter()
+            .any(|job| matches!(&job.primitive, Primitive::Mesh(mesh) if mesh.texture_id == glass));
+        assert_eq!(has_glass, raised);
+    }
+}
+
+#[test]
 fn progressive_band_includes_tabs_and_overhang_and_precedes_buttons() {
     let ctx = Context::default();
     let texture = TextureId::User(42);
@@ -566,7 +834,7 @@ fn progressive_mask_uses_the_page_surface_and_preserves_a_custom_band() {
                     bar = bar.band_color(color);
                 }
                 let rect = Rect::from_min_size(Pos2::ZERO, vec2(400., 56.));
-                let Shape::Vec(shapes) = bar.band(ui, rect, 56., 0., 1.) else {
+                let Shape::Vec(shapes) = bar.band(ui, rect, 56., 0.).shape(ui, 1.) else {
                     panic!("missing band")
                 };
                 let Shape::Mesh(mask) = &shapes[1] else {

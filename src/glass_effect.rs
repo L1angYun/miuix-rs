@@ -20,8 +20,8 @@ pub use geometry::{GlassShadow, GlassShape, glass_shadow};
 pub(crate) use light::lighting;
 pub use light::{EdgeLightSource, EdgePeak, EdgeStroke, GlassRim};
 pub use material::{GlassColorBlendMode, GlassMaterial, GlassMaterialLayer};
-pub(crate) use request::dither_pixel;
 pub use request::{GlassMaterialRequest, StyledGlassMaterialRequest};
+pub(crate) use request::{dither, dither_pixel};
 
 use crate::{
     Palette,
@@ -322,7 +322,9 @@ impl<'a> GlassEffect<'a> {
     }
 
     /// Dither coefficient for rendered material requests. Nonpositive values
-    /// disable the final noise pass. Prepared textures already include noise.
+    /// disable noise. Fine anti-banding is omitted for downsampled blurs,
+    /// while visible grain is applied after upscaling whenever possible.
+    /// Prepared textures already include noise.
     pub fn noise_coefficient(mut self, coefficient: f32) -> Self {
         if coefficient.is_finite() {
             self.noise_coefficient = coefficient.max(0.0);

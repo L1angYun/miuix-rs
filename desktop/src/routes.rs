@@ -67,6 +67,8 @@ const GROUPS: &[(&str, &[&str])] = &[
 pub struct Routes {
     nav: NavController<&'static str>,
     display: NavDisplay<&'static str>,
+    // Depth already reconciled by the display, before callbacks edit the stack.
+    presented_len: usize,
     covered_home: Option<Box<egui::Memory>>,
     link_sizes: crate::pages::catalog_metrics::Metrics,
     pages: HashMap<Id, Destination>,
@@ -79,6 +81,7 @@ pub struct Routes {
     pub(crate) show_top_app_bar: bool,
     pub(crate) start_inset: f32,
     pub(crate) title_obstruction: Option<f32>,
+    pub(crate) search_insets: [f32; 2],
     pub(crate) glass_top: bool,
     pub(crate) blur: bool,
     pending: Option<NavTransitionSource>,
@@ -92,7 +95,9 @@ impl Default for Routes {
             nav: NavController::new("Home"),
             start_inset: 0.,
             title_obstruction: None,
+            search_insets: [0.; 2],
             display: NavDisplay::new("component-routes"),
+            presented_len: 0,
             covered_home: None,
             link_sizes: Default::default(),
             pages: HashMap::new(),
@@ -117,46 +122,49 @@ impl Default for Routes {
 struct Destination {
     // AppNavHost numbers Navigation and ExpansionDetail entries only. Keep
     // the number on this instance while it animates off the logical stack.
-    navigation_depth: Option<usize>,
-    examples: Examples,
+    navigation_title: Option<String>,
+    // These demos have unrelated state, some with their own lists and
+    // textures. Allocate only the ones this entry actually presents.
+    examples: Option<Box<Examples>>,
     title_obstruction: Option<f32>,
+    search_insets: [f32; 2],
     message: Option<Snackbar>,
-    glass: crate::glass_page::GlassPage,
-    effects: crate::effects::Effects,
+    glass: Option<Box<crate::glass_page::GlassPage>>,
+    effects: Option<Box<crate::effects::Effects>>,
     multi: multi::MultiScaffold,
-    load_more: load_more::LoadMore,
+    load_more: Option<Box<load_more::LoadMore>>,
     glass_top: bool,
     blur: bool,
     selected: Option<NavTransitionSource>,
     squircle: bool,
     expand_rows: bool,
     inner: NavController<usize>,
-    inner_display: NavDisplay<usize>,
-    inner_owns_system_back: bool,
+    nested: Option<Box<nested::NestedDisplay>>,
     show_top_app_bar: bool,
 }
 
 impl Destination {
-    fn new(id: Id) -> Self {
-        // InnerRoute.Level uses MiuixDefault with no swipeDismiss override.
-        // Only AppNavHost opts in to a pointer-driven dismiss.
-        let mut inner_display = NavDisplay::new(id.with("inner"));
-        inner_display.swipe_enabled = false;
+    fn new(id: Id, route: &str) -> Self {
+        let nested = (route == NESTED_ROUTE).then(|| Box::new(nested::NestedDisplay::new(id)));
         Self {
-            navigation_depth: None,
-            examples: Examples::default(),
+            navigation_title: None,
+            examples: None,
             title_obstruction: None,
+            search_insets: [0.; 2],
             message: None,
-            glass: Default::default(),
-            effects: Default::default(),
+            glass: None,
+            effects: None,
             multi: Default::default(),
-            load_more: Default::default(),
+            load_more: None,
             selected: None,
             squircle: true,
             expand_rows: false,
-            inner: NavController::new(1),
-            inner_display,
-            inner_owns_system_back: false,
+            inner: if nested.is_some() {
+                NavController::new(1)
+            } else {
+                NavController::default()
+            },
+            nested,
             show_top_app_bar: true,
             glass_top: true,
             blur: true,
@@ -318,6 +326,11 @@ impl Routes {
         self.nav.current().copied().unwrap_or("Home")
     }
 
+    pub(crate) fn glass_search_layer(&self, ctx: &Context) -> Option<LayerId> {
+        let destination = self.pages.get(&self.display.current_id()?)?;
+        destination.glass.as_ref()?.search_layer(ctx)
+    }
+
     pub(crate) fn return_to_main(&mut self) {
         self.pending = None;
         self.nav.pop_until(|route| *route == "Home");
@@ -345,28 +358,57 @@ impl Routes {
         self.present(ctx, p, |_| {})
     }
 
+    fn update_display(&mut self, ctx: &Context, screen: egui::Rect, input: bool) {
+        let previous = self.display.current_id();
+        let depth = self.display.driver().depth();
+        self.display.update(ctx, &mut self.nav, screen, input);
+        let len = self.nav.back_stack.len();
+        // A push/pop can replace an instance. Between stack edits only a
+        // retreating depth can retire outgoing entries. In particular, idle
+        // and forward frames need no scans of all three per-entry maps.
+        if len != self.presented_len
+            || previous != self.display.current_id()
+            || self.display.driver().depth() < depth
+        {
+            self.pages.retain(|id, _| self.display.contains(*id));
+            self.anchors.retain(|id, _| self.display.contains(*id));
+            self.lifecycle.retain(|id| self.display.contains(id));
+        }
+        self.presented_len = len;
+    }
+
     /// Lay out the shell before the entry above it, so a returning expansion
     /// sees the live placement after scrolling, resizing or filtering.
     pub fn present(&mut self, ctx: &Context, p: Palette, shell: impl FnOnce(&mut Self)) -> bool {
         let mut screen = ctx.available_rect();
         screen.min.x += self.start_inset.max(0.).min(screen.width());
         let previous = self.display.current_id();
-        let inner_owns_system_back = self.nav.current() == Some(&NESTED_ROUTE)
-            && previous
-                .and_then(|id| self.pages.get(&id))
-                .is_some_and(|page| page.inner.back_stack.len() > 1);
+        let inner_owner = previous.filter(|id| {
+            self.nav.current() == Some(&NESTED_ROUTE)
+                && self
+                    .pages
+                    .get(id)
+                    .is_some_and(|page| page.inner.back_stack.len() > 1)
+        });
         self.display.swipe_enabled = self.swipe_back;
-        self.display.system_back_enabled = !inner_owns_system_back;
+        self.display.system_back_enabled = inner_owner.is_none();
+        // AppNavHost gives ExpansionDetail its own transition. It controls
+        // its exit, but an ordinary push above it uses the new top's motion.
+        let pushing = self.nav.back_stack.len() > self.presented_len;
         self.display.cross_activity = self.style == 1
             && self.pending.is_none()
-            && !previous.is_some_and(|id| self.anchors.contains_key(&id));
-        self.display.update(ctx, &mut self.nav, screen, true);
-        let presented_len = self.nav.back_stack.len();
-        self.pages.retain(|id, _| self.display.contains(*id));
-
-        self.anchors.retain(|id, _| self.display.contains(*id));
-        self.lifecycle.retain(|id| self.display.contains(id));
+            && (pushing || !previous.is_some_and(|id| self.anchors.contains_key(&id)));
+        self.update_display(ctx, screen, true);
         let current = self.display.current_id();
+        // The logical top owns Back even if a multi-pop has yet to bring
+        // its card back into the visible window. Dispatch before painting
+        // and before the outer transition shield filters pointer input.
+        let inner_owner = inner_owner.filter(|id| Some(*id) == current);
+        if let Some(id) = inner_owner
+            && let Some(page) = self.pages.get_mut(&id)
+        {
+            page.update_inner(ctx, screen, true);
+        }
         if let Some(source) = self.pending.take()
             && let Some(target) = current
             && previous != current
@@ -387,19 +429,18 @@ impl Routes {
         if !moving {
             self.covered_home = None;
         }
-        let home = self.display.layers().find(|layer| layer.index == 0);
-        let upper = self.display.layers().nth(1);
-        let expansion = upper
-            .as_ref()
-            .and_then(|layer| self.anchors.get(&layer.id))
-            .cloned();
-        if let Some(source) = &expansion {
-            let progress = upper.as_ref().map_or(0., |layer| {
-                1. + self.display.driver().depth() - layer.index as f32
-            });
-            source.request_live_at(ctx, progress);
-        }
+        let (home, upper) = {
+            let mut layers = self.display.layers();
+            (
+                layers.next().filter(|layer| layer.index == 0),
+                layers.next(),
+            )
+        };
+        let expansion = upper.as_ref().and_then(|layer| self.anchors.get(&layer.id));
         let depth = self.display.driver().depth();
+        if let (Some(source), Some(layer)) = (expansion, &upper) {
+            source.request_live_at(ctx, 1. + depth - layer.index as f32);
+        }
         let cross = (self.style == 1 && expansion.is_none() && upper.is_some())
             .then(|| self.display.cross_activity_sample(ctx, screen));
         // Home is entry zero. On the first pop frame its relative depth
@@ -507,7 +548,9 @@ impl Routes {
             screen,
             palette: p,
             upper_id,
-            expansion: expansion.as_ref(),
+            // The shell may mutate Routes. Reborrow the original anchor
+            // afterwards instead of cloning its contour and texture leases.
+            expansion: upper_id.and_then(|id| self.anchors.get(&id)),
             cross,
             driver: self.display.driver(),
             dim: self.dim,
@@ -518,12 +561,13 @@ impl Routes {
             let page = self
                 .pages
                 .entry(layer.id)
-                .or_insert_with(|| Destination::new(layer.id));
-            // Pick a single system-back owner before disabling pointer input.
-            // The pointer snapshot remains readable after consuming a side key.
-            page.inner_owns_system_back = inner_owns_system_back && layer.interactive;
+                .or_insert_with(|| Destination::new(layer.id, layer.key));
+            if *layer.key == NESTED_ROUTE && Some(layer.id) != inner_owner {
+                page.update_inner(ctx, screen, false);
+            }
             page.show_top_app_bar = self.show_top_app_bar;
             page.title_obstruction = self.title_obstruction;
+            page.search_insets = self.search_insets;
             page.glass_top = self.glass_top;
             page.blur = self.blur;
             page.expand_rows = self.style == 2;
@@ -541,8 +585,10 @@ impl Routes {
         // A header click or "Pop all" edits the logical stack during paint.
         // Reconcile a newly revealed nested page now, without reading the
         // same event twice. Its ID must already own the next frame's Back.
-        if self.nav.back_stack.len() < presented_len && self.nav.current() == Some(&NESTED_ROUTE) {
-            self.display.update(ctx, &mut self.nav, screen, false);
+        if self.nav.back_stack.len() < self.presented_len
+            && self.nav.current() == Some(&NESTED_ROUTE)
+        {
+            self.update_display(ctx, screen, false);
         }
         if shield {
             host.interact(
@@ -580,13 +626,13 @@ impl Destination {
                         .show(ui, self.show_top_app_bar, self.glass_top, self.blur),
                 )
             }
-            "Overscroll + Load More Test" => {
-                Some(
-                    self.load_more
-                        .show(ui, self.show_top_app_bar, self.glass_top, self.blur),
-                )
-            }
-            "PullToRefresh" => Some(self.examples.show_refresh_styled(
+            "Overscroll + Load More Test" => Some(self.load_more.get_or_insert_default().show(
+                ui,
+                self.show_top_app_bar,
+                self.glass_top,
+                self.blur,
+            )),
+            "PullToRefresh" => Some(self.examples.get_or_insert_default().show_refresh_styled(
                 ui,
                 self.show_top_app_bar,
                 self.glass_top,
@@ -601,44 +647,59 @@ impl Destination {
             return;
         }
         if route == "Glass Component" {
-            if self.glass.show(ui, &mut self.effects) && layer.interactive {
+            let glass = self.glass.get_or_insert_default();
+            glass.squircle = self.squircle;
+            glass.blur = self.blur;
+            glass.title_obstruction = self.title_obstruction;
+            glass.search_insets = self.search_insets;
+            if glass.show(ui, self.effects.get_or_insert_default()) && layer.interactive {
                 nav.pop();
                 ui.ctx().request_repaint();
             }
             return;
         }
+        let mut navigation_title = self.navigation_title.take();
         let title = match route {
-            "Navigation test" | "Expansion detail" => {
-                let depth = self.navigation_depth.get_or_insert_with(|| {
+            "Navigation test" | "Expansion detail" => navigation_title
+                .get_or_insert_with(|| {
                     let parents = nav
                         .back_stack
                         .iter()
                         .take(layer.index)
                         .filter(|route| !matches!(**route, "Navigation test" | "Expansion detail"))
                         .count();
-                    layer.index + 1 - parents
-                });
-                format!("Navigate Test {depth}")
-            }
-            NESTED_ROUTE => "Nested Navigation".to_owned(),
-            _ => route.to_owned(),
+                    let depth = layer.index + 1 - parents;
+                    format!("Navigate Test {depth}")
+                })
+                .as_str(),
+            NESTED_ROUTE => "Nested Navigation",
+            _ => route,
         };
-        let back = header::Header::new(self).show(ui, route, &title, |ui| match route {
+        let back = header::Header::new(self).show(ui, route, title, |ui| match route {
             NESTED_ROUTE => self.show_nested(ui, p, nav),
             "Navigation test" | "Expansion detail" => self.navigation_page(ui, nav),
             route if route.ends_with("Blur") => {
                 Frame::NONE
                     .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| self.effects.show(ui, route));
+                    .show(ui, |ui| {
+                        self.effects.get_or_insert_default().show(ui, route)
+                    });
                 ui.add_space(12.);
             }
             _ => {
-                if let Some(text) = self.examples.show_content(ui, route) {
+                if let Some(text) = self
+                    .examples
+                    .get_or_insert_default()
+                    .show_content(ui, route)
+                {
                     self.message = Some(Snackbar::new(text));
                 }
             }
         });
-        self.examples.show_overlay(ui, route);
+        self.navigation_title = navigation_title;
+        if let Some(examples) = self.examples.as_mut() {
+            examples.show_overlay(ui, route);
+        }
         // Header Back always addresses this outer entry. A departing copy of
         // the same route must not pop a newly pushed entry during a handoff.
         if back

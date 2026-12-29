@@ -23,7 +23,7 @@ impl<'a> CascadingListPopup<'a> {
         )
     }
 
-    pub(super) fn from_options(response: Response, items: Options<'a>) -> Self {
+    pub(in crate::menus) fn from_options(response: Response, items: Options<'a>) -> Self {
         Self {
             response,
             items,
@@ -40,6 +40,7 @@ impl<'a> CascadingListPopup<'a> {
             collapse: true,
             back: 0.,
             surface: None,
+            expansion: None,
             item_click: None,
             dismiss: None,
             finished: None,

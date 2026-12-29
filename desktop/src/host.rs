@@ -161,6 +161,20 @@ impl PendingFrame {
         // The renderer has not seen the earlier atlas updates. Keep those in
         // order, but only present the current layout, cursor and IME anchor.
         let mut textures = self.output.0.textures_delta;
+        // Like epaint's TextureManager::set, a full image supersedes all
+        // earlier writes to its ID. Otherwise each DPI change during a run
+        // of surface timeouts can retain another complete font atlas.
+        if !textures.set.is_empty() && !out.textures_delta.set.is_empty() {
+            let replaced: std::collections::HashSet<_> = out
+                .textures_delta
+                .set
+                .iter()
+                .filter_map(|(id, delta)| delta.pos.is_none().then_some(*id))
+                .collect();
+            if !replaced.is_empty() {
+                textures.set.retain(|(id, _)| !replaced.contains(id));
+            }
+        }
         textures.append(out.textures_delta);
         out.textures_delta = textures;
         (out, popup)
@@ -174,7 +188,12 @@ struct Repaint {
 }
 
 impl Repaint {
-    fn expose(&mut self, now: Instant) {
+    fn expose(&mut self, now: Instant, from_dialog: bool, popup_shown: bool) {
+        // Only the visible surface needs new pixels. Painting the covered
+        // owner would redraw the popup again.
+        if from_dialog != popup_shown {
+            return;
+        }
         // A pending presentation already satisfies an OS paint request.
         // A suspended surface has no deadline, so let exposure wake it.
         if self.pending.is_none() || self.next.is_none() {
@@ -272,8 +291,7 @@ struct View {
     #[cfg(windows)]
     ime: ime::Bridge,
     cursor_known: bool,
-    focused: bool,
-    focus_dirty: bool,
+    focus: dialog::Focus,
     visibility: Visibility,
     escape: bool,
     cursor: egui::CursorIcon,
@@ -318,8 +336,7 @@ impl View {
             #[cfg(windows)]
             ime: ime::Bridge(slot),
             cursor_known: false,
-            focused: true,
-            focus_dirty: true,
+            focus: dialog::Focus::new(),
             visibility: Visibility::default(),
             escape: false,
             cursor: egui::CursorIcon::Default,
@@ -338,7 +355,7 @@ impl View {
 
     fn redraw(&mut self) {
         if !self.closing {
-            let check_window = self.focus_dirty || self.close_requested || !self.visibility.checked;
+            let check_window = self.focus.dirty || self.close_requested || !self.visibility.checked;
             self.repaint.request(Instant::now(), check_window);
         }
     }
@@ -367,10 +384,18 @@ impl View {
         }
         self.gpu.detach_dialog();
         if dialog.active && !self.closing {
-            self.focus_dirty = true;
+            self.focus.dirty = true;
             self.dismiss();
         }
         Some(dialog)
+    }
+
+    fn apply_focus(&mut self, event: &WindowEvent<'_>) {
+        self.repaint.invalidate_layout();
+        if !self.focus.focused {
+            self.cursor_known = false;
+        }
+        self.input.handle(event, self.scale);
     }
 
     fn handle(&mut self, event: &WindowEvent<'_>, dialog: bool) {
@@ -386,9 +411,10 @@ impl View {
         }
         let active = self.dialog_active();
         match event {
-            WindowEvent::Focused(_) => {
-                // Coalesce the owner's blur and its dialog's focus events.
-                self.focus_dirty = true;
+            WindowEvent::Focused(focused) => {
+                if let Some(event) = self.focus.observe(*focused, dialog, active) {
+                    self.apply_focus(&event);
+                }
                 self.visibility.checked = false;
                 self.redraw();
                 return;
@@ -397,25 +423,31 @@ impl View {
                 self.dismiss();
                 return;
             }
+            WindowEvent::Moved(position) => {
+                // Moving a client-sized popup changes only its native
+                // origin. Coalesce those notifications in render_due without
+                // bringing forward an animation timer or replaying input.
+                if let Some(child) = &mut self.dialog {
+                    child.alignment.moved(dialog, *position);
+                }
+                return;
+            }
             WindowEvent::Resized(_)
-            | WindowEvent::Moved(_)
             | WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::Resumed => {
                 if let Some(child) = &mut self.dialog {
-                    child.dirty = true;
+                    child.alignment.dirty = true;
                 }
-                if active {
-                    self.redraw();
+                if dialog {
+                    if active && !self.visibility.suspended {
+                        self.redraw();
+                    }
+                    return;
                 }
                 if dispatch::update_viewport(dialog, event, &mut self.size, &mut self.scale) {
                     self.repaint.invalidate_layout();
                 }
-                if dialog {
-                    return;
-                }
-                if !matches!(event, WindowEvent::Moved(_)) {
-                    self.visibility.checked = false;
-                }
+                self.visibility.checked = false;
             }
             WindowEvent::ThemeChanged(_) if !dialog => {}
             _ if !dialog::accepts_input(event, dialog, active) => return,
@@ -510,15 +542,11 @@ impl View {
         let suspended = self.visibility.update(self.size, smoke, || {
             Ok(self.window.is_minimized()? || (cfg!(windows) && !self.window.is_visible()?))
         })?;
-        if !smoke && (std::mem::take(&mut self.focus_dirty) || suspended) {
+        if !smoke && (self.focus.dirty || suspended) {
             let owner = !suspended && self.window.is_focused()?;
             let child = !suspended && self.dialog.as_ref().is_some_and(Dialog::focused);
-            if let Some(event) = dialog::focus_event(&mut self.focused, owner, child) {
-                self.repaint.invalidate_layout();
-                if !self.focused {
-                    self.cursor_known = false;
-                }
-                self.input.handle(&event, self.scale);
+            if let Some(event) = self.focus.reconcile(owner, child) {
+                self.apply_focus(&event);
             }
             if owner
                 && !child
@@ -531,7 +559,7 @@ impl View {
             self.caption.invalidate();
             #[cfg(windows)]
             self.ime.clear(&mut self.input);
-            self.focus_dirty = true;
+            self.focus.dirty = true;
             if let Some(d) = &mut self.dialog {
                 d.suspend()?;
             }
@@ -607,7 +635,7 @@ impl View {
             .filter(|_| popup)
             .map_or(&self.window, |d| &d.window);
         #[cfg(windows)]
-        if self.focused && !smoke {
+        if self.focus.focused && !smoke {
             self.ime
                 .update(&mut self.input, &self.ctx, &out, target, popup);
         } else {
@@ -758,6 +786,15 @@ impl Host {
                 if self.smoke.is_some() && view.frames != before {
                     view.repaint.next = (view.frames < target).then(Instant::now);
                 }
+            } else if view.repaint.pending.is_none()
+                && let Some(d) = view
+                    .dialog
+                    .as_mut()
+                    .filter(|d| d.shown && d.alignment.dirty)
+            {
+                // No new client pixels are needed for a pure move. When a
+                // frame is already due, render() handles alignment itself.
+                d.align(&view.window, view.size)?;
             }
         }
         if let Some((test, _)) = &mut self.smoke {
@@ -936,8 +973,9 @@ impl Plugin<AppEvent> for Host {
                 }
             }
             Signal::Input(event) => view.handle(event, dialog),
-            Signal::Expose if !view.closing && (!dialog || view.dialog_active()) => {
-                view.repaint.expose(Instant::now());
+            Signal::Expose if !view.closing => {
+                let popup_shown = view.dialog.as_ref().is_some_and(|d| d.shown);
+                view.repaint.expose(Instant::now(), dialog, popup_shown);
             }
             _ => {}
         }

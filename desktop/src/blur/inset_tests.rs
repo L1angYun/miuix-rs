@@ -105,7 +105,7 @@ fn inset_preview_clamps_to_the_recording_and_keeps_full_resolution_noise_phase()
     let LayerFilters::Foreground(f) = &targets.layers[0].passes else {
         panic!("expected the fixed Gaussian");
     };
-    assert!(f.scissors.is_empty());
+    assert!(f.output_crop.is_none());
     assert_eq!(f.plan.as_ref().unwrap().size, [201, 133]);
     let n = f.plan.as_ref().unwrap().steps.len();
     // Exactly one color adjustment, blend on the vertical axis, then
@@ -172,7 +172,7 @@ fn inset_slot_releases_scratch_and_never_inherits_glass_scissors() -> crate::gpu
         match &layer.passes {
             LayerFilters::Foreground(f) => {
                 assert!(reduced);
-                assert_eq!(f.scissors.is_empty(), texture == TEXTURE);
+                assert_eq!(f.output_crop.is_none(), texture == TEXTURE);
                 let image_pixels: u32 = f.images.iter().map(|(_, [w, h])| w * h).sum();
                 assert!(image_pixels < 241 * 177);
             }

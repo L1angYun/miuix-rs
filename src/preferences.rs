@@ -24,10 +24,10 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Align, Frame, InnerResponse, Layout, Margin, Response, Ui, Widget, WidgetInfo, WidgetType,
+    Align, InnerResponse, Layout, Margin, Response, Ui, UiBuilder, Widget, WidgetInfo, WidgetType,
 };
 #[cfg(test)]
-use egui::{Rect, Sense, Vec2, vec2};
+use egui::{Frame, Rect, Sense, Vec2, vec2};
 
 #[cfg(test)]
 use crate::Palette;
@@ -40,6 +40,14 @@ use crate::{
 
 mod colors;
 pub use colors::{EndActionColors, RadioButtonPreferenceColors};
+
+// A slot inherits its parent's Arc<Style>. Asking for spacing_mut() clones
+// the whole style, even when the requested gap is already in effect.
+fn horizontal_gap(ui: &mut Ui, gap: f32) {
+    if ui.spacing().item_spacing.x != gap {
+        ui.spacing_mut().item_spacing.x = gap;
+    }
+}
 
 // Each convenience widget forwards the same header options to BasicComponent.
 macro_rules! row_options {
@@ -139,7 +147,6 @@ impl Widget for SwitchPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let title = self.row.title;
         let row = self.row.show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = platform_dp(ui, 8.);
             let mut switch = Switch::new(&mut *self.checked);
             if let Some(colors) = self.colors {
                 switch = switch.colors(colors);
@@ -149,7 +156,8 @@ impl Widget for SwitchPreference<'_> {
             }
             let control = ui.add(switch);
             if let Some(end) = self.end {
-                end(ui);
+                let gap = platform_dp(ui, 8.);
+                indicator_action(ui, true, gap, end);
             }
             control
         });
@@ -189,6 +197,34 @@ pub enum ChoiceLocation {
 pub use ChoiceLocation as CheckboxLocation;
 pub use ChoiceLocation as RadioButtonLocation;
 
+// SwitchPreference and both choice rows put custom actions in their own Row.
+// Measure once, using the adjacent indicator's height for CenterVertically.
+// The gap belongs to the group, not to every widget in the caller's closure.
+fn indicator_action(ui: &mut Ui, adjacent: bool, gap: f32, action: PreferenceAction<'_>) {
+    let mut bounds = ui.max_rect();
+    let mut layout = *ui.layout();
+    if layout.prefer_right_to_left() {
+        bounds.max.x = (ui.min_rect().left() - gap).max(bounds.left());
+    } else {
+        bounds.min.x = (ui.min_rect().right() + gap).min(bounds.right());
+    }
+    if !adjacent {
+        // Moving a choice to the opposite side must not transfer keyboard
+        // focus between its indicator and an unrelated action.
+        ui.skip_ahead_auto_ids(1);
+        // An end Row keeps its outer padding even when its body is empty.
+        ui.add_space(gap);
+    } else if layout.vertical_align() == Align::Min {
+        bounds.max.y = bounds.top() + ui.min_size().y;
+        layout.cross_align = Align::Center;
+    }
+    let mut child = ui.new_child(UiBuilder::new().max_rect(bounds).layout(layout));
+    action(&mut child);
+    if child.min_size().x > 0. {
+        ui.expand_to_include_rect(child.min_rect());
+    }
+}
+
 // StartActionSlot.kt reserves five points after a nonempty action only.
 // The outer Preference supplies a separate eight-point gap before the label.
 fn choice_row(
@@ -200,25 +236,14 @@ fn choice_row(
 ) -> InnerResponse<Response> {
     let start = row.start.take();
     let leading = |ui: &mut Ui| {
+        if start.is_none() && location == ChoiceLocation::End {
+            return;
+        }
         let spacing = platform_dp(ui, 5.);
         let rtl = ui.layout().prefer_right_to_left();
         if let Some(start) = start {
-            // A zero-width widget after the checkbox must not consume the
-            // next cursor's spacing. Measure it in its own loose constraints.
-            let mut builder = egui::UiBuilder::new();
-            if location == ChoiceLocation::Start && ui.layout().vertical_align() == Align::Min {
-                // Center a short StartActionSlot beside the leading indicator.
-                let mut bounds = ui.available_rect_before_wrap();
-                bounds.max.y = bounds.top() + ui.min_size().y;
-                let mut layout = *ui.layout();
-                layout.cross_align = Align::Center;
-                builder = builder.max_rect(bounds).layout(layout);
-            }
-            let mut action = ui.new_child(builder);
-            start(&mut action);
-            if action.min_size().x > 0. {
-                ui.expand_to_include_rect(action.min_rect());
-            }
+            let adjacent = location == ChoiceLocation::Start;
+            indicator_action(ui, adjacent, if adjacent { spacing } else { 0. }, start);
         }
         if ui.min_size().x > 0. {
             let edge = if rtl {
@@ -231,17 +256,14 @@ fn choice_row(
     };
     let trailing = |ui: &mut Ui| {
         if let Some(end) = end {
-            if location == ChoiceLocation::Start {
-                ui.add_space(platform_dp(ui, 8.));
-            }
-            end(ui);
+            let gap = platform_dp(ui, 8.);
+            indicator_action(ui, location == ChoiceLocation::End, gap, end);
         }
     };
     match location {
         ChoiceLocation::Start => {
             let mut indicator = None;
             let before = |ui: &mut Ui| {
-                ui.spacing_mut().item_spacing.x = platform_dp(ui, 5.);
                 indicator = Some(control(ui));
                 leading(ui);
             };
@@ -252,7 +274,6 @@ fn choice_row(
             }
         }
         ChoiceLocation::End => row.show_slots(ui, Some(leading), |ui| {
-            ui.spacing_mut().item_spacing.x = platform_dp(ui, 8.);
             let indicator = control(ui);
             trailing(ui);
             indicator
@@ -724,11 +745,22 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
         ui.with_layout(
             Layout::top_down(if rtl { Align::Max } else { Align::Min }),
             |ui| {
-                ui.spacing_mut().item_spacing.y = 0.;
+                if ui.spacing().item_spacing.y != 0. {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                }
                 let margin = self.row.margin;
+                let density = if crate::typography::uses_platform_metrics(ui) {
+                    ui.pixels_per_point()
+                } else {
+                    1.
+                };
+                let dp = |points: f32| (points * density).round() / density;
+                let bottom = dp(f32::from(margin.bottom));
+                // above_track adds the unrounded bottom margin to its reservation.
+                let reserved = self.track_height + (bottom - f32::from(margin.bottom));
                 let header = self
                     .row
-                    .above_track(self.track_height, self.has_title)
+                    .above_track(reserved, self.has_title)
                     .show(ui, |ui| {
                         if self.clickable || self.value.is_some() || self.end.is_some() {
                             end_actions::preference(
@@ -745,20 +777,27 @@ impl<'a, S: Widget> SliderSetting<'a, S> {
                 // Preserve asymmetric insets when they fit, shrinking the
                 // larger one first on narrow rows.
                 let budget = (ui.available_width() - self.track_height - 1.).max(0.);
-                let smaller = f32::from(margin.left.min(margin.right));
-                let side = (budget - smaller.min(budget * 0.5)) as i8;
-                let slider = Frame::NONE
-                    .inner_margin(Margin {
-                        left: margin.left.min(side),
-                        right: margin.right.min(side),
-                        top: 0,
-                        bottom: margin.bottom,
-                    })
-                    .show(ui, |ui| track(self.slider, ui))
-                    .inner;
+                let left = dp(f32::from(margin.left));
+                let right = dp(f32::from(margin.right));
+                let side =
+                    ((budget - left.min(right).min(budget * 0.5)) * density).floor() / density;
+                // Apply the same independently rounded insets as the header.
+                // A transparent Frame would round these back to whole points
+                // and register an extra shape and hover target on every row.
+                let padding = egui::epaint::MarginF32 {
+                    left: left.min(side),
+                    right: right.min(side),
+                    top: 0.,
+                    bottom,
+                };
+                let mut bounds = ui.available_rect_before_wrap() - padding;
+                bounds.max = bounds.max.max(bounds.min);
+                let mut slot = ui.new_child(UiBuilder::new().max_rect(bounds));
+                let slider = track(self.slider, &mut slot);
+                ui.advance_cursor_after_rect(slot.min_rect() + padding);
                 // BasicComponent's minimum starts at the header. The cursor
                 // is already below the track and its final bottom padding.
-                ui.expand_to_include_y(header.response.rect.top() + platform_dp(ui, 56.));
+                ui.expand_to_include_y(header.response.rect.top() + dp(56.));
                 InnerResponse {
                     response: header.response,
                     inner: slider,

@@ -20,6 +20,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
+import java.awt.EventQueue
 import java.io.File
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellableContinuation
@@ -266,16 +267,33 @@ private fun checkTimer(folder: File) {
     }
 }
 private fun choices(value: String, vararg all: String) = if (value == "all") all.toList() else listOf(value)
+// Compose Desktop's RectManager also posts via Skiko's Swing dispatcher,
+// independently of the virtual coroutine clock. Keep scene construction,
+// event injection, layout, drawing and disposal in the same EDT turn.
+// RootNodeOwner dispatches rect callbacks synchronously during layout/draw.
+private fun onSceneThread(block: () -> Unit) {
+    if (EventQueue.isDispatchThread()) {
+        block()
+    } else {
+        EventQueue.invokeAndWait { block() }
+    }
+}
+
 fun main(args: Array<String>) {
     val folder = File(args[0]).apply { mkdirs() }
-    checkTimer(folder)
+    onSceneThread { checkTimer(folder) }
     if (args[6] == "timer") return
     folder.resolve("timeline.tsv").bufferedWriter().use { timeline ->
         timeline.appendLine("scene\tframe\tpage\tposition\tbodyTopPx")
         for (theme in choices(args[4], "light", "dark")) {
             for (mode in choices(args[5], "glass", "original", "docked")) {
                 for (action in choices(args[6], "click", "hold", "drag", "scroll")) {
-                    Probe(folder, args[1].toInt(), args[2].toInt(), args[3].toFloat(), theme, mode, action, timeline).run()
+                    onSceneThread {
+                        Probe(
+                            folder, args[1].toInt(), args[2].toInt(), args[3].toFloat(),
+                            theme, mode, action, timeline,
+                        ).run()
+                    }
                 }
             }
         }

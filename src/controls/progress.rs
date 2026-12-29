@@ -13,6 +13,8 @@ use egui::{
 };
 use std::f32::consts::TAU;
 
+const INDETERMINATE_PASSES: usize = 3;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Cycle {
     Linear,
@@ -283,14 +285,23 @@ impl ProgressIndicator {
                 .add(Shape::convex_polygon(track, bg, Stroke::NONE));
             return;
         }
-        let first = ui
-            .painter()
-            .add(Shape::convex_polygon(track.clone(), bg, Stroke::NONE));
         if self.fraction == Some(1.) {
+            ui.painter()
+                .add(Shape::convex_polygon(track.clone(), bg, Stroke::NONE));
             ui.painter()
                 .add(Shape::convex_polygon(track, fg, Stroke::NONE));
             return;
         }
+        let sweep = self.fraction.is_none().then(|| {
+            let left = width * (time / 1.25).fract() as f32;
+            (left, width * 0.45)
+        });
+        let clip = smooth
+            && sweep.is_none_or(|(left, length)| left < height || left + length > width - height);
+        let contour = clip.then(|| track.clone());
+        let first = ui
+            .painter()
+            .add(Shape::convex_polygon(track, bg, Stroke::NONE));
         let segment = |left: f32, length: f32, passes: usize| {
             let bounds = Rect::from_min_size(rect.min + vec2(left, 0.), vec2(length, height));
             let points = path(bounds);
@@ -304,21 +315,37 @@ impl ProgressIndicator {
         };
         if let Some(fraction) = self.fraction {
             segment(0., height + (width - height) * fraction, 1);
-        } else {
-            let left = width * (time / 1.25).fract() as f32;
-            let length = width * 0.45;
+        } else if let Some((left, length)) = sweep {
             let remaining = width - left;
-            // The three coincident passes also affect translucent fills.
-            segment(left, length.min(remaining), 3);
+            let passes = if clip { 1 } else { INDETERMINATE_PASSES };
+            segment(left, length.min(remaining), passes);
             if length > remaining {
-                segment(0., length - remaining, 3);
-            }
-            if left >= height && left + length <= width - height {
-                return;
+                segment(0., length - remaining, passes);
             }
         }
-        if smooth {
-            crate::material::clip::children(ui, first, rect, &track, false);
+        if let Some(contour) = contour {
+            crate::material::clip::children(ui, first, rect, &contour, false);
+            if sweep.is_some() {
+                // ProgressIndicator.kt repeats each segment for coverage. Clip
+                // it once and share the resulting Arc<Mesh> across all passes.
+                let layer = ui.layer_id();
+                ui.ctx().graphics_mut(|g| {
+                    let list = g.entry(layer);
+                    for i in first.0 + 1..list.next_idx().0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                            if let Shape::Vec(parts) = &mut entry.shape {
+                                let count = parts.len();
+                                for _ in 1..INDETERMINATE_PASSES {
+                                    parts.extend_from_within(..count);
+                                }
+                            } else {
+                                let shape = std::mem::replace(&mut entry.shape, Shape::Noop);
+                                entry.shape = Shape::Vec(vec![shape; INDETERMINATE_PASSES]);
+                            }
+                        });
+                    }
+                });
+            }
         }
     }
 }
@@ -360,6 +387,7 @@ impl Widget for ProgressIndicator {
             if self.fraction.is_none()
                 && fg != Color32::TRANSPARENT
                 && ui.style().animation_time > 0.
+                && (!self.circular || self.stroke < rect.width())
             {
                 ui.ctx().request_repaint();
             }

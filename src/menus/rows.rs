@@ -1,7 +1,7 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Dropdown.kt, DropdownEntriesContent.kt, CascadingMorphContent.kt
-// and MorphHeaderRow.kt in compose-miuix-ui (Apache-2.0).
+// MorphHeaderRow.kt and ListPopupColumn in ListPopup.kt (Apache-2.0).
 
 use super::{DropdownItem, Row, navigate};
 use crate::{
@@ -36,10 +36,6 @@ enum Mode {
 }
 
 impl Mode {
-    fn list(dialog: bool) -> Self {
-        if dialog { Self::Dialog } else { Self::Popup }
-    }
-
     fn chevron(self, item: DropdownItem<'_>) -> bool {
         matches!(self, Self::Header | Self::Standalone { submenu: true, .. })
             || (self == Self::Primary && !item.children.is_empty())
@@ -65,7 +61,21 @@ fn trailing(ppp: f32) -> f32 {
     12.0_f32.round_to_pixels(ppp) + 16.0_f32.round_to_pixels(ppp)
 }
 
+const VIEWPORT_CHILDREN: usize = 8;
+// CascadingSecondaryColumn starts with the trigger header and a divider.
+const SECONDARY_ROWS: usize = VIEWPORT_CHILDREN - 2;
+
 pub(super) fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
+    let (count, _) = popup_prefix(rows);
+    intrinsic_width(ui, rows[..count].iter().map(|row| row.item))
+}
+
+pub(super) fn secondary_width<'a>(ui: &Ui, header: Row<'a>, children: &[Row<'a>]) -> f32 {
+    let children = children.iter().take(SECONDARY_ROWS).map(|row| row.item);
+    intrinsic_width(ui, std::iter::once(header.item).chain(children))
+}
+
+fn intrinsic_width<'a>(ui: &Ui, items: impl Iterator<Item = DropdownItem<'a>>) -> f32 {
     let ppp = ui.pixels_per_point();
     let styles = TextStyles::of(ui);
     let intrinsic = |style: TextStyle, text: &str| {
@@ -73,9 +83,8 @@ pub(super) fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
         (galley.size().x * ppp).ceil() / ppp
     };
     let edges = 2. * 20.0_f32.round_to_pixels(ppp) + trailing(ppp);
-    rows.iter()
-        .map(|row| {
-            let item = row.item;
+    items
+        .map(|item| {
             let title = intrinsic(styles.body1.medium(), item.text);
             let summary = item
                 .summary
@@ -105,7 +114,7 @@ pub(super) fn draw_divider(ui: &mut Ui) {
     }
 }
 
-struct Layout {
+pub(super) struct Layout {
     title_style: TextStyle,
     summary_style: TextStyle,
     title: Arc<Galley>,
@@ -115,10 +124,14 @@ struct Layout {
     pad: f32,
     top: f32,
     body: f32,
-    height: f32,
+    pub(super) height: f32,
 }
 
 impl Layout {
+    pub(super) fn header(ui: &Ui, row: Row<'_>, width: f32) -> Self {
+        Self::measure(ui, row.item, width, Mode::Header, true, false)
+    }
+
     fn measure(
         ui: &Ui,
         item: DropdownItem<'_>,
@@ -188,12 +201,12 @@ fn group_start(rows: &[Row<'_>], i: usize) -> bool {
 fn popup_prefix(rows: &[Row<'_>]) -> (usize, usize) {
     let mut dividers = 0;
     for i in 0..rows.len() {
-        if i + dividers == 8 {
+        if i + dividers == VIEWPORT_CHILDREN {
             return (i, dividers);
         }
         if group_start(rows, i) {
             dividers += 1;
-            if i + dividers == 8 {
+            if i + dividers == VIEWPORT_CHILDREN {
                 return (i, dividers);
             }
         }
@@ -201,47 +214,69 @@ fn popup_prefix(rows: &[Row<'_>]) -> (usize, usize) {
     (rows.len(), dividers)
 }
 
-pub(super) fn popup_size(ui: &Ui, rows: &[Row<'_>], limit: f32) -> Vec2 {
-    let (count, _) = popup_prefix(rows);
-    let width = menu_width(ui, &rows[..count]).min(limit);
-    vec2(width, rows_height(ui, rows, width, false))
+// Keep the first eight children's measured galleys only until this pass draws
+// them. Rows below the viewport are measured once, as they are registered.
+pub(super) struct RowList<'a> {
+    rows: &'a [Row<'a>],
+    mode: Mode,
+    pub(super) size: Vec2,
+    measured: [Option<Layout>; VIEWPORT_CHILDREN],
 }
 
-fn measure_rows(ui: &Ui, rows: &[Row<'_>], width: f32, mode: Mode) -> f32 {
-    let (count, dividers) = if mode == Mode::Popup {
-        popup_prefix(rows)
-    } else {
-        (
-            rows.len(),
-            (1..rows.len()).filter(|&i| group_start(rows, i)).count(),
+impl<'a> RowList<'a> {
+    fn new(rows: &'a [Row<'a>], mode: Mode) -> Self {
+        Self {
+            rows,
+            mode,
+            size: Vec2::ZERO,
+            measured: [const { None }; VIEWPORT_CHILDREN],
+        }
+    }
+
+    pub(super) fn dialog(rows: &'a [Row<'a>]) -> Self {
+        // Dialogs take the parent's full width and have no intrinsic size probe.
+        Self::new(rows, Mode::Dialog)
+    }
+
+    pub(super) fn popup(ui: &Ui, rows: &'a [Row<'a>], limit: f32) -> Self {
+        Self::new(rows, Mode::Popup).measure(ui, menu_width(ui, rows).min(limit))
+    }
+
+    pub(super) fn primary(ui: &Ui, rows: &'a [Row<'a>], width: f32) -> Self {
+        Self::new(rows, Mode::Primary).measure(ui, width)
+    }
+
+    pub(super) fn children(ui: &Ui, rows: &'a [Row<'a>], width: f32) -> Self {
+        Self::new(rows, Mode::Children).measure(ui, width)
+    }
+
+    fn measure(mut self, ui: &Ui, width: f32) -> Self {
+        let (count, dividers) = if self.mode == Mode::Children {
+            (self.rows.len().min(SECONDARY_ROWS), 0)
+        } else {
+            popup_prefix(self.rows)
+        };
+        let mut height = 0.;
+        for i in 0..count {
+            let layout = self.layout(ui, i, width);
+            height += layout.height;
+            self.measured[i] = Some(layout);
+        }
+        self.size = vec2(width, height + dividers as f32 * divider_height(ui));
+        self
+    }
+
+    fn layout(&self, ui: &Ui, i: usize, width: f32) -> Layout {
+        // The outer insets depend on the complete list, including its tail.
+        Layout::measure(
+            ui,
+            self.rows[i].item,
+            width,
+            self.mode,
+            i == 0,
+            i + 1 == self.rows.len(),
         )
-    };
-    // Keep first/last padding relative to the complete list, even when only
-    // its first few items contribute to the initial viewport.
-    let height: f32 = rows[..count]
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len()).height
-        })
-        .sum();
-    height + dividers as f32 * divider_height(ui)
-}
-
-pub(super) fn rows_height(ui: &Ui, rows: &[Row<'_>], width: f32, dialog: bool) -> f32 {
-    measure_rows(ui, rows, width, Mode::list(dialog))
-}
-
-pub(super) fn primary_height(ui: &Ui, rows: &[Row<'_>], width: f32) -> f32 {
-    measure_rows(ui, rows, width, Mode::Primary)
-}
-
-pub(super) fn children_height(ui: &Ui, rows: &[Row<'_>], width: f32) -> f32 {
-    measure_rows(ui, rows, width, Mode::Children)
-}
-
-pub(super) fn header_height(ui: &Ui, row: Row<'_>, width: f32) -> f32 {
-    Layout::measure(ui, row.item, width, Mode::Header, true, false).height
+    }
 }
 
 struct RowColors {
@@ -504,13 +539,14 @@ fn update_modality(ui: &Ui) {
     }
 }
 
-fn draw_list(
+pub(super) fn draw_list(
     ui: &mut Ui,
     id: Id,
-    rows: &[Row<'_>],
-    mode: Mode,
+    list: &mut RowList<'_>,
     custom: Option<DropdownColors>,
 ) -> Option<Index> {
+    let rows = list.rows;
+    let mode = list.mode;
     ui.spacing_mut().item_spacing.y = 0.;
     let width = ui.available_width();
     let mut activated = None;
@@ -528,7 +564,12 @@ fn draw_list(
         if group_start(rows, i) {
             draw_divider(ui);
         }
-        let layout = Layout::measure(ui, row.item, width, mode, i == 0, i + 1 == rows.len());
+        let layout = list
+            .measured
+            .get_mut(i)
+            .and_then(Option::take)
+            .filter(|_| list.size.x == width)
+            .unwrap_or_else(|| list.layout(ui, i, width));
         let hit = show_row(ui, id.with(row.index), row.item, mode, layout, 0., &palette);
         if !hit.enabled() {
             continue;
@@ -557,53 +598,16 @@ fn draw_list(
     activated
 }
 
-pub(super) fn draw_rows(
-    ui: &mut Ui,
-    id: Id,
-    rows: &[Row<'_>],
-    dialog: bool,
-    colors: Option<DropdownColors>,
-) -> Option<Index> {
-    draw_list(ui, id, rows, Mode::list(dialog), colors)
-}
-
-pub(super) fn draw_primary(
-    ui: &mut Ui,
-    id: Id,
-    rows: &[Row<'_>],
-    colors: Option<DropdownColors>,
-) -> Option<Index> {
-    // DropdownImpl keeps the original chevron static throughout the morph.
-    draw_list(ui, id, rows, Mode::Primary, colors)
-}
-
-pub(super) fn draw_children(
-    ui: &mut Ui,
-    id: Id,
-    rows: &[Row<'_>],
-    colors: Option<DropdownColors>,
-) -> Option<Index> {
-    draw_list(ui, id, rows, Mode::Children, colors)
-}
-
 pub(super) fn draw_header(
     ui: &mut Ui,
     id: Id,
     row: Row<'_>,
-    progress: f32,
-    arrow: f32,
+    mut layout: Layout,
+    (progress, arrow): (f32, f32),
     (anchor_height, anchor_padding): (f32, f32),
     colors: Option<DropdownColors>,
 ) -> Response {
     ui.spacing_mut().item_spacing.y = 0.;
-    let mut layout = Layout::measure(
-        ui,
-        row.item,
-        ui.available_width(),
-        Mode::Header,
-        true,
-        false,
-    );
     let ppp = ui.pixels_per_point();
     // MorphHeaderRow interpolates in integer pixels and truncates each frame.
     let morph = |from: f32, to: f32| {

@@ -3,6 +3,7 @@
 // Adapted from miuix-ui basic/Snackbar.kt, licensed under Apache-2.0.
 
 use std::{
+    collections::VecDeque,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -68,10 +69,38 @@ struct Exit {
 
 // Critically damped spring from 1 to 0. Compose uses medium-low stiffness
 // for the vertical transitions and medium stiffness for an older entry's fade.
+const HEIGHT_STIFFNESS: f32 = 400.;
+// (1 + t) * exp(-t) drops below 1% at t = 6.63835…
+const SPRING_END: f32 = 6.64;
+
 fn remaining(seconds: f64, stiffness: f32) -> f32 {
     let t = stiffness.sqrt() * seconds.max(0.) as f32;
+    if t >= SPRING_END {
+        return 0.;
+    }
     let value = (1. + t) * (-t).exp();
     if value < 0.01 { 0. } else { value }
+}
+
+struct Frame {
+    now: f64,
+    animate: bool,
+    predicted_dt: f32,
+}
+
+impl Frame {
+    fn finished(&self, bar: &Snackbar) -> bool {
+        bar.exit.is_some() && bar.height(self.now, self.animate) == 0.
+    }
+
+    fn wake_at(&self, ctx: &Context, deadline: f64) {
+        if let Ok(delay) = Duration::try_from_secs_f64(deadline - self.now) {
+            // egui subtracts the predicted frame duration. Keep idle timers
+            // asleep until the deadline, including the final fraction of a frame.
+            let prediction = Duration::try_from_secs_f32(self.predicted_dt).unwrap_or_default();
+            ctx.request_repaint_after(delay.saturating_add(prediction));
+        }
+    }
 }
 
 impl Snackbar {
@@ -94,8 +123,7 @@ impl Snackbar {
     }
 
     pub fn action(mut self, label: impl Into<String>) -> Self {
-        let label = label.into();
-        self.action = (!label.is_empty()).then_some(label);
+        self.action = Some(label.into());
         self
     }
 
@@ -139,7 +167,7 @@ impl Snackbar {
             vec2(screen.width().min(584.), screen.height()),
         );
         let mut result = SnackbarResponse::default();
-        draw(
+        let frame = draw(
             ctx,
             None,
             screen,
@@ -150,7 +178,7 @@ impl Snackbar {
                 result = response;
             },
         );
-        result.finished = self.finished(ctx);
+        result.finished = frame.finished(self);
         result
     }
 
@@ -163,14 +191,9 @@ impl Snackbar {
             return if self.exit.is_some() { 0. } else { 1. };
         }
         match self.exit {
-            Some(exit) => exit.height * remaining(now - exit.start, 400.),
-            None => 1. - remaining(now - self.entered.unwrap_or(now), 400.),
+            Some(exit) => exit.height * remaining(now - exit.start, HEIGHT_STIFFNESS),
+            None => 1. - remaining(now - self.entered.unwrap_or(now), HEIGHT_STIFFNESS),
         }
-    }
-
-    fn finished(&self, ctx: &Context) -> bool {
-        self.exit.is_some()
-            && self.height(ctx.input(|i| i.time), ctx.style().animation_time > 0.) == 0.
     }
 
     fn horizontal_offset(&self, width: f32) -> f32 {
@@ -180,7 +203,11 @@ impl Snackbar {
     fn finish(&mut self, now: f64, animate: bool, width: f32, swiped: bool) {
         self.exit = Some(Exit {
             start: now,
-            height: self.height(now, animate),
+            height: if self.start.is_some() {
+                self.height(now, animate)
+            } else {
+                0.
+            },
             // Snackbar.kt remembers the settled offset at the start of exit.
             // Changing the anchor width must not move an exiting row.
             offset_x: self.swipe.offset * width,
@@ -281,14 +308,14 @@ impl SnackbarHostState {
         self.resolve(id, SnackbarResult::Dismissed)
     }
 
+    /// Resolve a live message programmatically, even if the default row
+    /// has no visible action button. Like dismiss, this succeeds only once.
     pub fn perform_action(&mut self, id: Id) -> bool {
         self.resolve(id, SnackbarResult::ActionPerformed)
     }
 
     fn resolve(&mut self, id: Id, result: SnackbarResult) -> bool {
-        if let Some(bar) = self.entries.iter_mut().find(|b| b.id == id && b.active())
-            && (result == SnackbarResult::Dismissed || bar.action.is_some())
-        {
+        if let Some(bar) = self.entries.iter_mut().find(|b| b.id == id && b.active()) {
             bar.pending = Some(result);
             return true;
         }
@@ -320,7 +347,10 @@ impl SnackbarHostState {
         bounds: Rect,
     ) -> Vec<SnackbarEvent> {
         let mut events = Vec::new();
-        draw(
+        if self.entries.is_empty() {
+            return events;
+        }
+        let frame = draw(
             ctx,
             parent,
             bounds,
@@ -331,9 +361,25 @@ impl SnackbarHostState {
                 events.push(event);
             },
         );
-        self.entries.retain(|b| !b.finished(ctx));
+        self.entries.retain(|b| !frame.finished(b));
+        if self.entries.is_empty() {
+            self.scroll = 0.;
+        }
+        // Release burst capacity geometrically without reallocating the
+        // small buffer used by a host that usually shows one message.
+        if self.entries.capacity() > 4 && self.entries.len() <= self.entries.capacity() / 4 {
+            self.entries.shrink_to((self.entries.len() * 2).max(4));
+        }
         events
     }
+}
+
+struct Row {
+    index: usize,
+    layout: Layout,
+    fraction: f32,
+    offset: f32,
+    target: f32,
 }
 
 fn draw(
@@ -344,9 +390,14 @@ fn draw(
     entries: &mut [Snackbar],
     scroll: &mut f32,
     mut emit: impl FnMut(SnackbarEvent, SnackbarResponse),
-) {
-    let now = ctx.input(|i| i.time);
+) -> Frame {
+    let (now, predicted_dt) = ctx.input(|i| (i.time, i.predicted_dt));
     let animate = ctx.style().animation_time > 0.;
+    let frame = Frame {
+        now,
+        animate,
+        predicted_dt,
+    };
     // The clip changes during a page transition. It must not change line
     // wrapping, the anchors or the threshold for swiping a message away.
     let screen = ctx.screen_rect();
@@ -359,100 +410,162 @@ fn draw(
         .as_ref()
         .map_or(screen, |ui| ui.clip_rect())
         .intersect(bounds);
-    let newest = entries.len().saturating_sub(1);
+    let visible_host = clip.is_positive() && bounds.height() > 12.;
+    let mut newest = None;
     let mut next_timeout = f64::INFINITY;
-    for bar in entries.iter_mut() {
-        if bar.exit.is_some() {
+    for (index, bar) in entries.iter_mut().enumerate() {
+        if bar.exit.is_none() {
+            let deadline = bar
+                .start
+                .zip(bar.duration)
+                .map(|(t, d)| t + d.as_secs_f64());
+            let expired = deadline.filter(|&t| t <= now);
+            let swiped = bar.pending.is_none() && bar.swipe.advance(ctx, now, animate);
+            if swiped || expired.is_some() || bar.pending.is_some() {
+                // A late wake should not bring an expired message back for
+                // another full transition. Explicit completions win races.
+                let at = if bar.pending.is_some() || swiped {
+                    now
+                } else {
+                    expired.unwrap_or(now)
+                };
+                let result = bar.pending.take().unwrap_or(SnackbarResult::Dismissed);
+                bar.finish(at, animate, bounds.width().max(0.), swiped);
+                emit(
+                    SnackbarEvent { id: bar.id, result },
+                    SnackbarResponse::default(),
+                );
+            } else if let Some(end) = deadline {
+                next_timeout = next_timeout.min(end);
+            }
+        }
+        if frame.finished(bar) {
             continue;
         }
-        let deadline = bar
-            .start
-            .zip(bar.duration)
-            .map(|(t, d)| t + d.as_secs_f64());
-        let swiped = bar.swipe.advance(ctx, now, animate);
-        if swiped || deadline.is_some_and(|t| t <= now) || bar.pending.is_some() {
-            let result = bar.pending.take().unwrap_or(SnackbarResult::Dismissed);
-            bar.finish(now, animate, bounds.width().max(0.), swiped);
-            emit(
-                SnackbarEvent { id: bar.id, result },
-                SnackbarResponse::default(),
-            );
-            ctx.request_repaint();
-        } else if let Some(end) = deadline {
-            next_timeout = next_timeout.min(end);
+        newest = Some(index);
+        if let Some(exit) = bar.exit {
+            // A clipped page or scrolled-off exit needs one cleanup wake
+            // even when no visible animation is driving subsequent frames.
+            next_timeout =
+                next_timeout.min(exit.start + f64::from(SPRING_END / HEIGHT_STIFFNESS.sqrt()));
+        } else if visible_host {
+            bar.entered.get_or_insert(now);
         }
     }
-    if let Ok(delay) = Duration::try_from_secs_f64(next_timeout - now) {
-        ctx.request_repaint_after(delay);
-    }
-    if entries.iter().all(|b| b.finished(ctx)) {
-        *scroll = 0.;
-        return;
-    }
-    if !clip.is_positive() || bounds.height() <= 12. {
-        return;
+    if newest.is_none() || !visible_host {
+        frame.wake_at(ctx, next_timeout);
+        return frame;
     }
     let side = 12_f32.min(bounds.width() * 0.1);
     let width = bounds.width() - 2. * side;
     let bottom = bounds.bottom() - 12.;
     let mut paint = |ui: &mut Ui| {
         ui.shrink_clip_rect(clip);
+        let viewport = bottom - bounds.top();
+        let stack = Rect::from_min_size(
+            egui::pos2(bounds.left() + side, bounds.top()),
+            vec2(width, viewport),
+        );
+        let wheel = if ui.rect_contains_pointer(stack) {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else {
+            0.
+        };
+        let requested = (*scroll + wheel).max(0.);
+        let limit = viewport + requested;
         let mut total = 0.;
         let mut target = 0.;
-        let mut rows = Vec::with_capacity(entries.len());
-        for bar in entries.iter_mut().rev() {
-            let layout = Layout::measure(ui, bar, width);
-            bar.entered.get_or_insert(now);
-            let fraction = bar.height(now, animate);
-            if fraction > 0. && fraction < 1. || (fraction == 0. && bar.exit.is_none()) {
-                ctx.request_repaint();
+        let mut rows = VecDeque::<Row>::new();
+        let mut more = false;
+        let mut moving = false;
+        for (index, bar) in entries.iter().enumerate().rev() {
+            if frame.finished(bar) {
+                continue;
             }
+            // Like the reverse LazyColumn, stop measuring once the window
+            // is covered. New rows must fit at their settled height too.
+            if total >= limit {
+                more = true;
+                break;
+            }
+            if bar.start.is_none() && target >= limit {
+                // A burst may still be expanding in front of a previously
+                // visible row. Keep that row until it has slid out of view.
+                more = true;
+                continue;
+            }
+            let layout = Layout::measure(ui, bar, width);
+            let fraction = bar.height(now, animate);
+            moving |= fraction < 1. || bar.exit.is_some();
             total += (layout.height + 8.) * fraction;
-            // A new row starts at zero height. Use the space it is about
-            // to occupy for the first composition, otherwise an entire
-            // off-screen queue would start timing out at the same point.
             target += (layout.height + 8.) * if bar.active() { 1. } else { fraction };
-            rows.push((layout, fraction, total, target));
+            // As we scroll towards older entries, discard galleys already
+            // below the viewport even if we hit the end and clamp scroll.
+            let edge = bottom + requested.min((total - viewport).max(0.));
+            while rows
+                .front()
+                .is_some_and(|r| edge - r.target + 8. >= clip.bottom())
+            {
+                rows.pop_front();
+            }
+            rows.push_back(Row {
+                index,
+                layout,
+                fraction,
+                offset: total,
+                target,
+            });
         }
-        let visible = total.min((bottom - bounds.top()).max(0.));
+        if moving {
+            ctx.request_repaint();
+        }
+        let visible = total.min(viewport);
         ui.set_min_size(vec2(width, visible));
-        let max_scroll = total - visible;
-        let stack = Rect::from_min_size(
-            egui::pos2(bounds.left() + side, bottom - visible),
-            vec2(width, visible),
-        );
-        if max_scroll > 0. && ui.rect_contains_pointer(stack) {
-            *scroll += ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+        // A drag changes the requested window for the next pass. Only
+        // clamp its upper limit once the oldest entry has been measured.
+        let max_scroll = if more && total >= viewport {
+            f32::INFINITY
+        } else {
+            total - visible
+        };
+        if max_scroll > 0. && wheel != 0. {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.);
         }
-        *scroll = scroll.clamp(0., max_scroll);
+        *scroll = requested.min(total - visible);
         // Paint the newest last. An older exit can still overlap it
         // while its slot shrinks.
         let edge = bottom + *scroll;
-        for (index, (bar, (layout, fraction, offset, target))) in
-            entries.iter_mut().zip(rows.into_iter().rev()).enumerate()
+        for Row {
+            index,
+            layout,
+            fraction,
+            offset,
+            target,
+        } in rows.into_iter().rev()
         {
+            let bar = &mut entries[index];
             if bar.exit.is_some_and(|e| e.swiped) {
                 continue;
             }
             // The latest item can change during an exit. Only the item
             // currently nearest the bottom gets slideOutVertically.
-            let slide = bar.exit.is_none() || index == newest;
+            let slide = bar.exit.is_none() || Some(index) == newest;
             let y = edge - offset + 8. + if slide { 12. * (1. - fraction) } else { 0. };
-            let slot_y = if fraction == 0. {
-                edge - target + 8.
-            } else {
-                y
-            };
-            if bar.active()
-                && bar.start.is_none()
-                && slot_y < clip.bottom()
-                && slot_y + layout.height > clip.top()
-                && bounds.left() + side < clip.right()
-                && bounds.right() - side > clip.left()
-            {
+            if bar.active() && bar.start.is_none() {
+                // During expansion a stack can temporarily compress dozens
+                // of covered entries into one slot. They should neither
+                // announce themselves nor start expiring behind the front row.
+                let slot_y = edge - target + 8.;
+                if slot_y >= clip.bottom()
+                    || slot_y + layout.height <= clip.top()
+                    || stack.left() >= clip.right()
+                    || stack.right() <= clip.left()
+                {
+                    continue;
+                }
                 bar.start = Some(now);
                 if let Some(delay) = bar.duration {
-                    ctx.request_repaint_after(delay);
+                    next_timeout = next_timeout.min(now + delay.as_secs_f64());
                 }
             }
             if fraction <= 0. {
@@ -505,4 +618,6 @@ fn draw(
             .sense(Sense::hover())
             .show(ctx, paint);
     }
+    frame.wake_at(ctx, next_timeout);
+    frame
 }

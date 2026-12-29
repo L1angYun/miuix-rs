@@ -519,7 +519,9 @@ impl Settings {
         if uses_platform_metrics(ui) {
             position += PREVIEW_TEXT.galley_offset(ui, &preview.label);
         }
-        painter.galley(position, preview.label.clone(), color);
+        // ThemeModePreview fills the card width. Keep its physical center,
+        // including the half pixel of an odd-width card, when selection changes.
+        miuix::typography::paint_galley(painter, position, preview.label.clone(), color);
     }
 
     pub(crate) fn set_about_inset(&mut self, inset: f32) {

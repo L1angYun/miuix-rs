@@ -93,6 +93,88 @@ fn stationary_up_keeps_the_same_fling_with_hover_or_touch_departure() {
 }
 
 #[test]
+fn unrelated_redraws_are_not_stationary_finger_samples() {
+    let trace = |redraw| {
+        let ctx = Context::default();
+        frame_at(&ctx, vec![], Some(0.));
+        frame_at(
+            &ctx,
+            vec![Event::PointerMoved(at(300.)), button(300., true)],
+            Some(0.01),
+        );
+        frame_at(&ctx, vec![Event::PointerMoved(at(270.))], Some(0.025));
+        if redraw {
+            frame_at(&ctx, vec![], Some(0.035));
+        }
+        let released = frame_at(
+            &ctx,
+            vec![Event::PointerMoved(at(230.)), button(230., false)],
+            Some(0.045),
+        );
+        let next = frame_at(&ctx, vec![], Some(0.055));
+        (released.velocity, next.offset)
+    };
+    let clean = trace(false);
+    assert!((clean.0 + 2000.).abs() < 0.01);
+    assert_eq!(trace(true), clean);
+}
+
+#[test]
+fn an_unrelated_scroll_or_press_cannot_cancel_the_lists_fling() {
+    let trace = |events| {
+        let ctx = Context::default();
+        press(&ctx, 300.);
+        let released = frame(
+            &ctx,
+            vec![Event::PointerMoved(at(280.)), button(280., false)],
+        );
+        assert!(released.velocity < 0.);
+        let next = frame(&ctx, events);
+        (next.velocity, next.offset)
+    };
+    let uninterrupted = trace(vec![]);
+    assert!(uninterrupted.0 < 0.);
+    assert_eq!(
+        trace(vec![Event::PointerMoved(at(620.)), button(620., true)]),
+        uninterrupted
+    );
+    assert_eq!(
+        trace(vec![
+            Event::PointerMoved(at(620.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., 4.),
+                modifiers: Default::default(),
+            }
+        ]),
+        uninterrupted
+    );
+    assert_eq!(
+        trace(vec![Event::PointerMoved(at(200.)), button(200., true)]).0,
+        0.
+    );
+}
+
+#[test]
+fn an_armed_refresh_cannot_fire_after_the_list_misses_release() {
+    let ctx = Context::default();
+    press(&ctx, 200.);
+    let held = frame(&ctx, vec![Event::PointerMoved(at(290.))]);
+    assert_eq!(held.phase, RefreshState::ThresholdReached);
+    let _ = ctx.run(
+        RawInput {
+            events: vec![button(290., false)],
+            ..Default::default()
+        },
+        |_| {},
+    );
+    let returned = frame(&ctx, vec![]);
+    assert_eq!(returned.phase, RefreshState::Idle);
+    assert_eq!(returned.drag_offset, 0.);
+    assert!(returned.gesture.is_none());
+}
+
+#[test]
 fn a_two_sample_touch_fling_includes_the_last_move_before_pointer_gone() {
     let ctx = Context::default();
     press(&ctx, 300.);

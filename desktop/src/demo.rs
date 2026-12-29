@@ -101,6 +101,7 @@ impl Demo {
         let mut routes = std::mem::take(&mut self.routes);
         routes.start_inset = layout.start;
         routes.title_obstruction = layout.obstruction;
+        routes.search_insets = [layout.safe_top, layout.search_top()];
         routes.show_top_app_bar = s.top;
         routes.glass_top = s.glass_top;
         routes.blur = s.blur;

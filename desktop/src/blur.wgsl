@@ -288,6 +288,20 @@ fn demo_blend(c: vec3f) -> vec3f {
     }
 }
 
+// Same triangular scalar for all three channels, in premultiplied space.
+fn hash_dither(color: vec4f, xy: vec2f, coeff: f32) -> vec4f {
+    if coeff <= 0.0 || color.a <= 0.001 { return color; }
+    var p = fract(xy.xyx * vec3f(0.1031, 0.1030, 0.0973));
+    p = p + dot(p, p.yxz + 33.33);
+    let h = fract((p.xx + p.yz) * p.zy);
+    let grain = (h.x + h.y - 1.0) * coeff * color.a;
+    return vec4f(clamp(color.rgb + grain, vec3f(0.0), vec3f(color.a)), color.a);
+}
+
+fn rgba8(color: vec4f) -> vec4f {
+    return floor(saturate(color) * 255.0 + 0.5) / 255.0;
+}
+
 fn finish(color: vec4f, xy: vec2f, mask: f32, strength: f32) -> vec4f {
     var result = color;
     if params.demo.w == 0.0 { result = adjust(result); }
@@ -295,13 +309,7 @@ fn finish(color: vec4f, xy: vec2f, mask: f32, strength: f32) -> vec4f {
         let rgb = mix(result.rgb, demo_blend(result.rgb), strength);
         result = vec4f(rgb, result.a);
     }
-    if params.controls.w > 0.0 {
-        // Deterministic three-channel dither in output pixel coordinates.
-        var p = fract(xy.xyx * vec3f(0.1031, 0.1030, 0.0973));
-        p = p + dot(p, p.yxz + 33.33);
-        let n = (fract((p.xxy + p.yzz) * p.zyx) - 0.5) * params.controls.w * result.a;
-        result = vec4f(clamp(result.rgb + n.xxy + n.yzz, vec3f(0), vec3f(result.a)), result.a);
-    }
+    result = hash_dither(result, xy, params.controls.w);
     if params.demo.z != 0.0 {
         result *= mask;
     }
@@ -315,6 +323,25 @@ fn reduce_scene(v: Vertex) -> vec4f {
         // The first recording uses hardware bilinear filtering. Restrict it
         // to actual pixel centers so an odd edge cannot gather a neighbor.
         let at = params.ramp.xy + v.position.xy * kernel.xy;
+        if kernel.z > 0.0 {
+            // Mean of a 2x2 footprint. At a fractional origin the two
+            // samples per axis integrate both partial edge pixels.
+            let d = vec2f(0.5) / vec2f(textureDimensions(source, 0));
+            let e = vec2f(d.x, -d.y);
+            let a = params.bounds.xy;
+            let b = params.bounds.zw;
+            if kernel.z < 3.0 {
+                let axis = select(vec2f(0.0, d.y), vec2f(d.x, 0.0), kernel.z == 1.0);
+                let lo = textureSampleLevel(source, bilinear, clamp(at - axis, a, b), 0.0);
+                let hi = textureSampleLevel(source, bilinear, clamp(at + axis, a, b), 0.0);
+                return adjust(0.5 * (lo + hi));
+            }
+            let c = textureSampleLevel(source, bilinear, clamp(at - d, a, b), 0.0)
+                  + textureSampleLevel(source, bilinear, clamp(at - e, a, b), 0.0)
+                  + textureSampleLevel(source, bilinear, clamp(at + e, a, b), 0.0)
+                  + textureSampleLevel(source, bilinear, clamp(at + d, a, b), 0.0);
+            return adjust(0.25 * c);
+        }
         return adjust(textureSampleLevel(source, bilinear, clamp(at, params.bounds.xy, params.bounds.zw), 0.0));
     }
     // Shaders.kt DOWNSAMPLE_4X_SHADER uses ±1, DOWNSAMPLE_2X_SHADER
@@ -373,19 +400,22 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
                 color = vec4f(color.rgb / color.a, 1.0);
             }
             if params.demo.w == 7.0 {
-                // Skiko resolves the normalized vertical pass into RGBA8
-                // before applying the SrcOver filter. The tinted layer is
-                // stored in RGBA8 again before upscaling and dithering.
-                color = floor(clamp(color, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5) / 255.0;
+                // A single SrcOver tint is part of the vertical shader.
                 let opacity = params.tint.a;
-                let src = vec4f(params.tint.rgb * opacity, opacity);
-                color = floor((src + (1.0 - opacity) * color) * 255.0 + 0.5) / 255.0;
+                color = vec4f(params.tint.rgb * opacity, opacity) + (1.0 - opacity) * color;
             } else if params.demo.w >= 5.0 && color.a > 0.0 {
-                let rgb = material(color.rgb / color.a, params.demo.w == 5.0);
-                color = floor(vec4f(rgb * color.a, color.a) * 255.0 + 0.5) / 255.0;
+                // The glass blend consumes a recorded pass. Its material
+                // operations stay in one shader until the final output.
+                color = rgba8(color);
+                if color.a > 0.0 {
+                    let rgb = material(color.rgb / color.a, params.demo.w == 5.0);
+                    color = vec4f(rgb * color.a, color.a);
+                }
             } else if params.demo.x != 0.0 {
-                color = vec4f(demo_blend(color.rgb), color.a);
+                color = rgba8(color);
+                color = rgba8(vec4f(demo_blend(color.rgb), color.a));
             }
+            color = hash_dither(color, v.position.xy, params.controls.w);
         }
         return color;
     }
@@ -405,10 +435,10 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
         // Transparent padding belongs to the blur, not the upsample.
         if stage == 6.0 { at = clamp(at, params.bounds.xy, params.bounds.zw); }
         color = textureSampleLevel(source, bilinear, at, 0.0);
-        if stage == 6.0 && params.controls.w > 0.0 {
+        if params.controls.w > 0.0 {
             // The noise layer gets the upscaled consumer via an RGBA8
             // graphics layer, so dither must see a quantized sample.
-            color = floor(color * 255.0 + 0.5) / 255.0;
+            color = rgba8(color);
         }
     } else {
         let at = clamp(uv, params.bounds.xy, params.bounds.zw);
@@ -463,7 +493,7 @@ fn progressive_level(v: Vertex) -> @location(0) vec4f {
         let uv = (xy - params.ramp.xy) / (params.ramp.z * size);
         var base = textureSampleLevel(source, bilinear, uv, 0.0);
         if params.controls.w > 0.0 {
-            base = finish(base, v.position.xy, 1.0, 1.0);
+            base = hash_dither(rgba8(base), v.position.xy, params.controls.w);
         }
         let bridge = over_band(base, coverage, xy, params.bounds.xy, params.tint.x);
         return over_band(bridge, sharp_layer, xy, params.bounds.zw, params.tint.y);
@@ -581,6 +611,8 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
     // A surface close to a half step can otherwise round differently at
     // the render target boundary on different adapters.
     let light = kernel.w == 0.0 || kernel.w == 5.0;
+    sum = rgba8(sum);
+    if sum.a <= 0.0 { return sum; }
     let result = vec4f(material(sum.rgb / sum.a, light) * sum.a, sum.a);
     return floor(result * 255.0 + 0.5) / 255.0;
 }

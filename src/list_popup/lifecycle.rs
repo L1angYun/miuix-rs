@@ -3,7 +3,7 @@
 //! egui's temporary data survives the widget. A page change can remove the
 //! entire menu without ever calling its closing or animation-finished path.
 
-use egui::{Context, Id, ViewportId};
+use egui::{Context, Id, LayerId, ViewportId, emath::TSTransform};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -23,6 +23,7 @@ struct Entry {
     key: Id,
     pass: u64,
     scrolls: [Option<Id>; 2],
+    input: Option<LayerId>,
     release: fn(&Context, &Entry),
 }
 
@@ -34,6 +35,10 @@ struct Registry {
 }
 
 fn release<T: Default + 'static>(ctx: &Context, entry: &Entry) {
+    // egui retains layer transforms after the owning widget disappears.
+    if let Some(layer) = entry.input {
+        ctx.set_transform_layer(layer, TSTransform::IDENTITY);
+    }
     // A normal exit has already removed its own state and scrolls. Drop
     // recordings (including user paint callbacks) outside the memory lock.
     let _retired = ctx.data_mut(|data| {
@@ -51,16 +56,32 @@ pub(crate) fn store_popup_state<T: Clone + Default + Send + Sync + 'static>(
     state: T,
     scrolls: [Option<Id>; 2],
 ) {
+    store_popup_with_input(ctx, key, Some(state), scrolls, None);
+}
+
+pub(crate) fn store_popup_with_input<T: Clone + Default + Send + Sync + 'static>(
+    ctx: &Context,
+    key: Id,
+    state: Option<T>,
+    scrolls: [Option<Id>; 2],
+    input: Option<LayerId>,
+) {
     let viewport = ctx.viewport_id();
     let entry = Entry {
         viewport,
         key,
         pass: ctx.cumulative_pass_nr_for(viewport),
         scrolls,
+        input,
         release: release::<T>,
     };
     let (install, watch_viewports) = ctx.data_mut(|data| {
-        data.insert_temp(key, state);
+        // Even an immediate close may have moved its already-registered
+        // targets offscreen for one pass. Watch that layer without retaining
+        // a dummy state or keeping the popup's recordings alive.
+        if let Some(state) = state {
+            data.insert_temp(key, state);
+        }
         let registry = data.get_temp_mut_or_default::<Registry>(Id::NULL);
         if let Some(previous) = registry.entries.iter_mut().find(|e| e.key == key) {
             *previous = entry;

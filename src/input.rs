@@ -13,7 +13,8 @@ use egui::{
 use crate::theme::{Colors, Palette};
 
 mod field;
-pub use field::{TextField, TextFieldColors};
+pub(crate) use field::Offsets;
+pub use field::{TextField, TextFieldColors, TextFieldLayout, TextFieldOutput};
 mod search;
 pub use search::{SearchBar, SearchBarResponse};
 pub(crate) mod transform;
@@ -311,7 +312,11 @@ mod tests {
 
                 assert_eq!(field.rect.width(), 180.0);
                 let font = crate::typography::TextStyle::new(17.).font_id(ui);
-                assert_eq!(field.rect.height(), 32. + ui.fonts(|f| f.row_height(&font)));
+                // Measure a real password glyph. epaint rounds the unscaled
+                // font metrics to whole pixels when it lays out each row.
+                let mask = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR.to_string();
+                let row = ui.painter().layout_no_wrap(mask, font, Color32::WHITE);
+                assert_eq!(field.rect.height(), 32. + row.size().y);
                 assert_eq!(search.rect.width(), 210.0);
                 assert_eq!(search.rect.height(), 45.0);
                 assert!(!search.enabled());

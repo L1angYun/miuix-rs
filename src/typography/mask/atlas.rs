@@ -4,7 +4,7 @@
 //! Each page has one pixel of transparent padding around every allocation.
 //! Pages used in this pass cannot be recycled while commands reference them.
 
-use super::{desktop, plain_run};
+use super::{GRACE_PASSES, desktop, plain_run};
 use crate::typography::{advances, face_metrics, platform_enabled};
 use ab_glyph::{Font, FontRef, GlyphId, point};
 use egui::{
@@ -14,7 +14,6 @@ use egui::{
     pos2, vec2,
 };
 use std::{
-    cell::OnceCell,
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
@@ -238,8 +237,6 @@ struct Pool {
     idle: u8,
 }
 
-const GRACE_PASSES: u8 = 120;
-
 impl egui::cache::CacheTrait for Pool {
     fn update(&mut self) {
         // Age out CPU meshes even when drawing stops. Texture pages retain
@@ -330,7 +327,8 @@ impl Page {
 struct Request<'a> {
     manager: Arc<egui::epaint::mutex::RwLock<egui::epaint::TextureManager>>,
     face: &'a Arc<FontData>,
-    font: OnceCell<Option<FontRef<'a>>>,
+    font: Option<FontRef<'a>>,
+    rasterizer: Option<desktop::Rasterizer<'a>>,
     em: f32,
     ink: u8,
 }
@@ -340,19 +338,20 @@ impl<'a> Request<'a> {
         Self {
             manager: ctx.tex_manager(),
             face,
-            font: OnceCell::new(),
+            font: None,
+            rasterizer: None,
             em,
             ink,
         }
     }
 
-    fn outline(&self, key: Key) -> Option<ab_glyph::OutlinedGlyph> {
+    fn outline(&mut self, key: Key) -> Option<ab_glyph::OutlinedGlyph> {
         // Reuse the parsed face across misses without parsing on cache hits.
-        let face: &'a FontData = self.face;
-        let font = self
-            .font
-            .get_or_init(|| FontRef::try_from_slice_and_index(&face.font, face.index).ok())
-            .as_ref()?;
+        if self.font.is_none() {
+            let face: &'a FontData = self.face;
+            self.font = FontRef::try_from_slice_and_index(&face.font, face.index).ok();
+        }
+        let font = self.font.as_ref()?;
         let size = font.height_unscaled() * self.em / font.units_per_em()?;
         let x = f32::from(key.phase) * 0.25;
         font.outline_glyph(GlyphId(key.id).with_scale_and_position(size, point(x, 0.)))
@@ -433,7 +432,7 @@ impl Atlas {
         }
     }
 
-    fn tile(&mut self, r: &Request<'_>, id: u16, phase: u8, at: Placement) -> Option<Lookup> {
+    fn tile(&mut self, r: &mut Request<'_>, id: u16, phase: u8, at: Placement) -> Option<Lookup> {
         let key = Key {
             face: Arc::as_ptr(r.face) as usize,
             em: r.em.to_bits(),
@@ -464,7 +463,13 @@ impl Atlas {
         if !at.clip.intersects(rect) {
             return Some(Lookup::Outside);
         }
-        let (bitmap, offset) = desktop::rasterize(r.face, &[outline], bounds, r.em, key.ink)?;
+        if r.rasterizer.is_none() {
+            r.rasterizer = desktop::Rasterizer::new(r.face, r.em);
+        }
+        let (bitmap, offset) = r
+            .rasterizer
+            .as_mut()?
+            .rasterize(&[outline], bounds, key.ink)?;
         let (index, pos) = self.place(r, bitmap.size)?;
         let page = &mut self.pages[index];
         let size = vec2(bitmap.width() as f32, bitmap.height() as f32);
@@ -616,7 +621,7 @@ pub(in crate::typography) fn paint(
         advances::cached(ctx, &face, &text)?
     };
     let mut glyphs = shaped.positions.iter();
-    let r = Request::new(ctx, &face, em, desktop::ink(color));
+    let mut r = Request::new(ctx, &face, em, desktop::ink(color));
     let mut meshes: Vec<Mesh> = Vec::new();
     let mut partial_clip = None;
     let mut cache = atlas.lock().ok()?;
@@ -644,7 +649,8 @@ pub(in crate::typography) fn paint(
                     density,
                     clip,
                 };
-                let Lookup::Ready { texture, uv, rect } = cache.tile(&r, pos.id, phase, at)? else {
+                let Lookup::Ready { texture, uv, rect } = cache.tile(&mut r, pos.id, phase, at)?
+                else {
                     partial_clip = Some(clip);
                     continue;
                 };

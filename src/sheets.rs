@@ -19,7 +19,7 @@ use std::hash::Hash;
 mod header;
 mod motion;
 use header::HeaderMotion;
-pub(crate) use header::material_progress;
+pub(crate) use header::{header_material, material_info};
 use motion::{Exit, Spring};
 
 /// The standard sheet travels the viewport height. The launcher variant
@@ -58,6 +58,7 @@ pub(crate) struct SheetPaint {
 
 pub(crate) trait SheetDecoration {
     fn panel(&self, ui: &mut Ui, surface: SheetPaint);
+    fn header_backdrop(&self) -> Option<egui::TextureId>;
     fn overlay_header(&self) -> bool;
     fn header_scrolled(&self, ui: &Ui, scroll_y: f32) -> bool;
     fn header(
@@ -338,9 +339,11 @@ impl<'a> BottomSheet<'a> {
             0.
         };
         let window_h = (screen.height() - keyboard).max(1.);
+        let viewport = screen.height().max(1.);
+        let max_h = window_h.min(screen.height() - self.insets.x).max(1.);
         let animate = ctx.style().animation_time > 0.;
         let mut state = previous.unwrap_or_else(|| {
-            let mut state = State::new(window_h);
+            let mut state = State::new(viewport);
             state.previous_focus = ctx.memory(|m| m.focused());
             state
         });
@@ -349,6 +352,20 @@ impl<'a> BottomSheet<'a> {
         } else if !*open && state.phase != Phase::Closing {
             state.close(self.dismissible);
         }
+        // A keyboard or a resized host changes the constraint independently
+        // of the rows. Their full height predicts the new viewport even when
+        // the previous frame had to scroll. No second layout on every IME step.
+        let predicted = state.content_height.min(max_h);
+        let travel = if self.motion == SheetMotion::Glass {
+            if self.insets.y == 0. && state.y >= 0. {
+                predicted
+            } else {
+                state.natural_height.unwrap_or(viewport)
+            }
+        } else {
+            viewport
+        };
+        state.resize_entry(travel);
         let handle_id = self.id.with("handle");
         let body_id = self.id.with("body");
         let frame = ctx.cumulative_frame_nr();
@@ -379,7 +396,7 @@ impl<'a> BottomSheet<'a> {
             let dt = ctx.input(|i| i.stable_dt);
             // Travel to the full viewport, even when IME padding temporarily
             // makes the visible body shorter than its natural height.
-            state.advance(dt, screen.height().max(1.), self.motion, animate);
+            state.advance(dt, viewport, self.motion, animate);
         }
         if state.phase.closing() && (!animate || state.y >= state.exit_limit(screen.height())) {
             if state.phase == Phase::Fling {
@@ -397,14 +414,16 @@ impl<'a> BottomSheet<'a> {
             crate::menus::request_window(ctx);
         }
         let width = (screen.width().min(self.max_width) - 2. * self.outside.x).max(1.);
-        let max_h = window_h.min(screen.height() - self.insets.x).max(1.);
-        let offset = state.y.max(state.measured.min(max_h) - window_h);
-        // Area's center anchor uses last pass's measured width. Calculate
-        // the left edge from this pass so resizing never shifts the sheet.
+        let offset = state.y.max(predicted - window_h);
+        // A bottom anchor uses the previous Area height, which leaves a gap
+        // above the keyboard when it opens and clips the sheet when it closes.
         let area = Modal::default_area(self.id)
             .anchor(
-                Align2::LEFT_BOTTOM,
-                vec2((screen.width() - width) * 0.5, offset - keyboard),
+                Align2::LEFT_TOP,
+                vec2(
+                    (screen.width() - width) * 0.5,
+                    window_h - predicted + offset,
+                ),
             )
             .constrain(false)
             .fade_in(false)
@@ -420,6 +439,7 @@ impl<'a> BottomSheet<'a> {
         } else {
             Color32::TRANSPARENT
         };
+        let mut header_resized = false;
         let modal = Modal::new(self.id)
             .area(area)
             .backdrop_color(dim)
@@ -448,8 +468,30 @@ impl<'a> BottomSheet<'a> {
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
                 let mut column = ui.new_child(UiBuilder::new().max_rect(bounds));
                 column.set_width(bounds.width());
+                let has_slots = self.start.is_some() || self.end.is_some() || self.below.is_some();
+                let header_builder = |alpha| {
+                    let builder = UiBuilder::new().id_salt("header").max_rect(bounds);
+                    if let Some(sheet) = decoration.filter(|_| has_slots) {
+                        builder.ui_stack_info(material_info(alpha, sheet.header_backdrop()))
+                    } else {
+                        builder
+                    }
+                };
                 if overlay.is_none() {
-                    self.header(&mut column, handle_id, p, &mut state.header, false);
+                    if decoration.is_some() && has_slots {
+                        // Scope the resting material to all three header slots.
+                        // The body must remain a sibling with its normal ink.
+                        let mut header = ui.new_child(header_builder(0.));
+                        self.header(&mut header, handle_id, p, &mut state.header, true);
+                        column.add_space(header.min_rect().height());
+                    } else {
+                        self.header(&mut column, handle_id, p, &mut state.header, false);
+                    }
+                    if decoration.is_some() {
+                        state.header.reset_overlay();
+                        // Toggling progressive blur can reuse this measurement.
+                        state.header_h = column.min_rect().height().min(max_h);
+                    }
                 }
                 let available = column.available_rect_before_wrap();
                 let height = (available.height() - bottom).max(1.);
@@ -498,35 +540,36 @@ impl<'a> BottomSheet<'a> {
                 });
                 state.scroll_y = scroll.state.offset.y;
                 state.scroll_area = Some(scroll.id);
-                let mut h = (column.min_rect().height() + bottom).min(max_h);
+                let overflow = (scroll.content_size.y - scroll.inner_rect.height()).max(0.);
+                let mut full_height = column.min_rect().height() + bottom + overflow;
                 if let Some(overlay) = overlay {
                     // Paint over the body and shield it from clicks through the header.
                     // Keep callbacks and meshes with different textures out of
                     // the same Shape::Vec for egui's parallel tessellator.
                     let scrolled = overlay.header_scrolled(ui, state.scroll_y);
-                    let (mask, info) = state.header.overlay(ui, scrolled);
+                    let (mask, alpha) = state.header.overlay(ui, scrolled);
                     let slots = (mask > 0.001 && ui.is_visible())
                         .then(|| std::array::from_fn(|_| ui.painter().add(Shape::Noop)));
-                    let mut header = ui.new_child(
-                        UiBuilder::new()
-                            .id_salt("header")
-                            .ui_stack_info(info)
-                            .max_rect(bounds)
-                            .sense(Sense::click_and_drag()),
-                    );
+                    let mut header =
+                        ui.new_child(header_builder(alpha).sense(Sense::click_and_drag()));
                     self.header(&mut header, handle_id, p, &mut state.header, true);
                     let measured = header.min_rect().height().min(max_h);
                     if (measured - state.header_h).abs() > 0.1 {
+                        // The body just used the old inset. Include the actual
+                        // header now so the corrected pass already fits.
+                        full_height += measured - state.header_h;
                         state.header_h = measured;
-                        ctx.request_discard("sheet header resized");
+                        header_resized = true;
                     }
-                    h = h.max(measured);
-                    ui.set_height(h);
+                    full_height = full_height.max(measured);
+                    ui.set_height(full_height.min(max_h));
                     let band = Rect::from_min_size(ui.min_rect().min, vec2(width, measured));
                     if let Some(slots) = slots {
                         overlay.header(ui, band, self.radius, mask, slots);
                     }
                 }
+                state.content_height = full_height.max(1.);
+                let h = state.content_height.min(max_h);
                 ui.set_height(h);
                 let Some(shape) = shape else {
                     return scroll.inner;
@@ -561,19 +604,19 @@ impl<'a> BottomSheet<'a> {
                 scroll.inner
             });
         let rect = modal.response.rect;
-        if (rect.height() - state.measured).abs() > 0.5 {
-            if state.phase == Phase::Opening && self.motion == SheetMotion::Glass {
-                let ratio = rect.height() / state.measured;
-                state.y *= ratio;
-                state.velocity *= ratio;
-            }
-            ctx.request_repaint();
-        }
         state.measured = rect.height().max(1.);
         // Changing the IME inset or stretching past the top does not redefine
         // the distance used for predictive back, dimming and drag dismissal.
-        if keyboard == 0. && state.y >= 0. {
+        if self.insets.y == 0. && state.y >= 0. {
             state.natural_height = Some(state.measured);
+        }
+        let tolerance = 0.5 / ctx.pixels_per_point();
+        let mut resized = (state.measured - predicted).abs() > tolerance;
+        if state.phase == Phase::Back {
+            let y = self.back * state.height() * if self.dismissible { 1. } else { 0.1 };
+            resized |= (y - state.y).abs() > tolerance;
+            state.y = y;
+            state.back_from = y;
         }
         // Own Back while locked or exiting as well. An inner popup gets
         // first refusal, including the click that closes it.
@@ -605,6 +648,16 @@ impl<'a> BottomSheet<'a> {
             }
             ctx.request_repaint();
         } else {
+            // Text reflow and changing content require the new anchor and hit
+            // map before presentation. Preserve dismissal events on this pass.
+            if resized || header_resized {
+                if !result.dismiss_requested && !ctx.will_discard() {
+                    ctx.request_discard("Align sheet to measured body and header");
+                }
+                if !ctx.will_discard() {
+                    ctx.request_repaint();
+                }
+            }
             if state.moving() {
                 ctx.request_repaint();
             }
@@ -627,10 +680,10 @@ impl<'a> BottomSheet<'a> {
         });
     }
 
-    fn header(&mut self, ui: &mut Ui, id: Id, p: Colors, motion: &mut HeaderMotion, overlay: bool) {
+    fn header(&mut self, ui: &mut Ui, id: Id, p: Colors, motion: &mut HeaderMotion, glass: bool) {
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.;
-        self.title_and_handle(ui, id, p, motion, overlay);
+        self.title_and_handle(ui, id, p, motion, glass);
         ui.spacing_mut().item_spacing.y = spacing;
         if let Some(content) = self.below.take() {
             content(ui);
@@ -643,7 +696,7 @@ impl<'a> BottomSheet<'a> {
         id: Id,
         p: Colors,
         motion: &mut HeaderMotion,
-        overlay: bool,
+        glass: bool,
     ) {
         let (_, strip) = ui.allocate_space(vec2(ui.available_width(), 24.));
         let handle = ui
@@ -671,7 +724,11 @@ impl<'a> BottomSheet<'a> {
         }
         ui.add_space(6.);
         let height = if self.start.is_some() || self.end.is_some() {
-            if overlay { 44. } else { 40. }
+            if glass {
+                crate::GlassBottomSheetDefaults::BUTTON_SIZE
+            } else {
+                40.
+            }
         } else {
             pixels(TextStyles::of(ui).title4.medium().line_height_for(ui))
         };
@@ -779,6 +836,8 @@ struct State {
     /// Last natural height, independent of IME and overscroll.
     natural_height: Option<f32>,
     measured: f32,
+    content_height: f32,
+    travel: f32,
     header: HeaderMotion,
     header_h: f32,
     back_from: f32,
@@ -802,6 +861,8 @@ impl State {
             velocity: 0.,
             natural_height: None,
             measured: height,
+            content_height: height,
+            travel: height,
             header: HeaderMotion::default(),
             header_h: 24.,
             back_from: 0.,
@@ -819,6 +880,17 @@ impl State {
     // A sheet opened over an existing keyboard has no unrestricted measurement yet.
     fn height(&self) -> f32 {
         self.natural_height.unwrap_or(self.measured)
+    }
+
+    // SheetMotion.slideOffset uses normalized progress. A host change
+    // rescales the current entry and its velocity, never a user's drag.
+    fn resize_entry(&mut self, travel: f32) {
+        if self.phase == Phase::Opening && self.travel != travel {
+            let ratio = travel / self.travel;
+            self.y *= ratio;
+            self.velocity *= ratio;
+        }
+        self.travel = travel;
     }
 
     fn scroll_drag(&self) -> Option<Id> {
@@ -1093,6 +1165,9 @@ mod exit_tests;
 
 #[cfg(test)]
 mod host_tests;
+
+#[cfg(test)]
+mod measurement_tests;
 
 #[cfg(test)]
 mod tests {

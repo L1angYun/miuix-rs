@@ -390,6 +390,31 @@ mod tests {
     }
 
     #[test]
+    fn same_frame_owner_refocus_clears_preedit_and_accepts_the_next_commit() {
+        for glass in [false, true] {
+            let mut editor = Editor::new("X", glass);
+            let mut focus = super::super::dialog::Focus::new();
+            assert!(focus.reconcile(true, false).is_none());
+            let marked = editor.frame([Edit::Begin, Edit::Preedit("ni".into())]);
+            rendered(&marked, "Xni", 1..3);
+            for gained in [false, true] {
+                let event = focus.observe(gained, false, false).unwrap();
+                editor.input.handle(&event, 1.75);
+            }
+            let restored = editor.frame([]);
+            let anchor = rendered(&restored, "X", 1..1);
+            assert_eq!(editor.value, "X");
+            assert_eq!(
+                candidate(&editor.ctx, &restored, false),
+                Some(((false, editor.id), anchor))
+            );
+            let result = editor.frame([Edit::Begin, Edit::Commit("好".into()), Edit::End]);
+            rendered(&result, "X好", 2..2);
+            assert_eq!(editor.value, "X好");
+        }
+    }
+
+    #[test]
     fn click_and_native_result_in_either_order_only_edit_the_composition_owner() {
         for old in [0, 1] {
             for result_first in [false, true] {

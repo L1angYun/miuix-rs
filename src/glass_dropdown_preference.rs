@@ -17,11 +17,13 @@ use crate::{
     DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface, Palette,
     Preference, Symbol,
     glass_popup::MenuOptions,
+    list_popup::viewport_key,
     typography::{TextStyles, platform_dp},
 };
 use egui::{
     Margin, Popup, Rect, Response, Sense, TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType,
 };
+use std::borrow::Cow;
 
 type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 type Row<'a> = Box<dyn FnOnce(&mut Ui, &mut dyn FnMut(&mut Ui)) -> Response + 'a>;
@@ -33,7 +35,7 @@ enum Choices<'a> {
     Groups(&'a [DropdownEntry<'a>]),
 }
 
-impl Choices<'_> {
+impl<'a> Choices<'a> {
     fn has_items(self) -> bool {
         match self {
             Self::Labels(labels) => !labels.is_empty(),
@@ -42,51 +44,61 @@ impl Choices<'_> {
         }
     }
 
-    fn value(self, index: Option<usize>) -> String {
+    fn value(self, index: Option<usize>) -> Cow<'a, str> {
         match self {
             Self::Labels(labels) => index
                 .and_then(|i| labels.get(i).copied())
                 .unwrap_or_default()
-                .to_owned(),
+                .into(),
             Self::Entry(entry) => {
                 let selected = match index {
                     Some(i) => entry.items.get(i),
                     None => entry.items.iter().find(|item| item.selected),
                 };
-                selected.map_or_else(String::new, |item| item.text.to_owned())
+                Cow::Borrowed(selected.map_or("", |item| item.text))
             }
-            Self::Groups(groups) => groups
-                .iter()
-                .flat_map(|g| g.items)
-                .filter(|item| item.selected && !item.text.trim().is_empty())
-                .map(|item| item.text)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            Self::Groups(groups) => {
+                let mut labels = groups
+                    .iter()
+                    .flat_map(|g| g.items)
+                    .filter(|item| item.selected && !item.text.trim().is_empty())
+                    .map(|item| item.text);
+                let mut value = Cow::Borrowed(labels.next().unwrap_or_default());
+                for label in labels {
+                    let text = value.to_mut();
+                    text.push('\n');
+                    text.push_str(label);
+                }
+                value
+            }
         }
     }
 
-    // Borrow grouped and independently selected rows directly. Only indexed
-    // menus need a temporary list, and only while their panel is live.
+    // Keep indexed rows borrowed as well. The popup probes a bounded prefix
+    // and traverses the full iterator only while accepting input.
     fn popup(self, index: Option<usize>, popup: GlassDropdownPopup<'_>) -> Option<(usize, usize)> {
-        let items: Vec<_> = match self {
-            Self::Groups(groups) => return popup.show(groups),
-            Self::Entry(entry) if index.is_none() => return popup.show(&[entry]),
-            Self::Entry(entry) => entry
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, item)| {
-                    item.enabled(entry.enabled && item.enabled)
-                        .selected(index == Some(i))
-                })
-                .collect(),
-            Self::Labels(labels) => labels
-                .iter()
-                .enumerate()
-                .map(|(i, label)| DropdownItem::new(label).selected(index == Some(i)))
-                .collect(),
-        };
-        popup.show(&[DropdownEntry::new(&items)])
+        match self {
+            Self::Groups(groups) => popup.show(groups),
+            Self::Entry(entry) if index.is_none() => popup.show(&[entry]),
+            Self::Entry(entry) => popup.show_items(
+                1,
+                entry.items.iter().enumerate().map(|(i, item)| {
+                    (
+                        0,
+                        i,
+                        item.enabled(entry.enabled && item.enabled)
+                            .selected(index == Some(i)),
+                    )
+                }),
+            ),
+            Self::Labels(labels) => popup.show_items(
+                1,
+                labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| (0, i, DropdownItem::new(label).selected(index == Some(i)))),
+            ),
+        }
     }
 }
 
@@ -263,9 +275,9 @@ impl<'a> GlassDropdownPreference<'a> {
         let value = if self.show_value {
             self.choices.value(selected)
         } else {
-            String::new()
+            Cow::Borrowed("")
         };
-        let mounted_id = ui.auto_id_with("glass.preference.mounted");
+        let mounted_id = viewport_key(ui.ctx(), ui.auto_id_with("glass.preference.mounted"));
         let mounted = ui.data(|d| d.get_temp::<bool>(mounted_id)).unwrap_or(false);
         let held = self.options.open == Some(true)
             || (mounted && (self.options.open.is_none() || ui.ctx().style().animation_time > 0.));
@@ -375,12 +387,7 @@ impl<'a> GlassDropdownPreference<'a> {
         if let Some(width) = self.width {
             popup = popup.width(width);
         }
-        let activated = if popup.options.open.unwrap_or(was_open || response.clicked()) {
-            self.choices.popup(selected, popup)
-        } else {
-            // Continue replaying the non-interactive exit animation.
-            popup.show(&[])
-        };
+        let activated = self.choices.popup(selected, popup);
         let expanded = enabled && Popup::is_id_open(ctx, id);
         if !was_open && expanded && response.clicked() {
             crate::perform_haptic_feedback(
@@ -436,8 +443,8 @@ impl<'a> GlassDropdownPreference<'a> {
             }
             ctx.request_repaint();
         }
+        let key = viewport_key(ctx, id.with("glass.preference.expanded"));
         let previous = ctx.data_mut(|data| {
-            let key = id.with("glass.preference.expanded");
             let previous = data.get_temp::<bool>(key).unwrap_or(false);
             if previous != expanded {
                 data.insert_temp(key, expanded);
@@ -473,7 +480,7 @@ struct ValueFade {
 
 fn value_alpha(ui: &Ui, id: egui::Id, preview: Option<f32>) -> f32 {
     let target = f32::from(preview.is_none());
-    let key = id.with("miuix.glass.value");
+    let key = viewport_key(ui.ctx(), id.with("miuix.glass.value"));
     let frame = ui.ctx().cumulative_frame_nr();
     let previous = ui.data_mut(|d| d.remove_temp::<ValueFade>(key));
     if previous.is_none() && preview.is_none() {
@@ -519,6 +526,19 @@ fn end_action(ui: &mut Ui, value: &str) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_value_keeps_the_original_label_borrowed() {
+        let items = [DropdownItem::new("Name").selected(true)];
+        let entries = [DropdownEntry::new(&items)];
+        for (choices, selected) in [
+            (Choices::Labels(&["Name"]), Some(0)),
+            (Choices::Entry(entries[0]), Some(0)),
+            (Choices::Groups(&entries), None),
+        ] {
+            assert!(matches!(choices.value(selected), Cow::Borrowed("Name")));
+        }
+    }
 
     #[test]
     fn grouped_values_skip_empty_groups_and_blank_labels() {

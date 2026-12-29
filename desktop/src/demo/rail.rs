@@ -35,12 +35,15 @@ fn id() -> Id {
 }
 
 impl Demo {
-    pub(super) fn rail_layout(&mut self, ctx: &Context) -> Layout {
-        let screen = ctx.available_rect();
+    pub(crate) fn is_wide(size: Vec2) -> bool {
         // AdaptiveUtils.kt compares the rounded Float ratio. Multiplying
         // first can make a 660 × 792 dp window switch one pixel too soon.
-        let wide = screen.width() >= 840.
-            || (screen.width() >= 600. && screen.height() / screen.width() < 1.2);
+        size.x >= 840. || (size.x >= 600. && size.y / size.x < 1.2)
+    }
+
+    pub(super) fn rail_layout(&mut self, ctx: &Context) -> Layout {
+        let screen = ctx.available_rect();
+        let wide = Self::is_wide(screen.size());
         let default = screen.width() >= 1200.;
         if self.expand_by_default != Some(default) {
             self.expanded = default;
@@ -98,9 +101,12 @@ impl Demo {
         if !layout.glass {
             return;
         }
-        // Icon search belongs to the page in Compose. Keep the rail directly
-        // above its modal surface, below independent menus and dialogs.
-        let layer = if let Some(search) = self.catalog.icon_search_layer(ctx) {
+        // Both search pages sit below the rail in Compose. Keep the rail
+        // above the active search, below independent menus and dialogs.
+        let search = routes
+            .glass_search_layer(ctx)
+            .or_else(|| self.catalog.icon_search_layer(ctx));
+        let layer = if let Some(search) = search {
             let layer = LayerId::new(search.order, id().with("overlay"));
             ctx.set_sublayer(search, layer);
             layer
@@ -408,6 +414,62 @@ mod tests {
             assert_eq!(compact.top(), if glass { 4. } else { 24. });
             assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap);
         }
+    }
+
+    #[test]
+    fn glass_component_search_tracks_the_live_rail_and_window_class() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut demo = Demo::new(0, false, false);
+        demo.routes.open("Glass Component").unwrap();
+        let wide = vec2(660., 720.);
+        for _ in 0..4 {
+            frame(&ctx, &mut demo, wide, vec![]);
+        }
+        // Locate the trailing glass action beside the navigation capsule.
+        let out = frame(&ctx, &mut demo, wide, vec![]);
+        let search = ctx
+            .tessellate(out.shapes, out.pixels_per_point)
+            .iter()
+            .find_map(|job| {
+                let egui::epaint::Primitive::Mesh(mesh) = &job.primitive else {
+                    return None;
+                };
+                let rect = mesh.calc_bounds();
+                (mesh.texture_id == BACKDROP
+                    && rect.center().y > wide.y / 2.
+                    && (rect.width() - rect.height()).abs() < 1.)
+                    .then(|| rect.center())
+            })
+            .expect("missing glass search button");
+        click_at_size(&ctx, &mut demo, wide, search);
+        let toggle = || ctx.read_response(id().with("toggle")).unwrap();
+        let collapsed = search_frame(&ctx, &mut demo, wide);
+        assert_eq!(toggle().layer_id.order, Order::Foreground);
+        assert!(collapsed.top() >= toggle().rect.bottom());
+        click_at_size(&ctx, &mut demo, wide, toggle().rect.center());
+        assert!(demo.expanded);
+        let expanded = search_frame(&ctx, &mut demo, wide);
+        assert!(expanded.top() < collapsed.top());
+        assert_eq!(expanded.left(), collapsed.left() + demo.routes.start_inset);
+        let portrait = search_frame(&ctx, &mut demo, vec2(660., 900.));
+        assert_eq!(portrait.left(), collapsed.left());
+        assert_eq!(portrait.top(), expanded.top());
+        assert_eq!(search_frame(&ctx, &mut demo, wide), expanded);
+        let cancel = ctx
+            .memory(|m| m.top_modal_layer())
+            .unwrap()
+            .id
+            .with("cancel");
+        click_at_size(
+            &ctx,
+            &mut demo,
+            wide,
+            ctx.read_response(cancel).unwrap().rect.center(),
+        );
+        assert_eq!(demo.routes.current_route(), "Glass Component");
+        assert_eq!(toggle().layer_id.order, Order::Middle);
+        assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
     }
 
     #[test]

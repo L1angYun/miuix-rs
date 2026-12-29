@@ -7,7 +7,9 @@ use crate::routes::header::{
     TitleMotion, bar_dimensions, glass_material, glass_scroll, header_visible,
 };
 use egui::{Rect, Response, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
-use miuix::{Colors, GlassTopAppBar, IconButton, Symbol, TopAppBar};
+use miuix::{
+    Colors, GlassTopAppBar, IconButton, OverscrollArea, OverscrollAreaOutput, Symbol, TopAppBar,
+};
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +36,11 @@ pub(super) struct PrimaryHeader {
 struct Layout {
     fixed: f32,
     travel: f32,
+}
+
+enum PrimaryList {
+    Home(OverscrollAreaOutput<bool>),
+    Native(egui::scroll_area::ScrollAreaOutput<bool>),
 }
 
 impl Layout {
@@ -125,36 +132,57 @@ impl PrimaryHeader {
                 if self.enabled { layout.height(0.) } else { 0. },
             );
         }
+        let home = self.page == 0 && self.sub == 0;
         let mut item_sizes = Vec::new();
-        let mut out = ScrollArea::vertical()
-            .animated(!icons || ui.style().animation_time > 0.)
-            .id_salt(("content", self.page, self.sub))
-            .vertical_scroll_offset(offset)
-            .min_scrolled_height(0.)
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .auto_shrink([false, false])
-            .show(ui, |list| {
-                list.set_width(view.width());
-                if self.sub != 2 {
-                    list.add_space(layout.height(0.));
+        let draw = |list: &mut Ui| {
+            list.set_width(view.width());
+            if self.sub != 2 {
+                list.add_space(layout.height(0.));
+            }
+            content(list, catalog);
+            if self.sub != 2 {
+                if home {
+                    item_sizes = crate::home::item_sizes(list);
                 }
-                content(list, catalog);
-                if self.sub != 2 {
-                    if self.page == 0 && self.sub == 0 {
-                        item_sizes = crate::home::item_sizes(list);
-                    }
-                    // The complete Home catalog measures its own final spacer.
-                    list.add_space(self.bottom + if item_sizes.is_empty() { 12. } else { 0. });
-                    list.set_min_height(view.height() + layout.travel);
-                }
-                list.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
-            });
-
-        let list_offset = offset;
-        let offset = if icons {
-            catalog.icon_jump_header(ui, list_offset, layout.travel, &out)
+                // The complete Home catalog measures its own final spacer.
+                list.add_space(self.bottom + if item_sizes.is_empty() { 12. } else { 0. });
+                list.set_min_height(view.height() + layout.travel);
+            }
+            list.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+        };
+        let salt = ("content", self.page, self.sub);
+        let mut out = if home {
+            PrimaryList::Home(
+                OverscrollArea::vertical()
+                    .id_salt(salt)
+                    .scroll_offset(offset)
+                    .show(ui, draw),
+            )
         } else {
-            list_offset
+            PrimaryList::Native(
+                ScrollArea::vertical()
+                    .animated(!icons || ui.style().animation_time > 0.)
+                    .id_salt(salt)
+                    .vertical_scroll_offset(offset)
+                    .min_scrolled_height(0.)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, draw),
+            )
+        };
+        // Pan and inertia run before Home layout. Wheel events are consumed
+        // after the rows, so only their distance is absent from this paint.
+        let (list_offset, offset, stretch) = match &out {
+            PrimaryList::Home(list) => {
+                let painted = (list.scroll.state.offset.y - list.wheel_delta).max(0.);
+                (painted, painted, list.overscroll_offset)
+            }
+            PrimaryList::Native(list) if icons => (
+                offset,
+                catalog.icon_jump_header(ui, offset, layout.travel, list),
+                0.,
+            ),
+            PrimaryList::Native(_) => (offset, offset, 0.),
         };
         let visible = layout.height(offset);
         let (opacity, scale, blur) = if icons {
@@ -175,14 +203,15 @@ impl PrimaryHeader {
             chrome.set_opacity(ui.opacity());
         }
         chrome.multiply_opacity(opacity);
-        let title = motion.finish(
-            &mut chrome,
-            key,
-            &mut out,
-            list_offset,
-            [track_top, self.bottom],
-            &item_sizes,
-        );
+        let track = [track_top, self.bottom];
+        let title = match &mut out {
+            PrimaryList::Home(list) => {
+                motion.finish_overscroll(&mut chrome, key, list, list_offset, track, &item_sizes)
+            }
+            PrimaryList::Native(list) => {
+                motion.finish(&mut chrome, key, list, list_offset, track, &item_sizes)
+            }
+        };
         // Preserve a jump requested by the icon index. Otherwise the title
         // responds to a wheel impulse even before the list is remeasured.
         let offset = if offset == list_offset { title } else { offset };
@@ -254,7 +283,8 @@ impl PrimaryHeader {
                 offset,
                 layout.travel,
                 under,
-            );
+            )
+            .overscroll_offset(stretch);
             let mut back = false;
             let layer = (opacity < 1. || scale < 1. || blur > 0.).then(|| {
                 chrome.set_opacity(ui.opacity());

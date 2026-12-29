@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from basic/PullToRefresh.kt and utils/{Overscroll,SpringUtils}.kt (Apache-2.0).
 
-use super::{PointerButton, PullToRefreshState, RefreshState, Response, Ui, damping};
+use super::{
+    PointerButton, PullToRefreshState, RefreshState, Ui, damping, overscroll::ScrollInput,
+};
 use crate::haptic::{HapticFeedbackType, perform_haptic_feedback};
 use crate::nav::GestureVelocity;
 use egui::{Event, Id, Pos2};
@@ -10,7 +12,10 @@ use egui::{Event, Id, Pos2};
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Gesture {
     last: Pos2,
-    vertical: bool,
+    // The first decisive motion locks the axis until UP, even if the
+    // pointer later turns a corner or batches both motions into one pass.
+    claimed: Option<bool>,
+    refresh: bool,
     // Keep finger distances while held. The inverse loses precision near
     // full stretch, so use it only when catching a running spring.
     pull: f32,
@@ -23,20 +28,30 @@ fn touch(offset: f32, range: f32) -> f32 {
 }
 
 impl Gesture {
-    fn move_to(&mut self, pointer: Pos2, offset: &mut f32, max: f32, range: f32) -> f32 {
+    fn move_to(
+        &mut self,
+        pointer: Pos2,
+        offset: &mut f32,
+        max: f32,
+        range: f32,
+        axis: usize,
+        density: f32,
+    ) -> f32 {
         let delta = pointer - self.last;
-        self.vertical |= delta.y.abs() > delta.x.abs();
-        if !self.vertical {
+        if self.claimed.is_none() && delta[axis].abs() != delta[1 - axis].abs() {
+            self.claimed = Some(delta[axis].abs() > delta[1 - axis].abs());
+        }
+        if self.claimed != Some(true) {
             return 0.;
         }
         self.last = pointer;
-        if delta.y != 0. {
-            self.shift(delta.y, offset, max, range);
+        if delta[axis] != 0. {
+            self.shift(delta[axis], offset, max, range, density);
         }
-        delta.y
+        delta[axis]
     }
 
-    fn shift(&mut self, mut delta: f32, offset: &mut f32, max: f32, range: f32) {
+    fn shift(&mut self, mut delta: f32, offset: &mut f32, max: f32, range: f32, density: f32) {
         // An exposed header takes the entire reversing pre-scroll event.
         // Its signed offset can cross zero without scrolling the list twice.
         if self.pull > 0. && delta < 0. {
@@ -46,7 +61,9 @@ impl Gesture {
         if delta < 0. {
             self.pull = 0.;
         }
-        if self.edge * delta < 0. {
+        // Overscroll.onPreScroll yields the whole reversal to the child
+        // when the damped stretch is at most one physical pixel.
+        if self.edge * delta < 0. && damping(self.edge.abs(), range) * density > 1. {
             let undo = delta.signum() * self.edge.abs().min(delta.abs());
             self.edge += undo;
             delta -= undo;
@@ -61,7 +78,11 @@ impl Gesture {
         }
         let available = delta - used;
         if available > 0. && next == 0. {
-            self.pull = (self.pull + available).min(range);
+            if self.refresh {
+                self.pull = (self.pull + available).min(range);
+            } else {
+                self.edge = (self.edge + available).min(range);
+            }
         } else if available < 0. && next == max {
             self.edge = (self.edge + available).max(-range);
         }
@@ -90,7 +111,7 @@ pub(super) fn step(position: &mut f32, velocity: &mut f32, target: f32, dt: f32,
 }
 
 impl Edge {
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.offset != 0. || self.velocity != 0.
     }
 
@@ -110,6 +131,11 @@ impl Edge {
 }
 
 impl PullToRefreshState {
+    pub(super) fn is_dragging(&self) -> bool {
+        self.gesture
+            .is_some_and(|gesture| gesture.claimed == Some(true))
+    }
+
     pub(super) fn cancel_gesture(&mut self, ui: &Ui, id: Id) -> bool {
         if self.gesture.take().is_none() {
             return false;
@@ -175,20 +201,19 @@ impl PullToRefreshState {
         None
     }
 
-    pub(super) fn update_scroll(
+    pub(super) fn update_scroll<const HORIZONTAL: bool>(
         &mut self,
         ui: &Ui,
-        drag: &Response,
+        input: &ScrollInput,
         range: f32,
-        trigger: f32,
+        trigger: Option<f32>,
     ) -> Option<f32> {
         if !self.haptic.begin_frame(ui.ctx()) {
             return None;
         }
-        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-        if wheel != 0. && ui.is_enabled() && ui.rect_contains_pointer(drag.rect) {
-            self.haptic.on_pre_scroll(wheel * ui.pixels_per_point());
-        }
+        let drag = &input.drag;
+        let owner = input.id.with("drag");
+        let axis = usize::from(!HORIZONTAL);
         if self.gesture.is_none()
             && self.phase == RefreshState::Idle
             && self.velocity == 0.
@@ -199,12 +224,13 @@ impl PullToRefreshState {
         }
         let density = ui.pixels_per_point();
         let animate = ui.style().animation_time > 0.;
-        let max = (self.content_height - drag.rect.height()).max(0.);
-        let (now, dt, cancelled, interrupt) = ui.input(|i| {
+        let max = (self.content_extent - input.rect.size()[axis]).max(0.);
+        let (now, dt, cancelled, pressed) = ui.input(|i| {
             (
                 i.time,
                 i.stable_dt.clamp(0., 0.05),
                 !i.focused
+                    || i.key_pressed(egui::Key::Escape)
                     || i.events.iter().any(|event| {
                         matches!(
                             event,
@@ -214,10 +240,15 @@ impl PullToRefreshState {
                             } | egui::Event::WindowFocused(false)
                         )
                     }),
-                i.pointer.any_pressed() || i.smooth_scroll_delta.y != 0.,
+                i.pointer.any_pressed(),
             )
         });
-        let cancelled = cancelled || !ui.is_enabled();
+        let cancelled = cancelled
+            || !ui.is_enabled()
+            || input.locked()
+            || (self.phase == RefreshState::Idle
+                && self.gesture.is_none()
+                && !ui.is_rect_visible(input.rect));
         let released = drag.drag_stopped_by(PointerButton::Primary);
         let was_armed = self.phase == RefreshState::ThresholdReached;
         let mut scroll_to = None;
@@ -225,7 +256,12 @@ impl PullToRefreshState {
             && (drag.dragged_by(PointerButton::Primary) || released)
             && drag.interact_pointer_pos().is_some()
         {
-            let local = ui.ctx().layer_transform_from_global(drag.layer_id);
+            let transform = ui.ctx().layer_transform_from_global(drag.layer_id);
+            let local = |pos: Pos2| {
+                let mut pos: Pos2 = transform.map_or(pos, |t| t * pos);
+                pos[axis] *= input.direction;
+                pos
+            };
             if drag.drag_started()
                 && let Some(pos) = ui.input(|i| i.pointer.press_origin())
             {
@@ -235,8 +271,9 @@ impl PullToRefreshState {
                 self.spring_velocity = 0.;
                 self.edge.velocity = 0.;
                 self.gesture = Some(Gesture {
-                    last: local.map_or(pos, |t| t * pos),
-                    vertical: self.drag_offset != 0. || self.edge.offset != 0.,
+                    last: local(pos),
+                    claimed: None,
+                    refresh: trigger.is_some(),
                     pull: touch(self.drag_offset, range),
                     edge: touch(self.edge.offset, range),
                 });
@@ -245,7 +282,8 @@ impl PullToRefreshState {
                 self.offset = self.offset.clamp(0., max);
                 // Nested pre-scroll consumes each reversal separately. Stop
                 // at primary UP even when a hover move shares its input batch.
-                ui.input(|input| {
+                let sampled = ui.input(|input| {
+                    let mut sampled = drag.drag_started() || released;
                     let mut started = !drag.drag_started() || !input.pointer.primary_pressed();
                     for event in &input.events {
                         let (pos, up) = match event {
@@ -267,34 +305,47 @@ impl PullToRefreshState {
                             _ => continue,
                         };
                         if pos.is_finite() {
-                            let pos = local.map_or(pos, |t| t * pos);
-                            let dy = gesture.move_to(pos, &mut self.offset, max, range);
-                            self.haptic.on_pre_scroll(dy * density);
+                            let pos = local(pos);
+                            let delta =
+                                gesture.move_to(pos, &mut self.offset, max, range, axis, density);
+                            if !HORIZONTAL {
+                                self.haptic.on_pre_scroll(delta * density);
+                            }
+                            sampled = true;
                         }
                         if up {
                             break;
                         }
                     }
+                    sampled
                 });
                 // Track the owned contact through UP. egui can omit the
                 // last touch position on PointerGone or include later hover.
-                // Use one local sample per frame, fitting only on release.
-                let velocity = ui.data_mut(|data| {
-                    let samples = data.get_temp_mut_or_default::<GestureVelocity>(drag.id);
-                    if drag.drag_started() {
-                        *samples = GestureVelocity::default();
-                    }
-                    samples.add(now, gesture.last.y);
-                    if released {
-                        let velocity = samples.velocity().unwrap_or_default();
-                        data.remove::<GestureVelocity>(drag.id);
-                        velocity
-                    } else {
-                        0.
-                    }
-                });
-                if gesture.vertical {
+                // A redraw without input is not a stationary touch sample.
+                let velocity = if sampled {
+                    ui.data_mut(|data| {
+                        let samples = data.get_temp_mut_or_default::<GestureVelocity>(owner);
+                        if drag.drag_started() {
+                            *samples = GestureVelocity::default();
+                        }
+                        samples.add(now, gesture.last[axis]);
+                        if released {
+                            let velocity = samples.velocity().unwrap_or_default();
+                            data.remove::<GestureVelocity>(owner);
+                            velocity
+                        } else {
+                            0.
+                        }
+                    })
+                } else {
+                    0.
+                };
+                let claimed = gesture.claimed == Some(true);
+                if claimed {
                     self.edge.offset = gesture.edge.signum() * damping(gesture.edge.abs(), range);
+                    scroll_to = Some(self.offset);
+                }
+                if claimed && let Some(trigger) = trigger {
                     self.drag_offset = gesture.pull.signum() * damping(gesture.pull.abs(), range);
                     self.phase = if self.drag_offset <= 0. {
                         RefreshState::Idle
@@ -306,41 +357,47 @@ impl PullToRefreshState {
                     if self.phase == RefreshState::ThresholdReached && !was_armed {
                         perform_haptic_feedback(
                             ui.ctx(),
-                            drag.id,
+                            owner,
                             HapticFeedbackType::GestureThresholdActivate,
                         );
                     }
-                    scroll_to = Some(self.offset);
                 }
                 if released {
-                    let vertical = gesture.vertical;
                     self.gesture = None;
-                    if animate && vertical {
+                    if animate && claimed {
                         self.release(velocity, density);
-                        self.haptic.begin_fling(self.velocity);
+                        if !HORIZONTAL {
+                            self.haptic.begin_fling(self.velocity);
+                        }
                     }
                 }
             }
         } else {
             // A missing pointer is a cancellation, never an armed release.
-            if (self.cancel_gesture(ui, drag.id) || cancelled)
+            if (self.cancel_gesture(ui, owner) || cancelled)
                 && self.phase == RefreshState::ThresholdReached
             {
                 self.phase = RefreshState::Pulling;
                 self.spring_velocity = 0.;
             }
-            if interrupt {
+            if pressed && ui.rect_contains_pointer(input.rect) {
                 self.velocity = 0.;
                 self.haptic.begin_fling(0.);
             }
-            if animate && !cancelled {
+            let wheel_here = self.velocity != 0.
+                && ui.input(|i| i.smooth_scroll_delta[axis] != 0.)
+                && ui.rect_contains_pointer(input.rect);
+            if animate && !cancelled && wheel_here {
+                // Wait for child controls to consume their wheel input.
+                self.edge.advance(dt, density);
+            } else if animate && !cancelled {
                 let moving = self.velocity != 0.;
                 let remaining = self.coast(dt, max, density);
                 if moving {
                     scroll_to = Some(self.offset);
                 }
-                if let Some(velocity) = remaining {
-                    self.haptic.finish_overscroll(ui.ctx(), drag.id, velocity);
+                if !HORIZONTAL && let Some(velocity) = remaining {
+                    self.haptic.finish_overscroll(ui.ctx(), owner, velocity);
                 }
             }
         }
@@ -442,24 +499,41 @@ mod tests {
     fn regrab_unwinds_raw_stretch_before_scrolling_and_after_growth() {
         let mut gesture = Gesture {
             last: Pos2::ZERO,
-            vertical: true,
+            claimed: Some(true),
+            refresh: true,
             edge: touch(-damping(60., 600.), 600.),
             pull: 0.,
         };
         let mut offset = 80.;
-        gesture.shift(40., &mut offset, 80., 600.);
+        gesture.shift(40., &mut offset, 80., 600., 1.);
         assert_eq!(offset, 80.);
         assert!((gesture.edge + 20.).abs() < 0.001);
-        gesture.shift(30., &mut offset, 80., 600.);
+        gesture.shift(30., &mut offset, 80., 600., 1.);
         assert!((offset - 70.).abs() < 0.001);
         assert_eq!(gesture.edge, 0.);
-        gesture.shift(-1000., &mut offset, 80., 600.);
+        gesture.shift(-1000., &mut offset, 80., 600., 1.);
         assert_eq!(gesture.edge, -600.);
-        gesture.shift(50., &mut offset, 80., 600.);
+        gesture.shift(50., &mut offset, 80., 600., 1.);
         assert_eq!(gesture.edge, -550.);
-        gesture.shift(-100., &mut offset, 200., 600.);
+        gesture.shift(-100., &mut offset, 200., 600., 1.);
         assert_eq!(offset, 180.);
         assert_eq!(gesture.edge, -450.);
+    }
+
+    #[test]
+    fn reversal_reclaims_only_stretch_over_one_physical_pixel() {
+        for (density, expected) in [(1., 70.), (2., 70.75)] {
+            let mut gesture = Gesture {
+                last: Pos2::ZERO,
+                claimed: Some(true),
+                refresh: false,
+                edge: -0.75,
+                pull: 0.,
+            };
+            let mut offset = 80.;
+            gesture.shift(10., &mut offset, 80., 600., density);
+            assert_eq!(offset, expected);
+        }
     }
 }
 

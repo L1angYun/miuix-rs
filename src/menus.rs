@@ -17,6 +17,8 @@
 mod cascade;
 pub(crate) mod host;
 mod placement;
+#[path = "preferences/dropdown.rs"]
+mod preference;
 mod rows;
 pub(crate) use cascade::popup_filter;
 pub use cascade::{CascadingListPopup, OverlayCascadingListPopup, set_popup_filter};
@@ -28,8 +30,9 @@ use egui::{
 };
 pub use icon::{CascadingDropdownResponse, IconCascadingDropdownMenu, IconDropdownMenu};
 pub use placement::*;
+pub use preference::DropdownPreference;
 pub use rows::{DropdownArrowEndAction, DropdownColors, DropdownRow};
-use rows::{draw_rows, popup_size};
+use rows::{RowList, draw_list};
 use std::borrow::Cow;
 
 /// An option with an optional leading symbol and second line.
@@ -320,10 +323,19 @@ impl<'a> DropdownMenu<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> DropdownResponse {
+        self.show_with_value(ui, None, None)
+    }
+
+    fn show_with_value(
+        self,
+        ui: &mut Ui,
+        override_value: Option<&'a str>,
+        previous: Option<&mut bool>,
+    ) -> DropdownResponse {
         let index = self.selected.as_deref().copied();
         let has_items = self.items.rows(index).next().is_some();
         let value = if self.show_value {
-            self.items.value(index)
+            override_value.map_or_else(|| self.items.value(index), Cow::Borrowed)
         } else {
             Cow::Borrowed("")
         };
@@ -351,6 +363,9 @@ impl<'a> DropdownMenu<'a> {
             let owner: &Ui = ui;
             let dialog_id = id.with("dialog");
             let was_open = ctx.data(|d| d.get_temp::<bool>(dialog_id)).unwrap_or(false);
+            if let Some(previous) = previous {
+                *previous = was_open;
+            }
             let mut live = has_items && response.enabled() && (was_open != response.clicked());
             if live && !was_open {
                 ctx.data_mut(|d| d.insert_temp(dialog_id.with("initial-focus"), true));
@@ -382,7 +397,7 @@ impl<'a> DropdownMenu<'a> {
                         .min_scrolled_height(0.)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            draw_options(owner, ui, id, &rows, true, options.colors)
+                            draw_options(owner, ui, id, &mut RowList::dialog(&rows), options.colors)
                         });
                     crate::list_popup::paint_thumb(
                         ui,
@@ -430,6 +445,7 @@ impl<'a> DropdownMenu<'a> {
                     .window(self.window)
                     .back_progress(self.back),
                 self.root_scaffold || self.window,
+                previous,
             );
         }
         menu_feedback(&response, expanded, activated);
@@ -474,7 +490,7 @@ pub(crate) fn block_popup_background(ui: &Ui, id: Id, bounds: Rect) {
     ui.interact(bounds, id.with("dismiss"), Sense::CLICK | Sense::DRAG);
 }
 
-fn filter_activation(ui: &Ui, hit: &mut Response) {
+pub(crate) fn filter_activation(ui: &Ui, hit: &mut Response) {
     crate::controls::cancel_press(ui, hit);
     filter_confirmation(ui, hit);
 }
@@ -489,23 +505,27 @@ fn filter_confirmation(ui: &Ui, hit: &mut Response) {
             .ctx()
             .interaction_snapshot(|s| s.clicked.is_some_and(|id| id != hit.id));
         let pointer_wins = ui.input_mut(|input| {
-            // Match egui's key_pressed, including modified presses.
-            input.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key {
-                        key: Key::Space | Key::Enter,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
+            consume_confirmation(input);
             elsewhere && input.pointer.primary_clicked()
         });
         if pointer_wins {
             hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
         }
     }
+}
+
+fn consume_confirmation(input: &mut egui::InputState) {
+    // Match egui's key_pressed, including modified presses.
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: Key::Space | Key::Enter,
+                pressed: true,
+                ..
+            }
+        )
+    });
 }
 
 fn popup_activation<'a>(
@@ -724,17 +744,16 @@ fn draw_options(
     owner: &Ui,
     panel: &mut Ui,
     id: Id,
-    rows: &[Row<'_>],
-    dialog: bool,
+    rows: &mut RowList<'_>,
     colors: Option<DropdownColors>,
 ) -> Option<(usize, usize)> {
     let rtl = menu_rtl(owner);
     with_owner_text_styles(owner, panel, |ui| {
         if rtl == menu_rtl(ui) {
-            draw_rows(ui, id, rows, dialog, colors)
+            draw_list(ui, id, rows, colors)
         } else {
             let mut list = ui.new_child(egui::UiBuilder::new().ui_stack_info(direction_info(rtl)));
-            let hit = draw_rows(&mut list, id, rows, dialog, colors);
+            let hit = draw_list(&mut list, id, rows, colors);
             ui.advance_cursor_after_rect(list.min_rect());
             hit
         }
@@ -748,6 +767,7 @@ fn show_options(
     collapse: bool,
     popup: ListPopup<'_>,
     root_scaffold: bool,
+    previous: Option<&mut bool>,
 ) -> (bool, Option<(usize, usize)>) {
     let ctx = &response.ctx;
     let id = Popup::default_response_id(response);
@@ -760,23 +780,28 @@ fn show_options(
     }
     let host = popup.host();
     let open = host.is_open(ctx);
+    if let Some(previous) = previous {
+        *previous = open;
+    }
     let mut activated = None;
     let pending = id.with("miuix.focus");
     if response.clicked() && !open {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
     let rows = if open || response.clicked() {
-        let rows = options.rows();
-        popup = popup.measured_size(popup_size(ui, &rows, visible.width().max(0.)));
-        rows
+        options.rows()
     } else {
         Vec::new()
     };
+    let mut list = (!rows.is_empty()).then(|| RowList::popup(ui, &rows, visible.width().max(0.)));
+    if let Some(list) = &list {
+        popup = popup.measured_size(list.size);
+    }
     if let Some(out) = popup.show(|panel| {
         if !panel.is_sizing_pass() && ctx.data_mut(|d| d.remove_temp::<bool>(pending)).is_some() {
             focus_start(ctx, id, &rows);
         }
-        let hit = draw_options(ui, panel, id, &rows, false, options.colors);
+        let hit = draw_options(ui, panel, id, list.as_mut()?, options.colors);
         if collapse && hit.is_some() {
             panel.close();
         }

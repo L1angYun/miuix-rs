@@ -4,8 +4,8 @@
 // NavSwipeArbitrator, NavReconciler and NavTransitions (Apache-2.0).
 
 use super::{
-    CrossActivityEdge, GestureVelocity, NavController, NavDriver, NavPhase, NavTransition,
-    NavTransitionSource, NavTransitionSpec, nav_back_commit_decision,
+    CrossActivityEdge, GestureVelocity, NavController, NavDriver, NavEntryLifecycle, NavPhase,
+    NavTransition, NavTransitionSource, NavTransitionSpec, nav_back_commit_decision,
 };
 use egui::{
     Color32, Context, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense, TouchPhase, Ui,
@@ -18,7 +18,9 @@ use std::{
 };
 
 mod expansion;
+mod window;
 pub use expansion::NavExpansionHost;
+pub use window::{WindowNavigationEventBridge, WindowNavigationEventScope};
 
 #[cfg(test)]
 mod presentation_tests;
@@ -27,6 +29,24 @@ mod presentation_tests;
 mod reentry_tests;
 #[cfg(test)]
 mod transition_tests;
+
+// A page can still be drawn when covered or exiting. Its descendants must
+// inherit its lifecycle ceiling independently of their own stack depth.
+const STARTED: &str = "miuix-nav-started";
+const CREATED: &str = "miuix-nav-created";
+
+fn parent_lifecycle(ui: &Ui) -> NavEntryLifecycle {
+    let mut ceiling = NavEntryLifecycle::Resumed;
+    for node in ui.stack().iter() {
+        if node.tags().contains(CREATED) {
+            return NavEntryLifecycle::Created;
+        }
+        if node.tags().contains(STARTED) {
+            ceiling = NavEntryLifecycle::Started;
+        }
+    }
+    ceiling
+}
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -143,14 +163,18 @@ impl<'a, K> NavLayer<'a, K> {
             );
         }
         let rect = viewport.translate(self.offset(ui, viewport));
-        let mut builder = UiBuilder::new()
+        let mut info = egui::UiStackInfo::default();
+        if !self.interactive && super::paint_enabled(ui) {
+            info = info.with_tag(super::PAINT_ENABLED);
+        }
+        if !self.resumed {
+            info = info.with_tag(if self.removing { CREATED } else { STARTED });
+        }
+        let builder = UiBuilder::new()
             .id_salt(self.id)
             .layer_id(layer)
-            .max_rect(rect);
-        if !self.interactive && super::paint_enabled(ui) {
-            builder =
-                builder.ui_stack_info(egui::UiStackInfo::default().with_tag(super::PAINT_ENABLED));
-        }
+            .max_rect(rect)
+            .ui_stack_info(info);
         let mut page = ui.new_child(builder);
         let mut page_clip = clip.intersect(rect);
         if layer != ui.layer_id() {
@@ -246,6 +270,11 @@ pub struct NavPredictiveBackSession {
 }
 
 impl NavPredictiveBackSession {
+    /// Only the current owner may advance or resolve a platform stream.
+    pub fn is_active<K: Clone + PartialEq>(self, display: &NavDisplay<K>) -> bool {
+        display.predictive_session() == Some(self)
+    }
+
     /// Publish one event, including its physical edge and touch displacement.
     pub fn progress<K: Clone + PartialEq>(
         self,
@@ -253,11 +282,10 @@ impl NavPredictiveBackSession {
         ctx: &Context,
         gesture: super::CrossActivityGesture,
     ) -> bool {
-        if display.predictive_session() != Some(self) || !gesture.progress.is_finite() {
+        if !self.is_active(display) || !gesture.progress.is_finite() {
             return false;
         }
-        display.apply_prediction(ctx, gesture);
-        true
+        display.apply_prediction(ctx, gesture)
     }
 
     /// Resolve this stream once, returning whether it popped a destination.
@@ -269,8 +297,7 @@ impl NavPredictiveBackSession {
         completed: bool,
         velocity: f32,
     ) -> bool {
-        display.predictive_session() == Some(self)
-            && display.end_predictive_back(ctx, nav, completed, velocity)
+        self.is_active(display) && display.end_predictive_back(ctx, nav, completed, velocity)
     }
 }
 
@@ -286,28 +313,35 @@ struct Swipe {
 // A side button can report both a pointer event and keyboard aliases.
 // Consume all matching presses once, including repeats, but a held key
 // must not pop the newly revealed destination on the following frames.
-fn take_discrete_back(input: &mut egui::InputState) -> bool {
-    let mut back = false;
-    input.events.retain(|event| match event {
+fn back_press(event: &Event) -> Option<bool> {
+    match event {
         Event::Key {
             key: Key::Escape | Key::BrowserBack,
             pressed: true,
             repeat,
             modifiers,
             ..
-        } if *modifiers == Modifiers::NONE => {
-            back |= !*repeat;
-            false
-        }
+        } if *modifiers == Modifiers::NONE => Some(!*repeat),
         Event::PointerButton {
             button: PointerButton::Extra1,
             pressed: true,
             ..
-        } => {
-            back = true;
-            false
+        } => Some(true),
+        _ => None,
+    }
+}
+
+fn take_discrete_back(input: &mut egui::InputState) -> bool {
+    if !input.focused || !window::accepts_back(input) {
+        return false;
+    }
+    let mut back = false;
+    input.events.retain(|event| {
+        if let Some(fresh) = back_press(event) {
+            back |= fresh;
+            return false;
         }
-        _ => true,
+        true
     });
     back
 }
@@ -317,9 +351,11 @@ fn take_discrete_back(input: &mut egui::InputState) -> bool {
 /// is drawn by a separate application shell.
 pub struct NavDisplay<K> {
     id: Id,
+    parent_enabled: bool,
     serial: u64,
     predictive_generation: usize,
     predictive_progress: Option<f32>,
+    window_gesture: Option<std::sync::Weak<WindowNavigationEventScope>>,
     entries: Vec<Entry<K>>,
     // Includes leaving entries, whose logical indices may no longer
     // coincide with physical positions in the presentation vector.
@@ -346,8 +382,8 @@ pub struct NavDisplay<K> {
     /// Use RightToLeft for an RTL back swipe. A change during a swipe
     /// cancels that sequence, including the pending release.
     pub swipe_direction: NavSwipeDirection,
-    /// Route discrete back events to a nested display without disabling the
-    /// enclosing display's pointer swipe.
+    /// Route discrete and platform back events to a nested display without
+    /// disabling the enclosing display's pointer swipe.
     pub system_back_enabled: bool,
 }
 
@@ -355,9 +391,11 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     pub fn new(id_salt: impl Hash) -> Self {
         Self {
             id: Id::new(id_salt),
+            parent_enabled: true,
             serial: 0,
             predictive_generation: 0,
             predictive_progress: None,
+            window_gesture: None,
             entries: vec![],
             indices: HashMap::new(),
             same_content: None,
@@ -424,11 +462,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         // Platform callbacks can begin, move and finish a gesture between
         // update passes. Use the same live sample as layers() in that window.
         let &index = self.indices.get(&id)?;
-        Some(super::nav_max_lifecycle_for(
-            self.driver.depth() - index as f32,
-            index >= self.live,
-            self.driver.gesture_dragging(),
-        ))
+        Some(self.driver.lifecycle_for(index, index >= self.live))
     }
 
     /// Stable state key of a live destination, even for duplicate route values.
@@ -579,8 +613,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                 0.0
             },
             interactive: index + 1 == self.live && !dragging,
-            resumed: super::nav_max_lifecycle_for(window.depth - index as f32, removing, dragging)
-                .resumed(),
+            resumed: self.driver.lifecycle_for(index, removing).resumed(),
             removing,
         }
     }
@@ -664,13 +697,21 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
     }
 
+    fn accepts_system_back(&self) -> bool {
+        self.system_back_enabled && self.parent_enabled
+    }
+
     fn predictive_session(&self) -> Option<NavPredictiveBackSession> {
-        (self.swipe.is_none() && self.driver.phase() == NavPhase::Gesture).then_some(
-            NavPredictiveBackSession {
-                display: self.id,
-                generation: self.predictive_generation,
-            },
-        )
+        (self.swipe.is_none()
+            && self.driver.phase() == NavPhase::Gesture
+            && self
+                .window_gesture
+                .as_ref()
+                .is_none_or(|owner| owner.strong_count() > 0))
+        .then_some(NavPredictiveBackSession {
+            display: self.id,
+            generation: self.predictive_generation,
+        })
     }
 
     /// Start a platform stream with an ownership token for asynchronous callbacks.
@@ -687,8 +728,29 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
 
     /// Start a platform predictive-back stream at the current visual position.
     pub fn begin_predictive_back(&mut self, ctx: &Context, nav: &NavController<K>) -> bool {
-        let now = ctx.input(|i| i.time);
+        if !self.accepts_system_back()
+            || !ctx.input(window::accepts_back)
+            || !window::unobstructed(ctx)
+            || !self.begin_back_at(nav, ctx.input(|i| i.time))
+        {
+            return false;
+        }
+        ctx.request_repaint();
+        true
+    }
+
+    fn begin_back_at(&mut self, nav: &NavController<K>, now: f64) -> bool {
+        self.driver.set_cross_activity(self.cross_activity);
         self.reconcile(&nav.back_stack, now);
+        // A window can close and another take over between display passes.
+        // Clear only the orphaned stream, preserving its live grab anchor.
+        if self.window_gesture.as_ref().is_some_and(|owner| {
+            owner
+                .upgrade()
+                .is_none_or(|window| !window.accepts_native_back())
+        }) {
+            self.cancel_prediction(now);
+        }
         // An engaged pointer already owns Gesture. Keep its release path
         // intact if the platform fails to acquire the driver.
         if !self.driver.begin_back(now) {
@@ -699,10 +761,10 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
         self.predictive_generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         self.predictive_progress = Some(0.);
+        self.window_gesture = None;
         self.swipe = None;
         self.edge = CrossActivityEdge::Left;
         self.touch_delta_y = 0.;
-        ctx.request_repaint();
         true
     }
 
@@ -719,7 +781,39 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
     }
 
-    fn apply_prediction(&mut self, ctx: &Context, gesture: super::CrossActivityGesture) {
+    fn cancel_prediction(&mut self, now: f64) {
+        self.window_gesture = None;
+        self.driver.release_back(now, false, 0.);
+    }
+
+    fn local_prediction_enabled(&mut self, ctx: &Context) -> bool {
+        // Bridged callbacks must use the source window's focus and DPI and
+        // the target's clock. A bare session token cannot bypass that check.
+        if self.window_gesture.is_some() {
+            return false;
+        }
+        if self.accepts_system_back()
+            && ctx.input(window::accepts_back)
+            && window::unobstructed(ctx)
+        {
+            return true;
+        }
+        self.cancel_prediction(ctx.input(|i| i.time));
+        ctx.request_repaint();
+        false
+    }
+
+    fn apply_prediction(&mut self, ctx: &Context, gesture: super::CrossActivityGesture) -> bool {
+        if !self.local_prediction_enabled(ctx) {
+            return false;
+        }
+        if self.set_prediction(gesture) {
+            ctx.request_repaint();
+        }
+        true
+    }
+
+    fn set_prediction(&mut self, gesture: super::CrossActivityGesture) -> bool {
         let previous_depth = self.driver.depth();
         let travel = gesture.progress.clamp(0., super::driver::MAX_PROGRESS);
         let progress = Some(travel);
@@ -732,8 +826,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             self.predictive_progress = progress;
             self.edge = gesture.edge;
             self.touch_delta_y = gesture.touch_delta_y;
-            ctx.request_repaint();
+            return true;
         }
+        false
     }
 
     /// Platform completion is authoritative except for a strong reverse fling.
@@ -744,18 +839,43 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         completed: bool,
         velocity: f32,
     ) -> bool {
-        if self.predictive_session().is_none() {
+        if self.predictive_session().is_none() || !self.local_prediction_enabled(ctx) {
             return false;
         }
         let now = ctx.input(|i| i.time);
+        let popped = self.end_back_at(nav, now, completed, velocity);
+        ctx.request_repaint();
+        popped
+    }
+
+    fn end_back_at(
+        &mut self,
+        nav: &mut NavController<K>,
+        now: f64,
+        completed: bool,
+        velocity: f32,
+    ) -> bool {
         self.reconcile(&nav.back_stack, now);
         let commit = completed && (!velocity.is_finite() || velocity > -1.0);
         // A platform cancellation has no hand-off velocity. In particular,
         // a fast motion that was cancelled by the OS mustn't fling a page
         // past the unload boundary before springing back.
-        let popped = self.release(nav, now, commit, if commit { velocity } else { 0. });
-        ctx.request_repaint();
-        popped
+        self.release(nav, now, commit, if commit { velocity } else { 0. })
+    }
+
+    // Already reconciled. A single pop cannot change the retained prefix.
+    fn discrete_back(&mut self, nav: &mut NavController<K>, now: f64) -> bool {
+        if self.driver.phase() == NavPhase::Gesture {
+            return self.release(nav, now, true, 0.);
+        }
+        if !nav.pop() {
+            return false;
+        }
+        self.swipe = None;
+        self.live -= 1;
+        self.popping = true;
+        self.driver.animate_to(self.live - 1, now);
+        true
     }
 
     fn release(
@@ -766,6 +886,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         velocity: f32,
     ) -> bool {
         self.swipe = None;
+        self.window_gesture = None;
         if self.driver.phase() != NavPhase::Gesture {
             return false;
         }
@@ -811,6 +932,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             .is_some_and(|response| response.sense.senses_click());
         ctx.input(|i| {
             if !i.focused
+                || !window::accepts_back(i)
                 || i.multi_touch().is_some()
                 || i.events.iter().any(|e| {
                     matches!(
@@ -902,7 +1024,29 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     /// Reconcile logical destinations and sample input before painting.
     /// Set input to false for a covered display or if a nested stack owns back.
     pub fn update(&mut self, ctx: &Context, nav: &mut NavController<K>, bounds: Rect, input: bool) {
-        let now = ctx.input(|i| i.time);
+        let _ = self.update_impl(ctx, nav, bounds, input, false);
+        self.driver.parent_lifecycle = NavEntryLifecycle::Resumed;
+    }
+
+    fn update_impl(
+        &mut self,
+        ctx: &Context,
+        nav: &mut NavController<K>,
+        bounds: Rect,
+        input: bool,
+        defer_back: bool,
+    ) -> Option<f64> {
+        self.parent_enabled = input;
+        let (now, focused, back) = ctx.input(|i| {
+            let focused = window::accepts_back(i);
+            let back = if self.accepts_system_back() && focused {
+                i.events.iter().filter_map(back_press).max()
+            } else {
+                None
+            };
+            (i.time, focused, back)
+        });
+        let mut pending = None;
         self.driver.set_cross_activity(self.cross_activity);
         if let Some(swipe) = &mut self.swipe {
             let frame = ctx.cumulative_frame_nr();
@@ -919,27 +1063,30 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         }
         self.driver.advance(now);
         self.reconcile(&nav.back_stack, now);
-        let enabled = input
-            && self.live > 1
-            && ctx.memory(|m| m.top_modal_layer().is_none())
-            && !egui::Popup::is_any_open(ctx);
+        if self.driver.phase() != NavPhase::Gesture {
+            self.window_gesture = None;
+        } else if self.swipe.is_none()
+            && (!self.accepts_system_back()
+                || !self.window_gesture.as_ref().map_or(focused, |owner| {
+                    owner
+                        .upgrade()
+                        .is_some_and(|window| window.accepts_native_back())
+                }))
+        {
+            self.cancel_prediction(now);
+        }
+        let enabled = input && self.live > 1 && window::unobstructed(ctx);
         if !enabled {
             self.release(nav, now, false, 0.0);
         } else if ctx.current_pass_index() == 0 {
-            let back = self.system_back_enabled && ctx.input_mut(take_discrete_back);
-            if back {
-                if self.driver.phase() == NavPhase::Gesture {
-                    // A discrete completion is authoritative even if the
-                    // pointer hasn't reached the swipe commit threshold.
-                    self.release(nav, now, true, 0.0);
-                } else if nav.pop() {
-                    // Already reconciled this pass. A single pop cannot
-                    // change the retained prefix or its route arguments.
-                    self.swipe = None;
-                    self.live -= 1;
-                    self.popping = true;
-                    self.driver.animate_to(self.live - 1, now);
-                }
+            // show() visits parents first. Leave a fresh press available to
+            // the interactive page's descendants until its content returns.
+            // During a drag no descendant can receive input.
+            if defer_back && back == Some(true) && !self.driver.gesture_dragging() {
+                self.swipe = None;
+                pending = Some(now);
+            } else if back.is_some() && ctx.input_mut(take_discrete_back) {
+                self.discrete_back(nav, now);
             } else if let Some(direction) = self.dismiss_direction()
                 && (self.swipe.is_some() || self.driver.phase() != NavPhase::Gesture)
             {
@@ -968,6 +1115,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         if self.swipe.is_none() && ctx.is_being_dragged(self.id.with("back")) {
             ctx.stop_dragging();
         }
+        pending
     }
 
     /// Dragging, springing back, or traversing intermediate pages in a
@@ -999,6 +1147,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
 
     /// Fill the remaining finite space. Each entry receives a stable identity.
     /// Editing the controller inside content starts a new transition next frame.
+    /// Nested displays in the active page get first refusal on discrete Back.
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -1042,7 +1191,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             .ctx()
             .layer_transform_to_global(ui.layer_id())
             .map_or(bounds, |transform| transform * bounds);
-        self.update(ui.ctx(), nav, input_bounds, ui.is_enabled());
+        let pending = self.update_impl(ui.ctx(), nav, input_bounds, ui.is_enabled(), true);
+        self.driver.parent_lifecycle = parent_lifecycle(ui);
         let current = self.current_id();
         if let Some((entry, widget)) = self.focus_owner
             && (Some(entry) != current || !ui.is_enabled())
@@ -1095,13 +1245,18 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         {
             self.focus_owner = None;
         }
-        if nav.back_stack.len() != self.live
+        let changed = nav.back_stack.len() != self.live
             || self
                 .entries
                 .iter()
                 .zip(&nav.back_stack)
-                .any(|(e, key)| e.key != *key)
-        {
+                .any(|(e, key)| e.key != *key);
+        // A handler that already changed the stack has resolved this press.
+        // Never apply a second pop to its replacement route.
+        let popped = pending.is_some_and(|now| {
+            ui.ctx().input_mut(take_discrete_back) && !changed && self.discrete_back(nav, now)
+        });
+        if changed || popped {
             ui.ctx().request_repaint();
         }
     }

@@ -92,7 +92,7 @@ fn hidden_glyphs_neither_allocate_nor_pin_pages() {
     let defs = egui::FontDefinitions::default();
     let face = &defs.font_data["Hack"];
     let font = FontRef::try_from_slice_and_index(&face.font, face.index).unwrap();
-    let r = Request::new(&ctx, face, 24., 1);
+    let mut r = Request::new(&ctx, face, 24., 1);
     let mut cache = Atlas::default();
     let at = |x| Placement {
         pen: pos2(x, 20.),
@@ -106,35 +106,41 @@ fn hidden_glyphs_neither_allocate_nor_pin_pages() {
         .take(1024)
     {
         assert!(matches!(
-            cache.tile(&r, id.0, 0, at(-32. * (1024 - count) as f32)),
+            cache.tile(&mut r, id.0, 0, at(-32. * (1024 - count) as f32)),
             Some(Lookup::Outside)
         ));
         count += 1;
     }
     assert_eq!(count, 1024);
     assert!(cache.pages.is_empty());
-    assert!(cache.tile(&r, font.glyph_id(' ').0, 0, at(0.)).is_none());
+    assert!(
+        cache
+            .tile(&mut r, font.glyph_id(' ').0, 0, at(0.))
+            .is_none()
+    );
+    assert!(r.rasterizer.is_none());
 
     let id = font.glyph_id('A').0;
-    let Some(Lookup::Ready { rect, .. }) = cache.tile(&r, id, 0, at(174.)) else {
+    let Some(Lookup::Ready { rect, .. }) = cache.tile(&mut r, id, 0, at(174.)) else {
         panic!("the visible edge of A must reach the atlas");
     };
     assert!(rect.left() < 100. && rect.right() > 100.);
+    assert!(r.rasterizer.is_some());
     assert_eq!(cache.pages[0].pending.len(), 1);
     cache.finish_pass();
-    let next = Request::new(&ctx, face, 24., 1);
+    let mut next = Request::new(&ctx, face, 24., 1);
     assert!(matches!(
-        cache.tile(&next, id, 0, at(256.)),
+        cache.tile(&mut next, id, 0, at(256.)),
         Some(Lookup::Outside)
     ));
     assert_ne!(cache.pages[0].last_use, cache.pass);
     assert!(matches!(
-        cache.tile(&next, id, 0, at(174.)),
+        cache.tile(&mut next, id, 0, at(174.)),
         Some(Lookup::Ready { rect: other, .. }) if other == rect
     ));
     assert_eq!(cache.pages[0].last_use, cache.pass);
     assert!(cache.pages[0].pending.is_empty());
-    assert!(next.font.get().is_none());
+    assert!(next.font.is_none() && next.rasterizer.is_none());
 }
 
 #[test]

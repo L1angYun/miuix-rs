@@ -46,6 +46,25 @@ fn no_hairline_for_hidden_or_degenerate_borders() {
 }
 
 #[test]
+fn clips_over_the_flat_interior_skip_the_mesh_but_keep_corner_tiles() {
+    let meshes = frame(&Context::default(), 1., |p| {
+        let center = rect().center();
+        for size in [vec2(12., 48.), vec2(120., 10.)] {
+            let interior = p.with_clip_rect(Rect::from_center_size(center, size));
+            squircle_border(
+                &interior,
+                rect(),
+                16.,
+                PathStroke::new_uv(2_f32, |_, _| panic!("inside the hole")),
+            );
+        }
+        let tile = Rect::from_min_size(rect().min + vec2(4., 4.), vec2(2., 2.));
+        squircle_border(&p.with_clip_rect(tile), rect(), 16., (2., Color32::WHITE));
+    });
+    assert_eq!(meshes.len(), 1);
+}
+
+#[test]
 fn corner_limits_and_extension_are_applied_to_the_outer_edge() {
     let ctx = Context::default();
     ctx.tessellation_options_mut(|o| o.feathering = false);
@@ -185,6 +204,28 @@ fn moving_and_recoloring_never_reuses_an_already_translated_vertex() {
         assert!(actual.is_valid() && !actual.indices.is_empty());
         assert_eq!(actual.vertices, cold.vertices);
         assert_eq!(actual.indices, cold.indices);
+    }
+}
+
+#[test]
+fn width_animation_reuses_only_compatible_outer_rings() {
+    let mut builder = Builder::default();
+    for (radius, feather) in [(15., 0.), (15., 1.), (32., 1.), (32., 0.5)] {
+        for width in [1., 2., 16., 32., 48., 0.25, 0.5, 1.] {
+            let key = Key {
+                rect: rect(),
+                radius,
+                extension: 1.5,
+                width,
+                feather,
+                ink: Color32::RED,
+            };
+            let warm = builder.compute(key);
+            let fresh = Builder::default().compute(key);
+            assert!(!warm.indices.is_empty());
+            assert_eq!(warm.vertices, fresh.vertices);
+            assert_eq!(warm.indices, fresh.indices);
+        }
     }
 }
 

@@ -222,6 +222,51 @@ fn transparent_motion_keeps_its_phase_without_scheduling_invisible_frames() {
         frame(&ctx, time, || InfiniteProgressIndicator::new().size(10.));
     }
     assert!(!requested());
+    // A stroke filling the entire diameter is also a stationary disc.
+    for time in [0.9, 1.] {
+        frame(&ctx, time, || {
+            ProgressIndicator::indeterminate()
+                .circular()
+                .stroke_width(30.)
+        });
+    }
+    assert!(!requested());
+}
+
+#[test]
+fn wrapped_smooth_segments_share_one_clipped_mesh_per_end_for_three_passes() {
+    let ctx = Context::default();
+    let fg = Color32::from_white_alpha(92);
+    let bar = || {
+        ProgressIndicator::indeterminate()
+            .width(200.)
+            .foreground_color(fg)
+    };
+    for (time, count) in [(0., 1), (1., 2)] {
+        let (_, shapes) = frame(&ctx, time, bar);
+        let mut segments = 0;
+        for entry in shapes {
+            let Shape::Vec(parts) = entry.shape else {
+                continue;
+            };
+            let [Shape::Mesh(a), Shape::Mesh(b), Shape::Mesh(c)] = &parts[..] else {
+                panic!("expected three draws of the clipped segment");
+            };
+            assert!(std::sync::Arc::ptr_eq(a, b) && std::sync::Arc::ptr_eq(a, c));
+            assert!(a.is_valid() && a.vertices.iter().any(|v| v.color == fg));
+            segments += 1;
+        }
+        assert_eq!(segments, count);
+    }
+    // The midpoint is clear of the cap clip and keeps its three normal paths.
+    let (_, shapes) = frame(&ctx, 1.875, bar);
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|e| matches!(&e.shape, Shape::Path(p) if p.fill == fg))
+            .count(),
+        3
+    );
 }
 
 #[test]

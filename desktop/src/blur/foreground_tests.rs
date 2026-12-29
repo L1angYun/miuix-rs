@@ -6,6 +6,16 @@ use crate::gpu::Gpu;
 use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
 
 #[test]
+fn grain_and_inline_dither_never_run_twice() {
+    assert_eq!(dither_sites(0.0045, 1., 8192.), (0.0045, 0.));
+    assert_eq!(dither_sites(0.005, 1.189, 512.), (0., 0.));
+    assert_eq!(dither_sites(0.005, 2., 4097.), (0., 0.));
+    assert_eq!(dither_sites(0.04, 1., 512.), (0.04, 0.));
+    assert_eq!(dither_sites(0.04, 2., 4096.), (0., 0.04));
+    assert_eq!(dither_sites(0.04, 2., 4097.), (0.04, 0.));
+}
+
+#[test]
 fn quarter_octaves_compensate_prefilter_variance_before_pairing() {
     for (sigma, scale, variance, pairs) in [
         (0.5, 1., 0.25, 0.),

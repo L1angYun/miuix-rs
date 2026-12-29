@@ -365,9 +365,15 @@ fn three_pushes_share_a_transition_and_pop_all_returns_to_home() {
     let third = s.wait(0.6);
     assert_eq!(underneath(&third, "Navigate Test 3"), 1);
     assert!(!s.routes.pages.contains_key(&fourth));
+    let third_id = s.current();
     s.tap(POP_ALL);
     assert_eq!(s.routes.nav.back_stack, ["Home"]);
     s.wait(0.016);
+    assert!(s.routes.pages.contains_key(&third_id));
+    s.wait(0.12);
+    assert_eq!(s.phase(), NavPhase::Programmatic);
+    assert!(!s.routes.pages.contains_key(&third_id));
+    assert!(s.routes.pages.contains_key(&first));
     s.wait(0.6);
     assert_eq!(s.phase(), NavPhase::Idle);
     assert!(s.routes.pages.is_empty());
@@ -646,6 +652,39 @@ fn transition_shield_blocks_a_second_push_on_the_newly_revealed_page() {
             assert_eq!(s.routes.nav.back_stack.len(), 3);
         }
     }
+}
+
+#[test]
+fn a_push_above_an_expansion_uses_the_new_top_clock_in_both_directions() {
+    let mut s = Screen::new();
+    s.routes.style = 1;
+    s.tap(STAR);
+    s.wait(0.016);
+    let expansion = s.current();
+    assert!(s.routes.anchors.contains_key(&expansion));
+    s.wait(0.075);
+    let expansion_depth = 1. + miuix::nav::nav_settle(0.075 / 0.5);
+    assert!((s.routes.display.driver().depth() - expansion_depth).abs() < 0.0001);
+    s.wait(0.5);
+    s.tap(SINGLE);
+    s.wait(0.016);
+    assert_ne!(s.current(), expansion);
+    assert!(s.routes.display.cross_activity);
+    let progress = miuix::nav::cross_activity_easing(0.075 / miuix::nav::CROSS_ACTIVITY_DURATION);
+    s.wait(0.075);
+    assert!((s.routes.display.driver().depth() - (2. + progress)).abs() < 0.0001);
+    s.wait(0.38);
+    assert_eq!(s.phase(), NavPhase::Idle);
+    s.escape();
+    assert_eq!(s.current(), expansion);
+    s.wait(0.075);
+    assert!((s.routes.display.driver().depth() - (3. - progress)).abs() < 0.0001);
+    s.wait(0.38);
+    assert_eq!(s.phase(), NavPhase::Idle);
+    s.escape();
+    s.wait(0.075);
+    let leaving = 2. - miuix::nav::nav_settle(0.075 / 0.5);
+    assert!((s.routes.display.driver().depth() - leaving).abs() < 0.0001);
 }
 
 #[test]

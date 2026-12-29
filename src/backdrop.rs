@@ -31,6 +31,7 @@
 //! ```
 
 mod blend;
+mod clip;
 mod colors;
 mod effects;
 mod level;
@@ -39,8 +40,10 @@ mod software;
 #[cfg(test)]
 mod tests;
 
+pub use clip::BackdropClip;
 pub use colors::{BlendColorEntry, BlurBlendMode, BlurColors, BlurDefaults};
 pub use effects::{BackdropEffect, BackdropEffects, ProgressiveBlur, blur_image};
+pub(crate) use effects::{blur_image_with, map_runs};
 pub use pipeline::{BackdropPipeline, BackdropRegion};
 
 use egui::{
@@ -48,6 +51,11 @@ use egui::{
     epaint::ClippedShape,
 };
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+
+// DrawBackdropModifier.kt uses the consumer extent, excluding its halo, to
+// decide whether a full-resolution grain pass fits in one offscreen layer.
+pub(crate) const MAX_OFFSCREEN_PX: f32 = 4096.;
+pub(crate) const NOISE_GRAIN_THRESHOLD: f32 = 0.005;
 
 fn valid_area(rect: Rect) -> bool {
     rect.is_positive() && rect.is_finite() && rect.size().is_finite()
@@ -262,6 +270,16 @@ impl LayerBackdrop {
         effects: &BackdropEffects,
         render: impl FnOnce(BackdropSample<'_>) -> Option<R>,
     ) -> Option<R> {
+        self.sample_with_transform(ui, rect, effects, |sample, _| render(sample))
+    }
+
+    fn sample_with_transform<R>(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        effects: &BackdropEffects,
+        render: impl FnOnce(BackdropSample<'_>, TSTransform) -> Option<R>,
+    ) -> Option<R> {
         let slot = enter(&self.recording)?;
         let source = slot.as_ref()?;
         let ctx = ui.ctx();
@@ -306,17 +324,20 @@ impl LayerBackdrop {
         {
             return None;
         }
-        render(BackdropSample {
-            ctx,
-            source_id: self.id,
-            shapes: &source.shapes,
-            to_consumer,
-            source_rect,
-            rect,
-            screen_rect,
-            pixels_per_point: ui.pixels_per_point(),
-            effects,
-        })
+        render(
+            BackdropSample {
+                ctx,
+                source_id: self.id,
+                shapes: &source.shapes,
+                to_consumer,
+                source_rect,
+                rect,
+                screen_rect,
+                pixels_per_point: ui.pixels_per_point(),
+                effects,
+            },
+            consumer,
+        )
     }
 }
 

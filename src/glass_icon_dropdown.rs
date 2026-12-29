@@ -22,13 +22,13 @@
 use crate::{
     Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassIcon, GlassIconButton,
     GlassPopupAnchor, GlassSecondaryPopup, GlassSurface, GlassTransformPopup,
-    glass_popup::{MenuOptions, dropdown_row, row_width},
+    glass_popup::{MenuOptions, MenuRows, divider, measure_rows},
     list_popup::{store_popup_state, viewport_key},
     typography::TextStyles,
 };
 use egui::{
     Id, Key, Modifiers, Popup, Rect, Response, TextureId, Ui, Widget, WidgetInfo, WidgetType,
-    emath::RectAlign, vec2,
+    emath::RectAlign,
 };
 
 type Index = (usize, usize);
@@ -223,53 +223,64 @@ impl<'a> GlassIconDropdownMenu<'a> {
                 .is_some_and(|item| !item.children.is_empty())
     }
 
-    fn rows(&self, parent: Option<Index>) -> Vec<Row<'a>> {
-        let mut rows = Vec::new();
-        let mut inherited = true;
+    // The size probe consumes a short prefix. Rendering walks the same
+    // borrowed entries directly, without flattening a menu-sized Vec twice.
+    fn rows(&self, parent: Option<Index>) -> impl Iterator<Item = Row<'a>> + '_ {
         let parent = parent.filter(|&index| self.has_children(index));
         let nested = parent.and_then(|index| self.child(index));
-        if let Some((g, i)) = parent {
-            let entry = self.entries[g];
-            let item = entry.items[i];
-            inherited = entry.enabled && item.enabled;
-            rows.push(Row {
-                index: (g, i),
-                item: item.enabled(true),
-                kind: Kind::Back,
-            });
-            if nested.is_none() {
-                rows.extend(item.children.iter().enumerate().map(|(child, item)| Row {
-                    index: (g, i),
-                    item: item.enabled(inherited && item.enabled),
-                    kind: Kind::Child(child),
-                }));
-                return rows;
+        let header = parent.map(|(g, i)| {
+            let mut item = self.entries[g].items[i].enabled(true);
+            if let Some(&selected) = self.selected.as_deref() {
+                item.selected = selected == (g, i);
             }
-        }
-
-        for (g, entry) in self.entries.iter().enumerate() {
-            let visible = match nested {
+            Row {
+                index: (g, i),
+                item,
+                kind: Kind::Back,
+            }
+        });
+        let inherited =
+            parent.is_none_or(|(g, i)| self.entries[g].enabled && self.entries[g].items[i].enabled);
+        let inline = header.filter(|_| nested.is_none());
+        let children = inline.into_iter().flat_map(move |row| {
+            row.item
+                .children
+                .iter()
+                .enumerate()
+                .map(move |(i, item)| Row {
+                    index: row.index,
+                    item: item.enabled(inherited && item.enabled),
+                    kind: Kind::Child(i),
+                })
+        });
+        let groups = if inline.is_some() {
+            &[][..]
+        } else {
+            self.entries
+        };
+        let rows = groups
+            .iter()
+            .enumerate()
+            .filter(move |&(g, _)| match nested {
                 Some(child) => g == child,
                 None => !self.submenus.iter().any(|&(_, child)| child == g),
-            };
-            if !visible {
-                continue;
-            }
-            for (i, &item) in entry.items.iter().enumerate() {
-                let index = (g, i);
-                let mut item = item.enabled(inherited && entry.enabled && item.enabled);
-                if let Some(&selected) = self.selected.as_deref() {
-                    item.selected = selected == index;
-                }
-                let kind = if nested.is_none() && self.has_children(index) {
-                    Kind::Submenu
-                } else {
-                    Kind::Item
-                };
-                rows.push(Row { index, item, kind });
-            }
-        }
-        rows
+            })
+            .flat_map(move |(g, entry)| {
+                entry.items.iter().enumerate().map(move |(i, item)| {
+                    let index = (g, i);
+                    let mut item = item.enabled(inherited && entry.enabled && item.enabled);
+                    if let Some(&selected) = self.selected.as_deref() {
+                        item.selected = selected == index;
+                    }
+                    let kind = if nested.is_none() && self.has_children(index) {
+                        Kind::Submenu
+                    } else {
+                        Kind::Item
+                    };
+                    Row { index, item, kind }
+                })
+            });
+        header.into_iter().chain(children).chain(rows)
     }
 
     /// Draw the icon and its menu. Activations retain the original group
@@ -341,6 +352,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let rtl = self.rtl.unwrap_or(false);
         let controlled = options.open.is_some();
         let styles = options.text_styles;
+        let sizing = options.sizing.unwrap_or_default();
         let preview = if cascade.is_some() {
             std::mem::take(&mut options.back)
         } else {
@@ -369,9 +381,9 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let primary = menu
             .show_with(
                 options,
-                |ui| menu_width(ui, &self.rows(None)),
+                |ui, width| menu_size(ui, width, self.rows(None)),
                 |ui| {
-                    let hit = panel(ui, id, &self.rows(None), restore, rtl, 0.);
+                    let hit = panel(ui, id, self.rows(None), restore, rtl, 0.);
                     if let Some((row, _)) = hit
                         && row.kind == Kind::Item
                     {
@@ -400,13 +412,18 @@ impl<'a> GlassIconDropdownMenu<'a> {
             .window_bounds(host)
             .primary(id, crate::glass_popup::origin(trigger), visibility)
             .surface(self.secondary.unwrap_or(self.surface))
+            .sizing(sizing)
             .width(source.width())
             .right_to_left(rtl)
             .back_progress(preview)
-            .show(ctx, &mut child_open, |ui| {
-                let mut render = |ui: &mut Ui| {
+            .show_with(
+                ctx,
+                &mut child_open,
+                styles,
+                Some(|ui: &Ui, width| menu_size(ui, width, self.rows(cascade.map(|s| s.parent)))),
+                |ui| {
                     let rows = self.rows(cascade.map(|s| s.parent));
-                    let hit = panel(ui, path_id, &rows, None, rtl, turn);
+                    let hit = panel(ui, path_id, rows, None, rtl, turn);
                     if let Some((row, _)) = hit {
                         match row.kind {
                             Kind::Child(index) => {
@@ -426,13 +443,8 @@ impl<'a> GlassIconDropdownMenu<'a> {
                         }
                     }
                     hit
-                };
-                if let Some(styles) = styles {
-                    styles.scope(ui, render).inner
-                } else {
-                    render(ui)
-                }
-            })
+                },
+            )
             .and_then(|result| result.inner);
         let hit = child.or(primary);
         let activated = hit
@@ -505,45 +517,56 @@ impl Widget for GlassIconDropdownMenu<'_> {
     }
 }
 
-fn menu_width(ui: &Ui, rows: &[Row<'_>]) -> f32 {
-    rows.iter()
-        .map(|row| row_width(ui, row.item, matches!(row.kind, Kind::Back | Kind::Submenu)))
-        .fold(0., f32::max)
+impl Row<'_> {
+    // A submenu header is a separate group even for inline children, whose
+    // public activation index still belongs to that same parent.
+    fn section(self) -> usize {
+        if self.kind == Kind::Back {
+            usize::MAX
+        } else {
+            self.index.0
+        }
+    }
+
+    fn has_arrow(self) -> bool {
+        matches!(self.kind, Kind::Back | Kind::Submenu)
+    }
+}
+
+fn menu_size<'a>(ui: &Ui, width: bool, rows: impl Iterator<Item = Row<'a>>) -> egui::Vec2 {
+    measure_rows(
+        ui,
+        width,
+        rows.map(|row| (row.section(), row.item, row.has_arrow())),
+    )
 }
 
 fn panel<'a>(
     ui: &mut Ui,
     id: Id,
-    rows: &[Row<'a>],
+    rows: impl Iterator<Item = Row<'a>>,
     restore: Option<Index>,
     rtl: bool,
     turn: f32,
 ) -> Option<(Row<'a>, Rect)> {
     let p = Colors::of(ui);
-    let mut hits = Vec::with_capacity(rows.len());
+    let layout = MenuRows::new(ui, &p, rtl);
+    let mut focus = crate::glass_popup::MenuFocus::new(ui);
+    let mut previous = None;
     let mut result = None;
-    for (i, &row) in rows.iter().enumerate() {
-        if i > 0 && (rows[i - 1].kind == Kind::Back || rows[i - 1].index.0 != row.index.0) {
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 16.));
-            let thickness = 0.5f32.max(1. / ui.pixels_per_point());
-            ui.painter().rect_filled(
-                Rect::from_center_size(
-                    rect.center(),
-                    vec2((rect.width() - 40.).max(0.), thickness),
-                ),
-                0.,
-                p.divider_line,
-            );
+    let mut forward = None;
+    for row in rows {
+        let section = row.section();
+        if previous
+            .replace(section)
+            .is_some_and(|last| last != section)
+        {
+            divider(ui, &p);
         }
         let item = row.item;
-        let arrow = matches!(row.kind, Kind::Submenu | Kind::Back).then_some(turn);
-        let hit = ui
-            .push_id((id, row.index, row.kind), |ui| {
-                ui.add_enabled_ui(item.enabled, |ui| dropdown_row(ui, item, &p, arrow, rtl))
-                    .inner
-            })
-            .inner;
-        if matches!(row.kind, Kind::Submenu | Kind::Back) {
+        let arrow = row.has_arrow().then_some(turn);
+        let hit = layout.show(ui, (id, row.index, row.kind), item, arrow);
+        if row.has_arrow() {
             hit.widget_info(|| {
                 let name = if row.kind == Kind::Back {
                     format!("Back from {}", item.text)
@@ -553,65 +576,30 @@ fn panel<'a>(
                 WidgetInfo::labeled(WidgetType::Button, hit.enabled(), name)
             });
         }
-        if hit.gained_focus() {
-            hit.scroll_to_me(None);
-        }
-        if hit.has_focus() {
-            ui.memory_mut(|memory| {
-                memory.set_focus_lock_filter(
-                    hit.id,
-                    egui::EventFilter {
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        ..Default::default()
-                    },
-                )
-            });
+        if focus.observe(
+            &hit,
+            Some(row.index) == restore,
+            row.kind == Kind::Back,
+            item.selected,
+        ) && row.kind == Kind::Submenu
+        {
+            forward = Some((row, hit.rect));
         }
         if hit.enabled() && hit.clicked() {
             result = Some((row, hit.rect));
         }
-        hits.push(hit);
     }
-
-    let focused = hits.iter().position(Response::has_focus);
-    let key = |k| ui.input_mut(|input| input.consume_key(Modifiers::NONE, k));
-    let focus = if let Some(i) = focused {
-        let up = key(Key::ArrowUp);
-        if up || key(Key::ArrowDown) {
-            let n = rows.len();
-            (1..=n)
-                .map(|step| {
-                    if up {
-                        (i + n - step) % n
-                    } else {
-                        (i + step) % n
-                    }
-                })
-                .find(|&next| hits[next].enabled())
-        } else {
-            if hits[i].enabled()
-                && rows[i].kind == Kind::Submenu
-                && key(if rtl { Key::ArrowLeft } else { Key::ArrowRight })
-            {
-                result = Some((rows[i], hits[i].rect));
-            }
-            None
-        }
-    } else {
-        (0..rows.len())
-            .filter(|&i| hits[i].enabled())
-            .min_by_key(|&i| {
-                (
-                    Some(rows[i].index) != restore,
-                    rows[i].kind == Kind::Back,
-                    !rows[i].item.selected,
-                )
-            })
-    };
-    if let Some(i) = focus {
-        hits[i].request_focus();
-        hits[i].scroll_to_me(None);
+    if !focus.finish(ui, true)
+        && result.is_none()
+        && forward.is_some()
+        && ui.input_mut(|input| {
+            input.consume_key(
+                Modifiers::NONE,
+                if rtl { Key::ArrowLeft } else { Key::ArrowRight },
+            )
+        })
+    {
+        return forward;
     }
     result
 }
@@ -619,6 +607,7 @@ fn panel<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::vec2;
 
     #[test]
     fn empty_groups_preserve_indices_and_disabled_state() {
@@ -631,7 +620,7 @@ mod tests {
             DropdownEntry::new(&items).enabled(false),
         ];
         let menu = GlassIconDropdownMenu::new("⋮", "Options", &groups);
-        let rows = menu.rows(None);
+        let rows: Vec<_> = menu.rows(None).collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].index, (1, 0));
         assert!(rows[0].item.selected);
@@ -648,11 +637,11 @@ mod tests {
         let menu = GlassIconDropdownMenu::new("⋮", "Options", &groups)
             .submenu((0, 0), 1)
             .selected(&mut selected);
-        let primary = menu.rows(None);
+        let primary: Vec<_> = menu.rows(None).collect();
         assert_eq!(primary.len(), 1);
         assert_eq!(primary[0].kind, Kind::Submenu);
         assert!(menu.collapses());
-        let rows = menu.rows(Some((0, 0)));
+        let rows: Vec<_> = menu.rows(Some((0, 0))).collect();
         assert_eq!(rows[0].kind, Kind::Back);
         assert!(rows[0].item.enabled);
         assert!(rows[1..].iter().all(|r| !r.item.enabled));
@@ -673,7 +662,7 @@ mod tests {
             .collapse_on_selection(false);
         assert!(menu.child((0, 0)).is_none());
         assert!(!menu.collapses());
-        let rows = menu.rows(Some((8, 3)));
+        let rows: Vec<_> = menu.rows(Some((8, 3))).collect();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].kind, Kind::Item);
         assert!(rows[0].item.enabled);

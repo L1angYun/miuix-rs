@@ -2,7 +2,191 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{Context, Event, Modifiers, PointerButton, RawInput, TouchPhase, pos2};
+use egui::{Context, Event, Modifiers, PointerButton, RawInput, TouchPhase, pos2, vec2};
+use std::sync::Arc;
+
+#[test]
+fn trailing_action_uses_the_selected_stroke_and_float_shadow_independently() {
+    let ctx = Context::default();
+    let texture = TextureId::User(71);
+    let base = GlassIconButton::new("S", "Search")
+        .backdrop_texture(texture)
+        .size(54.)
+        .icon_size(28.);
+    let render = |button: GlassIconButton<'_>| {
+        let mut bounds = Rect::NOTHING;
+        let shapes = frame(&ctx, 0., vec![], |ui| bounds = ui.add(button).rect);
+        assert_eq!(bounds.size(), Vec2::splat(54.));
+        assert!(matches!(shapes.last(), Some(Shape::Text(_))));
+        let meshes = shapes
+            .into_iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (bounds, meshes)
+    };
+    let (rect, defaults) = render(base);
+    assert_eq!(defaults.len(), 3);
+    assert_eq!(defaults[0].texture_id, texture);
+
+    let stroke = EdgeStroke::middle(false);
+    let custom = base
+        .edge_stroke(Some(stroke))
+        .shadow_style(GlassShadow::FLOAT);
+    let (bounds, meshes) = render(custom);
+    assert_eq!(bounds, rect);
+    let path = GlassShape::CAPSULE.contour(rect, false);
+    let shadow = GlassShadow::FLOAT.mesh(&path, 1., 1.);
+    let edge = crate::glass_effect::lighting(&path, rect, 1., 1., Some(stroke), None);
+    assert_eq!(meshes.len(), 3);
+    assert_eq!(*meshes[0], shadow);
+    assert_eq!(meshes[1], defaults[0]);
+    assert_eq!(*meshes[2], edge);
+    assert_eq!(render(custom.edge_stroke(None)).1, meshes[..2]);
+    assert_eq!(render(custom.shadow_style(None)).1, meshes[1..]);
+    assert_eq!(render(custom.stroke(false).shadow(false)).1, meshes[1..2]);
+    assert_eq!(render(base).1, defaults);
+}
+
+#[test]
+fn transparent_header_button_keeps_ink_and_press_feedback_without_a_backdrop_draw() {
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let draw = |events| {
+        frame(&ctx, 0., events, |ui| {
+            ui.add(
+                GlassIconButton::new("X", "Close")
+                    .backdrop_texture(TextureId::User(42))
+                    .surface_alpha(0.),
+            );
+        })
+    };
+    let idle = draw(vec![]);
+    let pos = pos2(22., 22.);
+    let down = draw(vec![Event::PointerMoved(pos), button(pos, true)]);
+    assert!(fills(&idle).is_empty());
+    assert_eq!(fills(&down), vec![Color32::from_black_alpha(26)]);
+    for shapes in [idle, down] {
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Text(_))));
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Mesh(_))));
+    }
+}
+
+#[test]
+fn overlays_reuse_full_strength_meshes_across_fades_and_evict_idle_styles() {
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    let rect = Rect::from_min_size(pos2(40.37, 30.63), vec2(180., 110.));
+    let render = |surface: GlassSurface| {
+        frame(&ctx, 0., vec![], |ui| surface.paint(ui, rect))
+            .into_iter()
+            .filter_map(|s| match s {
+                Shape::Mesh(m) if m.texture_id == TextureId::default() => Some(m),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let shape = GlassShape::corners(20., 24., 0., 10.);
+    let surface = GlassSurface::new().shape(shape);
+    let path = shape.contour(rect, false);
+    let edge =
+        crate::glass_effect::lighting(&path, rect, 1., 1., Some(EdgeStroke::small(false)), None);
+    for explicit in [false, true] {
+        let surface = if explicit {
+            surface.shadow_style(GlassShadow::LOW)
+        } else {
+            surface
+        };
+        let original = render(surface);
+        assert_eq!(original.len(), 2);
+        assert_eq!(original[1].vertices, edge.vertices);
+        if !explicit {
+            // The shadow has no stroke samples, and the lit edge has no
+            // distant shadow samples or solid interior.
+            assert_eq!(original[0].vertices.len(), path.len() * 7);
+            assert!(
+                original[1]
+                    .vertices
+                    .iter()
+                    .all(|v| rect.expand(0.5).contains(v.pos))
+            );
+        }
+        for alpha in [0.25, 0.6, 1.] {
+            let faded = render(
+                surface
+                    .surface_alpha(alpha)
+                    .backdrop_texture(TextureId::User(7)),
+            );
+            assert_eq!(faded.len(), 2);
+            let reference = crate::glass_effect::lighting(
+                &path,
+                rect,
+                1.,
+                alpha,
+                Some(EdgeStroke::small(false)),
+                None,
+            );
+            let check = |cached: &Mesh, direct: &Mesh| {
+                assert_eq!(cached.indices, direct.indices);
+                assert_eq!(cached.vertices.len(), direct.vertices.len());
+                for (a, b) in cached.vertices.iter().zip(&direct.vertices) {
+                    assert_eq!(a.pos, b.pos);
+                    assert!((0..4).all(|i| a.color[i].abs_diff(b.color[i]) <= 1));
+                }
+            };
+            check(&faded[1], &reference);
+            if explicit {
+                check(&faded[0], &GlassShadow::LOW.mesh(&path, 1., alpha));
+            }
+            for (base, actual) in original.iter().zip(faded) {
+                assert_eq!(Arc::ptr_eq(base, &actual), alpha == 1.);
+                assert_eq!(base.indices, actual.indices);
+                for (a, b) in base.vertices.iter().zip(&actual.vertices) {
+                    assert_eq!(a.pos, b.pos);
+                    assert_eq!(a.color.gamma_multiply(alpha), b.color);
+                }
+            }
+        }
+        let mirrored = render(surface.right_to_left(true));
+        for (a, b) in original.iter().zip(&mirrored) {
+            assert_ne!(a.vertices, b.vertices);
+        }
+        let weak = Arc::downgrade(&mirrored[1]);
+        drop(mirrored);
+        assert!(weak.upgrade().is_some());
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+#[test]
+fn overbright_strokes_fade_before_saturation() {
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(12., 20.), vec2(151., 77.));
+    let stroke = EdgeStroke {
+        color: Color32::RED,
+        primary: crate::EdgeLightSource::new(0.5, 0., 0., 12.),
+        ..EdgeStroke::middle(false)
+    };
+    let path = GlassShape::default().contour(rect, false);
+    for alpha in [1., 0.5, 0.25] {
+        let shapes = frame(&ctx, 0., vec![], |ui| {
+            GlassSurface::new()
+                .shadow(false)
+                .edge_stroke(stroke)
+                .surface_alpha(alpha)
+                .paint(ui, rect);
+        });
+        let Some(Shape::Mesh(actual)) = shapes.last() else {
+            panic!("missing edge");
+        };
+        let expected = crate::glass_effect::lighting(&path, rect, 1., alpha, Some(stroke), None);
+        assert_eq!(actual.vertices, expected.vertices);
+    }
+}
 
 #[test]
 fn background_threshold_is_linear_srgb() {

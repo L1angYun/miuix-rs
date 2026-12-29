@@ -6,7 +6,7 @@
 //! image uses two narrow, independently filtered bands (2x then 1x). All
 //! three evaluate the original screen-space gradient, including when clipped.
 
-use super::levels::{BOX_VARIANCE, adjusted_variance, reduction_steps};
+use super::levels::{BOX_VARIANCE, MAX_SIDE, adjusted_variance, reduction_steps};
 use super::{Blur, Extra, FilterPass, Layer, Params, Recording, TextureView, blur_image};
 
 pub(super) fn exponent(sigma: f32) -> usize {
@@ -268,9 +268,12 @@ impl Plan {
         plan.resolve[4..6].copy_from_slice(&gradient.area.origin);
         plan.resolve[8..10].copy_from_slice(&grid.origin);
         plan.resolve[10] = primary.scale;
-        // Small noise is carried by the primary level. Deliberate grain is
-        // applied per output pixel, before compositing the clear-end bands.
-        plan.resolve[15] = if params[15] > 0.005 { params[15] } else { 0. };
+        // A reduced progressive stack never stretches dither across pixels.
+        // DrawBackdropModifier only allocates a fine grain layer within budget.
+        let [width, height] = gradient.area.size;
+        if params[15] > super::NOISE_GRAIN_THRESHOLD && width.max(height) as f32 <= MAX_SIDE {
+            plan.resolve[15] = params[15];
+        }
         plan.resolve[19] = 1.;
         for (slot, kernel) in [(1, bridge), (2, fine)] {
             let mask_only = slot == 2 && kernel.radius < 1.2 * density;
@@ -349,9 +352,6 @@ impl Plan {
             }
             if axis == 1 && kernel.threshold == 0. {
                 p[16..18].copy_from_slice(&params[16..18]);
-                if params[15] <= 0.005 {
-                    p[15] = (params[15] * 2.).min(0.009);
-                }
             }
             input = Some(self.add(input, grid.size, p));
         }

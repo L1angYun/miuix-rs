@@ -30,6 +30,7 @@ mod gesture_tests;
 mod snapshot;
 pub use display::{
     NavDisplay, NavExpansionHost, NavLayer, NavPredictiveBackSession, NavSwipeDirection,
+    WindowNavigationEventBridge, WindowNavigationEventScope,
 };
 pub use driver::{
     NavBackEvent, NavDriver, NavPhase, NavPredictiveBackStream, nav_back_commit_decision,

@@ -6,18 +6,18 @@
 //!
 //! Buttons use egui's native click sense for pointer, Enter and Space
 //! activation. All widgets respect `Ui::add_enabled` and disabled scopes.
-//! Use a Miuix vector symbol or a glyph in the application's proportional font.
+//! Use a Miuix vector symbol, a font glyph, or a custom content slot.
 
 use crate::{
     Symbol,
     easing::folme_spring,
-    geometry::fill_squircle,
+    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
     press_feedback::{Motion, PressInput},
     theme::Palette,
 };
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Rect, Response, Sense, StrokeKind, Ui, Vec2, Widget,
-    WidgetInfo, WidgetType, vec2,
+    Align2, Color32, CursorIcon, Direction, FontId, Layout, Rect, Response, Sense, Shape,
+    StrokeKind, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType, vec2,
 };
 
 /// Accept either a native Miuix vector symbol or an application font glyph.
@@ -40,15 +40,20 @@ impl<'a> From<&'a str> for ButtonIcon<'a> {
 }
 
 /// A compact, circular icon button with a default diameter of 40 points.
-pub type IconButton<'a> = GlyphButton<'a, false>;
+pub type IconButton<'a, C = fn(&mut Ui)> = GlyphButton<'a, false, C>;
 
 /// A circular primary action button with a default diameter of 60 points.
-pub type FloatingActionButton<'a> = GlyphButton<'a, true>;
+pub type FloatingActionButton<'a, C = fn(&mut Ui)> = GlyphButton<'a, true, C>;
+
+enum FaceContent<'a, C> {
+    Icon(ButtonIcon<'a>),
+    Custom(C),
+}
 
 /// Shared implementation of the two glyph button variants.
 #[must_use = "Add this widget with ui.add(...)"]
-pub struct GlyphButton<'a, const FLOATING: bool> {
-    icon: ButtonIcon<'a>,
+pub struct GlyphButton<'a, const FLOATING: bool, C = fn(&mut Ui)> {
+    content: FaceContent<'a, C>,
     label: &'a str,
     primary: bool,
     ink: Option<Color32>,
@@ -62,8 +67,38 @@ pub struct GlyphButton<'a, const FLOATING: bool> {
 impl<'a, const FLOATING: bool> GlyphButton<'a, FLOATING> {
     /// Creates a button with a visible glyph and an accessible name.
     pub fn new(glyph: &'a str, label: &'a str) -> Self {
+        Self::with_content(label, FaceContent::Icon(ButtonIcon::Glyph(glyph)))
+    }
+
+    /// Use the native Miuix vector path at the standard 24 point icon size.
+    pub fn symbol(symbol: Symbol, label: &'a str) -> Self {
+        Self::with_content(label, FaceContent::Icon(ButtonIcon::Symbol(symbol)))
+    }
+
+    /// Center custom content inside the button. The label supplies the
+    /// accessible name and tooltip. Icons and text inherit the button tint.
+    ///
+    /// The slot runs only when visible. Give it a single decorative widget
+    /// or use its painter for a composite graphic. The button owns activation.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// use miuix::{FloatingActionButton, InfiniteProgressIndicator};
+    /// ui.add(FloatingActionButton::custom("Uploading", |ui| {
+    ///     let ink = ui.visuals().text_color();
+    ///     ui.add(InfiniteProgressIndicator::new().color(ink));
+    /// }).shadow_elevation(2.0));
+    /// # }
+    /// ```
+    pub fn custom<C: FnOnce(&mut Ui)>(label: &'a str, content: C) -> GlyphButton<'a, FLOATING, C> {
+        GlyphButton::with_content(label, FaceContent::Custom(content))
+    }
+}
+
+impl<'a, const FLOATING: bool, C> GlyphButton<'a, FLOATING, C> {
+    fn with_content(label: &'a str, content: FaceContent<'a, C>) -> Self {
         Self {
-            icon: ButtonIcon::Glyph(glyph),
+            content,
             label,
             primary: FLOATING,
             ink: None,
@@ -72,14 +107,6 @@ impl<'a, const FLOATING: bool> GlyphButton<'a, FLOATING> {
             radius: None,
             elevation: if FLOATING { 4. } else { 0. },
             held: false,
-        }
-    }
-
-    /// Use the native Miuix vector path at the standard 24 point icon size.
-    pub fn symbol(symbol: Symbol, label: &'a str) -> Self {
-        Self {
-            icon: ButtonIcon::Symbol(symbol),
-            ..Self::new("", label)
         }
     }
 
@@ -141,7 +168,7 @@ impl<'a, const FLOATING: bool> GlyphButton<'a, FLOATING> {
     }
 }
 
-impl GlyphButton<'_, true> {
+impl<C> GlyphButton<'_, true, C> {
     /// Override the floating button's primary fill, including transparent fills.
     pub fn container_color(self, color: Color32) -> Self {
         self.background_color(color)
@@ -312,7 +339,44 @@ fn paint_face(
     }
 }
 
-impl<const FLOATING: bool> Widget for GlyphButton<'_, FLOATING> {
+fn paint_content(
+    ui: &mut Ui,
+    face: Rect,
+    radius: f32,
+    ink: Color32,
+    content: impl FnOnce(&mut Ui),
+) {
+    let direction = if crate::controls::reading_rtl(ui) {
+        Direction::RightToLeft
+    } else {
+        Direction::LeftToRight
+    };
+    let mut body = ui.new_child(
+        UiBuilder::new()
+            .id_salt(ui.next_auto_id())
+            .max_rect(face)
+            .layout(Layout::centered_and_justified(direction))
+            .ui_stack_info(crate::text::content_scope()),
+    );
+    body.shrink_clip_rect(face);
+    body.style_mut().interaction.selectable_labels = false;
+    body.visuals_mut().override_text_color = Some(ink);
+    // Only the content is clipped. The shadow, indication and focus ring
+    // are already painted, and interior widgets keep their native shapes.
+    let first = (radius > 0.).then(|| ui.painter().add(Shape::Noop));
+    content(&mut body);
+    if let Some(first) = first {
+        let extension = if radius >= face.size().min_elem() * 0.5 {
+            1.
+        } else {
+            DEFAULT_EXTENSION
+        };
+        let path = squircle_points_with_extension(face, radius, extension);
+        crate::material::clip::surface(ui, first, face, &path);
+    }
+}
+
+impl<const FLOATING: bool, C: FnOnce(&mut Ui)> Widget for GlyphButton<'_, FLOATING, C> {
     fn ui(self, ui: &mut Ui) -> Response {
         let mut available = ui.available_size();
         // A plain horizontal egui row starts at interact_size.y (usually
@@ -327,9 +391,16 @@ impl<const FLOATING: bool> Widget for GlyphButton<'_, FLOATING> {
         };
         let side = size.min_elem();
         if side < 4. {
-            return ui.allocate_exact_size(size, Sense::hover()).1;
+            let response = ui.allocate_exact_size(size, Sense::hover()).1;
+            if matches!(self.content, FaceContent::Custom(_)) {
+                ui.skip_ahead_auto_ids(1);
+            }
+            return response;
         }
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+        // Filter before semantics and indication. A synthesized release can
+        // arrive one frame after cancellation and must not start the hold.
+        crate::controls::cancel_press(ui, &mut response);
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
@@ -371,18 +442,18 @@ impl<const FLOATING: bool> Widget for GlyphButton<'_, FLOATING> {
                 fg,
                 overlay,
             );
-            let painter = ui.painter_at(rect);
-            match self.icon {
-                ButtonIcon::Symbol(symbol) => {
+            match self.content {
+                FaceContent::Custom(content) => paint_content(ui, rect, radius, fg, content),
+                FaceContent::Icon(ButtonIcon::Symbol(symbol)) => {
                     let size = 24_f32.min(side);
                     symbol.paint(
-                        &painter,
+                        &ui.painter_at(rect),
                         Rect::from_center_size(rect.center(), Vec2::splat(size)),
                         fg,
                     );
                 }
-                ButtonIcon::Glyph(glyph) => {
-                    painter.text(
+                FaceContent::Icon(ButtonIcon::Glyph(glyph)) => {
+                    ui.painter_at(rect).text(
                         rect.center(),
                         Align2::CENTER_CENTER,
                         glyph,
@@ -391,6 +462,10 @@ impl<const FLOATING: bool> Widget for GlyphButton<'_, FLOATING> {
                     );
                 }
             }
+        } else if matches!(self.content, FaceContent::Custom(_)) {
+            // Reserve the child UI's ID without building it or scheduling
+            // hidden animations. Sibling IDs remain stable while scrolling.
+            ui.skip_ahead_auto_ids(1);
         }
         response
             .on_hover_cursor(CursorIcon::PointingHand)

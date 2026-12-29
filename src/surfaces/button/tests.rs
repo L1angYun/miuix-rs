@@ -2,7 +2,7 @@
 // Physical paint bounds shared by Button and TabRow.
 use super::*;
 use crate::typography::{FontWeight, set_platform_metrics};
-use egui::{CentralPanel, Context, Frame, FullOutput, Pos2, RawInput, ViewportId};
+use egui::{CentralPanel, Context, Event, Frame, FullOutput, Pos2, RawInput, ViewportId};
 
 const SCALE: f32 = 1.75;
 
@@ -122,4 +122,207 @@ fn compact_and_subpixel_surfaces_keep_their_geometry() {
     assert_eq!(surface_bounds(row, SCALE, false), row);
     let tiny = Rect::from_min_size(Pos2::ZERO, vec2(0.125, 42.));
     assert_eq!(surface_bounds(tiny, SCALE, true), tiny);
+}
+
+#[test]
+fn disabled_primary_uses_the_button_role_in_both_disabled_scopes() {
+    let ctx = desktop();
+    let mut colors = Colors::fixed(false);
+    colors.disabled_primary = Color32::GREEN;
+    colors.disabled_primary_button = Color32::RED;
+    colors.disabled_on_primary_button = Color32::BLUE;
+    colors.apply(&ctx);
+    for (time, outer) in [(0., false), (0.1, true)] {
+        let mut rect = Rect::NOTHING;
+        let output = draw(&ctx, time, |ui| {
+            let r = ui.add_enabled(!outer, Button::new("Save").primary().enabled(outer));
+            assert!(!r.enabled());
+            rect = r.rect;
+        });
+        assert_eq!(fill(&output, Color32::RED), rect.round_to_pixels(SCALE));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == "Save" && t.galley.job.sections[0].format.color == Color32::BLUE)));
+    }
+}
+
+fn frame<T>(
+    ctx: &Context,
+    time: f64,
+    events: Vec<Event>,
+    mut show: impl FnMut(&mut Ui) -> T,
+) -> (T, FullOutput) {
+    let mut result = None;
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 360.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        },
+        |ctx| {
+            result = Some(
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, &mut show)
+                    .inner,
+            );
+        },
+    );
+    (result.unwrap(), output)
+}
+
+#[test]
+fn custom_rows_mirror_padding_and_keep_their_measurement_when_disabled() {
+    let colors = ButtonColors {
+        color: Color32::RED,
+        content_color: Color32::WHITE,
+        disabled_color: Color32::GREEN,
+        disabled_content_color: Color32::BLUE,
+    };
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        Palette::LIGHT.apply(&ctx);
+        let mut id = None;
+        for (time, enabled) in [(0., true), (0.1, false), (0.2, true)] {
+            let (row, output) = frame(&ctx, time, vec![], |ui| {
+                ui.with_layout(
+                    Layout::top_down(if rtl { Align::Max } else { Align::Min }),
+                    |ui| {
+                        Button::new("Go")
+                            .primary()
+                            .colors(colors)
+                            .enabled(enabled)
+                            .min_width(100.)
+                            .min_height(34.)
+                            .corner_radius(0.)
+                            .inside_margin(Margin {
+                                left: 14,
+                                right: 2,
+                                top: 3,
+                                bottom: 7,
+                            })
+                            .show(ui, |ui| {
+                                assert_eq!(ui.is_enabled(), enabled);
+                                assert_eq!(
+                                    crate::text::content_color(ui),
+                                    if enabled {
+                                        colors.content_color
+                                    } else {
+                                        colors.disabled_content_color
+                                    }
+                                );
+                                ui.allocate_exact_size(vec2(24., 24.), Sense::hover()).0
+                            })
+                    },
+                )
+                .inner
+            });
+            let r = row.response;
+            assert_eq!(r.enabled(), enabled);
+            assert_eq!(r.rect.size(), vec2(100., 34.));
+            assert_eq!(
+                row.inner.center() - r.rect.center(),
+                vec2(if rtl { -6. } else { 6. }, -2.)
+            );
+            let bg = if enabled {
+                colors.color
+            } else {
+                colors.disabled_color
+            };
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Path(p)
+                if p.fill == bg && p.points.len() == 4 && Rect::from_points(&p.points) == r.rect))
+            );
+            if let Some(previous) = id.replace(r.id) {
+                assert_eq!(r.id, previous);
+                assert_eq!(output.platform_output.num_completed_passes, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_text_can_shrink_below_default_minima_and_fixed_width_wins() {
+    frame(&Context::default(), 0., vec![], |ui| {
+        let button = || Button::new("X").min_height(0.).inside_margin(Vec2::ZERO);
+        let small = ui.add(button().min_width(0.));
+        assert_eq!(small.rect.height(), 20.5);
+        assert!(small.rect.width() < 58.);
+        assert_eq!(
+            ui.add(button().min_width(128.).width(80.)).rect.width(),
+            80.
+        );
+    });
+}
+
+fn press(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn completed_tap_holds_indication_for_200_ms_unless_suppressed() {
+    for indicate in [true, false] {
+        let ctx = Context::default();
+        Palette::DARK.apply(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |t, events| {
+            frame(&ctx, t, events, |ui| {
+                ui.add(Button::new("Tap").show_indication(indicate))
+            })
+        };
+        let p = draw(0., vec![]).0.rect.center();
+        draw(0.1, vec![Event::PointerMoved(p), press(p, true)]);
+        assert!(draw(0.2, vec![press(p, false)]).0.clicked());
+        let ink = Palette::DARK.on_background.gamma_multiply(36. / 255.);
+        let held = |o: &FullOutput| {
+            o.shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Path(path) if path.fill == ink))
+        };
+        assert_eq!(
+            held(&draw(0.39, vec![Event::PointerMoved(egui::pos2(300., 300.))]).1),
+            indicate
+        );
+        assert!(!held(&draw(0.41, vec![]).1));
+    }
+}
+
+#[test]
+fn cancelled_and_interrupted_presses_do_not_activate_the_next_frame() {
+    for cancel in [false, true] {
+        let ctx = Context::default();
+        let draw = |t, events, enabled| {
+            frame(&ctx, t, events, |ui| {
+                ui.add(Button::new("Tap").enabled(enabled))
+            })
+            .0
+        };
+        let p = draw(0., vec![], true).rect.center();
+        draw(0.01, vec![Event::PointerMoved(p), press(p, true)], true);
+        if cancel {
+            draw(
+                0.02,
+                vec![Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Cancel,
+                    pos: p,
+                    force: None,
+                }],
+                true,
+            );
+        } else {
+            assert!(!draw(0.02, vec![], false).enabled());
+        }
+        assert!(!draw(0.03, vec![press(p, false)], true).clicked());
+        assert!(draw(0.04, vec![press(p, true), press(p, false)], true).clicked());
+    }
 }

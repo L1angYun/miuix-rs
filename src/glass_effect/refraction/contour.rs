@@ -16,8 +16,7 @@ struct Corner {
 impl Corner {
     fn new(radius: f32, half: Vec2, extension: f32) -> Self {
         // Each axis may independently run out of room at a capsule tip.
-        let r = Vec2::splat(radius);
-        let span = (r * extension).min(r + (half - r) * 0.5);
+        let span = crate::geometry::corner_span(radius, half, extension);
         let exponent = |length: f32| {
             if radius <= 0.0 || length <= radius {
                 return 0.0;

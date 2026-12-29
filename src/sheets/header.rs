@@ -1,16 +1,25 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// BottomSheetContentLayout.kt and GlassMotion.kt (Apache-2.0).
+// BottomSheetContentLayout.kt, GlassHeaderContext.kt and GlassMotion.kt (Apache-2.0).
 
-use egui::{Ui, UiStackInfo};
+use egui::{TextureId, Ui, UiStackInfo};
 
-const MATERIAL: &str = "miuix.sheet.header.material";
+const MATERIAL: &str = "miuix.glass.header.material";
 
-pub(crate) fn material_progress(ui: &Ui) -> f32 {
+#[derive(Clone, Copy)]
+pub(crate) struct HeaderMaterial {
+    pub(crate) alpha: f32,
+    pub(crate) backdrop: Option<TextureId>,
+}
+
+pub(crate) fn material_info(alpha: f32, backdrop: Option<TextureId>) -> UiStackInfo {
+    UiStackInfo::default().with_tag_value(MATERIAL, HeaderMaterial { alpha, backdrop })
+}
+
+pub(crate) fn header_material(ui: &Ui) -> Option<HeaderMaterial> {
     ui.stack()
         .iter()
-        .find_map(|s| s.tags().get_downcast::<f32>(MATERIAL).copied())
-        .unwrap_or(1.)
+        .find_map(|s| s.tags().get_downcast::<HeaderMaterial>(MATERIAL).copied())
 }
 
 // All three animations belong to the current sheet session. A reversed
@@ -32,12 +41,19 @@ impl HeaderMotion {
         )
     }
 
-    pub(super) fn overlay(&mut self, ui: &Ui, scrolled: bool) -> (f32, UiStackInfo) {
+    pub(super) fn reset_overlay(&mut self) {
+        // Switching to a stacked header disposes the floating transition.
+        // A handle press can continue across the switch.
+        self.mask = Tween::default();
+        self.material = Tween::default();
+    }
+
+    pub(super) fn overlay(&mut self, ui: &Ui, scrolled: bool) -> (f32, f32) {
         // GlassMotion.headerBandFade and topBarButtonFloat are independent
         // linear tweens. Only the button surfaces fade, never the title or ink.
         let mask = self.mask.update(ui, scrolled, 0.10, |t| t);
         let alpha = self.material.update(ui, scrolled, 0.35, |t| t);
-        (mask, UiStackInfo::default().with_tag_value(MATERIAL, alpha))
+        (mask, alpha)
     }
 }
 

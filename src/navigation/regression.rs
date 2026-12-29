@@ -217,6 +217,41 @@ fn original_bar_uses_start_center_and_end_with_real_icon_pitch() {
 }
 
 #[test]
+fn docked_cutout_gutters_pass_through_but_the_bottom_spacer_and_disabled_items_consume() {
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut run = |events| {
+        let mut passed = false;
+        let mut clicked = false;
+        frame(&ctx, events, |ui| {
+            passed = ui
+                .interact(ui.max_rect(), Id::new("under"), Sense::click())
+                .clicked();
+            clicked = ui
+                .add(
+                    NavigationBar::new(&mut selected, &["A", "B"])
+                        .icons(&["A", "B"])
+                        .horizontal_insets(28., 28.)
+                        .bottom_inset(20.)
+                        .item_enabled(1, false),
+                )
+                .clicked();
+        });
+        (passed, clicked)
+    };
+    run(vec![]);
+    let mut tap = |x, y| {
+        run(vec![Event::PointerMoved(pos2(x, y)), button(x, y, true)]);
+        run(vec![button(x, y, false)])
+    };
+    assert_eq!(tap(12., 25.), (true, false));
+    assert_eq!(tap(408., 25.), (true, false));
+    assert_eq!(tap(12., 68.), (false, false));
+    assert_eq!(tap(300., 25.), (false, false));
+    assert_eq!(tap(100., 25.), (false, true));
+}
+
+#[test]
 fn only_inner_gaps_and_disabled_tabs_consume_floating_bar_background_clicks() {
     let ctx = Context::default();
     let mut selected = 0;
@@ -290,6 +325,80 @@ fn pressed_tints_and_selection_update_together() {
     assert_eq!(run(vec![button(300., 20., false)]), (1, 160));
     assert_eq!(run(vec![button(300., 20., true)]), (1, 80));
     assert_eq!(run(vec![button(300., 20., false)]), (1, 160));
+}
+
+#[test]
+fn host_controlled_bars_notify_on_taps_and_reselections_without_moving_selection() {
+    fn run<const FLOAT: bool>() {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |events, controlled| {
+            let mut reports = Vec::new();
+            let mut flags = (false, false);
+            let painted = Cell::new(None);
+            frame(&ctx, events, |ui| {
+                let response = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                        .controlled(controlled)
+                        .on_select(|i| reports.push(i))
+                        .icon_painter(|_, i, _, _, active| {
+                            if active {
+                                painted.set(Some(i));
+                            }
+                        }),
+                );
+                flags = (response.clicked(), response.changed());
+            });
+            (selected, painted.get(), flags, reports)
+        };
+        let tap = |x| vec![button(x, 25., true), button(x, 25., false)];
+        draw(vec![], true);
+        assert_eq!(draw(tap(240.), true), (0, Some(0), (true, false), vec![1]));
+        assert_eq!(draw(tap(180.), true), (0, Some(0), (true, false), vec![0]));
+        let mut batch = tap(240.);
+        batch.extend(tap(240.));
+        batch.extend(tap(180.));
+        assert_eq!(
+            draw(batch, true),
+            (0, Some(0), (true, false), vec![1, 1, 0])
+        );
+        assert_eq!(draw(tap(240.), false), (1, Some(1), (true, true), vec![1]));
+        assert_eq!(draw(tap(240.), false), (1, Some(1), (true, false), vec![1]));
+    }
+    run::<false>();
+    run::<true>();
+}
+
+#[test]
+fn ordered_key_releases_report_once_even_if_the_bar_is_measured_again() {
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut draw = |events, discard| {
+        let mut reports = Vec::new();
+        let mut passes = Vec::new();
+        frame(&ctx, events, |ui| {
+            let response = ui.add(
+                FloatingNavigationBar::new(&mut selected, &["Home", "More"])
+                    .icons(&["A", "B"])
+                    .on_select(|i| reports.push(i)),
+            );
+            ui.memory_mut(|m| m.request_focus(response.id.with(1_usize)));
+            passes.push((response.clicked(), response.changed()));
+            if discard && ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("test bar layout retry");
+            }
+        });
+        (selected, passes, reports)
+    };
+    draw(vec![], false);
+    let keys = vec![
+        key(Key::Space, true),
+        key(Key::Enter, true),
+        key(Key::Space, false),
+        key(Key::Enter, false),
+    ];
+    assert_eq!(draw(keys, true), (1, vec![(true, true); 2], vec![1, 1]));
+    assert_eq!(draw(vec![], true), (1, vec![(false, false); 2], vec![]));
 }
 
 #[test]

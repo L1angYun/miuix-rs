@@ -47,6 +47,124 @@ fn keyboard(key: Key, pressed: bool) -> Vec<Event> {
 }
 
 #[test]
+fn single_dropdown_and_grouped_spinner_use_their_own_selection_rules() {
+    use crate::{DropdownEntry, DropdownItem, DropdownMenu, DropdownPreference, SpinnerPreference};
+    let items = [
+        DropdownItem::new("First").selected(true),
+        DropdownItem::new("   ").selected(true),
+        DropdownItem::new("Last").selected(true),
+    ];
+    let entry = DropdownEntry::new(&items);
+    let groups = std::slice::from_ref(&entry);
+    for window in [true, false] {
+        let ctx = Context::default();
+        let (_, out) = frame(&ctx, vec![], |ui| {
+            ui.add(DropdownPreference::from_entry("Single", &entry).window(window));
+            ui.add(DropdownPreference::from_entries("Groups", groups).window(window));
+            ui.add(SpinnerPreference::from_entry("Spinner", &entry).window(window));
+            ui.add(DropdownMenu::from_entry("Menu", &entry).window(window));
+            ui.add(DropdownPreference::from_entry("Hidden", &entry).show_value(false));
+            let empty = DropdownPreference::from_entry("Empty", &DropdownEntry::new(&[])).show(ui);
+            assert!(!empty.response.enabled() && !empty.expanded);
+        });
+        let count = |label: &str| {
+            out.shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+                .count()
+        };
+        assert_eq!(count("First"), 1);
+        assert_eq!(count("First\nLast"), 2);
+        assert_eq!(count("Last"), 0);
+    }
+}
+
+#[test]
+fn single_dropdown_keeps_the_first_selection_even_if_it_is_empty() {
+    use crate::{DropdownEntry, DropdownItem, DropdownPreference};
+    let entries = [
+        DropdownItem::new("").selected(true),
+        DropdownItem::new("Later").selected(true),
+    ];
+    let entry = DropdownEntry::new(&entries);
+    let ctx = Context::default();
+    let colors = BasicComponentColors::new(egui::Color32::RED, egui::Color32::GREEN);
+    let (_, out) = frame(&ctx, vec![], |ui| {
+        ui.add_enabled(
+            false,
+            DropdownPreference::from_entry("Mode", &entry)
+                .summary("Fixed")
+                .summary_color(colors),
+        );
+    });
+    assert!(
+        !out.shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Later") })
+    );
+    assert!(out.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Fixed"
+            && t.galley.job.sections[0].format.color == colors.disabled_color)
+    }));
+}
+
+#[test]
+fn dropdown_callbacks_include_reselection_but_ignore_repeated_layout_and_disabled_options() {
+    use crate::{DropdownEntry, DropdownItem, DropdownPreference};
+    let items = [
+        DropdownItem::new("Current").selected(true),
+        DropdownItem::new("Locked").enabled(false),
+    ];
+    let entry = DropdownEntry::new(&items);
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let draw = |events| {
+        let mut changes = Vec::new();
+        let mut clicks = Vec::new();
+        let (out, _) = frame(&ctx, events, |ui| {
+            let result = DropdownPreference::from_entry("Mode", &entry)
+                .on_expanded_change(|open| changes.push(open))
+                .on_item_click(|index| clicks.push(index))
+                .show(ui);
+            if result.expanded && result.response.clicked() {
+                ui.ctx().request_discard("Measure newly opened menu again");
+            }
+            result
+        });
+        (out, changes, clicks)
+    };
+    let initial = draw(vec![]).0;
+    let id = egui::Popup::default_response_id(&initial.response);
+    let trigger = initial.response.rect.center();
+    draw(pointer(trigger, true));
+    let (open, changes, clicks) = draw(pointer(trigger, false));
+    assert!(open.expanded && clicks.is_empty());
+    assert_eq!(changes, [true]);
+    for _ in 0..3 {
+        let (_, changes, clicks) = draw(vec![]);
+        assert!(changes.is_empty() && clicks.is_empty());
+    }
+    let center = |i: usize| {
+        ctx.read_response(id.with((0usize, i)))
+            .unwrap()
+            .rect
+            .center()
+    };
+    let locked = center(1);
+    draw(pointer(locked, true));
+    let (open, changes, clicks) = draw(pointer(locked, false));
+    assert!(open.expanded && changes.is_empty() && clicks.is_empty());
+    let current = center(0);
+    draw(pointer(current, true));
+    let (closed, changes, clicks) = draw(pointer(current, false));
+    assert_eq!(changes, [false]);
+    assert_eq!(clicks, [(0, 0)]);
+    assert!(!closed.expanded);
+    assert_eq!(closed.activated, Some((0, 0)));
+    assert!(items[0].selected);
+}
+
+#[test]
 fn leading_slot_reserves_only_nonempty_width_and_respects_choice_order() {
     for location in [ChoiceLocation::Start, ChoiceLocation::End] {
         for width in [None, Some(0.), Some(20.)] {
@@ -141,6 +259,54 @@ fn auxiliary_clicks_do_not_toggle_the_switch() {
         let (row, after, checked) = draw(pointer(target.rect.center(), false));
         assert!(after[i].clicked());
         assert!(!row.changed() && !row.clicked() && !checked);
+    }
+}
+
+#[test]
+fn moving_a_choice_preserves_focus_on_both_auxiliary_actions() {
+    use ChoiceLocation::{End, Start};
+
+    for radio in [false, true] {
+        let ctx = Context::default();
+        let draw = |events, location| {
+            let mut targets = [None, None];
+            let mut checked = false;
+            let (row, _) = frame(&ctx, events, |ui| {
+                let [leading, trailing] = &mut targets;
+                let button =
+                    |ui: &mut Ui| Some(ui.allocate_response(Vec2::splat(18.), Sense::click()));
+                let start = |ui: &mut Ui| *leading = button(ui);
+                let end = |ui: &mut Ui| *trailing = button(ui);
+                if radio {
+                    ui.add(
+                        RadioButtonPreference::new("Mode", false)
+                            .location(location)
+                            .start_action(start)
+                            .end_actions(end),
+                    )
+                } else {
+                    ui.add(
+                        CheckboxPreference::new("Sync", &mut checked)
+                            .location(location)
+                            .start_action(start)
+                            .end_actions(end),
+                    )
+                }
+            });
+            assert!(!row.clicked() && !row.changed() && !checked);
+            targets.map(Option::unwrap)
+        };
+        for (index, from, to) in [(0, End, Start), (1, Start, End)] {
+            let original = draw(vec![], from);
+            original[index].request_focus();
+            let moved = draw(vec![], to);
+            assert_eq!(original[index].id, moved[index].id);
+            assert!(moved[index].has_focus());
+            let targets = draw(keyboard(Key::Enter, true), to);
+            assert!(targets[index].clicked());
+            assert!(!targets[1 - index].clicked());
+            draw(keyboard(Key::Enter, false), to);
+        }
     }
 }
 

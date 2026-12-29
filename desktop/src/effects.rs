@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Native equivalents of the example BlurSection.kt controls.
 use crate::settings::about::effect::{Clock, Field};
-use egui::{Color32, Context, Id, Rect, Sense, TextureHandle, TextureId, Ui, pos2, vec2};
+use egui::{
+    Align, Color32, Context, Id, Rect, Sense, TextureHandle, TextureId, Ui, Vec2, pos2, vec2,
+};
 use miuix::{
     Card, EdgeLightSource, EdgePeak, EdgeStroke, GlassDropdownPreference, GlassEffect, GlassShape,
-    SliderPreference, SmallTitle, SwitchPreference, geometry::squircle_points,
-    typography::TextStyles,
+    SliderPreference, SmallTitle, SwitchPreference,
+    geometry::squircle_points,
+    typography::{TextStyle, TextStyles, paint_galley},
 };
 use std::sync::{Arc, OnceLock};
 
@@ -322,6 +325,74 @@ fn visible(ui: &Ui, rect: Rect) -> bool {
     ui.is_visible() && rect.intersect(ui.clip_rect()).is_positive()
 }
 
+// BlurSection.kt measures each Box and its children in physical pixels.
+// An odd remainder rounds up independently at each level of the layout.
+fn center_offset_px(parent: Vec2, child: Vec2) -> Vec2 {
+    ((parent - child).max(Vec2::ZERO) * 0.5).round()
+}
+
+fn texture_panel(frame: Rect, density: f32) -> Rect {
+    let outer = (frame.size() * density).round();
+    let size = vec2(outer.x * 0.8, 140. * density).round().min(outer);
+    Rect::from_min_size(
+        frame.min + center_offset_px(outer, size) / density,
+        size / density,
+    )
+}
+
+fn texture_label_origins_px(panel: Vec2, title: Vec2, caption: Vec2, density: f32) -> [Vec2; 2] {
+    let caption_y = title.y + (4. * density).round();
+    let column = vec2(title.x.max(caption.x), caption_y + caption.y);
+    let origin = center_offset_px(panel, column);
+    [
+        origin + vec2(center_offset_px(column, title).x, 0.),
+        origin + vec2(center_offset_px(column, caption).x, caption_y),
+    ]
+}
+
+struct PreviewText {
+    galley: Arc<egui::Galley>,
+    size_px: Vec2,
+    offset: Vec2,
+}
+
+impl PreviewText {
+    fn measure(ui: &Ui, style: TextStyle, label: &str, width_px: f32, align: Align) -> Self {
+        let density = ui.pixels_per_point();
+        let width = width_px / density;
+        // Selection, theme and blend colors can change without changing layout.
+        let galley = if align == Align::Min {
+            style.layout_galley(ui, label, Color32::PLACEHOLDER, width)
+        } else {
+            let mut job = style.layout_job(ui, label, Color32::PLACEHOLDER, width);
+            job.halign = align;
+            job.round_output_to_gui = false;
+            ui.painter().layout_job(job)
+        };
+        // Explicit lines of a centered paragraph share the widest line's
+        // measured box. A soft wrap constrains that box to the panel width.
+        let natural = label.split('\n').try_fold(0_f32, |max, line| {
+            Some(max.max(style.single_line_width(ui, line)?))
+        });
+        let measured = natural.map_or_else(
+            || (galley.size().x * density).ceil(),
+            |points| (points * density).round(),
+        );
+        let size_px = vec2(measured.min(width_px), (galley.size().y * density).round());
+        let offset =
+            style.galley_offset(ui, &galley) + vec2(align.to_factor() * size_px.x / density, 0.);
+        Self {
+            galley,
+            size_px,
+            offset,
+        }
+    }
+
+    fn paint(self, painter: &egui::Painter, top_left: egui::Pos2, color: Color32) {
+        paint_galley(painter, top_left + self.offset, self.galley, color);
+    }
+}
+
 impl Effects {
     pub fn background(&mut self, ui: &Ui, rect: Rect) {
         if !rect.is_positive() || !rect.is_finite() {
@@ -367,7 +438,13 @@ impl Effects {
             "Foreground Blur" => 2,
             _ => 0,
         };
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 280.), Sense::hover());
+        let density = ui.pixels_per_point();
+        let height = if i == 2 {
+            280.
+        } else {
+            (280. * density).round() / density
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let center = rect.center();
         let styles = TextStyles::of(ui);
         if i != 2 {
@@ -391,7 +468,7 @@ impl Effects {
         }
         let config = &mut self.settings[i];
         let mut area = if i == 0 {
-            Rect::from_center_size(center, vec2(rect.width() * 0.8, 140.))
+            texture_panel(rect, density)
         } else {
             rect
         };
@@ -487,34 +564,35 @@ impl Effects {
                 .paint(ui, area);
         }
         if i < 2 && show {
-            let width = (area.width() - 12.).max(1.);
-            let layout = |style: miuix::typography::TextStyle, text: &str, color| {
-                let mut job = style.layout_job(ui, text, color, width);
-                job.halign = egui::Align::Center;
-                ui.painter().layout_job(job)
-            };
-            let draw = |g: std::sync::Arc<egui::Galley>, offset| {
-                ui.painter_at(area).galley(
-                    center - g.rect.center().to_vec2() + vec2(0., offset),
-                    g,
-                    Color32::WHITE,
-                );
-            };
+            let panel = (area.size() * density).round();
+            let painter = ui.painter_at(area);
             if i == 1 {
                 let label = format!(
                     "Progressive Blur\n{} | R={} | {}",
                     DIRECTIONS[config.direction], config.radius as i32, BLENDS[blend]
                 );
-                draw(layout(styles.headline2, &label, Color32::WHITE), 0.);
+                let text =
+                    PreviewText::measure(ui, styles.headline2, &label, panel.x, Align::Center);
+                let origin = center_offset_px(panel, text.size_px);
+                text.paint(&painter, area.min + origin / density, Color32::WHITE);
             } else {
                 let colors = miuix::Colors::of(ui);
                 let title = format!("Texture Blur | R={}", config.radius as i32);
                 let caption = format!("{} | {}", BLENDS[blend], EDGES[self.stroke]);
-                let title = layout(styles.headline2, &title, colors.on_surface_container);
-                let caption = layout(styles.body2, &caption, colors.on_surface_variant_actions);
-                let y = title.size().y * 0.5 + 2.;
-                draw(title, -caption.size().y * 0.5 - 2.);
-                draw(caption, y);
+                let title = PreviewText::measure(ui, styles.headline2, &title, panel.x, Align::Min);
+                let caption = PreviewText::measure(ui, styles.body2, &caption, panel.x, Align::Min);
+                let [first, second] =
+                    texture_label_origins_px(panel, title.size_px, caption.size_px, density);
+                title.paint(
+                    &painter,
+                    area.min + first / density,
+                    colors.on_surface_container,
+                );
+                caption.paint(
+                    &painter,
+                    area.min + second / density,
+                    colors.on_surface_variant_actions,
+                );
             }
         }
         ui.add_space(12.);
@@ -596,6 +674,76 @@ mod preview_tests;
 mod tests {
     use super::*;
     use egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Shape};
+
+    #[test]
+    fn texture_box_and_column_round_each_odd_remainder_separately() {
+        for (width, density) in [(401., 1_f32), (503., 1.25), (678., 1.75), (793., 2.625)] {
+            let outer = vec2(width, (280. * density).round());
+            let frame = Rect::from_min_size(pos2(9.5, 14.25), outer / density);
+            let panel = texture_panel(frame, density);
+            let size = (panel.size() * density).round();
+            let before = ((panel.min - frame.min) * density).round();
+            let after = ((frame.max - panel.max) * density).round();
+            assert_eq!(size, vec2(width * 0.8, 140. * density).round());
+            assert_eq!(before + size + after, outer);
+            assert!((before - after).min_elem() >= 0.);
+            assert!((before - after).max_elem() <= 1.);
+        }
+        // A 301 px column centered in 400 px starts at 50. The 200 px
+        // title inside it starts another 51 px in.
+        let [title, caption] =
+            texture_label_origins_px(vec2(400., 245.), vec2(200., 37.), vec2(301., 32.), 1.75);
+        assert_eq!(title, vec2(101., 85.));
+        assert_eq!(caption, vec2(50., 129.));
+    }
+
+    #[test]
+    fn preview_text_shares_the_paragraph_anchor_and_layout_across_color_changes() {
+        use miuix::typography::{FontWeight, set_platform_metrics};
+
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        set_platform_metrics(&ctx, true);
+        let mut raw = RawInput::default();
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.75);
+        let label = "AVAVA\nA";
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let style = TextStyle::new(16.);
+                let density = ui.pixels_per_point();
+                let measure = || PreviewText::measure(ui, style, label, 231., Align::Center);
+                let first = measure();
+                let second = measure();
+                assert!(Arc::ptr_eq(&first.galley, &second.galley));
+                assert_eq!(first.galley.rows.len(), 2);
+                let width = (style.single_line_width(ui, "AVAVA").unwrap() * density).round();
+                assert_eq!(first.size_px.x, width);
+                assert!((first.offset.x * density - 0.5 * width).abs() < 0.001);
+                let origin = pos2(50., 32.);
+                first.paint(ui.painter(), origin, Color32::RED);
+                second.paint(ui.painter(), origin, Color32::BLUE);
+                let wrapped = PreviewText::measure(ui, style, "AVAVA AA AA", 47., Align::Min);
+                assert!(wrapped.galley.rows.len() > 1);
+                assert_eq!(wrapped.size_px.x, 47.);
+                assert_eq!(wrapped.galley.job.halign, Align::Min);
+            });
+        });
+        let colors: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.fallback_color),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(colors, [Color32::RED, Color32::BLUE]);
+    }
 
     #[derive(Default)]
     struct Foreground {

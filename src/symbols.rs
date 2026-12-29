@@ -7,11 +7,9 @@
 //! Miuix variable symbols with continuous weights from 150 to 700.
 
 use ab_glyph_rasterizer::{Point, Rasterizer, point};
-use egui::{
-    Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureId, TextureOptions,
-    Vec2, cache::ComputerMut, emath::GuiRounding, pos2, vec2,
-};
-use std::sync::{Arc, OnceLock};
+use egui::{Color32, ColorImage, Painter, Pos2, Rect, Vec2, emath::GuiRounding, pos2, vec2};
+
+mod cache;
 
 macro_rules! catalog {
     ($(($name:ident, $offset:literal, $category:literal, $argb:literal),)*) => {
@@ -108,19 +106,6 @@ fn small_quad(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
     raster.draw_line(previous, c);
 }
 
-// Keep every visible instance across frames. A single symbol can appear at
-// all five presets alongside an independently animated preview and grid cell.
-type MaskKey = (Symbol, [usize; 2], [u32; 2], u32, usize);
-type MaskSlot = Arc<OnceLock<(TextureHandle, Rect)>>;
-#[derive(Default)]
-struct MaskSlots;
-
-impl ComputerMut<MaskKey, MaskSlot> for MaskSlots {
-    fn compute(&mut self, _: MaskKey) -> MaskSlot {
-        MaskSlot::default()
-    }
-}
-
 impl Symbol {
     /// Intrinsic width divided by height at the regular weight. The painter's
     /// layout remains stable as the outline weight changes.
@@ -195,36 +180,6 @@ impl Symbol {
             uv,
             tint,
         );
-    }
-
-    fn mask(
-        self,
-        ctx: &Context,
-        dims: [usize; 2],
-        extent: Vec2,
-        weight: f32,
-        max: usize,
-    ) -> (TextureId, Rect) {
-        let weight = clamp_weight(weight);
-        let key = (
-            self,
-            dims,
-            [extent.x.to_bits(), extent.y.to_bits()],
-            weight.to_bits(),
-            max,
-        );
-        let slot = crate::presented::get::<MaskSlot, MaskSlots, _>(ctx, key);
-        // Rasterization and load_texture must run outside the context lock.
-        let (texture, footprint) = slot.get_or_init(|| {
-            let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max);
-            let texture = ctx.load_texture(
-                format!("miuix::{self:?}@{dims:?}/{weight}"),
-                image,
-                TextureOptions::LINEAR,
-            );
-            (texture, footprint)
-        });
-        (texture.id(), *footprint)
     }
 
     #[cfg(test)]
@@ -341,6 +296,7 @@ impl Symbol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Context;
 
     #[test]
     fn navigation_masks_follow_quadratic_pixel_coverage_at_25px() {

@@ -6,13 +6,12 @@ use std::ops::RangeInclusive;
 
 use crate::{
     controls::{
-        SliderColors, SliderFeedback, SliderHapticEffect, SliderPointer, SliderPoints,
+        SliderColors, SliderFeedback, SliderGesture, SliderHapticEffect, SliderPoints,
         SliderResponse, SliderScale as Scale, paint_slider_track, reading_rtl, slider_fraction,
         slider_hover, slider_pointer, thumb_scale,
     },
     egui::{
-        EventFilter, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo,
-        pos2, vec2,
+        EventFilter, Id, Key, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo, pos2, vec2,
     },
     geometry::fill_squircle,
 };
@@ -178,12 +177,9 @@ struct Grab {
 }
 
 impl Grab {
-    fn new(centers: [f32; 2], origin: f32, current: f32, last: usize, hit_radius: f32) -> Self {
+    fn new(centers: [f32; 2], origin: f32, last: usize, hit_radius: f32) -> Self {
         let [left, right] = centers;
-        let thumb = if left == right && (origin - left).abs() <= hit_radius && current != origin {
-            // A collapsed interval can be reopened in either direction.
-            usize::from(current > origin)
-        } else if centers
+        let thumb = if centers
             .iter()
             .all(|&center| (origin - center).abs() <= hit_radius)
         {
@@ -198,58 +194,71 @@ impl Grab {
             last_x: origin,
         }
     }
-}
 
-fn pointer_edit(
-    ui: &Ui,
-    id: Id,
-    thumbs: &[Response; 2],
-    centers: [f32; 2],
-    logical: impl Fn(f32) -> f32,
-    pointer: &SliderPointer,
-) -> Option<(usize, Option<f32>)> {
-    let origin = logical(pointer.origin.x);
-    let x = if pointer.tap {
-        origin
-    } else {
-        logical(pointer.pos.x)
-    };
-    let last_id = id.with("last-thumb");
-    let grab_id = id.with("range-grab");
-    let mut grab = if pointer.started {
+    fn load(
+        ui: &Ui,
+        id: Id,
+        gesture: &SliderGesture,
+        scale: Scale,
+        down: Rect,
+        values: [f32; 2],
+        direction: f32,
+    ) -> Option<Self> {
+        let first = gesture.samples().next();
+        let origin = gesture
+            .pending
+            .or_else(|| first.filter(|p| p.started).map(|p| p.origin));
+        let Some(origin) = origin else {
+            first?;
+            return ui.data(|data| data.get_temp(id.with("range-grab")));
+        };
         let last = ui
-            .data(|d| d.get_temp::<usize>(last_id))
+            .data(|d| d.get_temp::<usize>(id.with("last-thumb")))
             .unwrap_or_default();
-        Grab::new(centers, origin, x, last, thumbs[0].rect.height() * 0.61)
-    } else {
-        ui.data(|data| data.get_temp::<Grab>(grab_id))?
-    };
-    if !pointer.moved {
-        return Some((grab.thumb, None));
+        // Signed screen coordinates keep the offset and direction stable
+        // when an RTL track resizes during a drag.
+        let start = logical_start(down, direction);
+        let travel = down.width() - down.height();
+        let centers = values.map(|v| start + scale.fraction(v) as f32 * travel);
+        Some(Self::new(
+            centers,
+            direction * origin.x,
+            last,
+            down.height() * 0.61,
+        ))
     }
-    let target = x - grab.offset.unwrap_or_default();
-    // A continued outward drag transfers ownership only once both ends
-    // coincide. Keep the original offset even when focus changes thumbs.
-    if centers[0] == centers[1] && !pointer.tap {
-        if x > grab.last_x && target >= centers[1] {
-            grab.thumb = 1;
-        } else if x < grab.last_x && target <= centers[0] {
-            grab.thumb = 0;
+
+    fn handoff(&mut self, x: f32, values: [f32; 2], target: f32) {
+        // Slider.kt compares the resolved step or magnet with the other
+        // value. A snapped interval can meet before the finger reaches it.
+        if values[0] == values[1] {
+            if x > self.last_x && target >= values[1] {
+                self.thumb = 1;
+            } else if x < self.last_x && target <= values[0] {
+                self.thumb = 0;
+            }
         }
+        self.last_x = x;
     }
-    grab.last_x = x;
-    ui.data_mut(|d| {
-        d.insert_temp(last_id, grab.thumb);
-        if !pointer.released {
-            d.insert_temp(grab_id, grab);
-        }
-    });
-    thumbs[grab.thumb].request_focus();
-    let tap_on_thumb = pointer.tap && grab.offset.is_some();
-    Some((grab.thumb, (!tap_on_thumb).then_some(target)))
 }
 
-fn keyboard_edit(ui: &Ui, response: &Response, scale: Scale, value: f32, rtl: bool) -> Option<f32> {
+fn logical_start(rect: Rect, direction: f32) -> f32 {
+    let edge = if direction < 0. {
+        -rect.right()
+    } else {
+        rect.left()
+    };
+    edge + rect.height() * 0.5
+}
+
+fn keyboard_edit(
+    ui: &Ui,
+    response: &Response,
+    scale: Scale,
+    values: [f32; 2],
+    thumb: usize,
+    rtl: bool,
+) -> Option<f32> {
     if !response.has_focus() {
         return None;
     }
@@ -264,22 +273,20 @@ fn keyboard_edit(ui: &Ui, response: &Response, scale: Scale, value: f32, rtl: bo
         );
     });
 
-    ui.input_mut(|input| {
-        let mut presses = |key| input.count_and_consume_key(Modifiers::NONE, key) as i32;
-        let home = presses(Key::Home);
-        let end = presses(Key::End);
-        let horizontal = presses(Key::ArrowRight) - presses(Key::ArrowLeft);
-        let delta = (if rtl { -horizontal } else { horizontal }) + presses(Key::ArrowUp)
-            - presses(Key::ArrowDown)
-            + 10 * (presses(Key::PageUp) - presses(Key::PageDown));
-
-        if home > 0 {
-            Some(scale.min)
-        } else if end > 0 {
-            Some(scale.max)
-        } else {
-            (delta != 0).then(|| scale.shifted(value, delta))
-        }
+    let limits = if thumb == 0 {
+        [scale.min, values[1]]
+    } else {
+        [values[0], scale.max]
+    };
+    let right = if rtl { -1 } else { 1 };
+    scale.key_edit(ui, values[thumb], limits, |key| match key {
+        Key::ArrowRight => Some(right),
+        Key::ArrowLeft => Some(-right),
+        Key::ArrowUp => Some(1),
+        Key::ArrowDown => Some(-1),
+        Key::PageUp => Some(10),
+        Key::PageDown => Some(-10),
+        _ => None,
     })
 }
 
@@ -343,34 +350,46 @@ impl RangeSlider<'_> {
             .unwrap_or_default();
         let pointer = gesture.edit.as_ref();
         if enabled {
-            let grabbed = gesture.grabbed(ui, layout.id, initial);
-            if let Some(origin) = gesture.pending {
-                let x = mirror(origin.x);
-                let last = ui
-                    .data(|d| d.get_temp::<usize>(layout.id.with("last-thumb")))
-                    .unwrap_or_default();
-                let grab = Grab::new(grabbed.map(locate), x, x, last, radius * 1.22);
-                pressing = grab.offset.map(|_| grab.thumb);
-            }
-            for pointer in gesture.samples() {
-                // A previous sample may have collapsed the interval. Evaluate
-                // handoff against the new centers, even within one frame.
-                let grab_centers = if pointer.started { grabbed } else { values }.map(locate);
-                let Some((i, x)) =
-                    pointer_edit(ui, layout.id, &thumbs, grab_centers, mirror, pointer)
-                else {
-                    continue;
-                };
-                active = (!pointer.released).then_some(i);
-                if travel > 0.0 && pointer.moved {
-                    let mut target = match x {
-                        Some(x) => scale.pointer_value((x - start) / travel),
-                        None if scale.steps == 0 => grabbed[i],
-                        None => scale.pointer_value(scale.fraction(grabbed[i]) as f32),
+            let (grabbed, down) = gesture.grabbed_at(ui, layout.id, initial, rect);
+            let direction = if rtl { -1. } else { 1. };
+            if let Some(mut grab) =
+                Grab::load(ui, layout.id, &gesture, scale, down, grabbed, direction)
+            {
+                if gesture.pending.is_some() && grab.offset.is_some() {
+                    pressing = Some(grab.thumb);
+                }
+                let start = logical_start(Rect::from_min_size(down.min, rect.size()), direction);
+                for pointer in gesture.samples().filter(|p| p.moved && travel > 0.) {
+                    let pos = if pointer.tap {
+                        pointer.origin
+                    } else {
+                        pointer.pos
+                    };
+                    let x = direction * pos.x;
+                    let mut target = if pointer.tap
+                        && grab.offset.is_some()
+                        && down.size() == rect.size()
+                    {
+                        let value = grabbed[grab.thumb];
+                        if scale.steps == 0 {
+                            value
+                        } else {
+                            scale.pointer_value(scale.fraction(value) as f32)
+                        }
+                    } else {
+                        scale.pointer_value((x - grab.offset.unwrap_or_default() - start) / travel)
                     };
                     if scale.steps == 0 {
                         target = self.points.snap(target, scale.min, scale.max);
                     }
+                    // The initial sample belongs to the thumb chosen at
+                    // press. Only a subsequent delta can hand off the drag.
+                    if pointer.started {
+                        grab.last_x = x;
+                    } else {
+                        grab.handoff(x, values, target);
+                    }
+                    let i = grab.thumb;
                     let previous = values;
                     move_thumb(&mut values, i, target);
                     SliderFeedback {
@@ -390,11 +409,25 @@ impl RangeSlider<'_> {
                         values = previous;
                     }
                 }
+                // Only the final thumb owns keyboard focus and the next
+                // frame's grab, even when several moves arrived together.
+                if let Some(pointer) = pointer {
+                    active = (!pointer.released).then_some(grab.thumb);
+                    if pointer.moved {
+                        ui.data_mut(|d| {
+                            d.insert_temp(layout.id.with("last-thumb"), grab.thumb);
+                            if !pointer.released {
+                                d.insert_temp(layout.id.with("range-grab"), grab);
+                            }
+                        });
+                        thumbs[grab.thumb].request_focus();
+                    }
+                }
             }
             if pointer.is_none() {
                 for (i, response) in thumbs.iter().enumerate() {
-                    if let Some(value) = keyboard_edit(ui, response, scale, values[i], rtl) {
-                        move_thumb(&mut values, i, value);
+                    if let Some(value) = keyboard_edit(ui, response, scale, values, i, rtl) {
+                        values[i] = value;
                     }
                 }
             }
@@ -552,14 +585,15 @@ mod tests {
     #[test]
     fn grabbing_preserves_offset_and_resolves_overlap() {
         let hit_radius = HEIGHT * 0.61;
-        let grab = Grab::new([30.0, 90.0], 35.0, 50.0, 0, hit_radius);
+        let grab = Grab::new([30.0, 90.0], 35.0, 0, hit_radius);
         assert_eq!(grab.thumb, 0);
         assert_eq!(grab.offset, Some(5.0));
-        assert_eq!(
-            Grab::new([30.0, 90.0], 65.0, 65.0, 0, hit_radius).offset,
-            None
-        );
-        assert_eq!(Grab::new([60.0; 2], 60.0, 45.0, 1, hit_radius).thumb, 0);
-        assert_eq!(Grab::new([60.0; 2], 60.0, 75.0, 0, hit_radius).thumb, 1);
+        assert_eq!(Grab::new([30.0, 90.0], 65.0, 0, hit_radius).offset, None);
+        for (last, next, expected) in [(1, 45., 0), (0, 75., 1)] {
+            let mut grab = Grab::new([60.; 2], 60., last, hit_radius);
+            assert_eq!(grab.thumb, last);
+            grab.handoff(next, [60.; 2], next);
+            assert_eq!(grab.thumb, expected);
+        }
     }
 }

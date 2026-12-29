@@ -4,6 +4,32 @@ use super::*;
 use crate::theme::Palette;
 
 #[test]
+fn an_expanded_query_keeps_its_accessible_hint_without_painting_it() {
+    let ctx = Context::default();
+    let mut query = String::new();
+    for (time, events, expected) in [
+        (0., vec![Event::Text("a".into())], "a"),
+        (0.1, vec![Event::Text("b".into())], "ab"),
+        (0.2, key(Key::Backspace), "a"),
+        (0.3, key(Key::Backspace), ""),
+    ] {
+        let (_, out) = frame(&ctx, time, events, |ui| {
+            SearchBar::new(&mut query)
+                .expanded(true)
+                .hint("Find icons")
+                .show(ui)
+        });
+        assert_eq!(query, expected);
+        assert_eq!(ink(&out, "Find icons"), None);
+        assert!(out.platform_output.events.iter().any(|event| {
+            let info = event.widget_info();
+            info.hint_text.as_deref() == Some("Find icons")
+                && info.current_text_value.as_deref() == Some(expected)
+        }));
+    }
+}
+
+#[test]
 fn hint_has_its_own_ink_and_the_query_uses_local_content_color() {
     for palette in [Palette::LIGHT, Palette::DARK] {
         let ctx = Context::default();

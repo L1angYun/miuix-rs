@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{CentralPanel, Context, Event, FullOutput, ImeEvent, Pos2, RawInput, Shape};
+use egui::{
+    CentralPanel, Context, Event, FullOutput, ImeEvent, Key, Modifiers, PointerButton, Pos2,
+    RawInput, Shape,
+};
 
 mod back;
 mod hint;

@@ -7,9 +7,8 @@
 use std::ops::RangeInclusive;
 
 use egui::{
-    Color32, CursorIcon, EventFilter, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect,
-    Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2,
-    vec2,
+    Color32, CursorIcon, EventFilter, Id, Key, Painter, PointerButton, Pos2, Rect, Response, Sense,
+    Shape, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use crate::{
@@ -420,6 +419,45 @@ impl SliderScale {
         };
         self.step(base + f64::from(delta))
     }
+
+    // Process a native key packet in order. Each command sees the previous
+    // clamped bound, including after Home/End or contact with another thumb.
+    pub fn key_edit(
+        self,
+        ui: &Ui,
+        value: f32,
+        limits: [f32; 2],
+        delta: impl Fn(Key) -> Option<i32>,
+    ) -> Option<f32> {
+        let mut edit = None;
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                    return true;
+                }
+                let next = match *key {
+                    Key::Home => self.min,
+                    Key::End => self.max,
+                    key => {
+                        let Some(step) = delta(key) else { return true };
+                        self.shifted(edit.unwrap_or(value), step)
+                    }
+                };
+                edit = Some(next.clamp(limits[0], limits[1]));
+                false
+            });
+        });
+        edit
+    }
 }
 
 /// Custom marks are expressed in the same units as the slider value.
@@ -533,13 +571,29 @@ impl SliderGesture {
     // Resolve the thumb and offset against the value at pointer down, even
     // when the caller updates it before we exceed touch slop.
     pub fn grabbed<T: Copy + Send + Sync + 'static>(&self, ui: &Ui, id: Id, current: T) -> T {
+        self.grabbed_at(ui, id, current, Rect::NOTHING).0
+    }
+
+    // Slider.kt captures the hit radius and grab offset once, then uses the
+    // current layout for converting the displaced thumb back into a value.
+    pub fn grabbed_at<T: Copy + Send + Sync + 'static>(
+        &self,
+        ui: &Ui,
+        id: Id,
+        current: T,
+        rect: Rect,
+    ) -> (T, Rect) {
+        let current = (current, rect);
+        if self.pending.is_none() && self.edit.is_none() {
+            return current;
+        }
         let id = id.with("slider-down-value");
         if self.pressed {
             ui.data_mut(|d| d.insert_temp(id, current));
-        } else if self.pending.is_some() || self.edit.is_some() {
-            return ui.data(|d| d.get_temp(id)).unwrap_or(current);
+            current
+        } else {
+            ui.data(|d| d.get_temp(id)).unwrap_or(current)
         }
-        current
     }
 }
 
@@ -579,7 +633,7 @@ impl SliderGesture {
     pub fn clear_values<T: Send + Sync + 'static>(&self, ui: &Ui, id: Id) {
         if self.finished || self.cancelled {
             ui.data_mut(|d| {
-                d.remove::<T>(id.with("slider-down-value"));
+                d.remove::<(T, Rect)>(id.with("slider-down-value"));
                 d.remove::<T>(id.with("slider-last-value"));
                 d.remove::<haptics::State>(id);
             });
@@ -965,21 +1019,18 @@ impl<'a> Slider<'a> {
         if reverse {
             std::mem::swap(&mut dec, &mut inc);
         }
-        ui.input_mut(|input| {
-            let mut presses = |key| input.count_and_consume_key(Modifiers::NONE, key) as i32;
-            let delta = presses(inc) - presses(dec);
-            let scale = self.scale();
-            if presses(Key::Home) > 0 {
-                Some(scale.min)
-            } else if presses(Key::End) > 0 {
-                Some(scale.max)
-            } else if delta != 0 {
-                let current = if self.value.is_nan() {
-                    scale.min
-                } else {
-                    *self.value
-                };
-                Some(scale.shifted(current, delta))
+        let scale = self.scale();
+        let current = if self.value.is_nan() {
+            scale.min
+        } else {
+            *self.value
+        };
+        let limits = [scale.min.min(scale.max), scale.min.max(scale.max)];
+        scale.key_edit(ui, current, limits, |key| {
+            if key == inc {
+                Some(1)
+            } else if key == dec {
+                Some(-1)
             } else {
                 None
             }
@@ -988,6 +1039,7 @@ impl<'a> Slider<'a> {
 }
 
 /// The endpoints are the centers of the thumb at 0% and 100%.
+#[derive(Clone, Copy, PartialEq)]
 struct Track {
     start: Pos2,
     end: Pos2,
@@ -1031,19 +1083,20 @@ impl Track {
         (self.along(point) - current).abs() * self.start.distance(self.end) <= self.radius * 1.22
     }
 
-    fn drag(&self, grabbed: f32, pointer: &SliderPointer) -> Option<f32> {
+    fn drag(&self, down: &Track, grabbed: f32, pointer: &SliderPointer) -> Option<f32> {
         let origin = pointer.origin;
-        let on_thumb = self.near(origin, grabbed);
-        if pointer.tap {
+        let on_thumb = down.near(origin, grabbed);
+        if pointer.tap && self == down {
             // A tap on the knob itself must not move it toward the fingertip.
             return (!on_thumb).then(|| self.along(origin));
         }
         let offset = if on_thumb {
-            origin - self.point(grabbed)
+            origin - down.point(grabbed)
         } else {
             Vec2::ZERO
         };
-        Some(self.along(pointer.pos - offset))
+        let pos = if pointer.tap { origin } else { pointer.pos };
+        Some(self.along(pos - offset))
     }
 }
 
@@ -1095,9 +1148,20 @@ impl Slider<'_> {
         if enabled {
             let (a, b) = (*self.range.start(), *self.range.end());
             let current_value = self.value.clamp(a.min(b), a.max(b));
-            let grabbed = gesture.grabbed(ui, response.id, current_value);
+            let (grabbed, down_rect) = gesture.grabbed_at(ui, response.id, current_value, rect);
+            let (down, input_track) = if down_rect == rect {
+                (track, track)
+            } else {
+                // Compose accumulates pointer deltas from the local down
+                // coordinate. Layout translation alone cannot move a knob.
+                let resized = Rect::from_min_size(down_rect.min, rect.size());
+                (
+                    Track::new(down_rect, self.vertical, reverse),
+                    Track::new(resized, self.vertical, reverse),
+                )
+            };
             pressing = gesture.pending.is_some_and(|origin| {
-                track.near(origin, unit(self.scale().fraction(grabbed) as f32))
+                down.near(origin, unit(self.scale().fraction(grabbed) as f32))
             });
             let mut edit = if pointer.is_none() {
                 self.keyboard(ui, &response, reverse)
@@ -1109,7 +1173,7 @@ impl Slider<'_> {
                     response.request_focus();
                 }
                 let current = unit(self.scale().fraction(grabbed) as f32);
-                let fraction = track.drag(current, pointer);
+                let fraction = input_track.drag(&down, current, pointer);
                 // No displacement means re-resolve the grabbed value. Keep an
                 // unstepped value exact instead of round-tripping through f32
                 // coordinates, which can otherwise emit a spurious changed().

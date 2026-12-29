@@ -7,10 +7,11 @@
 //! overlay samples the original backdrop, never the already tinted result.
 
 use super::{
-    BackdropEffect, BlendPass, BlurColors, MAX_TAP, ProgressiveBlur, Ramp, SIGMA, apply_colors,
-    center, dither, filter, progressive_reach,
+    BackdropEffect, BlendPass, BlurColors, Finish, MAX_OFFSCREEN_PX, MAX_TAP,
+    NOISE_GRAIN_THRESHOLD, ProgressiveBlur, Ramp, SIGMA, apply_colors, center, dither, filter,
+    inline_tint, progressive_reach,
 };
-use crate::backdrop::{BlendColorEntry, BlurBlendMode, software::bilinear};
+use crate::backdrop::{BlendColorEntry, BlurBlendMode, software::bilinear_at};
 use egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 
 // The variance contributed by each power-of-two prefilter, in source texels.
@@ -104,6 +105,10 @@ pub(super) fn padding(sigma: Vec2) -> Vec2 {
     vec2(axis(level.sigma.x), axis(level.sigma.y))
 }
 
+pub(super) fn scale(sigma: Vec2) -> f32 {
+    (1 << Level::new(sigma).exp) as f32
+}
+
 pub(super) struct Stack<'a> {
     pub rect: Rect,
     pub density: f32,
@@ -113,12 +118,22 @@ pub(super) struct Stack<'a> {
     // be composited with sharp bands.
     pub post: Option<&'a [BackdropEffect]>,
     pub noise: f32,
+    pub source_over: bool,
+    pub offset: Vec2,
 }
 
 impl Stack<'_> {
     pub fn apply(&self, image: &mut ColorImage, radius: Vec2) {
         let ramp = self.gradient.ramp(self.rect);
-        if self.pre.is_empty() && matches!(self.post, Some([])) && self.noise == 0. {
+        let level = Level::new(radius * self.density * SIGMA);
+        let scale = 1 << level.exp;
+        // The progressive stack omits subtle downscaled noise altogether.
+        // Visible grain belongs to the full-resolution replay, before the
+        // two sharp bands, and only when that layer fits on the device.
+        let grain =
+            self.noise > NOISE_GRAIN_THRESHOLD && self.rect.size().max_elem() <= MAX_OFFSCREEN_PX;
+        let noise = if scale == 1 || grain { self.noise } else { 0. };
+        if self.source_over && self.pre.is_empty() && matches!(self.post, Some([])) && noise == 0. {
             // A linear projection followed by a monotone curve reaches both
             // extrema at corners. Check the actual crop's texel centers,
             // including any padding. Translucent samples need alpha recovery.
@@ -131,17 +146,27 @@ impl Stack<'_> {
                 return;
             }
         }
-        let level = Level::new(radius * self.density * SIGMA);
-        let scale = 1 << level.exp;
         let colors = match self.post {
             Some([BackdropEffect::Tint(tint)]) => Some(BlurColors::new([(*tint).into()])),
             Some([BackdropEffect::BlendColors(colors)]) => Some(*colors),
             _ => None,
         };
+        let tint = self.post.and_then(inline_tint);
+        let fold = progressive_reach(level.sigma.max_elem()) > 0.
+            && (matches!(self.post, Some([])) || tint.is_some());
         let primary = |layer: &mut ColorImage| {
             let weight = |p: Pos2| ramp((p.to_vec2() * scale as f32).to_pos2());
             apply_colors(layer, self.pre);
-            let blend = colors.as_ref().map(BlendPass::new);
+            let blend = colors.as_ref().filter(|_| !fold).map(BlendPass::new);
+            let finish = if fold {
+                Finish {
+                    tint,
+                    noise: if scale == 1 { noise } else { 0. },
+                    origin: (-self.offset).to_pos2(),
+                }
+            } else {
+                Finish::default()
+            };
             filter(
                 layer,
                 level.sigma,
@@ -150,8 +175,9 @@ impl Stack<'_> {
                     span: 1.,
                     blend: blend.as_ref(),
                 }),
+                finish,
             );
-            if blend.is_none()
+            if colors.is_none()
                 && let Some(post) = self.post
             {
                 apply_colors(layer, post);
@@ -159,22 +185,19 @@ impl Stack<'_> {
         };
         if scale == 1 {
             primary(image);
-            dither(image, self.rect.min, self.noise);
+            if !fold {
+                dither(image, (-self.offset).to_pos2(), noise);
+            }
             return;
         }
 
         let mut coarse = Patch::capture(image, [0, 0], image.size, scale);
         primary(&mut coarse.image);
-        // Miuix doubles fine dither at the coarse level. Grain stays at 1×.
-        let fine_dither = self.noise > 0. && self.noise <= 0.005;
-        if fine_dither {
-            dither(&mut coarse.image, Pos2::ZERO, (self.noise * 2.).min(0.009));
-        }
         // A single SrcOver travels with the overlay. Other blend stacks
         // stay on the coarse layer. An arbitrary post chain disables overlays.
         let overlays = self
             .post
-            .filter(|p| p.is_empty() || colors.is_some())
+            .filter(|p| self.source_over && (p.is_empty() || colors.is_some()))
             .map(|_| {
                 let tint = colors.as_ref().and_then(|colors| match colors.layers() {
                     [entry] if entry.mode == BlurBlendMode::SrcOver => Some(*entry),
@@ -183,9 +206,7 @@ impl Stack<'_> {
                 level.bands().map(|band| self.overlay(image, band, tint))
             });
         coarse.draw(image, false);
-        if !fine_dither {
-            dither(image, self.rect.min, self.noise);
-        }
+        dither(image, self.rect.min, noise);
         if let Some(bands) = overlays {
             for layer in bands.into_iter().flatten() {
                 layer.draw(image, true);
@@ -235,6 +256,7 @@ impl Stack<'_> {
                     span,
                     blend: blend.as_ref(),
                 }),
+                Finish::default(),
             );
         }
         let slope = if mask_only {
@@ -346,16 +368,16 @@ impl Patch {
         // The rounded level size only limits the texture, not that scale.
         let extent = self.image.size.map(|v| v * self.scale);
         let [w, h] = if overlay { extent } else { output.size };
-        let inv = vec2(1. / extent[0] as f32, 1. / extent[1] as f32);
+        let inv = 1. / self.scale as f32;
         for y in 0..h.min(output.height() - top) {
             let row = (top + y) * output.width() + left;
             for x in 0..w.min(output.width() - left) {
                 let color = if self.scale == 1 {
                     self.image[(x, y)]
                 } else {
-                    bilinear(
+                    bilinear_at(
                         &self.image,
-                        pos2((x as f32 + 0.5) * inv.x, (y as f32 + 0.5) * inv.y),
+                        vec2((x as f32 + 0.5) * inv, (y as f32 + 0.5) * inv),
                     )
                 };
                 let dst = &mut output.pixels[row + x];

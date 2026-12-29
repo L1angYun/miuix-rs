@@ -46,6 +46,253 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
+fn custom_sizing_constrains_content_and_placement_regardless_of_builder_order() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let host = Rect::from_min_max(pos2(40., 60.), pos2(390., 600.));
+    let anchor = Rect::from_min_size(pos2(367., 560.), vec2(20., 24.));
+    let sizing = super::GlassPopupSizing {
+        min_width: 112.,
+        max_width: 264.,
+        max_height: 118.,
+        safe_margin: 28.,
+    };
+    for (time, requested, expected) in [(0., 315., 264.), (1., 80., 112.)] {
+        let mut panel = Rect::NOTHING;
+        let mut inner_width = 0.;
+        run(&ctx, time, vec![], |ui| {
+            let trigger = ui.button("Options");
+            let menu = GlassDropdownPopup::new(&trigger)
+                .window_bounds(host)
+                .value_anchor(anchor)
+                .padding(egui::Margin::same(16))
+                .open(true);
+            let menu = if time == 0. {
+                menu.width(requested).sizing(sizing)
+            } else {
+                menu.sizing(sizing).width(requested)
+            };
+            let result = menu
+                .show_content(|ui| {
+                    inner_width = ui.available_width();
+                    ui.allocate_space(vec2(inner_width, 260.));
+                })
+                .unwrap();
+            panel = result.response.rect;
+        });
+        assert_eq!(panel.size(), vec2(expected, 118.));
+        assert_eq!(panel.max, host.shrink(28.).max);
+        assert_eq!(inner_width, expected - 32.);
+    }
+}
+
+#[test]
+fn custom_rows_limit_intrinsics_to_eight_and_keep_the_last_item_selectable() {
+    use super::{GlassPopupItem, GlassPopupSizing};
+
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let sizing = GlassPopupSizing {
+        min_width: 100.,
+        max_width: 310.,
+        max_height: 500.,
+        ..Default::default()
+    };
+    let selected = Cell::new(None);
+    let frame = |time, events, to_end, wide_first| {
+        let mut last = Rect::NOTHING;
+        let mut panel = Rect::NOTHING;
+        run(&ctx, time, events, |ui| {
+            let anchor = ui.button("Menu");
+            let popup = GlassDropdownPopup::new(&anchor)
+                .open(true)
+                .sizing(sizing)
+                .show_content(|ui| {
+                    for index in 0..24 {
+                        let wide = index == 8 || (wide_first && index == 0);
+                        let label = if wide {
+                            "A very wide ninth option which would reach the menu width limit"
+                        } else {
+                            "I"
+                        };
+                        let hit = ui.add(
+                            GlassPopupItem::new(label).selected(selected.get() == Some(index)),
+                        );
+                        if hit.clicked() {
+                            selected.set(Some(index));
+                        }
+                        if index == 23 {
+                            last = hit.interact_rect;
+                            if to_end {
+                                hit.scroll_to_me_animation(
+                                    None,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                        }
+                    }
+                })
+                .unwrap();
+            panel = popup.response.rect;
+        });
+        (panel, last)
+    };
+    frame(0., vec![], false, false);
+    let (start, hidden) = frame(0.1, vec![], false, false);
+    assert_eq!(start.size(), vec2(100., 8. * 44. + 16.));
+    assert!(!hidden.is_positive());
+    frame(0.2, vec![], true, false);
+    let (end, last) = frame(0.3, vec![], false, false);
+    assert_eq!(start.size(), end.size());
+    assert!(last.is_positive() && end.contains(last.center()));
+    frame(0.4, mouse(last.center(), true), false, false);
+    frame(0.5, mouse(last.center(), false), false, false);
+    assert_eq!(selected.get(), Some(23));
+    let (resized, _) = frame(0.6, vec![], false, true);
+    assert_eq!(resized.size(), vec2(310., end.height()));
+}
+
+#[test]
+fn custom_secondary_rows_count_arrow_height_and_ignore_a_wide_ninth_summary() {
+    use super::GlassPopupItem;
+    use crate::GlassSecondaryPopup;
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let anchor = Rect::from_min_size(pos2(160., 180.), vec2(210., 52.));
+    let frame = |time, wide| {
+        let mut panel = Rect::NOTHING;
+        let mut open = true;
+        run(&ctx, time, vec![], |ui| {
+            let result = GlassSecondaryPopup::new("custom submenu", anchor)
+                .right_to_left(true)
+                .show(ui.ctx(), &mut open, |ui| {
+                    ui.add(
+                        GlassPopupItem::new("Back")
+                            .show_arrow(true)
+                            .arrow_rotation(90.),
+                    );
+                    for index in 1..12 {
+                        let mut item = DropdownItem::new("I");
+                        if index == 8 || (wide && index == 2) {
+                            item = item.summary("A description too wide for a compact menu");
+                        }
+                        let hit = ui.add(GlassPopupItem::from_item(item).enabled(false));
+                        assert!(!hit.enabled());
+                    }
+                })
+                .unwrap();
+            panel = result.response.rect;
+        });
+        panel
+    };
+    let initial = frame(0., false);
+    assert_eq!(initial.size(), vec2(210., 52. + 7. * 44. + 16.));
+    let resized = frame(0.2, true);
+    assert_eq!(resized.width(), 288.);
+    assert!(resized.height() > initial.height());
+    assert_eq!(resized.right(), anchor.right());
+}
+
+#[test]
+fn glass_filter_composites_predictive_back_once_and_skips_resting_panels() {
+    let ctx = Context::default();
+    ctx.set_pixels_per_point(2.);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    super::set_glass_popup_filter(&ctx, |painter, slot, _, alpha, radius| {
+        assert_eq!(painter.opacity(), 1.);
+        let painted = painter
+            .ctx()
+            .graphics(|graphics| graphics.get(painter.layer_id()).unwrap().next_idx().0 - slot.0);
+        assert!(
+            painted >= 3,
+            "the filtered group includes the panel and its content"
+        );
+        painter.ctx().data_mut(|data| {
+            data.insert_temp(Id::new("glass menu filter output"), (alpha, radius));
+        });
+    });
+    let frame = |time, back| {
+        run(&ctx, time, vec![], |ui| {
+            let anchor = ui.button("Menu");
+            GlassDropdownPopup::new(&anchor)
+                .open(true)
+                .back_progress(back)
+                .show_content(|ui| {
+                    let row = ui.allocate_response(vec2(ui.available_width(), 44.), Sense::hover());
+                    ui.painter().rect_filled(row.rect, 0., egui::Color32::RED);
+                });
+        });
+        ctx.data_mut(|data| data.remove_temp::<(f32, f32)>(Id::new("glass menu filter output")))
+    };
+    assert_eq!(frame(0., 0.), None);
+    assert_eq!(frame(0.1, 0.5), Some((0.5, 30.)));
+    assert_eq!(frame(0.2, 0.), None);
+}
+
+#[test]
+fn single_pass_sizing_keeps_the_icon_until_measured_content_can_replace_it() {
+    let ctx = Context::default();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let items = [DropdownItem::new("Open")];
+    let entries = [DropdownEntry::new(&items)];
+    let frame = |time| {
+        let mut trigger_visible = false;
+        run(&ctx, time, vec![], |ui| {
+            let anchor = super::GlassPopupAnchor::show(ui, |ui| {
+                let hit = ui.allocate_response(vec2(40., 40.), Sense::click());
+                ui.painter().rect_filled(hit.rect, 0., egui::Color32::RED);
+                hit
+            });
+            GlassIconDropdownMenu::new("…", "Menu", &entries)
+                .open(true)
+                .show_anchored(&anchor);
+            trigger_visible = ctx.graphics(|g| {
+                g.get(ui.layer_id()).unwrap().all_entries().any(|entry| {
+                matches!(&entry.shape, egui::Shape::Rect(r) if r.fill == egui::Color32::RED)
+            })
+            });
+        });
+        trigger_visible
+    };
+    assert!(frame(0.));
+    assert!(!frame(0.1));
+}
+
+#[test]
+fn keyboard_wraps_only_enabled_rows_and_enter_does_not_reach_the_page() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let items = [
+        DropdownItem::new("Disabled").enabled(false),
+        DropdownItem::new("First").selected(true),
+        DropdownItem::new("Unavailable").enabled(false),
+        DropdownItem::new("Last"),
+    ];
+    let groups = [DropdownEntry::new(&items)];
+    let activations = RefCell::new(Vec::new());
+    let frame = |time, events| {
+        run(&ctx, time, events, |ui| {
+            GlassIconDropdownMenu::new("…", "Menu", &groups)
+                .collapse_on_selection(false)
+                .open(true)
+                .on_item_click(|index| activations.borrow_mut().push(index))
+                .show(ui);
+            assert!(!ui.input(|input| input.key_pressed(Key::Enter)));
+        });
+    };
+    frame(0., vec![]);
+    frame(0.1, vec![]);
+    frame(0.2, key(Key::ArrowDown));
+    frame(0.3, key(Key::Enter));
+    frame(0.4, key(Key::ArrowDown));
+    frame(0.5, key(Key::Enter));
+    frame(0.6, key(Key::ArrowUp));
+    frame(0.7, key(Key::Enter));
+    assert_eq!(*activations.borrow(), [(0, 3), (0, 1), (0, 3)]);
+}
+
+#[test]
 fn value_placement_uses_nearest_safe_edge_and_flips_about_the_value() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);

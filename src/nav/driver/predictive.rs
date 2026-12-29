@@ -23,11 +23,11 @@ pub struct NavBackEvent {
 /// samples delivered between two egui frames, then call [Self::finish].
 #[must_use = "finish the stream on either platform completion or cancellation"]
 pub struct NavPredictiveBackStream {
-    session: NavPredictiveBackSession,
+    pub(in crate::nav) session: NavPredictiveBackSession,
     initial_y: Option<f32>,
     last_time: u64,
     last_progress: f32,
-    velocity: f32,
+    pub(in crate::nav) velocity: f32,
 }
 
 impl<K: Clone + PartialEq> NavDisplay<K> {
@@ -39,17 +39,22 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         ctx: &Context,
         nav: &NavController<K>,
     ) -> Option<NavPredictiveBackStream> {
-        Some(NavPredictiveBackStream {
-            session: self.begin_predictive_back_session(ctx, nav)?,
-            initial_y: None,
-            last_time: 0,
-            last_progress: 0.,
-            velocity: 0.,
-        })
+        self.begin_predictive_back_session(ctx, nav)
+            .map(NavPredictiveBackStream::new)
     }
 }
 
 impl NavPredictiveBackStream {
+    pub(in crate::nav) fn new(session: NavPredictiveBackSession) -> Self {
+        Self {
+            session,
+            initial_y: None,
+            last_time: 0,
+            last_progress: 0.,
+            velocity: 0.,
+        }
+    }
+
     /// Returns false for stale streams or malformed events without changing
     /// the next velocity estimate.
     pub fn progress<K: Clone + PartialEq>(
@@ -58,19 +63,30 @@ impl NavPredictiveBackStream {
         ctx: &Context,
         event: NavBackEvent,
     ) -> bool {
-        if !event.progress.is_finite() || !event.touch_y.is_finite() {
+        if !self.session.is_active(display) {
             return false;
+        }
+        let Some(gesture) = self.sample(event, ctx.pixels_per_point()) else {
+            return false;
+        };
+        self.session.progress(display, ctx, gesture)
+    }
+
+    pub(in crate::nav) fn sample(
+        &mut self,
+        event: NavBackEvent,
+        density: f32,
+    ) -> Option<CrossActivityGesture> {
+        if !event.progress.is_finite() || !event.touch_y.is_finite() {
+            return None;
         }
         let initial_y = self.initial_y.unwrap_or(event.touch_y);
         let progress = event.progress.clamp(0., super::MAX_PROGRESS);
         let gesture = CrossActivityGesture {
             progress,
             edge: event.swipe_edge,
-            touch_delta_y: (event.touch_y - initial_y) / ctx.pixels_per_point(),
+            touch_delta_y: (event.touch_y - initial_y) / density,
         };
-        if !self.session.progress(display, ctx, gesture) {
-            return false;
-        }
         self.initial_y = Some(initial_y);
         let time = event.frame_time_millis;
         // A repeated timestamp replaces the baseline but does not erase a
@@ -83,7 +99,7 @@ impl NavPredictiveBackStream {
             self.last_progress = progress;
             self.last_time = time;
         }
-        true
+        Some(gesture)
     }
 
     /// Resolve once. A deliberate reverse fling may veto platform completion.

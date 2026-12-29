@@ -31,6 +31,11 @@ pub(crate) fn semantics(ui: &Ui, text: &str) -> WidgetText {
     }
 }
 
+pub(super) fn next(ui: &Ui) -> usize {
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0)
+}
+
 /// Paint before TextEdit so a focused, empty editor keeps its caret above
 /// the hint. Remember only the commands belonging to this decoration.
 pub(crate) fn paint(
@@ -49,13 +54,36 @@ pub(crate) fn paint(
     } else {
         Align2::LEFT_CENTER
     };
-    let pos =
-        align.align_size_within_rect(label.size(), rect).min + style.galley_offset(ui, &label);
+    // Glass has a fixed-height capsule. Clip long paragraphs at the bottom
+    // instead of centering their overflow and losing the opening words.
+    let size = egui::vec2(label.size().x, label.size().y.min(rect.height()));
+    let pos = align.align_size_within_rect(size, rect).min + style.galley_offset(ui, &label);
+    let first = next(ui);
+    paint_galley(&ui.painter_at(rect), pos, label, color);
+    first..next(ui)
+}
+
+// On deletion of the last character, TextEdit has already painted the
+// caret. Move its commands over the restored hint without cloning meshes.
+pub(super) fn raise_editor(ui: &Ui, commands: Range<usize>) {
     let layer = ui.layer_id();
-    let next = || ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
-    let first = next();
-    paint_galley(ui.painter(), pos, label, color);
-    first..next()
+    ui.ctx().graphics_mut(|g| {
+        let shapes = g.entry(layer);
+        for index in commands {
+            let mut moved = None;
+            shapes.mutate_shape(ShapeIdx(index), |entry| {
+                if !matches!(entry.shape, egui::Shape::Noop) {
+                    moved = Some((
+                        entry.clip_rect,
+                        std::mem::replace(&mut entry.shape, egui::Shape::Noop),
+                    ));
+                }
+            });
+            if let Some((clip, shape)) = moved {
+                shapes.add(clip, shape);
+            }
+        }
+    });
 }
 
 /// The first typed character or IME mark can arrive during TextEdit::show.

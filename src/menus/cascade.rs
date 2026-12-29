@@ -9,7 +9,7 @@ use super::{
 use crate::{
     Colors, ListPopupAlign,
     list_popup::{
-        Motion, RecordedRows, fit_recording, paint_thumb, replay_rows, store_popup_state,
+        Motion, RecordedRows, fit_recording, paint_thumb, replay_rows, store_popup_with_input,
         viewport_key,
     },
     nav::{NavFilter, NavSourceShape},
@@ -22,7 +22,7 @@ use egui::{
 
 type Index = (usize, usize);
 type Activation = (usize, usize, Option<usize>);
-type Surface<'a> = dyn Fn(&egui::Painter, Rect, &[egui::Pos2]) + 'a;
+pub(super) type Surface<'a> = dyn Fn(&egui::Painter, Rect, &[egui::Pos2]) + 'a;
 
 enum Visibility<'a> {
     Automatic,
@@ -64,7 +64,8 @@ pub struct CascadingListPopup<'a> {
     max_height: f32,
     collapse: bool,
     back: f32,
-    surface: Option<Box<Surface<'a>>>,
+    pub(super) surface: Option<Box<Surface<'a>>>,
+    pub(super) expansion: Option<Box<dyn FnOnce(bool) + 'a>>,
     item_click: Option<Box<dyn FnOnce(Activation) + 'a>>,
     dismiss: Option<Box<dyn FnOnce() + 'a>>,
     finished: Option<Box<dyn FnOnce() + 'a>>,
@@ -89,6 +90,8 @@ struct State {
     focus_pending: bool,
     back_requested: bool,
     back_on_child: Option<bool>,
+    input_transform: TSTransform,
+    input_bounds: Option<Rect>,
     primary: Option<Panel>,
     child: Option<Panel>,
     primary_scroll: Option<Id>,
@@ -109,6 +112,12 @@ struct PanelMotion {
     progress: f32,
     alpha: f32,
     fit: TSTransform,
+}
+
+fn panel_transform(layout: MenuLayout, progress: f32, scale: f32) -> (TSTransform, Rect) {
+    let (enter, reveal) = layout.reveal(progress);
+    let local = TSTransform::new(layout.pivot.to_vec2() * (1. - scale), scale);
+    (enter * local, reveal)
 }
 
 impl Panel {
@@ -152,9 +161,8 @@ impl Panel {
         if progress <= 0. || alpha <= 0. {
             return;
         }
-        let (enter, reveal) = self.layout.reveal(progress);
-        let local = TSTransform::new(self.layout.pivot.to_vec2() * (1. - scale), scale);
-        let transform = fit * enter * local;
+        let (enter, reveal) = panel_transform(self.layout, progress, scale);
+        let transform = fit * enter;
         let rect = (transform * self.rect).intersect(fit * reveal);
         if !rect.is_positive() {
             return;
@@ -260,6 +268,19 @@ fn start(ui: &Ui) -> ShapeIdx {
 }
 
 impl State {
+    // Only the top panel owns pointer input. Its hit targets move with the
+    // same reveal and scale as the recording. The backdrop stays stationary.
+    fn input_clip(&mut self, ui: &Ui, layout: MenuLayout, rect: Rect, scale: f32) -> Rect {
+        let (transform, reveal) = panel_transform(layout, self.motion.values().0, scale);
+        if transform != self.input_transform {
+            ui.ctx().set_transform_layer(ui.layer_id(), transform);
+            self.input_transform = transform;
+        }
+        let visible = (transform * rect).intersect(reveal);
+        self.input_bounds = Some(visible);
+        rect.intersect(transform.inverse() * visible)
+    }
+
     fn prepare_exit(&mut self, ctx: &Context, screen: Rect) -> TSTransform {
         // Both panels share one fit so the shrinking child still meets its
         // anchor after a resize. The child's layout includes the full morph.
@@ -305,8 +326,14 @@ impl State {
         let (t, arrow) = self.morph.values();
         let constraints = placement.constraints();
         let width = menu_width(ui, rows).clamp(constraints.min.x, constraints.max.x);
-        let layout = placement.primary(vec2(width, primary_height(ui, rows, width)));
+        let mut primary = RowList::primary(ui, rows, width);
+        let layout = placement.primary(primary.size);
         let rect = layout.rect;
+        let primary_clip = if self.open.is_none() {
+            self.input_clip(ui, layout, rect, 1. - 0.05 * t)
+        } else {
+            rect
+        };
         let mut activated = None;
         let begin = start(ui);
         if self.focus_pending && ui.is_enabled() && !ui.is_sizing_pass() {
@@ -317,10 +344,10 @@ impl State {
             ui,
             id,
             rect,
-            rect,
+            primary_clip,
             rtl,
             ui.is_enabled() && self.open.is_none(),
-            |ui| draw_primary(ui, id, rows, colors),
+            |ui| draw_list(ui, id, &mut primary, colors),
         );
         self.primary_scroll = Some(scroll);
         self.primary = Some(Panel::capture(
@@ -371,23 +398,33 @@ impl State {
                     ui.memory_mut(|m| m.request_focus(sub.with("header")));
                 }
             }
-            let width = menu_width(ui, &children)
+            let width = secondary_width(ui, row, &children)
                 .max(rect.width())
                 .min(placement.constraints().max.x);
-            let height = header_height(ui, row, width)
-                + divider_height(ui)
-                + children_height(ui, &children, width);
+            let header_layout = Layout::header(ui, row, width);
+            let mut child_list = RowList::children(ui, &children, width);
+            let height = header_layout.height + divider_height(ui) + child_list.size.y;
             let data = placement.secondary(rect, anchor, vec2(width, height));
             let first = i == 0;
             let last = i + 1 == rows.len();
             self.child_geometry = Some((data, first, last));
             let frame = data.morph(t, first, last);
+            let union = MenuLayout {
+                rect: data.union,
+                pivot: data.union.min + data.union.size() * layout.pivot_fraction,
+                ..layout
+            };
+            let child_clip = if self.open.is_some() {
+                self.input_clip(ui, union, frame.rect, 1.)
+            } else {
+                frame.rect
+            };
             let begin = start(ui);
             let ((header, picked), scroll) = panel(
                 ui,
                 sub,
                 frame.content,
-                frame.rect,
+                child_clip,
                 rtl,
                 self.open.is_some(),
                 |ui| {
@@ -395,13 +432,13 @@ impl State {
                         ui,
                         sub.with("header"),
                         row,
-                        t,
-                        arrow,
+                        header_layout,
+                        (t, arrow),
                         (data.anchor.height(), if i == 0 { 20. } else { 12. }),
                         colors,
                     );
                     draw_divider(ui);
-                    (header, draw_children(ui, sub, &children, colors))
+                    (header, draw_list(ui, sub, &mut child_list, colors))
                 },
             );
             self.child_scroll = Some(scroll);
@@ -411,11 +448,6 @@ impl State {
                 frame.bottom_radius,
                 frame.bottom_radius,
             ];
-            let union = MenuLayout {
-                rect: data.union,
-                pivot: data.union.min + data.union.size() * layout.pivot_fraction,
-                ..layout
-            };
             self.child = Some(Panel::capture(
                 ui,
                 begin,
@@ -445,22 +477,6 @@ pub(super) fn present(anchor: &Response) -> bool {
     anchor.ctx.data(|d| d.get_temp::<State>(key).is_some())
 }
 
-pub(super) fn show(
-    ui: &Ui,
-    response: Response,
-    items: Options<'_>,
-    collapse: bool,
-    max_height: f32,
-    host: Host,
-    back: f32,
-) -> CascadingDropdownResponse {
-    let popup = CascadingListPopup::from_options(response, items)
-        .collapse_on_selection(collapse)
-        .max_height(max_height)
-        .back_progress(back);
-    run(ui, popup, host)
-}
-
 fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownResponse {
     let mut response = popup.response;
     let items = popup.items;
@@ -474,8 +490,9 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     };
     let ctx = ui.ctx();
     let id = host.id;
-    let layer = LayerId::new(Order::Foreground, id);
+    let layer = host.layer;
     let state_key = viewport_key(ctx, id.with("cascade"));
+    let input = LayerId::new(layer.order, state_key);
     let stored = ctx.data_mut(|d| d.remove_temp::<State>(state_key));
     let was_open = host.is_open(ctx);
     let clicked = !controlled && response.clicked();
@@ -488,6 +505,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         };
     }
     let mut state = stored.unwrap_or_default();
+    let was_visible = state.motion.open;
     let allowed = response.enabled() && host.bounds.is_positive();
     let external_close = requested == Some(false) && !clicked;
     let opening = !was_open && (clicked || (requested == Some(true) && !state.motion.open));
@@ -528,16 +546,19 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
                     || i.consume_key(Modifiers::NONE, Key::BrowserBack)
                     || (has_child && i.consume_key(Modifiers::NONE, reverse))
             });
-        let click = host.tap(ctx);
-        let top = if has_child {
-            &state.child
-        } else {
-            &state.primary
-        };
-        let outside =
-            click.is_some_and(|p| top.as_ref().is_some_and(|panel| !panel.rect.contains(p)));
+        // A release belongs to the previous frame's visible hit map.
+        let outside = host
+            .tap_on(ctx, Some(input))
+            .is_some_and(|p| state.input_bounds.is_some_and(|bounds| !bounds.contains(p)));
         if dismiss || outside {
             if has_child {
+                // Back restores focus before drawing the parent. A simultaneous
+                // confirmation belonged to the child and must not reopen it.
+                ctx.input_mut(|input| {
+                    super::consume_confirmation(input);
+                    let forward = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
+                    input.consume_key(Modifiers::NONE, forward);
+                });
                 state.collapse(ctx, id);
             } else {
                 dismiss_requested = true;
@@ -592,8 +613,11 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         state.release_child(ctx);
     }
     let screen = host.bounds;
+    let entering_back = if child_back { 0. } else { back };
     if expanded {
         host.keep_open(ctx);
+        state.motion.update(now, true, entering_back, animate);
+        ctx.set_sublayer(layer, input);
         let mut placement = MenuPlacement::from_response(&response)
             .bounds(screen)
             .align(popup.align)
@@ -606,7 +630,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             placement = placement.margin(margin);
         }
         let before = state.open;
-        let selected = Area::new(id)
+        let selected = Area::new(layer.id)
             .order(Order::Foreground)
             .movable(false)
             .fixed_pos(screen.min)
@@ -618,7 +642,8 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
                 area.set_min_size(screen.size());
                 area.set_clip_rect(screen);
                 super::block_popup_background(area, id, screen);
-                super::with_owner_text_styles(ui, area, |panel| {
+                let mut content = area.new_child(UiBuilder::new().layer_id(input).max_rect(screen));
+                super::with_owner_text_styles(ui, &mut content, |panel| {
                     state.layout(panel, &response, placement, rtl, rows, items.colors)
                 })
             })
@@ -660,6 +685,11 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     if let Visibility::Bound(open) = popup.visibility {
         *open = expanded;
     }
+    if was_visible != expanded
+        && let Some(changed) = popup.expansion
+    {
+        changed(expanded);
+    }
     if let Some(choice) = activated
         && let Some(click) = popup.item_click
     {
@@ -671,19 +701,24 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             ctx.request_repaint();
         }
     }
-    if !expanded && state.motion.open {
+    if !expanded && was_visible {
         if allowed && response.sense.is_focusable() && !Popup::is_any_open(ctx) {
             response.request_focus();
         } else if let Some(focused) = ctx.memory(|m| m.focused())
             && ctx
                 .read_response(focused)
-                .is_some_and(|r| r.layer_id == layer)
+                .is_some_and(|r| r.layer_id == input || r.layer_id == layer)
         {
             ctx.memory_mut(|m| m.surrender_focus(focused));
         }
     }
-    let entering_back = if child_back { 0. } else { back };
-    state.motion.update(now, expanded, entering_back, animate);
+    if !expanded {
+        if state.input_transform != TSTransform::IDENTITY {
+            ctx.set_transform_layer(input, TSTransform::IDENTITY);
+            state.input_transform = TSTransform::IDENTITY;
+        }
+        state.motion.update(now, false, entering_back, animate);
+    }
     let submenu = state.open.filter(|_| expanded);
     if !state.motion.finished() {
         if host.window {
@@ -722,7 +757,8 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             ctx.request_repaint();
         }
         let scrolls = [state.primary_scroll, state.child_scroll];
-        store_popup_state(ctx, state_key, state, scrolls);
+        let transformed = (state.input_transform != TSTransform::IDENTITY).then_some(input);
+        store_popup_with_input(ctx, state_key, Some(state), scrolls, transformed);
     } else {
         state.release_child(ctx);
         if let Some(id) = state.primary_scroll {

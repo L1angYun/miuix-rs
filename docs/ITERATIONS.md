@@ -141,7 +141,7 @@
 
 ## 上游 b461048 的玻璃材质、模糊和导航
 
-第 91 项起使用 [Kotlin b461048](https://github.com/compose-miuix-ui/miuix/commit/b461048b56b03983076a7c86d242410c8a1d3553) 和 Windows 桌面参考图。第 1 至 90 项保留原始基准。
+第 91 至 194 项使用 [Kotlin b461048](https://github.com/compose-miuix-ui/miuix/commit/b461048b56b03983076a7c86d242410c8a1d3553) 和 Windows 桌面参考图。第 1 至 90 项保留原始基准。
 
 | 序号 | 复查动作 | 修复和复查依据 |
 | ---: | --- | --- |
@@ -286,6 +286,24 @@
 | 192 | 缩放、移除、重新显示玻璃与普通侧栏 | [玻璃侧栏](../src/glass_rail/resize.rs)跟随目标宽度过渡，[普通侧栏](../src/navigation/rail.rs)恢复状态并复用字号布局 |
 | 193 | 在多个窗口间快速移动指针后恢复空闲 | [事件分发](../desktop/src/host/dispatch.rs)保留按键、拖动和焦点顺序。测试未来定时唤醒、立即帧和休眠 |
 | 194 | 在同一份离线报告中检查轨迹和原图 | [报告](../tools/compose-reference/gesture_timeline.html)按场景标出严格差异和截图位置，数值与原始记录分开显示 |
+
+## 新版玻璃材质和实测回放
+
+第 195 项起采用 [Miuix abf5e6d](https://github.com/compose-miuix-ui/miuix/tree/abf5e6d526352382cd71c78c518ef249dbc3d51e) 的 Compose Desktop 构建。重新采集全部参考图，并把两份 Rust 程序都与这批新图比较。B19 的程序 SHA-256 前缀为 `b83f3c09`，B20 为 `b8b85eff`。
+
+| 序号 | 复查场景 | 改动和结果 |
+| --- | --- | --- |
+| 195 | 同一帧的底部和顶部背景 | [模糊链](../desktop/src/blur.rs)区分普通悬浮栏与贴底栏的着色，按物理半径换算标准差。玻璃采样保留模糊所需的外侧像素 |
+| 196 | 降采样、细颗粒和渐变模糊 | [着色器](../desktop/src/blur.wgsl)按通道共用的三角分布添加噪声，按坐标比例选择降采样，单独检查渐进模糊的重复加噪 |
+| 197 | 玻璃侧栏和多个相隔较远的覆盖区 | [采样范围](../desktop/src/blur/bands.rs)按可见区间合并，限制绘制批次。宽屏滚动 960 帧的滤镜处理量由 6.65 亿像素降至 2.89 亿 |
+| 198 | 材质和圆角轮廓 | [材质](../src/material/overlay.rs)复用网格，[轮廓](../src/geometry.rs)处理连续圆角，另测边缘光、空心阴影和半透明重叠 |
+| 199 | 关闭模糊后操作搜索和面板 | [演示页](../desktop/src/glass_page.rs)区分搜索、标签和底栏的材质来源，验证开关传播、标题布局和高光预设 |
+| 200 | 面板标题、关闭和内容操作 | [底部面板](../src/glass_bottom_sheet.rs)保留标题上下文，[示例](../desktop/src/routes/sheets.rs)处理拖动、关闭和嵌套状态 |
+| 201 | 键入、预编辑和提交 | [文本输入](../src/input/field.rs)和[窗口适配](../desktop/src/host/ime.rs)分开核对预编辑、焦点变化和文本事件，实体输入法候选框仍需实机确认 |
+| 202 | 列表弹出、多层菜单和导航 | [菜单宿主](../src/menus/host.rs)和[嵌套导航](../desktop/src/routes/nested.rs)分别验证退场、返回和选择行为 |
+| 203 | 滚动时的字形和图标开销 | [图标缓存](../src/symbols/cache.rs)和[字形图集](../src/typography/mask/atlas.rs)增加复用与有界回收。各场景的整帧中位数及长帧见[性能记录](PERFORMANCE.md) |
+| 204 | 宽窄屏切换、深浅色和 17 个二级入口 | [134 对同帧静态图](DESKTOP.md)中，61 对整图误差减小，73 对持平。逐图等权的 RGB 平均绝对误差由 0.20285 降至 0.18521，包含关于页的项目名称和许可差异 |
+| 205 | 三种底栏点击、按住、拖动和滚轮 | [探针](../tools/compose-reference/GestureProbe.kt)将采集放在 Swing 事件线程。3,000 帧横移与选中页均相同，首次纵向仍有 12 帧差异，6 轮完整比较均未严格通过。[原始口径](GESTURES.md) |
 
 ## 如何复测
 

@@ -9,7 +9,7 @@
 //! backdrop. Without either, the bar uses the theme surface container.
 
 use crate::{
-    Badge, Palette,
+    Badge, EdgeStroke, Palette,
     geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
     navigation::{Insets, centered},
 };
@@ -24,6 +24,7 @@ mod caption;
 mod insets;
 mod layout;
 mod motion;
+mod session;
 
 const INSET: f32 = 8.;
 const OVERHANG: f32 = 5.;
@@ -35,6 +36,33 @@ const TRAIL: (f32, f32) = (0.75, 0.5);
 const FOLLOW: (f32, f32) = (1., 0.15);
 
 type IconPainter<'a> = dyn Fn(&Painter, usize, Rect, Color32, bool) + 'a;
+
+#[derive(Clone, Copy)]
+pub(crate) enum BarStroke {
+    Width(f32),
+    Custom(Option<EdgeStroke>),
+}
+
+impl BarStroke {
+    pub(crate) fn set_width(&mut self, width: f32) {
+        if width.is_finite() {
+            *self = Self::Width(width.max(0.));
+        }
+    }
+
+    fn resolve(self, dark: bool) -> Option<EdgeStroke> {
+        match self {
+            // The width-only API scales the original Middle bevel with it.
+            Self::Width(width) => Some(EdgeStroke {
+                width,
+                bevel: width * 1.5,
+                ..EdgeStroke::middle(dark)
+            }),
+            Self::Custom(stroke) => stroke,
+        }
+        .filter(|stroke| stroke.width > 0. && stroke.width.is_finite())
+    }
+}
 
 pub(crate) fn fill_capsule(painter: &Painter, rect: Rect, color: Color32, squircle: bool) {
     let radius = rect.height() * 0.5;
@@ -108,7 +136,7 @@ pub struct GlassNavigationBar<'a> {
     extension: f32,
     squircle: bool,
     surface_alpha: f32,
-    stroke_width: f32,
+    pub(crate) stroke: BarStroke,
     dynamic: Option<bool>,
     selected_color: Option<Color32>,
     unselected_color: Option<Color32>,
@@ -142,7 +170,7 @@ impl<'a> GlassNavigationBar<'a> {
             extension: DEFAULT_EXTENSION,
             squircle: true,
             surface_alpha: 1.0,
-            stroke_width: 0.8,
+            stroke: BarStroke::Width(0.8),
             dynamic: None,
             selected_color: None,
             unselected_color: None,
@@ -219,6 +247,8 @@ impl<'a> GlassNavigationBar<'a> {
         use egui::emath::GuiRounding;
         if self.labels.is_empty() {
             0.
+        } else if self.labels.iter().all(|label| label.is_empty()) {
+            (layout::icon_only_height(ui, self) + self.bottom_padding(ui)).round_ui()
         } else {
             // Match the layout grid used by egui's allocate_exact_size.
             let layout = self.measure(ui);
@@ -275,11 +305,16 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
-    /// Width of the illuminated rim in points. Zero removes the rim.
+    /// Use the theme's Middle lights with this width. Zero removes the rim.
     pub fn stroke_width(mut self, width: f32) -> Self {
-        if width.is_finite() {
-            self.stroke_width = width.max(0.0);
-        }
+        self.stroke.set_width(width);
+        self
+    }
+
+    /// Set the bloom color, bevel and both lights. Pass `None` to remove
+    /// the rim independently of the shadow. The last stroke setter wins.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.stroke = BarStroke::Custom(stroke.into());
         self
     }
 
@@ -410,64 +445,30 @@ fn surface(
     painter.multiply_opacity(style.surface_alpha);
     let radius = style.radius.unwrap_or(bar.height() / 2.);
     let extension = if style.squircle { style.extension } else { 1. };
-    if let Some(texture) = style.backdrop_texture {
-        backdrop::paint(
-            &painter,
-            bar,
-            texture,
-            radius,
-            extension,
-            dark,
-            style.stroke_width,
-        );
-        return;
+    if style.backdrop_texture.is_none() {
+        let shadow = egui::epaint::Shadow {
+            blur: 24,
+            color: Color32::from_black_alpha(13),
+            ..Default::default()
+        }
+        .as_shape(bar, radius.round() as u8);
+        if !painter
+            .clip_rect()
+            .intersects(shadow.visual_bounding_rect())
+        {
+            return;
+        }
+        painter.add(shadow);
     }
-    let shadow = egui::epaint::Shadow {
-        blur: 24,
-        color: Color32::from_black_alpha(13),
-        ..Default::default()
-    }
-    .as_shape(bar, radius.round() as u8);
-    if !painter
-        .clip_rect()
-        .intersects(shadow.visual_bounding_rect())
-    {
-        return;
-    }
-    let contour = squircle_points_with_extension(bar, radius, extension);
-    if contour.len() < 3 {
-        return;
-    }
-    painter.add(shadow);
-    painter.add(Shape::convex_polygon(contour, color, Stroke::NONE));
-    if style.stroke_width == 0.0 {
-        return;
-    }
-    // Approximate the middle edge stroke with a contour and two highlights.
-    let rim =
-        squircle_points_with_extension(bar.shrink(style.stroke_width * 0.5), radius, extension);
-    if rim.len() < 3 {
-        return;
-    }
-    painter.add(Shape::closed_line(
-        rim.clone(),
-        Stroke::new(style.stroke_width, Color32::from_white_alpha(26)),
-    ));
-    for (a, b) in rim.iter().zip(rim.iter().cycle().skip(1)) {
-        let normal = (*b - *a).normalized().rot90();
-        let opacity = if normal.y < 0. {
-            if dark { 0.4 } else { 0.5 }
-        } else if dark {
-            0.2
-        } else {
-            0.3
-        };
-        let alpha = (255. * opacity * normal.y.abs().powi(4)).round() as u8;
-        painter.line_segment(
-            [*a, *b],
-            Stroke::new(style.stroke_width, Color32::from_white_alpha(alpha)),
-        );
-    }
+    backdrop::paint(
+        &painter,
+        bar,
+        style.backdrop_texture,
+        color,
+        radius,
+        extension,
+        style.stroke.resolve(dark),
+    );
 }
 
 #[derive(Clone, Copy, Default)]
@@ -543,6 +544,7 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
     use egui::{Event, PointerButton};
     // Some platforms queue the touch before its pointer echo and some
     // queue it after. Each start belongs to at most one primary press.
+    let mut touch_stream = input.any_touches();
     let mut starts: Vec<_> = input
         .events
         .iter()
@@ -552,9 +554,12 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
                 device_id,
                 id,
                 pos,
-                phase: TouchPhase::Start,
+                phase,
                 ..
-            } => Some((pos, (device_id, id), order)),
+            } => {
+                touch_stream = true;
+                (phase == TouchPhase::Start).then_some((pos, (device_id, id), order))
+            }
             _ => None,
         })
         .collect();
@@ -583,6 +588,12 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
                     ..
                 } => Some((pos, TouchPhase::End, None)),
                 Event::PointerMoved(pos) => Some((pos, TouchPhase::Move, None)),
+                // CursorLeft and its synthetic off-window button-up can
+                // arrive in one batch. A touch also emits PointerGone, but
+                // that stream has its own ordered End/Cancel events.
+                Event::PointerGone if !touch_stream => {
+                    Some((egui::Pos2::ZERO, TouchPhase::Cancel, None))
+                }
                 // A window can regain focus before the next redraw. Cancel
                 // before the desktop host's synthetic off-screen button up.
                 Event::Key {
@@ -838,6 +849,7 @@ impl Motion {
         let rtl = ui.layout().prefer_right_to_left();
         let mut focus = index;
         let mut arrow = false;
+        let mut moved = false;
         ui.input(|input| {
             for (order, event) in input.events.iter().enumerate() {
                 if matches!(event, egui::Event::WindowFocused(false)) {
@@ -879,13 +891,16 @@ impl Motion {
                         _ => continue,
                     };
                     if next != focus {
+                        moved = true;
                         self.armed = [None; 2];
                         focus = next;
                     }
                 }
             }
         });
-        if focus != index {
+        // Opposite arrows in one batch may lead back to the same tab.
+        // egui would still apply the last arrow at the end of this pass.
+        if moved {
             if arrow {
                 // egui also moves focus at the end of this pass, after
                 // widget_info. Defer our focus change to the repaint so
@@ -1024,13 +1039,11 @@ impl GlassNavigationBar<'_> {
         );
         let id = response.id.with(("glass", n, actions, rtl));
         let mut active = (*self.selected).min(n - 1);
-        let frame = ui.ctx().cumulative_frame_nr();
-        let mut state = ui
-            .data(|data| data.get_temp::<Motion>(id))
-            // A missing or empty bar disposes the pointer handler. An extra
-            // layout pass in the same frame still belongs to the same gesture.
-            .filter(|motion| frame.wrapping_sub(motion.frame) <= 1)
-            .unwrap_or_else(|| Motion::new(at_slot(active, slot)));
+        let viewport = ui.ctx().viewport_id();
+        let frame = ui.ctx().cumulative_frame_nr_for(viewport);
+        let key = (viewport, id);
+        let mut session = session::Session::take(ui.ctx(), key, n, at_slot(active, slot));
+        let state = &mut session.motion;
         // Compose restarts pointerInput when the pixel insets and
         // overhang change. A width-only resize keeps the original slots.
         if state.gesture.is_some_and(|drag| drag.density != ppp) {
@@ -1040,6 +1053,10 @@ impl GlassNavigationBar<'_> {
         // Finish the existing contact with the original hit geometry, but
         // offer no new targets until the row has a positive slot width.
         if slot <= 0. && state.gesture.is_none() {
+            if state.frame == frame {
+                // Preserve a release already handled by a sizing pass.
+                session.save(ui.ctx(), key);
+            }
             return response;
         }
         let (release, cancel, key_down) = ui.input(|i| {
@@ -1054,13 +1071,13 @@ impl GlassNavigationBar<'_> {
         let cancel =
             cancel || !ui.is_enabled() || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
         let first_pass = state.frame != frame;
-        let mut items = Vec::with_capacity(n);
+        let items = &mut session.hits;
         let mut capture = false;
         let mut activations = Vec::new();
-        for i in 0..n {
+        for (i, measured) in row.items().iter().enumerate() {
             let column = visual_index(i);
-            let (start, cell_width) = if platform {
-                layout::cell(bar.left(), w, i, n, rtl, ppp)
+            let (start, cell_width) = if let Some((offset, width)) = measured.desktop_cell {
+                (bar.left() + offset, width)
             } else {
                 (bar.left() + INSET + column as f32 * slot, slot)
             };
@@ -1117,7 +1134,7 @@ impl GlassNavigationBar<'_> {
             state.armed = [None; 2];
         } else if first_pass {
             if let Some(index) = focused {
-                state.keyboard(ui, &items, index, &mut activations);
+                state.keyboard(ui, items, index, &mut activations);
             } else {
                 state.armed = [None; 2];
             }
@@ -1131,15 +1148,20 @@ impl GlassNavigationBar<'_> {
         }
         // Native touch streams need not have a paired mouse pointer. egui
         // only tracks pointer capture for the synthetic button path.
-        let touch_only = ui.input(|i| {
-            !i.pointer.primary_down()
+        let (touch_only, any_touches) = ui.input(|i| {
+            let any_touches = i.any_touches();
+            let touch_only = !i.pointer.primary_down()
                 && !release
-                && (i.any_touches()
+                && (any_touches
                     || i.events
                         .iter()
-                        .any(|e| matches!(e, egui::Event::Touch { .. })))
+                        .any(|e| matches!(e, egui::Event::Touch { .. })));
+            (touch_only, any_touches)
         });
-        if actions || cancel || (!capture && !release && !touch_only) {
+        if actions
+            || cancel
+            || (!capture && !release && !touch_only && session.extra_touches.is_empty())
+        {
             state.gesture = None;
         } else if first_pass {
             let layout = DragLayout {
@@ -1148,7 +1170,7 @@ impl GlassNavigationBar<'_> {
                 width: w,
                 slot,
                 count: n,
-                density: ui.pixels_per_point(),
+                density: ppp,
                 slop: self
                     .touch_slop
                     .unwrap_or_else(|| ui.ctx().options(|o| o.input_options.max_click_dist)),
@@ -1162,6 +1184,24 @@ impl GlassNavigationBar<'_> {
             // against the clip and the frontmost layer in that case.
             for (order, (global, phase, contact)) in ui.input(navigation_events) {
                 let pos = to_local * global;
+                // awaitEachGesture commits on the initiating up, then waits
+                // for every other contact on this capsule to lift. Never
+                // transfer the gesture to a third finger in the meantime.
+                if let Some(touch) = contact {
+                    if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                        session.extra_touches.retain(|&id| id != touch);
+                    } else if phase == TouchPhase::Start
+                        && (state.gesture.is_some() || !session.extra_touches.is_empty())
+                    {
+                        if bar.intersect(ui.clip_rect()).contains(pos)
+                            && state.gesture.is_none_or(|drag| drag.contact != contact)
+                            && !session.extra_touches.contains(&touch)
+                        {
+                            session.extra_touches.push(touch);
+                        }
+                        continue;
+                    }
+                }
                 // Compose expresses both pointer positions in the current
                 // layer. Moving the parent changes the preview's local
                 // position without changing the accumulated selection delta.
@@ -1189,6 +1229,7 @@ impl GlassNavigationBar<'_> {
                                     .is_none_or(|id| items.iter().any(|item| item.id == id))
                             });
                         if slot > 0.
+                            && session.extra_touches.is_empty()
                             && state.gesture.is_none()
                             && (capture || coalesced)
                             && bar.intersect(ui.clip_rect()).contains(pos)
@@ -1210,6 +1251,9 @@ impl GlassNavigationBar<'_> {
                     }
                 }
             }
+        }
+        if cancel || !any_touches {
+            session.extra_touches.clear();
         }
         if focused.is_some() {
             // Remove handled keys only after merging pointer and keyboard
@@ -1258,7 +1302,7 @@ impl GlassNavigationBar<'_> {
         }
         if slot <= 0. {
             state.frame = frame;
-            ui.data_mut(|data| data.insert_temp(id, state));
+            session.save(ui.ctx(), key);
             return response;
         }
         let p = Palette::of(ui);
@@ -1285,8 +1329,7 @@ impl GlassNavigationBar<'_> {
                 // Custom fills can also animate hue, even at equal alpha.
                 1.
             };
-        let mut content = state.animate(ui, self.min_height, at_slot(active, slot));
-        ui.data_mut(|data| data.insert_temp(id, state));
+        let mut content = state.animate(ui, self.min_height, at_slot(active, slot), frame, ppp);
 
         let body = self.backdrop.map_or(p.surface_container, |c| {
             material(
@@ -1332,7 +1375,7 @@ impl GlassNavigationBar<'_> {
         } else {
             None
         };
-        for (i, (mut item, measured)) in items.into_iter().zip(row.items()).enumerate() {
+        for (i, (mut item, measured)) in items.drain(..).zip(row.items()).enumerate() {
             use egui::response::Flags;
             let icon_height = measured.icon_height;
             let caption = &measured.caption;
@@ -1368,8 +1411,7 @@ impl GlassNavigationBar<'_> {
                 state.gesture.is_some_and(|g| g.pressed == i)
             };
             let (mut color, strength) = content.sample(
-                ui,
-                item.id,
+                &mut session.content[i],
                 if selected {
                     selected_color
                 } else {
@@ -1379,11 +1421,11 @@ impl GlassNavigationBar<'_> {
             );
             if actions && strength > 0. {
                 let r = item.rect.expand2(vec2(OVERHANG, -EDGE));
-                fill_squircle(
+                fill_capsule(
                     ui.painter(),
                     r,
-                    r.height() / 2.,
                     tint.gamma_multiply(*alpha.end() * strength),
+                    self.squircle,
                 );
             }
             // Preserve activation, accessibility and the transition clock
@@ -1399,8 +1441,8 @@ impl GlassNavigationBar<'_> {
             // rounds each child's center within those measured slot edges.
             let edge = |n: usize| pixels(bar.left() + INSET + n as f32 * slot);
             let index = visual_index(i);
-            let (start, width) = if platform {
-                layout::cell(bar.left(), w, i, n, rtl, ppp)
+            let (start, width) = if let Some((offset, width)) = measured.desktop_cell {
+                (bar.left() + offset, width)
             } else {
                 (edge(index), edge(index + 1) - edge(index))
             };
@@ -1465,6 +1507,7 @@ impl GlassNavigationBar<'_> {
             }
             response |= item;
         }
+        session.save(ui.ctx(), key);
         if content.moving {
             ui.ctx().request_repaint();
         }
@@ -1485,63 +1528,100 @@ mod tests {
     #[test]
     fn navigation_stroke_folds_at_half_the_measured_pixel_extent() {
         let density = 1.75;
-        let draw = |height: f32, origin: egui::Pos2, dark: bool| {
-            let bar = Rect::from_min_size(origin, vec2(208., height) / density);
-            let path = squircle_points_with_extension(bar, bar.height() * 0.5, DEFAULT_EXTENSION);
-            let mut input = egui::RawInput {
-                screen_rect: Some(bar.expand(24.)),
-                ..Default::default()
-            };
-            input
-                .viewports
-                .entry(input.viewport_id)
-                .or_default()
-                .native_pixels_per_point = Some(density);
-            let result = egui::Context::default().run(input, |ctx| {
-                let mut selected = 0;
-                let style = GlassNavigationBar::new(&mut selected, &["A", "B"])
-                    .backdrop_texture(TextureId::User(71));
-                surface(
-                    &ctx.layer_painter(egui::LayerId::background()),
-                    bar,
-                    Color32::BLACK,
-                    dark,
-                    &style,
-                );
-            });
-            let mesh = result
-                .shapes
-                .iter()
-                .find_map(|entry| match &entry.shape {
-                    Shape::Mesh(mesh) if mesh.texture_id == TextureId::default() => Some(mesh),
-                    _ => None,
-                })
-                .expect("lit edge");
-            assert!(mesh.is_valid());
-            let stride = mesh.vertices.len() / path.len();
-            let sample = |y: f32, sign: f32| {
-                let anchor = path.iter().position(|p| p.y == y).unwrap();
-                let ring = &mesh.vertices[anchor * stride..(anchor + 1) * stride];
-                let at = |inset: f32| {
-                    ring.iter()
-                        .find(|v| ((v.pos.y - y) * density * sign - inset).abs() < 0.01)
-                        .unwrap()
+        let draw_style =
+            |height: f32, origin: egui::Pos2, dark: bool, stroke: Option<EdgeStroke>| {
+                let bar = Rect::from_min_size(origin, vec2(208., height) / density);
+                let path =
+                    squircle_points_with_extension(bar, bar.height() * 0.5, DEFAULT_EXTENSION);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(bar.expand(24.)),
+                    ..Default::default()
                 };
-                assert_eq!(at(0.).pos, path[anchor]);
-                assert!(at(-0.5).color.a() > 0);
-                assert_eq!(at(0.5).color.a(), 0);
-                [at(0.5).color.r(), at(1.5).color.r()]
+                input
+                    .viewports
+                    .entry(input.viewport_id)
+                    .or_default()
+                    .native_pixels_per_point = Some(density);
+                let result = egui::Context::default().run(input, |ctx| {
+                    let mut selected = 0;
+                    let mut style = GlassNavigationBar::new(&mut selected, &["A", "B"])
+                        .backdrop_texture(TextureId::User(71));
+                    if let Some(stroke) = stroke {
+                        style = style.edge_stroke(stroke);
+                    }
+                    surface(
+                        &ctx.layer_painter(egui::LayerId::background()),
+                        bar,
+                        Color32::BLACK,
+                        dark,
+                        &style,
+                    );
+                });
+                let mesh = result
+                    .shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        Shape::Mesh(mesh) if mesh.texture_id == TextureId::default() => Some(mesh),
+                        _ => None,
+                    })
+                    .expect("lit edge");
+                assert!(mesh.is_valid());
+                let stride = mesh.vertices.len() / path.len();
+                let sample = |y: f32, sign: f32| {
+                    let anchor = path.iter().position(|p| p.y == y).unwrap();
+                    let ring = &mesh.vertices[anchor * stride..(anchor + 1) * stride];
+                    let at = |inset: f32| {
+                        ring.iter()
+                            .find(|v| ((v.pos.y - y) * density * sign - inset).abs() < 0.01)
+                            .unwrap()
+                    };
+                    assert_eq!(at(0.).pos, path[anchor]);
+                    assert!(at(-0.5).color.a() > 0);
+                    assert_eq!(at(0.5).color.a(), 0);
+                    [at(0.5).color.r(), at(1.5).color.r()]
+                };
+                [sample(bar.top(), 1.), sample(bar.bottom(), -1.)]
             };
-            [sample(bar.top(), 1.), sample(bar.bottom(), -1.)]
-        };
         // EdgeStrokeShader.kt at d = -0.5 and -1.5, MiddleDark / MiddleLight. The
         // 2.6 px bevel uses opposite half-pixel offsets only at odd heights.
         // The composited straight portion uses alpha 26/255 from EdgeStroke.
+        let draw = |h, origin, dark| draw_style(h, origin, dark, None);
         for origin in [pos2(25., 30.), pos2(31.125, 803.75)] {
             assert_eq!(draw(64., origin, true), [[34, 4], [34, 4]]);
             assert_eq!(draw(65., origin, true), [[30, 3], [38, 6]]);
             assert_eq!(draw(64., origin, false), [[36, 5], [36, 5]]);
             assert_eq!(draw(65., origin, false), [[31, 3], [41, 7]]);
+            // Same physical width and bevel, but the Small/Big presets
+            // light the lower arc from behind the plane (negative Z).
+            let sample = |s| draw_style(64., origin, false, Some(s));
+            assert_eq!(sample(EdgeStroke::small(false)), [[22, 3], [57, 16]]);
+            assert_eq!(sample(EdgeStroke::small(true)), [[22, 3], [48, 12]]);
+            assert_eq!(sample(EdgeStroke::big(false)), [[35, 4], [39, 6]]);
+            assert_eq!(sample(EdgeStroke::big(true)), [[32, 4], [33, 4]]);
+        }
+    }
+
+    #[test]
+    fn width_only_stroke_keeps_the_middle_lights_and_last_setter_wins() {
+        for dark in [false, true] {
+            let mut selected = 0;
+            let bar = GlassNavigationBar::new(&mut selected, &["A"]);
+            assert_eq!(bar.stroke.resolve(dark), Some(EdgeStroke::middle(dark)));
+            let bar = bar.edge_stroke(None);
+            assert_eq!(bar.stroke.resolve(dark), None);
+            let bar = bar.stroke_width(2.);
+            assert_eq!(
+                bar.stroke.resolve(dark),
+                Some(EdgeStroke {
+                    width: 2.,
+                    bevel: 3.,
+                    ..EdgeStroke::middle(dark)
+                })
+            );
+            let custom = EdgeStroke::small(!dark);
+            let bar = bar.edge_stroke(custom);
+            assert_eq!(bar.stroke.resolve(dark), Some(custom));
+            assert_eq!(bar.stroke_width(0.).stroke.resolve(dark), None);
         }
     }
 

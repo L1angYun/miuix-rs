@@ -129,3 +129,83 @@ fn cached_label_must_still_fit_the_current_slot() {
         assert!(draw(&line));
     });
 }
+
+#[test]
+fn idle_phases_expire_while_a_visible_title_keeps_its_texture() {
+    let ctx = context();
+    let draw = |phases: &[u8]| {
+        run(&ctx, 1.75, |ui| {
+            let line = TextStyle::new(16.).layout_galley(ui, "Settings", Color32::WHITE, 320.);
+            for &phase in phases {
+                assert!(platform_layer_title(
+                    ui.painter(),
+                    &line,
+                    pos2(24., 60.),
+                    Color32::WHITE,
+                    f32::from(phase) / 8.,
+                ));
+            }
+        })
+    };
+    let textures = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(m) => Some(m.texture_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = textures(&draw(&[0, 3]));
+    let [active, idle] = first[..] else {
+        panic!("expected one mesh per title");
+    };
+    assert_ne!(active, idle);
+    for pass in 1..=GRACE_PASSES {
+        let output = draw(&[0]);
+        assert_eq!(textures(&output), [active]);
+        assert!(
+            !output
+                .textures_delta
+                .set
+                .iter()
+                .any(|(id, _)| *id == active)
+        );
+        assert!(!output.textures_delta.free.contains(&active));
+        assert_eq!(
+            output.textures_delta.free.contains(&idle),
+            pass == GRACE_PASSES
+        );
+    }
+    let reloaded = textures(&draw(&[0, 3]));
+    assert_eq!(reloaded[0], active);
+    assert_ne!(reloaded[1], idle);
+}
+
+#[test]
+fn invisible_titles_skip_mask_build_and_upload() {
+    let ctx = context();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let defs = FontDefinitions::default();
+        let mut invisible = ctx.debug_painter();
+        invisible.set_invisible();
+        let mut transparent = ctx.debug_painter();
+        transparent.set_opacity(0.);
+        let empty = ctx.debug_painter().with_clip_rect(Rect::NOTHING);
+        for painter in [invisible, transparent, empty] {
+            let title = Run {
+                face: defs.font_data["Hack"].clone(),
+                label: "Title",
+                em: 16.,
+                half: false,
+                ink: None,
+                origin: Pos2::ZERO,
+                color: Color32::WHITE,
+                cache_id: Id::new("invisible"),
+            };
+            assert!(title.paint(&painter, |_, _| true, |_| panic!("hidden title")));
+        }
+        assert!(ctx.data(|d| d.get_temp::<ActiveCaches>(Id::NULL).is_none()));
+    });
+}

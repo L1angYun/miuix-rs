@@ -9,7 +9,8 @@ use crate::{
     typography::{TextStyle, TextStyles, paint_galley},
 };
 use egui::{
-    Color32, CursorIcon, Pos2, Rect, Response, Sense, Shape, Ui, Vec2, WidgetInfo, WidgetType,
+    Color32, CursorIcon, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Shape, Ui, Vec2,
+    WidgetInfo, WidgetType,
     emath::{GuiRounding, Rot2},
     pos2, vec2,
 };
@@ -41,6 +42,7 @@ impl<'a> GlassDropdownPopup<'a> {
     pub(crate) fn anchor_progress(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
         let key = super::reveal_key(ctx, id);
         ctx.data(|d| d.get_temp::<super::Reveal>(key))
+            .filter(|s| s.picture.is_some())
             .map(|s| s.back.progress().clamp(0., 1.))
     }
 
@@ -61,6 +63,15 @@ impl<'a> GlassDropdownPopup<'a> {
     }
     pub fn width(mut self, width: f32) -> Self {
         self.menu = self.menu.width(width);
+        self
+    }
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        self.menu = self.menu.corner_radius(radius);
+        self
+    }
+    /// Padding inside the panel, scrolling with the rows.
+    pub fn padding(mut self, padding: egui::Margin) -> Self {
+        self.menu = self.menu.padding(padding);
         self
     }
     /// Mirror menu rows. A supplied value still opens toward its nearest host edge.
@@ -101,61 +112,58 @@ impl<'a> GlassDropdownPopup<'a> {
         self,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<egui::InnerResponse<R>> {
-        self.menu.show_with(self.options, |_| 0., content)
+        self.menu
+            .show_with(self.options, |_, _| Vec2::ZERO, content)
     }
 
     /// Return the activated group/item pair. A disabled group never reports
     /// activations. By default a multi-group selection keeps the menu open.
     /// Use [Self::on_item_click] to update state before the dismissal handler
     /// runs. The returned pair is available after both callbacks.
-    pub fn show(mut self, entries: &[DropdownEntry<'_>]) -> Option<(usize, usize)> {
-        let collapse = self.collapse.unwrap_or(entries.len() <= 1);
+    pub fn show(self, entries: &[DropdownEntry<'_>]) -> Option<(usize, usize)> {
+        let items = entries.iter().enumerate().flat_map(|(group, entry)| {
+            entry
+                .items
+                .iter()
+                .enumerate()
+                .map(move |(i, &item)| (group, i, item.enabled(entry.enabled && item.enabled)))
+        });
+        self.show_items(entries.len(), items)
+    }
+
+    // Indexed preferences synthesize rows as needed. Cloning the iterator for
+    // measurement does not allocate a second list or visit its offscreen tail.
+    pub(crate) fn show_items<'i>(
+        mut self,
+        groups: usize,
+        items: impl Iterator<Item = (usize, usize, DropdownItem<'i>)> + Clone,
+    ) -> Option<(usize, usize)> {
+        let collapse = self.collapse.unwrap_or(groups <= 1);
         let mut selected = None;
         let mut item_click = self.options.item.take();
         let rtl = self.menu.rtl;
-        let measure = |ui: &Ui| {
-            entries
-                .iter()
-                .flat_map(|group| group.items)
-                .map(|item| row_width(ui, *item, false))
-                .fold(0., f32::max)
-        };
-        self.menu.show_with(self.options, measure, |ui| {
-            let palette = Colors::of(ui);
-            let mut divider = false;
-            for (group, entry) in entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !e.items.is_empty())
-            {
-                if divider {
-                    let ppp = ui.pixels_per_point();
-                    let pad = 7.75_f32.round_to_pixels(ppp);
-                    let inset = 20_f32.round_to_pixels(ppp);
-                    let thickness = 0.5_f32.round_to_pixels(ppp).max(1. / ppp);
-                    let (r, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 2. * pad + thickness),
-                        Sense::hover(),
-                    );
-                    ui.painter().rect_filled(
-                        Rect::from_center_size(
-                            r.center(),
-                            vec2((r.width() - 2. * inset).max(0.), thickness),
-                        ),
-                        0.,
-                        palette.divider_line,
-                    );
-                }
-                divider = true;
-                for (i, item) in entry.items.iter().copied().enumerate() {
-                    let response = ui
-                        .push_id((group, i), |ui| {
-                            ui.add_enabled_ui(entry.enabled && item.enabled, |ui| {
-                                row(ui, item, &palette, None, rtl)
-                            })
-                            .inner
-                        })
-                        .inner;
+        let keyboard = self.menu.anchor.has_focus();
+        let probe = items.clone();
+        self.menu.show_with(
+            self.options,
+            |ui, width| {
+                measure_rows(
+                    ui,
+                    width,
+                    probe.map(|(group, _, item)| (group, item, false)),
+                )
+            },
+            |ui| {
+                let palette = Colors::of(ui);
+                let rows = MenuRows::new(ui, &palette, rtl);
+                let mut previous = None;
+                let mut focus = MenuFocus::new(ui);
+                for (group, i, item) in items {
+                    if previous.replace(group).is_some_and(|last| last != group) {
+                        divider(ui, &palette);
+                    }
+                    let response = rows.show(ui, (group, i), item, None);
+                    focus.observe(&response, false, false, item.selected);
                     if selected.is_none() && response.enabled() && response.clicked() {
                         selected = Some((group, i));
                         // GlassDropdownEntries.kt confirms the action before
@@ -173,16 +181,200 @@ impl<'a> GlassDropdownPopup<'a> {
                         }
                     }
                 }
-            }
-        });
+                if selected.is_none() {
+                    focus.finish(ui, keyboard);
+                }
+            },
+        );
         selected
     }
+}
+
+type Target = (Id, Rect);
+
+// A single pass through the enabled rows. Only adjacent targets, wraparound
+// endpoints and the preferred initial target are needed for navigation.
+#[derive(Default)]
+pub(crate) struct MenuFocus {
+    first: Option<Target>,
+    last: Option<Target>,
+    before: Option<Target>,
+    after: Option<Target>,
+    preferred: Option<([bool; 3], Target)>,
+    focused: bool,
+}
+
+impl MenuFocus {
+    fn key(ui: &Ui) -> Id {
+        super::viewport_key(ui.ctx(), ui.layer_id().id.with("glass.focus"))
+    }
+
+    pub(crate) fn new(ui: &Ui) -> Self {
+        let key = Self::key(ui);
+        if let Some((pass, id)) = ui
+            .data_mut(|data| data.remove_temp::<Option<(u64, Id)>>(key))
+            .flatten()
+            && pass + 1 == ui.ctx().cumulative_pass_nr()
+        {
+            ui.memory_mut(|memory| memory.request_focus(id));
+        }
+        Self::default()
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        hit: &Response,
+        restore: bool,
+        header: bool,
+        selected: bool,
+    ) -> bool {
+        if !hit.enabled() {
+            return false;
+        }
+        let target = (hit.id, hit.rect);
+        self.first.get_or_insert(target);
+        let priority = [!restore, header, !selected];
+        if self.preferred.is_none_or(|(rank, _)| priority < rank) {
+            self.preferred = Some((priority, target));
+        }
+        let current = hit.has_focus();
+        if current {
+            self.before = self.last;
+            self.focused = true;
+            if hit.gained_focus() {
+                hit.scroll_to_me(None);
+            }
+            hit.ctx.memory_mut(|memory| {
+                memory.set_focus_lock_filter(
+                    hit.id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                );
+            });
+        } else if self.focused {
+            self.after.get_or_insert(target);
+        }
+        self.last = Some(target);
+        current
+    }
+
+    pub(crate) fn finish(self, ui: &Ui, focus_on_open: bool) -> bool {
+        if self.first.is_none() {
+            return false;
+        }
+        let key = |key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
+        let up = key(Key::ArrowUp);
+        let down = !up && key(Key::ArrowDown);
+        let next = if up {
+            self.before.or(self.last)
+        } else if down {
+            self.after.or(self.first)
+        } else if !self.focused && focus_on_open {
+            self.preferred.map(|(_, target)| target)
+        } else {
+            None
+        };
+        if let Some((id, rect)) = next {
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.scroll_to_rect(rect, None);
+            if up || down {
+                // egui's end-of-pass directional search runs even after the
+                // key was consumed. Restore the logical target on the next pass.
+                let pass = ui.ctx().cumulative_pass_nr();
+                let key = Self::key(ui);
+                ui.data_mut(|data| data.insert_temp(key, Some((pass, id))));
+                ui.ctx().request_discard("Apply glass menu keyboard focus");
+                if !ui.ctx().will_discard() {
+                    ui.ctx().request_repaint();
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn divider_size(ppp: f32) -> (f32, f32) {
+    let pad = 7.75_f32.round_to_pixels(ppp);
+    let thickness = 0.5_f32.round_to_pixels(ppp).max(1. / ppp);
+    (2. * pad + thickness, thickness)
+}
+
+pub(crate) fn divider(ui: &mut Ui, palette: &Colors) {
+    let ppp = ui.pixels_per_point();
+    let (height, thickness) = divider_size(ppp);
+    let inset = 20_f32.round_to_pixels(ppp);
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), height));
+    if !ui.clip_rect().intersect(r).is_positive() || !ui.is_visible() {
+        return;
+    }
+    ui.painter().rect_filled(
+        Rect::from_center_size(
+            r.center(),
+            vec2((r.width() - 2. * inset).max(0.), thickness),
+        ),
+        0.,
+        palette.divider_line,
+    );
+}
+
+// GlassPopupColumn probes at most eight direct children, including dividers.
+// All rows are still laid out by the scroll area, even those outside the probe.
+pub(super) const PROBE_COUNT: usize = 8;
+
+pub(crate) fn measure_rows<'a>(
+    ui: &Ui,
+    measure_width: bool,
+    rows: impl Iterator<Item = (usize, DropdownItem<'a>, bool)>,
+) -> Vec2 {
+    let mut size = Vec2::ZERO;
+    let mut previous = None;
+    let mut remaining = PROBE_COUNT;
+    let styles = TextStyles::of(ui);
+    let title = styles.body1.medium().line_height_for(ui);
+    let summary = styles.body2.line_height_for(ui);
+    let ppp = ui.pixels_per_point();
+    for (group, item, arrow) in rows {
+        if previous.replace(group).is_some_and(|last| last != group) {
+            size.y += divider_size(ppp).0;
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+        if measure_width {
+            let slots = Slots::new(ppp, item, arrow);
+            size.x = size.x.max(intrinsic(ui, item, styles, &slots));
+        }
+        let text = title + if item.summary.is_some() { summary } else { 0. };
+        size.y += row_height(ppp, item, arrow, text);
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    size
+}
+
+fn row_height(ppp: f32, item: DropdownItem<'_>, arrow: bool, text: f32) -> f32 {
+    let dp = |size: f32| size.round_to_pixels(ppp);
+    let adjacent = if arrow {
+        dp(32.)
+    } else if item.icon.is_some() || item.swatch.is_some() {
+        dp(24.)
+    } else {
+        dp(16.)
+    };
+    (2. * dp(10.) + text.max(adjacent)).max(dp(44.))
 }
 
 // Compose rounds each nested padding and size modifier separately. Keep
 // both the intrinsic measurement and the rendered label in the same slots.
 struct Slots {
-    press: f32,
     inset: f32,
     icon: f32,
     gap: f32,
@@ -207,7 +399,6 @@ impl Slots {
             };
         let trailing = inset + (tick + gap) * if arrow { 2. } else { 1. };
         Self {
-            press,
             inset,
             icon,
             gap,
@@ -235,7 +426,8 @@ fn intrinsic(ui: &Ui, item: DropdownItem<'_>, styles: TextStyles, slots: &Slots)
     slots.leading + slots.trailing + label.max(summary)
 }
 
-pub(crate) fn row_width(ui: &Ui, item: DropdownItem<'_>, arrow: bool) -> f32 {
+#[cfg(test)]
+fn row_width(ui: &Ui, item: DropdownItem<'_>, arrow: bool) -> f32 {
     let slots = Slots::new(ui.pixels_per_point(), item, arrow);
     intrinsic(ui, item, TextStyles::of(ui), &slots)
 }
@@ -253,6 +445,7 @@ fn title_ink(p: &Colors, enabled: bool, selected: bool) -> Color32 {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn row(
     ui: &mut Ui,
     item: DropdownItem<'_>,
@@ -260,133 +453,185 @@ pub(crate) fn row(
     arrow: Option<f32>,
     rtl: bool,
 ) -> Response {
-    let styles = TextStyles::of(ui);
-    let ppp = ui.pixels_per_point();
-    let dp = |size: f32| size.round_to_pixels(ppp);
-    let slots = Slots::new(ppp, item, arrow.is_some());
-    if let Some(measure) = crate::glass_secondary_popup::intrinsic_measure(ui) {
-        measure.observe(intrinsic(ui, item, styles, &slots));
-    }
-    let title = styles.body1.medium();
-    let title_height = title.line_height_for(ui);
-    let summary_height = item
-        .summary
-        .map_or(0., |_| styles.body2.line_height_for(ui));
-    let text_height = title_height + summary_height;
-    let adjacent = if arrow.is_some() {
-        dp(32.)
-    } else if item.icon.is_some() || item.swatch.is_some() {
-        slots.icon
-    } else {
-        slots.tick
-    };
-    let height = (2. * dp(10.) + text_height.max(adjacent)).max(dp(44.));
-    let (id, r) = ui.allocate_space(vec2(ui.available_width(), height));
-    let press = r.shrink2(vec2(slots.press, 0.));
-    let mut hit = ui.interact(press, id, Sense::click());
-    crate::controls::cancel_press(ui, &mut hit);
-    hit.rect = r;
-    hit.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::RadioButton,
-            hit.enabled(),
-            item.selected,
-            item.text,
-        )
-    });
-    let mut painter = ui.painter_at(r);
-    if !painter.clip_rect().is_positive() || !painter.is_visible() {
-        return hit.on_hover_cursor(CursorIcon::PointingHand);
-    }
-    if !hit.enabled() {
-        painter.set_opacity(1.);
-    } else if let Some(color) = super::indication::overlay(ui, &hit, p.background) {
-        crate::geometry::fill_squircle(&painter, press, 15., color);
-    }
-    let tint = title_ink(p, hit.enabled(), item.selected);
-    let from_start = |dx| if rtl { r.right() - dx } else { r.left() + dx };
-    let center = r.center().y;
-    let leading_box = Rect::from_center_size(
-        pos2(from_start(slots.inset + slots.icon * 0.5), center),
-        Vec2::splat(slots.icon),
-    );
-    if let Some(color) = item.swatch {
-        crate::geometry::fill_squircle(&painter, leading_box, 6., color);
-    } else if let Some(icon) = item.icon {
-        icon.paint(&painter, leading_box, tint);
-    }
-    let width = (r.width() - slots.leading - slots.trailing).max(0.);
-    let start = from_start(slots.leading);
-    let text_painter = painter.with_clip_rect(Rect::from_min_size(
-        pos2(if rtl { start - width } else { start }, r.top()),
-        vec2(width, height),
-    ));
-    let label = |style: TextStyle, text: &str, color, top| {
-        let mut job = style.layout_job(ui, text, color, width);
-        job.wrap.max_rows = 1;
-        job.wrap.break_anywhere = true;
-        job.break_on_newline = false;
-        let galley = painter.layout_job(job);
-        let x = start - if rtl { galley.size().x } else { 0. };
-        let origin = pos2(x, top) + style.galley_offset(ui, &galley);
-        paint_galley(&text_painter, origin, galley, color);
-    };
-    let top = center - text_height * 0.5;
-    if width > 0. {
-        label(title, item.text, tint, top);
-        if let Some(summary) = item.summary {
-            label(
-                styles.body2,
-                summary,
-                p.on_surface_container_variant,
-                top + title_height,
-            );
+    MenuRows::new(ui, p, rtl).draw(ui, None, item, arrow, None)
+}
+
+// A typed menu shares its font metrics and palette across all rows. Keep
+// keyboard targets for clipped rows without building two child Uis per item.
+pub(crate) struct MenuRows<'a> {
+    palette: &'a Colors,
+    rtl: bool,
+    styles: TextStyles,
+    ppp: f32,
+    title_height: f32,
+    summary_height: f32,
+}
+
+impl<'a> MenuRows<'a> {
+    pub(crate) fn new(ui: &Ui, palette: &'a Colors, rtl: bool) -> Self {
+        let styles = TextStyles::of(ui);
+        Self {
+            palette,
+            rtl,
+            styles,
+            ppp: ui.pixels_per_point(),
+            title_height: styles.body1.medium().line_height_for(ui),
+            summary_height: styles.body2.line_height_for(ui),
         }
     }
-    if item.selected {
-        Symbol::Ok.paint_weighted(
-            &painter,
-            Rect::from_center_size(
-                pos2(
-                    from_start(r.width() - slots.trailing + slots.gap + slots.tick * 0.5),
-                    center,
-                ),
-                Vec2::splat(slots.tick),
-            ),
-            p.primary,
-            700.,
-        );
+
+    pub(crate) fn show(
+        &self,
+        ui: &mut Ui,
+        key: impl std::hash::Hash,
+        item: DropdownItem<'_>,
+        arrow: Option<f32>,
+    ) -> Response {
+        let id = ui.make_persistent_id(key);
+        ui.add_enabled(item.enabled, |ui: &mut Ui| {
+            self.draw(ui, Some(id), item, arrow, None)
+        })
     }
-    if let Some(turn) = arrow {
-        let rect = Rect::from_center_size(
-            pos2(
-                from_start(r.width() - slots.inset - slots.tick * 0.5),
-                center,
-            ),
-            vec2(slots.tick, dp(32.)),
+
+    pub(super) fn draw(
+        &self,
+        ui: &mut Ui,
+        id: Option<Id>,
+        item: DropdownItem<'_>,
+        arrow: Option<f32>,
+        pressed: Option<Color32>,
+    ) -> Response {
+        let styles = self.styles;
+        let p = self.palette;
+        let rtl = self.rtl;
+        let ppp = self.ppp;
+        let dp = |size: f32| size.round_to_pixels(ppp);
+        let title = styles.body1.medium();
+        let title_height = self.title_height;
+        let summary_height = if item.summary.is_some() {
+            self.summary_height
+        } else {
+            0.
+        };
+        let text_height = title_height + summary_height;
+        let height = row_height(ppp, item, arrow.is_some(), text_height);
+        let (auto_id, r) = ui.allocate_space(vec2(ui.available_width(), height));
+        if id.is_none()
+            && let Some(probe) = super::item::RowProbe::get(ui)
+        {
+            probe.observe(r.bottom(), || {
+                let slots = Slots::new(ppp, item, arrow.is_some());
+                intrinsic(ui, item, styles, &slots)
+            });
+        }
+        let press = r.shrink2(vec2(dp(7.), 0.));
+        let mut hit = ui.interact(press, id.unwrap_or(auto_id), Sense::click());
+        crate::menus::filter_activation(ui, &mut hit);
+        hit.rect = r;
+        hit.widget_info(|| {
+            WidgetInfo::selected(
+                WidgetType::RadioButton,
+                hit.enabled(),
+                item.selected,
+                item.text,
+            )
+        });
+        if !ui.clip_rect().intersect(r).is_positive() || !ui.is_visible() {
+            return hit;
+        }
+        let mut painter = ui.painter_at(r);
+        if !hit.enabled() {
+            painter.set_opacity(1.);
+        } else if let Some(color) = super::indication::overlay(ui, &hit, p.background, pressed) {
+            crate::geometry::fill_squircle(&painter, press, 15., color);
+        }
+        let slots = Slots::new(ppp, item, arrow.is_some());
+        let tint = title_ink(p, hit.enabled(), item.selected);
+        let from_start = |dx| if rtl { r.right() - dx } else { r.left() + dx };
+        let center = r.center().y;
+        let leading_box = Rect::from_center_size(
+            pos2(from_start(slots.inset + slots.icon * 0.5), center),
+            Vec2::splat(slots.icon),
         );
-        if painter.is_visible() && painter.clip_rect().intersects(rect) {
-            let angle = if rtl { 2. + turn } else { -turn } * std::f32::consts::FRAC_PI_2;
-            let layer = painter.layer_id();
-            let slot = (angle != 0.).then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
-            Symbol::Next.paint(&painter, rect, p.on_surface_container_variant);
-            if let Some(slot) = slot {
-                ui.ctx().graphics_mut(|g| {
-                    let shapes = g.entry(layer);
-                    if slot.0 >= shapes.next_idx().0 {
-                        return;
-                    }
-                    shapes.mutate_shape(slot, |item| {
-                        if let Shape::Mesh(mesh) = &mut item.shape {
-                            std::sync::Arc::make_mut(mesh)
-                                .rotate(Rot2::from_angle(angle), rect.center());
-                        }
-                    });
-                });
+        if let Some(color) = item.swatch {
+            crate::geometry::fill_squircle(&painter, leading_box, 6., color);
+        } else if let Some(icon) = item.icon {
+            icon.paint(&painter, leading_box, tint);
+        }
+        let width = (r.width() - slots.leading - slots.trailing).max(0.);
+        let start = from_start(slots.leading);
+        let text_painter = painter.with_clip_rect(Rect::from_min_size(
+            pos2(if rtl { start - width } else { start }, r.top()),
+            vec2(width, height),
+        ));
+        let label = |style: TextStyle, text: &str, color, top| {
+            let mut job = style.layout_job(ui, text, color, width);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.break_on_newline = false;
+            let galley = painter.layout_job(job);
+            let x = start - if rtl { galley.size().x } else { 0. };
+            let origin = pos2(x, top) + style.galley_offset(ui, &galley);
+            paint_galley(&text_painter, origin, galley, color);
+        };
+        let top = center - text_height * 0.5;
+        if width > 0. {
+            label(title, item.text, tint, top);
+            if let Some(summary) = item.summary {
+                label(
+                    styles.body2,
+                    summary,
+                    p.on_surface_container_variant,
+                    top + title_height,
+                );
             }
         }
+        if item.selected {
+            Symbol::Ok.paint_weighted(
+                &painter,
+                Rect::from_center_size(
+                    pos2(
+                        from_start(r.width() - slots.trailing + slots.gap + slots.tick * 0.5),
+                        center,
+                    ),
+                    Vec2::splat(slots.tick),
+                ),
+                p.primary,
+                700.,
+            );
+        }
+        if let Some(turn) = arrow {
+            let rect = Rect::from_center_size(
+                pos2(
+                    from_start(r.width() - slots.inset - slots.tick * 0.5),
+                    center,
+                ),
+                vec2(slots.tick, dp(32.)),
+            );
+            if painter.is_visible() && painter.clip_rect().intersects(rect) {
+                let angle = if rtl { 2. + turn } else { -turn } * std::f32::consts::FRAC_PI_2;
+                let layer = painter.layer_id();
+                let slot =
+                    (angle != 0.).then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
+                Symbol::Next.paint(&painter, rect, p.on_surface_container_variant);
+                if let Some(slot) = slot {
+                    ui.ctx().graphics_mut(|g| {
+                        let shapes = g.entry(layer);
+                        if slot.0 >= shapes.next_idx().0 {
+                            return;
+                        }
+                        shapes.mutate_shape(slot, |item| {
+                            if let Shape::Mesh(mesh) = &mut item.shape {
+                                std::sync::Arc::make_mut(mesh)
+                                    .rotate(Rot2::from_angle(angle), rect.center());
+                            }
+                        });
+                    });
+                }
+            }
+        }
+        hit.on_hover_cursor(CursorIcon::PointingHand)
     }
-    hit.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Mimic arcFrame by interpolating width and aspect ratio on one
@@ -429,6 +674,43 @@ mod tests {
     use super::super::Reveal;
     use super::*;
     use egui::{CentralPanel, Context, Event, Modifiers, PointerButton, Popup, RawInput};
+
+    #[test]
+    fn intrinsic_probe_stops_at_eight_children_including_dividers() {
+        let ctx = Context::default();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let short = DropdownItem::new("I");
+                let long = DropdownItem::new("A very long option beyond the measured prefix")
+                    .summary("This description must not stretch the menu");
+                let mut visits = 0;
+                let items = (0..10_000).map(|i| {
+                    visits += 1;
+                    (0, if i < 8 { short } else { long }, false)
+                });
+                let measured = measure_rows(ui, true, items);
+                assert_eq!(visits, 8);
+                assert_eq!(measured.x, row_width(ui, short, false));
+                let grouped = (0..9).map(|i| {
+                    if i < 7 {
+                        (0, short, false)
+                    } else {
+                        (1, long, false)
+                    }
+                });
+                let with_divider = measure_rows(ui, true, grouped);
+                assert_eq!(with_divider.x, measured.x);
+                assert!(
+                    (with_divider.y
+                        - (measured.y * 7. / 8. + divider_size(ui.pixels_per_point()).0))
+                        .abs()
+                        < 0.01
+                );
+                let fixed = measure_rows(ui, false, std::iter::repeat_n((0, short, false), 10));
+                assert_eq!(fixed, vec2(0., measured.y));
+            });
+        });
+    }
 
     #[test]
     fn disabled_ink_replaces_alpha_and_swatches_share_the_icon_slot() {

@@ -208,6 +208,67 @@ mod tests {
     }
 
     #[test]
+    fn dragging_the_catalog_moves_its_origin_without_changing_lazy_item_sizes() {
+        use egui::{Event, PointerButton, TouchDeviceId, TouchId, TouchPhase, pos2};
+        let ctx = Context::default();
+        miuix::Palette::LIGHT.apply(&ctx);
+        let mut home = Home::default();
+        let mut routes = Routes::default();
+        let mut draw = |events| {
+            let mut result = None;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 800.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    result = Some(miuix::OverscrollArea::vertical().show(ui, |list| {
+                        list.add_space(80.);
+                        let origin = list.next_widget_position().y;
+                        home.show(list, &mut routes);
+                        (origin, item_sizes(list))
+                    }));
+                });
+            });
+            result.unwrap()
+        };
+        let first = draw(vec![]);
+        let touch = |phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1),
+            id: TouchId(1),
+            phase,
+            pos,
+            force: None,
+        };
+        let start = pos2(120., 40.);
+        let end = start + vec2(0., 100.);
+        draw(vec![
+            touch(TouchPhase::Start, start),
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                pressed: true,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            },
+        ]);
+        let held = draw(vec![touch(TouchPhase::Move, end), Event::PointerMoved(end)]);
+        assert!(held.overscroll_offset > 0.);
+        assert_eq!(held.scroll.state.offset.y, 0.);
+        assert_eq!(
+            held.scroll.inner.0 - first.scroll.inner.0,
+            held.overscroll_offset.round_ties_even()
+        );
+        assert_eq!(held.scroll.inner.1.len(), first.scroll.inner.1.len());
+        assert!(!held.scroll.inner.1.is_empty());
+        for (a, b) in held.scroll.inner.1.iter().zip(&first.scroll.inner.1) {
+            assert!((a - b).abs() < 0.1);
+        }
+    }
+
+    #[test]
     fn measurements_are_local_to_one_ui_and_one_pass() {
         let ctx = Context::default();
         let mut passes = 0;

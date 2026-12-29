@@ -13,6 +13,7 @@ pub(crate) mod benchmark;
 mod blur;
 
 pub const OVERLAY_GLASS: egui::TextureId = blur::OVERLAY;
+pub const SEARCH_GLASS: egui::TextureId = blur::SEARCH;
 pub const NAV_BLUR: egui::TextureId = blur::NAV;
 pub const NAV_FLOATING: egui::TextureId = blur::FLOATING_NAV;
 pub const NAV_DOCKED: egui::TextureId = blur::DOCKED_NAV;
@@ -23,6 +24,15 @@ fn marker(rect: egui::Rect, boundary: blur::Boundary) -> egui::Shape {
         rect,
         callback: std::sync::Arc::new(boundary),
     })
+}
+
+/// Both pills sample the same search results before the progressive header.
+pub fn search_capture(ui: &egui::Ui, texture: egui::TextureId) -> egui::PaintCallback {
+    debug_assert_eq!(texture, SEARCH_GLASS);
+    egui::PaintCallback {
+        rect: ui.max_rect().intersect(ui.clip_rect()),
+        callback: std::sync::Arc::new(blur::Boundary::Search),
+    }
 }
 
 pub fn dialog_capture(ui: &egui::Ui) {
@@ -185,8 +195,8 @@ fn navigation_mesh(outline: &[egui::Pos2], opacity: f32, density: f32) -> egui::
 /// Render just this bar into a transparent layer. The surrounding page must
 /// remain sharp through the transparent corners and beyond the moving shadow.
 pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, opacity: f32) {
-    let radius = (1. - opacity) * 18.;
-    isolated_filter(ui.painter(), slot, bar, opacity, radius);
+    let radius_px = (1. - opacity) * 18. * ui.pixels_per_point();
+    isolated_filter(ui.painter(), slot, bar, opacity, radius_px);
 }
 
 /// Composite one transform-popup layer, including its overlapping rows, as a
@@ -202,8 +212,7 @@ pub fn popup_filter(
 ) {
     let opacity = opacity.clamp(0., 1.);
     let radius = if radius_px > 0.5 {
-        // Blur::prepare multiplies by density when computing the kernel.
-        radius_px.min(50.) / painter.pixels_per_point()
+        radius_px.min(50.)
     } else {
         0.
     };
@@ -219,12 +228,22 @@ pub fn popup_filter(
     isolated_filter(&group, slot, rect, opacity, radius);
 }
 
+// Skiko BlurEffect.Companion.convertRadiusToSigma. Miuix backdrop
+// filters have a different radius convention.
+fn isolated_sigma(radius_px: f32) -> f32 {
+    if radius_px > 0. {
+        0.57735 * radius_px + 0.5
+    } else {
+        0.
+    }
+}
+
 fn isolated_filter(
     painter: &egui::Painter,
     slot: egui::layers::ShapeIdx,
     bounds: egui::Rect,
     opacity: f32,
-    radius: f32,
+    radius_px: f32,
 ) {
     if opacity <= 0. {
         // A transparent image can be culled before the renderer encounters
@@ -233,8 +252,11 @@ fn isolated_filter(
         return;
     }
     let screen = painter.ctx().screen_rect();
-    // Reserve the shadow and the Gaussian's full 3 * 0.45 radius support.
-    let rect = bounds.expand(24. + 1.35 * radius).intersect(screen);
+    // Reserve the shadow and three physical standard deviations on each side.
+    let sigma_px = isolated_sigma(radius_px);
+    let rect = bounds
+        .expand(24. + 3. * sigma_px / painter.pixels_per_point())
+        .intersect(screen);
     if !rect.is_positive()
         || !screen.is_positive()
         || !painter.is_visible()
@@ -247,7 +269,7 @@ fn isolated_filter(
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
     )
     .transform_rect(rect);
-    painter.set(slot, marker(rect, blur::Boundary::Bar { radius }));
+    painter.set(slot, marker(rect, blur::Boundary::Bar { sigma_px }));
     painter.image(
         blur::BAR,
         rect,
@@ -1153,8 +1175,9 @@ mod tests {
                 let i = (y * 320 + x) * 4;
                 &bytes[i..i + 4]
             };
-            // A 50 px radius gives sigma 22.5 px at both scale factors.
-            assert!((225..=237).contains(&pixel(100, 128)[1]));
+            // Skiko converts a 50 px radius to 29.3675 px sigma. At 19.5 px
+            // outside the edge, the Gaussian covers ~25% of a half-opaque panel.
+            assert!((220..=226).contains(&pixel(100, 128)[1]));
             assert!(pixel(79, 128)[1] < 5 && pixel(80, 128)[1] > 240);
             assert_eq!(pixel(155, 85), Color32::BLUE.to_array());
             let center = pixel(200, 128);

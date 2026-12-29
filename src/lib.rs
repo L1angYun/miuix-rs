@@ -70,13 +70,14 @@ pub mod typography;
 pub mod window;
 pub use window::*;
 
-pub use appbar::TopAppBar;
+pub use appbar::{TopAppBar, TopAppBarScroll, TopAppBarState};
 pub use backdrop::*;
 pub use geometry::{squircle_border, squircle_border_with_extension};
 pub use glass::GlassNavigationBar;
 pub use glass_controls::*;
 pub use glass_popup::{
-    GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassTransformPopup,
+    GlassDropdownPopup, GlassPopup, GlassPopupAnchor, GlassPopupBackProgress, GlassPopupFilter,
+    GlassPopupItem, GlassPopupSizing, GlassTransformPopup, set_glass_popup_filter,
 };
 pub use glass_style::*;
 pub use haptic::{
@@ -119,7 +120,10 @@ pub use easing::*;
 pub use egui;
 pub use glass_actions::*;
 pub use glass_dialog::*;
-pub use input::{SearchBar, SearchBarResponse, SearchClearButton, TextField, TextFieldColors};
+pub use input::{
+    SearchBar, SearchBarResponse, SearchClearButton, TextField, TextFieldColors, TextFieldLayout,
+    TextFieldOutput,
+};
 pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup};
 pub use material::*;
 pub use menus::*;
@@ -136,9 +140,9 @@ pub use ranges::*;
 pub use scaffold::*;
 pub use sheets::*;
 pub use surfaces::{
-    Badge, BasicComponentColors, Button, Card, Dialog, Divider, HorizontalDivider, Preference,
-    SmallTitle, Snackbar, SnackbarEvent, SnackbarHostState, SnackbarResponse, SnackbarResult,
-    TabRow, VerticalDivider,
+    Badge, BasicComponentColors, Button, ButtonColors, Card, Dialog, Divider, HorizontalDivider,
+    Preference, SmallTitle, Snackbar, SnackbarEvent, SnackbarHostState, SnackbarResponse,
+    SnackbarResult, TabRow, TabRowColors, VerticalDivider,
 };
 pub use theme::*;
 pub use toolbar::*;

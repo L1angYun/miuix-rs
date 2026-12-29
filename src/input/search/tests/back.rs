@@ -13,6 +13,63 @@ fn side_button() -> Vec<Event> {
         .to_vec()
 }
 
+#[test]
+fn back_follows_focus_to_the_outside_action_and_suggestions_only() {
+    for focus in 0..3 {
+        let ctx = Context::default();
+        let mut query = "x".to_owned();
+        let mut show = |time, events| {
+            frame(&ctx, time, events, |ui| {
+                let bar = SearchBar::new(&mut query)
+                    .width(340.)
+                    .expanded(true)
+                    .outside_end_action(80., |ui| {
+                        let action = ui.button("Cancel");
+                        if focus == 0 {
+                            action.request_focus();
+                        }
+                    })
+                    .content(|ui| {
+                        let suggestion = ui.button("Suggestion");
+                        if focus == 1 {
+                            suggestion.request_focus();
+                        }
+                    })
+                    .show(ui);
+                let sibling = ui.button("Another panel");
+                if focus == 2 {
+                    sibling.request_focus();
+                }
+                bar
+            })
+            .0
+        };
+        show(0., vec![]);
+        let response = show(0.1, key(Key::BrowserBack));
+        assert_eq!(response.expanded_change, (focus != 2).then_some(false));
+    }
+}
+
+#[test]
+fn opening_behind_a_popup_defers_focus_until_it_leaves() {
+    let ctx = Context::default();
+    let menu = Id::new("menu");
+    let mut query = String::new();
+    let mut show = |time, covered| {
+        frame(&ctx, time, vec![], |ui| {
+            if covered {
+                Popup::open_id(ui.ctx(), menu);
+            } else {
+                Popup::close_id(ui.ctx(), menu);
+            }
+            SearchBar::new(&mut query).expanded(true).show(ui)
+        })
+        .0
+    };
+    assert!(!show(0., true).response.has_focus());
+    assert!(show(0.1, false).response.has_focus());
+}
+
 fn pair(ctx: &Context, time: f64, events: Vec<Event>) -> [SearchBarResponse; 2] {
     let mut first = None;
     let mut a = "甲".to_owned();

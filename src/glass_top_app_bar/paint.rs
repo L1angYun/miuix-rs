@@ -3,7 +3,46 @@
 
 use super::alignment::{Obstruction, Spring};
 use super::*;
-use egui::{Mesh, Pos2, epaint::Vertex};
+
+/// GlassMotion.headerBandFade and topBarButtonFloat share a target and
+/// transition clock. A new overlap starts from both current alpha values.
+#[derive(Clone, Copy)]
+struct FloatTransition {
+    from: [f32; 2],
+    target: f32,
+    start: f64,
+}
+
+pub(super) fn float_progress(ui: &Ui, id: Id, floating: bool) -> [f32; 2] {
+    let now = ui.input(|i| i.time);
+    let animate = ui.style().animation_time > 0.;
+    let target = f32::from(floating);
+    let initial = FloatTransition {
+        from: [target; 2],
+        target,
+        start: now,
+    };
+    ui.data_mut(|data| {
+        let state = data.get_temp_mut_or_insert_with(id, || initial);
+        if !animate {
+            *state = initial;
+        }
+        if state.from == [state.target; 2] && state.target == target {
+            return state.from;
+        }
+        let elapsed = (now - state.start) as f32;
+        let sample =
+            |from, duration: f32| egui::lerp(from..=state.target, unit(elapsed / duration));
+        let current = [sample(state.from[0], 0.1), sample(state.from[1], 0.35)];
+        if state.target != target || current == [target; 2] {
+            *state = FloatTransition {
+                from: current,
+                ..initial
+            };
+        }
+        current
+    })
+}
 
 /// Critically damped Folme spring. Keep velocity on a reversal and advance once
 /// even when egui requests another layout pass in this frame.
@@ -38,11 +77,11 @@ struct TitleLayer {
 }
 
 impl GlassTopAppBar<'_> {
-    pub(super) fn large(&self, ui: &Ui) -> Option<Titles> {
+    pub(super) fn large(&self, ui: &Ui, width: f32) -> Option<Titles> {
         if !self.expandable {
             return None;
         }
-        let width = ui.available_width() - 2. * platform_dp(ui, TITLE_INSET);
+        let width = width - 2. * platform_dp(ui, TITLE_INSET);
         (width > 0.).then(|| Titles::layout(ui, self.large_title, self.subtitle, width, true))
     }
 
@@ -127,11 +166,16 @@ impl GlassTopAppBar<'_> {
         } = layer;
         let alpha = self.title_alpha * opacity;
         let clip = bar;
-        if alpha <= 0. || !ui.is_rect_visible(clip) {
+        if alpha <= 0. || ui.opacity() <= 0. || !ui.is_rect_visible(clip) {
             return;
         }
         let radius = self.title_blur * blur;
-        let filter = self.buttons.filter.filter(|_| radius > 0.1);
+        // TopAppBarLayout tests the BlurEffect cutoff after Dp.toPx().
+        // The host callback still receives the radius encoded in points.
+        let filter = self
+            .buttons
+            .filter
+            .filter(|_| radius * ui.pixels_per_point() > 0.1);
         let slot = filter.map(|_| ui.painter().add(Shape::Noop));
         let mut painter = ui.painter_at(clip);
         // The host filter uses radius = 18 * (1 - opacity). Compensate in the
@@ -162,116 +206,5 @@ impl GlassTopAppBar<'_> {
         if let (Some(filter), Some(slot)) = (filter, slot) {
             filter(ui, slot, clip, factor);
         }
-    }
-
-    fn band_texture(&self, ui: &Ui) -> Option<TextureId> {
-        self.progressive_texture
-            .or(self.backdrop)
-            .filter(|_| self.progressive && ui.ctx().screen_rect().is_positive())
-    }
-
-    pub(super) fn band_rect(&self, ui: &Ui, rect: Rect, covered: f32) -> Rect {
-        let height = if self.band_texture(ui).is_some() {
-            covered + self.overhang.max(Self::PROGRESSIVE_BLUR_OVERHANG)
-        } else {
-            rect.height() + self.overhang
-        }
-        .round_to_pixels(ui.pixels_per_point());
-        Rect::from_min_size(rect.min, vec2(rect.width(), height))
-    }
-
-    pub(super) fn band(
-        &self,
-        ui: &Ui,
-        rect: Rect,
-        covered: f32,
-        extra: f32,
-        opacity: f32,
-    ) -> Shape {
-        let screen = ui.ctx().screen_rect();
-        let texture = self.band_texture(ui);
-        let band = self.band_rect(ui, rect, covered);
-        let height = band.height();
-        // The backdrop scrim uses colorScheme.surface. Palette.surface is
-        // the legacy surfaceVariant role and lightens a dark page.
-        let color = self
-            .band_color
-            .unwrap_or_else(|| Palette::of(ui).page_surface);
-        let mut mask = Mesh::default();
-        let mut stop = |distance: f32, alpha: f32| {
-            strip(
-                &mut mask,
-                band,
-                distance,
-                color.gamma_multiply(alpha * opacity),
-                None,
-            );
-        };
-        if let Some(texture) = texture {
-            let mut image = Mesh::with_texture(texture);
-            if self.progressive_texture.is_some() {
-                let uv = egui::emath::RectTransform::from_to(
-                    screen,
-                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                );
-                image.add_rect_with_uv(
-                    band,
-                    uv.transform_rect(band),
-                    Color32::WHITE.gamma_multiply(opacity),
-                );
-            } else {
-                let start = (extra / height).clamp(0., 0.95);
-                for i in 0..=16 {
-                    let t = i as f32 / 16.;
-                    let strength = 1. - unit((t - start) / (1. - start));
-                    strip(
-                        &mut image,
-                        band,
-                        t * height,
-                        Color32::WHITE.gamma_multiply(strength * opacity),
-                        Some(screen),
-                    );
-                }
-            }
-            for (t, a) in [
-                (0., 0.56),
-                (0.25, 0.48),
-                (0.5, 0.34),
-                (0.75, 0.16),
-                (0.9, 0.05),
-                (1., 0.),
-            ] {
-                stop(t * height, a);
-            }
-            Shape::Vec(vec![Shape::mesh(image), Shape::mesh(mask)])
-        } else {
-            // Only the last 36 points and the overhang fade, even with tall tabs.
-            let fade = 36. + self.overhang;
-            let start = (height - fade).max(0.);
-            if start > 0. {
-                stop(0., 0.9);
-            }
-            for i in 0..=16 {
-                let t = i as f32 / 16.;
-                let smoother = t * t * t * (t * (t * 6. - 15.) + 10.);
-                stop(start + t * fade, 0.9 * (1. - smoother));
-            }
-            Shape::mesh(mask)
-        }
-    }
-}
-
-fn strip(mesh: &mut Mesh, band: Rect, y: f32, color: Color32, screen: Option<Rect>) {
-    let n = mesh.vertices.len() as u32;
-    for x in [band.left(), band.right()] {
-        let pos = pos2(x, band.top() + y);
-        let uv = screen.map_or(egui::epaint::WHITE_UV, |s| {
-            ((pos - s.min) / s.size()).to_pos2()
-        });
-        mesh.vertices.push(Vertex { pos, uv, color });
-    }
-    if n > 0 {
-        mesh.add_triangle(n - 2, n - 1, n);
-        mesh.add_triangle(n, n - 1, n + 1);
     }
 }

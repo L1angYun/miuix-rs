@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native egui adaptation of Miuix basic/TopAppBar.kt.
 
+mod scroll;
+pub use scroll::{TopAppBarScroll, TopAppBarState};
+
 use crate::{
     glass_top_app_bar::alignment,
     typography::{FontWeight, TextStyle, TextStyles, platform_dp},
@@ -11,12 +14,80 @@ use egui::{
     Align, Color32, Galley, Layout, Rect, Response, Sense, Ui, UiBuilder, WidgetInfo, WidgetType,
     pos2, vec2,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const ROW: f32 = 52.0;
 const TITLE_PADDING: f32 = 26.0;
 const ICON_PADDING: f32 = 16.0;
 const CONTROL_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy)]
+struct Padding {
+    title: f32,
+    gap: f32,
+    start: f32,
+    end: f32,
+}
+
+impl Padding {
+    // Compose measures each control's outer padding with its content.
+    // Only a completely empty, unpadded slot uses the full title inset.
+    fn inset(self, width: f32) -> f32 {
+        if width > 0. {
+            width + self.gap
+        } else {
+            self.title
+        }
+    }
+}
+
+// TopAppBar.kt uses independent animateColorAsState tweens for each role.
+// The first frame clock sample after a change establishes play time zero.
+#[derive(Clone, Copy)]
+struct TitleTint {
+    from: Color32,
+    to: Color32,
+    frame: u64,
+    start: Option<f64>,
+}
+
+impl TitleTint {
+    fn still(color: Color32, frame: u64) -> Self {
+        Self {
+            from: color,
+            to: color,
+            frame,
+            start: None,
+        }
+    }
+
+    fn sample(&mut self, target: Color32, frame: u64, now: f64, animate: bool) -> Color32 {
+        if !animate || frame.wrapping_sub(self.frame) > 1 {
+            *self = Self::still(target, frame);
+        }
+        let value = if self.from == self.to {
+            self.to
+        } else if self.frame == frame && self.start.is_none() {
+            self.from
+        } else {
+            let elapsed = now - *self.start.get_or_insert(now);
+            let t = (elapsed / 0.05).clamp(0., 1.) as f32;
+            if t >= 1. {
+                self.from = self.to;
+                self.to
+            } else {
+                crate::nav::mix_oklab(self.from, self.to, crate::fast_out_slow_in(t))
+            }
+        };
+        if self.to != target {
+            self.from = value;
+            self.to = target;
+            self.start = None;
+        }
+        self.frame = frame;
+        value
+    }
+}
 
 /// A large, collapsible page title with optional navigation and action controls.
 #[must_use = "Call .show(ui, navigation, actions) to display the bar"]
@@ -29,6 +100,13 @@ pub struct TopAppBar<'a> {
     obstruction: Option<f32>,
     small: bool,
     backdrop: Option<egui::TextureId>,
+    title_padding: f32,
+    navigation_padding: Option<f32>,
+    action_padding: Option<f32>,
+    color: Option<Color32>,
+    title_color: Option<Color32>,
+    large_title_color: Option<Color32>,
+    subtitle_color: Option<Color32>,
 }
 
 impl<'a> TopAppBar<'a> {
@@ -43,6 +121,13 @@ impl<'a> TopAppBar<'a> {
             obstruction: None,
             small: false,
             backdrop: None,
+            title_padding: TITLE_PADDING,
+            navigation_padding: None,
+            action_padding: None,
+            color: None,
+            title_color: None,
+            large_title_color: None,
+            subtitle_color: None,
         }
     }
 
@@ -58,6 +143,51 @@ impl<'a> TopAppBar<'a> {
         self
     }
 
+    /// Set the exact fill, including its alpha over a host backdrop.
+    pub fn color(mut self, color: Color32) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    /// Override the compact title independently of the expanded title.
+    pub fn title_color(mut self, color: Color32) -> Self {
+        self.title_color = Some(color);
+        self
+    }
+
+    /// Override the expanded title independently of the compact title.
+    pub fn large_title_color(mut self, color: Color32) -> Self {
+        self.large_title_color = Some(color);
+        self
+    }
+
+    /// Override the summary text in both title groups.
+    pub fn subtitle_color(mut self, color: Color32) -> Self {
+        self.subtitle_color = Some(color);
+        self
+    }
+
+    /// Horizontal inset of the large title and compact title at empty,
+    /// unpadded edges. The gap next to a control is capped at 12 points.
+    pub fn title_padding(mut self, points: f32) -> Self {
+        if points.is_finite() {
+            self.title_padding = points.max(0.);
+        }
+        self
+    }
+
+    /// Outer spacing at the logical start of the navigation slot.
+    pub fn navigation_icon_padding(mut self, points: f32) -> Self {
+        self.navigation_padding = points.is_finite().then_some(points.max(0.));
+        self
+    }
+
+    /// Outer spacing at the logical end of the actions slot.
+    pub fn action_icon_padding(mut self, points: f32) -> Self {
+        self.action_padding = points.is_finite().then_some(points.max(0.));
+        self
+    }
+
     /// Sets the scroll progress from expanded (0) to collapsed (1).
     pub fn collapsed_fraction(mut self, fraction: f32) -> Self {
         self.fraction = if fraction.is_nan() {
@@ -66,6 +196,19 @@ impl<'a> TopAppBar<'a> {
             fraction.clamp(0.0, 1.0)
         };
         self
+    }
+
+    /// Share title travel and settling with a glass bar or a nested scroll host.
+    pub fn scroll_state(self, state: &TopAppBarState) -> Self {
+        self.collapsed_fraction(state.collapsed_fraction())
+    }
+
+    /// Height of the expanded title group, in points. A pinned bar has no travel.
+    pub fn title_travel(&self, ui: &Ui) -> f32 {
+        let width = ui.available_width().max(0.);
+        self.large(ui, width - 2. * self.padding(ui, width).title)
+            .as_ref()
+            .map_or(0., Titles::height)
     }
 
     /// Keep the compact title visible with the regular bar's row and bottom
@@ -97,13 +240,20 @@ impl<'a> TopAppBar<'a> {
     /// Full unscrolled height at the available width, excluding host insets
     /// and bottom content. Assumes empty control slots for the compact subtitle.
     pub fn expanded_height(&self, ui: &Ui) -> f32 {
-        let width = ui.available_width();
-        let large = self.large(ui, width);
-        let gap = platform_dp(ui, CONTROL_GAP);
-        let padding = self.padding(ui, width) + gap;
-        let limit =
-            alignment::obstruction_limit(self.obstruction, padding, gap, ui.pixels_per_point());
-        let compact = self.compact(ui, (width - 2. * padding).min(limit));
+        let width = ui.available_width().max(0.);
+        let padding = self.padding(ui, width);
+        let large = self.large(ui, width - 2. * padding.title);
+        let leading = padding.inset(padding.start);
+        let limit = alignment::obstruction_limit(
+            self.obstruction,
+            leading,
+            padding.gap,
+            ui.pixels_per_point(),
+        );
+        let compact = self.compact(
+            ui,
+            (width - leading - padding.inset(padding.end)).min(limit),
+        );
         self.measured_height(
             ui,
             large.as_ref().map_or(0., Titles::height),
@@ -111,25 +261,52 @@ impl<'a> TopAppBar<'a> {
         )
     }
 
-    fn large(&self, ui: &Ui, width: f32) -> Option<Titles> {
+    fn large(&self, ui: &Ui, available: f32) -> Option<Titles> {
         if self.small || !self.expandable {
             return None;
         }
-        let available = width - 2. * platform_dp(ui, TITLE_PADDING);
-        (available > 0.)
-            .then(|| Titles::layout(ui, self.large_title, self.subtitle, available, true))
+        (available > 0.).then(|| {
+            Titles::colored(
+                ui,
+                self.large_title,
+                self.subtitle,
+                available,
+                true,
+                self.large_title_color,
+                self.subtitle_color,
+            )
+        })
     }
 
     fn compact(&self, ui: &Ui, width: f32) -> Option<Titles> {
-        (width > 0.).then(|| Titles::layout(ui, self.title, self.subtitle, width, false))
+        (width > 0.).then(|| {
+            Titles::colored(
+                ui,
+                self.title,
+                self.subtitle,
+                width,
+                false,
+                self.title_color,
+                self.subtitle_color,
+            )
+        })
     }
 
     fn row(&self) -> f32 {
         if self.small { 50. } else { ROW }
     }
 
-    fn padding(&self, ui: &Ui, width: f32) -> f32 {
-        platform_dp(ui, ICON_PADDING).min(width / 6.)
+    fn padding(&self, ui: &Ui, width: f32) -> Padding {
+        let edge = |custom: Option<f32>| match custom {
+            Some(points) => platform_dp(ui, points).min(width * 0.5),
+            None => platform_dp(ui, ICON_PADDING).min(width / 6.),
+        };
+        Padding {
+            title: platform_dp(ui, self.title_padding),
+            gap: platform_dp(ui, self.title_padding.min(CONTROL_GAP)),
+            start: edge(self.navigation_padding),
+            end: edge(self.action_padding),
+        }
     }
 
     fn measured_height(&self, ui: &Ui, expansion: f32, compact: Option<&Titles>) -> f32 {
@@ -177,7 +354,7 @@ impl<'a> TopAppBar<'a> {
     }
 
     fn show_impl(
-        self,
+        mut self,
         ui: &mut Ui,
         navigation: impl FnOnce(&mut Ui),
         actions: impl FnOnce(&mut Ui),
@@ -192,12 +369,52 @@ impl<'a> TopAppBar<'a> {
             .sense(Sense::click());
         let response = ui
             .scope_builder(builder, |ui| {
-                self.contents(ui, navigation, actions, bottom);
+                let surface = self.resolve_colors(ui);
+                self.contents(ui, navigation, actions, bottom, surface);
             })
             .response;
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), self.title));
         response
+    }
+
+    fn resolve_colors(&mut self, ui: &Ui) -> Color32 {
+        let colors = crate::Colors::of(ui);
+        let targets = [
+            self.title_color.unwrap_or(colors.on_surface),
+            self.large_title_color.unwrap_or(colors.on_surface),
+            self.subtitle_color
+                .unwrap_or(colors.on_surface_variant_summary),
+        ];
+        let frame = ui.ctx().cumulative_frame_nr();
+        let now = ui.input(|i| i.time);
+        let animate = ui.style().animation_time > 0.;
+        let enabled = [
+            animate,
+            animate && self.expandable && !self.small,
+            animate && !self.subtitle.is_empty(),
+        ];
+        let key = ui.id().with("title-colors");
+        let ([title, large, subtitle], active) = ui.data_mut(|data| {
+            let state = data
+                .get_temp_mut_or_insert_with(key, || targets.map(|c| TitleTint::still(c, frame)));
+            let values =
+                std::array::from_fn(|i| state[i].sample(targets[i], frame, now, enabled[i]));
+            (values, state.iter().any(|tint| tint.from != tint.to))
+        });
+        if active {
+            ui.ctx().request_repaint();
+        }
+        self.title_color = Some(title);
+        self.large_title_color = Some(large);
+        self.subtitle_color = Some(subtitle);
+        self.color.unwrap_or_else(|| {
+            if self.backdrop.is_some() {
+                colors.surface.gamma_multiply(0.8)
+            } else {
+                colors.surface
+            }
+        })
     }
 
     fn contents(
@@ -206,10 +423,12 @@ impl<'a> TopAppBar<'a> {
         navigation: impl FnOnce(&mut Ui),
         actions: impl FnOnce(&mut Ui),
         bottom: Option<impl FnOnce(&mut Ui)>,
+        surface: Color32,
     ) {
         let width = ui.available_width().max(0.);
+        let padding = self.padding(ui, width);
         let large = if self.fraction < 1. {
-            self.large(ui, width)
+            self.large(ui, width - 2. * padding.title)
         } else {
             None
         };
@@ -217,7 +436,6 @@ impl<'a> TopAppBar<'a> {
             .as_ref()
             .map_or(0., |g| g.visible_height(ui, self.fraction));
         let background = ui.painter().add(egui::Shape::Noop);
-        let padding = self.padding(ui, width);
         let row = Rect::from_min_size(
             ui.available_rect_before_wrap().min,
             vec2(width, platform_dp(ui, self.row())),
@@ -230,23 +448,26 @@ impl<'a> TopAppBar<'a> {
                 bounds
             }
         };
-        let mut slots = row.shrink2(vec2(padding, 0.));
+        let mut slots = row;
+        slots.min.x += padding.start;
+        slots.max.x -= padding.end;
         let mut leading = slots;
         leading.max.x = row.center().x;
         let nav = controls(ui, place(leading), rtl, navigation);
         slots.min.x += nav;
         let end = controls(ui, place(slots), !rtl, actions);
 
-        // Even empty control boxes include their outer padding in Compose.
-        let gap = platform_dp(ui, CONTROL_GAP);
-        let inset = |used| padding + platform_dp(ui, used) + gap;
-        let leading = inset(nav);
+        let leading = padding.inset(padding.start + platform_dp(ui, nav));
         let mut bounds = row;
         bounds.min.x += leading;
-        bounds.max.x -= inset(end);
+        bounds.max.x -= padding.inset(padding.end + platform_dp(ui, end));
         let bounds = place(bounds);
-        let limit =
-            alignment::obstruction_limit(self.obstruction, leading, gap, ui.pixels_per_point());
+        let limit = alignment::obstruction_limit(
+            self.obstruction,
+            leading,
+            padding.gap,
+            ui.pixels_per_point(),
+        );
         // SmallTopAppBar applies the limit immediately. TopAppBarLayout
         // keeps the old text while its visibility transition runs.
         let obstruction =
@@ -275,7 +496,6 @@ impl<'a> TopAppBar<'a> {
             bar.max.y = (bar.bottom() + slot.min_size().y).round_ui();
         }
         ui.expand_to_include_rect(bar);
-        let surface = crate::Colors::of(ui).surface;
         let fill = if let Some(texture) = self.backdrop {
             let uv = egui::emath::RectTransform::from_to(
                 ui.ctx().screen_rect(),
@@ -284,7 +504,7 @@ impl<'a> TopAppBar<'a> {
             .transform_rect(bar);
             egui::Shape::Vec(vec![
                 egui::Shape::image(texture, bar, uv, Color32::WHITE),
-                egui::Shape::rect_filled(bar, 0., surface.gamma_multiply(0.8)),
+                egui::Shape::rect_filled(bar, 0., surface),
             ])
         } else {
             egui::Shape::rect_filled(bar, 0., surface)
@@ -332,7 +552,7 @@ impl<'a> TopAppBar<'a> {
             let top = bar.top() + group.expanded_top(ui, self.fraction);
             paint(
                 group,
-                bar.shrink2(vec2(TITLE_PADDING, 0.)),
+                bar.shrink2(vec2(padding.title, 0.)),
                 top,
                 0.,
                 large_alpha,
@@ -355,17 +575,43 @@ fn controls(ui: &mut Ui, rect: Rect, rtl: bool, add: impl FnOnce(&mut Ui)) -> f3
 }
 
 /// Both variants share TopAppBarLayout's independent title and subtitle metrics.
+#[derive(Clone)]
 pub(crate) struct Titles {
     title: TitleLine,
     subtitle: Option<TitleLine>,
     pub(crate) pixel_snap: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct TitleLine {
     galley: Arc<Galley>,
     style: TextStyle,
     width: f32,
     height: f32,
+}
+
+// Reuse the shaped title and the host's measured advances while the header
+// moves. A scroll offset changes placement, never the text constraints.
+// Drop entries after a pass without use. Replacing egui's font atlas also
+// invalidates the retained glyph UVs, even when family names are unchanged.
+#[derive(Default)]
+struct TitleCache {
+    atlas: Weak<egui::epaint::mutex::Mutex<egui::epaint::TextureAtlas>>,
+    entries: egui::IdMap<(Titles, bool)>,
+}
+
+impl egui::cache::CacheTrait for TitleCache {
+    fn update(&mut self) {
+        self.entries.retain(|_, (_, used)| std::mem::take(used));
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 fn can_center(bar: i32, width: i32, start: i32, end: i32) -> bool {
@@ -386,11 +632,71 @@ fn expanded_title_top(height: f32, fraction: f32, scale: Option<f32>) -> f32 {
 
 impl Titles {
     pub(crate) fn layout(ui: &Ui, title: &str, subtitle: &str, width: f32, large: bool) -> Self {
+        Self::colored(ui, title, subtitle, width, large, None, None)
+    }
+
+    fn colored(
+        ui: &Ui,
+        title: &str,
+        subtitle: &str,
+        width: f32,
+        large: bool,
+        title_color: Option<Color32>,
+        subtitle_color: Option<Color32>,
+    ) -> Self {
         let styles = TextStyles::of(ui);
-        let colors = crate::Colors::of(ui);
+        let (title_color, subtitle_color) = match (title_color, subtitle_color) {
+            (Some(title), Some(subtitle)) => (title, subtitle),
+            _ => {
+                let colors = crate::Colors::of(ui);
+                (
+                    title_color.unwrap_or(colors.on_surface),
+                    subtitle_color.unwrap_or(colors.on_surface_variant_summary),
+                )
+            }
+        };
         let pixel_snap = crate::typography::uses_platform_metrics(ui);
         let scale = ui.pixels_per_point();
-        let measure_width = pixel_snap && (!large || ui.layout().prefer_right_to_left());
+        let rtl = ui.layout().prefer_right_to_left();
+        // TopAppBar.kt takes just the title sizes from the theme and applies
+        // explicit weights. Both subtitles take the entire body2 style.
+        let style = if large {
+            TextStyle::new(styles.title1.font_size)
+        } else {
+            TextStyle::new(styles.title3.font_size).medium()
+        };
+        let key = egui::Id::new((
+            title,
+            large,
+            width.to_bits(),
+            scale.to_bits(),
+            pixel_snap,
+            rtl,
+            style.font_size.to_bits(),
+            title_color,
+            (!subtitle.is_empty()).then_some((
+                subtitle,
+                subtitle_color,
+                styles.body2.font_size.to_bits(),
+                styles.body2.font_weight,
+                styles.body2.line_height_em.map(f32::to_bits),
+            )),
+        ));
+        let atlas = ui.fonts(|fonts| fonts.texture_atlas());
+        let hit = ui.memory_mut(|memory| {
+            let cache = memory.caches.cache::<TitleCache>();
+            if !std::ptr::eq(cache.atlas.as_ptr(), Arc::as_ptr(&atlas)) {
+                cache.entries.clear();
+                cache.atlas = Arc::downgrade(&atlas);
+            }
+            let (group, used) = cache.entries.get_mut(&key)?;
+            *used = true;
+            Some(group.clone())
+        });
+        if let Some(group) = hit {
+            return group;
+        }
+        let measure_width = pixel_snap && (!large || rtl);
         let line = |text: &str, style: TextStyle, color, wrap| {
             let galley = crate::typography::app_bar_line(ui, text, style, color, width, wrap);
             let measured = if measure_width && !galley.elided && galley.rows.len() == 1 {
@@ -413,25 +719,20 @@ impl Titles {
                 galley,
             }
         };
-        // TopAppBar.kt takes just the title sizes from the theme and applies
-        // explicit weights. Both subtitles take the entire body2 style.
-        let style = if large {
-            TextStyle::new(styles.title1.font_size)
-        } else {
-            TextStyle::new(styles.title3.font_size).medium()
-        };
-        Self {
-            title: line(title, style, colors.on_surface, large),
+        let group = Self {
+            title: line(title, style, title_color, large),
             pixel_snap,
-            subtitle: (!subtitle.is_empty()).then(|| {
-                line(
-                    subtitle,
-                    styles.body2,
-                    colors.on_surface_variant_summary,
-                    true,
-                )
-            }),
-        }
+            subtitle: (!subtitle.is_empty())
+                .then(|| line(subtitle, styles.body2, subtitle_color, true)),
+        };
+        ui.memory_mut(|memory| {
+            memory
+                .caches
+                .cache::<TitleCache>()
+                .entries
+                .insert(key, (group.clone(), true));
+        });
+        group
     }
 
     pub(crate) fn elided(&self) -> bool {
@@ -547,6 +848,158 @@ impl TitleLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_insets_and_colors_follow_the_logical_edges_and_title_role() {
+        for rtl in [false, true] {
+            for variant in 0..3 {
+                let ctx = egui::Context::default();
+                ctx.style_mut(|s| s.animation_time = 0.);
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 300.))),
+                    ..Default::default()
+                };
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.with_layout(
+                                Layout::top_down(if rtl { Align::Max } else { Align::Min }),
+                                |ui| {
+                                    let bar = TopAppBar::new("Short")
+                                        .large_title("Full")
+                                        .subtitle("Hint")
+                                        .color(Color32::YELLOW)
+                                        .title_color(Color32::RED)
+                                        .large_title_color(Color32::BLUE)
+                                        .subtitle_color(Color32::GREEN)
+                                        .title_padding(8.)
+                                        .navigation_icon_padding(23.)
+                                        .action_icon_padding(7.)
+                                        .center_obstruction_start(220.);
+                                    let bar = match variant {
+                                        0 => bar,
+                                        1 => bar.collapsed_fraction(1.),
+                                        _ => bar.small(),
+                                    };
+                                    bar.show(
+                                        ui,
+                                        |ui| {
+                                            let r = ui.allocate_space(vec2(20., 20.)).1;
+                                            assert_eq!(
+                                                if rtl { 360. - r.right() } else { r.left() },
+                                                23.
+                                            );
+                                        },
+                                        |ui| {
+                                            let r = ui.allocate_space(vec2(24., 20.)).1;
+                                            assert_eq!(
+                                                if rtl { r.left() } else { 360. - r.right() },
+                                                7.
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                });
+                assert!(out.shapes.iter().any(
+                    |s| matches!(&s.shape, egui::Shape::Rect(rect) if rect.fill == Color32::YELLOW)
+                ));
+                let mut texts = 0;
+                for s in out.shapes {
+                    if let egui::Shape::Text(t) = s.shape {
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        let inset = if rtl {
+                            360. - rect.right()
+                        } else {
+                            rect.left()
+                        };
+                        let expected = if variant == 0 { 8. } else { 23. + 20. + 8. };
+                        assert!((inset - expected).abs() < 0.1);
+                        let color = match t.galley.text() {
+                            "Hint" => Color32::GREEN,
+                            "Full" if variant == 0 => Color32::BLUE,
+                            "Short" if variant != 0 => Color32::RED,
+                            name => panic!("unexpected title {name}"),
+                        };
+                        assert_eq!(t.galley.job.sections[0].format.color, color);
+                        texts += 1;
+                    }
+                }
+                assert_eq!(texts, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_unpadded_controls_reserve_title_padding_and_clip_wrapped_subtitles() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(220.);
+                let bar = TopAppBar::new("Short")
+                    .subtitle("A long summary for this title in a narrow window")
+                    .small()
+                    .title_padding(40.)
+                    .navigation_icon_padding(0.)
+                    .action_icon_padding(0.);
+                let padding = bar.padding(ui, 220.);
+                assert_eq!(padding.inset(0.), 40.);
+                assert_eq!(padding.inset(20.), 32.);
+                let measured = bar.expanded_height(ui);
+                let rendered = bar.show(ui, |_| {}, |_| {});
+                assert_eq!(measured, rendered.rect.height());
+                assert!(measured > ROW);
+            });
+        });
+    }
+
+    #[test]
+    fn tint_retargets_from_the_current_color_and_respects_reduced_motion() {
+        let mut tint = TitleTint::still(Color32::BLUE, 0);
+        assert_eq!(tint.sample(Color32::RED, 1, 1., true), Color32::BLUE);
+        assert_eq!(tint.sample(Color32::RED, 2, 1.1, true), Color32::BLUE);
+        let midway = tint.sample(Color32::GREEN, 3, 1.125, true);
+        assert_ne!(midway, Color32::RED);
+        assert_ne!(midway, Color32::BLUE);
+        assert_eq!(tint.sample(Color32::GREEN, 3, 1.125, true), midway);
+        assert_eq!(tint.sample(Color32::GREEN, 4, 1.14, true), midway);
+        assert_eq!(tint.sample(Color32::GREEN, 5, 1.19, true), Color32::GREEN);
+        assert_eq!(tint.sample(Color32::WHITE, 6, 1.2, false), Color32::WHITE);
+    }
+
+    #[test]
+    fn title_measurements_follow_font_atlas_and_drop_after_an_unused_pass() {
+        let ctx = egui::Context::default();
+        let measure = |width| {
+            let mut title = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let group = Titles::layout(ui, "Some title", "Sub", width, false);
+                    title = Some(group.title.galley);
+                });
+            });
+            title.unwrap()
+        };
+        let first = measure(320.);
+        assert!(Arc::ptr_eq(&first, &measure(320.)));
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.families.insert(
+            FontWeight::Medium.family(),
+            fonts.families[&egui::FontFamily::Proportional].clone(),
+        );
+        ctx.set_fonts(fonts);
+        let changed = measure(320.);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(
+            changed.job.sections[0].format.font_id.family,
+            FontWeight::Medium.family()
+        );
+        assert!(measure(25.).elided);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(ctx.memory_mut(|m| m.caches.cache::<TitleCache>().entries.is_empty()));
+    }
 
     #[test]
     fn expanded_title_rounds_the_signed_offset_independently_of_the_galley_grid() {

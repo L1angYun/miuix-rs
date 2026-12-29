@@ -37,7 +37,7 @@ fn upload(output: &FullOutput, id: TextureId) -> Option<&egui::ColorImage> {
 }
 
 #[test]
-fn repeated_recordings_and_animated_strokes_skip_software_uploads() {
+fn repeated_recordings_and_animated_strokes_and_lights_skip_software_uploads() {
     let ctx = Context::default();
     let source = LayerBackdrop::new(Id::new("recording")).background(Color32::RED);
     let mut texture = None;
@@ -53,7 +53,10 @@ fn repeated_recordings_and_animated_strokes_skip_software_uploads() {
                     Color32::WHITE,
                 );
             });
+            let mut style = GlassDefaults::STYLE;
+            style.light.direction_x += index as f32 * 0.05;
             GlassEffect::new()
+                .style(style)
                 .software_backdrop(&source, None, &mut texture)
                 .stroke(EdgeStroke::middle(index % 2 == 0))
                 .paint(ui, screen.shrink(4.));

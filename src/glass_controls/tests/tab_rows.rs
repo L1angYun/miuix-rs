@@ -968,3 +968,101 @@ fn scroll_shadows_have_the_float_reach_without_an_extra_tab_inset() {
         }
     }
 }
+
+#[test]
+fn cached_tab_layers_follow_the_viewport_texture_and_motion_lifetime() {
+    use std::sync::Arc;
+
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let ctx = Context::default();
+        let draw = |mut current, texture, width| {
+            let out = frame(&ctx, vec![], |ui| {
+                let tabs = GlassTabRow::new(&mut current, &["A", "B"])
+                    .width(width)
+                    .backdrop_texture(TextureId::User(texture));
+                ui.add(match mode {
+                    Mode::Scroll => tabs.scrollable(true),
+                    Mode::Segmented => tabs.segmented(true),
+                    Mode::Pills => tabs,
+                });
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = draw(0, 91, 300.);
+        let selected = draw(1, 91, 300.);
+        assert_eq!(
+            first.len(),
+            if matches!(mode, Mode::Segmented) {
+                3
+            } else {
+                6
+            }
+        );
+        assert_eq!(first.len(), selected.len());
+        for (before, after) in first.iter().zip(&selected) {
+            assert!(Arc::ptr_eq(before, after), "{mode:?}");
+        }
+        let replaced = draw(1, 92, 300.);
+        for (before, after) in first.iter().zip(&replaced) {
+            if before.texture_id == TextureId::User(91) {
+                assert_eq!(after.texture_id, TextureId::User(92));
+            } else {
+                assert!(Arc::ptr_eq(before, after));
+            }
+        }
+        if !matches!(mode, Mode::Scroll) {
+            let resized = draw(1, 92, 240.);
+            for (before, after) in replaced.iter().zip(&resized) {
+                assert!(!Arc::ptr_eq(before, after));
+            }
+        }
+        frame(&ctx, vec![], |_| {});
+        let remounted = draw(1, 92, 300.);
+        for (before, after) in replaced.iter().zip(&remounted) {
+            assert!(!Arc::ptr_eq(before, after));
+        }
+    }
+}
+
+#[test]
+fn primary_pill_rim_is_deferred_and_reuses_its_full_strength_profile() {
+    use std::sync::Arc;
+
+    for scrollable in [false, true] {
+        let ctx = Context::default();
+        let draw = |alpha| {
+            let out = frame(&ctx, vec![], |ui| {
+                ui.add(
+                    GlassTabRow::new(&mut 0, &["A", "B"])
+                        .scrollable(scrollable)
+                        .shadow(false)
+                        .alpha(alpha)
+                        .edge_stroke(None),
+                );
+            });
+            let mut shapes = out.shapes.into_iter().map(|s| s.shape);
+            assert!(shapes.any(|s| matches!(s, Shape::Text(t) if t.galley.text() == "B")));
+            shapes.find_map(|s| match s {
+                Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+        };
+        let full = draw(1.).unwrap();
+        let half = draw(0.5).unwrap();
+        assert!(full.vertices.iter().any(|v| v.color.r() > 0));
+        assert!(
+            full.vertices
+                .iter()
+                .zip(&half.vertices)
+                .all(|(a, b)| { a.pos == b.pos && a.color.gamma_multiply(0.5) == b.color })
+        );
+        assert!(Arc::ptr_eq(&full, &draw(1.).unwrap()));
+        assert!(draw(0.).is_none());
+    }
+}

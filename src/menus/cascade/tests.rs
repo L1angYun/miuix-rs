@@ -607,6 +607,24 @@ fn confirm_does_not_activate_a_newly_focused_header() {
 }
 
 #[test]
+fn back_and_a_simultaneous_confirmation_do_not_reopen_the_child() {
+    for activate in [Key::Enter, Key::Space, Key::ArrowRight] {
+        let mut s = Scene::new();
+        s.expand();
+        let result = s.frame(vec![
+            Scene::key_event(Key::Escape, true),
+            Scene::key_event(activate, true),
+            Scene::key_event(activate, false),
+            Scene::key_event(Key::Escape, false),
+        ]);
+        assert!(result.expanded && result.submenu.is_none());
+        assert_eq!(result.activated, None);
+        assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+        assert_eq!(s.fast_key(activate).submenu, Some(PARENT));
+    }
+}
+
+#[test]
 fn simultaneous_arrow_does_not_discard_or_move_a_confirmed_action() {
     let mut s = Scene::new();
     s.collapse = false;
@@ -790,6 +808,124 @@ fn stale_release_cannot_choose_a_removed_child_or_disabled_parent() {
             assert_eq!(selection.activated, Some((2, 1, Some(1))));
         }
     }
+}
+
+#[test]
+fn back_preview_routes_a_tap_to_the_visible_scaled_row_and_hides_the_rest() {
+    for window in [false, true] {
+        let mut s = Scene::new();
+        s.window = window;
+        s.open();
+        let parent = s.ctx.read_response(s.id.with(PARENT)).unwrap().rect;
+        let leaf = s.ctx.read_response(s.id.with(LEAF)).unwrap().rect;
+        let layout = s
+            .ctx
+            .data(|d| d.get_temp::<State>(s.id.with("cascade")))
+            .unwrap()
+            .primary
+            .unwrap()
+            .layout;
+        s.back = 0.25;
+        s.frame(vec![]);
+        let (transform, reveal) = layout.reveal(1. - s.back);
+        let visible = transform * parent.center();
+        assert!(reveal.contains(visible));
+        assert_eq!(s.click(visible).submenu, Some(PARENT));
+        s.back = 0.;
+        s.settle();
+        assert_eq!(s.key(Key::Escape).submenu, None);
+        s.back = 0.6;
+        s.behind = Some(leaf);
+        s.frame(vec![]);
+        s.frame(vec![]);
+        assert!(
+            !s.ctx
+                .read_response(s.id.with(LEAF))
+                .unwrap()
+                .interact_rect
+                .is_positive()
+        );
+        let hidden = s.click(leaf.center());
+        assert!(!hidden.expanded && hidden.activated.is_none());
+        assert_eq!(s.behind_clicks, 0);
+        s.click(leaf.center());
+        assert_eq!(s.behind_clicks, 1);
+    }
+}
+
+#[test]
+fn abandoning_a_predictive_back_preview_removes_its_input_transform() {
+    let mut s = Scene::new();
+    s.open();
+    s.back = 0.5;
+    s.frame(vec![]);
+    let input = LayerId::new(Order::Foreground, s.id.with("cascade"));
+    assert!(s.ctx.layer_transform_to_global(input).is_some());
+    let _ = s.ctx.run(RawInput::default(), |_| {});
+    assert!(s.ctx.layer_transform_to_global(input).is_none());
+}
+
+#[test]
+fn long_cascades_size_both_viewports_from_the_first_eight_children() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let wide = DropdownItem::new("A long final option that wraps below the fold");
+    let mut children = [DropdownItem::new("Child"); 7];
+    children[6] = wide;
+    let mut head = [DropdownItem::new("Short"); 7];
+    head[0] = DropdownItem::new("Parent").children(&children);
+    let tail = [wide];
+    let entries = [DropdownEntry::new(&head), DropdownEntry::new(&tail)];
+    let draw = |events| {
+        let mut menu = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520., 920.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.button("Sort");
+                    menu = Some(
+                        CascadingListPopup::new(&anchor, &entries)
+                            .visible(true)
+                            .window(true)
+                            .show(ui),
+                    );
+                });
+            },
+        );
+        menu.unwrap()
+    };
+    let first = draw(vec![]);
+    let id = Popup::default_response_id(&first.response);
+    let state = || {
+        ctx.data(|d| d.get_temp::<State>(id.with("cascade")))
+            .unwrap()
+    };
+    let viewport = state().primary.unwrap().rect;
+    draw(vec![]);
+    draw(vec![]);
+    assert_eq!(viewport, state().primary.unwrap().rect);
+    assert_eq!(viewport.width(), 200.);
+    let ninth = ctx.read_response(id.with((1_usize, 0_usize))).unwrap();
+    assert_eq!(viewport.bottom(), ninth.rect.top());
+    assert!(!ninth.interact_rect.is_positive());
+    let expanded = draw(vec![Scene::key_event(Key::ArrowRight, true)]);
+    assert_eq!(expanded.submenu, Some((0, 0)));
+    draw(vec![Scene::key_event(Key::ArrowRight, false)]);
+    draw(vec![]);
+    let child = state().child.unwrap().rect;
+    assert_eq!(child.width(), 200.);
+    let last = id.with("children").with((0_usize, 6_usize));
+    let seventh = ctx.read_response(last).unwrap();
+    assert_eq!(child.bottom(), seventh.rect.top());
+    assert!(!seventh.interact_rect.is_positive());
+    // The tail is still present for scrolling and keyboard navigation.
+    ctx.memory_mut(|m| m.request_focus(last));
+    let chosen = draw(vec![Scene::key_event(Key::Enter, true)]);
+    assert_eq!(chosen.activated, Some((0, 0, Some(6))));
 }
 
 #[test]

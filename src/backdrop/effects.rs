@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from BackdropEffects.kt, ProgressiveBlur.kt and internal/Shaders.kt (Apache-2.0).
 
-use super::{BlurColors, BlurDefaults, blend::BlendPass, level::Level};
+use super::{
+    BlurBlendMode, BlurColors, BlurDefaults, MAX_OFFSCREEN_PX, NOISE_GRAIN_THRESHOLD,
+    blend::BlendPass, level::Level,
+};
 use egui::{Color32, ColorImage, Pos2, Rect, Vec2, pos2, vec2};
 
 mod progressive;
@@ -216,7 +219,9 @@ impl BackdropEffects {
             .blend_colors(colors)
     }
 
-    /// Dither once at the end, regardless of position in the chain.
+    /// Request one dither at the end, regardless of position in the chain.
+    /// Downscaled layers skip subtle noise (up to 0.005) to avoid enlarged
+    /// speckles. Visible grain normally runs after upscaling.
     pub fn noise_dither(mut self, coefficient: f32) -> Self {
         if coefficient.is_finite() && coefficient > 0. {
             self.noise = coefficient;
@@ -245,6 +250,17 @@ impl BackdropEffects {
     // The software renderer works on a padded crop, with the consumer rect
     // expressed in texels relative to that crop.
     pub(super) fn apply_region(&self, image: &mut ColorImage, density: f32, rect: Rect) {
+        self.apply_tile(image, density, rect, Vec2::ZERO, true);
+    }
+
+    pub(super) fn apply_tile(
+        &self,
+        image: &mut ColorImage,
+        density: f32,
+        rect: Rect,
+        offset: Vec2,
+        source_over: bool,
+    ) {
         if !valid_image(image) || !super::valid_area(rect) || !density.is_finite() || density <= 0.
         {
             return;
@@ -257,29 +273,66 @@ impl BackdropEffects {
                 unreachable!()
             };
             pending = &pending[index + 1..];
+            let last = !pending.iter().any(is_blur);
+            let noise = if last { self.noise } else { 0. };
             if let Some(gradient) = gradient {
                 // Only one terminal blend can be folded into a ramp. An
                 // additional post-effect restores the ordinary ordered chain.
-                let last = !pending.iter().any(is_blur);
                 progressive::Stack {
                     rect,
                     density,
                     gradient,
                     pre,
                     post: last.then_some(pending),
-                    noise: if last { self.noise } else { 0. },
+                    noise,
+                    source_over,
+                    offset,
                 }
                 .apply(image, radius);
-                if last {
-                    return;
-                }
             } else {
-                apply_colors(image, pre);
-                blur_image(image, radius * density);
+                let level = Level::new(radius * density * SIGMA);
+                let post = if last { pending } else { &[] };
+                let scale = level.scale.max_elem();
+                let grain = scale > 1. && noise > NOISE_GRAIN_THRESHOLD;
+                let oversized = rect.size().max_elem() > MAX_OFFSCREEN_PX;
+                let local_noise = if scale == 1. || (grain && oversized) {
+                    noise
+                } else {
+                    0.
+                };
+                // The entire RenderEffect chain reads the recorded level.
+                // In particular nonlinear controls act on the box-filtered
+                // texels, and post blends precede bilinear reconstruction.
+                let origin = (-(offset / level.scale).floor()).to_pos2();
+                level.apply(image, offset, |image, sigma| {
+                    apply_colors(image, pre);
+                    let tint = inline_tint(post);
+                    let fold = sigma.max_elem() > 0.5 && (post.is_empty() || tint.is_some());
+                    let finish = if fold {
+                        Finish {
+                            tint,
+                            noise: local_noise,
+                            origin,
+                        }
+                    } else {
+                        Finish::default()
+                    };
+                    filter(image, sigma, None::<Ramp<'_, fn(Pos2) -> f32>>, finish);
+                    if !fold {
+                        apply_colors(image, post);
+                        dither(image, origin, local_noise);
+                    }
+                });
+                if grain && !oversized {
+                    dither(image, rect.min, noise);
+                }
+            }
+            if last {
+                return;
             }
         }
         apply_colors(image, pending);
-        dither(image, rect.min, self.noise);
+        dither(image, (-offset).to_pos2(), self.noise);
     }
 
     pub(super) fn padding(&self, density: f32) -> Vec2 {
@@ -297,6 +350,51 @@ impl BackdropEffects {
                 _ => pad,
             })
     }
+
+    // A coarse texel can read through either side of a scissor during
+    // reconstruction. Integer progressive levels must share their cell
+    // boundaries with the full recording, including the 2x sharp band.
+    pub(super) fn tile_step(&self, density: f32) -> Vec2 {
+        let mut step = Vec2::splat(1.);
+        for pass in self.passes() {
+            if let BackdropEffect::Blur { radius, gradient } = pass {
+                let sigma = *radius * density * SIGMA;
+                let scale = if gradient.is_some() {
+                    Vec2::splat(progressive::scale(sigma))
+                } else {
+                    Level::new(sigma).scale
+                };
+                step = step.max(scale);
+            }
+        }
+        // Round up to a multiple of every participating progressive level.
+        vec2(step.x.log2().ceil().exp2(), step.y.log2().ceil().exp2())
+    }
+}
+
+fn inline_tint(post: &[BackdropEffect]) -> Option<[f32; 4]> {
+    match post {
+        [BackdropEffect::Tint(color)] => Some(color.to_array().map(|v| v as f32 / 255.)),
+        [BackdropEffect::BlendColors(colors)] => match colors.layers() {
+            [entry] if entry.mode == BlurBlendMode::SrcOver => Some(entry.premultiplied_srgba()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// A one-entry cache is enough to avoid repeating nonlinear color conversions
+// across flat runs. It never retains a sampled pixel across layers or frames.
+pub(crate) fn map_runs(image: &mut ColorImage, transform: impl Fn(Color32) -> Color32) {
+    let mut previous = None;
+    let mut result = Color32::TRANSPARENT;
+    for pixel in &mut image.pixels {
+        if previous != Some(*pixel) {
+            previous = Some(*pixel);
+            result = transform(*pixel);
+        }
+        *pixel = result;
+    }
 }
 
 fn apply_colors(image: &mut ColorImage, passes: &[BackdropEffect]) {
@@ -307,9 +405,9 @@ fn apply_colors(image: &mut ColorImage, passes: &[BackdropEffect]) {
                 contrast,
                 saturation,
             } => {
-                for pixel in &mut image.pixels {
-                    *pixel = adjust(*pixel, brightness, contrast, saturation);
-                }
+                map_runs(image, |pixel| {
+                    adjust(pixel, brightness, contrast, saturation)
+                });
             }
             BackdropEffect::Tint(color) => {
                 for pixel in &mut image.pixels {
@@ -318,9 +416,7 @@ fn apply_colors(image: &mut ColorImage, passes: &[BackdropEffect]) {
             }
             BackdropEffect::BlendColors(colors) => {
                 let blend = BlendPass::new(&colors);
-                for pixel in &mut image.pixels {
-                    *pixel = blend.apply(*pixel, None);
-                }
+                map_runs(image, |pixel| blend.apply(pixel, None));
             }
             BackdropEffect::Blur { .. } => unreachable!(),
         }
@@ -392,12 +488,84 @@ fn progressive_reach(sigma: f32) -> f32 {
 /// radii disable their axis. Taps clamp at the image boundary. As in Miuix,
 /// the last pass recovers opaque RGB where the blurred source is translucent.
 pub fn blur_image(image: &mut ColorImage, radius_px: Vec2) {
+    blur_image_with(image, radius_px, 0., |_, _| {});
+}
+
+// A material's pointwise passes run on the blurred recording, before its
+// original scale is restored. Keep the public blur-only entry point cheap.
+pub(crate) fn blur_image_with(
+    image: &mut ColorImage,
+    radius_px: Vec2,
+    inline_noise: f32,
+    finish: impl FnOnce(&mut ColorImage, f32),
+) {
     if !valid_image(image) {
         return;
     }
-    Level::new(radius_px * SIGMA).apply(image, |image, sigma| {
-        filter(image, sigma, None::<Ramp<'_, fn(Pos2) -> f32>>);
+    let level = Level::new(radius_px * SIGMA);
+    level.apply(image, Vec2::ZERO, |image, sigma| {
+        let scale = level.scale.max_elem();
+        let noise = if scale == 1. && inline_noise.is_finite() {
+            inline_noise
+        } else {
+            0.
+        };
+        if sigma.max_elem() > 0.5 {
+            filter(
+                image,
+                sigma,
+                None::<Ramp<'_, fn(Pos2) -> f32>>,
+                Finish {
+                    noise,
+                    ..Default::default()
+                },
+            );
+        } else {
+            dither(image, Pos2::ZERO, noise);
+        }
+        finish(image, scale);
     });
+}
+
+// Shaders.kt finishes the last active axis in floating point. Rounding before
+// the tint or dither would throw away precisely the sub-byte coverage the
+// anti-banding pass is meant to preserve.
+#[derive(Default)]
+struct Finish {
+    tint: Option<[f32; 4]>,
+    noise: f32,
+    origin: Pos2,
+}
+
+impl Finish {
+    fn sample(&self, mut rgba: [f32; 4], strength: f32, index: usize, width: usize) -> Color32 {
+        if rgba[3] > 0.0039 * 255. && rgba[3] < 0.996 * 255. {
+            let scale = 255. / rgba[3];
+            for value in &mut rgba[..3] {
+                *value *= scale;
+            }
+            rgba[3] = 255.;
+        }
+        if let Some(tint) = self.tint {
+            let remaining = 1. - strength * tint[3];
+            for i in 0..4 {
+                rgba[i] = rgba[i] * remaining + tint[i] * (255. * strength);
+            }
+        }
+        if self.noise > 0. && rgba[3] > 0.001 * 255. {
+            let p = center(index, width) - self.origin;
+            let noise = crate::glass_effect::dither([0.; 3], p.x, p.y, self.noise);
+            for i in 0..3 {
+                rgba[i] = (rgba[i] + noise[i] * rgba[3]).clamp(0., rgba[3]);
+            }
+        }
+        quantize(rgba)
+    }
+}
+
+fn quantize(rgba: [f32; 4]) -> Color32 {
+    let [r, g, b, a] = rgba.map(|v| v.round() as u8);
+    Color32::from_rgba_premultiplied(r, g, b, a)
 }
 
 struct Ramp<'a, F> {
@@ -410,7 +578,12 @@ struct Ramp<'a, F> {
 
 // The ordinary and progressive levels share a separable Gaussian. Each
 // progressive level supplies its own local, position-dependent support.
-fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos2) -> f32>>) {
+fn filter(
+    image: &mut ColorImage,
+    sigma: Vec2,
+    ramp: Option<Ramp<'_, impl Fn(Pos2) -> f32>>,
+    finish: Finish,
+) {
     if image.pixels.is_empty() {
         return;
     }
@@ -435,6 +608,11 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos
     }
 
     let mut buffer = vec![Color32::TRANSPARENT; image.pixels.len()];
+    // A single bounded scratch array covers every kernel. Equal horizontal
+    // and vertical variances reuse the ordinary weights unchanged.
+    let mut weights = [0.; MAX_TAP as usize + 1];
+    let mut len = 0;
+    let mut previous_sigma = 0.;
     for axis in 0..2 {
         if !active(axis) {
             continue;
@@ -443,35 +621,31 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos
         let stride = if axis == 0 { 1 } else { width };
         let last = axis == 1 || !active(1);
         let sigma = sigma[axis];
-        let mut weights = Vec::with_capacity(if ramp.is_some() {
-            MAX_TAP as usize + 1
-        } else {
-            14
-        });
-        if ramp.is_none() {
+        if ramp.is_none() && previous_sigma != sigma {
             // The ordinary shader drops opposing pairs below 0.002 and
             // assigns their residual weight to the center sample.
-            kernel(&mut weights, sigma, 13.);
-            let count = weights[1..]
+            previous_sigma = sigma;
+            len = kernel(&mut weights, sigma, 13.);
+            let count = weights[1..len]
                 .chunks(2)
                 .take_while(|pair| pair.iter().sum::<f32>() >= 0.002)
                 .count();
-            weights.truncate(1 + count * 2);
-            weights[0] = 1. - 2. * weights[1..].iter().sum::<f32>();
+            len = len.min(1 + count * 2);
+            weights[0] = 1. - 2. * weights[1..len].iter().sum::<f32>();
         }
         // Horizontal rows in the common top/bottom ramps share the same
         // kernel. Reuse it exactly, without quantizing diagonal gradients.
         let mut previous_reach = -1.;
         let max_reach = progressive_reach(sigma);
         for (index, pixel) in buffer.iter_mut().enumerate() {
-            let mut strength = 0.;
+            let mut strength = 1.;
             if let Some(pass) = &ramp {
                 strength = (pass.weight)(center(index, width));
                 let reach = max_reach * (strength / pass.span).min(1.);
                 if reach <= 0.004 {
                     let source = image.pixels[index];
-                    // The clear end still needs the final alpha recovery for
-                    // partially covered texels. Opaque samples can pass through.
+                    // The clear end still needs final alpha recovery and any
+                    // inline tint or noise, even though it reads no neighbours.
                     if !last {
                         *pixel = source;
                         continue;
@@ -480,13 +654,12 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos
                         *pixel = blend.apply(source, Some(strength));
                         continue;
                     }
-                    if source.a() == 0 || source.a() >= 254 {
-                        *pixel = source;
-                        continue;
-                    }
+                    *pixel =
+                        finish.sample(source.to_array().map(f32::from), strength, index, width);
+                    continue;
                 }
                 if reach != previous_reach {
-                    kernel(&mut weights, 0.5 * (reach + 1.), reach);
+                    len = kernel(&mut weights, 0.5 * (reach + 1.), reach);
                     previous_reach = reach;
                 }
             }
@@ -495,7 +668,7 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos
             for value in &mut rgba {
                 *value *= weights[0];
             }
-            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+            for (offset, &weight) in weights[..len].iter().enumerate().skip(1) {
                 let a = image.pixels[index - offset.min(position) * stride];
                 let b = image.pixels[index + offset.min(length - 1 - position) * stride];
                 for c in 0..4 {
@@ -509,15 +682,11 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos
                 *pixel = blend.apply_sample(rgba, Some(strength));
                 continue;
             }
-            if last && rgba[3] > 0.0039 * 255. && rgba[3] < 0.996 * 255. {
-                let scale = 255. / rgba[3];
-                for value in &mut rgba[..3] {
-                    *value *= scale;
-                }
-                rgba[3] = 255.;
-            }
-            let [r, g, b, a] = rgba.map(|v| v.round() as u8);
-            *pixel = Color32::from_rgba_premultiplied(r, g, b, a);
+            *pixel = if last {
+                finish.sample(rgba, strength, index, width)
+            } else {
+                quantize(rgba)
+            };
         }
         std::mem::swap(&mut image.pixels, &mut buffer);
     }
@@ -525,24 +694,22 @@ fn filter(image: &mut ColorImage, sigma: Vec2, ramp: Option<Ramp<'_, impl Fn(Pos
 
 // The fractional outer tap changes continuously with the progressive radius.
 // Generate successive Gaussian weights by recurrence, as in the loop shader.
-fn kernel(weights: &mut Vec<f32>, sigma: f32, reach: f32) {
-    weights.clear();
-    weights.push(1.);
-    if reach <= 0.004 {
-        return;
-    }
+fn kernel(weights: &mut [f32], sigma: f32, reach: f32) -> usize {
+    let len = reach.ceil() as usize + 1;
+    let weights = &mut weights[..len];
+    weights[0] = 1.;
     let mut step = (-0.5 / (sigma * sigma)).exp();
     let ratio = step * step;
     let mut weight = 1.;
     let mut sum = 1.;
-    for i in 1..=reach.ceil() as usize {
+    for (i, tap) in weights.iter_mut().enumerate().skip(1) {
         weight *= step;
         step *= ratio;
-        let tap = weight * (reach + 1. - i as f32).min(1.);
-        weights.push(tap);
-        sum += 2. * tap;
+        *tap = weight * (reach + 1. - i as f32).min(1.);
+        sum += 2. * *tap;
     }
     for weight in weights {
         *weight /= sum;
     }
+    len
 }

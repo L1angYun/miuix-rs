@@ -58,6 +58,9 @@ impl ComputerMut<Key<'_>, Row> for Rows {
 }
 
 pub(super) struct Item {
+    // Weighted physical-pixel boundaries belong to the row. Both the
+    // interaction and paint passes use them, including for icon-only tabs.
+    pub(super) desktop_cell: Option<(f32, f32)>,
     pub(super) icon_height: f32,
     pub(super) caption: Option<Arc<Galley>>,
     pub(super) width: f32,
@@ -133,6 +136,7 @@ impl Row {
                 .enumerate()
                 .map(|(i, &label)| {
                     let mut item = Item {
+                        desktop_cell: platform.then(|| cell(width, i, count, rtl, density)),
                         icon_height: if bar.paint_icon.is_some() || !bar.glyph(i).is_empty() {
                             pixels(ICON)
                         } else {
@@ -146,8 +150,8 @@ impl Row {
                     if label.is_empty() {
                         return item;
                     }
-                    let cell_width = if platform {
-                        cell(0., width, i, count, rtl, density).1
+                    let cell_width = if let Some((_, width)) = item.desktop_cell {
+                        width
                     } else {
                         let column = if rtl { count - 1 - i } else { i };
                         edge(column + 1) - edge(column)
@@ -183,7 +187,7 @@ impl Row {
                     item
                 })
                 .collect();
-            let padding = if platform { 2. * pixels(6.) } else { 12. };
+            let padding = padding(density, platform);
             let height = items
                 .iter()
                 .map(|item| {
@@ -229,19 +233,44 @@ fn mobile_width(ui: &Ui, g: &Galley, size: f32) -> f32 {
     })
 }
 
-pub(super) fn cell(
-    left: f32,
-    width: f32,
-    index: usize,
-    count: usize,
-    rtl: bool,
-    density: f32,
-) -> (f32, f32) {
+fn padding(density: f32, platform: bool) -> f32 {
+    if platform {
+        2. * 6_f32.round_to_pixels(density)
+    } else {
+        12.
+    }
+}
+
+// No label can wrap, so the bar's width, font atlas, and per-item horizontal
+// slots do not participate in a height-only query.
+pub(super) fn icon_only_height(ui: &Ui, bar: &GlassNavigationBar<'_>) -> f32 {
+    let density = ui.pixels_per_point();
+    let platform = crate::typography::uses_platform_metrics(ui);
+    let icon = if bar.paint_icon.is_some()
+        || bar
+            .icons
+            .iter()
+            .take(bar.labels.len())
+            .any(|glyph| !glyph.trim().is_empty())
+    {
+        ICON.round_to_pixels(density)
+    } else {
+        0.
+    };
+    let minimum = if platform {
+        bar.min_height.round_to_pixels(density)
+    } else {
+        bar.min_height
+    };
+    minimum.max(icon + padding(density, platform))
+}
+
+fn cell(width: f32, index: usize, count: usize, rtl: bool, density: f32) -> (f32, f32) {
     let inset = INSET.round_to_pixels(density);
     let usable = (width - 2. * inset).max(0.);
     let (offset, size) = weighted_slot(usable, count as f32, index, density);
     let start = inset + offset;
-    (left + if rtl { width - start - size } else { start }, size)
+    (if rtl { width - start - size } else { start }, size)
 }
 
 pub(super) fn icon_top(ui: &Ui, bar: Rect, icon: f32, caption: Option<&Galley>) -> f32 {
@@ -281,6 +310,35 @@ pub(super) fn label(
 mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Frame, RawInput, Shape, vec2};
+
+    #[test]
+    fn icon_only_height_matches_render_with_empty_and_trimmed_glyphs() {
+        for platform in [false, true] {
+            let ctx = Context::default();
+            crate::typography::set_platform_metrics(&ctx, platform);
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(1.75);
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut selected = 0;
+                    for icons in [[" ", "", "unused"], ["A", " ", ""]] {
+                        let bar = GlassNavigationBar::new(&mut selected, &["", ""])
+                            .min_height(0.)
+                            .icons(&icons);
+                        assert_eq!(bar.height(ui), ui.add(bar).rect.height());
+                    }
+                    let bar = GlassNavigationBar::new(&mut selected, &["", ""])
+                        .min_height(0.)
+                        .icon_painter(|_, _, _, _, _| {});
+                    assert_eq!(bar.height(ui), ui.add(bar).rect.height());
+                });
+            });
+        }
+    }
 
     #[test]
     fn captions_inherit_footnote_weight_and_line_height_but_keep_the_bar_size() {

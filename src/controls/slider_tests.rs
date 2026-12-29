@@ -539,6 +539,124 @@ fn controlled_drag_keeps_the_original_grab_and_dispatches_each_stop_once() {
 }
 
 #[test]
+fn slider_resize_keeps_the_down_offset_before_and_after_drag_acceptance() {
+    for kind in 0..3 {
+        for reverse in [false, true] {
+            let ctx = Context::default();
+            let mut values = if reverse { [0., 0.75] } else { [0.25, 1.] };
+            let selected = usize::from(reverse);
+            let at = |px| {
+                if kind == 1 {
+                    pos2(14., px)
+                } else {
+                    pos2(px, 14.)
+                }
+            };
+            let mut draw = |events, length| {
+                let mut finished = false;
+                frame(&ctx, events, |ui| {
+                    let inset = if length == 308. { 4. } else { 0. };
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(ui.max_rect().shrink(inset))
+                            .ui_stack_info(crate::menus::direction_info(reverse)),
+                        |ui| {
+                            let out = if kind == 2 {
+                                RangeSlider::new(&mut values, 0.0..=1.)
+                                    .width(length)
+                                    .show(ui)
+                            } else {
+                                let slider =
+                                    Slider::new(&mut values[selected], 0.0..=1.).width(length);
+                                if kind == 1 {
+                                    slider.vertical().reverse_direction(!reverse).show(ui)
+                                } else {
+                                    slider.show(ui)
+                                }
+                            };
+                            finished |= out.finished;
+                        },
+                    );
+                });
+                (values[selected], finished)
+            };
+            draw(vec![], 228.);
+            // All tracks start with the chosen center at 64. Keep the
+            // 12-point grab while the track grows and its parent adds padding.
+            draw(press(at(76.)), 228.);
+            for length in [268., 308.] {
+                let finger = at(length / 2. + 12.);
+                assert_eq!(
+                    draw(vec![Event::PointerMoved(finger)], length),
+                    (0.5, false),
+                    "kind {kind}, reverse {reverse}, length {length}"
+                );
+            }
+            assert_eq!(draw(vec![button(at(166.), false)], 308.), (0.5, true));
+        }
+    }
+}
+
+#[test]
+fn collapsed_range_keeps_the_pressed_thumb_until_the_next_delta() {
+    let ctx = Context::default();
+    let mut values = [0.5; 2];
+    let mut draw = |events| {
+        let mut finished = false;
+        frame(&ctx, events, |ui| {
+            finished |= RangeSlider::new(&mut values, 0.0..=1.)
+                .width(228.)
+                .show(ui)
+                .finished;
+        });
+        (values, finished)
+    };
+    draw(vec![]);
+    draw(press(pos2(114., 14.)));
+    // The lower thumb owns the first drag sample and cannot cross the upper.
+    assert_eq!(
+        draw(vec![Event::PointerMoved(pos2(164., 14.))]),
+        ([0.5; 2], false)
+    );
+    let end = pos2(174., 14.);
+    assert_eq!(draw(vec![Event::PointerMoved(end)]), ([0.5, 0.8], false));
+    assert_eq!(draw(vec![button(end, false)]), ([0.5, 0.8], true));
+}
+
+#[test]
+fn range_handoff_uses_the_snapped_bound_before_the_pointer_reaches_its_center() {
+    for upper in [false, true] {
+        let ctx = Context::default();
+        let mut values = if upper { [0.5, 0.75] } else { [0.25, 0.5] };
+        let at = |t: f32| pos2(14. + 200. * if upper { 1. - t } else { t }, 14.);
+        let mut draw = |events| {
+            frame(&ctx, events, |ui| {
+                ui.add(
+                    RangeSlider::new(&mut values, 0.0..=1.)
+                        .width(228.)
+                        .steps(3)
+                        .haptic_effect(SliderHapticEffect::Step),
+                );
+            });
+            (values, haptics(&ctx))
+        };
+        draw(vec![]);
+        draw(press(at(0.25)));
+        // The first move collapses the interval. At 42% the next move
+        // still resolves to 50%, so the new thumb starts on its own step.
+        let packet = vec![Event::PointerMoved(at(0.4)), Event::PointerMoved(at(0.42))];
+        assert_eq!(draw(packet), ([0.5; 2], vec![]));
+        draw(vec![button(at(0.42), false)]);
+        let (arrow, expected) = if upper {
+            (Key::ArrowLeft, [0.25, 0.5])
+        } else {
+            (Key::ArrowRight, [0.5, 0.75])
+        };
+        assert_eq!(draw(key(arrow)), (expected, vec![]));
+    }
+}
+
+#[test]
 fn changing_slider_input_keys_cancels_only_an_accepted_drag() {
     for range in [false, true] {
         for accepted in [false, true] {
@@ -1080,6 +1198,11 @@ fn keyboard_moves_to_the_adjacent_tick_and_leaves_command_shortcuts_alone() {
             assert_eq!(draw(key(inc), 3.5), (4., true, false));
             assert_eq!(draw(key(dec), 2.5), (2., true, false));
             assert_eq!(draw(key(dec), 0.), (0., false, false));
+            let batch = [inc, dec, Key::Home, Key::End, dec]
+                .into_iter()
+                .flat_map(key)
+                .collect();
+            assert_eq!(draw(batch, 3.5), (8., true, false));
             let mut shortcut = key(inc);
             for event in &mut shortcut {
                 if let Event::Key { modifiers, .. } = event {
@@ -1089,6 +1212,28 @@ fn keyboard_moves_to_the_adjacent_tick_and_leaves_command_shortcuts_alone() {
             assert_eq!(draw(shortcut, 3.5), (3.5, false, true));
         }
     }
+}
+
+#[test]
+fn range_keyboard_reverses_from_the_other_bound_inside_one_input_packet() {
+    let ctx = Context::default();
+    let mut values = [2., 6.];
+    let mut draw = |events| {
+        let mut finished = false;
+        frame(&ctx, events, |ui| {
+            let output = RangeSlider::new(&mut values, 0.0..=10.).steps(4).show(ui);
+            output.response.request_focus();
+            finished |= output.finished;
+        });
+        (values, finished)
+    };
+    assert_eq!(draw(vec![]), ([2., 6.], false));
+    let events = [Key::PageUp, Key::ArrowLeft]
+        .into_iter()
+        .flat_map(key)
+        .collect();
+    assert_eq!(draw(events), ([4., 6.], true));
+    assert_eq!(draw(vec![]), ([4., 6.], false));
 }
 
 #[test]

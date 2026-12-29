@@ -130,6 +130,7 @@ impl Sample {
                 .get_mut(&id)
                 .ok_or("No Preferences page")?
                 .examples
+                .get_or_insert_default()
                 .preferences_end = true;
         }
         sample.wait(4);

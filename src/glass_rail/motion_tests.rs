@@ -488,6 +488,39 @@ fn contact_owns_the_gesture_until_its_own_release_or_cancel() {
 }
 
 #[test]
+fn cancelling_a_second_touch_keeps_the_original_mouse_press() {
+    use egui::TouchPhase::{Cancel, Start};
+
+    for expanded in [false, true] {
+        let mut scene = Scene::new(expanded, false);
+        let (_, out) = scene.frame(vec![]);
+        let mouse = library(&out);
+        let finger = label_rect(&out, "Home").unwrap().center();
+        scene.frame(vec![Event::PointerMoved(mouse), button(mouse, true)]);
+        scene.frame(vec![touch(7, finger, Start), touch(7, finger, Cancel)]);
+        let (response, _) = scene.frame(vec![button(mouse, false)]);
+        assert!(response.changed() && response.clicked());
+        assert_eq!(scene.selected, 1);
+    }
+}
+
+#[test]
+fn separate_touch_cancellations_do_not_steal_the_mouse_after_a_frame_boundary() {
+    use egui::TouchPhase::{Cancel, Start};
+
+    let mut scene = Scene::new(false, false);
+    let (_, out) = scene.frame(vec![]);
+    let mouse = library(&out);
+    scene.frame(vec![Event::PointerMoved(mouse), button(mouse, true)]);
+    scene.frame(vec![touch(7, mouse, Start), touch(8, mouse, Start)]);
+    scene.frame(vec![touch(8, mouse, Cancel)]);
+    scene.frame(vec![touch(7, mouse, Cancel)]);
+    let (response, _) = scene.frame(vec![button(mouse, false)]);
+    assert!(response.clicked() && response.changed());
+    assert_eq!(scene.selected, 1);
+}
+
+#[test]
 fn removed_rail_cannot_commit_an_old_press_when_it_returns() {
     let mut s = Scene::new(false, false);
     let (_, out) = s.frame(vec![]);
@@ -686,6 +719,77 @@ fn library(out: &FullOutput) -> Pos2 {
 }
 
 #[test]
+fn custom_indicator_previews_the_drag_but_tint_waits_for_selection() {
+    let ctx = Context::default();
+    let mut selected = 0;
+    let rest = Color32::from_rgb(24, 135, 108);
+    let held = Color32::from_rgb(59, 100, 168);
+    let active = Color32::from_rgb(59, 6, 179);
+    let idle = Color32::from_rgb(97, 69, 48);
+    let mut render = |mut expanded, events| {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.style_mut().animation_time = 0.;
+                        ui.add(
+                            GlassNavigationRail::new(&mut selected, &["Home", "Library"], &[])
+                                .expanded(&mut expanded)
+                                .dynamic_color(false)
+                                .selected_color(active)
+                                .unselected_color(idle)
+                                .indicator_color(rest)
+                                .indicator_pressed_color(held)
+                                .overlay(true),
+                        );
+                    });
+            },
+        );
+        (selected, out)
+    };
+    let tint = |out: &FullOutput, name| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let chip = |out: &FullOutput, fill| {
+        out.shapes
+            .iter()
+            .find_map(|s| filled(&s.shape, [fill; 2]))
+            .unwrap()
+    };
+    let (_, initial) = render(false, vec![]);
+    let home = label_rect(&initial, "Home").unwrap().center();
+    let other = library(&initial);
+    assert!(chip(&initial, rest).contains(home));
+    assert_eq!(tint(&initial, "Library"), idle);
+    render(false, vec![Event::PointerMoved(home), button(home, true)]);
+    let (index, preview) = render(false, vec![Event::PointerMoved(other)]);
+    assert_eq!(index, 0);
+    assert_eq!(tint(&preview, "Home"), active);
+    assert!(chip(&preview, held).contains(other));
+    let (index, committed) = render(false, vec![button(other, false)]);
+    assert_eq!(index, 1);
+    assert!(chip(&committed, rest).contains(other));
+    assert_eq!(tint(&committed, "Library"), active);
+    let (_, expanded) = render(true, vec![]);
+    assert!(chip(&expanded, rest).contains(library(&expanded)));
+    assert_eq!(tint(&expanded, "Home"), idle);
+}
+
+#[test]
 fn invalid_selection_stays_unset_until_a_user_selects_a_destination() {
     for expanded in [false, true] {
         let mut scene = Scene::new(expanded, false);
@@ -790,7 +894,7 @@ fn halfway_labels_icons_and_badges_fly_from_the_unexpanded_slot() {
                 vec2(60., 18.),
                 (Vec2::splat(badge), alpha),
                 rtl,
-                (1., false),
+                (1., false, true),
             );
             assert_eq!(x(at.x + if rtl { 60. } else { 0. }), start);
             assert_eq!(x(icon.x), 10.5);

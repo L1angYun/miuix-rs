@@ -3,7 +3,7 @@
 // Adapted from example/shared PullToRefreshPage.kt (Apache-2.0).
 
 use super::{Examples, OPTIONS, group};
-use egui::{FontId, Margin, RichText, Ui, UiBuilder, vec2};
+use egui::{FontId, RichText, Ui, UiBuilder, vec2};
 use miuix::{
     Colors, GlassTopAppBar, IconButton, Preference, PullToRefresh, SliderPreference,
     SpinnerPreference, Symbol, TopAppBar, VerticalScrollBar, typography::TextStyles,
@@ -74,10 +74,10 @@ impl RefreshDemo {
         } else {
             12.
         };
-        let scrollbar = VerticalScrollBar::new().track_padding(Margin {
-            top: top.round() as i8,
-            bottom: 12,
-            ..Margin::ZERO
+        let scrollbar = VerticalScrollBar::new().track_padding_f32(egui::epaint::MarginF32 {
+            top,
+            bottom: 12.,
+            ..Default::default()
         });
         let output = PullToRefresh::new(&mut self.refreshing)
             .id_salt("refresh_demo")

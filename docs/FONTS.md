@@ -1,14 +1,46 @@
-# 首页的 MiSans 字重对照
+# MiSans 字重、基线与桌面误差
 
-在这台 Windows 机器上，五种静态 MiSans 字重中，Medium 的玻璃底栏最接近上游 README。按钮、偏好摘要和首页的辅助文字改用 Regular 后，底栏上方区域的误差也有所下降。参考图没有记录设备的具体字体文件、版本或渲染参数，无法由这个结果反推原图用了哪个字重。
+在 B20 的 Windows 桌面对照中，首页玻璃底栏的 RGB 平均绝对误差为浅色 **0.306**、深色 **0.246**。五个标签的笔画及周围一圈像素占底栏绝对误差总和的 **6.4% / 12.2%**。大部分差异落在文字之外。下文另列上游 README 手机截图的字重实验，两种参考图的布局和字体条件不同。
 
-## 上游如何选择字体
+## 字体与字号
 
-[示例主题](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/example/shared/src/commonMain/kotlin/ui/Theme.kt)默认沿用主题的文字样式。[玻璃导航](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt)使用 [footnote2](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/TextStyles.kt)，没有为选中态额外加粗。标签在系统字体缩放低于 1.6 时为 11 dp，达到阈值后为 16 dp，最多两行。普通贴底栏的选中规则不同。
+[上游玻璃导航](https://github.com/compose-miuix-ui/miuix/blob/abf5e6d526352382cd71c78c518ef249dbc3d51e/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt)继承 [footnote2](https://github.com/compose-miuix-ui/miuix/blob/abf5e6d526352382cd71c78c518ef249dbc3d51e/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/TextStyles.kt) 的字重，选中时不额外加粗。系统字体缩放低于 1.6 时标签取 11 dp，达到阈值后取 16 dp，最多两行。屏幕密度与系统字体缩放相互独立。例如在本次 1.75 倍密度、默认字体缩放下，标签字号是 19.25 物理像素。
 
-[Web 示例](https://github.com/compose-miuix-ui/miuix/blob/b461048b56b03983076a7c86d242410c8a1d3553/example/shared/src/webMain/kotlin/webfont/WebFontPreload.kt)提供自己的 MiSans 字体映射，其中 400 和 500 对应可变字体轴值 330 和 430。下表使用本机静态文件，Medium 文件的 OS/2 字重为 380。字体名称相同并不能保证轮廓和字距相同。
+[Kotlin 参考程序](../tools/compose-reference/DesktopReference.kt)和 [Rust 宿主](../desktop/src/gallery.rs)在本机都用静态 MiSans 4.003 的 Medium 文件绘制 Normal 和 Medium，另为 Semibold 和 Bold 指定对应文件。三个文件的 SHA-256 前 12 位依次为 `b8b1bdea2225`、`c7dc0cc24679`、`c01078cf5e0c`。Medium 的 OS/2 字重为 380。[Web 示例](https://github.com/compose-miuix-ui/miuix/blob/abf5e6d526352382cd71c78c518ef249dbc3d51e/example/shared/src/webMain/kotlin/webfont/WebFontPreload.kt)将 400 和 500 映射至可变字体轴的 330 和 430，不能只按名称判断两端轮廓和字距相同。仓库不分发字体。
 
-## 实测
+[桌面行框与基线](../src/typography.rs)分别取整。本机 Medium 每 em 为 1000 个单位，上升 1044、下降 282。未指定行高时，将物理字号分别乘以 1.326 和 1.044，再四舍五入得到行高和从行顶量起的基线。1.75 倍密度下，11、17、32 sp 的行高依次为 26、39、74 px，基线为 20、31、58 px。段落样式显式指定 1.2 em 行高，额外行距上下平分后再取整基线。
+
+## B20 桌面实测
+
+按[桌面复现步骤](DESKTOP.md)对照上游 `abf5e6d` 的第 5 帧和 Rust 的同帧 PNG。下列数据均按浅色 / 深色排列，使用 8 位 RGB，坐标从零起算，右端和下端不计入。
+
+### 玻璃底栏
+
+在 720 × 1563 的首页 `light-glass.png` 和 `dark-glass.png` 上，底栏矩形为 (42, 1431) 到 (678, 1526)。其中 (80, 1488) 到 (650, 1518) 的标签带平均误差为 0.119 / 0.152。在标签带内，浅色取两端任一图 RGB 均值低于 128 的像素，深色取大于等于 128 的像素。将并集向八邻域扩一像素，得到开头统计的笔画区域。区域内含抗锯齿边缘和玻璃背景，不能直接把全部误差归给字体。
+
+### 文字样式页
+
+取 `light3.png` 和 `dark3.png` 的 [Title Styles 示例](../desktop/src/pages/type_samples.rs)，只统计三个窗口都完整显示的 32、24、20 sp 中文、英文、数字及标点。保留换行，排除字号说明和分隔线。每行取两端与该行纯色底不同的像素并集。占比的分母是该页全部 RGB 绝对差之和。
+
+| 窗口与密度 | 文字像素平均误差 | 占整页误差 |
+| --- | ---: | ---: |
+| 720 × 1563，1.75× | 0.072 / 0.200 | 11.7% / 21.4% |
+| 1024 × 768，1.25× | 0.365 / 0.475 | 49.2% / 50.0% |
+| 1280 × 800，1× | 0.123 / 0.322 | 8.3% / 17.1% |
+
+两种主题共 56 行样本。按与底色的绝对差加权，各行墨量中心的纵坐标差都小于 0.004 px。逐行尝试向八个方向平移一个物理像素，均未降低误差。
+
+中屏 20 sp 的三个字形值得单独检查。`Brown` 的 `o`、数字 `9` 和 `@` 对应矩形为 (188, 623) 到 (202, 660)、(163, 661) 到 (178, 698)、(192, 661) 到 (213, 698)。三处合计占整页误差的 **36.0% / 21.8%**。Rust 的水平墨量中心比参考图靠右约 0.24 至 0.28 px。按字体单位累计字距后，三个字形的起点都落在相邻四分之一像素采样点的正中间，应先核对逐字前进量的舍入顺序。
+
+## 排版与纹理缓存
+
+- [排版](../src/typography/advances.rs)按字体数据与文本复用 rustybuzz 的字形位置，不同字号可共用。校正 egui 的整数步进时再区分字号和密度。被丢弃的测量轮次不淘汰[上一帧的排版结果](../src/presented.rs)。
+- [桌面字形图集](../src/typography/mask/atlas.rs)对适用的 Windows MiSans 文本按字体、物理字号、字形、四分之一像素水平相位和亮度档复用。每个上下文最多三张 512 × 512 的 RGBA 纹理，共 3 MiB，另有驱动开销。连续 120 个绘制轮次未使用后释放。单页、单行且不超过 256 个字形时可复用网格，最多缓存 128 行，每行另保留最近一次平移的网格。连续两轮未使用的行会被淘汰。复杂排版或缺字仍可回退到 egui。
+- [单行标题与导航标签](../src/typography/mask.rs)另存整行遮罩。每组最多 32 项且不超过 2 MiB，受字形相位影响的变体共用组内额度。居中标签区分整数和半像素中心，普通侧栏还保留缩放图层起点的八分之一像素相位。命中后仍检查可用宽度和纹理上限。各项独立计时，闲置 120 个有效绘制轮次后释放。
+
+## README 手机截图的字重实验
+
+以下为此前对上游 README 图片进行的独立实验。五种静态字重中，Medium 的玻璃底栏误差最小。参考图没有记录设备字体文件和渲染参数，无法据此反推原图实际使用的字重。
 
 在 720 × 1563 像素、1.75 倍缩放下分别输出明暗两张首页。每格依次给出浅色和深色的平均绝对误差，按 8 位 RGB 通道计算，数值越小越接近。自动搭配由[桌面宿主](../desktop/src/gallery.rs)注册，其他行只通过 `MIUIX_FONT` 更换基础字体。测试不更换单独注册的粗体。使用 MiSans 4.003 静态字体。
 
@@ -29,19 +61,13 @@
 
 与 [dd5a8ea](https://github.com/L1angYun/miuix-rs/tree/dd5a8ea218743a3f0ca4bea0edda8371719dd809) 相比，自动配置的标签区误差从浅色 7.88、深色 7.20 降到 5.03 和 4.78。上表中的 Normal、Regular、Demibold 和 Semibold 未启用该字体专用路径，所以各行比较的是整套渲染配置。当前没有逐字形复现系统排版和字体微调。
 
-### 与当前桌面源码对照
+### 复现手机截图实验
 
-[桌面测量](DESKTOP.md)另外在 Kotlin 与 Rust 中指定相同的 MiSans 文件，在同一帧取样。真实桌面模式使用字体的度量信息和字形位置计算行框、换行和标题宽度。README 手机模式按移动端字行布局。桌面首页玻璃底栏的平均通道误差为浅色 0.269、深色 0.295。Skia 和 Rust 的字形栅格化、半透明叠加、轮廓和背景取样都可能贡献差异。
-
-## 复现
-
-需要本地上游检出、Pillow 和 NumPy。脚本直接运行原生发布版，临时图片放在当前仓库的 `target` 目录，完成后清理。缺少的字体会跳过，可用 `--fonts` 指定静态字体所在目录。
+需要本地上游检出、Pillow 和 NumPy。[脚本](../tools/compare-fonts.py)直接运行原生发布版，临时图片放在当前仓库的 `target` 目录，完成后清理。缺少的字体会跳过，可用 `--fonts` 指定各显式字重所在目录。自动选择仍使用桌面程序的系统字体搜索路径。
 
 ```sh
 cargo build --release --locked -p miuix-desktop
 python tools/compare-fonts.py ../miuix-upstream target/release/miuix-desktop.exe
 ```
 
-桌面模式下，满足条件的单字体行通过 rustybuzz 排版，按四分之一物理像素的水平位置生成字形遮罩。[字形图集](../src/typography/mask/atlas.rs)最多保存三张 512 × 512 的 RGBA 纹理，每个上下文合计 3 MiB，不含驱动开销。停用 120 个绘制轮次后回收。单页短行能复用顶点，最多缓存 128 项。缓存只保留排版对象的弱引用，连续两个绘制轮次未用的项会失效。字体回退和复杂排版仍可走 egui 的文字绘制路径。
-
-组件库使用者可以通过 [control_family](../src/typography.rs) 为按钮和偏好控件单独提供常规字重。没有该字体族时，控件沿用文字样式的字体。示例未设置 `MIUIX_FONT` 且自动加载 MiSans Medium 时，才会查找同目录下的 MiSans Regular。仓库不分发字体。
+在手机布局中，组件库使用者可以通过 [control_family](../src/typography.rs) 为按钮和偏好控件单独提供常规字重。没有该字体族时，控件沿用文字样式的字体。示例未设置 `MIUIX_FONT` 且自动加载 MiSans Medium 时，才会查找同目录下的 MiSans Regular。

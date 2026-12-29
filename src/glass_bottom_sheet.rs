@@ -90,11 +90,11 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
-    /// Opacity of a floating action's glass, stroke and shadow. Use with
-    /// `GlassIconButton::surface_alpha` inside a header slot to keep its icon
-    /// visible while the material fades. Outside a progressive header this is 1.
+    /// Header material opacity inherited by [`crate::GlassIconButton`].
+    /// The stacked header stays at zero. In progressive mode only the glass,
+    /// stroke and shadow fade during scroll. Outside header slots this is one.
     pub fn header_material_progress(ui: &Ui) -> f32 {
-        crate::sheets::material_progress(ui)
+        crate::sheets::header_material(ui).map_or(1., |material| material.alpha)
     }
 
     /// Replace all material settings including the corner radius.
@@ -144,7 +144,8 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
-    /// A second live capture of the panel and body, strongest at the top.
+    /// A second, untinted live capture of the panel and body, strongest at
+    /// the top. The sheet adds the theme's surface-container scrim.
     /// The title, actions and edge are painted after the capture. Without
     /// this texture, progressive mode uses an opaque-to-clear gradient.
     pub fn progressive_texture(mut self, id: TextureId) -> Self {
@@ -248,6 +249,12 @@ impl<'a> GlassBottomSheet<'a> {
 }
 
 impl SheetDecoration for Decoration {
+    fn header_backdrop(&self) -> Option<TextureId> {
+        // Buttons and tabs sample their own glass. The progressive texture
+        // is specific to the header band and already includes its blur ramp.
+        self.surface.texture
+    }
+
     fn panel(&self, ui: &mut Ui, mut surface: SheetPaint) {
         if !self.sample_scrim {
             surface.scrim = Color32::TRANSPARENT;

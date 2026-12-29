@@ -204,6 +204,63 @@ fn only_the_top_search_can_own_escape_even_when_the_other_search_stays_mounted()
 }
 
 #[test]
+fn the_search_editor_waits_for_the_popup_before_claiming_the_keyboard() {
+    let mut scene = Scene::new();
+    scene.open = false;
+    assert!(scene.frame(vec![]).is_none());
+    scene.open = true;
+    let menu = Id::new("editor-menu");
+    let covered = scene
+        .with_input(raw(vec![Event::Text("menu".into())]), |ctx| {
+            Popup::open_id(ctx, menu);
+        })
+        .unwrap();
+    assert!(!covered.field.has_focus() && covered.inner.is_empty());
+    assert!(!scene.ime);
+    Popup::close_id(&scene.ctx, menu);
+    assert!(scene.frame(vec![]).unwrap().field.has_focus());
+    assert_eq!(
+        scene
+            .frame(vec![Event::Text("query".into())])
+            .unwrap()
+            .inner,
+        "query"
+    );
+}
+
+#[test]
+fn a_consumed_mouse_back_press_cannot_also_close_search() {
+    let mut scene = Scene::new();
+    let button = Event::PointerButton {
+        pos: pos2(10., 10.),
+        button: PointerButton::Extra1,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    };
+    scene.with_input(raw(vec![button]), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            assert!(consume_system_back(ctx));
+        }
+    });
+    assert!(scene.open);
+}
+
+#[test]
+fn a_popup_owns_enter_even_when_cancel_was_focused() {
+    let mut scene = Scene::new();
+    let response = scene.frame(vec![Event::Text("keep".into())]).unwrap();
+    response.cancel.request_focus();
+    let menu = Id::new("on-top");
+    let covered = scene
+        .with_input(raw(vec![key(Key::Enter)]), |ctx| Popup::open_id(ctx, menu))
+        .unwrap();
+    assert!(!covered.cancel.enabled());
+    assert!(scene.open && scene.query == "keep");
+    Popup::close_id(&scene.ctx, menu);
+    assert!(scene.frame(vec![]).unwrap().cancel.enabled());
+}
+
+#[test]
 fn ordered_escape_events_and_system_back_respect_popups() {
     let mut s = Scene::new();
     s.frame(vec![escape_up(), key(Key::Escape)]);
@@ -591,6 +648,48 @@ fn closing_keeps_the_modal_shield_until_the_fade_finishes() {
     assert!(frame(0.63, false));
     assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
     assert!(!frame(1., false));
+}
+
+#[test]
+fn interrupted_search_restores_the_page_after_the_shield_is_gone_and_then_idles() {
+    let ctx = Context::default();
+    let mut query = String::new();
+    let mut draw = |time, mut open| {
+        let mut visible = false;
+        let mut page = (0., 0., 0.);
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..raw(vec![])
+            },
+            |ctx| {
+                visible = GlassSearchOverlay::new("interrupt")
+                    .show(ctx, &mut open, &mut query, |_, _| ())
+                    .is_some();
+                page = GlassSearchOverlay::new("interrupt").page_transition(ctx);
+            },
+        );
+        (visible, page)
+    };
+    draw(0., false);
+    draw(0.1, true);
+    // The spring has barely moved but the 150 ms page tween already has.
+    assert!(!draw(0.103, false).0);
+    for time in [0.12, 0.14, 0.16] {
+        let (visible, (opacity, scale, blur)) = draw(time, false);
+        assert!(!visible && opacity < 1. && scale < 1. && blur > 0.);
+        assert!(ctx.has_requested_repaint());
+    }
+    for time in [0.55, 0.56, 0.57] {
+        assert_eq!(draw(time, false), (false, (1., 1., 0.)));
+    }
+    assert!(!ctx.has_requested_repaint());
+
+    draw(1., true);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    assert_eq!(draw(1.05, true), (true, (0., 0.9, 1.)));
+    ctx.style_mut(|style| style.animation_time = 0.2);
+    assert_eq!(draw(1.06, true), (true, (0., 0.9, 1.)));
 }
 
 #[test]

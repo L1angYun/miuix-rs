@@ -28,6 +28,7 @@ fn align_home_glass(shape: &mut egui::Shape, screen: egui::Rect, transform: TSTr
                 crate::demo::BACKDROP
                     | crate::gpu::NAV_BLUR
                     | crate::gpu::NAV_GLASS
+                    | crate::gpu::SEARCH_GLASS
                     | crate::gpu::NAV_FLOATING
                     | crate::gpu::NAV_DOCKED
             ) =>

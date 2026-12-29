@@ -1,11 +1,14 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Adapted from GlassTabRow.kt, GlassMotion.kt and NavigationDragTarget.kt.
+// Adapted from GlassTabRow.kt, GlassMotion.kt, MiuixIndication.kt and
+// NavigationDragTarget.kt (Apache-2.0).
+
+mod surface;
 
 use super::{available_width, outline};
 use crate::{
-    EdgeStroke, GlassShadow, GlassShape, Palette,
+    EdgeStroke, GlassShadow, Palette,
     geometry::fill_squircle,
     glass::{nav_content, navigation_events},
     nav::mix_oklab,
@@ -14,10 +17,12 @@ use crate::{
 };
 use egui::{
     Align, Color32, CursorIcon, EventFilter, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
-    ScrollArea, Sense, Shape, Stroke, TextureId, TouchPhase, Ui, UiBuilder, Vec2, Widget,
-    WidgetInfo, WidgetType, cache::FramePublisher, emath::GuiRounding, pos2, response::Flags,
+    ScrollArea, Sense, Stroke, TextureId, TouchPhase, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
+    WidgetType, cache::FramePublisher, emath::GuiRounding, pos2, response::Flags,
     scroll_area::ScrollBarVisibility, vec2,
 };
+use std::sync::{Arc, Weak};
+use surface::{Edge, Face};
 
 const SIDE: f32 = 16.;
 const SHADOW_PADDING: f32 = GlassShadow::FLOAT.radius / 3.;
@@ -45,11 +50,12 @@ pub struct GlassTabRow<'a> {
     track_color: Option<Color32>,
     texture: Option<TextureId>,
     ramp: f32,
+    alpha: f32,
     width: Option<f32>,
     height: Option<f32>,
     gap: Option<f32>,
     min_tab_width: f32,
-    stroke: bool,
+    edge: Edge,
     shadow: bool,
 }
 
@@ -70,15 +76,17 @@ impl<'a> GlassTabRow<'a> {
             track_color: None,
             texture: None,
             ramp: 1.,
+            alpha: 1.,
             width: None,
             height: None,
             gap: None,
             min_tab_width: 76.,
-            stroke: true,
+            edge: Edge::Theme,
             shadow: true,
         }
     }
 
+    /// Prepared page texture. A surrounding glass header's backdrop takes precedence.
     pub fn backdrop_texture(mut self, id: TextureId) -> Self {
         self.texture = Some(id);
         self
@@ -95,6 +103,16 @@ impl<'a> GlassTabRow<'a> {
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
         if alpha.is_finite() {
             self.ramp = alpha.clamp(0., 1.);
+        }
+        self
+    }
+
+    /// Opacity multiplier for the bloom, rim and shadow. The host controls
+    /// color layers baked into a prepared backdrop. The material transition
+    /// and resting fills remain governed by [Self::surface_alpha].
+    pub fn alpha(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.alpha = alpha.clamp(0., 1.);
         }
         self
     }
@@ -174,8 +192,16 @@ impl<'a> GlassTabRow<'a> {
         self
     }
 
+    /// Toggle all edge lighting, including the resting rim on primary pills.
     pub fn stroke(mut self, enabled: bool) -> Self {
-        self.stroke = enabled;
+        self.edge = if enabled { Edge::Theme } else { Edge::Off };
+        self
+    }
+
+    /// Override the bloom stroke. As in GlassTabRow, a null stroke leaves
+    /// the resting rim on primary pills. Use [Self::stroke] to disable both.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.edge = Edge::Custom(stroke.into());
         self
     }
 
@@ -239,58 +265,6 @@ impl<'a> GlassTabRow<'a> {
             }
         }
     }
-
-    fn surface(&self, ui: &Ui, rect: Rect, fill: Color32, ramp: f32, rim: f32, dark: bool) {
-        let bounds = if self.shadow {
-            rect.expand(SHADOW_PADDING)
-        } else {
-            rect
-        };
-        if !ui.is_rect_visible(bounds) {
-            return;
-        }
-        let path = GlassShape::CAPSULE.contour(rect, false);
-        if path.len() < 3 {
-            return;
-        }
-        let painter = ui.painter();
-        let density = ui.pixels_per_point();
-        let shadow = if self.texture.is_some() { ramp } else { 1. };
-        if self.shadow && shadow > 0. {
-            painter.add(Shape::mesh(
-                GlassShadow::FLOAT.hollow_mesh(&path, density, shadow),
-            ));
-        }
-        // The host captures the backdrop at the texture marker. Composite
-        // the resting fill afterwards, compensating the texture opacity for
-        // that layer even when the caller supplies a translucent track.
-        let rest = fill.gamma_multiply(1. - ramp);
-        if let Some(texture) = self.texture
-            && ramp > 0.
-        {
-            let opacity = ramp / (1. - rest.a() as f32 / 255.).max(ramp);
-            if let Some(mesh) = crate::material::backdrop(painter, &path, texture, opacity) {
-                painter.add(Shape::mesh(mesh));
-            }
-        }
-        let edge = egui::lerp(rim..=1., ramp);
-        let light = (self.stroke && edge > 0.001).then(|| {
-            crate::glass_effect::lighting(
-                &path,
-                rect,
-                density,
-                edge,
-                Some(EdgeStroke::middle(dark)),
-                None,
-            )
-        });
-        if rest.a() > 0 {
-            painter.add(Shape::convex_polygon(path, rest, Stroke::NONE));
-        }
-        if let Some(mesh) = light {
-            painter.add(Shape::mesh(mesh));
-        }
-    }
 }
 
 struct Colors {
@@ -333,11 +307,11 @@ fn custom_track_is_only_the_segmented_rows_resting_fill() {
 // Compose forgets remembered values when a row leaves composition. In
 // particular, animated gaps and transient tab counts must not accumulate
 // gesture owners or colors in egui's persistent animation map.
-fn previous_frame<T: Copy + Send + Sync + 'static>(ui: &Ui, id: Id) -> Option<T> {
-    ui.memory_mut(|m| m.caches.cache::<FramePublisher<Id, T>>().get(&id).copied())
+fn previous_frame<T: Clone + Send + Sync + 'static>(ui: &Ui, id: Id) -> Option<T> {
+    ui.memory_mut(|m| m.caches.cache::<FramePublisher<Id, T>>().get(&id).cloned())
 }
 
-fn publish<T: Copy + Send + Sync + 'static>(ui: &Ui, id: Id, value: T) {
+fn publish<T: Send + Sync + 'static>(ui: &Ui, id: Id, value: T) {
     ui.memory_mut(|m| m.caches.cache::<FramePublisher<Id, T>>().set(id, value));
 }
 
@@ -469,7 +443,7 @@ fn keyboard(
     (focus != index).then_some(focus)
 }
 
-fn label(ui: &Ui, text: &str, style: TextStyle, width: f32) -> std::sync::Arc<egui::Galley> {
+fn label(ui: &Ui, text: &str, style: TextStyle, width: f32) -> Arc<egui::Galley> {
     let mut job = style.layout_job(ui, text, Color32::PLACEHOLDER, width);
     job.break_on_newline = false;
     // The desktop glyph atlas expects a left-origin run. Center its line
@@ -479,6 +453,94 @@ fn label(ui: &Ui, text: &str, style: TextStyle, width: f32) -> std::sync::Arc<eg
     }
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     ui.painter().layout_job(job)
+}
+
+struct Widths {
+    key: Id,
+    faces: [Vec<Weak<egui::epaint::text::FontData>>; 2],
+    values: Vec<f32>,
+}
+
+// GlassScrollableTabRow measures both the visible face and a hidden subtitle.
+// Keep scalar widths across scrolling, selections and changes to the viewport.
+// A font reload can replace either fallback chain without changing its name.
+fn intrinsic_widths(ui: &Ui, id: Id, labels: &[&str]) -> Arc<Widths> {
+    let styles = TextStyles::of(ui);
+    let styles = [styles.body2, styles.subtitle];
+    let fonts = styles.map(|s| s.font_id(ui));
+    let key = Id::new((
+        labels,
+        &fonts,
+        styles.map(|s| s.line_height_em.map(f32::to_bits)),
+        ui.pixels_per_point().to_bits(),
+        uses_platform_metrics(ui),
+    ));
+    let previous = previous_frame::<Arc<Widths>>(ui, id).filter(|w| w.key == key);
+    let cached = ui.fonts(|all| {
+        let lock = all.lock();
+        let defs = lock.fonts.definitions();
+        let chains = fonts.each_ref().map(|font| {
+            defs.families
+                .get(&font.family)
+                .into_iter()
+                .flatten()
+                .filter_map(|name| defs.font_data.get(name))
+        });
+        if let Some(previous) = previous
+            && previous.faces.iter().zip(&chains).all(|(old, current)| {
+                old.iter()
+                    .map(Weak::as_ptr)
+                    .eq(current.clone().map(Arc::as_ptr))
+            })
+        {
+            return Ok(previous);
+        }
+        Err(chains.map(|chain| chain.map(Arc::downgrade).collect()))
+    });
+    let widths = cached.unwrap_or_else(|faces| {
+        let values = labels
+            .iter()
+            .map(|text| {
+                let measure = |style: TextStyle| {
+                    style
+                        .single_line_width(ui, text)
+                        .unwrap_or_else(|| label(ui, text, style, f32::INFINITY).size().x)
+                };
+                measure(styles[0]).max(measure(styles[1]))
+            })
+            .collect();
+        Arc::new(Widths { key, faces, values })
+    });
+    publish(ui, id, widths.clone());
+    widths
+}
+
+#[test]
+fn scroll_measurements_expire_on_text_font_and_composition_changes() {
+    let ctx = egui::Context::default();
+    let read = |label: &str| {
+        let mut value = None;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                value = Some(intrinsic_widths(ui, Id::new("widths"), &[label, "B"]));
+            });
+        });
+        value.unwrap()
+    };
+    let first = read("A");
+    assert!(Arc::ptr_eq(&first, &read("A")));
+    let wider = read("iiiiiiiiiiii");
+    assert!(wider.values[0] > first.values[0]);
+    // Keep the family name identical while changing the underlying face.
+    let mut fonts = egui::FontDefinitions::default();
+    let mono = fonts.families[&egui::FontFamily::Monospace].clone();
+    fonts.families.insert(egui::FontFamily::Proportional, mono);
+    ctx.set_fonts(fonts);
+    let replaced = read("iiiiiiiiiiii");
+    assert!(!Arc::ptr_eq(&wider, &replaced));
+    assert_ne!(wider.values[0], replaced.values[0]);
+    let _ = ctx.run(Default::default(), |_| {});
+    assert!(!Arc::ptr_eq(&replaced, &read("iiiiiiiiiiii")));
 }
 
 // Slots are kept in increasing logical X. Apply placeRelative only at the
@@ -578,6 +640,9 @@ impl Widget for GlassTabRow<'_> {
             return response;
         }
         let gap = self.gap.unwrap_or(if segmented { 8. } else { 12. });
+        self.texture = crate::sheets::header_material(ui)
+            .and_then(|material| material.backdrop)
+            .or(self.texture);
         if self.mode == LayoutMode::Scroll {
             let mut child = ui.new_child(
                 UiBuilder::new()
@@ -589,22 +654,14 @@ impl Widget for GlassTabRow<'_> {
             let pad = if self.shadow { SHADOW_PADDING } else { 0. };
             child.visuals_mut().clip_rect_margin = pad;
             child.set_clip_rect(ui.clip_rect().intersect(rect.expand2(vec2(pad, 20.))));
-            // GlassScrollableTabRow measures an invisible subtitle even on
-            // inactive tabs so selecting a tab never pushes its neighbours.
-            let styles = TextStyles::of(ui);
+            let widths = intrinsic_widths(ui, scroll_id, self.labels);
             let gap = platform_dp(ui, gap);
             let padding = 2. * platform_dp(ui, SIDE);
             let min_width = platform_dp(ui, self.min_tab_width);
             let mut rows = Vec::with_capacity(n);
             let mut total = 0.;
-            for text in self.labels {
-                let measure = |style: TextStyle| {
-                    style
-                        .single_line_width(ui, text)
-                        .unwrap_or_else(|| label(ui, text, style, f32::INFINITY).size().x)
-                };
-                let width =
-                    min_width.max(measure(styles.body2).max(measure(styles.subtitle)) + padding);
+            for &intrinsic in &widths.values {
+                let width = min_width.max(intrinsic + padding);
                 if !rows.is_empty() {
                     total += gap;
                 }
@@ -1085,7 +1142,15 @@ impl GlassTabRow<'_> {
             0.
         };
         if segmented && visible {
-            self.surface(ui, rect, colors.rest, ramp, 0., p.dark);
+            let _ = Face {
+                rest: colors.rest,
+                fill: Color32::TRANSPARENT,
+                overlay: Color32::TRANSPARENT,
+                ramp,
+                rim: 0.,
+                dark: p.dark,
+            }
+            .paint(self, ui, id, rect);
             let aim = gesture
                 .drag
                 .map_or(edges(rows[selected], track.rect), |d| d.edges);
@@ -1153,20 +1218,18 @@ impl GlassTabRow<'_> {
                 && !gesture.cancelled
                 && (gesture.drag.is_some_and(|d| d.preview == i)
                     || (!draggable && hit.is_pointer_button_down_on()));
-            let pressed = animate(ui, motion_id.with("press"), held, now);
+            let mut edge = None;
             if !segmented {
                 let rest = if active {
                     Color32::TRANSPARENT
                 } else {
                     colors.rest
                 };
-                let rim = if self.neutral || !self.stroke {
+                let rim = if self.neutral || matches!(self.edge, Edge::Off) {
                     0.
                 } else {
                     animate(ui, motion_id.with("rim"), !active, now)
                 };
-                self.surface(ui, row, rest, ramp, rim, p.dark);
-                let radius = row.height() / 2.;
                 let fill = tint(
                     ui,
                     motion_id.with("fill"),
@@ -1177,22 +1240,27 @@ impl GlassTabRow<'_> {
                     },
                     now,
                 );
-                if fill.a() > 0 {
-                    fill_squircle(ui.painter(), row, radius, fill);
+                let overlay = Indication::overlay(
+                    ui,
+                    motion_id,
+                    &hit,
+                    [
+                        held || gesture.armed.is_some_and(|(owner, _)| owner == i),
+                        hit.hovered() && gesture.drag.is_none(),
+                        hit.has_focus(),
+                    ],
+                    p.dark,
+                    now,
+                );
+                edge = Face {
+                    rest,
+                    fill,
+                    overlay,
+                    ramp,
+                    rim,
+                    dark: p.dark,
                 }
-                let intensity = if hit.hovered() && hit.enabled() && gesture.drag.is_none() {
-                    pressed.max(0.4)
-                } else {
-                    pressed
-                };
-                if intensity > 0. {
-                    let overlay = if p.dark {
-                        Color32::from_white_alpha(41)
-                    } else {
-                        Color32::from_black_alpha(13)
-                    };
-                    fill_squircle(ui.painter(), row, radius, overlay.gamma_multiply(intensity));
-                }
+                .paint(self, ui, hit.id, row);
             }
             let mut ink = tint(
                 ui,
@@ -1205,24 +1273,18 @@ impl GlassTabRow<'_> {
                 now,
             );
             if segmented {
+                let pressed = animate(ui, motion_id.with("press"), held, now);
                 ink = ink.gamma_multiply(1. - pressed * 0.4);
             }
             if !enabled {
                 ink = Palette::from(p).disabled_text;
             }
-            if hit.enabled() && hit.has_focus() && !hit.hovered() {
+            if segmented && hit.enabled() && hit.has_focus() && !hit.hovered() {
                 outline(
                     ui.painter(),
                     row.shrink(1.),
                     row.height() / 2.,
-                    Stroke::new(
-                        1.5_f32,
-                        if active && !segmented {
-                            colors.selected_ink
-                        } else {
-                            p.primary
-                        },
-                    ),
+                    Stroke::new(1.5_f32, p.primary),
                 );
             }
             let inner = row.shrink2(text_padding);
@@ -1245,6 +1307,9 @@ impl GlassTabRow<'_> {
                     row.center() - vec2(0., h * 0.5)
                 } + style.galley_offset(ui, &text);
                 paint_galley(&ui.painter_at(inner), pos, text, ink);
+            }
+            if let Some(edge) = edge {
+                ui.painter().add(edge);
             }
             *response |= hit;
         }
@@ -1290,6 +1355,119 @@ impl Spring {
         }
         true
     }
+}
+
+// Only the independent pills use MiuixIndication. GlassTabRow overrides
+// pressAlpha, leaving the constructor's hover and focus defaults intact.
+#[derive(Clone, Copy, Default)]
+struct Indication {
+    active: [bool; 3],
+    release: Option<f64>,
+    motion: Spring,
+    spec: (f64, f64),
+    frame: Option<u64>,
+}
+
+impl Indication {
+    fn overlay(
+        ui: &Ui,
+        id: Id,
+        hit: &Response,
+        mut active: [bool; 3],
+        dark: bool,
+        now: Option<f64>,
+    ) -> Color32 {
+        if !hit.enabled() {
+            return Color32::TRANSPARENT;
+        }
+        let target = |[press, hover, focus]: [bool; 3]| {
+            f32::from(press) * if dark { 0.16 } else { 0.05 }
+                + f32::from(hover) * 0.08
+                + f32::from(focus) * 0.08
+        };
+        let color = if dark { Color32::WHITE } else { Color32::BLACK };
+        let Some(now) = now else {
+            return color.gamma_multiply(target(active));
+        };
+        let mut state = previous_frame::<Self>(ui, id).unwrap_or_default();
+        if active[0] {
+            state.release = None;
+        } else if hit.clicked() {
+            state.release = Some(now + 0.2);
+        }
+        if let Some(until) = state.release {
+            if now < until {
+                active[0] = true;
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            } else {
+                state.release = None;
+            }
+        }
+        if let Some(i) = (0..3).find(|&i| active[i] != state.active[i]) {
+            state.spec = match (i == 0, active[i]) {
+                (true, true) => (0.99, 0.15),
+                (true, false) => (0.99, 0.30),
+                (false, true) => (1., 0.6),
+                (false, false) => (0.96, 0.2),
+            };
+            state.active = active;
+        }
+        let alpha = target(active);
+        if alpha == 0. && state.motion.value == 0. && state.motion.velocity == 0. {
+            return Color32::TRANSPARENT;
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        if state.frame.replace(frame) != Some(frame) {
+            let dt = ui.input(|i| i.stable_dt);
+            if state.motion.advance(alpha, state.spec, dt) {
+                ui.ctx().request_repaint();
+            }
+        }
+        publish(ui, id, state);
+        color.gamma_multiply(state.motion.value.clamp(0., 1.) as f32)
+    }
+}
+
+#[test]
+fn pill_feedback_combines_focus_and_hover_and_holds_a_short_press() {
+    let ctx = egui::Context::default();
+    let draw = |active, dark, clicked, time| {
+        let mut result = Color32::TRANSPARENT;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut hit = ui.allocate_response(vec2(80., 40.), Sense::click());
+                if clicked {
+                    hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+                }
+                result = Indication::overlay(ui, hit.id, &hit, active, dark, time);
+            });
+        });
+        result
+    };
+    assert_eq!(
+        draw([false, true, false], true, false, None),
+        Color32::from_white_alpha(20)
+    );
+    assert_eq!(
+        draw([true; 3], false, false, None),
+        Color32::from_black_alpha(54)
+    );
+    assert_eq!(
+        draw([true; 3], true, false, None),
+        Color32::from_white_alpha(82)
+    );
+    let idle = [false; 3];
+    draw(idle, false, true, Some(0.));
+    for tick in 1..11 {
+        draw(idle, false, false, Some(tick as f64 / 60.));
+    }
+    assert_eq!(draw(idle, false, false, Some(0.19)).a(), 13);
+    for tick in 12..90 {
+        draw(idle, false, false, Some(tick as f64 / 60.));
+    }
+    assert_eq!(draw(idle, false, false, Some(1.5)), Color32::TRANSPARENT);
+    assert!(!ctx.has_requested_repaint());
 }
 
 #[test]

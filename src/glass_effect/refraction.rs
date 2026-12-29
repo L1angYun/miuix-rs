@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassShader.kt, GlassUniforms.kt and MaterialAgsl.kt (Apache-2.0).
 
-//! The GLASS_SHADER pass on a full-resolution, already blurred and color-blended
-//! screen capture. egui clips the resulting texture and draws the separate
-//! directional rim and stroke. This pass only adds light from the reflected ray.
+//! The GLASS_SHADER pass on the blurred and color-blended layer. egui clips
+//! the reconstructed texture and draws the separate directional rim and stroke.
 
 mod color;
 mod contour;
@@ -12,7 +11,7 @@ mod sampling;
 #[cfg(test)]
 mod tests;
 
-use super::GlassMaterialRequest;
+use super::{GlassMaterialRequest, dither};
 use crate::glass_style::{GlassDefaults, GlassStyle};
 use color::{Rgb, Sample};
 use contour::{Silhouette, edge_curve, edge_slope};
@@ -26,6 +25,7 @@ struct Shader {
     wide_radius: Vec2,
     collapse: f32,
     overspill: f32,
+    noise: f32,
 }
 
 impl Shader {
@@ -43,8 +43,8 @@ impl Shader {
             request.right_to_left,
             density,
         );
-        // The CPU blur has already reconstructed screen pixels. All distances
-        // and the one-pixel integration footprint use this same grid.
+        // Density is already in layer texels per point, so both distances
+        // and the one-texel integration footprint use the same grid.
         let reach = style.blur.big * scale;
         let half = vec2(image.width() as f32, image.height() as f32) * 0.5;
         let collapse = (reach / (shape.size.max_elem() * 0.5).max(1.0)).clamp(0.0, 1.0);
@@ -67,6 +67,11 @@ impl Shader {
             wide_radius: Vec2::splat(reach).min(half),
             collapse,
             overspill: GlassDefaults::OVERSPILL * density,
+            noise: if request.noise_coefficient.is_finite() {
+                request.noise_coefficient.max(0.0)
+            } else {
+                0.0
+            },
         }
     }
 
@@ -110,40 +115,43 @@ impl Shader {
         self.grade(material, tint, local.y)
     }
 
-    fn pixel(&self, image: &ColorImage, local: Vec2, constant_tint: Option<Sample>) -> Color32 {
+    fn pixel(&self, image: &ColorImage, coord: Vec2, constant_tint: Option<Sample>) -> Color32 {
+        let local = coord - self.origin;
         let distance = self.shape.distance(local);
         if distance >= self.overspill {
             return Color32::TRANSPARENT;
         }
         let tint = constant_tint.unwrap_or_else(|| self.glass_tint(image, local));
-        // A flat interior needs neither an SDF normal nor extra ray samples.
-        let gradient = if -distance < self.style.edge.width {
-            self.shape.gradient(local)
+        let mut material = if -distance >= self.style.edge.width {
+            // The flat interior needs no normal, depth profile or rays.
+            self.grade(self.backdrop(image, local), tint, local.y)
         } else {
-            Vec2::ZERO
+            let gradient = self.shape.gradient(local);
+            let center = self.material(image, local, distance, gradient, tint);
+            if gradient == Vec2::ZERO {
+                center
+            } else {
+                // Integrate in the normal direction with one shared tint.
+                let sample = |step: f32| {
+                    self.material(
+                        image,
+                        local + gradient * step,
+                        distance + step,
+                        gradient,
+                        tint,
+                    )
+                };
+                center.mix(sample(-0.375).mix(sample(0.375), 0.5), 0.5)
+            }
         };
-        let sample = |step: f32| {
-            self.material(
-                image,
-                local + gradient * step,
-                distance + step,
-                gradient,
-                tint,
-            )
-        };
-        let center = sample(0.0);
-        let material = if gradient == Vec2::ZERO {
-            center
-        } else {
-            // Integrate in the normal direction, preserving one shared tint
-            // across the subpixel samples. Premultiply only after integration.
-            center.mix(sample(-0.375).mix(sample(0.375), 0.5), 0.5)
-        };
+        if self.noise > 0.0 && material.alpha * self.style.inner.alpha > 0.001 {
+            material.rgb = dither(material.rgb, coord.x, coord.y, self.noise);
+        }
         material.output(self.style.inner.alpha)
     }
 }
 
-/// Return the physical pixel rectangle needing a final screen-space dither.
+/// Shade the visible patch and return its bounds in layer texels.
 pub(super) fn shade(
     image: &mut ColorImage,
     request: &GlassMaterialRequest,
@@ -178,7 +186,7 @@ pub(super) fn shade(
         pos2(x.end as f32, y.end as f32),
     );
     let width = image.width();
-    let local = |x: usize, y: usize| vec2(x as f32 + 0.5, y as f32 + 0.5) - shader.origin;
+    let coord = |x: usize, y: usize| vec2(x as f32 + 0.5, y as f32 + 0.5);
     let alpha = shader.style.inner.alpha;
     let unshaded = 1.0 - shader.style.background.un_shade <= 1e-6;
     if unshaded || alpha <= 0.0 || !alpha.is_finite() {
@@ -189,7 +197,8 @@ pub(super) fn shade(
                 slice.fill(Color32::TRANSPARENT);
             } else {
                 for (col, pixel) in x.clone().zip(slice) {
-                    *pixel = if shader.shape.distance(local(col, row)) >= shader.overspill {
+                    let local = coord(col, row) - shader.origin;
+                    *pixel = if shader.shape.distance(local) >= shader.overspill {
                         Color32::TRANSPARENT
                     } else {
                         flat
@@ -206,7 +215,7 @@ pub(super) fn shade(
     let mut patch = Vec::with_capacity(x.len() * y.len());
     for row in y.clone() {
         for col in x.clone() {
-            patch.push(shader.pixel(image, local(col, row), constant_tint));
+            patch.push(shader.pixel(image, coord(col, row), constant_tint));
         }
     }
     for (row, pixels) in y.zip(patch.chunks_exact(x.len())) {

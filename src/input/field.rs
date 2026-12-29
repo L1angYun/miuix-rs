@@ -2,13 +2,53 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Apache-2.0 basic/TextField.kt.
 
-use crate::{Colors, GlassTextField, Symbol};
+use crate::{Colors, GlassTextField, Symbol, typography::TextStyle};
 use egui::{
     Color32, FontId, Id, Response, Ui, Widget, text::CCursorRange, text_edit::TextEditState,
 };
 
+mod output;
+pub(crate) use output::Offsets;
+pub use output::TextFieldOutput;
+
 #[cfg(test)]
 mod tests;
+
+/// The displayed text and its placement after the editor handled this pass.
+/// Positions use the widget's egui layer, including scrolling and floating
+/// label offsets. The galley is shared with the painter, with no edit history.
+#[derive(Clone)]
+pub struct TextFieldLayout {
+    /// Laid-out text, including any output transform or password mask.
+    pub galley: std::sync::Arc<egui::Galley>,
+    /// Origin for the galley's row and glyph positions.
+    pub galley_pos: egui::Pos2,
+    /// The text viewport intersected with the parent clip rectangle.
+    pub text_clip_rect: egui::Rect,
+    /// Focused selection in displayed Unicode scalar indices.
+    pub cursor_range: Option<CCursorRange>,
+    /// Primary caret bounds before clipping.
+    pub cursor_rect: Option<egui::Rect>,
+    /// The visible selection is a provisional IME composition.
+    pub composing: bool,
+    pub(crate) offsets: Option<Offsets>,
+}
+
+impl TextFieldLayout {
+    /// Map an original Unicode scalar boundary to its displayed position,
+    /// after any inserted separator. During composition the original input
+    /// includes the temporary preedit in place of the selected range.
+    pub fn original_to_display(&self, index: usize) -> usize {
+        self.offsets.as_ref().map_or(index, |m| m.display(index))
+    }
+
+    /// Map a displayed Unicode scalar boundary back to the source. Both
+    /// edges of a separator map to its insertion point. Hidden characters
+    /// sharing a boundary resolve to the end of the hidden range.
+    pub fn display_to_original(&self, index: usize) -> usize {
+        self.offsets.as_ref().map_or(index, |m| m.original(index))
+    }
+}
 
 /// Background, label and focus border used by a regular text field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +95,11 @@ pub struct TextField<'a> {
 }
 
 impl<'a> TextField<'a> {
+    /// Default corner radius in points.
+    pub const CORNER_RADIUS: f32 = 16.;
+    /// Default horizontal and vertical margins in points.
+    pub const INSIDE_MARGIN: [i8; 2] = [16, 16];
+
     pub fn new(text: &'a mut String) -> Self {
         Self {
             editor: GlassTextField::new(text),
@@ -139,6 +184,20 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Set the input font, weight and optional line height. This replaces
+    /// any previous [Self::font] override without changing the label style.
+    pub fn text_style(mut self, style: TextStyle) -> Self {
+        self.editor = self.editor.text_style(style);
+        self
+    }
+
+    /// Inspect this pass's final text layout, including provisional IME text.
+    /// The callback runs once per layout pass, including layout retries.
+    pub fn on_text_layout(mut self, callback: impl FnOnce(TextFieldLayout) + 'a) -> Self {
+        self.editor = self.editor.on_text_layout(callback);
+        self
+    }
+
     /// Mask the text using the native single-line editor and its clipboard protections.
     pub fn password(mut self, enabled: bool) -> Self {
         self.editor = self.editor.password(enabled);
@@ -218,6 +277,25 @@ impl<'a> TextField<'a> {
     /// original text, selection offsets or clipboard contents.
     pub fn output_transformation(mut self, transform: impl Fn(char) -> char + 'a) -> Self {
         self.editor = self.editor.output_transformation(transform);
+        self
+    }
+
+    /// Format nonempty text and IME preedit without changing the borrowed
+    /// value, native selection, validation, history or clipboard. This
+    /// replaces [Self::output_transformation]. Password mode bypasses both.
+    /// Use [Self::password] for secrets, since copying yields original text.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui, digits: &mut String) {
+    /// ui.add(miuix::TextField::new(digits).output_formatter(|source, out| {
+    ///     for i in (4..source.chars().count()).step_by(4) {
+    ///         out.insert(i, " ");
+    ///     }
+    /// }));
+    /// # }
+    /// ```
+    pub fn output_formatter(mut self, format: impl Fn(&str, &mut TextFieldOutput) + 'a) -> Self {
+        self.editor = self.editor.output_formatter(format);
         self
     }
 

@@ -3,6 +3,7 @@
 // Rust adaptation of the Apache-2.0 NestedNavTestPage.kt.
 
 use super::*;
+use std::fmt::Write;
 
 const BACK_HINT: &str = concat!(
     "System back pops the inner stack below first. At inner ",
@@ -10,7 +11,33 @@ const BACK_HINT: &str = concat!(
     "page covers this one, back never touches the inner stack."
 );
 
+pub(super) struct NestedDisplay {
+    display: NavDisplay<usize>,
+    // A slide paints adjacent depths. Keep just those two labels instead
+    // of allocating a vector of strings per layer on every animation frame.
+    titles: [(usize, String); 2],
+}
+
+impl NestedDisplay {
+    pub(super) fn new(id: Id) -> Self {
+        // InnerRoute.Level does not opt into swipeDismiss. The outer
+        // AppNavHost still owns horizontal gestures over the whole card.
+        let mut display = NavDisplay::new(id.with("inner"));
+        display.swipe_enabled = false;
+        Self {
+            display,
+            titles: Default::default(),
+        }
+    }
+}
+
 impl Destination {
+    pub(super) fn update_inner(&mut self, ctx: &Context, bounds: egui::Rect, input: bool) {
+        if let Some(nested) = &mut self.nested {
+            nested.display.update(ctx, &mut self.inner, bounds, input);
+        }
+    }
+
     pub(super) fn show_nested(
         &mut self,
         ui: &mut Ui,
@@ -23,20 +50,25 @@ impl Destination {
         navigation::section(ui, "Inner stack", |ui| {
             let (viewport, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 420.), Sense::hover());
-            // The outer transition shield blocks pointer gestures, not
-            // keyboard Back for a logically active nested dispatcher.
-            self.inner_display.update(
-                ui.ctx(),
-                &mut self.inner,
-                viewport.intersect(ui.clip_rect()),
-                self.inner_owns_system_back,
-            );
-            for layer in self.inner_display.layers() {
+            if !ui.is_rect_visible(viewport) {
+                return;
+            }
+            let nested = self.nested.as_mut().expect("nested route has a display");
+            for layer in nested.display.layers() {
+                let depth = *layer.key;
+                let title = &mut nested.titles[depth % 2];
+                if title.0 != depth {
+                    let mut label = String::from("Level 1");
+                    for n in 2..=depth {
+                        write!(label, " / {n}").unwrap();
+                    }
+                    *title = (depth, label);
+                }
                 layer.show(ui, viewport, colors.surface_container, |ui| {
-                    level(ui, *layer.key, &mut self.inner, nav);
+                    level(ui, depth, &title.1, &mut self.inner, nav);
                 });
             }
-            self.inner_display.shield(ui, viewport);
+            nested.display.shield(ui, viewport);
         });
     }
 }
@@ -53,14 +85,11 @@ pub(super) fn push_inner(stack: &mut NavController<usize>, depth: usize) -> bool
 fn level(
     ui: &mut Ui,
     depth: usize,
+    title: &str,
     inner: &mut NavController<usize>,
     outer: &mut NavController<&'static str>,
 ) {
-    let title = (1..=depth)
-        .map(|n| n.to_string())
-        .collect::<Vec<_>>()
-        .join(" / ");
-    ui.add(SmallTitle::new(&format!("Level {title}")));
+    ui.add(SmallTitle::new(title));
     if navigation::row(
         ui,
         "Push inner level",

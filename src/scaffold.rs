@@ -35,7 +35,7 @@ use std::hash::Hash;
 use egui::{
     Align, Align2, Color32, FontId, Id, Layout, Margin, PointerButton, Rect, Response, ScrollArea,
     Sense, Shape, Stroke, Ui, UiBuilder, Vec2,
-    scroll_area::{ScrollAreaOutput, ScrollBarVisibility, ScrollSource},
+    scroll_area::{ScrollAreaOutput, ScrollBarVisibility},
     vec2,
 };
 
@@ -122,7 +122,7 @@ type Content<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 pub struct Scaffold<'a> {
     insets: Margin,
     background: Option<Color32>,
-    rtl: bool,
+    rtl: Option<bool>,
     top: Option<(f32, Content<'a>)>,
     bottom: Option<(f32, Content<'a>)>,
     toolbar: Option<(ToolbarPosition, Vec2, Content<'a>)>,
@@ -169,12 +169,7 @@ fn viewport(ui: &mut Ui) -> (Rect, Response) {
 }
 
 fn slot<R>(ui: &mut Ui, id: Id, rect: Rect, draw: impl FnOnce(&mut Ui) -> R) -> R {
-    let mut child = ui.new_child(
-        UiBuilder::new()
-            .id_salt(id)
-            .max_rect(rect)
-            .layout(Layout::top_down(Align::Min)),
-    );
+    let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
     child.shrink_clip_rect(rect);
     draw(&mut child)
 }
@@ -194,8 +189,9 @@ impl<'a> Scaffold<'a> {
         self.background = Some(color);
         self
     }
+    /// Override the inherited direction for slot placement and child layouts.
     pub fn right_to_left(mut self, rtl: bool) -> Self {
-        self.rtl = rtl;
+        self.rtl = Some(rtl);
         self
     }
     pub fn top_bar(mut self, height: f32, draw: impl FnOnce(&mut Ui) + 'a) -> Self {
@@ -248,6 +244,9 @@ impl<'a> Scaffold<'a> {
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> ScaffoldOutput<R> {
         let (page, response) = viewport(ui);
         let id = response.id;
+        let rtl = self
+            .rtl
+            .unwrap_or_else(|| ui.layout().prefer_right_to_left());
         ui.painter().rect_filled(
             page,
             0.,
@@ -285,17 +284,18 @@ impl<'a> Scaffold<'a> {
         let floating_toolbar = self
             .toolbar
             .as_ref()
-            .map(|(position, size, _)| position.place(floating, *size, self.rtl));
-        let floating_action_button = self.fab.as_ref().map(|(position, diameter, _)| {
-            position.place(floating, body.bottom(), *diameter, self.rtl)
-        });
+            .map(|(position, size, _)| position.place(floating, *size, rtl));
+        let floating_action_button = self
+            .fab
+            .as_ref()
+            .map(|(position, diameter, _)| position.place(floating, body.bottom(), *diameter, rtl));
         let snackbar = self.snackbar.as_ref().map(|(size, _)| {
             let mut bounds = body;
             if let Some(fab) = floating_action_button {
                 bounds.max.y = bounds.bottom().min(fab.top());
             }
             if let (Some(toolbar), Some((position, _, _))) = (floating_toolbar, &self.toolbar)
-                && position.alignment(self.rtl).y() == Align::Max
+                && position.alignment(rtl).y() == Align::Max
             {
                 bounds.max.y = bounds.bottom().min(toolbar.top() - 4.).max(bounds.top());
             }
@@ -307,6 +307,7 @@ impl<'a> Scaffold<'a> {
             UiBuilder::new()
                 .id_salt(id.with("slots"))
                 .max_rect(page)
+                .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
                 .ui_stack_info(
                     egui::UiStackInfo::default()
                         .with_tag_value("miuix.scaffold.bounds", page.intersect(ui.clip_rect())),
@@ -347,8 +348,10 @@ impl<'a> Scaffold<'a> {
 
 #[cfg(test)]
 mod floating_tests;
+mod overscroll;
 mod pull;
 mod scrollbar;
+pub use overscroll::{OverscrollArea, OverscrollAreaOutput};
 pub use scrollbar::*;
 
 fn scroll_area(id: Id, horizontal: bool) -> ScrollArea {
@@ -385,7 +388,7 @@ pub struct PullToRefreshState {
     haptic: crate::haptic::ScrollEndHaptic,
     animation_sample: Option<(u64, f64)>,
     offset: f32,
-    content_height: f32,
+    content_extent: f32,
     velocity: f32,
     spring_velocity: f32,
     spring_time: Option<f64>,
@@ -518,20 +521,7 @@ impl<'a> PullToRefresh<'a> {
             .salt
             .map_or(response.id, |key| ui.make_persistent_id(key))
             .with("refresh");
-        let mut state = ui
-            .data(|d| d.get_temp::<PullToRefreshState>(id))
-            .unwrap_or_default();
-        // Without an explicit host timestamp egui advances its clock on
-        // every pass. Both header animations use one sample per frame.
-        let frame = ui.ctx().cumulative_frame_nr();
-        let time = match state.animation_sample {
-            Some((sample, time)) if sample == frame => time,
-            _ => {
-                let time = ui.input(|i| i.time);
-                state.animation_sample = Some((frame, time));
-                time
-            }
-        };
+        let (mut state, time) = PullToRefreshState::load(ui, id);
         let height = ui.ctx().screen_rect().height().max(1.);
         let full = height / 3.;
         let rest = height / 24.;
@@ -570,18 +560,14 @@ impl<'a> PullToRefresh<'a> {
         );
         // Register before the children. A slider, text field or thumb under the
         // pointer keeps its own drag, even when the list cannot scroll.
-        let drag = ui.interact(
-            rect,
-            id.with("drag"),
-            if busy { Sense::hover() } else { Sense::drag() },
-        );
+        let input = overscroll::ScrollInput::new::<false>(ui, id, rect, busy);
         let scroll_to = if busy {
             if ui.is_enabled() && ui.rect_contains_pointer(rect) {
                 ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
             }
             None
         } else {
-            state.update_scroll(ui, &drag, height, trigger)
+            state.update_scroll::<false>(ui, &input, height, Some(trigger))
         };
         if state.phase == RefreshState::RefreshComplete {
             let progress = if animation {
@@ -627,47 +613,23 @@ impl<'a> PullToRefresh<'a> {
             0.
         };
         let stretch = (state.drag_offset - rest).max(0.);
-        let header = extent(56. * visible + stretch, rect.height());
+        // RefreshHeightModifier rounds both heights during measurement.
+        let density = ui.pixels_per_point();
+        let header = extent(
+            ((56. * visible + stretch) * density).round() / density,
+            rect.height(),
+        );
         if header > 0. && self.top_padding < rect.height() {
             let bounds = Rect::from_min_size(
-                rect.min + vec2(0., self.top_padding),
+                rect.min + vec2(0., (self.top_padding * density).round() / density),
                 vec2(rect.width(), header),
             );
             self.indicator(ui, bounds.intersect(rect), &state, visible, rest, time);
         }
-        let locked = state.phase != RefreshState::Idle;
         let view = Rect::from_min_max(rect.min + vec2(0., header), rect.max);
-        // Overscroll.kt translates only the child. The viewport, scroll range
-        // and thumb stay in place, including while rows are being appended.
-        let density = ui.pixels_per_point();
-        let shift = vec2(
-            0.,
-            (state.edge.offset * density).round_ties_even() / density,
-        );
-        let mut scroll = slot(ui, id.with("list"), view.translate(shift), |ui| {
-            ui.shrink_clip_rect(view);
-            let source = if locked {
-                ScrollSource::NONE
-            } else {
-                ScrollSource::MOUSE_WHEEL
-            };
-            let mut area = scroll_area(id, false).scroll_source(source);
-            if let Some(offset) = scroll_to {
-                area = area.vertical_scroll_offset(offset);
-            }
-            area.show(ui, |ui| content(ui, state))
-        });
-        scroll.inner_rect = scroll.inner_rect.translate(-shift);
-        if let Some(bar) = self.bar {
-            bar.interactive(bar.interactive && !locked)
-                .attach(ui, &mut scroll);
-        }
-        if scroll_to.is_some_and(|y| (scroll.state.offset.y - y).abs() > 0.5) {
-            state.velocity = 0.;
-        }
-        state.offset = scroll.state.offset.y;
-        state.content_height = scroll.content_size.y;
-        ui.data_mut(|d| d.insert_temp(id, state));
+        let scroll = state
+            .show_scroll(ui, &input, view, scroll_to, self.bar, content)
+            .scroll;
         PullToRefreshOutput {
             scroll,
             state,
@@ -690,8 +652,10 @@ impl<'a> PullToRefresh<'a> {
         let painter = ui.painter().with_clip_rect(bounds);
         let center = bounds.center_top() + vec2(0., 20. / 1.8);
         let width = 20. / 11.;
-        let radius = (10. * visible).max(20. / 3.5);
         let stretch = (state.drag_offset - rest).max(0.);
+        let density = ui.pixels_per_point();
+        let height = ((20. * visible + stretch) * density).round() / density;
+        let radius = (height.min(20.) / 2.).max(20. / 3.5);
         let remaining = (state.drag_offset / rest).min(1.);
         let alpha = match state.phase {
             RefreshState::Idle => return,
@@ -718,7 +682,8 @@ impl<'a> PullToRefresh<'a> {
             painter.circle_stroke(center, radius, stroke);
         }
         if state.phase == RefreshState::Refreshing {
-            let angle = if ui.style().animation_time > 0. {
+            let orbit = Rect::from_center_size(center, Vec2::splat(2. * (radius - width)));
+            let angle = if ui.style().animation_time > 0. && ui.is_rect_visible(orbit) {
                 ui.ctx().request_repaint();
                 (time / 0.8).fract() as f32 * std::f32::consts::TAU
             } else {
@@ -741,7 +706,7 @@ impl<'a> PullToRefresh<'a> {
         };
         if alpha > 0. {
             painter.text(
-                bounds.center_top() + vec2(0., 20. * visible + stretch + 6.),
+                bounds.center_top() + vec2(0., height + 6.),
                 Align2::CENTER_TOP,
                 label,
                 FontId::proportional(14.),
@@ -1212,6 +1177,22 @@ mod tests {
             draw(vec![], true);
         }
         assert_eq!(draw(vec![], true).state.phase, RefreshState::Refreshing);
+        assert!(!ctx.has_requested_repaint());
+    }
+
+    #[test]
+    fn a_visible_refresh_label_alone_does_not_drive_the_spinner() {
+        let ctx = Context::default();
+        for _ in 0..80 {
+            let out = frame(&ctx, vec![], |ui| {
+                ui.shrink_clip_rect(Rect::from_min_max(pos2(0., 24.), pos2(400., 600.)));
+                let mut refreshing = true;
+                PullToRefresh::new(&mut refreshing)
+                    .scroll_bar(None)
+                    .show(ui, |_| ())
+            });
+            assert_eq!(out.state.phase, RefreshState::Refreshing);
+        }
         assert!(!ctx.has_requested_repaint());
     }
 

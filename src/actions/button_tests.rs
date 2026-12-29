@@ -5,6 +5,202 @@ use super::*;
 use egui::{CentralPanel, Context, Event, Frame, Modifiers, PointerButton, RawInput, Shape};
 
 #[test]
+fn custom_content_is_centered_and_inherits_the_local_tint_and_enabled_state() {
+    for floating in [false, true] {
+        let ctx = Context::default();
+        Palette::LIGHT.apply(&ctx);
+        for enabled in [true, false] {
+            let mut painted = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let outer = ui.visuals().override_text_color;
+                    let ink = if enabled {
+                        Color32::GREEN
+                    } else {
+                        Palette::LIGHT.disabled_text
+                    };
+                    let body = |ui: &mut Ui| {
+                        assert_eq!(ui.is_enabled(), enabled);
+                        assert_eq!(ui.visuals().text_color(), ink);
+                        ui.add(crate::Icon::from_painter(None, |_, rect, tint| {
+                            painted = Some((rect, tint));
+                        }));
+                    };
+                    let response = if floating {
+                        ui.add_enabled(
+                            enabled,
+                            FloatingActionButton::custom("Save", body)
+                                .content_color(Color32::GREEN),
+                        )
+                    } else {
+                        ui.add_enabled(
+                            enabled,
+                            IconButton::custom("Save", body).content_color(Color32::GREEN),
+                        )
+                    };
+                    let rect = response.rect;
+                    assert_eq!(rect.size(), Vec2::splat(if floating { 60. } else { 40. }));
+                    assert_eq!(response.enabled(), enabled);
+                    assert_eq!(
+                        painted,
+                        Some((
+                            Rect::from_center_size(rect.center(), Vec2::splat(24.)),
+                            Some(ink)
+                        ))
+                    );
+                    assert_eq!(ui.visuals().override_text_color, outer);
+                });
+            });
+        }
+    }
+}
+
+#[test]
+fn custom_fab_clips_oversized_art_to_its_face_without_clipping_the_shadow() {
+    let mut face = Rect::NOTHING;
+    let out = Context::default().run(Default::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            let button = FloatingActionButton::custom("Open", |ui| {
+                ui.painter()
+                    .rect_filled(ui.max_rect().expand(10.), 0., Color32::RED);
+            })
+            .min_width(84.)
+            .min_height(48.)
+            .corner_radius(12.)
+            .shadow_elevation(8.);
+            face = ui.add(button).rect;
+        });
+    });
+    assert_eq!(face.size(), vec2(84., 48.));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+        if r.blur_width == 20. && r.rect == face)));
+    let outline = crate::geometry::squircle_points(face, 12.);
+    let mut painted = false;
+    for entry in out.shapes {
+        let Shape::Vec(parts) = entry.shape else {
+            continue;
+        };
+        for part in parts {
+            let Shape::Mesh(mesh) = part else { continue };
+            assert!(mesh.is_valid());
+            for vertex in &mesh.vertices {
+                painted |= vertex.color == Color32::RED;
+                for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+                    assert!((vertex.pos - a).dot((b - a).rot90()) < 0.001);
+                }
+            }
+        }
+    }
+    assert!(painted);
+}
+
+#[test]
+fn hidden_and_tiny_slots_skip_content_and_preserve_sibling_ids() {
+    let ctx = Context::default();
+    let mut sibling = None;
+    for (visible, side) in [(true, 40.), (false, 40.), (true, 3.), (true, 40.)] {
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let clip = ui.clip_rect();
+                if !visible {
+                    ui.set_clip_rect(Rect::from_min_size(pos2(100., 100.), Vec2::splat(20.)));
+                }
+                let mut called = false;
+                let first = ui.add(
+                    IconButton::custom("Loading", |ui| {
+                        called = true;
+                        ui.add(crate::InfiniteProgressIndicator::new());
+                    })
+                    .size(side),
+                );
+                assert_eq!(called, visible && side >= 4.);
+                assert_eq!(first.sense.senses_click(), side >= 4.);
+                ui.set_clip_rect(clip);
+                let next = ui.add(IconButton::new("+", "Add"));
+                if let Some(id) = sibling.replace(next.id) {
+                    assert_eq!(id, next.id);
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn custom_buttons_own_activation_and_report_their_accessible_name() {
+    let pos = pos2(20., 20.);
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for floating in [false, true] {
+        let ctx = Context::default();
+        let draw = |events, enabled| {
+            let mut clicked = false;
+            let out = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let body = |ui: &mut Ui| {
+                            ui.add(crate::Icon::new(Symbol::Edit));
+                        };
+                        let hit = if floating {
+                            ui.add_enabled(enabled, FloatingActionButton::custom("Edit note", body))
+                        } else {
+                            ui.add_enabled(enabled, IconButton::custom("Edit note", body))
+                        };
+                        clicked |= hit.clicked();
+                        if enabled {
+                            hit.request_focus();
+                        }
+                    });
+                },
+            );
+            let mut count = 0;
+            for event in out.platform_output.events {
+                if let egui::output::OutputEvent::Clicked(info) = event {
+                    assert_eq!(info.typ, WidgetType::Button);
+                    assert_eq!(info.label.as_deref(), Some("Edit note"));
+                    assert!(info.enabled);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, usize::from(clicked));
+            clicked
+        };
+        draw(vec![], true);
+        assert!(!draw(vec![Event::PointerMoved(pos), pointer(true)], true));
+        assert!(!draw(
+            vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel,
+                pos,
+                force: None,
+            }],
+            true
+        ));
+        assert!(!draw(vec![pointer(false)], true));
+        assert!(draw(vec![pointer(true), pointer(false)], true));
+        assert!(draw(
+            vec![Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            true
+        ));
+        assert!(!draw(vec![pointer(true), pointer(false)], false));
+    }
+}
+
+#[test]
 fn native_horizontal_row_grows_for_the_icon_but_tiny_faces_are_inert() {
     let _ = Context::default().run(Default::default(), |ctx| {
         CentralPanel::default().show(ctx, |ui| {
@@ -189,4 +385,61 @@ fn hover_spring_settles_and_a_canceled_drag_has_no_release_hold() {
     frame(vec![Event::PointerMoved(outside)]);
     let released = frame(vec![event(outside, false)]);
     assert!(!released.active[0] && released.release.is_none());
+}
+
+#[test]
+fn cancelled_icon_and_floating_presses_neither_click_nor_start_a_release_hold() {
+    let pos = pos2(20., 20.);
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let cancel = || Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos,
+        force: None,
+    };
+    for floating in [false, true] {
+        let ctx = Context::default();
+        let frame = |events, enabled| {
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let r = if floating {
+                            ui.add_enabled(enabled, FloatingActionButton::new("+", "Add"))
+                        } else {
+                            ui.add_enabled(enabled, IconButton::symbol(Symbol::Edit, "Edit"))
+                        };
+                        let state =
+                            ui.data(|d| d.get_temp::<Indication>(r.id.with("icon.indication")));
+                        result = Some((
+                            r.clicked(),
+                            state.is_some_and(|s| s.active[0] || s.release.is_some()),
+                        ));
+                    });
+                },
+            );
+            result.unwrap()
+        };
+        let down = || frame(vec![Event::PointerMoved(pos), press(true)], true);
+        frame(vec![], true);
+        assert_eq!(down(), (false, true));
+        assert_eq!(frame(vec![cancel()], true), (false, false));
+        assert_eq!(frame(vec![press(false)], true), (false, false));
+        assert_eq!(down(), (false, true));
+        assert_eq!(frame(vec![cancel(), press(false)], true), (false, false));
+        assert_eq!(down(), (false, true));
+        assert_eq!(frame(vec![], false), (false, false));
+        assert_eq!(frame(vec![press(false)], true), (false, false));
+        assert_eq!(frame(vec![press(true), press(false)], true), (true, true));
+    }
 }

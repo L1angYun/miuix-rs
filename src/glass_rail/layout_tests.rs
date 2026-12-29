@@ -147,7 +147,7 @@ fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
                         vec2(label, 18.),
                         (Vec2::ZERO, 0.),
                         rtl,
-                        (scale, true),
+                        (scale, true, true),
                     );
                     let start = if rtl {
                         row.right() - at.x - label
@@ -167,6 +167,36 @@ fn fractional_density_centers_labels_in_pixel_slots_from_the_logical_start() {
 }
 
 #[test]
+fn label_offsets_round_in_the_inner_row_before_rtl_mirroring() {
+    let row = Rect::from_min_size(pos2(30., 50.), vec2(180., ROW));
+    let text = vec2(32., 18.);
+    for rtl in [false, true] {
+        let measure = |scale, primary, lead, t, badge| {
+            let (at, _, _) = row_content(row, lead, t, text, badge, rtl, (scale, true, primary));
+            (if rtl {
+                row.right() - at.x - text.x
+            } else {
+                at.x - row.left()
+            }) * scale
+        };
+        let no_badge = (Vec2::ZERO, 0.);
+        // At 1.25x the 8 px dot and 5 px gap move the label by -6.5 px.
+        // Its 45 px icon column plus the shift rounds to 39 inside the row.
+        let dot = (Vec2::splat(8. / 1.25), 1.);
+        assert!((measure(1.25, true, 32., 0., dot) - 34.).abs() < 0.001);
+        // A resize and expansion can run together. A -42.25 px offset
+        // sampled at 25% expansion rounds to -32, not -31.
+        let lead = 17.75 / 1.25;
+        let x = measure(1.25, true, lead, 0.25, no_badge);
+        assert!((x - 28.).abs() < 0.001);
+        assert_eq!(native_content_start(lead, 0.25, true, 1.25), -17.);
+        // 1.2x yields 14 + 43 in primary rows and 14 + 34 + 10 in secondary.
+        assert!((measure(1.2, true, 0., 1., no_badge) - 57.).abs() < 0.001);
+        assert!((measure(1.2, false, 0., 1., no_badge) - 58.).abs() < 0.001);
+    }
+}
+
+#[test]
 fn rounded_dots_and_counts_use_their_own_icon_overlaps_in_both_directions() {
     for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.] {
         let px = |dp: f32| (dp * scale).round();
@@ -181,7 +211,7 @@ fn rounded_dots_and_counts_use_their_own_icon_overlaps_in_both_directions() {
                     vec2(44., 20.),
                     (badge, 1.),
                     rtl,
-                    (scale, true),
+                    (scale, true, true),
                 );
                 let start = if rtl {
                     row.right() - bounds.right()

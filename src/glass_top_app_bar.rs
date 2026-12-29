@@ -22,6 +22,7 @@
 //! ```
 
 pub(crate) mod alignment;
+mod band;
 mod paint;
 #[cfg(test)]
 mod tests;
@@ -52,6 +53,7 @@ pub struct GlassTopAppBar<'a> {
     expandable: bool,
     top: f32,
     offset: Option<f32>,
+    content_offset: Option<f32>,
     fraction: Option<f32>,
     scrolled: Option<bool>,
     overscroll: f32,
@@ -100,6 +102,7 @@ impl<'a> GlassTopAppBar<'a> {
             expandable: true,
             top: Self::MIN_TOP_INSET,
             offset: None,
+            content_offset: None,
             fraction: None,
             scrolled: None,
             overscroll: 0.,
@@ -158,7 +161,24 @@ impl<'a> GlassTopAppBar<'a> {
     /// Pass egui's positive `ScrollAreaOutput::state.offset.y` in points.
     pub fn scroll_offset(mut self, points: f32) -> Self {
         self.offset = Some(points.max(0.));
+        self.content_offset = None;
         self
+    }
+
+    /// Read title collapse, body overlap and elastic motion independently.
+    pub fn scroll_state(mut self, state: &crate::appbar::TopAppBarState) -> Self {
+        self.offset = None;
+        self.content_offset = Some(state.content_offset());
+        self.fraction = Some(state.collapsed_fraction());
+        self.overscroll = state.overscroll_offset();
+        self
+    }
+
+    /// Height of the expanded title group, in points. A pinned bar has no travel.
+    pub fn title_travel(&self, ui: &Ui) -> f32 {
+        self.large(ui, ui.available_width())
+            .as_ref()
+            .map_or(0., Titles::height)
     }
 
     /// Override title collapse independently of the actual list overlap.
@@ -213,7 +233,6 @@ impl<'a> GlassTopAppBar<'a> {
     /// Screen-space glass sampled by the floating controls.
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
         self.backdrop = Some(texture);
-        self.buttons.surface = self.buttons.surface.backdrop_texture(texture);
         self
     }
 
@@ -274,6 +293,12 @@ impl<'a> GlassTopAppBar<'a> {
         self
     }
 
+    /// Set the bloom stroke on each slot icon, or pass `None` to disable it.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<crate::EdgeStroke>>) -> Self {
+        self.buttons.surface = self.buttons.surface.edge_stroke(stroke);
+        self
+    }
+
     pub fn shadow(mut self, enabled: bool) -> Self {
         self.buttons.surface = self.buttons.surface.shadow(enabled);
         self
@@ -303,8 +328,8 @@ impl<'a> GlassTopAppBar<'a> {
     /// Height reserved in an unscrolled list, excluding any bottom content.
     /// Assumes empty control slots when measuring a wrapped compact subtitle.
     pub fn expanded_height(&self, ui: &Ui) -> f32 {
-        let large = self.large(ui);
         let width = ui.available_width();
+        let large = self.large(ui, width);
         let scale = ui.pixels_per_point();
         let padding = Self::HORIZONTAL_PADDING
             .round_to_pixels(scale)
@@ -340,6 +365,9 @@ impl<'a> GlassTopAppBar<'a> {
         // Both thresholds in GlassTopAppBar.kt are one physical pixel.
         self.overscroll * density < -1.
             || self.scrolled.unwrap_or_else(|| {
+                if let Some(content) = self.content_offset {
+                    return content * density < -1.;
+                }
                 self.offset.map_or_else(
                     || self.fraction.is_none_or(|f| f > 0.),
                     |offset| offset > expansion + 1. / density,
@@ -348,40 +376,62 @@ impl<'a> GlassTopAppBar<'a> {
     }
 
     /// Navigation starts at the leading edge. Actions start at the trailing edge.
+    /// Nested glass icon buttons inherit the floating material in both slots.
     pub fn show(
         self,
         ui: &mut Ui,
         navigation: impl FnOnce(&mut GlassTopAppBarSlot),
         actions: impl FnOnce(&mut GlassTopAppBarSlot),
     ) -> Response {
-        self.show_with_bottom(ui, navigation, actions, |_| {})
+        self.show_impl(ui, navigation, actions, None::<fn(&mut Ui)>)
     }
 
     /// The bottom slot is measured once and pinned below the visible title.
     /// Its full height participates in the background band in the same frame.
+    /// Nested glass tab rows inherit the header backdrop.
     pub fn show_with_bottom(
-        mut self,
+        self,
         ui: &mut Ui,
         navigation: impl FnOnce(&mut GlassTopAppBarSlot),
         actions: impl FnOnce(&mut GlassTopAppBarSlot),
         bottom: impl FnOnce(&mut Ui),
     ) -> Response {
+        self.show_impl(ui, navigation, actions, Some(bottom))
+    }
+
+    fn show_impl(
+        mut self,
+        ui: &mut Ui,
+        navigation: impl FnOnce(&mut GlassTopAppBarSlot),
+        actions: impl FnOnce(&mut GlassTopAppBarSlot),
+        bottom: Option<impl FnOnce(&mut Ui)>,
+    ) -> Response {
         let key = self.id.unwrap_or_else(|| ui.next_auto_id());
         let rtl = ui.layout().prefer_right_to_left();
+        // Measure against the same bounds scope_builder will give the bar.
+        // Publish one material context for all slots, including bottom tabs.
+        let width = ui.available_rect_before_wrap().width().max(0.);
+        let full = self.fraction == Some(1.) && (self.offset.is_none() || self.scrolled.is_some());
+        let large = if full { None } else { self.large(ui, width) };
+        let expansion = large.as_ref().map_or(0., Titles::height);
+        let floating = self.floating(expansion, ui.pixels_per_point());
+        let salt = ("glass_top_app_bar", key);
+        let [mask, material] = paint::float_progress(ui, ui.id().with(salt), floating);
+        let backdrop = self
+            .backdrop
+            .or(self.progressive_texture.filter(|_| self.progressive));
+        let mut buttons = self.buttons;
+        if let Some(texture) = backdrop {
+            buttons.surface = buttons.surface.backdrop_texture(texture);
+        }
+        buttons.alpha *= material;
         let builder = UiBuilder::new()
-            .id_salt(("glass_top_app_bar", key))
+            .id_salt(salt)
+            .ui_stack_info(crate::sheets::material_info(buttons.alpha, backdrop))
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
             .sense(Sense::click());
         let result = ui.scope_builder(builder, |ui| {
-            let id = ui.id();
             let start = ui.available_rect_before_wrap().min;
-            let width = ui.available_width().max(0.);
-            // An explicit full collapse needs neither a large galley nor its
-            // metrics unless list overlap is still derived from scroll_offset.
-            let full =
-                self.fraction == Some(1.) && (self.offset.is_none() || self.scrolled.is_some());
-            let large = if full { None } else { self.large(ui) };
-            let expansion = large.as_ref().map_or(0., Titles::height);
             let fraction = self
                 .fraction
                 .unwrap_or_else(|| unit(self.offset.unwrap_or(0.) / expansion.max(1.)));
@@ -390,36 +440,20 @@ impl<'a> GlassTopAppBar<'a> {
                 .map_or(0., |g| g.visible_height(ui, fraction));
             let height = self.fixed_height(ui) + visible;
             let rect = Rect::from_min_size(start, vec2(width, height)).round_ui();
-            let floating = self.floating(expansion, ui.pixels_per_point());
-            let animate = ui.style().animation_time > 0.;
-            let fade = |name, time| {
-                ui.ctx().animate_bool_with_time(
-                    id.with(name),
-                    floating,
-                    if animate { time } else { 0. },
-                )
-            };
-            let mask = fade("mask", 0.1);
-            let material = fade("material", 0.35);
             let collapsible = self.expandable && (self.offset.is_some() || self.fraction.is_some());
+            let show_band = self.background_alpha > 0. && ui.opacity() > 0. && ui.is_visible();
+            if show_band && !collapsible && mask != f32::from(floating) {
+                ui.ctx().request_repaint();
+            }
             let band_alpha = self.background_alpha * if collapsible { fraction } else { mask };
+            let active = show_band && band_alpha > 0.001;
             // Reserve the layer before controls so glass samples the finished band.
             let capture = self
                 .progressive_capture
                 .zip(self.progressive_texture)
-                .filter(|_| {
-                    self.progressive && band_alpha > 0.001 && ui.ctx().screen_rect().is_positive()
-                })
+                .filter(|_| self.progressive && active)
                 .map(|(capture, texture)| (ui.painter().add(Shape::Noop), capture, texture));
-            let background = ui.painter().add(Shape::Noop);
-            let mut buttons = self.buttons;
-            if self.progressive
-                && self.backdrop.is_none()
-                && let Some(texture) = self.progressive_texture
-            {
-                buttons.surface = buttons.surface.backdrop_texture(texture);
-            }
-            buttons.alpha *= material;
+            let background = active.then(|| ui.painter().add(Shape::Noop));
             let density = ui.pixels_per_point();
             let px = |points: f32| (points * density).round() / density;
             let padding = px(Self::HORIZONTAL_PADDING).min(width / 6.);
@@ -468,34 +502,47 @@ impl<'a> GlassTopAppBar<'a> {
                 .titles(ui, rect, place(bounds), limit, large, fraction)
                 .round_ui();
             let height = rect.height();
-            let mut bottom_ui = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
-                Rect::from_min_max(
-                    rect.left_bottom(),
-                    pos2(rect.right(), rect.bottom().max(ui.max_rect().bottom())),
-                ),
-            ));
-            bottom(&mut bottom_ui);
-            let extra = bottom_ui.min_size().y;
+            let extra = bottom.map_or(0., |bottom| {
+                let mut bottom_ui = ui.new_child(UiBuilder::new().id_salt("bottom").max_rect(
+                    Rect::from_min_max(
+                        rect.left_bottom(),
+                        pos2(rect.right(), rect.bottom().max(ui.max_rect().bottom())),
+                    ),
+                ));
+                bottom(&mut bottom_ui);
+                bottom_ui.min_size().y
+            });
             let total = Rect::from_min_size(start, vec2(width, height + extra)).round_ui();
             ui.expand_to_include_rect(total);
-            if band_alpha > 0.001 {
-                let covered = if collapsible {
+            // An empty header doesn't need the button material's longer fade.
+            if material != f32::from(floating)
+                && self.buttons.alpha > 0.
+                && (nav > 0. || end > 0. || extra > 0.)
+                && ui.opacity() > 0.
+                && ui.is_rect_visible(total)
+            {
+                ui.ctx().request_repaint();
+            }
+            if let Some(background) = background {
+                // A long wrapped title can have a heightOffsetLimit beyond
+                // the whole bar. GlassTopAppBarLayout then covers the bar.
+                let covered = if collapsible && expansion <= total.height() {
                     (height - expansion * (1. - fraction)).max(ROW)
                 } else {
                     height
                 } + extra;
-                let band = self.band_rect(ui, total, covered);
-                if !ui.is_rect_visible(band) {
+                let band = self.band(ui, total, covered, extra);
+                if !band.rect.intersect(ui.clip_rect()).is_positive() || !ui.is_visible() {
                     return;
                 }
-                if let Some((index, capture, texture)) = capture {
-                    let start = (extra / band.height()).clamp(0., 0.95);
-                    let mut callback = capture(ui, texture, start);
-                    callback.rect = band;
+                if let Some((index, capture, texture)) = capture
+                    && band.texture.is_some()
+                {
+                    let mut callback = capture(ui, texture, band.start);
+                    callback.rect = band.rect;
                     ui.painter().set(index, Shape::Callback(callback));
                 }
-                let shape = self.band(ui, total, covered, extra, band_alpha);
-                ui.painter().set(background, shape);
+                ui.painter().set(background, band.shape(ui, band_alpha));
             }
         });
         let response = result.response;
@@ -605,14 +652,18 @@ impl GlassTopAppBarSlot {
         if !response.enabled() {
             response.surrender_focus();
         }
-        if side < 2. || !self.ui.is_rect_visible(rect) {
+        if side < 2. || self.ui.opacity() <= 0. || !self.ui.is_rect_visible(rect) {
             return response;
         }
         let p = Palette::of(&self.ui);
         let scale = 0.6 + 0.4 * self.progress;
         let face = Rect::from_center_size(rect.center(), rect.size() * scale);
         let pressed = GlassPress::new().progress(&self.ui, &response);
-        let filter = buttons.filter.filter(|_| self.progress < 1.);
+        // GlassIconButton skips BlurEffect once its radius falls below
+        // half a physical pixel. Scale and opacity continue to the endpoint.
+        let filter = buttons
+            .filter
+            .filter(|_| (1. - self.progress) * 18. * self.ui.pixels_per_point() > 0.5);
         let layer = filter.map(|_| self.ui.painter().add(Shape::Noop));
         let opacity = self.ui.opacity();
         if filter.is_some() {

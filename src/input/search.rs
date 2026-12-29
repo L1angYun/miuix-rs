@@ -4,17 +4,17 @@
 
 use super::{
     CLEAR_DIAMETER, CLEAR_END, CLEAR_WIDTH, SEARCH_HEIGHT, SearchClearButton, paint_clear,
-    transform::{cancel_query_escape, edit_query, reset_query},
+    transform::{edit_query, reset_query},
 };
 use crate::{
     Colors, SearchEscape, Symbol,
     geometry::fill_squircle,
-    glass_search::hint,
+    glass_search::{consume_system_back, hint, prepare_query_escape},
     typography::{TextStyle, TextStyles},
 };
 use egui::{
-    Align, Color32, Event, Id, Key, Layout, Margin, Modifiers, PointerButton, Popup, Rect,
-    Response, Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo, vec2,
+    Align, Color32, Id, Layout, Margin, Popup, Rect, Response, Sense, Ui, UiBuilder, Vec2, Widget,
+    WidgetInfo, vec2,
 };
 
 #[cfg(test)]
@@ -194,6 +194,7 @@ struct State {
     closing: Option<f64>,
     escape: SearchEscape,
     content_height: f32,
+    scope: Option<Rect>,
 }
 
 // On the first frame of focus egui may clear focus on Escape before it
@@ -249,55 +250,40 @@ impl State {
         (alpha, finished)
     }
 
-    fn back(&mut self, ui: &Ui, enabled: bool, edit_id: Id, clear_id: Id, owner_id: Id) -> bool {
-        let eligible = self.expanded
-            && enabled
-            && ui.memory(|m| m.top_modal_layer().is_none_or(|l| l == ui.layer_id()))
-            && !Popup::is_any_open(ui.ctx());
-        // The first Escape after focus can precede egui's focus lock. Restore
-        // only that editor so a composing query cancels the candidate first.
-        if eligible
-            && ui.input(|i| i.focused && i.key_pressed(Key::Escape))
-            && ui.memory(|m| m.focused().is_none() && m.had_focus_last_frame(edit_id))
-        {
-            ui.memory_mut(|m| m.request_focus(edit_id));
+    // NavigationBackHandler also wraps the outside action and suggestions.
+    // Those slots supply their own IDs, so test the focused widget against
+    // this bar's visible bounds on its own layer, never the whole column.
+    fn contains_focus(&self, ui: &Ui, id: Id, edit_id: Id, clear_id: Id) -> bool {
+        id == edit_id
+            || id == clear_id
+            || self.scope.is_some_and(|scope| {
+                ui.ctx().read_response(id).is_some_and(|r| {
+                    r.layer_id == ui.layer_id()
+                        && r.interact_rect.is_positive()
+                        && scope.contains(r.interact_rect.center())
+                })
+            })
+    }
+
+    fn back(&mut self, ui: &Ui, eligible: bool, edit_id: Id, clear_id: Id, owner_id: Id) -> bool {
+        if !eligible {
+            self.escape = SearchEscape::default();
+            return false;
         }
-        cancel_query_escape(ui.ctx(), edit_id);
-        let active = eligible
-            && match ui.memory(|m| m.focused()) {
-                Some(id) => id == edit_id || id == clear_id,
-                None => ui
-                    .data(|d| d.get_temp::<BackOwner>(owner_id))
-                    .is_none_or(|owner| {
-                        owner.editor == edit_id || self.frame.wrapping_sub(owner.frame) > 1
-                    }),
-            };
+        prepare_query_escape(ui.ctx(), edit_id);
+        let active = match ui.memory(|m| m.focused()) {
+            Some(id) => self.contains_focus(ui, id, edit_id, clear_id),
+            None => ui
+                .data(|d| d.get_temp::<BackOwner>(owner_id))
+                .is_none_or(|owner| {
+                    owner.editor == edit_id || self.frame.wrapping_sub(owner.frame) > 1
+                }),
+        };
         let escape = self.escape.released(ui.ctx(), active);
         if !active {
             return false;
         }
-        ui.input_mut(|i| {
-            if !i.focused {
-                return false;
-            }
-            let browser = i.consume_key(Modifiers::NONE, Key::BrowserBack);
-            // The pointer's aggregate pressed flag stays true for every
-            // widget in the pass. Take the raw press just like a key event.
-            let before = i.events.len();
-            if i.pointer.button_pressed(PointerButton::Extra1) {
-                i.events.retain(|e| {
-                    !matches!(
-                        e,
-                        Event::PointerButton {
-                            button: PointerButton::Extra1,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                });
-            }
-            escape || browser || i.events.len() != before
-        })
+        consume_system_back(ui.ctx()) || escape
     }
 }
 
@@ -419,6 +405,16 @@ impl SearchBar<'_> {
         if let Some(expanded) = self.expanded {
             state.transition(expanded, focused, now);
         }
+        let active = state.expanded
+            && enabled
+            && ui.memory(|m| m.top_modal_layer().is_none_or(|l| l == ui.layer_id()))
+            && !Popup::is_any_open(ui.ctx());
+        // A bar hosted inside a popup can still edit. The popup owns Back.
+        let interactive = enabled
+            && (!state.expanded
+                || active
+                || ui.stack().contained_in(egui::UiKind::Popup)
+                || ui.stack().contained_in(egui::UiKind::Menu));
         if !enabled {
             ui.memory_mut(|m| {
                 m.surrender_focus(edit_id);
@@ -426,12 +422,12 @@ impl SearchBar<'_> {
             });
             state.focus_pending = state.expanded;
             state.closing = None;
-        } else if state.focus_pending && !ui.is_sizing_pass() {
+        } else if interactive && state.focus_pending && !ui.is_sizing_pass() {
             ui.memory_mut(|m| m.request_focus(edit_id));
             state.focus_pending = false;
         }
         let owner_id = Id::new(("search-back-owner", ui.ctx().viewport_id()));
-        let back = state.back(ui, enabled, edit_id, clear_id, owner_id);
+        let back = state.back(ui, active, edit_id, clear_id, owner_id);
         let empty = self.query.is_empty();
         let (alpha, finish) = state.cleanup(ui, now, empty);
         if finish {
@@ -530,12 +526,14 @@ impl SearchBar<'_> {
         visuals.selection.stroke.color = colors.primary;
         visuals.text_cursor.stroke.color = colors.primary;
         edit.multiply_opacity(alpha);
-        let hint = hint::semantics(&edit, hint);
+        // Only the decoration disappears while editing. Retain the field's
+        // identity in focus and value-change events throughout the session.
+        let hint = hint::semantics(&edit, self.hint);
         let (mut response, submitted, preediting) = edit_query(
             &mut edit,
             edit_id,
             self.query,
-            enabled,
+            interactive,
             Margin::ZERO,
             font,
             |editor| {
@@ -557,7 +555,7 @@ impl SearchBar<'_> {
         }
         // A press and release may arrive together. TextEdit has already
         // processed the press outside its own bounds by this point.
-        if enabled && pad.clicked() {
+        if interactive && pad.clicked() {
             response.request_focus();
         }
         // Keep the action and suggestion IDs stable on the first keystroke.
@@ -643,7 +641,13 @@ impl SearchBar<'_> {
         if progress > 0. {
             Self::show_slots(ui, row, &mut state, progress, self.outside, self.content);
         }
-        let owns_back = state.expanded && (state.had_focus || ui.memory(|m| m.has_focus(clear_id)));
+        state.scope = state
+            .expanded
+            .then(|| ui.min_rect().intersect(ui.clip_rect()));
+        let owns_back = state.expanded
+            && ui
+                .memory(|m| m.focused())
+                .is_some_and(|id| state.contains_focus(ui, id, edit_id, clear_id));
         ui.data_mut(|d| {
             d.insert_temp(key, state);
             if owns_back {

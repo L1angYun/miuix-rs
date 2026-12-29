@@ -70,7 +70,16 @@ fn frozen_menu_rows_follow_the_host_and_the_current_font_atlas() {
                                         open: Some(true),
                                         ..Default::default()
                                     },
-                                    |_| 0.,
+                                    |ui, _| {
+                                        egui::WidgetText::from("Frozen")
+                                            .into_galley(
+                                                ui,
+                                                None,
+                                                f32::INFINITY,
+                                                egui::TextStyle::Body,
+                                            )
+                                            .size()
+                                    },
                                     content,
                                 ),
                             Menu::Secondary => GlassSecondaryPopup::new("child", rect)
@@ -166,6 +175,7 @@ struct Scene {
     row: Pos2,
     bounds: Option<Rect>,
     area: Option<Rect>,
+    area_layer: Option<LayerId>,
     back: f32,
     row_calls: usize,
     selected: usize,
@@ -223,6 +233,7 @@ impl Scene {
                 if let Some(popup) = popup {
                     self.area_height = popup.response.rect.height();
                     self.area = Some(popup.response.rect);
+                    self.area_layer = Some(popup.response.layer_id);
                 }
             });
         });
@@ -309,6 +320,27 @@ fn a_stable_difference_between_measured_and_actual_height_does_not_poll() {
     }
     assert!(open && actual < estimate.y);
     assert!(!ctx.has_requested_repaint(), "{:?}", ctx.repaint_causes());
+}
+
+#[test]
+fn abandoning_a_preview_or_an_immediate_close_releases_the_input_transform() {
+    for close in [false, true] {
+        let mut s = Scene::opened(160.);
+        s.ctx
+            .options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        s.ctx.style_mut(|style| style.animation_time = 0.);
+        if close {
+            s.tap(s.row);
+            assert!(!s.open && s.selected == 1);
+        } else {
+            s.back = 0.5;
+            s.frame(vec![]);
+        }
+        let layer = s.area_layer.unwrap();
+        assert!(s.ctx.layer_transform_to_global(layer).is_some());
+        let _ = s.ctx.run(RawInput::default(), |_| {});
+        assert!(s.ctx.layer_transform_to_global(layer).is_none());
+    }
 }
 
 #[test]

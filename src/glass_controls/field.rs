@@ -7,18 +7,22 @@ use super::{available_width, outline};
 use crate::controls::reading_rtl;
 use crate::glass_search::hint;
 use crate::input::transform::{self, EditCheck};
+use crate::input::{TextField, TextFieldLayout, TextFieldOutput};
 use crate::{
     Colors, GlassSurface, Palette, Symbol,
     geometry::squircle_shape,
     motion::spring,
     typography::{TextStyle, TextStyles, paint_galley, uses_platform_metrics},
 };
+use egui::emath::GuiRounding as _;
 use egui::{
     Align, Color32, FontId, Id, Layout, Margin, Rect, Response, RichText, ScrollArea, Shape,
     Stroke, TextBuffer, TextEdit, TextureId, Ui, UiBuilder, Vec2, Widget, cache::FramePublisher,
     pos2, scroll_area::ScrollBarVisibility, text::CCursorRange, text_edit::TextEditState, vec2,
 };
 use std::sync::Arc;
+
+mod formatted;
 
 const FONT: f32 = 17.;
 const FLOATING: f32 = 10.;
@@ -27,6 +31,7 @@ const EDITOR_MIN: f32 = 24.;
 
 type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
 type Transform<'a> = Box<dyn Fn(&str) -> String + 'a>;
+type Formatter<'a> = Box<dyn Fn(&str, &mut TextFieldOutput) + 'a>;
 
 /// A Miuix glass text field. An empty field can display a placeholder with
 /// [`Self::hint`] or a label that rises above the value with [`Self::label`].
@@ -49,6 +54,7 @@ pub struct GlassTextField<'a> {
     offset: Option<&'a mut f32>,
     transform: Option<Transform<'a>>,
     display: Option<Box<dyn Fn(char) -> char + 'a>>,
+    formatter: Option<Formatter<'a>>,
     done: bool,
     action: Option<Box<dyn FnOnce() + 'a>>,
     password: bool,
@@ -65,12 +71,17 @@ pub struct GlassTextField<'a> {
     ink: Option<Color32>,
     cursor: Option<Color32>,
     font: Option<FontId>,
+    style: Option<TextStyle>,
+    on_layout: Option<Box<dyn FnOnce(TextFieldLayout) + 'a>>,
     background: Option<Color32>,
     label_color: Option<Color32>,
     border: Option<Color32>,
 }
 
 impl<'a> GlassTextField<'a> {
+    pub const CORNER_RADIUS: f32 = TextField::CORNER_RADIUS;
+    pub const INSIDE_MARGIN: [i8; 2] = TextField::INSIDE_MARGIN;
+
     pub fn new(text: &'a mut String) -> Self {
         Self {
             text,
@@ -81,13 +92,14 @@ impl<'a> GlassTextField<'a> {
             placeholder: false,
             texture: None,
             width: None,
-            radius: 16.,
-            margin: [16, 16],
+            radius: Self::CORNER_RADIUS,
+            margin: Self::INSIDE_MARGIN,
             single: false,
             lines: [1, usize::MAX],
             offset: None,
             transform: None,
             display: None,
+            formatter: None,
             done: false,
             action: None,
             password: false,
@@ -104,6 +116,8 @@ impl<'a> GlassTextField<'a> {
             ink: None,
             cursor: None,
             font: None,
+            style: None,
+            on_layout: None,
             background: None,
             label_color: None,
             border: None,
@@ -129,6 +143,21 @@ impl<'a> GlassTextField<'a> {
 
     pub fn font(mut self, font: FontId) -> Self {
         self.font = Some(font);
+        self.style = None;
+        self
+    }
+
+    /// Apply the Miuix input style, overriding any previous [Self::font].
+    pub fn text_style(mut self, style: TextStyle) -> Self {
+        self.font = None;
+        self.style = Some(style);
+        self
+    }
+
+    /// Inspect the final displayed layout once per egui pass. A password
+    /// field reports only the masked galley, including while composing.
+    pub fn on_text_layout(mut self, callback: impl FnOnce(TextFieldLayout) + 'a) -> Self {
+        self.on_layout = Some(Box::new(callback));
         self
     }
 
@@ -200,7 +229,18 @@ impl<'a> GlassTextField<'a> {
     /// Map each displayed character independently, preserving cursor offsets
     /// and the original text on copy. Line breaks and passwords are excluded.
     pub fn output_transformation(mut self, transform: impl Fn(char) -> char + 'a) -> Self {
+        self.formatter = None;
         self.display = Some(Box::new(transform));
+        self
+    }
+
+    /// Format nonempty input, including IME preedit, with display-only
+    /// insertions and replacements. The selection and clipboard still use
+    /// the original text. Supersedes [Self::output_transformation] and is
+    /// bypassed by password mode. See [TextField::output_formatter].
+    pub fn output_formatter(mut self, format: impl Fn(&str, &mut TextFieldOutput) + 'a) -> Self {
+        self.display = None;
+        self.formatter = Some(Box::new(format));
         self
     }
 
@@ -406,6 +446,39 @@ fn defaults(c: &Colors) -> (Color32, Color32) {
     )
 }
 
+// ScrollArea clamps at the *end* of a pass. Clamp before painting as well,
+// so a shorter replacement or a cancelled composition cannot show blank rows.
+fn initial_scroll(
+    ui: &Ui,
+    id: Id,
+    saved: Option<f32>,
+    height: f32,
+    measured: Option<&egui::Galley>,
+    composing: bool,
+) -> f32 {
+    let Some(galley) = measured.filter(|g| g.size().y > height) else {
+        return 0.;
+    };
+    let mut offset = saved.unwrap_or_else(|| {
+        let scroll_id = ui.make_persistent_id(Id::new(id.with("lines")));
+        egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(0., |s| s.offset.y)
+    });
+    // Both the temporary selection and the restored selection after
+    // cancellation are set before TextEdit runs. Neither triggers egui's
+    // usual "selection changed" scroll request.
+    let follow_ime = composing
+        || (ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+            && ui.memory(|m| m.has_focus(id)));
+    if follow_ime
+        && let Some(state) = TextEdit::load_state(ui.ctx(), id)
+        && let Some(selection) = state.cursor.char_range()
+    {
+        let row = galley.pos_from_cursor(selection.primary);
+        offset = offset.max(row.bottom() - height).min(row.top());
+    }
+    offset.max(0.).min(galley.size().y - height)
+}
+
 impl Widget for GlassTextField<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let c = Colors::of(ui);
@@ -418,16 +491,32 @@ impl Widget for GlassTextField<'_> {
             .or(ui.visuals().override_text_color)
             .unwrap_or(c.on_background);
         let accent = self.border.unwrap_or(c.primary);
-        let width = available_width(ui, self.width);
+        // Use the same width egui will allocate, even with a fractional
+        // constraint or a justified parent. Otherwise the initial layout
+        // and the editor may wrap differently and map the entire text twice.
+        let requested = self.width.filter(|_| !ui.layout().horizontal_justify());
+        let width = available_width(ui, requested).round_ui();
         let single = self.single || self.password;
         let max_lines = if single { 1 } else { self.lines[1] };
         let min_lines = self.lines[0].min(max_lines);
         let bounded = !single && max_lines < usize::MAX;
         let [horizontal, vertical] = self.margin;
-        let font = self
-            .font
-            .unwrap_or_else(|| TextStyles::of(ui).main.font_id(ui));
-        let line_height = ui.fonts(|fonts| fonts.row_height(&font));
+        let (font, custom_height) = if let Some(font) = self.font {
+            (font, None)
+        } else {
+            let style = self.style.unwrap_or_else(|| TextStyles::of(ui).main);
+            let height = style
+                .line_height_em
+                .map(|_| style.line_height_for(ui))
+                .filter(|height| height.is_finite() && *height > 0.)
+                .map(|height| height.max(ui.pixels_per_point().recip()));
+            (style.font_id(ui), height)
+        };
+        let font_height = ui.fonts(|fonts| fonts.row_height(&font));
+        // epaint rounds each row individually to the physical pixel grid.
+        let line_height = custom_height
+            .unwrap_or(font_height)
+            .round_to_pixels(ui.pixels_per_point());
         let vertical_pad = 2. * f32::from(vertical);
         let min_height = line_height * min_lines as f32 + vertical_pad;
         let id = self
@@ -525,14 +614,43 @@ impl Widget for GlassTextField<'_> {
             .as_ref()
             .map_or(self.text.as_str(), |p| p.text.as_str());
         let map = self.display.as_deref().filter(|_| !self.password);
-        let natural = if single || visible.is_empty() {
-            line_height
-        } else {
-            ui.painter()
-                .layout(displayed(visible, map), font.clone(), ink, text_width)
-                .size()
-                .y
+        let formatter = self.formatter.as_deref().filter(|_| !self.password);
+        let layout = |ui: &Ui, value: &str, width: f32| {
+            let formatted = formatter.filter(|_| !value.is_empty()).and_then(|format| {
+                let mut output = TextFieldOutput::default();
+                format(value, &mut output);
+                output.finish(value)
+            });
+            let (text, offsets) = if let Some((text, offsets)) = formatted {
+                (text, Some(offsets))
+            } else if self.password {
+                let mask = std::iter::repeat_n(
+                    egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
+                    value.chars().count(),
+                )
+                .collect();
+                (mask, None)
+            } else {
+                (displayed(value, map), None)
+            };
+            let mut job = if single {
+                egui::text::LayoutJob::simple_singleline(text, font.clone(), ink)
+            } else {
+                egui::text::LayoutJob::simple(text, font.clone(), ink, width)
+            };
+            job.sections[0].format.line_height = custom_height;
+            let mut galley = ui.painter().layout_job(job);
+            if rtl && !single {
+                align_rows_to_end(&mut galley);
+            }
+            formatted::Layout::new(ui, value, galley, offsets)
         };
+        // Multiline measurement already shaped the initial buffer. Share that
+        // result with pointer/selection checks and the first native layout.
+        // Never cache borrowed text or an output transform across frames.
+        let mut measured = ((!single || formatter.is_some()) && !visible.is_empty())
+            .then(|| layout(ui, visible, text_width));
+        let natural = measured.as_ref().map_or(line_height, |g| g.editor.size().y);
         let height = natural.clamp(
             min_lines as f32 * line_height,
             max_lines as f32 * line_height,
@@ -641,31 +759,16 @@ impl Widget for GlassTextField<'_> {
         visuals.selection.bg_fill = accent.gamma_multiply(0.22);
         visuals.selection.stroke.color = accent;
         visuals.text_cursor.stroke.color = self.cursor.unwrap_or(accent);
-        let layout = |ui: &Ui, value: &str, width: f32| {
-            let text = if self.password {
-                std::iter::repeat_n(
-                    egui::epaint::text::PASSWORD_REPLACEMENT_CHAR,
-                    value.chars().count(),
-                )
-                .collect()
-            } else {
-                displayed(value, map)
-            };
-            if single {
-                ui.painter()
-                    .layout_job(egui::text::LayoutJob::simple_singleline(
-                        text,
-                        font.clone(),
-                        ink,
-                    ))
-            } else {
-                let mut galley = ui.painter().layout(text, font.clone(), ink, width);
-                if rtl {
-                    align_rows_to_end(&mut galley);
-                }
-                galley
-            }
-        };
+        let scroll = bounded.then(|| {
+            initial_scroll(
+                &child,
+                id,
+                self.offset.as_deref().copied(),
+                height,
+                measured.as_ref().map(|m| m.editor.as_ref()),
+                preview.is_some(),
+            )
+        });
         let batch = if enabled {
             transform::filter(
                 &child,
@@ -684,7 +787,14 @@ impl Widget for GlassTextField<'_> {
                     edit: self.edit_check.as_deref(),
                     transform: self.transform.as_deref(),
                 },
-                |value| layout(ui, value, text_width),
+                |value| {
+                    if let Some(galley) = &measured
+                        && std::ptr::eq(value, visible)
+                    {
+                        return galley.editor.clone();
+                    }
+                    layout(ui, value, text_width).editor
+                },
             )
         } else {
             None
@@ -700,12 +810,23 @@ impl Widget for GlassTextField<'_> {
             editable = transform::Buffer(self.text);
             &mut editable
         };
-        let mut layouter =
-            |ui: &Ui, text: &dyn TextBuffer, width: f32| layout(ui, text.as_str(), width);
+        let mut display = None;
+        let mut layouter = |ui: &Ui, text: &dyn TextBuffer, width: f32| {
+            // TextEdit lays out the initial buffer first and invokes us again
+            // for every accepted edit. A scroll area can change the wrap width.
+            let result = measured
+                .take()
+                .filter(|_| single || width == text_width)
+                .unwrap_or_else(|| layout(ui, text.as_str(), width));
+            display = result.display;
+            result.editor
+        };
         let mut edit = if single {
             TextEdit::singleline(buffer)
         } else {
-            TextEdit::multiline(buffer).desired_rows(min_lines)
+            // TextEdit multiplies its unrounded font height by desired_rows.
+            // Reserve additional rows via the pixel-aligned minimum below.
+            TextEdit::multiline(buffer).desired_rows(1)
         }
         .id(id)
         .frame(false)
@@ -751,22 +872,24 @@ impl Widget for GlassTextField<'_> {
                 );
             }
         }
-        if map.is_some() || (rtl && !single) {
+        if custom_height.is_some() || min_lines > 1 {
+            edit = edit.min_size(vec2(0., height + margin.sum().y));
+        }
+        if !single || map.is_some() || formatter.is_some() || custom_height.is_some() {
             edit = edit.layouter(&mut layouter);
         }
         let layer_id = ui.layer_id();
-        let start = ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx());
-        let out = if bounded {
-            let mut area = ScrollArea::vertical()
+        let start = (paint && ((has_label && offset != 0) || formatter.is_some()))
+            .then(|| ui.ctx().graphics_mut(|g| g.entry(layer_id).next_idx()));
+        let mut out = if let Some(scroll) = scroll {
+            let area = ScrollArea::vertical()
                 .id_salt(id.with("lines"))
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                 .auto_shrink([false, false])
                 .animated(false)
                 .min_scrolled_height(0.)
-                .max_height(height);
-            if let Some(y) = self.offset.as_deref() {
-                area = area.vertical_scroll_offset(y.max(0.));
-            }
+                .max_height(height)
+                .vertical_scroll_offset(scroll);
             let scrolled = area.show(&mut child, |ui| edit.show(ui));
             if let Some(y) = self.offset {
                 *y = scrolled.state.offset.y;
@@ -775,7 +898,9 @@ impl Widget for GlassTextField<'_> {
         } else {
             edit.show(&mut child)
         };
-        if preview.is_none() {
+        let offsets = display.map(|display| display.paint(&child, start, &mut out));
+        let composing = preview.is_some();
+        if !composing {
             transform::remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
         }
         let submit = batch.as_ref().is_some_and(|b| b.submit);
@@ -806,29 +931,38 @@ impl Widget for GlassTextField<'_> {
         if response.changed() {
             ui.ctx().request_repaint();
         }
-        if submit && response.has_focus() {
-            let release = self.done || (single && self.action.is_none());
-            if let Some(action) = self.action {
-                action();
-            }
-            if release && response.has_focus() {
-                response.surrender_focus();
-                ui.output_mut(|o| o.ime = None);
-                ui.ctx().request_repaint();
-            }
-        }
-        if has_label && floating != filled {
+        let mut translation = Vec2::ZERO;
+        if has_label && floating != filled && offset != 0 {
             // TextEdit handles input during painting. Move this editor's
             // text, caret, clip and IME anchor together on the change frame.
             let delta = vec2(0., f32::from(if filled { offset } else { -offset }));
-            ui.ctx().graphics_mut(|g| {
-                let list = g.entry(layer_id);
-                list.transform_range(
-                    start,
-                    list.next_idx(),
-                    egui::emath::TSTransform::from_translation(delta),
-                );
-            });
+            translation = delta;
+            if let Some(start) = start {
+                // TextEdit expands the text viewport by one point for its
+                // cursor. Apply the fixed parent clip *after* moving that
+                // viewport, or a scrolled parent cuts off a second strip.
+                let clip = out
+                    .text_clip_rect
+                    .expand(1.)
+                    .intersect(edit_rect)
+                    .translate(delta)
+                    .intersect(painter.clip_rect());
+                ui.ctx().graphics_mut(|g| {
+                    let list = g.entry(layer_id);
+                    for index in start.0..list.next_idx().0 {
+                        list.mutate_shape(egui::layers::ShapeIdx(index), |entry| {
+                            entry.clip_rect = clip;
+                            // TextShape::transform clones every shared row even
+                            // for pure translation. Only the origin changes.
+                            if let Shape::Text(text) = &mut entry.shape {
+                                text.pos += delta;
+                            } else {
+                                entry.shape.translate(delta);
+                            }
+                        });
+                    }
+                });
+            }
             if response.has_focus() {
                 // IME output is already in viewport coordinates.
                 let delta = delta
@@ -843,6 +977,44 @@ impl Widget for GlassTextField<'_> {
                     }
                 });
             }
+        }
+        if submit && response.has_focus() {
+            let release = self.done || (single && self.action.is_none());
+            if let Some(action) = self.action {
+                action();
+            }
+            if release && response.has_focus() {
+                response.surrender_focus();
+            }
+            if !response.has_focus() {
+                ui.output_mut(|o| o.ime = None);
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(callback) = self.on_layout {
+            let galley_pos = out.galley_pos + translation;
+            let cursor_range = out.cursor_range.filter(|_| response.has_focus());
+            let cursor_rect = cursor_range.map(|range| {
+                egui::text_selection::text_cursor_state::cursor_rect(
+                    &out.galley,
+                    &range.primary,
+                    font_height,
+                )
+                .translate(galley_pos.to_vec2())
+            });
+            callback(TextFieldLayout {
+                galley: out.galley,
+                galley_pos,
+                text_clip_rect: out
+                    .text_clip_rect
+                    .intersect(edit_rect)
+                    .translate(translation)
+                    .intersect(painter.clip_rect()),
+                cursor_range,
+                cursor_rect,
+                composing,
+                offsets,
+            });
         }
         // Keep TextEdit and its IME output alive while scrolled away. Hidden
         // decoration must not shape a label or run its focus/label springs.

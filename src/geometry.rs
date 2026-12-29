@@ -1,13 +1,14 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Rust adaptation of the contour in:
+// Rust adaptation of the Apache-2.0 contour and fill in:
 // miuix-material/src/commonMain/kotlin/top/yukonga/miuix/kmp/material/internal/SquircleGeometry.kt
 // miuix-squircle/src/commonMain/kotlin/top/yukonga/miuix/kmp/squircle/SquirclePath.kt
+// miuix-squircle/src/commonMain/kotlin/top/yukonga/miuix/kmp/squircle/SquircleBackground.kt
 
 //! Miuix continuous corners, sampled directly for egui's convex polygon renderer.
 
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 mod border;
 mod corner;
@@ -16,14 +17,47 @@ pub use border::{squircle_border, squircle_border_with_extension};
 /// The default corner spans up to 110% of the requested circular radius.
 pub const DEFAULT_EXTENSION: f32 = 1.1;
 
+fn sanitize_extension(extension: f32) -> f32 {
+    if extension.is_nan() {
+        DEFAULT_EXTENSION
+    } else {
+        extension.clamp(1., 2.)
+    }
+}
+
+// SquircleGeometry.kt keeps half the gap between each circular tangent
+// and the centre of its edge. Capsules can constrain just the short axis.
+pub(crate) fn corner_span(radius: f32, half: Vec2, extension: f32) -> Vec2 {
+    let radius = Vec2::splat(radius.max(0.));
+    if extension > 1. {
+        (radius * extension).min(radius + (half - radius) * 0.5)
+    } else {
+        radius
+    }
+}
+
 /// Paint a solid Miuix surface. The radius is in egui points.
 pub fn fill_squircle(painter: &Painter, rect: Rect, radius: f32, color: Color32) {
+    fill_squircle_with_corners(painter, rect, [radius; 4], DEFAULT_EXTENSION, color);
+}
+
+/// Paint a solid surface with physical radii in clockwise order from top left.
+/// Use zero for a square joining corner and 1.0 for a circular extension.
+pub fn fill_squircle_with_corners(
+    painter: &Painter,
+    rect: Rect,
+    radii: [f32; 4],
+    extension: f32,
+    color: Color32,
+) {
     if color != Color32::TRANSPARENT
-        && rect.is_positive()
         && painter.is_visible()
-        && painter.clip_rect().intersects(rect)
+        && painter.clip_rect().intersect(rect).is_positive()
     {
-        painter.add(squircle_shape(rect, radius, color));
+        let path = squircle_points_with_corners(rect, radii, extension);
+        if path.len() >= 3 {
+            painter.add(Shape::convex_polygon(path, color, Stroke::NONE));
+        }
     }
 }
 
@@ -45,12 +79,20 @@ pub fn squircle_points(rect: Rect, radius: f32) -> Vec<Pos2> {
 /// As [`squircle_points`], with a selectable corner span. An extension of
 /// 1.0 gives circular corners. The upper limit is 2.0, as in Miuix.
 pub fn squircle_points_with_extension(rect: Rect, radius: f32, extension: f32) -> Vec<Pos2> {
+    squircle_points_with_corners(rect, [radius; 4], extension)
+}
+
+/// Clockwise contour for independent physical corners, ordered top left,
+/// top right, bottom right, bottom left. Each radius is capped at half the
+/// shorter side. Use [`DEFAULT_EXTENSION`] for the default continuous corner.
+pub fn squircle_points_with_corners(rect: Rect, radii: [f32; 4], extension: f32) -> Vec<Pos2> {
     if !rect.is_finite() || !rect.is_positive() || !rect.size().is_finite() {
         return Vec::new();
     }
     let half = rect.size() * 0.5;
-    let r = radius.max(0.0).min(half.x).min(half.y);
-    if r == 0.0 {
+    let limit = half.min_elem();
+    let radii = radii.map(|r| r.max(0.).min(limit));
+    if radii == [0.; 4] {
         return vec![
             rect.left_top(),
             rect.right_top(),
@@ -58,13 +100,7 @@ pub fn squircle_points_with_extension(rect: Rect, radius: f32, extension: f32) -
             rect.left_bottom(),
         ];
     }
-    let extension = if extension.is_nan() {
-        DEFAULT_EXTENSION
-    } else {
-        extension.clamp(1.0, 2.0)
-    };
-
-    let mut path = corner::contour(rect, half, r, extension);
+    let mut path = corner::contour(rect, half, radii, sanitize_extension(extension));
     trim_rounded_vertices(&mut path);
     path
 }
@@ -107,7 +143,7 @@ fn trim_rounded_vertices(path: &mut Vec<Pos2>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Vec2, pos2, vec2};
+    use egui::{pos2, vec2};
     use std::f64::consts::FRAC_1_SQRT_2;
 
     #[test]
@@ -120,6 +156,68 @@ mod tests {
         assert!(points.iter().any(|p| p.distance(pos2(inset, inset)) < 1e-4));
         let round = squircle_points_with_extension(rect, 20.0, 1.0);
         assert_eq!(round[0], pos2(20.0, 0.0));
+    }
+
+    #[test]
+    fn physical_corners_have_independent_spans_and_square_joins() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(160., 64.));
+        let radii = [f32::NAN, 8., f32::INFINITY, 12.];
+        let path = squircle_points_with_corners(rect, radii, 1.5);
+        let tangents: Vec<_> = path
+            .into_iter()
+            .filter(|p| p.x == 0. || p.y == 0. || p.x == 160. || p.y == 64.)
+            .collect();
+        assert_eq!(
+            tangents,
+            [
+                pos2(0., 0.),
+                pos2(148., 0.),
+                pos2(160., 12.),
+                pos2(160., 32.),
+                pos2(112., 64.),
+                pos2(18., 64.),
+                pos2(0., 46.),
+            ]
+        );
+        let wide = Rect::from_min_size(pos2(-13.25, 0.), vec2(16_000., 64.));
+        let mixed = squircle_points_with_corners(wide, radii, DEFAULT_EXTENSION);
+        // Reflecting the right arc across the full width loses precision here.
+        assert!(mixed.contains(&pos2(wide.left() + 12. * DEFAULT_EXTENSION, wide.bottom())));
+    }
+
+    #[test]
+    fn grouped_fill_uses_the_same_convex_path_as_the_clip() {
+        let rect = Rect::from_min_size(pos2(20., 30.), vec2(160., 64.));
+        let radii = [16., 16., 0., 0.];
+        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            fill_squircle_with_corners(&p, rect, radii, 1.5, Color32::BLUE);
+            fill_squircle_with_corners(&p, rect, radii, 1.5, Color32::TRANSPARENT);
+            let outside = p.with_clip_rect(Rect::from_min_max(Pos2::ZERO, rect.min));
+            fill_squircle_with_corners(&outside, rect, radii, 1.5, Color32::RED);
+        });
+        assert_eq!(output.shapes.len(), 1);
+        let Shape::Path(path) = &output.shapes[0].shape else {
+            panic!("expected a convex fill");
+        };
+        assert_eq!(path.fill, Color32::BLUE);
+        assert_eq!(path.points, squircle_points_with_corners(rect, radii, 1.5));
+    }
+
+    #[test]
+    fn mixed_corners_keep_their_winding_as_the_cache_turns_over() {
+        for i in 1..=32 {
+            let rect = Rect::from_min_size(pos2(25.25, 68_000.5), vec2(160., 64.));
+            let radii = [i as f32, 32., (32 - i) as f32, 0.01];
+            let path = squircle_points_with_corners(rect, radii, 2.);
+            assert!(path.len() >= 4);
+            for i in 0..path.len() {
+                assert!(rect.contains(path[i]));
+                let a = path[(i + 1) % path.len()] - path[i];
+                let b = path[(i + 2) % path.len()] - path[(i + 1) % path.len()];
+                assert!(a.x * b.y > a.y * b.x, "{radii:?} at {i}");
+            }
+        }
     }
 
     #[test]

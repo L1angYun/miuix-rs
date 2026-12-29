@@ -16,6 +16,7 @@ fn registry(ctx: &Context) -> Id {
 #[derive(Clone, Copy)]
 pub(crate) struct Host {
     pub id: Id,
+    pub layer: LayerId,
     pub bounds: Rect,
     pub window: bool,
     local: bool,
@@ -25,6 +26,9 @@ impl Host {
     pub fn new(ctx: &Context, id: Id, bounds: Rect, window: bool) -> Self {
         Self {
             id,
+            // Popup memory is local to each viewport, but egui's transform
+            // table is shared. Keep the owner's logical id for Popup::open_id.
+            layer: LayerId::new(Order::Foreground, crate::list_popup::viewport_key(ctx, id)),
             bounds,
             window,
             local: !window && bounds != ctx.screen_rect(),
@@ -90,13 +94,16 @@ impl Host {
     }
 
     pub fn takes_back(self, ctx: &Context) -> bool {
-        Popup::is_id_open(ctx, self.id)
-            && ctx.memory(|m| m.allows_interaction(LayerId::new(Order::Foreground, self.id)))
+        Popup::is_id_open(ctx, self.id) && ctx.memory(|m| m.allows_interaction(self.layer))
     }
 
     // Use the layer that actually received the tap, even if the upper
     // popup was just dismissed earlier in this same pass.
     pub fn tap(self, ctx: &Context) -> Option<Pos2> {
+        self.tap_on(ctx, None)
+    }
+
+    pub(super) fn tap_on(self, ctx: &Context, input: Option<LayerId>) -> Option<Pos2> {
         let pos = ctx.input(|i| {
             i.pointer
                 .any_click()
@@ -110,7 +117,7 @@ impl Host {
             .interaction_snapshot(|i| i.clicked)
             .and_then(|id| ctx.read_response(id));
         let owns = match target {
-            Some(hit) => hit.layer_id == LayerId::new(Order::Foreground, self.id),
+            Some(hit) => hit.layer_id == self.layer || input == Some(hit.layer_id),
             None => self.takes_back(ctx),
         };
         owns.then_some(pos)
@@ -129,7 +136,7 @@ impl Host {
         if self.bounds.contains(pos)
             && !ctx
                 .layer_id_at(pos)
-                .is_some_and(|layer| layer.order >= Order::Foreground && layer.id != self.id)
+                .is_some_and(|layer| layer.order >= Order::Foreground && layer != self.layer)
         {
             ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         }

@@ -191,7 +191,7 @@ fn ordinary_bars_recapture_their_own_prefix_and_release_screen_scratch() -> crat
 }
 
 #[test]
-fn skiko_glass_clips_the_recording_on_every_level_before_blurring() {
+fn skiko_preserves_the_padded_recording_and_limits_the_final_output() {
     // Exposed via the runtime shader cache in Compose Desktop. The largest
     // permitted halo is exactly 9 * 2^2.75, the other edges hit the screen.
     let screen = [720., 1563.];
@@ -202,18 +202,10 @@ fn skiko_glass_clips_the_recording_on_every_level_before_blurring() {
     navigation_bounds(&mut p, screen);
     let (origin, size) = recording_bounds(&p, screen);
     let plan = Plan::new(p[2], size);
-    let mut clips = Vec::new();
-    let bounds = glass_demand(&mut clips, &plan.steps, &p, screen, origin);
-    assert_eq!(
-        clips,
-        [
-            [20, 30, 320, 52],
-            [10, 15, 160, 26],
-            [6, 9, 95, 15],
-            [6, 9, 95, 15],
-            [6, 9, 95, 15]
-        ]
-    );
+    let last = plan.steps.last().unwrap();
+    assert_eq!(last.size, [107, 29]);
+    let (crop, bounds) = glass_crop(last, &p, screen, origin);
+    assert_eq!(crop, [6, 9, 95, 15]);
     assert_eq!(bounds, [6.5 / 107., 9.5 / 29., 100.5 / 107., 23.5 / 29.]);
 }
 
@@ -227,8 +219,7 @@ fn translated_navigation_can_reach_outside_the_frame_without_losing_phase() {
 
 #[test]
 #[ignore = "requires a wgpu adapter"]
-fn glass_clips_each_consumer_without_leaking_the_screen_or_stale_padding() -> crate::gpu::Result<()>
-{
+fn glass_reads_nearby_color_but_never_stale_or_distant_pixels() -> crate::gpu::Result<()> {
     use super::super::GLASS_NAV;
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let ctx = egui::Context::default();
@@ -264,15 +255,19 @@ fn glass_clips_each_consumer_without_leaking_the_screen_or_stale_padding() -> cr
         let other = bar.translate(vec2(4., 3.));
         let ordinary = paint(NAV, other, Color32::WHITE)?;
         let b = paint(GLASS_NAV, bar, Color32::WHITE)?;
+        let again = paint(GLASS_NAV, bar, Color32::BLACK)?;
+        let edge = (89 * 319 + 160) * 4;
+        assert!(a[edge] < b[edge]);
         for y in 88..155 {
             for x in 51..268 {
                 let i = (y * 319 + x) * 4;
-                assert_eq!(&a[i..i + 4], &b[i..i + 4], "bar at {x},{y}");
+                assert_eq!(&a[i..i + 4], &again[i..i + 4], "bar at {x},{y}");
                 assert_eq!(a[i + 3], 255);
             }
         }
         let center = (120 * 319 + 160) * 4;
         assert_eq!(ordinary[center], 128);
+        assert_eq!(a[center..center + 4], b[center..center + 4]);
         assert_ne!(a[center], ordinary[center]);
         let targets = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
         assert!(targets.scratch.is_none() && targets.shared.is_none());
@@ -293,22 +288,15 @@ fn ordinary_consumer_keeps_the_four_to_one_sampling_phase() {
     assert_eq!(origin, [13., 1363.]);
     assert_eq!(size, [695, 200]);
     let plan = Plan::new(p[2], size);
-    let mut clips = Vec::new();
-    glass_demand(&mut clips, &plan.steps, &p, screen, origin);
-    assert_eq!(
-        clips,
-        [
-            [36, 36, 276, 48],
-            [9, 9, 69, 12],
-            [9, 9, 69, 12],
-            [9, 9, 69, 12]
-        ]
-    );
+    let last = plan.steps.last().unwrap();
+    assert_eq!(last.size, [87, 25]);
+    let (crop, _) = glass_crop(last, &p, screen, origin);
+    assert_eq!(crop, [9, 9, 69, 12]);
 }
 
 #[test]
 #[ignore = "requires a wgpu adapter"]
-fn ordinary_bar_colors_are_composited_once_before_the_final_dither() -> crate::gpu::Result<()> {
+fn ordinary_bars_fold_tint_without_stretching_default_dither() -> crate::gpu::Result<()> {
     use super::super::{DOCKED_NAV, FLOATING_NAV};
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let ctx = egui::Context::default();
@@ -342,24 +330,16 @@ fn ordinary_bar_colors_are_composited_once_before_the_final_dither() -> crate::g
             let expected = tint
                 .to_array()
                 .map(|c| (100. + opacity * (c as f32 - 100.)).round() as u8);
-            let mut varied = false;
             for y in 92..111 {
                 for x in 110..165 {
                     let start = (y * 283 + x) * 4;
                     let rgb = &image[start..start + 3];
                     assert_eq!(image[start + 3], 255);
-                    // Dither adds at most 0.0045 per channel to the quantized
-                    // color. The unmodified NAV marker serves plain app bars.
-                    for i in 0..3 {
-                        assert!(
-                            rgb[i].abs_diff(expected[i]) <= u8::from(id != NAV),
-                            "{id:?} {rgb:?} vs {expected:?} at {x},{y}"
-                        );
-                    }
-                    varied |= rgb != &expected[..3];
+                    // The downscaled stack omits anti-banding dither.
+                    // No variation is expected across a constant backdrop.
+                    assert_eq!(rgb, &expected[..3], "{id:?} at {x},{y}");
                 }
             }
-            assert_eq!(varied, id != NAV);
         }
     }
     Ok(())

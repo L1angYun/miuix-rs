@@ -193,8 +193,8 @@ impl GlassMaterial {
     }
 }
 
-// GlassPipeline builds the two color effects once, outside the fragment
-// shader. Keep their uniforms on the stack for the lifetime of one CPU pass.
+// GlassUniforms.buildColorBlendEffect merges the underlay and surface in
+// one pass. Keep up to six uniforms on the stack with no intermediate image.
 pub(super) struct ColorPass {
     layers: [(GlassColorBlendMode, [f32; 4]); 6],
     count: usize,

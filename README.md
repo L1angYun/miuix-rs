@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。当前对照 [Miuix b461048b](https://github.com/compose-miuix-ui/miuix/tree/b461048b56b03983076a7c86d242410c8a1d3553)，仍有可见差异。可查看 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[组件清单](docs/COVERAGE.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。对照基准是 [Miuix abf5e6d](https://github.com/compose-miuix-ui/miuix/tree/abf5e6d526352382cd71c78c518ef249dbc3d51e)。[后续提交 fd21be9](https://github.com/compose-miuix-ui/miuix/commit/fd21be92e00c385788c02f24e6f3eb75209f5a6f) 只调整 Maven 发布流程，组件和示例代码相同。已比较 134 对桌面截图，并回放 3,000 帧底栏手势。仍有像素和滚动时序差异，详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[组件清单](docs/COVERAGE.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 

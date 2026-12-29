@@ -19,7 +19,7 @@
 mod navigation_layout;
 pub use navigation_layout::GlassNavigationLayout;
 
-use crate::{GlassNavigationBar, GlassSurface, Symbol};
+use crate::{EdgeStroke, GlassNavigationBar, GlassSurface, Symbol, glass::BarStroke};
 use egui::{
     Frame, Id, InnerResponse, Margin, Rect, Sense, Shape, TextureId, Ui, UiBuilder, Vec2,
     emath::TSTransform, layers::ShapeIdx, vec2,
@@ -286,7 +286,8 @@ pub struct GlassActionBar<'a> {
     margin: f32,
     visible: bool,
     delay: u64,
-    stroke: f32,
+    stroke: BarStroke,
+    squircle: bool,
     filter: Option<GlassBarFilter>,
 }
 
@@ -302,7 +303,8 @@ impl<'a> GlassActionBar<'a> {
             margin: 24.,
             visible: true,
             delay: 0,
-            stroke: 0.8,
+            stroke: BarStroke::Width(0.8),
+            squircle: true,
             filter: None,
         }
     }
@@ -341,8 +343,19 @@ impl<'a> GlassActionBar<'a> {
         self.delay = delay;
         self
     }
+    /// Use the theme's Middle lights with this width. Zero removes the rim.
     pub fn stroke_width(mut self, width: f32) -> Self {
-        self.stroke = width;
+        self.stroke.set_width(width);
+        self
+    }
+    /// Replace the capsule's bloom stroke. Pass `None` to keep only its shadow.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.stroke = BarStroke::Custom(stroke.into());
+        self
+    }
+    /// Follow the same capsule and press shape setting as the navigation bar.
+    pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.squircle = enabled;
         self
     }
     pub fn foreground_filter(mut self, filter: GlassBarFilter) -> Self {
@@ -377,10 +390,11 @@ impl<'a> GlassActionBar<'a> {
         let mut placeholder = 0;
         let mut bar = GlassNavigationBar::new(&mut placeholder, self.labels)
             .default_window_insets_padding(self.padding)
+            .squircle_enabled(self.squircle)
             .surface_alpha(self.alpha)
             .font_scale(self.scale)
-            .stroke_width(self.stroke)
             .horizontal_margin(self.margin);
+        bar.stroke = self.stroke;
         if let Some(texture) = self.texture {
             bar = bar.backdrop_texture(texture);
         }
@@ -454,6 +468,69 @@ impl GlassFloatingToolbar {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+    #[test]
+    fn action_and_navigation_share_all_bloom_presets_and_shape_modes() {
+        for dark in [false, true] {
+            let ctx = Context::default();
+            crate::Colors::fixed(dark).apply(&ctx);
+            let draw = |actions: bool, squircle: bool, stroke: Option<EdgeStroke>| {
+                let out = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 120.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                let labels = ["", "", "", ""];
+                                let texture = TextureId::User(3);
+                                if actions {
+                                    GlassActionBar::new(&labels)
+                                        .backdrop_texture(texture)
+                                        .squircle_enabled(squircle)
+                                        .edge_stroke(stroke)
+                                        .show(ui);
+                                } else {
+                                    let mut selected = 0;
+                                    ui.add(
+                                        GlassNavigationBar::new(&mut selected, &labels)
+                                            .backdrop_texture(texture)
+                                            .squircle_enabled(squircle)
+                                            .edge_stroke(stroke),
+                                    );
+                                }
+                            });
+                    },
+                );
+                out.shapes
+                    .into_iter()
+                    .find_map(|entry| match entry.shape {
+                        Shape::Mesh(mesh) if mesh.texture_id == TextureId::default() => Some(mesh),
+                        _ => None,
+                    })
+                    .expect("capsule rim and shadow")
+            };
+            for squircle in [false, true] {
+                for stroke in [
+                    None,
+                    Some(EdgeStroke::small(dark)),
+                    Some(EdgeStroke::middle(dark)),
+                    Some(EdgeStroke::big(dark)),
+                ] {
+                    let action = draw(true, squircle, stroke);
+                    let nav = draw(false, squircle, stroke);
+                    assert!(std::sync::Arc::ptr_eq(&action, &nav));
+                    assert_eq!(
+                        action.vertices.iter().any(|v| v.color.r() > 0),
+                        stroke.is_some()
+                    );
+                    assert!(action.vertices.iter().any(|v| v.color.a() > 0));
+                }
+            }
+        }
+    }
 
     #[test]
     fn delayed_entry_keeps_the_spring_and_linear_fade_independent() {

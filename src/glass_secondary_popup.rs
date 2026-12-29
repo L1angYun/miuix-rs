@@ -25,50 +25,20 @@
 use crate::{
     GlassSurface, Palette,
     glass_popup::{
-        OutsidePress, clear_transform, dismiss_layer, outside_release, popup_rows, release_targets,
-        replay_layer, spring,
+        GlassPopupSizing, OutsidePress, clear_transform, dismiss_layer, outside_release,
+        popup_rows, release_targets, replay_layer, spring,
     },
     list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_state, viewport_key},
+    typography::TextStyles,
 };
 use egui::{
     Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
     Ui, Vec2, emath::TSTransform, pos2, vec2,
 };
-use std::{
-    hash::Hash,
-    sync::atomic::{AtomicU32, Ordering},
-};
+use std::hash::Hash;
 
 #[cfg(test)]
 mod tests;
-
-// GlassIconDropdownMenu copies the primary width into sizing.minWidth.
-// Collect the natural child widths in the same layout pass, including rows
-// below the scroll clip. Arbitrary standalone content keeps its fixed width.
-const MEASURE: &str = "miuix.glass.secondary.intrinsic";
-
-#[derive(Default)]
-pub(crate) struct IntrinsicWidth(AtomicU32);
-
-impl IntrinsicWidth {
-    pub(crate) fn observe(&self, width: f32) {
-        if width.is_finite() && width > 0. {
-            // Nonnegative finite floats sort in bit order. A UiStack tag must
-            // be Sync, but is only observed within this one synchronous pass.
-            self.0.fetch_max(width.to_bits(), Ordering::Relaxed);
-        }
-    }
-
-    fn width(&self) -> f32 {
-        f32::from_bits(self.0.load(Ordering::Relaxed))
-    }
-}
-
-pub(crate) fn intrinsic_measure(ui: &Ui) -> Option<&IntrinsicWidth> {
-    ui.stack()
-        .iter()
-        .find_map(|s| s.tags().get_downcast(MEASURE))
-}
 
 /// Align the panel to its row's start edge and shift it into the safe area.
 /// A submenu near the bottom slides upward without flipping above its anchor.
@@ -172,6 +142,7 @@ struct Picture {
 struct State {
     motion: Motion,
     picture: Option<Picture>,
+    custom_probe: Vec2,
     anchor: Option<Rect>,
     frame: Option<Rect>,
     previous_focus: Option<Id>,
@@ -184,6 +155,12 @@ impl State {
     }
 }
 
+struct Rows<M, C> {
+    styles: Option<TextStyles>,
+    measure: Option<M>,
+    content: C,
+}
+
 /// A caller-controlled submenu with an independent interaction layer.
 ///
 /// The caller owns the open flag. A back key, an outside release or
@@ -193,9 +170,7 @@ pub struct GlassSecondaryPopup<'a> {
     id: Id,
     anchor: Rect,
     surface: GlassSurface,
-    width: f32,
-    max_height: f32,
-    safe_margin: f32,
+    sizing: GlassPopupSizing,
     bounds: Option<Rect>,
     rtl: bool,
     radius: f32,
@@ -209,13 +184,15 @@ pub struct GlassSecondaryPopup<'a> {
 impl<'a> GlassSecondaryPopup<'a> {
     /// The anchor is the clicked primary row in global, logical coordinates.
     pub fn new(id_salt: impl Hash, anchor_bounds: Rect) -> Self {
+        let mut sizing = GlassPopupSizing::default();
+        sizing.min_width = anchor_bounds
+            .width()
+            .clamp(sizing.min_width, sizing.max_width);
         Self {
             id: Id::new(("miuix.glass.secondary", id_salt)),
             anchor: anchor_bounds,
             surface: GlassSurface::new(),
-            width: anchor_bounds.width().clamp(200., 288.),
-            max_height: 416.,
-            safe_margin: 12.,
+            sizing,
             bounds: None,
             rtl: false,
             radius: 24.,
@@ -239,24 +216,32 @@ impl<'a> GlassSecondaryPopup<'a> {
         self
     }
 
+    /// Set the secondary panel's limits. A subsequent width override matches
+    /// the measured primary panel, as in the cascading glass menu.
+    pub fn sizing(mut self, sizing: GlassPopupSizing) -> Self {
+        self.sizing = sizing.sanitized();
+        self
+    }
+
     /// Use the primary panel's measured width, subject to the host bounds.
     pub fn width(mut self, width: f32) -> Self {
         if width.is_finite() {
-            self.width = width.max(1.);
+            self.sizing.min_width = width.max(1.);
+            self.sizing.max_width = self.sizing.max_width.max(self.sizing.min_width);
         }
         self
     }
 
     pub fn max_height(mut self, height: f32) -> Self {
         if height.is_finite() {
-            self.max_height = height.max(1.);
+            self.sizing.max_height = height.max(1.);
         }
         self
     }
 
     pub fn safe_margin(mut self, margin: f32) -> Self {
         if margin.is_finite() {
-            self.safe_margin = margin.max(0.);
+            self.sizing.safe_margin = margin.max(0.);
         }
         self
     }
@@ -335,20 +320,35 @@ impl<'a> GlassSecondaryPopup<'a> {
     /// Return live content while open. During dismissal only a retained display
     /// list is replayed, so the parent can immediately accept the next press.
     pub fn show<R>(
+        self,
+        ctx: &Context,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> Option<InnerResponse<R>> {
+        self.show_with(ctx, open, None, None::<fn(&Ui, bool) -> Vec2>, content)
+    }
+
+    pub(crate) fn show_with<R>(
         mut self,
         ctx: &Context,
         open: &mut bool,
+        styles: Option<TextStyles>,
+        measure: Option<impl FnOnce(&Ui, bool) -> Vec2>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
         let key = viewport_key(ctx, self.id.with("state"));
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<State>(key))
             .unwrap_or_default();
+        if !*open && state.anchor.is_none() {
+            return None;
+        }
         let screen = ctx.screen_rect();
         let host = self
             .bounds
             .map_or(screen, |bounds| screen.intersect(bounds));
-        let allowed = host.is_positive() && host.size().min_elem() > self.safe_margin * 2.;
+        self.sizing = self.sizing.constrained(host, ctx.pixels_per_point());
+        let allowed = host.is_positive() && self.sizing.maximum().min_elem() > 0.;
         let opening = *open && !state.motion.open;
         let valid_anchor = self.anchor.is_finite() && self.anchor.is_positive();
         if opening && (!allowed || !valid_anchor) {
@@ -385,7 +385,18 @@ impl<'a> GlassSecondaryPopup<'a> {
         state.motion.update(now, *open, self.back, animate);
         let mut output = None;
         if *open {
-            let result = self.layout(ctx, layer, host, anchor, &mut state, content);
+            let result = self.layout(
+                ctx,
+                layer,
+                host,
+                anchor,
+                &mut state,
+                Rows {
+                    styles,
+                    measure,
+                    content,
+                },
+            );
             if result.response.should_close() {
                 *open = false;
                 requested = true;
@@ -431,11 +442,11 @@ impl<'a> GlassSecondaryPopup<'a> {
             } else {
                 // The row anchor and the collapsing panel must move together.
                 let size = picture.settled.size();
-                let fit = fit_recording(size, host.size() - Vec2::splat(self.safe_margin * 2.));
+                let fit = fit_recording(size, self.sizing.maximum());
                 let end = place_glass_secondary_popup(
                     anchor,
                     size * fit,
-                    self.safe_margin,
+                    self.sizing.safe_margin,
                     host,
                     self.rtl,
                 );
@@ -452,7 +463,7 @@ impl<'a> GlassSecondaryPopup<'a> {
             } else {
                 (layer, 1.)
             };
-            if alpha > 0. && host.is_positive() && !ctx.will_discard() {
+            if alpha > 0. && allowed && !ctx.will_discard() {
                 let mut painter = ctx
                     .layer_painter(replay_layer(ctx, parent))
                     .with_clip_rect(host);
@@ -483,20 +494,15 @@ impl<'a> GlassSecondaryPopup<'a> {
         host: Rect,
         anchor: Rect,
         state: &mut State,
-        content: impl FnOnce(&mut Ui) -> R,
+        rows: Rows<impl FnOnce(&Ui, bool) -> Vec2, impl FnOnce(&mut Ui) -> R>,
     ) -> InnerResponse<R> {
-        let available = host.size() - Vec2::splat(self.safe_margin * 2.);
-        let minimum = self.width.min(available.x);
-        let maximum = if self.primary.is_some() {
-            288_f32.min(available.x).max(minimum)
-        } else {
-            minimum
-        };
+        let minimum = self.sizing.min_width;
+        let maximum = self.sizing.max_width;
         let width = state
             .picture
             .as_ref()
             .map_or(minimum, |p| p.settled.width().clamp(minimum, maximum));
-        let size = vec2(width, self.max_height.min(available.y));
+        let size = vec2(width, self.sizing.max_height);
         let height = state
             .picture
             .as_ref()
@@ -505,7 +511,7 @@ impl<'a> GlassSecondaryPopup<'a> {
             place_glass_secondary_popup(
                 anchor,
                 vec2(width, height),
-                self.safe_margin,
+                self.sizing.safe_margin,
                 host,
                 self.rtl,
             )
@@ -515,14 +521,7 @@ impl<'a> GlassSecondaryPopup<'a> {
         ctx.set_transform_layer(layer, transform);
         let local_host = transform.inverse() * host;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-        let mut popup = Area::new(self.id);
-        if maximum > minimum {
-            popup = popup.info(
-                egui::UiStackInfo::new(egui::UiKind::GenericArea)
-                    .with_tag_value(MEASURE, IntrinsicWidth::default()),
-            );
-        }
-        let mut area = popup
+        let mut area = Area::new(self.id)
             .order(Order::Foreground)
             .movable(false)
             .sense(Sense::hover())
@@ -535,25 +534,55 @@ impl<'a> GlassSecondaryPopup<'a> {
                 dismiss_layer(ui, self.id, local_host);
                 ui.set_clip_rect(frame.intersect(local_host));
                 ui.set_opacity(1.);
-                ui.set_width(size.x);
                 let palette = Palette::of(ui);
-                let (inner, scroll) = popup_rows(ui, size.y, self.padding, self.rtl, content);
-                let measured = intrinsic_measure(ui).map_or(minimum, IntrinsicWidth::width);
-                (inner, scroll, palette, measured.clamp(minimum, maximum))
+                let layout = |ui: &mut Ui| {
+                    let custom = rows.measure.is_none().then_some(maximum > minimum);
+                    let probe = rows
+                        .measure
+                        .map_or(state.custom_probe, |measure| measure(ui, maximum > minimum));
+                    let intrinsic = probe + self.padding.sum();
+                    let measured = intrinsic.x.clamp(minimum, maximum);
+                    ui.set_width(measured);
+                    let height = if probe.y > 0. {
+                        intrinsic.y.min(size.y)
+                    } else {
+                        size.y
+                    };
+                    let (inner, scroll, next) =
+                        popup_rows(ui, height, self.padding, self.rtl, custom, rows.content);
+                    let target = if custom.is_some() {
+                        (next.x + self.padding.sum().x).clamp(minimum, maximum)
+                    } else {
+                        measured
+                    };
+                    (inner, scroll, palette, target, next)
+                };
+                if let Some(styles) = rows.styles {
+                    styles.scope(ui, layout).inner
+                } else {
+                    layout(ui)
+                }
             });
-        let (inner, scroll, palette, measured) = area.inner;
-        let settled = place(measured, area.response.rect.height().min(size.y));
+        let (inner, scroll, palette, measured, probe) = area.inner;
+        let measured_height = if probe.y > 0. {
+            (probe.y + self.padding.sum().y).min(size.y)
+        } else {
+            area.response.rect.height().min(size.y)
+        };
+        let settled = place(measured, measured_height);
         let actual = self.clip(anchor, settled, state.motion.fraction());
         let tolerance = 0.5 / ctx.pixels_per_point();
         if actual.min.distance(frame.min) > tolerance
             || (measured - width).abs() > tolerance
             || (actual.height() - frame.height()).abs() > tolerance
+            || (state.custom_probe - probe).abs().max_elem() > tolerance
         {
             ctx.request_discard("Align secondary menu to its measured rows");
             if !ctx.will_discard() {
                 ctx.request_repaint();
             }
         }
+        state.custom_probe = probe;
         let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
             origin: area.response.rect.min,

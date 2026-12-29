@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassShape.kt, GlassShadow.kt and GlassShaderCore.kt (Apache-2.0).
 
-use crate::geometry::{DEFAULT_EXTENSION, squircle_points_with_extension};
+use crate::geometry::{DEFAULT_EXTENSION, squircle_points_with_corners};
 use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
 
 /// The corners are ordered top-start, top-end, bottom-end, bottom-start.
@@ -77,38 +77,7 @@ impl GlassShape {
 
     /// The clockwise path shared by the material, lighting and shadow.
     pub fn contour(self, rect: Rect, rtl: bool) -> Vec<Pos2> {
-        if !rect.is_positive() || !rect.is_finite() || !rect.size().is_finite() {
-            return vec![];
-        }
-        let [tl, tr, br, bl] = self.radii(rect.size(), rtl);
-        if tl == tr && tl == br && tl == bl {
-            return squircle_points_with_extension(rect, tl, self.extension);
-        }
-        // Reflect one quadrant of the shared squircle geometry per corner.
-        // Each quadrant keeps the same independent X/Y span limits.
-        let center = rect.center();
-        let mut path = Vec::new();
-        for (corner, radius) in [tr, br, bl, tl].into_iter().enumerate() {
-            let mut arc = squircle_points_with_extension(rect, radius, self.extension);
-            arc.retain(|p| p.x >= center.x && p.y <= center.y);
-            if corner == 1 || corner == 3 {
-                arc.reverse();
-            }
-            for mut p in arc {
-                if corner >= 2 {
-                    p.x = rect.left() + (rect.right() - p.x);
-                }
-                if corner == 1 || corner == 2 {
-                    p.y = rect.bottom() - (p.y - rect.top());
-                }
-                path.push(p);
-            }
-        }
-        path.dedup();
-        if path.first() == path.last() {
-            path.pop();
-        }
-        path
+        squircle_points_with_corners(rect, self.radii(rect.size(), rtl), self.extension)
     }
 }
 
@@ -162,14 +131,17 @@ impl GlassShadow {
         const STEPS: usize = 8;
         let samples = std::array::from_fn::<_, { STEPS + 1 }, _>(|i| {
             let t = i as f32 / STEPS as f32;
-            (
-                reach * t,
-                self.color.gamma_multiply(alpha * (1.0 - t).powf(exponent)),
-            )
+            let color = match i {
+                0 => self.color.gamma_multiply(alpha),
+                STEPS => Color32::TRANSPARENT,
+                _ => self.color.gamma_multiply(alpha * (1.0 - t).powf(exponent)),
+            };
+            (reach * t, color)
         });
         // The offset silhouette is solid inside. Rounded joins outside sharp
         // vertices keep the distance field continuous around square corners.
         let count = points.len();
+        mesh.reserve_vertices(count * (STEPS + 1));
         for (i, &point) in points.iter().enumerate() {
             let a = (point - points[(i + count - 1) % count])
                 .normalized()

@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from DrawBackdropModifier.kt (Apache-2.0).
 
-use super::{
-    BackdropEffect, BackdropSample, BlurBlendMode, blend::composite_content, software::PixelGrid,
-};
+use super::{BackdropSample, BlurBlendMode, blend::composite_content, software::PixelGrid};
 use egui::{Color32, ColorImage, Rect, TextureId, emath::TSTransform, epaint::ClippedShape};
 
 /// Commands surrounding the filtered backdrop, in consumer layer points.
@@ -56,8 +54,10 @@ pub struct BackdropRegion {
 impl BackdropSample<'_> {
     /// Composite a visible panel or tile, loading external textures on demand
     /// as in [Self::image_with]. Returns `None` for an empty clip, unsupported
-    /// content blend, missing texture, visible paint callback or oversized tile
-    /// (including its filter padding). The screen itself can exceed the limit.
+    /// content blend, missing visible texture, visible paint callback or oversized
+    /// tile (including its filter padding). The screen itself can exceed the limit.
+    /// A layer discarded by the blend mode needs no texture or drawing commands.
+    /// For a reusable Miuix outline or transformed UI, see [super::BackdropClip].
     ///
     /// ```
     /// # fn panel(ui: &egui::Ui, source: &miuix::LayerBackdrop, rect: egui::Rect) {
@@ -79,6 +79,15 @@ impl BackdropSample<'_> {
     pub fn render_region<'a>(
         &self,
         pipeline: &BackdropPipeline<'_>,
+        texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
+    ) -> Option<BackdropRegion> {
+        self.render_layers(pipeline, TSTransform::IDENTITY, texture)
+    }
+
+    pub(super) fn render_layers<'a>(
+        &self,
+        pipeline: &BackdropPipeline<'_>,
+        consumer: TSTransform,
         mut texture: impl FnMut(TextureId) -> Option<&'a ColorImage>,
     ) -> Option<BackdropRegion> {
         if !pipeline.clip_rect.is_positive()
@@ -86,8 +95,8 @@ impl BackdropSample<'_> {
         {
             return None;
         }
-        let grid = PixelGrid::new(self)?;
-        let visible = (grid.to_pixels * pipeline.clip_rect)
+        let grid = PixelGrid::new(self, consumer.scaling)?;
+        let visible = (grid.to_pixels * (consumer * pipeline.clip_rect))
             .intersect(grid.surface)
             .intersect(grid.screen);
         let bounds = Rect::from_min_max(visible.min.round(), visible.max.round());
@@ -97,6 +106,15 @@ impl BackdropSample<'_> {
         let size = [bounds.width() as usize, bounds.height() as usize];
         let transform = grid.local(bounds);
         let clear = || ColorImage::filled(size, Color32::TRANSPARENT);
+        let region = |image| {
+            Some(BackdropRegion {
+                rect: grid.to_pixels.inverse() * bounds,
+                image,
+            })
+        };
+        if matches!(pipeline.mask, Some([])) {
+            return region(clear());
+        }
         let paint = |target: &mut ColorImage, commands: &[ClippedShape], textures: &mut _| {
             if commands.is_empty() {
                 return Some(());
@@ -104,51 +122,58 @@ impl BackdropSample<'_> {
             // Only the captured backdrop originates in the source layer.
             BackdropSample {
                 shapes: commands,
-                to_consumer: TSTransform::IDENTITY,
+                to_consumer: consumer,
                 ..*self
             }
             .draw_into(target, transform, textures)
         };
 
-        let input = if self
-            .effects
-            .passes()
-            .iter()
-            .any(|p| matches!(p, BackdropEffect::Blur { .. }))
-        {
-            self.filter_bounds(&grid, visible)
-        } else {
-            // Local color passes never need a texture outside the tile.
-            let crop = visible.intersect(grid.input);
-            let input = Rect::from_min_max(crop.min.round(), crop.max.round());
-            input.is_positive().then_some(input)
+        // These Porter-Duff operators discard one or both isolated layers.
+        // In particular an empty DstIn mask should not render a blurred page.
+        use BlurBlendMode::{Clear, Dst, DstAtop, DstIn, Modulate, Src, SrcIn, SrcOut, SrcOver};
+        let mode = match pipeline.content_blend {
+            SrcIn | DstIn | SrcOut | DstAtop | Modulate if pipeline.content.is_empty() => Clear,
+            mode => mode,
         };
-        let mut image = if pipeline.behind.is_empty() && input == Some(bounds) {
+        let discard_surface = matches!(mode, Clear | Src);
+        let input = if discard_surface {
+            None
+        } else {
+            self.filter_bounds(&grid, visible)
+        };
+        let mut image = if discard_surface {
+            clear()
+        } else if let Some(input) = input
+            && pipeline.behind.is_empty()
+            && input.0 == bounds
+        {
             // Reuse the filtered allocation when no padding needs trimming.
-            self.filtered(&grid, bounds, &mut texture)?
+            self.filtered(&grid, input, mode == SrcOver, &mut texture)?
         } else {
             let mut image = clear();
             paint(&mut image, pipeline.behind, &mut texture)?;
             if let Some(input) = input {
-                let source = self.filtered(&grid, input, &mut texture)?;
+                let source = self.filtered(&grid, input, mode == SrcOver, &mut texture)?;
                 overlay(
                     &mut image,
                     bounds,
                     &source,
-                    input,
+                    input.0,
                     pipeline.behind.is_empty(),
                 );
             }
             image
         };
-        paint(&mut image, pipeline.surface, &mut texture)?;
+        if !discard_surface {
+            paint(&mut image, pipeline.surface, &mut texture)?;
+        }
         let mut scratch = None;
-        if pipeline.content_blend == BlurBlendMode::SrcOver {
+        if matches!(mode, SrcOver | Src) {
             paint(&mut image, pipeline.content, &mut texture)?;
-        } else {
+        } else if !matches!(mode, Clear | Dst) {
             let mut layer = clear();
             paint(&mut layer, pipeline.content, &mut texture)?;
-            composite_content(&mut image.pixels, &layer.pixels, pipeline.content_blend);
+            composite_content(&mut image.pixels, &layer.pixels, mode);
             scratch = Some(layer);
         }
         paint(&mut image, pipeline.front, &mut texture)?;
@@ -162,10 +187,7 @@ impl BackdropSample<'_> {
             paint(&mut layer, mask, &mut texture)?;
             composite_content(&mut image.pixels, &layer.pixels, BlurBlendMode::DstIn);
         }
-        Some(BackdropRegion {
-            rect: grid.to_pixels.inverse() * bounds,
-            image,
-        })
+        region(image)
     }
 }
 

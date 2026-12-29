@@ -27,7 +27,7 @@ impl EdgeLightSource {
         }
     }
 
-    fn strength(self, normal: Vec2, z: f32, peak: EdgePeak, sign: f32) -> f32 {
+    pub(crate) fn strength(self, normal: Vec2, z: f32, peak: EdgePeak, sign: f32) -> f32 {
         let axis = vec2(self.x - 0.5, self.y - 0.7);
         let length = (axis.length_sq() + self.z * self.z).sqrt().max(1e-6);
         let projected = normal.dot(axis) / length;
@@ -100,6 +100,13 @@ impl EdgeStroke {
     }
 
     fn at(self, profile: &StrokeProfile, coord: Vec2, normal: Vec2, d: f32) -> [f32; 3] {
+        // GlassShaderCore rejects the stroke's interior independently of
+        // the wider rim. The unrounded half-size defines this cutoff.
+        let delta = coord - profile.half;
+        let bevel = profile.radii[StrokeProfile::corner(delta)].max(self.bevel);
+        if delta.x.abs() < profile.half.x - bevel && delta.y.abs() < profile.half.y - bevel {
+            return [0.0; 3];
+        }
         let band = smooth(d + self.width).powi(2);
         let (n, z) = profile.rim_normal(coord, normal, d, self.bevel);
         let a = self.primary.strength(n, z, self.peak, -1.0);
@@ -308,6 +315,10 @@ pub(crate) fn lighting(
             let inset = (d / density).max(-rect.size().min_elem() * 0.5);
             let bounds = rect.expand(inset);
             let pos = (pt + normal * inset).max(bounds.min).min(bounds.max);
+            if coverage <= 0.0 {
+                mesh.colored_vertex(pos, Color32::TRANSPARENT);
+                continue;
+            }
             let a = stroke.as_ref().map_or([0.0; 3], |(s, profile)| {
                 s.at(profile, (pos - rect.min) * density, normal, d)
             });
@@ -339,6 +350,22 @@ mod tests {
             xy / len
         );
         assert!((z - height / len).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_wide_stroke_stops_inside_the_bevel_even_when_the_rim_extends_farther() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(81., 41.));
+        let points = GlassShape::RECTANGLE.contour(rect, false);
+        let profile = StrokeProfile::new(&points, rect, 1.);
+        let stroke = EdgeStroke {
+            width: 6.,
+            bevel: 2.,
+            color: Color32::RED,
+            ..EdgeStroke::middle(false)
+        };
+        let at = |y| stroke.at(&profile, vec2(40.5, y), -Vec2::Y, -y);
+        assert!(at(2.)[0] > 0.);
+        assert_eq!(at(2.25), [0.; 3]);
     }
 
     #[test]

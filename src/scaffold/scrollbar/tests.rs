@@ -93,6 +93,21 @@ fn resizing_a_held_thumb_recomputes_the_scale_for_both_axes_and_directions() {
 }
 
 #[test]
+fn fractional_track_padding_clears_a_tall_pinned_header() {
+    let padding = MarginF32 {
+        top: 302.25,
+        bottom: 82.5,
+        ..Default::default()
+    };
+    let mut s = Scene::default();
+    let bar = VerticalScrollBar::new()
+        .fade(false)
+        .track_padding_f32(padding);
+    let (r, _) = s.step(bar, 600., 0., vec![]);
+    assert_eq!((r.rect.top(), r.rect.bottom()), (302.25, 517.5));
+}
+
+#[test]
 fn only_main_axis_padding_shortens_the_track() {
     let padding = Margin {
         left: 20,

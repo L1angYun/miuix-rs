@@ -1,13 +1,16 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from Glass.kt and the noise dither shader in Shaders.kt (Apache-2.0).
+// Adapted from Glass.kt, BackdropEffectScope.kt and MaterialAgsl.kt (Apache-2.0).
 
 use super::{
     GlassMaterial, GlassShape,
     material::{ColorPass, map_rgb},
 };
 use crate::{
-    backdrop::{BackdropEffects, BackdropSample, LayerBackdrop, blur_image},
+    backdrop::{
+        BackdropEffects, BackdropSample, LayerBackdrop, MAX_OFFSCREEN_PX, NOISE_GRAIN_THRESHOLD,
+        blur_image_with, map_runs,
+    },
     glass_style::{GlassDefaults, GlassStyle},
 };
 use egui::{
@@ -95,18 +98,20 @@ impl GlassMaterialRequest {
 
     fn apply_colors(&self, image: &mut ColorImage, noise: f32) {
         let pass = ColorPass::new(self.underlay, self.material, self.alpha);
-        let dither_enabled = noise.is_finite() && noise > 0.0;
-        if pass.is_empty() && !dither_enabled {
+        // Adjacent samples often have the same quantized color after blur.
+        if !noise.is_finite() || noise <= 0.0 {
+            if !pass.is_empty() {
+                map_runs(image, |pixel| map_rgb(pixel, |rgb| pass.apply(rgb)));
+            }
             return;
         }
-        let origin = (self.rect.min - self.screen_rect.min) * self.pixels_per_point;
-        let width = image.width().max(1);
-        // Adjacent samples often have the same quantized color after blur.
-        // Reuse the straight result only, so noise stays local to each pixel.
+        // With inline noise only reuse the unquantized blend. The hash
+        // takes the child shader's texel coordinates, including its padding.
+        let width = image.width();
         let mut previous = Color32::TRANSPARENT;
         let mut blended = [0.0; 3];
         for (y, row) in image.pixels.chunks_mut(width).enumerate() {
-            let y = y as f32 + 0.5 - origin.y;
+            let y = y as f32 + 0.5;
             for (x, pixel) in row.iter_mut().enumerate() {
                 let color = *pixel;
                 if color.a() == 0 {
@@ -117,12 +122,30 @@ impl GlassMaterialRequest {
                         previous = color;
                         blended = pass.apply(rgb);
                     }
-                    if dither_enabled {
-                        dither(blended, x as f32 + 0.5 - origin.x, y, noise)
-                    } else {
-                        blended
-                    }
+                    dither(blended, x as f32 + 0.5, y, noise)
                 });
+            }
+        }
+    }
+
+    // DrawBackdropModifier.drawUpscaledLayer uses a separate component-sized
+    // noise layer. Its origin is the panel, not the cropped source texture.
+    fn apply_grain(&self, image: &mut ColorImage, crop: Vec2) {
+        let origin = (self.rect.min - self.screen_rect.min) * self.pixels_per_point - crop;
+        let end = origin + self.rect.size() * self.pixels_per_point;
+        let x = origin.x.floor() as usize..(end.x.ceil() as usize).min(image.width());
+        let y = origin.y.floor() as usize..(end.y.ceil() as usize).min(image.height());
+        if x.is_empty() || y.is_empty() {
+            return;
+        }
+        let width = image.width();
+        for row in y {
+            let start = row * width;
+            let pixels = &mut image.pixels[start + x.start..start + x.end];
+            let y = row as f32 + 0.5 - origin.y;
+            for (col, pixel) in x.clone().zip(pixels) {
+                let x = col as f32 + 0.5 - origin.x;
+                *pixel = map_rgb(*pixel, |rgb| dither(rgb, x, y, self.noise_coefficient));
             }
         }
     }
@@ -147,8 +170,48 @@ impl StyledGlassMaterialRequest {
 
     /// Apply this style to an unfiltered full-screen capture.
     pub fn render_image(&self, image: &mut ColorImage) {
-        blur_image(image, Vec2::splat(self.request.blur_radius_px()));
-        self.apply_to_blurred(image);
+        self.render_region(image, Vec2::ZERO);
+    }
+
+    fn render_region(&self, image: &mut ColorImage, crop: Vec2) {
+        let panel = &self.request;
+        let radius = Vec2::splat(panel.blur_radius_px());
+        // GlassEffect represents a style-only blur with a transparent
+        // placeholder material. At 1x the blur itself can finish the stack.
+        let blur_only = !panel.shading
+            && panel.underlay.is_none()
+            && panel.material.layers().all(|layer| layer.srgba[3] == 0);
+        let noise = panel.noise_coefficient;
+        let inline_noise = if blur_only { noise } else { 0.0 };
+        let mut grain = false;
+        blur_image_with(image, radius, inline_noise, |level, scale| {
+            // Fine dither would turn into blotches on upscale. Visible
+            // grain stays inline only for oversized offscreen surfaces.
+            let density = panel.pixels_per_point;
+            let visible = noise.is_finite() && noise > NOISE_GRAIN_THRESHOLD;
+            grain = scale > 1.0
+                && visible
+                && panel.rect.size().max_elem() * density <= MAX_OFFSCREEN_PX;
+            let inline = scale <= 1.0 || (visible && !grain);
+            if blur_only && (scale <= 1.0 || !inline) {
+                return;
+            }
+            // GlassUniforms measures all lengths in the blur layer's texels.
+            // Run both color blending and the optical shader on that layer,
+            // so even the subpixel integration footprint follows the blur.
+            let mut layer = *self;
+            layer.request.noise_coefficient = if inline { noise } else { 0.0 };
+            if panel.shading {
+                if crop != Vec2::ZERO {
+                    layer.request.screen_rect = panel.screen_rect.translate(crop / density);
+                }
+                layer.request.pixels_per_point /= scale;
+            }
+            layer.apply_to_blurred(level);
+        });
+        if grain {
+            self.request.apply_grain(image, crop);
+        }
     }
 
     /// Render from a layer recorded this pass, including the font atlas.
@@ -182,14 +245,14 @@ impl StyledGlassMaterialRequest {
         } else {
             sample.rect
         };
-        let mut image = BackdropSample {
+        BackdropSample {
             effects: &effects,
             rect,
             ..sample
         }
-        .image_with(texture)?;
-        self.apply_to_blurred(&mut image);
-        Some(image)
+        .image_with_filter(texture, |region, origin| {
+            self.render_region(region, origin.to_vec2());
+        })
     }
 
     /// Render into a dedicated, caller-retained texture slot. Pass the same
@@ -263,38 +326,20 @@ impl StyledGlassMaterialRequest {
         })
     }
 
-    /// Keep noise out of the refraction taps. Unshaded surfaces can combine
-    /// their color and noise operations in a single pass.
+    /// Apply glass directly on an already blurred grid. The final shader
+    /// adds dither before quantization and keeps it out of refraction taps.
     pub fn apply_to_blurred(&self, image: &mut ColorImage) {
-        let panel = &self.request;
-        let noise = panel.noise_coefficient;
-        if !panel.shading {
-            panel.apply_colors(image, noise);
-            return;
-        }
         if image.pixels.is_empty()
             || image.width().checked_mul(image.height()) != Some(image.pixels.len())
         {
             return;
         }
-        panel.apply_colors(image, 0.);
-        if let Some(area) = super::refraction::shade(image, panel, self.style, self.tint)
-            && noise.is_finite()
-            && noise > 0.
-        {
-            let origin = (panel.rect.min - panel.screen_rect.min) * panel.pixels_per_point;
-            let width = image.width();
-            for y in area.top() as usize..area.bottom() as usize {
-                for x in area.left() as usize..area.right() as usize {
-                    let pixel = &mut image.pixels[y * width + x];
-                    *pixel = dither_pixel(
-                        *pixel,
-                        x as f32 + 0.5 - origin.x,
-                        y as f32 + 0.5 - origin.y,
-                        noise,
-                    );
-                }
-            }
+        let panel = &self.request;
+        if panel.shading {
+            panel.apply_colors(image, 0.);
+            let _ = super::refraction::shade(image, panel, self.style, self.tint);
+        } else {
+            panel.apply_colors(image, panel.noise_coefficient);
         }
     }
 }
@@ -328,7 +373,10 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn new(panel: StyledGlassMaterialRequest, sample: &BackdropSample<'_>) -> Self {
+    fn new(mut panel: StyledGlassMaterialRequest, sample: &BackdropSample<'_>) -> Self {
+        // Directional lights belong exclusively to the front mesh. A tilt
+        // must not invalidate the cached blur, color and refraction texture.
+        panel.style.light = GlassDefaults::STYLE.light;
         Self {
             panel,
             viewport: sample.ctx.viewport_id(),
@@ -391,16 +439,15 @@ pub(crate) fn dither_pixel(color: Color32, x: f32, y: f32, coefficient: f32) -> 
     }
 }
 
-// NOISE_DITHER_SHADER. Work in straight channels so map_rgb multiplies the
-// noise by coverage along with the color. Shader fract also wraps negatives.
-fn dither([r, g, b]: [f32; 3], x: f32, y: f32, coefficient: f32) -> [f32; 3] {
+// MaterialAgsl.HashDither adds one triangular variate to all channels, so
+// neutral surfaces stay neutral. The caller clamps and premultiplies once.
+pub(crate) fn dither(rgb: [f32; 3], x: f32, y: f32, coefficient: f32) -> [f32; 3] {
     let fract = |v: f32| v - v.floor();
     let [p, q, s] = [x * 0.1031, y * 0.1030, x * 0.0973].map(fract);
     let dot = p * (q + 33.33) + q * (p + 33.33) + s * (s + 33.33);
     let (p, q, s) = (p + dot, q + dot, s + dot);
-    let [a, b1, c] =
-        [(p + q) * s, (p + s) * q, (q + s) * p].map(|v| (fract(v) - 0.5) * coefficient);
-    [r + a + b1, g + a + c, b + b1 + c]
+    let delta = (fract((p + q) * s) + fract((p + s) * q) - 1.0) * coefficient;
+    rgb.map(|v| v + delta)
 }
 
 #[cfg(test)]
@@ -497,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn default_shading_follows_both_material_passes_and_precedes_local_dither() {
+    fn default_shading_follows_both_materials_and_keeps_noise_out_of_the_taps() {
         let screen = Rect::from_min_size(pos2(10., 20.), vec2(96., 48.));
         let mut panel = request(screen);
         panel.rect = screen.shrink(12.);
@@ -508,27 +555,23 @@ mod tests {
         panel.apply_to_blurred(&mut expected);
         let flat = expected[(48, 24)];
         panel.shading = true;
+        let mut no_noise = raw.clone();
+        panel.apply_to_blurred(&mut no_noise);
+        assert_ne!(flat, no_noise[(48, 24)]);
+        panel.noise_coefficient = 0.1;
         let area =
             super::super::refraction::shade(&mut expected, &panel, GlassDefaults::STYLE, None)
                 .unwrap();
-        assert_ne!(flat, expected[(48, 24)]);
         let mut image = raw;
-        panel.noise_coefficient = 0.1;
         panel.apply_to_blurred(&mut image);
-        for (x, y) in [(0, 0), (48, 24), (25, 20), (90, 45)] {
-            let texel = expected[(x, y)];
-            let center = pos2(x as f32 + 0.5, y as f32 + 0.5);
-            let want = if area.contains(center) {
-                dither_pixel(
-                    texel,
-                    center.x - 12.,
-                    center.y - 12.,
-                    panel.noise_coefficient,
-                )
-            } else {
-                texel
-            };
-            assert_eq!(image[(x, y)], want);
+        assert_ne!(image[(48, 24)], no_noise[(48, 24)]);
+        for y in 0..image.height() {
+            for x in 0..image.width() {
+                assert_eq!(image[(x, y)], expected[(x, y)]);
+                if !area.contains(pos2(x as f32 + 0.5, y as f32 + 0.5)) {
+                    assert_eq!(image[(x, y)], no_noise[(x, y)]);
+                }
+            }
         }
     }
 
@@ -564,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn identical_texels_keep_local_dither_and_ignore_nonfinite_noise() {
+    fn identical_texels_keep_layer_dither_and_ignore_nonfinite_noise() {
         let mut panel = request(Rect::from_min_size(pos2(4.0, 8.0), vec2(8.0, 6.0)));
         panel.rect = panel.rect.translate(vec2(1.25, 0.5));
         panel.pixels_per_point = 2.0;
@@ -583,9 +626,101 @@ mod tests {
             for x in 0..8 {
                 assert_eq!(
                     image[(x, y)],
-                    dither_pixel(color, x as f32 - 2.0, y as f32 - 0.5, 0.2)
+                    dither_pixel(color, x as f32 + 0.5, y as f32 + 0.5, 0.2)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn six_layers_share_one_quantization_and_underlay_ignores_surface_fade() {
+        let mut panel = request(Rect::from_min_size(pos2(0., 0.), vec2(8., 4.)));
+        let triple = |argb| {
+            let layer = GlassMaterialLayer::from_argb(argb, GlassColorBlendMode::SrcOver);
+            GlassMaterial::new(0., layer).with_overlays(layer, Some(layer))
+        };
+        let underlay = triple(0x80ffffff);
+        panel.underlay = Some(underlay);
+        panel.material = triple(0x80000000);
+        panel.alpha = 0.5;
+        let color = Color32::from_gray(9);
+        // Three white layers yield 224.6103. Rounding that to 225 before
+        // the three half-strength black layers would produce 95, not 94.
+        let rounded = underlay.blend(color, 1.);
+        assert_eq!(panel.material.blend(rounded, panel.alpha).r(), 95);
+        let mut image = ColorImage::filled([8, 4], color);
+        panel.render_image(&mut image);
+        assert!(image.pixels.iter().all(|p| *p == Color32::from_gray(94)));
+    }
+
+    #[test]
+    fn downsampled_glass_omits_fine_noise_and_keeps_grain_on_screen_pixels() {
+        let screen = Rect::from_min_size(pos2(12., 24.), vec2(64., 32.));
+        let mut panel = request(screen);
+        panel.rect = screen.shrink(8.);
+        let color = Color32::from_gray(119);
+        for radius in [11., 22.] {
+            panel.material = GlassMaterial::new(
+                radius,
+                GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+            );
+            for noise in [0.0045, 0.005, 0.2] {
+                panel.noise_coefficient = noise;
+                let mut image = ColorImage::filled([64, 32], color);
+                panel.render_image(&mut image);
+                for y in 0..32 {
+                    for x in 0..64 {
+                        let expected =
+                            if noise > 0.005 && (8..56).contains(&x) && (8..24).contains(&y) {
+                                dither_pixel(color, x as f32 - 7.5, y as f32 - 7.5, noise)
+                            } else {
+                                color
+                            };
+                        assert_eq!(image[(x, y)], expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_grain_falls_back_to_the_blurred_grid() {
+        let mut panel = request(Rect::from_min_size(pos2(0., 0.), vec2(4097., 4.)));
+        panel.material = GlassMaterial::new(
+            22.,
+            GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+        );
+        let color = Color32::from_gray(120);
+        panel.noise_coefficient = 0.2;
+        let mut image = ColorImage::filled([4097, 4], color);
+        panel.render_image(&mut image);
+        // The 4x grid clamps the first two screen pixels to the first
+        // dithered texel. A second noise pass would split their values.
+        assert_eq!(image[(0, 0)], dither_pixel(color, 0.5, 0.5, 0.2));
+        assert_eq!(image[(1, 0)], image[(0, 0)]);
+    }
+
+    #[test]
+    fn blur_only_glass_folds_full_resolution_noise_exactly_once() {
+        let mut panel = request(Rect::from_min_size(pos2(0., 0.), vec2(16., 8.)));
+        let mut source = ColorImage::filled([16, 8], Color32::from_gray(61));
+        for row in source.pixels.as_chunks_mut::<16>().0 {
+            row[8..].fill(Color32::from_gray(171));
+        }
+        panel.noise_coefficient = 0.0045;
+        for radius in [0., 4.] {
+            panel.material = GlassMaterial::new(
+                radius,
+                GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+            );
+            let mut expected = source.clone();
+            BackdropEffects::new()
+                .blur(Vec2::splat(radius))
+                .noise_dither(panel.noise_coefficient)
+                .apply(&mut expected, 1.);
+            let mut image = source.clone();
+            panel.render_image(&mut image);
+            assert_eq!(image.pixels, expected.pixels);
         }
     }
 }

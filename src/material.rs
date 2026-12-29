@@ -19,6 +19,7 @@
 //! ```
 
 pub(crate) mod clip;
+mod overlay;
 #[cfg(test)]
 mod regression;
 
@@ -29,7 +30,6 @@ use crate::{
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, InnerResponse, Margin, Mesh, Painter, Pos2, Rect,
     Response, Sense, Shape, Stroke, TextureId, Ui, UiBuilder, Vec2, Widget, WidgetInfo, WidgetType,
-    vec2,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -296,7 +296,7 @@ impl GlassSurface {
                 }
             }
             ui.painter().set(bg, face);
-            if let Some(edge) = surface.edge_shape(&path, rect, ui.pixels_per_point(), p.dark) {
+            if let Some(edge) = surface.edge_shape(ui.painter(), &path, rect, p.dark) {
                 ui.painter().add(edge);
             }
         }
@@ -310,6 +310,7 @@ impl GlassSurface {
     // rejected custom path must also lose its flat outline treatment.
     fn resolve(mut self, rect: Rect, rtl: bool) -> (Self, Vec<Pos2>) {
         let rtl = self.rtl.unwrap_or(rtl);
+        self.rtl = Some(rtl);
         if self.texture.is_none()
             && rect.is_finite()
             && rect.is_positive()
@@ -323,7 +324,8 @@ impl GlassSurface {
     }
 
     fn surface_shape(self, ui: &Ui, rect: Rect, kind: Kind, strength: f32) -> Shape {
-        if !rect.is_positive() || self.alpha <= 0. || !ui.is_rect_visible(rect) {
+        if !rect.is_positive() || (self.alpha <= 0. && strength <= 0.) || !ui.is_rect_visible(rect)
+        {
             return Shape::Noop;
         }
         let (surface, path) = self.resolve(rect, reading_rtl(ui));
@@ -365,24 +367,38 @@ impl GlassSurface {
         strength: f32,
         path: &[Pos2],
     ) -> Shape {
-        if !rect.is_positive() || self.alpha <= 0. || path.len() < 3 {
+        if !rect.is_positive() || path.len() < 3 {
             return Shape::Noop;
         }
+        // GlassButtonSurface draws the press indication in a sibling of the
+        // fading material layer, even when the sheet header is fully flat.
+        let flat = |color: Color32| Shape::convex_polygon(path.to_vec(), color, Stroke::NONE);
+        let indication = || {
+            let tint = if p.dark {
+                Color32::from_white_alpha(36)
+            } else {
+                Color32::from_black_alpha(26)
+            };
+            flat(tint.gamma_multiply(strength))
+        };
+        if self.alpha <= 0. {
+            return if strength > 0. {
+                indication()
+            } else {
+                Shape::Noop
+            };
+        }
         let mut shapes = Vec::with_capacity(4);
-        let density = painter.pixels_per_point();
         if self.shadow
             && let Some(shadow) = self.shadow_style
+            && let Some(layer) = self.overlay(painter, rect, path, overlay::Layer::Shadow(shadow))
         {
-            let mesh = shadow.mesh(path, density, self.alpha);
-            if !mesh.vertices.is_empty() {
-                shapes.push(Shape::mesh(mesh));
-            }
+            shapes.push(layer);
         }
         let fill = self.fill.unwrap_or_else(|| kind.fill(p));
         let texture = self
             .texture
             .and_then(|id| backdrop(painter, path, id, self.alpha));
-        let flat = |color: Color32| Shape::convex_polygon(path.to_vec(), color, Stroke::NONE);
         if let Some(texture) = texture {
             shapes.push(Shape::mesh(texture));
             for layer in self.layers.into_iter().flatten() {
@@ -400,66 +416,45 @@ impl GlassSurface {
         } else {
             shapes.push(flat(fill.gamma_multiply(self.alpha)));
         }
-        // Preserve the single hollow shadow/edge mesh for existing bars and
-        // buttons. Explicit decorations can be replaced independently.
-        let regular = Self {
-            shadow: self.shadow && self.shadow_style.is_none(),
-            rim: self.rim && self.stroke_style.is_none() && self.fallback_shape.is_none(),
-            ..self
-        };
-        if regular.rim || regular.shadow {
-            shapes.push(Shape::mesh(regular.edges(path, density, p.dark)));
-        }
-        if !regular.rim
-            && let Some(edge) = self.edge_shape(path, rect, density, p.dark)
+        // The first texture mesh triggers the host capture. Keep the
+        // default hollow shadow outside that capture.
+        if self.shadow
+            && self.shadow_style.is_none()
+            && let Some(layer) = self.overlay(painter, rect, path, overlay::Layer::Hollow)
         {
+            shapes.push(layer);
+        }
+        if let Some(edge) = self.edge_shape(painter, path, rect, p.dark) {
             shapes.push(edge);
         }
         if strength > 0. {
-            let tint = if p.dark {
-                Color32::from_white_alpha(36)
-            } else {
-                Color32::from_black_alpha(26)
-            };
-            shapes.push(flat(tint.gamma_multiply(strength)));
+            shapes.push(indication());
         }
         Shape::Vec(shapes)
     }
 
-    fn edge_shape(self, path: &[Pos2], rect: Rect, density: f32, dark: bool) -> Option<Shape> {
+    fn edge_shape(self, painter: &Painter, path: &[Pos2], rect: Rect, dark: bool) -> Option<Shape> {
         if !self.rim {
+            return None;
+        }
+        let stroke = self.stroke_style.unwrap_or_else(|| EdgeStroke::small(dark));
+        if !stroke.width.is_finite() || stroke.width <= 0. {
             return None;
         }
         if self.fallback_shape.is_some() {
             // GlassSurface draws twice the requested width and clips away
             // the outer half of the stroke on a non-rounded fallback.
-            let stroke = self.stroke_style.unwrap_or_else(|| EdgeStroke::small(dark));
             let color = stroke.color.gamma_multiply(self.alpha);
-            return (stroke.width.is_finite() && stroke.width > 0.0).then(|| {
-                let line = egui::epaint::PathStroke::new(stroke.width, color).inside();
-                Shape::closed_line(path.to_vec(), line)
-            });
+            let line = egui::epaint::PathStroke::new(stroke.width, color).inside();
+            return Some(Shape::closed_line(path.to_vec(), line));
         }
-        let mesh = if let Some(stroke) = self.stroke_style {
-            crate::glass_effect::lighting(path, rect, density, self.alpha, Some(stroke), None)
-        } else {
-            Self {
-                shadow: false,
-                ..self
-            }
-            .edges(path, density, dark)
-        };
-        (!mesh.vertices.is_empty()).then(|| Shape::mesh(mesh))
+        self.overlay(painter, rect, path, overlay::Layer::Stroke(stroke))
     }
 
-    // GlassShadows.Regular and the two Small edge lights, sampled along
-    // the squircle normals. A hollow shadow keeps the sampled background
-    // untouched, including when the host captures the first texture mesh.
-    fn edges(self, path: &[Pos2], density: f32, dark: bool) -> Mesh {
-        let reach = 64. / 3.;
-        let offset = 2. / 3.;
-        let bevel = 1.2 + 0.5 / density;
-        let width = 0.8 + 0.5 / density;
+    // No illumination rings or interior fan are needed for this layer.
+    fn hollow_shadow(path: &[Pos2], density: f32) -> Mesh {
+        let reach = GlassShadow::REGULAR.radius / 3.;
+        let offset = GlassShadow::REGULAR.offset.y / 3.;
         let pixel = 1. / density;
         let distances = [
             reach + offset,
@@ -468,53 +463,25 @@ impl GlassSurface {
             reach * 0.25,
             pixel * 0.5,
             0.,
-            -bevel * 0.25,
-            -bevel * 0.5,
-            -bevel * 0.75,
-            -bevel,
+            -pixel * 0.5,
         ];
         let mut mesh = Mesh::default();
         let n = path.len();
         let stride = distances.len();
         mesh.reserve_vertices(n * stride);
         mesh.reserve_triangles(2 * n * (stride - 1));
-        let primary = vec2(-0.3, -0.2).normalized();
-        let (z, secondary) = if dark {
-            (0.36_f32, 0.25)
-        } else {
-            (0.5_f32, 0.35)
-        };
-        let light_len = (0.25 * 0.25 + z * z).sqrt();
         for (i, &point) in path.iter().enumerate() {
             let incoming = (point - path[(i + n - 1) % n]).normalized();
             let outgoing = (path[(i + 1) % n] - point).normalized();
             let normal = (incoming + outgoing).normalized().rot90();
             for (j, d) in distances.iter().copied().enumerate() {
                 let coverage = (0.5 - d * density).clamp(0., 1.);
-                let shade = if self.shadow {
-                    let t = (1. - (d - normal.y * offset) / reach).clamp(0., 1.);
-                    0.05 * t * t * (1. - coverage)
-                } else {
-                    0.
-                };
-                let glow = if self.rim && coverage > 0. {
-                    let u = (1. + d / bevel).clamp(0., 1.);
-                    let xy = u / (1. + u * u).sqrt();
-                    let nz = (1. - xy * xy).sqrt();
-                    let ny = normal.y * xy;
-                    let top = (-ny * normal.dot(primary) * xy).max(0.);
-                    let bottom = (ny * (ny * 0.25 + nz * z) / light_len).max(0.);
-                    let band = ((d + width) * density).clamp(0., 1.);
-                    let band = band * band * (3. - 2. * band);
-                    coverage * (0.05 * band * band + 0.6 * top * top + secondary * bottom * bottom)
-                } else {
-                    0.
-                };
-                let white = (glow * self.alpha * 255.).round() as u8;
-                let alpha = (shade * self.alpha * 255.).round() as u8;
+                let t = (1. - (d - normal.y * offset) / reach).clamp(0., 1.);
                 mesh.colored_vertex(
                     point + normal * d,
-                    Color32::from_rgba_premultiplied(white, white, white, alpha),
+                    GlassShadow::REGULAR
+                        .color
+                        .gamma_multiply(t * t * (1. - coverage)),
                 );
                 if j > 0 {
                     let a = (i * stride + j) as u32;
@@ -705,7 +672,8 @@ impl GlassCard {
 /// The shared native symbol or font glyph used by glass buttons.
 pub use crate::actions::ButtonIcon as GlassIcon;
 
-/// A 44-point action-bar button. Pressing it adds the theme's state overlay.
+/// A 44-point action-bar button. In a glass sheet header, omitted backdrop
+/// and opacity settings follow the header. Pressing it adds the theme's state overlay.
 pub type GlassIconButton<'a> = GlassButton<'a, false>;
 
 /// A 56-point primary-tinted action button that shrinks to 90% on press.
@@ -716,6 +684,7 @@ pub type GlassFloatingActionButton<'a> = GlassButton<'a, true>;
 #[must_use = "Add with ui.add(...) or call show"]
 pub struct GlassButton<'a, const FLOATING: bool> {
     surface: GlassSurface,
+    inherit_alpha: bool,
     icon: GlassIcon<'a>,
     label: &'a str,
     size: f32,
@@ -728,6 +697,7 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
     pub fn new(icon: impl Into<GlassIcon<'a>>, label: &'a str) -> Self {
         Self {
             surface: GlassSurface::new().corner_radius(f32::INFINITY),
+            inherit_alpha: true,
             icon: icon.into(),
             label,
             size: if FLOATING { 56. } else { 44. },
@@ -771,7 +741,12 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
         self
     }
 
+    /// Override the sheet header's material progress. The icon and press
+    /// indication remain visible even when the material is transparent.
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
+        if alpha.is_finite() {
+            self.inherit_alpha = false;
+        }
         self.surface = self.surface.surface_alpha(alpha);
         self
     }
@@ -781,8 +756,21 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
         self
     }
 
+    /// Replace the button's small edge lights. Pass `None` to omit the stroke.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.surface = self.surface.edge_stroke(stroke);
+        self
+    }
+
     pub fn shadow(mut self, enabled: bool) -> Self {
         self.surface = self.surface.shadow(enabled);
+        self
+    }
+
+    /// Override the regular shadow, for example with [`GlassShadow::FLOAT`]
+    /// for a trailing navigation action. Pass `None` to omit the shadow.
+    pub fn shadow_style(mut self, shadow: impl Into<Option<GlassShadow>>) -> Self {
+        self.surface = self.surface.shadow_style(shadow);
         self
     }
 
@@ -804,6 +792,15 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
         let p = Palette::of(ui);
         let kind = if FLOATING { Kind::Floating } else { Kind::Icon };
         let mut ink = self.surface.ink.unwrap_or_else(|| kind.ink(p));
+        if !FLOATING
+            && (self.inherit_alpha || self.surface.texture.is_none())
+            && let Some(header) = crate::sheets::header_material(ui)
+        {
+            if self.inherit_alpha {
+                self.surface = self.surface.surface_alpha(header.alpha);
+            }
+            self.surface.texture = self.surface.texture.or(header.backdrop);
+        }
         if !response.enabled() {
             self.surface.alpha *= 0.45;
             ink = p.disabled_text;
@@ -852,7 +849,7 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, Modifiers, PointerButton, RawInput};
+    use egui::{Context, Event, Modifiers, PointerButton, RawInput, vec2};
 
     #[test]
     fn component_fallbacks_follow_the_palette() {

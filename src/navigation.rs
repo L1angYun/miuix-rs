@@ -91,7 +91,7 @@ pub struct Navigation<'a, const VERTICAL: bool, const FLOATING: bool = false> {
     color: Option<Color32>,
     font_scale: f32,
     insets: Insets,
-    bar: bars::Options,
+    bar: bars::Options<'a>,
     rail: rail::Options<'a>,
 }
 
@@ -137,7 +137,8 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         self
     }
 
-    /// Paint Miuix symbols at their native navigation sizes.
+    /// Paint Miuix symbols at their native navigation sizes. Bottom bars
+    /// show a text label for destinations beyond the supplied symbol list.
     pub fn symbols(mut self, symbols: &'a [Symbol]) -> Self {
         self.paint_icon = Some(Icons::Symbols(symbols));
         self
@@ -272,6 +273,10 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         for (index, rect) in rects.enumerate() {
             let id = response.id.with(index);
             let hit = if self.item(index).disabled {
+                if !V && !F {
+                    // There is no parent row gesture behind docked items.
+                    consume_background(ui, id, rect);
+                }
                 ui.new_child(UiBuilder::new().disabled().max_rect(rect))
                     .interact(rect, id, Sense::click())
             } else {
@@ -285,14 +290,18 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
                 selected: false,
             });
         }
-        let input = interaction::Input::read(ui, response.id, tabs.iter().map(|tab| &tab.hit));
-        for tab in &mut tabs {
-            tab.pressed = input.update(ui, &mut tab.hit);
-            if tab.hit.clicked() {
-                active = tab.index;
+        if V {
+            let input = interaction::Input::read(ui, response.id, tabs.iter().map(|tab| &tab.hit));
+            for tab in &mut tabs {
+                tab.pressed = input.update(ui, &mut tab.hit);
+                if tab.hit.clicked() {
+                    active = tab.index;
+                }
             }
+        } else {
+            self.bar.activate(ui, response, &mut tabs, &mut active);
         }
-        if ui.is_enabled() && *self.selected != active {
+        if ui.is_enabled() && !self.bar.controlled && *self.selected != active {
             *self.selected = active;
             response.mark_changed();
             ui.ctx().request_repaint();
@@ -345,9 +354,17 @@ fn consume_background(ui: &Ui, id: Id, rect: Rect) {
 }
 
 fn move_focus(ui: &Ui, tabs: &[Tab], vertical: bool) {
-    let Some(current) = tabs.iter().find(|t| t.hit.enabled() && t.hit.has_focus()) else {
+    // No destination can own the keyboard when the host has no focus.
+    // Query the row once instead of locking input and memory for each tab.
+    let Some(focused) = ui.memory(|m| m.focused()) else {
         return;
     };
+    let Some(current) = tabs.iter().find(|t| t.hit.enabled() && t.hit.id == focused) else {
+        return;
+    };
+    if !ui.input(|i| i.focused) {
+        return;
+    }
     ui.memory_mut(|m| {
         m.set_focus_lock_filter(
             current.hit.id,

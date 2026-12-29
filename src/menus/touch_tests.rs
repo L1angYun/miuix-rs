@@ -182,12 +182,13 @@ fn a_scoped_text_scale_is_preserved_when_the_panel_uses_another_ui() {
     let _ = ctx.run(RawInput::default(), |ctx| {
         CentralPanel::default().show(ctx, |ui| {
             let mut panel = ui.new_child(egui::UiBuilder::new());
-            let unscaled = popup_size(ui, &rows, 400.);
+            let unscaled = RowList::popup(ui, &rows, 400.).size;
             styles.scope(ui, |owner| {
-                let size = popup_size(owner, &rows, 400.);
+                let mut list = RowList::popup(owner, &rows, 400.);
+                let size = list.size;
                 assert!(size.y > unscaled.y);
                 panel.set_width(size.x);
-                draw_options(owner, &mut panel, id, &rows, false, None);
+                draw_options(owner, &mut panel, id, &mut list, None);
                 assert_eq!(
                     ctx.read_response(id.with(rows[0].index))
                         .unwrap()

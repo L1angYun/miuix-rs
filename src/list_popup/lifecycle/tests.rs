@@ -107,6 +107,43 @@ fn a_discarded_pass_can_skip_or_be_the_only_pass_to_mount_the_menu() {
 }
 
 #[test]
+fn identical_list_anchors_keep_independent_hit_transforms_in_each_viewport() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let child = ViewportId::from_hash_of("second");
+    let draw = |viewport_id, back| {
+        let mut input = RawInput {
+            viewport_id,
+            ..Default::default()
+        };
+        input.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        let mut layer = None;
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let anchor = ui.button("Open");
+                let mut open = true;
+                let menu = ListPopup::new(&anchor)
+                    .open(&mut open)
+                    .back_progress(back)
+                    .show(|ui| ui.label("Row"))
+                    .unwrap();
+                layer = Some(menu.inner.layer_id);
+            });
+        });
+        layer.unwrap()
+    };
+    draw(ViewportId::ROOT, 0.);
+    let other = draw(child, 0.25);
+    let preview = ctx.layer_transform_to_global(other).unwrap();
+    let root = draw(ViewportId::ROOT, 0.5);
+    assert_ne!(root, other);
+    assert_eq!(ctx.layer_transform_to_global(other), Some(preview));
+    let _ = ctx.run(RawInput::default(), |_| {});
+    assert!(ctx.layer_transform_to_global(other).is_none());
+    assert!(ctx.layer_transform_to_global(root).is_none());
+}
+
+#[test]
 fn removing_a_viewport_releases_only_its_own_recording_and_scroll_state() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.animation_time = 0.);

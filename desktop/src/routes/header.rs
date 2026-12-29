@@ -4,11 +4,11 @@
 
 use super::{Destination, NESTED_ROUTE};
 use egui::{Id, Rect, ScrollArea, Sense, TextureId, Ui, UiBuilder, Vec2, vec2};
+use miuix::appbar::{TopAppBarScroll, TopAppBarState};
 use miuix::{
     Colors, GlassTopAppBar, IconButton, LazyListScrollAdapter, ScrollEndHaptic, Symbol, TopAppBar,
     VerticalScrollAdapter, VerticalScrollBar,
 };
-use std::time::Duration;
 
 #[cfg(test)]
 mod haptic_tests;
@@ -19,15 +19,9 @@ mod measure;
 mod tests;
 mod wheel;
 
-const WHEEL_SETTLE_DELAY: f64 = 0.18;
-
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TitleMotion {
-    scroll: f32,
-    travel: f32,
-    scrolling: bool,
-    idle_at: f64,
-    snap: Option<(f64, f32)>,
+    state: TopAppBarState,
     wheel: wheel::Wheel,
     boundary: ScrollEndHaptic,
     corrected_velocity: f32,
@@ -55,72 +49,33 @@ impl TitleMotion {
     // inactivity or immediately after a drag or fling. Glass content
     // padding reflects the last completed top-bar measurement.
     pub(crate) fn offset(&mut self, ui: &Ui, travel: f32, glass: bool) -> f32 {
-        if self.travel != travel {
-            // A pinned bar retains only contentOffset. On return it
-            // expands when the list is at the top (TopAppBar.kt). A title
-            // wrapping within the same layout keeps its absolute offset.
-            self.scroll = if self.scroll > self.travel {
-                self.scroll - self.travel + travel
-            } else {
-                self.scroll.min(travel)
-            };
-            self.travel = travel;
-            self.snap = None;
+        self.state.set_travel(travel);
+        let previous = self.state.scroll_offset();
+        let next = self.wheel.before(ui, previous, travel, glass);
+        // Include the last line-wheel tick, even while glass padding waits
+        // for the next measure. The clock itself belongs to the library.
+        let logical = self.wheel.pending_offset().unwrap_or(next);
+        if self.wheel.padding_pending() || previous.min(travel) != logical.min(travel) {
+            // An extra layout may still see the old, fully expanded padding.
+            // Only the logical partial title can arm its idle timer.
+            self.state.record(ui, logical, TopAppBarScroll::Wheel);
+            return next;
         }
-        let previous = self.scroll;
-        self.scroll = self.wheel.before(ui, previous, travel, glass);
-        // TopAppBar.kt restarts its idle delay on each consumed title
-        // displacement, including the final tick of a line-wheel tween.
-        // A glass title can move while its list padding is still deferred.
-        if self.wheel.padding_pending() || previous.min(travel) != self.scroll.min(travel) {
-            self.idle_at = ui.input(|i| i.time) + WHEEL_SETTLE_DELAY;
-            self.snap = None;
+        if previous != next {
+            self.state.record(ui, next, TopAppBarScroll::Idle);
         }
-        if self.scrolling || travel == 0. || self.scroll <= 0. || self.scroll >= travel {
-            self.snap = None;
-            return self.scroll;
-        }
-        // TopAppBar.kt ignores the final one percent at either end. There
-        // is no idle animation to wake up for in that range.
-        if self.snap.is_none() && !(0.01..=0.99).contains(&(self.scroll / travel)) {
-            return self.scroll;
-        }
-        let (now, predicted_dt) = ui.input(|i| (i.time, i.predicted_dt));
-        if now < self.idle_at {
-            self.snap = None;
-            // egui subtracts one predicted frame from delayed requests.
-            // Wake at the idle deadline even inside that last frame.
-            let prediction = Duration::try_from_secs_f32(predicted_dt).unwrap_or_default();
-            ui.ctx().request_repaint_after(
-                Duration::from_secs_f64(self.idle_at - now).saturating_add(prediction),
-            );
-            return self.scroll;
-        }
-        let (start, from) = *self.snap.get_or_insert((now, self.scroll));
-        let target = if from < travel * 0.5 { 0. } else { travel };
-        // Critically damped spring, stiffness 2500, initial velocity zero.
-        let t = 50. * (now - start) as f32;
-        let position = target + (from - target) * (1. + t) * (-t).exp();
-        if ui.style().animation_time == 0.
-            || (position - target).abs() * ui.pixels_per_point() < 0.01
-        {
-            self.snap = None;
-            target
-        } else {
-            ui.ctx().request_repaint();
-            position
-        }
+        self.state.advance(ui)
     }
 
-    // Only a wheel event consumed by this list or an actual drag of this
-    // viewport can reschedule settling. Other controls share the same input.
     fn record(&mut self, ui: &Ui, offset: f32, wheel: bool, scrolling: bool) {
-        if wheel || scrolling || self.scrolling {
-            self.idle_at = ui.input(|i| i.time) + if wheel { WHEEL_SETTLE_DELAY } else { 0. };
-            self.snap = None;
-        }
-        self.scroll = offset;
-        self.scrolling = scrolling;
+        let input = if scrolling {
+            TopAppBarScroll::Active
+        } else if wheel {
+            TopAppBarScroll::Wheel
+        } else {
+            TopAppBarScroll::Idle
+        };
+        self.state.record(ui, offset, input);
     }
 
     // ScrollArea integrates velocity after laying out its children. Keep
@@ -242,13 +197,104 @@ impl TitleMotion {
         velocity
     }
 
+    // Both hosts share wheel timing, deferred title padding and the lazy
+    // scrollbar. Only native ScrollArea needs the kinetic release repair.
+    fn update_list(
+        &mut self,
+        ui: &mut Ui,
+        out: &mut egui::scroll_area::ScrollAreaOutput<bool>,
+        offset: f32,
+        [top, bottom]: [f32; 2],
+        item_sizes: &[f32],
+        wheel: bool,
+    ) -> bool {
+        let before = out.state.offset.y;
+        let extent = out.inner_rect.height();
+        out.state.offset.y = self
+            .wheel
+            .after(ui, wheel, offset, before, self.state.travel(), extent)
+            .min((out.content_size.y - extent).max(0.));
+        // A wrapped title can exceed Margin's signed-byte range. Inset
+        // only the track while retaining the list's full viewport metrics.
+        let mut track = out.inner_rect;
+        track.min.y += top;
+        track.max.y -= bottom;
+        let bar = VerticalScrollBar::new().track_padding_f32(egui::epaint::MarginF32 {
+            top,
+            bottom,
+            ..Default::default()
+        });
+        let thumb = if !ui.is_rect_visible(track)
+            && !ui.ctx().is_being_dragged(out.id.with("miuix-thumb"))
+        {
+            None
+        } else if item_sizes.is_empty() {
+            bar.attach_adapter(
+                ui,
+                out.id,
+                out.inner_rect,
+                &mut VerticalScrollAdapter::new(
+                    &mut out.state.offset.y,
+                    out.content_size.y,
+                    extent,
+                ),
+            )
+        } else {
+            // A LazyColumn reports only its own travel. The title is part
+            // of the content padding and consumes a separate scroll range.
+            let old = (offset - self.state.travel()).max(0.);
+            let mut list = old;
+            let thumb = bar.attach_adapter(
+                ui,
+                out.id,
+                out.inner_rect,
+                &mut LazyListScrollAdapter::new(&mut list, extent, item_sizes)
+                    .content_padding(top, bottom)
+                    .pixels_per_point(ui.pixels_per_point()),
+            );
+            if old != list {
+                out.state.offset.y = if list * ui.pixels_per_point() <= 0.5 {
+                    0.
+                } else {
+                    self.state.travel() + list
+                };
+            }
+            thumb
+        };
+        if before != out.state.offset.y || thumb.as_ref().is_some_and(|r| r.changed()) {
+            out.state.store(ui.ctx(), out.id);
+        }
+        thumb.is_some_and(|r| r.dragged() || r.changed())
+    }
+
+    pub(crate) fn finish_overscroll(
+        mut self,
+        ui: &mut Ui,
+        key: Id,
+        out: &mut miuix::OverscrollAreaOutput<bool>,
+        offset: f32,
+        padding: [f32; 2],
+        item_sizes: &[f32],
+    ) -> f32 {
+        // OverscrollArea applies drag and fling before layout and owns its
+        // haptics. The supplied offset is the actual position of those rows.
+        let wheel = out.wheel_delta != 0.;
+        let changed = wheel || self.wheel.padding_pending();
+        let thumb = self.update_list(ui, &mut out.scroll, offset, padding, item_sizes, wheel);
+        let next = out.scroll.state.offset.y;
+        out.scrolling |= thumb;
+        self.state.record_overscroll(ui, out);
+        ui.data_mut(|d| *d.get_temp_mut_or_default::<Self>(key) = self);
+        if changed { next } else { offset }
+    }
+
     pub(crate) fn finish(
         mut self,
         ui: &mut Ui,
         key: Id,
         out: &mut egui::scroll_area::ScrollAreaOutput<bool>,
         offset: f32,
-        [top, bottom]: [f32; 2],
+        padding: [f32; 2],
         item_sizes: &[f32],
     ) -> f32 {
         let wheel = out.inner
@@ -266,57 +312,7 @@ impl TitleMotion {
         let before = out.state.offset.y;
         let title_changed = wheel || self.wheel.padding_pending();
         let extent = out.inner_rect.height();
-        out.state.offset.y = self
-            .wheel
-            .after(ui, wheel, offset, before, self.travel, extent)
-            .min((out.content_size.y - extent).max(0.));
-        // A wrapped title can exceed Margin's signed-byte range. Inset
-        // only the track while retaining the list's full viewport metrics.
-        let mut track = out.inner_rect;
-        track.min.y += top;
-        track.max.y -= bottom;
-        let bar = VerticalScrollBar::new();
-        let thumb = if !ui.is_rect_visible(track)
-            && !ui.ctx().is_being_dragged(out.id.with("miuix-thumb"))
-        {
-            None
-        } else if item_sizes.is_empty() {
-            bar.attach_adapter(
-                ui,
-                out.id,
-                track,
-                &mut VerticalScrollAdapter::new(
-                    &mut out.state.offset.y,
-                    out.content_size.y,
-                    extent,
-                ),
-            )
-        } else {
-            // A LazyColumn reports only its own travel. The title is part
-            // of the content padding and consumes a separate scroll range.
-            let old = (offset - self.travel).max(0.);
-            let mut list = old;
-            let thumb = bar.attach_adapter(
-                ui,
-                out.id,
-                track,
-                &mut LazyListScrollAdapter::new(&mut list, extent, item_sizes)
-                    .content_padding(top, bottom)
-                    .pixels_per_point(ui.pixels_per_point()),
-            );
-            if old != list {
-                out.state.offset.y = if list * ui.pixels_per_point() <= 0.5 {
-                    0.
-                } else {
-                    self.travel + list
-                };
-            }
-            thumb
-        };
-        if before != out.state.offset.y || thumb.as_ref().is_some_and(|r| r.changed()) {
-            out.state.store(ui.ctx(), out.id);
-        }
-        let thumb_drag = thumb.is_some_and(|r| r.dragged() || r.changed());
+        let thumb_drag = self.update_list(ui, out, offset, padding, item_sizes, wheel);
         let dragging = list_drag || thumb_drag;
         if first_pass && (dragging || wheel || velocity != 0.) {
             // Observe the list itself, before wheel interpolation or thumb
@@ -340,8 +336,8 @@ impl TitleMotion {
         }
         // A drag-only sense can capture a stationary down immediately.
         // Wait for actual vertical displacement before taking over a snap.
-        let scrolling =
-            velocity != 0. || (dragging && (self.scrolling || out.state.offset.y != offset));
+        let scrolling = velocity != 0.
+            || (dragging && (self.state.is_scrolling() || out.state.offset.y != offset));
         self.record(ui, out.state.offset.y, wheel, scrolling);
         ui.data_mut(|d| *d.get_temp_mut_or_default::<Self>(key) = self);
         if title_changed {
@@ -399,12 +395,8 @@ pub(crate) fn glass_scroll(
     travel: f32,
     overlap: bool,
 ) -> GlassTopAppBar<'_> {
-    let bar = bar.scroll_offset(offset).is_content_scrolled(overlap);
-    if travel > 0. && offset >= travel {
-        bar.collapsed_fraction(1.)
-    } else {
-        bar
-    }
+    bar.scroll_state(&TopAppBarState::from_scroll_offset(travel, offset))
+        .is_content_scrolled(overlap)
 }
 
 pub(crate) fn header_visible(ui: &Ui, mut bounds: Rect, glass: bool, blur: bool) -> bool {
@@ -472,7 +464,7 @@ impl Header {
     ) -> bool {
         let view = ui.available_rect_before_wrap();
         let size = ui.ctx().screen_rect().size();
-        let wide = size.x >= 840. || (size.x >= 600. && size.y < 1.2 * size.x);
+        let wide = crate::demo::Demo::is_wide(size);
         let (fixed, travel) = if self.enabled {
             bar_dimensions(
                 ui,
@@ -575,7 +567,7 @@ impl Header {
             let colors = Colors::of(&header);
             let mut classic = TopAppBar::new(title)
                 .expandable(!wide)
-                .collapsed_fraction(offset / travel.max(1.));
+                .scroll_state(&TopAppBarState::from_scroll_offset(travel, offset));
             if let Some(x) = self.obstruction {
                 classic = classic.center_obstruction_start(x);
             }

@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use super::*;
+use std::{cell::Cell, sync::Arc};
+
+#[test]
+fn the_change_frame_exposes_the_painted_galley_and_the_translated_ime_anchor() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let mut value = String::new();
+        let mut run = |events| {
+            let mut layout = None;
+            let (response, output) = frame(&ctx, events, |ui| {
+                let report = |result| layout = Some(result);
+                if glass {
+                    ui.add(
+                        GlassTextField::new(&mut value)
+                            .label("姓名")
+                            .on_text_layout(report),
+                    )
+                } else {
+                    ui.add(
+                        TextField::new(&mut value)
+                            .label("姓名")
+                            .on_text_layout(report),
+                    )
+                }
+            });
+            (response, layout.unwrap(), output)
+        };
+        run(vec![]).0.request_focus();
+        let (_, empty, _) = run(vec![]);
+        let (response, filled, output) = run(vec![Event::Text("你好".into())]);
+        assert!(response.changed());
+        assert_eq!(filled.galley.text(), "你好");
+        assert_eq!(filled.galley_pos.y - empty.galley_pos.y, 8.);
+        assert_eq!(filled.cursor_range.unwrap().primary.index, 2);
+        assert_eq!(
+            filled.cursor_rect,
+            Some(output.platform_output.ime.unwrap().cursor_rect)
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|item| matches!(&item.shape, Shape::Text(text)
+            if Arc::ptr_eq(&text.galley, &filled.galley) && text.pos == filled.galley_pos))
+        );
+        let (_, settled, _) = run(vec![]);
+        assert_eq!(settled.galley_pos, filled.galley_pos);
+        assert_eq!(settled.text_clip_rect, filled.text_clip_rect);
+    }
+}
+
+#[test]
+fn the_layout_only_exposes_masked_preedit_and_preserves_the_model_selection() {
+    let ctx = Context::default();
+    let mut value = "A密😀B".to_owned();
+    let mut state = TextEditState::default();
+    let reverse = CCursorRange::two(CCursor::new(3), CCursor::new(1));
+    state.cursor.set_char_range(Some(reverse));
+    let mut run = |events| {
+        let mut layout = None;
+        let (response, _) = frame(&ctx, events, |ui| {
+            ui.add(
+                TextField::new(&mut value)
+                    .state(&mut state)
+                    .password(true)
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        (response, layout.unwrap(), state.cursor.char_range())
+    };
+    run(vec![]).0.request_focus();
+    let mask = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR.to_string();
+    let (response, preview, selection) = run(vec![Event::Ime(ImeEvent::Preedit("hao".into()))]);
+    assert!(!response.changed() && preview.composing);
+    assert_eq!(preview.galley.text(), mask.repeat(5));
+    assert_eq!(preview.cursor_range.unwrap().as_sorted_char_range(), 1..4);
+    assert_eq!(selection, Some(reverse));
+    let (response, committed, _) = run(vec![Event::Ime(ImeEvent::Commit("好".into()))]);
+    assert!(response.changed() && !committed.composing);
+    assert_eq!(committed.galley.text(), mask.repeat(3));
+    assert_eq!(committed.cursor_range.unwrap().primary.index, 2);
+    assert_eq!(value, "A好B");
+}
+
+#[test]
+fn a_styled_password_never_passes_plaintext_to_the_display_mapper_or_layout() {
+    let ctx = Context::default();
+    let mut value = "密😀".to_owned();
+    let mut run = |events| {
+        let mut layout = None;
+        let (response, output) = frame(&ctx, events, |ui| {
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .password(true)
+                    .text_style(TextStyle::new(18.).line_height(2.))
+                    .output_transformation(|_| panic!("unmasked input"))
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        let layout = layout.unwrap();
+        let mask = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR;
+        assert!(layout.galley.text().chars().all(|c| c == mask));
+        assert!(output.shapes.iter().all(|entry| {
+            !matches!(&entry.shape, Shape::Text(t) if t.galley.text().chars().any(|c| c != mask))
+        }));
+        (response, layout.galley.text().chars().count())
+    };
+    run(vec![]).0.request_focus();
+    assert_eq!(run(vec![Event::Ime(ImeEvent::Preedit("zi".into()))]).1, 4);
+    assert_eq!(run(vec![Event::Ime(ImeEvent::Commit("字".into()))]).1, 3);
+    assert_eq!(value, "密😀字");
+}
+
+#[test]
+fn multiline_measurement_and_editing_share_one_initial_output_transformation() {
+    let ctx = Context::default();
+    let mut value = "Ab字".repeat(256);
+    let count = value.chars().count();
+    let mapped = Cell::new(0_usize);
+    let mut run = |events| {
+        mapped.set(0);
+        let mut layout = None;
+        let (response, output) = frame(&ctx, events, |ui| {
+            ui.add(
+                TextField::new(&mut value)
+                    // egui snaps this constraint to the logical UI grid.
+                    .width(220.1)
+                    .output_transformation(|c| {
+                        mapped.set(mapped.get() + 1);
+                        c.to_ascii_uppercase()
+                    })
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        (
+            response,
+            layout.unwrap(),
+            output.platform_output.num_completed_passes,
+        )
+    };
+    let (response, layout, passes) = run(vec![]);
+    assert_eq!(mapped.get(), count * passes);
+    assert_eq!(layout.galley.text(), "AB字".repeat(256));
+    response.request_focus();
+    let (_, moved, passes) = run(key(Key::ArrowLeft, Modifiers::NONE));
+    assert_eq!(mapped.get(), count * passes);
+    assert_eq!(moved.cursor_range.unwrap().primary.index, count - 1);
+    let (_, edited, _) = run(vec![Event::Text("z".into())]);
+    assert!(edited.galley.text().ends_with("ABZ字"));
+    assert!(value.ends_with("Abz字"));
+}
+
+#[test]
+fn explicit_line_height_sizes_the_scrolling_viewport_and_the_galley_together() {
+    let ctx = Context::default();
+    let mut value = "a\nb\nc\nd\ne".to_owned();
+    let mut offset = 12.;
+    let mut layout = None;
+    let (response, _) = frame(&ctx, vec![], |ui| {
+        ui.add(
+            GlassTextField::new(&mut value)
+                .text_style(TextStyle::new(18.).medium().line_height(2.))
+                .min_lines(2)
+                .max_lines(2)
+                .scroll_offset(&mut offset)
+                .on_text_layout(|result| layout = Some(result)),
+        )
+    });
+    let layout = layout.unwrap();
+    let format = &layout.galley.job.sections[0].format;
+    assert_eq!(format.font_id.size, 18.);
+    assert_eq!(format.line_height, Some(36.));
+    assert_eq!(layout.text_clip_rect.height(), 72.);
+    assert_eq!(
+        response.rect.height(),
+        72. + 2. * f32::from(TextField::INSIDE_MARGIN[1])
+    );
+    assert!(offset > 0. && layout.galley_pos.y < layout.text_clip_rect.top());
+    assert!(layout.galley.size().y > layout.text_clip_rect.height());
+}
+
+#[test]
+fn fractional_line_height_reserves_whole_rendered_rows() {
+    let ctx = Context::default();
+    let mut value = "a\nb\nc\nd".to_owned();
+    let mut layout = None;
+    frame(&ctx, vec![], |ui| {
+        ui.add(
+            TextField::new(&mut value)
+                .text_style(TextStyle::new(17.).line_height(1.2))
+                .min_lines(3)
+                .max_lines(3)
+                .on_text_layout(|result| layout = Some(result)),
+        )
+    });
+    let layout = layout.unwrap();
+    assert_eq!(layout.text_clip_rect.height(), layout.galley.rows[3].pos.y);
+}
+
+#[test]
+fn a_parent_clip_stays_fixed_when_the_label_rises() {
+    for bounded in [false, true] {
+        let ctx = Context::default();
+        let mut value = String::new();
+        let mut draw = |events| {
+            let mut layout = None;
+            let (response, output) = frame(&ctx, events, |ui| {
+                let mut clip = ui.clip_rect();
+                clip.min.y = 20.;
+                ui.shrink_clip_rect(clip);
+                ui.add(
+                    GlassTextField::new(&mut value)
+                        .label("Name")
+                        .max_lines(if bounded { 2 } else { usize::MAX })
+                        .on_text_layout(|result| layout = Some(result)),
+                )
+            });
+            let layout = layout.unwrap();
+            let clip = output.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Text(t) if Arc::ptr_eq(&t.galley, &layout.galley) => Some(entry.clip_rect),
+                _ => None,
+            });
+            (response, clip, layout.text_clip_rect)
+        };
+        draw(vec![]).0.request_focus();
+        let (_, clip, viewport) = draw(vec![Event::Text("A".into())]);
+        let (_, settled, _) = draw(vec![]);
+        assert_eq!(clip, settled);
+        assert!(clip.unwrap().contains_rect(viewport));
+    }
+}
+
+#[test]
+fn wrapping_preedit_keeps_the_ime_anchor_visible_and_cancellation_restores_the_viewport() {
+    for (external, original) in [(false, "a"), (true, "a\nb\nc\nd")] {
+        let ctx = Context::default();
+        let mut value = original.to_owned();
+        let mut state = TextEditState::default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(1))));
+        let mut offset = 0.;
+        let mut run = |events| {
+            let mut layout = None;
+            let (response, output) = frame(&ctx, events, |ui| {
+                let mut editor = TextField::new(&mut value)
+                    .state(&mut state)
+                    .width(88.)
+                    .max_lines(2);
+                if external {
+                    editor = editor.scroll_offset(&mut offset);
+                }
+                ui.add(editor.on_text_layout(|result| layout = Some(result)))
+            });
+            (response, layout.unwrap(), output.platform_output.ime)
+        };
+        run(vec![]).0.request_focus();
+        let (_, initial, _) = run(vec![]);
+        let (_, preview, ime) = run(vec![Event::Ime(ImeEvent::Preedit("abcd".repeat(30)))]);
+        assert!(preview.composing && preview.galley.rows.len() > 2);
+        let cursor = ime.unwrap().cursor_rect;
+        assert_eq!(preview.cursor_rect, Some(cursor));
+        assert!(preview.text_clip_rect.y_range().contains(cursor.center().y));
+        let (_, restored, _) = run(vec![Event::Ime(ImeEvent::Disabled)]);
+        assert!(!restored.composing);
+        assert_eq!(restored.galley_pos, initial.galley_pos);
+        assert_eq!(restored.text_clip_rect, initial.text_clip_rect);
+        assert_eq!(value, original);
+    }
+}
+
+#[test]
+fn submitted_layout_drops_the_caret_and_ime_on_release_or_focus_transfer() {
+    for transfer in [false, true] {
+        let ctx = Context::default();
+        let mut value = "ready".to_owned();
+        let mut draw = |events| {
+            let mut layout = None;
+            let (response, output) = frame(&ctx, events, |ui| {
+                let mut editor = TextField::new(&mut value).done(!transfer);
+                if transfer {
+                    editor = editor.on_keyboard_action(|| {
+                        ctx.memory_mut(|m| m.request_focus(Id::new("next")));
+                    });
+                }
+                ui.add(editor.on_text_layout(|result| layout = Some(result)))
+            });
+            (response, layout.unwrap(), output.platform_output.ime)
+        };
+        draw(vec![]).0.request_focus();
+        assert!(draw(vec![]).1.cursor_rect.is_some());
+        let (response, layout, ime) = draw(enter());
+        assert!(!response.has_focus() && ime.is_none());
+        assert!(layout.cursor_range.is_none() && layout.cursor_rect.is_none());
+    }
+}

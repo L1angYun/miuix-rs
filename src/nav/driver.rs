@@ -4,7 +4,7 @@
 
 use super::{
     CROSS_ACTIVITY_CANCEL_STIFFNESS, CROSS_ACTIVITY_DURATION, CrossActivityEdge,
-    CrossActivityGesture, CrossActivitySample, NAV_DURATION, settle_sample,
+    CrossActivityGesture, CrossActivitySample, NAV_DURATION, NavEntryLifecycle, settle_sample,
 };
 
 mod predictive;
@@ -42,22 +42,8 @@ enum Curve {
 // Sample a unit push. The driver applies the signed remaining distance, so
 // commits start exactly at the release depth even when a pop was interrupted.
 fn activity_tween(t: f32) -> (f32, f32) {
-    let travel = |elapsed_seconds| {
-        CrossActivitySample {
-            phase: NavPhase::Programmatic,
-            elapsed_seconds,
-            ..Default::default()
-        }
-        .depth_fraction()
-    };
-    // Differentiate the same interpolator, independent of the frame interval.
-    let h = 0.0001_f32.min(t).min(CROSS_ACTIVITY_DURATION - t);
-    let speed = if h > 0.0 {
-        (travel(t + h) - travel(t - h)) / (2.0 * h)
-    } else {
-        0.0
-    };
-    (travel(t), speed)
+    let (travel, slope) = super::cross_activity::easing_sample(t / CROSS_ACTIVITY_DURATION);
+    (travel, slope / CROSS_ACTIVITY_DURATION)
 }
 
 /// One continuous depth coordinate shared by every page in a display.
@@ -65,6 +51,8 @@ fn activity_tween(t: f32) -> (f32, f32) {
 #[derive(Clone, Copy, Debug)]
 pub struct NavDriver {
     phase: NavPhase,
+    // Shared by visible layers and lifecycle observers of the same display.
+    pub(super) parent_lifecycle: NavEntryLifecycle,
     depth: f32,
     velocity: f32,
     target: f32,
@@ -82,6 +70,7 @@ impl NavDriver {
         let depth = index as f32;
         Self {
             phase: NavPhase::Idle,
+            parent_lifecycle: NavEntryLifecycle::Resumed,
             depth,
             velocity: 0.0,
             target: depth,
@@ -147,6 +136,14 @@ impl NavDriver {
     /// to rest. A committed gesture hands control to the new top immediately.
     pub fn gesture_dragging(&self) -> bool {
         matches!(self.phase, NavPhase::Gesture | NavPhase::Cancel)
+    }
+
+    pub(super) fn lifecycle_for(&self, index: usize, removing: bool) -> NavEntryLifecycle {
+        self.parent_lifecycle.min(super::nav_max_lifecycle_for(
+            self.depth - index as f32,
+            removing,
+            self.gesture_dragging(),
+        ))
     }
 
     /// Fractional top index, including a leaving page until it clears the viewport.

@@ -40,6 +40,9 @@ pub struct Input {
     cursor_px: Option<Pos2>,
     pressed: Vec<PointerButton>,
     primary_touch: Option<(TouchDeviceId, TouchId)>,
+    // egui keeps every contact until an explicit End or Cancel, including
+    // those that never drove the pointer. No allocation for a single finger.
+    other_touches: Vec<(TouchDeviceId, TouchId)>,
     #[cfg(windows)]
     composing: bool,
     #[cfg(windows)]
@@ -134,7 +137,12 @@ impl Input {
                     }
                     self.raw.modifiers = Modifiers::NONE;
                     self.cursor_px = None;
-                    if let Some((device_id, id)) = self.primary_touch.take() {
+                    for (device_id, id) in self
+                        .primary_touch
+                        .take()
+                        .into_iter()
+                        .chain(self.other_touches.drain(..))
+                    {
                         self.raw.events.push(Event::Touch {
                             device_id,
                             id,
@@ -173,7 +181,7 @@ impl Input {
                 };
                 let pos = pos2(touch.location.x as f32, touch.location.y as f32) / scale;
                 let force = touch.force.map(|f| f.normalized().clamp(0.0, 1.0) as f32);
-                self.touch(
+                return self.touch(
                     TouchDeviceId(hash.finish()),
                     TouchId(touch.id),
                     phase,
@@ -387,7 +395,26 @@ impl Input {
         phase: TouchPhase,
         pos: Pos2,
         force: Option<f32>,
-    ) {
+    ) -> bool {
+        let contact = (device_id, id);
+        if phase == TouchPhase::Start {
+            if self.primary_touch == Some(contact) || self.other_touches.contains(&contact) {
+                return false;
+            }
+            if self.primary_touch.is_none() {
+                self.primary_touch = Some(contact);
+            } else {
+                self.other_touches.push(contact);
+            }
+        } else if self.primary_touch != Some(contact) {
+            let Some(index) = self.other_touches.iter().position(|c| *c == contact) else {
+                // Capture can still deliver a late move or end after blur.
+                return false;
+            };
+            if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                self.other_touches.swap_remove(index);
+            }
+        }
         self.raw.events.push(Event::Touch {
             device_id,
             id,
@@ -395,12 +422,8 @@ impl Input {
             pos,
             force,
         });
-        let contact = (device_id, id);
-        if phase == TouchPhase::Start && self.primary_touch.is_none() {
-            self.primary_touch = Some(contact);
-        }
         if self.primary_touch != Some(contact) {
-            return;
+            return true;
         }
         match phase {
             TouchPhase::Start => {
@@ -418,6 +441,7 @@ impl Input {
                 self.raw.events.push(Event::PointerGone);
             }
         }
+        true
     }
 }
 
@@ -606,6 +630,54 @@ mod tests {
         assert!(input.pressed.is_empty());
         assert_eq!(frame.modifiers, Modifiers::NONE);
         assert_eq!(frame.events.last(), Some(&Event::PointerGone));
+    }
+
+    #[test]
+    fn refocus_cancels_all_touch_devices_and_ignores_late_releases() {
+        let ctx = egui::Context::default();
+        let mut input = Input::default();
+        let finger = |input: &mut Input, device, id, phase| {
+            input.touch(
+                TouchDeviceId(device),
+                TouchId(id),
+                phase,
+                pos2(40., 80.),
+                None,
+            )
+        };
+        for (device, id) in [(1, 1), (1, 2), (2, 1)] {
+            assert!(finger(&mut input, device, id, TouchPhase::Start));
+        }
+        let _ = ctx.run(input.take([420, 840], 1., 0.), |ctx| {
+            assert!(ctx.input(|i| i.any_touches() && i.pointer.primary_down()));
+        });
+        assert!(finger(&mut input, 1, 2, TouchPhase::End));
+        for gained in [false, true] {
+            input.handle(&WindowEvent::Focused(gained), 1.);
+        }
+        let raw = input.take([420, 840], 1., 0.1);
+        assert_eq!(
+            raw.events
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    Event::Touch {
+                        phase: TouchPhase::Cancel,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        let _ = ctx.run(raw, |ctx| {
+            assert!(ctx.input(|i| i.focused && !i.any_touches() && !i.pointer.any_down()));
+        });
+        for phase in [TouchPhase::Move, TouchPhase::End, TouchPhase::Cancel] {
+            assert!(!finger(&mut input, 2, 1, phase));
+        }
+        assert!(input.raw.events.is_empty());
+        assert!(finger(&mut input, 2, 1, TouchPhase::Start));
+        assert_eq!(input.pressed, [PointerButton::Primary]);
     }
 
     #[test]

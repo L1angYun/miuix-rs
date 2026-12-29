@@ -14,7 +14,24 @@ pub(super) struct Dialog {
     /// Last successful presentation target. Hidden smoke windows also use it.
     pub active: bool,
     pub shown: bool,
+    pub alignment: Alignment,
+}
+
+#[derive(Default)]
+pub(super) struct Alignment {
     pub dirty: bool,
+    expected: Option<PhysicalPosition<i32>>,
+}
+
+impl Alignment {
+    pub fn moved(&mut self, from_dialog: bool, position: PhysicalPosition<i32>) {
+        // Windows sends WM_WINDOWPOSCHANGED for our own SetWindowPos.
+        // Don't repeat the owner's geometry getters for that exact echo.
+        if from_dialog && self.expected.take() == Some(position) {
+            return;
+        }
+        self.dirty = true;
+    }
 }
 
 impl Dialog {
@@ -40,7 +57,7 @@ impl Dialog {
             window,
             active: false,
             shown: false,
-            dirty: true,
+            alignment: Alignment::default(),
         })
     }
 
@@ -48,32 +65,40 @@ impl Dialog {
     /// Position is outer-window based, whereas events and rendering are
     /// client-relative. Account for any residual non-client frame.
     pub fn align(&mut self, owner: &Window, size: [u32; 2]) -> Result<()> {
-        if self.active && !self.dirty {
+        if self.active && !self.alignment.dirty {
             return Ok(());
         }
-        self.dirty = false;
+        self.alignment.dirty = false;
         let origin = owner.inner_position()?;
-        self.place(origin)?;
+        let moved = self.place(origin)?;
         // Moving across monitors can change DPI and the suggested window
         // size. Apply the owner's physical size after setting the position.
         let size = PhysicalSize::new(size[0], size[1]);
         if self.window.inner_size()? != size {
             self.window.set_size(size)?;
+        } else if !moved {
+            return Ok(());
         }
         // WM_DPICHANGED can adjust the origin even if its size was correct.
-        self.place(origin)
+        self.place(origin)?;
+        Ok(())
     }
 
-    fn place(&self, origin: PhysicalPosition<i32>) -> Result<()> {
+    fn place(&mut self, origin: PhysicalPosition<i32>) -> Result<bool> {
         let inner = self.window.inner_position()?;
-        if origin != inner {
-            let outer = self.window.outer_position()?;
-            self.window.set_position(PhysicalPosition::new(
-                origin.x + (outer.x - inner.x),
-                origin.y + (outer.y - inner.y),
-            ))?;
+        if origin == inner {
+            return Ok(false);
         }
-        Ok(())
+        let outer = self.window.outer_position()?;
+        let position = PhysicalPosition::new(
+            origin.x + (outer.x - inner.x),
+            origin.y + (outer.y - inner.y),
+        );
+        self.window.set_position(position)?;
+        if cfg!(windows) {
+            self.alignment.expected = Some(position);
+        }
+        Ok(true)
     }
 
     pub fn focused(&self) -> bool {
@@ -106,7 +131,8 @@ impl Dialog {
 
     /// Minimize hides the surface without dismissing the logical popup.
     pub fn suspend(&mut self) -> Result<()> {
-        self.dirty = true;
+        self.alignment.dirty = true;
+        self.alignment.expected = None;
         if self.shown {
             self.window.hide()?;
             self.shown = false;
@@ -175,15 +201,58 @@ pub(super) fn send_escape(raw: &mut egui::RawInput) {
     }
 }
 
-/// The owner and the dialog are a single keyboard focus group. Only a
-/// genuine blur should clear held modifiers and cancel pointer capture.
-pub(super) fn focus_event(
-    previous: &mut bool,
-    owner: bool,
-    dialog: bool,
-) -> Option<WindowEvent<'static>> {
-    let focused = owner || dialog;
-    (std::mem::replace(previous, focused) != focused).then_some(WindowEvent::Focused(focused))
+/// The owner and its popup form a single keyboard focus group.
+pub(super) struct Focus {
+    pub focused: bool,
+    pub dirty: bool,
+    popup_blurred: bool,
+}
+
+impl Focus {
+    pub fn new() -> Self {
+        Self {
+            focused: true,
+            dirty: true,
+            popup_blurred: false,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        focused: bool,
+        from_dialog: bool,
+        active: bool,
+    ) -> Option<WindowEvent<'static>> {
+        // Showing or hiding the popup transfers native focus within the
+        // group. Reconcile both handles together after the transfer.
+        let popup_blurred =
+            std::mem::replace(&mut self.popup_blurred, active && from_dialog && !focused);
+        if active || from_dialog {
+            self.dirty = true;
+            if popup_blurred && active && from_dialog && focused {
+                // The same popup lost and regained focus, with no handoff
+                // to the owner in between. Cancel capture now, before a
+                // release can arrive. Reconciliation restores native focus.
+                return self.update(false);
+            }
+            return None;
+        }
+        // A standalone owner can lose and regain focus between two paints.
+        // Forward both transitions in order so a later release cannot
+        // activate a control that was armed before the blur.
+        self.update(focused)
+    }
+
+    pub fn reconcile(&mut self, owner: bool, dialog: bool) -> Option<WindowEvent<'static>> {
+        self.dirty = false;
+        self.popup_blurred = false;
+        self.update(owner || dialog)
+    }
+
+    fn update(&mut self, focused: bool) -> Option<WindowEvent<'static>> {
+        (std::mem::replace(&mut self.focused, focused) != focused)
+            .then_some(WindowEvent::Focused(focused))
+    }
 }
 
 /// A real release can be delivered to the window that captured the press.
@@ -214,6 +283,28 @@ mod tests {
     use super::*;
     use crate::Input;
     use tauri_runtime_wry::tao::keyboard::ModifiersState;
+
+    #[test]
+    fn only_the_expected_child_move_skips_realignment() {
+        let expected = PhysicalPosition::new(-420, 200);
+        let mut alignment = Alignment {
+            expected: Some(expected),
+            ..Default::default()
+        };
+        alignment.moved(true, expected);
+        assert!(!alignment.dirty);
+        alignment.moved(true, expected);
+        assert!(alignment.dirty);
+        alignment.dirty = false;
+        alignment.expected = Some(expected);
+        alignment.moved(false, expected);
+        alignment.moved(true, expected);
+        assert!(alignment.dirty, "child echo must not clear a parent move");
+        alignment.dirty = false;
+        alignment.expected = Some(expected);
+        alignment.moved(true, PhysicalPosition::new(-420, 201));
+        assert!(alignment.dirty);
+    }
 
     #[test]
     fn recovered_stationary_click_uses_physical_client_coordinates() {
@@ -299,12 +390,94 @@ mod tests {
     }
 
     #[test]
+    fn owner_refocus_before_redraw_cancels_the_armed_glass_navigation_key() {
+        use egui::{CentralPanel, Context, Event, Key, Modifiers, RawInput};
+
+        let ctx = Context::default();
+        let mut input = Input::default();
+        let mut focus = Focus::new();
+        assert!(focus.reconcile(true, false).is_none());
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut selected = 1;
+        let mut draw = |mut raw: RawInput, keys: &[Event]| {
+            raw.events.extend_from_slice(keys);
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.add(miuix::GlassNavigationBar::new(&mut selected, &["A", "B"]));
+                });
+            });
+            selected
+        };
+        let take = |input: &mut Input, time| input.take([630, 1260], 1.5, time);
+        let enter = |pressed| key(Key::Enter, pressed);
+        draw(take(&mut input, 0.), &[]);
+        draw(
+            take(&mut input, 0.1),
+            &[key(Key::Tab, true), key(Key::Tab, false)],
+        );
+        assert_eq!(draw(take(&mut input, 0.2), &[enter(true)]), 1);
+        for gained in [false, true] {
+            let event = focus.observe(gained, false, false).unwrap();
+            input.handle(&event, 1.5);
+        }
+        assert!(!focus.dirty);
+        let raw = take(&mut input, 0.3);
+        assert!(raw.focused);
+        assert_eq!(
+            raw.events,
+            [
+                Event::WindowFocused(false),
+                Event::PointerGone,
+                Event::WindowFocused(true)
+            ]
+        );
+        assert_eq!(draw(raw, &[enter(false)]), 1);
+        assert_eq!(draw(take(&mut input, 0.4), &[enter(true), enter(false)]), 0);
+    }
+
+    #[test]
+    fn refocusing_the_same_popup_between_paints_cancels_held_input() {
+        let mut focus = Focus::new();
+        let mut input = Input::default();
+        assert!(focus.reconcile(false, true).is_none());
+        input.handle(&WindowEvent::ModifiersChanged(ModifiersState::SHIFT), 1.);
+        assert!(focus.observe(false, true, true).is_none());
+        input.handle(&focus.observe(true, true, true).unwrap(), 1.);
+        input.handle(&focus.reconcile(false, true).unwrap(), 1.);
+        let raw = input.take([420, 840], 1., 0.);
+        assert!(raw.focused && !raw.modifiers.shift);
+        assert_eq!(
+            raw.events,
+            [
+                egui::Event::WindowFocused(false),
+                egui::Event::PointerGone,
+                egui::Event::WindowFocused(true)
+            ]
+        );
+        // A real transfer through the owner must not cancel the group.
+        for (from_dialog, gained) in [(true, false), (false, true), (false, false), (true, true)] {
+            assert!(focus.observe(gained, from_dialog, true).is_none());
+        }
+        assert!(focus.reconcile(false, true).is_none());
+    }
+
+    #[test]
     fn internal_focus_handoff_preserves_modifiers_and_commits_text_once() {
         let mut input = Input::default();
-        let mut focused = true;
+        let mut focus = Focus::new();
+        assert!(focus.reconcile(true, false).is_none());
         input.handle(&WindowEvent::ModifiersChanged(ModifiersState::SHIFT), 1.5);
         for active in [true, false] {
-            assert!(focus_event(&mut focused, !active, active).is_none());
+            assert!(focus.observe(false, !active, active).is_none());
+            assert!(focus.observe(true, active, active).is_none());
+            assert!(focus.dirty);
+            assert!(focus.reconcile(!active, active).is_none());
             let text = WindowEvent::ReceivedImeText("澎湃".into());
             for from_dialog in [false, true] {
                 if accepts_input(&text, from_dialog, active) {
@@ -315,13 +488,13 @@ mod tests {
             assert!(raw.focused && raw.modifiers.shift);
             assert_eq!(raw.events, [egui::Event::Text("澎湃".into())]);
         }
-        input.handle(&focus_event(&mut focused, false, false).unwrap(), 1.5);
+        input.handle(&focus.reconcile(false, false).unwrap(), 1.5);
         let raw = input.take([630, 1260], 1.5, 1.);
         assert!(!raw.focused && !raw.modifiers.shift);
         assert_eq!(raw.events.last(), Some(&egui::Event::PointerGone));
-        assert!(focus_event(&mut focused, false, false).is_none());
+        assert!(focus.reconcile(false, false).is_none());
         assert!(matches!(
-            focus_event(&mut focused, false, true),
+            focus.reconcile(false, true),
             Some(WindowEvent::Focused(true))
         ));
     }

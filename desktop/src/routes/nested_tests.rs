@@ -291,6 +291,77 @@ fn immediately_after_dismissing_the_cover_escape_belongs_to_the_revealed_stack()
 }
 
 #[test]
+fn a_key_during_a_multi_pop_reaches_the_inner_owner_before_it_is_drawn() {
+    let mut s = Scene::new(true);
+    let id = s.push_inner();
+    s.click(s.label("Push an outer page on top"));
+    s.settle();
+    s.click(s.label("Push three pages at once"));
+    s.settle();
+    s.click(s.label("Pop all Navigation pages"));
+    assert_eq!(s.routes.display.current_id(), Some(id));
+    assert!(s.routes.display.layers().all(|layer| layer.id != id));
+    s.key(Key::BrowserBack);
+    assert!(s.routes.display.layers().all(|layer| layer.id != id));
+    assert_eq!(s.routes.pages[&id].inner.back_stack, [1]);
+    assert_eq!(s.routes.nav.back_stack, ["Home", NESTED]);
+    s.settle();
+    s.label("Level 1");
+    s.escape();
+    assert!(s.routes.home_active());
+}
+
+#[test]
+fn changing_window_and_rail_mid_slide_keeps_the_same_inner_stack() {
+    let mut s = Scene::new(true);
+    let id = s.push_inner();
+    s.click(s.label("Push inner level"));
+    s.frame(0.016, vec![]);
+    s.size = vec2(1280., 680.);
+    s.routes.start_inset = 262.;
+    s.frame(0.08, vec![]);
+    assert_eq!(s.routes.pages[&id].inner.back_stack, [1, 2, 3]);
+    s.settle();
+    assert!(s.label("Level 1 / 2 / 3").x > s.routes.start_inset);
+    s.escape();
+    s.size = vec2(420., 840.);
+    s.routes.start_inset = 0.;
+    s.settle();
+    assert_eq!(s.routes.display.current_id(), Some(id));
+    assert!(s.label("Level 1 / 2").x < 262.);
+    s.click(s.label("Pop inner level"));
+    s.settle();
+    assert_eq!(s.routes.pages[&id].inner.back_stack, [1]);
+}
+
+#[test]
+fn stacked_navigation_allocates_only_its_own_demo_state() {
+    let mut s = Scene::new(false);
+    let nested = s.push_inner();
+    for depth in 1..=4 {
+        s.click(s.label(if depth == 1 {
+            "Push an outer page on top"
+        } else {
+            "Push another Navigation page"
+        }));
+        s.settle();
+        s.label(&format!("Navigate Test {depth}"));
+        let page = &s.routes.pages[&s.routes.display.current_id().unwrap()];
+        assert!(page.examples.is_none() && page.glass.is_none());
+        assert!(page.effects.is_none() && page.load_more.is_none());
+        assert!(page.nested.is_none() && page.inner.back_stack.is_empty());
+    }
+    assert_eq!(s.routes.pages.len(), 5);
+    s.click(s.label("Pop all Navigation pages"));
+    // With animation disabled the mid-paint reconciliation releases the
+    // retired pages immediately, even if the host never gets another frame.
+    assert_eq!(s.routes.pages.len(), 1);
+    s.settle();
+    assert_eq!(s.routes.pages.len(), 1);
+    assert_eq!(s.routes.pages[&nested].inner.back_stack, [1, 2]);
+}
+
+#[test]
 fn popup_handling_precedes_both_back_stacks() {
     let mut s = Scene::new(false);
     let id = s.push_inner();

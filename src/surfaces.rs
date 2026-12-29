@@ -127,55 +127,8 @@ fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
     }
 }
 
-/// A regular or primary text action. Use `ui.add_enabled(false, ...)` to disable it.
-#[must_use = "add this button with ui.add(...)"]
-pub struct Button<'a> {
-    label: &'a str,
-    primary: bool,
-    width: Option<f32>,
-    min_height: f32,
-    single_line: bool,
-    text_style: Option<TextStyle>,
-}
-
-impl<'a> Button<'a> {
-    pub fn new(label: &'a str) -> Self {
-        Self {
-            label,
-            primary: false,
-            width: None,
-            min_height: 40.,
-            single_line: false,
-            text_style: None,
-        }
-    }
-
-    pub fn min_height(mut self, height: f32) -> Self {
-        if height.is_finite() {
-            self.min_height = height.max(40.);
-        }
-        self
-    }
-
-    pub fn primary(mut self) -> Self {
-        self.primary = true;
-        self
-    }
-
-    /// Limit the label to one line. By default it wraps inside the button padding.
-    pub fn single_line(mut self, enabled: bool) -> Self {
-        self.single_line = enabled;
-        self
-    }
-
-    /// Requests a fixed width in logical points, including the side padding.
-    pub fn width(mut self, width: f32) -> Self {
-        self.width = Some(width);
-        self
-    }
-}
-
 mod button;
+pub use button::{Button, ButtonColors};
 
 mod card;
 pub use card::Card;
@@ -483,7 +436,7 @@ impl<'a> Preference<'a> {
 }
 
 mod tabs;
-pub use tabs::TabRow;
+pub use tabs::{TabRow, TabRowColors};
 
 pub use crate::dialog::Dialog;
 

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::GlassShape;
-use egui::{TextureId, emath::GuiRounding};
+use egui::{TextureId, cache::FramePublisher, emath::GuiRounding, response::Flags};
 use std::cell::OnceCell;
 
 // AppContent.kt applies material.EdgeStrokes to the original toolbar.
@@ -25,7 +25,7 @@ enum BarBackdrop {
     Material(TextureId),
 }
 
-pub(super) struct Options {
+pub(super) struct Options<'a> {
     align: Align,
     outside: f32,
     radius: f32,
@@ -33,9 +33,11 @@ pub(super) struct Options {
     colors: Option<[Color32; 2]>,
     blur: Option<BarBackdrop>,
     caption_motion: OnceCell<Id>,
+    pub(super) controlled: bool,
+    on_select: Option<Box<dyn FnMut(usize) + 'a>>,
 }
 
-impl Default for Options {
+impl Default for Options<'_> {
     fn default() -> Self {
         Self {
             align: Align::Center,
@@ -45,6 +47,8 @@ impl Default for Options {
             colors: None,
             blur: None,
             caption_motion: OnceCell::new(),
+            controlled: false,
+            on_select: None,
         }
     }
 }
@@ -82,7 +86,21 @@ impl Navigation<'_, false, true> {
     }
 }
 
-impl<const F: bool> Navigation<'_, false, F> {
+impl<'a, const F: bool> Navigation<'a, false, F> {
+    /// Notify the host on every activation, including a tap on the active
+    /// destination. Programmatic selection changes do not invoke this callback.
+    pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
+        self.bar.on_select = Some(Box::new(select));
+        self
+    }
+
+    /// Leave selection to the host. Activations still trigger [Self::on_select]
+    /// and report a click, but never write or clamp the supplied index.
+    pub fn controlled(mut self, enabled: bool) -> Self {
+        self.bar.controlled = enabled;
+        self
+    }
+
     /// Current height including wrapped captions, divider and animated safe area.
     /// Call before allocating a pager or any other content above this bar.
     /// Use `.width(...)` if the host reserves a narrower viewport.
@@ -160,7 +178,7 @@ impl Insets {
     fn padding(&self, ui: &Ui, floating: bool, caption_id: Id) -> Padding {
         if self.disabled {
             // The caption animation leaves composition with the insets.
-            ui.data_mut(|data| data.remove::<BarTween>(caption_id));
+            ui.memory_mut(|m| m.caches.cache::<BarTweens>().0.remove(&caption_id));
             return Padding {
                 bottom: 0.,
                 label: 0.,
@@ -202,6 +220,26 @@ struct BarTween {
     to: f32,
     start: f64,
     last_frame: u64,
+    used: bool,
+}
+
+// Keep only bars measured in this pass. Pages with changing auto IDs can
+// otherwise leave a caption tween and two entries per tab in Memory::data.
+#[derive(Default)]
+struct BarTweens(egui::IdMap<BarTween>);
+
+impl egui::cache::CacheTrait for BarTweens {
+    fn update(&mut self) {
+        self.0.retain(|_, motion| std::mem::take(&mut motion.used));
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 impl BarTween {
@@ -217,14 +255,16 @@ impl BarTween {
         let now = ui.input(|i| i.time);
         let frame = ui.ctx().cumulative_frame_nr();
         let reduced = ui.style().animation_time <= 0.;
-        let value = ui.data_mut(|data| {
+        let value = ui.memory_mut(|memory| {
+            let tweens = memory.caches.cache::<BarTweens>();
             let initial = Self {
                 from: target,
                 to: target,
                 start: now,
                 last_frame: frame,
+                used: true,
             };
-            let motion = data.get_temp_mut_or_insert_with(id, || initial);
+            let motion = tweens.0.entry(id).or_insert(initial);
             // A tab that left composition no longer owns its slot's tween.
             // Repeated measurement passes in one frame still share it.
             if reduced
@@ -240,6 +280,7 @@ impl BarTween {
                 };
             }
             motion.last_frame = frame;
+            motion.used = true;
             let value = motion.at(now);
             if value == target {
                 motion.from = target;
@@ -274,7 +315,71 @@ impl FloatingLayout {
     }
 }
 
-impl Options {
+#[derive(Clone, Copy)]
+struct Feedback {
+    frame: u64,
+    changed: bool,
+}
+
+impl Options<'_> {
+    pub(super) fn activate(
+        &mut self,
+        ui: &Ui,
+        response: &mut Response,
+        tabs: &mut [Tab],
+        active: &mut usize,
+    ) {
+        let mut events = Vec::new();
+        let input = interaction::Input::read_taps(
+            ui,
+            response.id,
+            tabs.iter().map(|tab| &tab.hit),
+            Some(&mut events),
+        );
+        for tab in tabs {
+            tab.pressed =
+                input.update_with(ui, &mut tab.hit, |order| events.push((order, tab.index)));
+        }
+        // A bold label can wrap and request a second measurement pass. Keep
+        // the visible click and change flags without notifying the host twice.
+        type Clicks = FramePublisher<Id, Feedback>;
+        if ui.ctx().current_pass_index() > 0 {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.memory_mut(|m| {
+                let clicks = m.caches.cache::<Clicks>();
+                if let Some(feedback) = clicks.get(&response.id).copied()
+                    && feedback.frame == frame
+                {
+                    response.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+                    if feedback.changed {
+                        response.mark_changed();
+                    }
+                    clicks.set(response.id, feedback);
+                }
+            });
+            return;
+        }
+        if events.is_empty() {
+            return;
+        }
+        // Pointer and keyboard releases can be interleaved between redraws.
+        events.sort_unstable_by_key(|&(order, _)| order);
+        for (_, index) in events {
+            if !self.controlled && *active != index {
+                *active = index;
+                response.mark_changed();
+            }
+            if let Some(select) = &mut self.on_select {
+                select(index);
+            }
+        }
+        let feedback = Feedback {
+            frame: ui.ctx().cumulative_frame_nr(),
+            changed: response.changed(),
+        };
+        ui.memory_mut(|m| m.caches.cache::<Clicks>().set(response.id, feedback));
+    }
+
     fn floating(&self, width: f32, count: f32, divider: f32, ppp: f32) -> FloatingLayout {
         // Column padding is applied before the Row measures its fixed gutters,
         // spacing, and icon padding. Centered bars have no outside padding.
@@ -399,17 +504,17 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         caption
     }
 
-    fn bar_surface(&self, ui: &Ui, rect: Rect, id: Id) {
+    fn bar_surface(&self, ui: &Ui, rect: Rect, id: Id, bottom: f32) {
         let divider = self.bar_divider(ui);
         let radius = if F { self.bar.radius } else { 0. };
         let inner = if F { rect.shrink(divider) } else { rect };
         // Compose installs the gesture consumer inside the floating row's
-        // horizontal padding, after the optional divider. Its outer gutters
-        // let the content below the capsule receive taps.
+        // horizontal padding, after the optional divider. On docked bars
+        // only the bottom spacer consumes taps outside the destinations.
         let hit = if F {
             inner.shrink2(vec2(12.0_f32.round_to_pixels(ui.pixels_per_point()), 0.))
         } else {
-            rect
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - bottom), rect.max)
         };
         if hit.is_positive() {
             consume_background(ui, id, hit);
@@ -520,8 +625,18 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             minimum
         };
+        // A short symbol list must not create invisible, clickable cells.
+        // Keep the constant-time path for a complete vector icon set.
+        let vectors = match &self.paint_icon {
+            Some(Icons::Symbols(symbols)) => Some(symbols.len()),
+            Some(Icons::Custom(_)) => Some(self.labels.len()),
+            None => None,
+        };
         let fixed = (F || self.mode == NavigationBarDisplayMode::IconOnly)
-            && (self.paint_icon.is_some() || (0..self.labels.len()).all(|i| self.has_icon(i)));
+            && vectors.map_or_else(
+                || (0..self.labels.len()).all(|i| self.has_icon(i)),
+                |len| len >= self.labels.len(),
+            );
         let platform = !fixed && crate::typography::uses_platform_metrics(ui);
         let mut cells = if fixed {
             Vec::new()
@@ -548,7 +663,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             } else {
                 docked_slot(usable, count, i, ppp)
             };
-            let icon = self.has_icon(i);
+            let icon = vectors.map_or_else(|| self.has_icon(i), |len| i < len);
             let show_text = !(icon && (F || self.mode == NavigationBarDisplayMode::IconOnly));
             let text = show_text.then(|| {
                 cells
@@ -646,7 +761,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             bounds
         };
-        self.bar_surface(ui, bounds, response.id);
+        self.bar_surface(ui, bounds, response.id, padding.bottom);
         let count = self.labels.len();
         let rects = (0..count).map(|i| {
             let (slot, height) = if let Some(item) = cells.get(i) {
@@ -665,15 +780,20 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         let mut group = ui.new_child(UiBuilder::new().id_salt(response.id).max_rect(bounds));
         let ui = &mut group;
         let tabs = self.tabs(ui, &mut response, rects);
+        let focused = ui.memory(|m| m.focused());
         // Dispose old selected-label animations in one pass, including
         // destinations that switched from an icon to a text-only label.
         let animated = !F && self.mode == NavigationBarDisplayMode::IconWithSelectedLabel;
-        if !animated || cells.iter().any(|c| !c.icon) {
-            ui.data_mut(|data| {
+        if !F && (!animated || cells.iter().any(|c| !c.icon)) {
+            ui.memory_mut(|memory| {
+                let tweens = memory.caches.cache::<BarTweens>();
+                if tweens.0.is_empty() {
+                    return;
+                }
                 for tab in &tabs {
                     if !animated || cells.get(tab.index).is_some_and(|c| !c.icon) {
-                        data.remove::<BarTween>(tab.hit.id.with("label"));
-                        data.remove::<BarTween>(tab.hit.id.with("icon-top"));
+                        tweens.0.remove(&tab.hit.id.with("label"));
+                        tweens.0.remove(&tab.hit.id.with("icon-top"));
                     }
                 }
             });
@@ -756,7 +876,9 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 };
                 caption.paint(&ui.painter_at(cell), center, tint.gamma_multiply(alpha));
             }
-            tab.focus(ui, cell);
+            if focused == Some(tab.hit.id) {
+                tab.focus(ui, cell);
+            }
         }
         response.with_new_rect(rect)
     }
@@ -851,6 +973,53 @@ mod tests {
     }
 
     #[test]
+    fn short_symbol_lists_keep_a_visible_label_in_icon_only_rows() {
+        frame(&Context::default(), 0., |ui| {
+            let mut selected = 0;
+            let docked = NavigationBar::new(&mut selected, &["A", "More"])
+                .mode(NavigationBarDisplayMode::IconOnly)
+                .symbols(&[Symbol::Sidebar])
+                .measure_bar(ui, false);
+            let floating = FloatingNavigationBar::new(&mut selected, &["A", "More"])
+                .symbols(&[Symbol::Sidebar])
+                .measure_bar(ui, false);
+            for layout in [docked, floating] {
+                assert!(layout.cells[0].icon);
+                assert!(layout.cells[0].caption.is_none());
+                assert!(!layout.cells[1].icon);
+                assert_eq!(
+                    layout.cells[1].caption.as_ref().unwrap().galley.text(),
+                    "More"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn changing_bar_ids_evicts_insets_and_selected_label_tweens() {
+        let ctx = Context::default();
+        for index in 0..40 {
+            frame(&ctx, f64::from(index) / 60., |ui| {
+                ui.push_id(index, |ui| {
+                    let mut selected = 0;
+                    ui.add(
+                        NavigationBar::new(&mut selected, &["A", "B"])
+                            .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                            .icons(&["A", "B"]),
+                    );
+                    ui.add(
+                        FloatingNavigationBar::new(&mut selected, &["A", "B"]).icons(&["A", "B"]),
+                    );
+                });
+            });
+            // Two caption insets and two pairs of label and icon motions.
+            assert_eq!(ctx.memory_mut(|m| m.caches.cache::<BarTweens>().0.len()), 6);
+        }
+        frame(&ctx, 1., |_| {});
+        assert!(ctx.memory_mut(|m| m.caches.cache::<BarTweens>().0.is_empty()));
+    }
+
+    #[test]
     fn equal_weights_absorb_rounding_errors_in_the_first_slots() {
         for (width, widths) in [
             (721., [181., 180., 180., 180.]),
@@ -938,7 +1107,7 @@ mod tests {
                     });
                 let response = ui.add(bar);
                 let label = response.id.with(1_usize).with("label");
-                let tween = ui.data(|data| data.get_temp::<BarTween>(label));
+                let tween = ui.memory_mut(|m| m.caches.cache::<BarTweens>().0.get(&label).copied());
                 result = Some((top.get() - response.rect.top(), tween.map(|m| m.at(time))));
             });
             result.unwrap()
@@ -968,7 +1137,7 @@ mod tests {
                 );
                 if labels.len() > 2 {
                     let id = response.id.with(2_usize).with("label");
-                    let alpha = ui.data(|data| data.get_temp::<BarTween>(id).unwrap().at(time));
+                    let alpha = ui.memory_mut(|m| m.caches.cache::<BarTweens>().0[&id].at(time));
                     result = Some((top.get() - response.rect.top(), alpha));
                 }
             });

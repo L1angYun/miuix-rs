@@ -101,6 +101,10 @@ impl<'a> GlassTransformPopup<'a> {
         self.menu = self.menu.width(width);
         self
     }
+    pub fn sizing(mut self, sizing: super::GlassPopupSizing) -> Self {
+        self.menu = self.menu.sizing(sizing);
+        self
+    }
     /// Resolve horizontal start/end against the current language direction.
     pub fn right_to_left(mut self, rtl: bool) -> Self {
         self.menu = self.menu.right_to_left(rtl);
@@ -148,13 +152,13 @@ impl<'a> GlassTransformPopup<'a> {
         self
     }
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
-        self.show_with(MenuOptions::default(), |_| 0., content)
+        self.show_with(MenuOptions::default(), |_, _| egui::Vec2::ZERO, content)
     }
 
     pub(crate) fn show_with<R>(
         mut self,
         mut options: MenuOptions<'_>,
-        measure: impl FnOnce(&Ui) -> f32,
+        measure: impl FnOnce(&Ui, bool) -> egui::Vec2,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
         options.back = options.back.max(self.options.back);
@@ -318,9 +322,9 @@ fn stacked_frame(rect: Rect, start: Rect, end: Rect, push: f32) -> Rect {
     Rect::from_min_size(rect.min + egui::vec2(x, y), rect.size() - inset)
 }
 
-pub(super) fn align_top(anchor: Rect, window: Rect, height: f32) -> bool {
-    let top = (window.top() + 12.).min(anchor.top()).max(window.top());
-    let below = window.bottom() - 12. - anchor.top();
+pub(super) fn align_top(anchor: Rect, window: Rect, height: f32, margin: f32) -> bool {
+    let top = (window.top() + margin).min(anchor.top()).max(window.top());
+    let below = window.bottom() - margin - anchor.top();
     let above = anchor.bottom() - top;
     height <= below || below >= above
 }
@@ -331,8 +335,8 @@ pub(super) fn place(
     size: egui::Vec2,
     align: egui::Align,
     rtl: bool,
+    margin: f32,
 ) -> Rect {
-    let margin = 12.;
     let x = match align {
         egui::Align::Center => anchor.center().x - size.x * 0.5,
         edge if (edge == egui::Align::Min) != rtl => anchor.left(),
@@ -341,7 +345,7 @@ pub(super) fn place(
     let left = window.left() + margin;
     let x = x.clamp(left, (window.right() - size.x - margin).max(left));
     let top = (window.top() + margin).min(anchor.top()).max(window.top());
-    let y = if align_top(anchor, window, size.y) {
+    let y = if align_top(anchor, window, size.y, margin) {
         anchor.top()
     } else {
         anchor.bottom() - size.y
@@ -360,20 +364,8 @@ impl Options<'_> {
         alpha: f32,
         draw: impl FnOnce(&egui::Painter),
     ) {
-        if alpha <= 0. {
-            return;
-        }
         let radius_px = 50. * (1. - alpha);
-        let mut layer = painter.clone();
-        if let Some(filter) = self.filter.filter(|_| radius_px > 0.5) {
-            layer.set_opacity(1.);
-            let slot = layer.add(egui::Shape::Noop);
-            draw(&layer);
-            filter(&layer, slot, rect, alpha, radius_px);
-        } else {
-            layer.set_opacity(alpha);
-            draw(&layer);
-        }
+        super::paint_layer(painter, self.filter, rect, alpha, radius_px, draw);
     }
 
     pub(super) fn paint(
@@ -467,21 +459,21 @@ mod tests {
         let window = Rect::from_min_size(pos2(10., 20.), vec2(420., 840.));
         let size = vec2(220., 180.);
         let top = Rect::from_min_size(pos2(360., 25.), vec2(44., 44.));
-        let below = place(top, window, size, Align::Max, false);
+        let below = place(top, window, size, Align::Max, false, 12.);
         assert_eq!(below.right_top(), top.right_top());
-        assert_eq!(place(top, window, size, Align::Min, true), below);
+        assert_eq!(place(top, window, size, Align::Min, true, 12.), below);
         let bottom = Rect::from_min_size(pos2(26., 800.), vec2(44., 44.));
         assert_eq!(
-            place(bottom, window, size, Align::Min, false).left_bottom(),
+            place(bottom, window, size, Align::Min, false, 12.).left_bottom(),
             bottom.left_bottom()
         );
         assert_eq!(
-            place(bottom, window, size, Align::Center, false).left(),
+            place(bottom, window, size, Align::Center, false, 12.).left(),
             22.
         );
         let center = Rect::from_center_size(window.center(), vec2(44., 44.));
         assert_eq!(
-            place(center, window, size, Align::Center, false).center_top(),
+            place(center, window, size, Align::Center, false, 12.).center_top(),
             center.center_top()
         );
     }

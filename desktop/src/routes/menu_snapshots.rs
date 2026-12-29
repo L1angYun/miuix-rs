@@ -54,6 +54,7 @@ impl Sample {
             .get_mut(&id)
             .ok_or("Missing Preferences page")?
             .examples
+            .get_or_insert_default()
             .preferences_end = true;
         for _ in 0..4 {
             sample.frame(0.04, vec![]);

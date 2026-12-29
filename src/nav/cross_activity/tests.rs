@@ -31,6 +31,33 @@ fn reference_cubic_midpoints_and_knot() {
 }
 
 #[test]
+fn easing_derivative_uses_the_correct_segment_and_tangent_at_the_knot() {
+    // At t = 1/2 the common 3/4 factor in both coordinate derivatives
+    // cancels. These are the control points in the unscaled AOSP path.
+    near(easing_sample(0.).1, 0.);
+    near(
+        easing_sample(0.089_583_13).1,
+        (0.06 + 0.4) / (0.133333 - 0.05 + 0.166666),
+    );
+    near(
+        easing_sample(0.166666).1,
+        (0.82 - 0.4) / (0.208333 - 0.166666),
+    );
+    near(
+        easing_sample(0.31770813).1,
+        (1. - 0.82 + 1. - 0.4) / (0.25 - 0.208333 + 1. - 0.166666),
+    );
+    near(easing_sample(1.).1, 0.);
+    let mut previous = 0.;
+    for index in 1..4096 {
+        let (progress, slope) = easing_sample(index as f32 / 4096.);
+        assert!((previous..=1.).contains(&progress));
+        assert!(slope > 0. && slope.is_finite());
+        previous = progress;
+    }
+}
+
+#[test]
 fn classic_fades_are_clock_driven_and_role_gated() {
     let mut s = CrossActivitySample {
         phase: NavPhase::Programmatic,

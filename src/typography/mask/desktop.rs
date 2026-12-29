@@ -94,6 +94,9 @@ struct Scan {
 }
 
 impl Scan {
+    // Bound segment and crossing work even for overlapping contours.
+    const WORK_LIMIT: usize = 4 * 1024 * 1024;
+
     fn new(grid: Grid, scale: f32) -> Self {
         Self {
             grid,
@@ -106,8 +109,7 @@ impl Scan {
             stride: 0,
             height: 0,
             deltas: Vec::new(),
-            // Bound segment and crossing work even for overlapping contours.
-            remaining: 4 * 1024 * 1024,
+            remaining: Self::WORK_LIMIT,
         }
     }
 
@@ -378,63 +380,93 @@ pub(super) fn rasterize(
     em: f32,
     ink: u8,
 ) -> Option<(ColorImage, Vec2)> {
-    if outlines.is_empty()
-        || outlines.len() > 512
-        || !(8.0..=192.).contains(&em)
-        || !bounds.is_finite()
-        || !bounds.is_positive()
-        || bounds.width() > 2048.
-        || bounds.height() > 256.
-        || bounds.min != bounds.min.round()
-        || bounds.max != bounds.max.round()
-    {
-        return None;
+    Rasterizer::new(face, em)?.rasterize(outlines, bounds, ink)
+}
+
+// Multiple atlas misses in one run share the parsed font, smoothing
+// settings and scratch buffer. Nothing borrows the font across frames.
+pub(super) struct Rasterizer<'a> {
+    font: Face<'a>,
+    expected: f32,
+    scan: Scan,
+}
+
+impl<'a> Rasterizer<'a> {
+    pub(super) fn new(face: &'a FontData, em: f32) -> Option<Self> {
+        if !(8.0..=192.).contains(&em) {
+            return None;
+        }
+        let font = Face::parse(&face.font, face.index).ok()?;
+        let raw = font.raw_face();
+        raw.table(Tag::from_bytes(b"glyf"))?;
+        let grid = Grid::from_gasp(raw.table(Tag::from_bytes(b"gasp"))?, em)?;
+        let scale = em / f32::from(font.units_per_em());
+        let expected = (f32::from(font.ascender()) - f32::from(font.descender())) * scale;
+        Some(Self {
+            font,
+            expected,
+            scan: Scan::new(grid, scale),
+        })
     }
-    let lut = COVERAGE.get(usize::from(ink))?;
-    let font = Face::parse(&face.font, face.index).ok()?;
-    let raw = font.raw_face();
-    raw.table(Tag::from_bytes(b"glyf"))?;
-    let grid = Grid::from_gasp(raw.table(Tag::from_bytes(b"gasp"))?, em)?;
-    let scale = em / f32::from(font.units_per_em());
-    let expected = (f32::from(font.ascender()) - f32::from(font.descender())) * scale;
-    let mut scan = Scan::new(grid, scale);
-    let size = [bounds.width() as usize, bounds.height() as usize];
-    let mut image = ColorImage::filled(size, Color32::TRANSPARENT);
-    let mut budget = 2 * size[0] * size[1];
-    for outline in outlines {
-        let glyph = outline.glyph();
-        let bb = outline.px_bounds();
-        let width = bb.width() as usize;
-        let height = bb.height() as usize;
-        if glyph.id.0 == 0
-            || glyph.scale.x != glyph.scale.y
-            || (glyph.scale.x - expected).abs() > 0.001
-            || width == 0
-            || width > 512
-            || height == 0
-            || height > size[1]
-            || bb.min.x < bounds.min.x
-            || bb.min.y < bounds.min.y
+
+    pub(super) fn rasterize(
+        &mut self,
+        outlines: &[OutlinedGlyph],
+        bounds: Rect,
+        ink: u8,
+    ) -> Option<(ColorImage, Vec2)> {
+        if outlines.is_empty()
+            || outlines.len() > 512
+            || !bounds.is_finite()
+            || !bounds.is_positive()
+            || bounds.width() > 2048.
+            || bounds.height() > 256.
+            || bounds.min != bounds.min.round()
+            || bounds.max != bounds.max.round()
         {
             return None;
         }
-        let left = (bb.min.x - bounds.min.x) as usize;
-        let top = (bb.min.y - bounds.min.y) as usize;
-        if left > size[0].checked_sub(width)? || top > size[1] - height {
-            return None;
+        let lut = COVERAGE.get(usize::from(ink))?;
+        let scan = &mut self.scan;
+        scan.remaining = Scan::WORK_LIMIT;
+        let size = [bounds.width() as usize, bounds.height() as usize];
+        let mut image = ColorImage::filled(size, Color32::TRANSPARENT);
+        let mut budget = 2 * size[0] * size[1];
+        for outline in outlines {
+            let glyph = outline.glyph();
+            let bb = outline.px_bounds();
+            let width = bb.width() as usize;
+            let height = bb.height() as usize;
+            if glyph.id.0 == 0
+                || glyph.scale.x != glyph.scale.y
+                || (glyph.scale.x - self.expected).abs() > 0.001
+                || width == 0
+                || width > 512
+                || height == 0
+                || height > size[1]
+                || bb.min.x < bounds.min.x
+                || bb.min.y < bounds.min.y
+            {
+                return None;
+            }
+            let left = (bb.min.x - bounds.min.x) as usize;
+            let top = (bb.min.y - bounds.min.y) as usize;
+            if left > size[0].checked_sub(width)? || top > size[1] - height {
+                return None;
+            }
+            budget = budget.checked_sub(width * height)?;
+            let offset = glyph.position - bb.min;
+            scan.begin(vec2(offset.x, offset.y), width, height);
+            // OutlinedGlyph exposes the placed glyph, but keeps its curves
+            // private. Stream the same font's curves directly into the scanner.
+            self.font.outline_glyph(GlyphId(glyph.id.0), scan)?;
+            if scan.remaining == 0 {
+                return None;
+            }
+            scan.paint(&mut image, left, top, lut);
         }
-        budget = budget.checked_sub(width * height)?;
-        let offset = glyph.position - bb.min;
-        scan.begin(vec2(offset.x, offset.y), width, height);
-        // OutlinedGlyph exposes the placed glyph, but keeps its curves
-        // private. Stream the same font's curves directly into the scanner.
-        font.outline_glyph(GlyphId(glyph.id.0), &mut scan)?;
-        if scan.remaining == 0 {
-            return None;
-        }
-        scan.paint(&mut image, left, top, lut);
+        Some((image, bounds.min.to_vec2()))
     }
-    Some((image, bounds.min.to_vec2()))
 }
 
 #[cfg(test)]
@@ -645,6 +677,34 @@ mod tests {
                 alpha,
                 [side, 255, 255, side, side, 0, 0, side, side, 255, 255, side]
             );
+        }
+    }
+
+    #[test]
+    fn shared_rasterizer_preserves_every_phase_and_resets_the_work_budget() {
+        let defs = FontDefinitions::default();
+        let face = &defs.font_data["Hack"];
+        let font = FontRef::try_from_slice_and_index(&face.font, face.index).unwrap();
+        let em = 19.25;
+        let scale = font.height_unscaled() * em / font.units_per_em().unwrap();
+        let mut shared = Rasterizer::new(face, em).unwrap();
+        for phase in 0..4 {
+            for ch in ['W', 'i', 'g', 'A'] {
+                let x = phase as f32 * 0.25;
+                let glyph = font
+                    .glyph_id(ch)
+                    .with_scale_and_position(scale, point(x, 0.));
+                let outline = font.outline_glyph(glyph).unwrap();
+                let bb = outline.px_bounds();
+                let bounds = Rect::from_min_max(pos2(bb.min.x, bb.min.y), pos2(bb.max.x, bb.max.y));
+                let outlines = &[outline];
+                let (expected, origin) = rasterize(face, outlines, bounds, em, 1).unwrap();
+                shared.scan.remaining = 0;
+                let (actual, offset) = shared.rasterize(outlines, bounds, 1).unwrap();
+                assert_eq!(origin, offset);
+                assert_eq!(actual.size, expected.size);
+                assert_eq!(actual.pixels, expected.pixels, "{ch}, phase {phase}");
+            }
         }
     }
 

@@ -88,6 +88,16 @@ impl Page {
                 panel.spacing_mut().item_spacing = Vec2::ZERO;
                 let head = self.head;
                 let scroll = panel.make_persistent_id(Id::new(("content", head.page, head.sub)));
+                // OverscrollArea keeps the translated list in its own child
+                // Ui while the thumb remains on this stationary panel.
+                let scroll = if head.page == 0 && head.sub == 0 {
+                    let area = scroll.with(("overscroll", false));
+                    panel
+                        .make_persistent_id(Id::new(area.with("list")))
+                        .with(Id::new(area))
+                } else {
+                    scroll
+                };
                 self.back = head.show(
                     &mut panel,
                     &mut self.catalog,
@@ -341,6 +351,40 @@ fn tune_is_left_of_more_and_both_menu_anchors_survive_scrolling() {
             };
             assert!(text(&output, label).is_some(), "{glass} {label}");
         }
+    }
+}
+
+#[test]
+fn home_pulls_below_the_title_and_rebounds_without_moving_the_track() {
+    for glass in [true, false] {
+        let mut page = Page::new(0, glass);
+        let top = page.origin;
+        let track = page.thumb.unwrap();
+        let at = page.host.center();
+        let end = at + vec2(0., 100.);
+        let contact = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        page.scroll(5.);
+        assert_eq!(page.origin, top);
+        page.frame(0.02, vec![Event::PointerMoved(at), contact(at, true)]);
+        page.frame(0.02, vec![Event::PointerMoved(end)]);
+        let held = page.origin;
+        assert!(held > top && held < top + 100.);
+        assert_eq!(page.thumb, Some(track));
+        page.frame(0.08, vec![contact(end, false)]);
+        page.frame(0.016, vec![]);
+        assert!((top..held).contains(&page.origin));
+        for _ in 0..60 {
+            page.frame(0.016, vec![]);
+        }
+        assert_eq!(page.origin, top);
+        assert_eq!(page.thumb, Some(track));
+        assert!(miuix::take_haptic_events(&page.ctx).is_empty());
+        assert!(!page.ctx.has_requested_repaint());
     }
 }
 

@@ -111,6 +111,26 @@ fn input_cannot_shorten_or_extend_the_surface_retry() {
 }
 
 #[test]
+fn covered_owner_and_hidden_popup_paints_leave_window_deadlines_alone() {
+    let now = Instant::now();
+    let mut main = Repaint::default();
+    let mut colors = Repaint {
+        next: Some(now + Duration::from_secs(1)),
+        ..Default::default()
+    };
+    for _ in 0..60 {
+        main.expose(now, false, true);
+        colors.expose(now, true, false);
+    }
+    assert_eq!(main.next, None);
+    assert_eq!(colors.next, Some(now + Duration::from_secs(1)));
+    main.expose(now, true, true);
+    colors.expose(now, false, false);
+    assert_eq!(main.next, Some(now));
+    assert_eq!(colors.next, Some(now));
+}
+
+#[test]
 fn repeated_surface_timeouts_and_paints_preserve_sleep_or_the_original_timer() {
     let started = Instant::now();
     for delay in [
@@ -123,7 +143,7 @@ fn repeated_surface_timeouts_and_paints_preserve_sleep_or_the_original_timer() {
         view.timed_out(started, (egui::FullOutput::default(), false), deadline);
         for _ in 0..3 {
             let wake = view.next.unwrap();
-            view.expose(wake - Duration::from_millis(1));
+            view.expose(wake - Duration::from_millis(1), false, false);
             assert_eq!(view.next, Some(wake));
             let retry = view.pending.take().unwrap();
             assert_eq!(retry.after_present, deadline);
@@ -132,7 +152,7 @@ fn repeated_surface_timeouts_and_paints_preserve_sleep_or_the_original_timer() {
         // Exposure also restarts an interrupted retry after suspension.
         view.next = None;
         let resume = started + Duration::from_secs(2);
-        view.expose(resume);
+        view.expose(resume, false, false);
         assert_eq!(view.next, Some(resume));
         assert_eq!(view.pending.unwrap().after_present, deadline);
     }
@@ -206,4 +226,39 @@ fn stale_retry_keeps_atlas_updates_but_replaces_dpi_and_ime_output() {
         textures.free,
         [TextureId::Managed(2), TextureId::Managed(4)]
     );
+}
+
+#[test]
+fn repeated_dpi_retries_keep_only_the_latest_full_atlas_and_its_patches() {
+    use egui::{Color32, ColorImage, FullOutput, TextureId, TextureOptions, epaint::ImageDelta};
+
+    let atlas = TextureId::default();
+    let icon = TextureId::Managed(1);
+    let image = |width| ColorImage::filled([width, 1], Color32::WHITE);
+    let full = |width| ImageDelta::full(image(width), TextureOptions::LINEAR);
+    let patch = || ImageDelta::partial([0, 0], image(1), TextureOptions::LINEAR);
+    let mut view = Repaint::default();
+    let mut initial = FullOutput::default();
+    initial
+        .textures_delta
+        .set
+        .extend([(atlas, full(1)), (icon, full(1))]);
+    let mut frame = (initial, false);
+    for width in 2..=64 {
+        for delta in [full(width), patch()] {
+            view.timed_out(Instant::now(), frame, None);
+            view.invalidate_layout();
+            let mut current = FullOutput::default();
+            current.textures_delta.set.push((atlas, delta));
+            frame = view.pending.take().unwrap().refresh((current, true));
+        }
+        let updates = &frame.0.textures_delta.set;
+        assert_eq!(updates.len(), 3);
+        assert_eq!(updates[0].0, icon);
+        assert_eq!(updates[1].0, atlas);
+        assert_eq!(updates[1].1.image.width(), width);
+        assert_eq!(updates[1].1.pos, None);
+        assert_eq!(updates[2].0, atlas);
+        assert_eq!(updates[2].1.pos, Some([0, 0]));
+    }
 }

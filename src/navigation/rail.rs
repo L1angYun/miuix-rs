@@ -514,27 +514,13 @@ impl RailRow {
                 + caption.offset.y
                 + row.pos.y
                 + first.pos.y;
-            let density = painter.pixels_per_point();
-            let start = (left * density).round() + self.label_start_px;
-            let residual = (start - start.round()) / density;
-            // platform_title caches masks on integer origins. Keep the
-            // layer's fractional translation on the mask quad alone.
-            let layer = painter.layer_id();
-            let index =
-                (residual != 0.).then(|| painter.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
-            if crate::typography::mask::platform_title(
+            if crate::typography::mask::platform_layer_title(
                 painter,
                 &caption.galley,
-                pos2(start.round() / density, baseline),
+                pos2(left, baseline),
                 color,
+                self.label_start_px,
             ) {
-                if let Some(index) = index {
-                    painter.ctx().graphics_mut(|g| {
-                        g.entry(layer).mutate_shape(index, |s| {
-                            s.shape.translate(vec2(residual, 0.));
-                        });
-                    });
-                }
                 return;
             }
         }
@@ -808,18 +794,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rail_labels_share_a_left_anchored_mask_and_translate_only_their_own_quad() {
+    fn label_context() -> egui::Context {
         use crate::typography::{FontWeight, set_platform_metrics};
-        use egui::{CentralPanel, Context, FontDefinitions, FontFamily, Frame, RawInput, Shape};
-        let ctx = Context::default();
-        let mut fonts = FontDefinitions::default();
-        let family = fonts.families[&FontFamily::Proportional].clone();
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let family = fonts.families[&egui::FontFamily::Proportional].clone();
         for weight in [FontWeight::Normal, FontWeight::Medium] {
             fonts.families.insert(weight.family(), family.clone());
         }
         ctx.set_fonts(fonts);
         set_platform_metrics(&ctx, true);
+        ctx
+    }
+
+    #[test]
+    fn rail_labels_rasterize_the_fractional_origin_and_share_whole_pixel_translations() {
+        use egui::{CentralPanel, Frame, RawInput, Shape};
+        let ctx = label_context();
         let mut input = RawInput::default();
         input
             .viewports
@@ -837,9 +828,17 @@ mod tests {
                     layer: None,
                     height: 56.,
                 };
-                for (center, phase) in [(56., 0.), (56.5, 0.), (56., 0.375), (56., -0.125)] {
+                for (center, left, phase) in [
+                    (56., 20., 0.),
+                    (56.5, 20., 0.),
+                    (56., 20., 0.375),
+                    (56., 20., -0.125),
+                    (60., 24., 0.375),
+                    (56., 20., 0.875),
+                    (56., 20., 0.75),
+                ] {
                     row.label_start_px = phase;
-                    row.paint_label(ui.painter(), pos2(center, 40.), Some(20.), Color32::BLACK);
+                    row.paint_label(ui.painter(), pos2(center, 40.), Some(left), Color32::BLACK);
                 }
             });
         });
@@ -851,14 +850,116 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(masks.len(), 4);
+        assert_eq!(masks.len(), 7);
         assert_eq!(masks[0], masks[1]);
-        for (i, phase) in [(2, 0.375), (3, -0.125)] {
-            assert_eq!(masks[0].0, masks[i].0);
-            assert_eq!(masks[0].2, masks[i].2);
-            let shift = (masks[i].1.min - masks[0].1.min) * out.pixels_per_point;
-            assert!((shift - vec2(phase, 0.)).length() < 1e-4);
+        let image = |i: usize| {
+            let (_, delta) = out
+                .textures_delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == masks[i].0)
+                .unwrap();
+            &delta.image
+        };
+        for i in [2, 3, 6] {
+            assert_ne!(masks[0].0, masks[i].0);
+            assert!(image(0) != image(i));
         }
+        for (_, bounds, clip) in &masks {
+            assert_eq!(masks[0].2, *clip);
+            let origin = bounds.min.to_vec2() * out.pixels_per_point;
+            assert!((origin - origin.round()).length() < 1e-4);
+        }
+        // A negative eighth and seven positive eighths share one raster.
+        for (a, b, dx) in [(2, 4, 5.), (3, 5, 1.)] {
+            assert_eq!(masks[a].0, masks[b].0);
+            let shift = (masks[b].1.min - masks[a].1.min) * out.pixels_per_point;
+            assert!((shift - vec2(dx, 0.)).length() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn rtl_mirrors_the_outer_label_without_reversing_the_layer_phase() {
+        let ctx = label_context();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let caption =
+                        Caption::layout(ui, "Item", Caption::rail_style(ui, 12.), 80., false, true);
+                    // A 55px child is placed in a 41px box. The spare pixel
+                    // changes sides in RTL while the local -1/8px offset stays put.
+                    let row = RailRow {
+                        caption,
+                        label_size: vec2(41., 16.),
+                        label_start_px: layer_start_px(55., 41., 0.75),
+                        layer: None,
+                        height: 80.,
+                    };
+                    let mut selected = 0;
+                    let mut expanded = false;
+                    let rail = NavigationRail::new(&mut selected, &["Item"])
+                        .expanded_state(&mut expanded)
+                        .icon_painter(|_, _, _, _, _| {});
+                    for (left, rtl) in [(16., false), (112., true)] {
+                        let rect = Rect::from_min_size(pos2(left, 20.), vec2(80., row.height));
+                        let tab = Tab {
+                            hit: ui.interact(rect, ui.id().with(rtl), Sense::hover()),
+                            index: 0,
+                            selected: false,
+                            pressed: false,
+                        };
+                        rail.paint_row(ui, &tab, &row, 0., rtl, Metrics::new(Some(1.)));
+                    }
+                });
+        });
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) => Some((mesh.texture_id, mesh.calc_bounds())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].0, labels[1].0);
+        assert_eq!(labels[0].1.translate(vec2(95., 0.)), labels[1].1);
+    }
+
+    #[test]
+    fn all_rail_phases_share_the_existing_title_cache_budget() {
+        use crate::typography::mask;
+        let ctx = label_context();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for i in 0..=mask::CACHE_SIZE / 8 {
+                    let caption = Caption::layout(
+                        ui,
+                        &format!("Item {i}"),
+                        Caption::rail_style(ui, 12.),
+                        100.,
+                        false,
+                        true,
+                    );
+                    for phase in 0..8 {
+                        assert!(mask::platform_layer_title(
+                            ui.painter(),
+                            &caption.galley,
+                            pos2(20., 60.),
+                            Color32::BLACK,
+                            phase as f32 / 8.,
+                        ));
+                    }
+                }
+            });
+        });
+        let cache = ctx.data(|d| {
+            d.get_temp::<Vec<mask::Mask>>(Id::new(("miuix::platform::labels", false)))
+                .unwrap()
+        });
+        assert_eq!(cache.len(), mask::CACHE_SIZE);
+        let bytes: usize = cache.iter().map(|mask| mask.texture.byte_size()).sum();
+        assert!(bytes <= mask::CACHE_BYTES);
     }
 
     #[test]

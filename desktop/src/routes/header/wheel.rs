@@ -123,6 +123,10 @@ impl Wheel {
         self.deferred.is_some()
     }
 
+    pub(super) fn pending_offset(&self) -> Option<f32> {
+        self.deferred.map(|padding| padding.logical)
+    }
+
     pub(super) fn before(&mut self, ui: &Ui, offset: f32, travel: f32, glass: bool) -> f32 {
         if !self.smoothing && self.motion.is_none() && self.deferred.is_none() {
             return offset;

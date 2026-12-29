@@ -3,6 +3,7 @@
 //
 // Adapted from the Apache-2.0 SquircleGeometry.kt and SquirclePath.kt.
 
+use super::corner_span;
 use egui::{Pos2, Rect, Vec2, pos2, vec2};
 use std::{
     cell::RefCell,
@@ -27,9 +28,7 @@ struct Profile {
 
 impl Profile {
     fn new(half: Vec2, radius: f32, extension: f32) -> Self {
-        // Independent axis limits let long capsules retain smooth tips.
         let desired = radius * extension;
-        let span = |extent: f32| desired.min(radius + 0.5 * (extent - radius));
         // Keep the 45° anchor and approximately constant chord error.
         let steps = 2
             * (desired.sqrt() * 1.5)
@@ -37,7 +36,7 @@ impl Profile {
                 .clamp(3., (MAX_STEPS / 2) as f32) as usize;
         Self {
             radius,
-            span: vec2(span(half.x), span(half.y)),
+            span: corner_span(radius, half, extension),
             steps,
         }
     }
@@ -50,21 +49,34 @@ impl Profile {
         } = self;
         let diagonal = (1. - FRAC_1_SQRT_2) * f64::from(radius);
         let power = |s: f64| {
+            if s == f64::from(radius) {
+                return 1.;
+            }
             let exponent = -LN_2 / (-diagonal / s).ln_1p();
             2. / exponent
         };
         let (sx, sy) = (f64::from(span.x), f64::from(span.y));
-        let (px, py) = (power(sx), power(sy));
-        points.clear();
-        points.push(vec2(span.x, 0.));
-        for i in 1..steps {
+        let px = power(sx);
+        let py = if sx == sy { px } else { power(sy) };
+        let inset =
+            |span: f64, t: f64, p: f64| (span * (1. - if p == 1. { t } else { t.powf(p) })) as f32;
+        points.resize(steps + 1, Vec2::ZERO);
+        points[0] = vec2(span.x, 0.);
+        // As in ensureUnitCorner, symmetric corners only need the first
+        // half. For a constrained capsule reuse its angles on both axes.
+        let mid = steps / 2;
+        for i in 1..mid {
             let (sin, cos) = (FRAC_PI_2 * i as f64 / steps as f64).sin_cos();
-            points.push(vec2(
-                (sx * (1. - sin.powf(px))) as f32,
-                (sy * (1. - cos.powf(py))) as f32,
-            ));
+            let p = vec2(inset(sx, sin, px), inset(sy, cos, py));
+            points[i] = p;
+            points[steps - i] = if sx == sy {
+                vec2(p.y, p.x)
+            } else {
+                vec2(inset(sx, cos, px), inset(sy, sin, py))
+            };
         }
-        points.push(vec2(0., span.y));
+        points[mid] = Vec2::splat(diagonal as f32);
+        points[steps] = vec2(0., span.y);
     }
 }
 
@@ -91,40 +103,70 @@ fn samples(cache: &mut Vec<Corner>, profile: Profile) -> &[Vec2] {
     &cache[0].points
 }
 
-pub(super) fn contour(rect: Rect, half: Vec2, radius: f32, extension: f32) -> Vec<Pos2> {
-    let profile = Profile::new(half, radius, extension);
+pub(super) fn contour(rect: Rect, half: Vec2, radii: [f32; 4], extension: f32) -> Vec<Pos2> {
     CORNERS.with_borrow_mut(|cache| {
-        let q = samples(cache, profile);
-        let mut out = Vec::with_capacity(4 * q.len());
-        // Start at the leftmost top tangent. After a deep scroll several
-        // samples can round to this y. Re-evaluate in screen coordinates
-        // each time, exactly as for a fresh untranslated contour.
-        let i = q
-            .iter()
-            .take_while(|p| rect.top() + p.y == rect.top())
-            .count();
-        let top_left = |p: &Vec2| pos2(rect.left() + p.x, rect.top() + p.y);
-        out.extend(q[..i].iter().rev().map(top_left));
-        out.extend(q.iter().map(|p| pos2(rect.right() - p.x, rect.top() + p.y)));
-        out.extend(
-            q.iter()
-                .rev()
-                .map(|p| pos2(rect.right() - p.x, rect.bottom() - p.y)),
-        );
-        out.extend(
-            q.iter()
-                .map(|p| pos2(rect.left() + p.x, rect.bottom() - p.y)),
-        );
-        out.extend(q[i..].iter().rev().map(top_left));
-        // When the height is only one floating-point step, the left
-        // tangent of the lower corner may also round up to the top edge.
-        if i == q.len()
-            && let Some(j) = out.iter().rposition(|p| p.y != rect.top())
-        {
-            out.rotate_left(j + 1);
+        if radii == [radii[0]; 4] {
+            let profile = Profile::new(half, radii[0], extension);
+            return assemble(rect, [samples(cache, profile); 4]);
         }
-        out
+        // Acquire at most four profiles in the eight-entry LRU before
+        // borrowing their slices. A square join uses only its vertex.
+        const { assert!(SLOTS >= 4) };
+        const SQUARE: &[Vec2] = &[Vec2::ZERO];
+        let profiles = radii.map(|r| {
+            (r > 0.).then(|| {
+                let profile = Profile::new(half, r, extension);
+                samples(cache, profile);
+                profile
+            })
+        });
+        let arcs = profiles.map(|profile| match profile {
+            None => SQUARE,
+            Some(p) => cache
+                .iter()
+                .find(|c| c.profile == p)
+                .unwrap()
+                .points
+                .as_slice(),
+        });
+        assemble(rect, arcs)
     })
+}
+
+fn assemble(rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) -> Vec<Pos2> {
+    let mut out = Vec::with_capacity(tl.len() + tr.len() + br.len() + bl.len());
+    // Start at the leftmost top tangent. After a deep scroll several
+    // samples can round to this y. Re-evaluate in screen coordinates
+    // each time, exactly as for a fresh untranslated contour.
+    let i = tl
+        .iter()
+        .take_while(|p| rect.top() + p.y == rect.top())
+        .count();
+    let top_left = |p: &Vec2| pos2(rect.left() + p.x, rect.top() + p.y);
+    out.extend(tl[..i].iter().rev().map(top_left));
+    out.extend(
+        tr.iter()
+            .map(|p| pos2(rect.right() - p.x, rect.top() + p.y)),
+    );
+    out.extend(
+        br.iter()
+            .rev()
+            .map(|p| pos2(rect.right() - p.x, rect.bottom() - p.y)),
+    );
+    out.extend(
+        bl.iter()
+            .map(|p| pos2(rect.left() + p.x, rect.bottom() - p.y)),
+    );
+    out.extend(tl[i..].iter().rev().map(top_left));
+    // When the height is only one floating-point step, the left
+    // tangent of the lower corner may also round up to the top edge.
+    if i == tl.len()
+        && out.last().is_some_and(|p| p.y == rect.top())
+        && let Some(j) = out.iter().rposition(|p| p.y != rect.top())
+    {
+        out.rotate_left(j + 1);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -132,11 +174,21 @@ mod tests {
     use super::*;
     use crate::geometry::{squircle_points_with_extension, trim_rounded_vertices};
 
-    // Reference the original four writes per sample and post-translation
-    // rotation. In particular, do not translate a previously trimmed path.
+    // Reference the original full angle sweep, four writes per sample and
+    // post-translation rotation. Do not reuse the optimized sampler here.
     fn fresh(rect: Rect, key: Profile) -> Vec<Pos2> {
-        let mut q = Vec::new();
-        key.sample(&mut q);
+        let diagonal = (1. - FRAC_1_SQRT_2) * f64::from(key.radius);
+        let inset = |s: f32, t: f64| {
+            let s = f64::from(s);
+            let exponent = -LN_2 / (-diagonal / s).ln_1p();
+            (s * (1. - t.powf(2. / exponent))) as f32
+        };
+        let mut q = vec![vec2(key.span.x, 0.)];
+        for i in 1..key.steps {
+            let (s, c) = (FRAC_PI_2 * i as f64 / key.steps as f64).sin_cos();
+            q.push(vec2(inset(key.span.x, s), inset(key.span.y, c)));
+        }
+        q.push(vec2(0., key.span.y));
         let n = q.len();
         let mut path = vec![Pos2::ZERO; 4 * n];
         for (i, p) in q.iter().enumerate() {

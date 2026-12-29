@@ -5,20 +5,58 @@
 //! Full-screen search with a glass input, animated cancellation and a scrolling header.
 
 use crate::{
-    Colors, GlassSurface, SearchClearButton, Symbol,
-    geometry::fill_squircle,
+    Colors, SearchClearButton, Symbol,
     glass_popup::GlassPopupFilter,
     input::transform::{cancel_query_escape, edit_query, reset_query},
+    symbols::SymbolWeights,
     typography::TextStyles,
 };
 use egui::{
     Align, Align2, Color32, Context, CursorIcon, Event, Frame, Id, Key, Layout, Margin, Mesh,
-    Modal, Modifiers, PointerButton, Popup, Rect, Response, RichText, Sense, TextureId, Ui,
-    UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Modal, Modifiers, PointerButton, Popup, Rect, Response, Sense, TextureId, Ui, UiBuilder, Vec2,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
 use std::{hash::Hash, sync::Arc};
 
 pub(crate) mod hint;
+mod pill;
+
+pub(crate) fn prepare_query_escape(ctx: &Context, edit: Id) {
+    // The first Escape after focus can precede egui's focus lock. Restore
+    // only that editor so a composing query cancels the candidate first.
+    if !ctx.input(|i| i.focused && i.key_pressed(Key::Escape)) {
+        return;
+    }
+    if ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(edit)) {
+        ctx.memory_mut(|m| m.request_focus(edit));
+    }
+    cancel_query_escape(ctx, edit);
+}
+
+pub(crate) fn consume_system_back(ctx: &Context) -> bool {
+    ctx.input_mut(|i| {
+        if !i.focused {
+            return false;
+        }
+        let browser = i.consume_key(Modifiers::NONE, Key::BrowserBack);
+        // The aggregate button flag stays true throughout the pass. A
+        // second search must not handle an already consumed navigation tap.
+        let before = i.events.len();
+        if i.pointer.button_pressed(PointerButton::Extra1) {
+            i.events.retain(|e| {
+                !matches!(
+                    e,
+                    Event::PointerButton {
+                        button: PointerButton::Extra1,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+        }
+        browser || i.events.len() != before
+    })
+}
 
 /// Pairs Escape presses with releases for a single search overlay.
 ///
@@ -85,12 +123,24 @@ impl SearchEscape {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Sample {
     progress: f32,
     cancel: f32,
     page_fade: f32,
     blur: f32,
+}
+
+impl Sample {
+    fn endpoint(expanded: bool) -> Self {
+        let target = f32::from(expanded);
+        Self {
+            progress: target,
+            cancel: target,
+            page_fade: target,
+            blur: target,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +187,7 @@ struct Transition {
     frame: u64,
     from: Sample,
     expanded: bool,
-    start: f64,
+    start: Option<f64>,
     focus_pending: bool,
     ime_hidden: bool,
     ime: Option<egui::output::IMEOutput>,
@@ -184,16 +234,23 @@ fn page_easing(t: f32, opening: bool) -> f32 {
 }
 
 impl Transition {
-    fn sample(self, now: f64, animate: bool) -> Sample {
-        let time = if animate {
-            (now - self.start).max(0.) as f32
-        } else {
-            1.
+    const DURATION: f32 = 0.4;
+
+    fn sample(&self, now: f64, animate: bool) -> Sample {
+        // Geometry is the last track to finish. The app bar and page also
+        // sample this transition while the overlay stays closed.
+        let Some(start) = self.start.filter(|_| animate) else {
+            return Sample::endpoint(self.expanded);
         };
-        let blend = |from, progress| egui::lerp(from..=f32::from(self.expanded), progress);
+        let time = (now - start).max(0.) as f32;
+        if time >= Self::DURATION {
+            return Sample::endpoint(self.expanded);
+        }
+        let target = f32::from(self.expanded);
+        let blend = |from, progress| egui::lerp(from..=target, progress);
         let delay = if self.expanded { 0.1 } else { 0. };
         Sample {
-            progress: blend(self.from.progress, geometry(time / 0.4)),
+            progress: blend(self.from.progress, geometry(time / Self::DURATION)),
             cancel: blend(self.from.cancel, ((time - delay) / 0.15).clamp(0., 1.)),
             page_fade: blend(
                 self.from.page_fade,
@@ -209,7 +266,7 @@ impl Transition {
     fn switch(&mut self, expanded: bool, now: f64, animate: bool) {
         self.from = self.sample(now, animate);
         self.expanded = expanded;
-        self.start = now;
+        self.start = (animate && self.from != Sample::endpoint(expanded)).then_some(now);
         self.focus_pending = expanded;
         self.ime_hidden = !expanded;
         self.ime = None;
@@ -248,6 +305,7 @@ pub struct GlassSearchOverlay<'a> {
     offset: f32,
     threshold: Option<f32>,
     backdrop: Option<TextureId>,
+    backdrop_capture: Option<fn(&Ui, TextureId) -> egui::PaintCallback>,
     progressive: Option<TextureId>,
     capture: Option<fn(&Ui, TextureId) -> egui::PaintCallback>,
     foreground: Option<TextureId>,
@@ -278,6 +336,7 @@ impl<'a> GlassSearchOverlay<'a> {
             offset: 0.,
             threshold: None,
             backdrop: None,
+            backdrop_capture: None,
             progressive: None,
             capture: None,
             foreground: None,
@@ -337,6 +396,16 @@ impl<'a> GlassSearchOverlay<'a> {
     /// Screen-space glass texture captured after painting the results.
     pub fn backdrop_texture(mut self, id: TextureId) -> Self {
         self.backdrop = Some(id);
+        self
+    }
+
+    /// Mark the results as the shared source for both glass pills, before
+    /// the progressive band and solid pill fills. The renderer should use
+    /// this draw-list position for both reads of [Self::backdrop_texture],
+    /// even when Cancel is in a foreground filter. The UI spans the results
+    /// viewport, excluding the keyboard.
+    pub fn backdrop_capture(mut self, capture: fn(&Ui, TextureId) -> egui::PaintCallback) -> Self {
+        self.backdrop_capture = Some(capture);
         self
     }
 
@@ -475,7 +544,11 @@ impl<'a> GlassSearchOverlay<'a> {
     }
 
     fn header(&self, ui: &Ui, screen: Rect, alpha: f32, color: Color32) {
-        if alpha <= 0.001 || !screen.is_positive() || !ui.is_rect_visible(screen) {
+        if alpha <= 0.001
+            || ui.opacity() == 0.
+            || !screen.is_positive()
+            || !ui.is_rect_visible(screen)
+        {
             return;
         }
         let density = ui.ctx().pixels_per_point();
@@ -502,7 +575,7 @@ impl<'a> GlassSearchOverlay<'a> {
                     id,
                     color,
                 };
-                ui.memory_mut(|m| m.caches.cache::<HeaderCache>().get(key))
+                crate::presented::get::<_, HeaderComputer, _>(ui.ctx(), key)
             } else {
                 header_meshes(screen, band, id, color, alpha, opacity).map(Arc::new)
             };
@@ -525,25 +598,6 @@ impl<'a> GlassSearchOverlay<'a> {
                 mesh.add_triangle(i + 2, i + 1, i + 3);
             }
             ui.painter().add(mesh);
-        }
-    }
-
-    fn pill(&self, ui: &Ui, rect: Rect, glass: f32, color: Color32) {
-        if !rect.is_positive() {
-            return;
-        }
-        let radius = 0.5 * rect.height();
-        if self.threshold.is_some() || glass < 1. {
-            fill_squircle(ui.painter(), rect, radius, color);
-        }
-        if let Some(texture) = self.backdrop.filter(|_| glass > 0.001) {
-            GlassSurface::new()
-                .backdrop_texture(texture)
-                .corner_radius(radius)
-                .stroke(self.stroke)
-                .shadow(self.shadow)
-                .surface_alpha(glass)
-                .paint(ui, rect);
         }
     }
 
@@ -582,19 +636,21 @@ impl<'a> GlassSearchOverlay<'a> {
         rect: Rect,
         query: &mut String,
         state: &mut Transition,
+        active: bool,
     ) -> (Response, Option<Response>, bool) {
         let id = self.id.with("query");
         let p = Colors::of(ui);
         let hint = p.on_surface_container_high;
-        let (lens, text, target) =
-            self.editor_parts(rect, !query.is_empty(), ui.pixels_per_point());
+        let was_empty = query.is_empty();
+        let (lens, text, target) = self.editor_parts(rect, !was_empty, ui.pixels_per_point());
         let pad = ui.interact(
             rect,
             id.with("pad"),
             Sense::click() - Sense::focusable_noninteractive(),
         );
-        if lens.is_positive() {
-            self.search_icon.paint(ui.painter(), lens, hint);
+        if ui.opacity() > 0. && lens.is_positive() {
+            self.search_icon
+                .paint_in_box(ui.painter(), lens, hint, SymbolWeights::REGULAR, true);
         }
         // Expose the capsule's original bounds under the query ID, including
         // for hosts tracking its position via Context::read_response.
@@ -617,58 +673,55 @@ impl<'a> GlassSearchOverlay<'a> {
         visuals.selection.bg_fill = p.primary.gamma_multiply(0.22);
         visuals.selection.stroke.color = p.primary;
         visuals.text_cursor.stroke.color = p.primary;
-        if state.focus_pending && !ui.is_sizing_pass() {
+        if active && state.focus_pending && !ui.is_sizing_pass() {
             ui.memory_mut(|m| m.request_focus(id));
             state.focus_pending = false;
         }
-        let keep_focus = state.expanded
+        let keep_focus = active
             && ui.input(|i| i.pointer.any_pressed())
             && ui.memory(|m| m.has_focus(id) && m.allows_interaction(ui.layer_id()));
         let style = TextStyles::of(ui).body1;
         let font = style.font_id(ui);
-        let mut decoration = 0..0;
-        let label = if query.is_empty() {
-            if !self.label.is_empty() && text.is_positive() && edit.is_rect_visible(text) {
-                let galley = style.layout_galley(&edit, self.label, hint, f32::INFINITY);
-                decoration = hint::paint(&edit, text, self.rtl, style, hint, galley);
+        // The decorator's Text wraps in a weighted Box, even though the
+        // query itself is a single line. Keep both its width and ink when
+        // a deletion reveals the label during this pass.
+        let draw_hint = |ui: &Ui, slot: Rect| {
+            if ui.opacity() == 0.
+                || self.label.is_empty()
+                || !slot.is_positive()
+                || !ui.is_rect_visible(slot)
+            {
+                return 0..0;
             }
-            hint::semantics(&edit, self.label)
-        } else {
-            // A deletion can empty the query during the edit. In that case
-            // let TextEdit reveal the hint immediately under its own caret.
-            RichText::new(self.label)
-                .font(font.clone())
-                .color(hint)
-                .into()
+            let galley = style.layout_galley(ui, self.label, hint, slot.width());
+            hint::paint(ui, slot, self.rtl, style, hint, galley)
         };
-        let (mut field, submitted, preediting) = edit_query(
-            &mut edit,
-            id,
-            query,
-            state.expanded,
-            margin,
-            font,
-            |editor| {
+        let decoration = was_empty.then(|| draw_hint(&edit, text));
+        let editor_start = (!was_empty).then(|| hint::next(&edit));
+        let label = hint::semantics(&edit, self.label);
+        let (mut field, submitted, preediting) =
+            edit_query(&mut edit, id, query, active, margin, font, |editor| {
                 editor
                     .hint_text(label)
                     .text_color(p.on_surface)
                     .min_size(vec2(0., rect.height()))
                     .vertical_align(Align::Center)
                     .horizontal_align(if self.rtl { Align::Max } else { Align::Min })
-            },
-        );
-        if preediting || !query.is_empty() {
+            });
+        if (preediting || !query.is_empty())
+            && let Some(decoration) = decoration
+        {
             hint::hide(&edit, decoration);
         }
         field.rect = rect;
         field.interact_rect = rect.intersect(ui.clip_rect());
         // egui blurs on pointer down. A drag through the results should
         // leave the keyboard alone, and a background tap only hides it.
-        if pad.clicked() || (keep_focus && ui.memory(|m| m.focused().is_none())) {
+        if (active && pad.clicked()) || (keep_focus && ui.memory(|m| m.focused().is_none())) {
             field.request_focus();
             ui.ctx().request_repaint();
         }
-        if field.has_focus() {
+        if active && field.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     id,
@@ -699,7 +752,7 @@ impl<'a> GlassSearchOverlay<'a> {
                 target.center(),
                 1.,
             );
-            if clear.clicked() {
+            if active && clear.clicked() {
                 field.output_event(egui::output::OutputEvent::ValueChanged(
                     WidgetInfo::text_edit(field.enabled(), query.as_str(), "", self.label),
                 ));
@@ -711,10 +764,28 @@ impl<'a> GlassSearchOverlay<'a> {
             }
             clear
         });
-        if field.changed() || submitted {
+        if query.is_empty()
+            && (!preediting || clear.is_some())
+            && let Some(start) = editor_start
+        {
+            // A nonempty value became empty after the clear action was built.
+            let cleared = clear.is_some();
+            if cleared {
+                // The old value and clear button were painted before the tap.
+                hint::hide(ui, start..hint::next(ui));
+            }
+            let slot = self.editor_parts(rect, false, ui.pixels_per_point()).1;
+            let restored = draw_hint(ui, slot);
+            if !cleared && !restored.is_empty() {
+                hint::raise_editor(ui, start..restored.start);
+            }
+        }
+        // Results receive the edited query in this pass. Only a change in
+        // the trailing slot needs a new measurement of the field.
+        if was_empty != query.is_empty() || submitted {
             ui.ctx().request_repaint();
         }
-        if field.has_focus() {
+        if active && field.has_focus() {
             ui.output_mut(|o| {
                 if state.ime_hidden {
                     o.ime = None;
@@ -751,6 +822,16 @@ impl<'a> GlassSearchOverlay<'a> {
             reset_query(ctx, edit_id);
             if !*expanded && previous.is_some() {
                 self.release_focus(ctx);
+            }
+        }
+        // The shield can disappear before the page finishes restoring its
+        // scale or opacity, especially after an interrupted opening. Keep
+        // the page moving, but never re-arm a tween after reduced motion.
+        if let Some(start) = state.start {
+            if animate && ((now - start) as f32) < Transition::DURATION {
+                ctx.request_repaint();
+            } else {
+                state.start = None;
             }
         }
         let sample = state.sample(now, animate);
@@ -792,15 +873,10 @@ impl<'a> GlassSearchOverlay<'a> {
         let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == area.layer()));
         let active = *expanded && topmost && !Popup::is_any_open(ctx);
         if active {
-            cancel_query_escape(ctx, edit_id);
+            prepare_query_escape(ctx, edit_id);
         }
         let escape = state.escape.released(ctx, active);
-        let back = active
-            && ctx.input_mut(|i| {
-                i.focused
-                    && (i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                        || i.pointer.button_pressed(PointerButton::Extra1))
-            });
+        let back = active && consume_system_back(ctx);
         let modal = Modal::new(self.id)
             .area(area)
             .frame(Frame::NONE)
@@ -833,13 +909,36 @@ impl<'a> GlassSearchOverlay<'a> {
                         .max_rect(body),
                 );
                 header.shrink_clip_rect(body);
+                if !active && header.is_enabled() {
+                    let opacity = header.opacity();
+                    header.disable();
+                    header.set_opacity(opacity);
+                }
+                let visible = |rect: Rect| {
+                    header.opacity() > 0.
+                        && body.is_positive()
+                        && rect.is_positive()
+                        && header.is_rect_visible(rect)
+                };
+                let paint_field = visible(field_rect);
+                let paint_cancel = sample.cancel > 0. && visible(cancel_rect);
+                if glass > 0.001
+                    && (paint_field || paint_cancel)
+                    && let Some((capture, texture)) = self.backdrop_capture.zip(self.backdrop)
+                {
+                    header
+                        .painter()
+                        .add(egui::Shape::Callback(capture(&header, texture)));
+                }
                 self.header(&header, body, band, p.surface);
-                self.pill(&header, field_rect, glass, p.surface_container_high);
+                if paint_field {
+                    self.pill(&header, field_rect, glass, p.surface_container_high);
+                }
                 // Process edits before filtering the result list. The header
                 // still paints above the scrolling results on its sublayer.
                 let (field, clear, submitted) =
-                    self.editor(&mut header, field_rect, query, &mut state);
-                if state.expanded && shield.clicked() {
+                    self.editor(&mut header, field_rect, query, &mut state, active);
+                if active && shield.clicked() {
                     state.ime_hidden = true;
                     ui.output_mut(|o| o.ime = None);
                 }
@@ -849,45 +948,11 @@ impl<'a> GlassSearchOverlay<'a> {
                 let inner = content(&mut results, query);
                 let mut action =
                     header.new_child(UiBuilder::new().id_salt("action").max_rect(cancel_rect));
-                let filter = self
-                    .filter
-                    .filter(|_| self.blur && sample.cancel > 0. && sample.cancel < 0.99);
-                let layer = filter.map(|_| action.painter().add(egui::Shape::Noop));
-                if layer.is_none() {
-                    action.multiply_opacity(sample.cancel);
-                }
+                // The translated target is live during the 100 ms alpha
+                // delay. Only build its material and icon once visible.
                 let cancel = button(&mut action, cancel_rect, self.id.with("cancel"), "Cancel");
-                self.pill(&action, cancel_rect, glass, p.surface_container_high);
-                let icon = Rect::from_center_size(
-                    cancel_rect.center(),
-                    Vec2::splat(28. * sample.progress),
-                );
-                self.close_icon.paint(action.painter(), icon, p.on_surface);
-                if cancel.is_pointer_button_down_on() || cancel.has_focus() {
-                    action.painter().circle_filled(
-                        cancel_rect.center(),
-                        cancel_rect.width() * 0.5,
-                        p.on_surface.gamma_multiply(0.08),
-                    );
-                }
-                if let (Some(slot), Some(filter)) = (layer, filter) {
-                    filter(
-                        action.painter(),
-                        slot,
-                        cancel_rect,
-                        sample.cancel,
-                        50. * (1. - sample.cancel),
-                    );
-                } else if let Some(id) = self
-                    .foreground
-                    .filter(|_| self.blur && sample.cancel > 0. && sample.cancel < 0.99)
-                {
-                    blurred(
-                        &action,
-                        id,
-                        cancel_rect.intersect(screen),
-                        1. - sample.cancel,
-                    );
+                if paint_cancel {
+                    self.paint_cancel(&mut action, &cancel, sample, glass, &p);
                 }
                 GlassSearchResponse {
                     inner,
@@ -899,7 +964,10 @@ impl<'a> GlassSearchOverlay<'a> {
                 }
             });
         if *expanded
-            && (escape || back || modal.response.should_close() || modal.inner.cancel.clicked())
+            && (escape
+                || back
+                || modal.response.should_close()
+                || (active && modal.inner.cancel.clicked()))
         {
             *expanded = false;
             query.clear();
@@ -908,11 +976,66 @@ impl<'a> GlassSearchOverlay<'a> {
             reset_query(ctx, edit_id);
             ctx.request_repaint();
         }
-        if state.focus_pending || (animate && now - state.start < 0.4) {
+        if active && state.focus_pending {
             ctx.request_repaint();
         }
         ctx.data_mut(|d| d.insert_temp(self.id, state));
         Some(modal.inner)
+    }
+
+    fn paint_cancel(
+        &self,
+        ui: &mut Ui,
+        cancel: &Response,
+        sample: Sample,
+        glass: f32,
+        colors: &Colors,
+    ) {
+        let rect = cancel.rect;
+        let blur = self.blur && sample.cancel < 0.99;
+        let filter = self.filter.filter(|_| blur);
+        let slot = filter.map(|_| ui.painter().add(egui::Shape::Noop));
+        if slot.is_none() {
+            ui.multiply_opacity(sample.cancel);
+        }
+        self.pill(ui, rect, glass, colors.surface_container_high);
+        // Compose scales the 28 dp Icon's layer. Keep one fitted raster for
+        // the entire transition instead of uploading a new size every frame.
+        let first = (sample.progress < 1.).then(|| egui::layers::ShapeIdx(hint::next(ui)));
+        let icon = Rect::from_center_size(rect.center(), Vec2::splat(28.));
+        self.close_icon.paint_in_box(
+            ui.painter(),
+            icon,
+            colors.on_surface,
+            SymbolWeights::REGULAR,
+            true,
+        );
+        if let Some(first) = first {
+            crate::press_feedback::sink(ui, first, rect.center(), sample.progress);
+        }
+        if cancel.is_pointer_button_down_on() || cancel.has_focus() {
+            ui.painter().circle_filled(
+                rect.center(),
+                rect.width() * 0.5,
+                colors.on_surface.gamma_multiply(0.08),
+            );
+        }
+        if let (Some(slot), Some(filter)) = (slot, filter) {
+            filter(
+                ui.painter(),
+                slot,
+                rect,
+                sample.cancel,
+                50. * (1. - sample.cancel),
+            );
+        } else if let Some(id) = self.foreground.filter(|_| blur) {
+            blurred(
+                ui,
+                id,
+                rect.intersect(ui.ctx().screen_rect()),
+                1. - sample.cancel,
+            );
+        }
     }
 }
 
@@ -949,8 +1072,6 @@ impl Hash for HeaderKey {
 
 #[derive(Default)]
 struct HeaderComputer;
-
-type HeaderCache = egui::cache::FrameCache<[Arc<Mesh>; 2], HeaderComputer>;
 
 impl egui::cache::ComputerMut<HeaderKey, [Arc<Mesh>; 2]> for HeaderComputer {
     fn compute(&mut self, key: HeaderKey) -> [Arc<Mesh>; 2] {

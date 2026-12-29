@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use crate::glass_effect::{GlassMaterial, GlassShape};
+use crate::glass_effect::{GlassColorBlendMode, GlassMaterial, GlassMaterialLayer, GlassShape};
 
 fn request() -> GlassMaterialRequest {
     GlassMaterialRequest {
@@ -86,6 +86,52 @@ fn normal_integration_distinguishes_refraction_reflection_and_additive_light() {
         }
         assert_eq!(image[(32, 12)], Color32::from_gray(128));
         assert_eq!(image[(10, 12)], Color32::from_gray(40));
+    }
+}
+
+#[test]
+fn shading_dithers_after_grading_but_before_rounding_the_premultiplied_result() {
+    let mut panel = request();
+    panel.alpha = 0.5;
+    panel.noise_coefficient = 0.1;
+    let mut style = neutral();
+    let mut image = ColorImage::filled([64, 24], Color32::from_gray(127));
+    shade(&mut image, &panel, style, None).unwrap();
+    // HashDither(32.5, 12.5) = -0.2593994. The premultiplied gray
+    // is still 63.5, so its noisy value rounds to 60. Rounding first
+    // would have given 61. The shader uses coord, not coord - in_pad.
+    assert_eq!(image[(32, 12)].to_array(), [60, 60, 60, 128]);
+    style.background.un_shade = 1.0;
+    style.inner.tint = Color32::from_gray(127);
+    shade(&mut image, &panel, style, None).unwrap();
+    // The flat-style early return in GlassShader.kt bypasses inline noise.
+    assert_eq!(image[(32, 12)].to_array(), [64, 64, 64, 128]);
+}
+
+#[test]
+fn glass_shades_in_blur_texels_before_bilinear_reconstruction() {
+    let mut panel = request();
+    panel.material = GlassMaterial::new(
+        22.0,
+        GlassMaterialLayer::from_argb(0, GlassColorBlendMode::SrcOver),
+    );
+    let mut style = neutral();
+    style.inner.bottom = 0.4;
+    let source = Color32::from_gray(70);
+    let mut image = ColorImage::filled([64, 24], source);
+    panel.with_style(style).render_image(&mut image);
+
+    // A radius of 22 selects the 4x level. On a uniform background the
+    // only spatial variation is the nonlinear glow and its integration.
+    panel.pixels_per_point = 0.25;
+    let mut layer = ColorImage::filled([16, 6], source);
+    panel.with_style(style).apply_to_blurred(&mut layer);
+    assert!(layer[(8, 4)].r() > layer[(8, 1)].r());
+    for y in 0..24 {
+        let p = ((y as f32 + 0.5) * 0.25 - 0.5).clamp(0.0, 5.0);
+        let line = p as usize;
+        let expected = layer[(8, line)].lerp_to_gamma(layer[(8, (line + 1).min(5))], p.fract());
+        assert_eq!(image[(32, y)], expected, "row {y}");
     }
 }
 

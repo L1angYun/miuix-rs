@@ -196,9 +196,10 @@ fn popup_edge_padding_spans_the_whole_grouped_list() {
         let width = menu_width(ui, &rows);
         assert_eq!(width, 200.);
         ui.set_width(width);
-        let height = rows_height(ui, &rows, width, false);
+        let mut list = RowList::popup(ui, &rows, width);
+        let height = list.size.y;
         let start = ui.cursor().top();
-        assert_eq!(draw_rows(ui, id, &rows, false, None), None);
+        assert_eq!(draw_list(ui, id, &mut list, None), None);
         assert_eq!(ui.cursor().top() - start, height);
         let rect = |i: usize| ui.ctx().read_response(id.with(rows[i].index)).unwrap().rect;
         assert_eq!(
@@ -212,6 +213,39 @@ fn popup_edge_padding_spans_the_whole_grouped_list() {
         );
         assert_eq!(rect(2).top() - rect(1).bottom(), divider_height(ui));
     });
+}
+
+#[test]
+fn drawing_consumes_the_measured_prefix_and_reflows_if_the_host_narrows() {
+    let ctx = Context::default();
+    let items = [DropdownItem::new("A long label that wraps in a narrow host"); 10];
+    let rows: Vec<_> = Items::Single(&items).rows(None).collect();
+    let id = Id::new("measured-prefix");
+    for width in [284., 180.] {
+        let mut measured = None;
+        let output = frame(&ctx, vec![], |ui| {
+            let mut list = RowList::primary(ui, &rows, 284.);
+            assert_eq!(list.measured.iter().flatten().count(), 8);
+            let first = list.measured[0].as_mut().unwrap();
+            // Give the probe its own Arc so an egui font cache hit can't
+            // masquerade as reuse of the measured row.
+            first.title = Arc::new((*first.title).clone());
+            measured = Some(first.title.clone());
+            let mut column = ui.new_child(
+                UiBuilder::new().max_rect(Rect::from_min_size(ui.cursor().min, vec2(width, 800.))),
+            );
+            draw_list(&mut column, id, &mut list, None);
+            assert!(list.measured.iter().all(Option::is_none));
+            let last = ctx.read_response(id.with(rows[9].index)).unwrap();
+            assert_eq!(last.rect.width(), width);
+        });
+        let first = measured.unwrap();
+        let reused = output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if Arc::ptr_eq(&t.galley, &first)));
+        assert_eq!(reused, width == 284.);
+    }
 }
 
 #[test]
@@ -234,21 +268,12 @@ fn wrapping_dialog_and_child_measurements_match_registration() {
             );
             let ui = &mut column;
             let start = ui.cursor().top();
-            let height = match mode {
-                Mode::Popup | Mode::Dialog => {
-                    draw_rows(ui, id, &rows, mode == Mode::Dialog, None);
-                    rows_height(ui, &rows, width, mode == Mode::Dialog)
-                }
-                Mode::Primary => {
-                    draw_primary(ui, id, &rows, None);
-                    primary_height(ui, &rows, width)
-                }
-                Mode::Children => {
-                    draw_children(ui, id, &rows, None);
-                    children_height(ui, &rows, width)
-                }
-                Mode::Header | Mode::Standalone { .. } => unreachable!(),
-            };
+            let mut list = RowList::new(&rows, mode).measure(ui, width);
+            let height = list.size.y;
+            if mode == Mode::Dialog {
+                list = RowList::dialog(&rows);
+            }
+            draw_list(ui, id, &mut list, None);
             let first = ctx.read_response(id.with(rows[0].index)).unwrap().rect;
             let last = ctx.read_response(id.with(rows[1].index)).unwrap().rect;
             assert_eq!(last.bottom() - start, height);
@@ -279,10 +304,11 @@ fn only_primary_and_cloned_header_use_the_submenu_chevron() {
         let output = frame(&ctx, vec![], |ui| {
             ui.set_width(200.);
             let rows = [row];
-            assert_eq!(primary_height(ui, &rows, 200.), 72.);
-            assert!(rows_height(ui, &rows, 200., false) < 72.);
-            assert_eq!(header_height(ui, row, 200.), 64.);
-            let hit = draw_header(ui, id, row, progress, progress, (56., 12.), None);
+            assert_eq!(RowList::primary(ui, &rows, 200.).size.y, 72.);
+            assert!(RowList::popup(ui, &rows, 200.).size.y < 72.);
+            let header = Layout::header(ui, row, 200.);
+            assert_eq!(header.height, 64.);
+            let hit = draw_header(ui, id, row, header, (progress, progress), (56., 12.), None);
             assert_eq!(hit.id, id);
             assert_eq!(hit.rect.height(), expected);
         });
@@ -318,7 +344,8 @@ fn disabled_groups_ignore_clicks_and_enabled_triggers_keep_their_key() {
         let mut action = None;
         frame(&ctx, events, |ui| {
             ui.set_width(200.);
-            action = draw_primary(ui, id, &rows, None);
+            let mut list = RowList::primary(ui, &rows, 200.);
+            action = draw_list(ui, id, &mut list, None);
         });
         action
     };

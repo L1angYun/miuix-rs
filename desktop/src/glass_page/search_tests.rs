@@ -8,11 +8,21 @@ use egui::{
 
 #[test]
 fn search_skips_the_transparent_page_and_restores_the_scrolled_header_on_exit() {
+    check_search_transition(true);
+}
+
+#[test]
+fn disabling_search_blur_retains_the_material_preview_and_progressive_demo() {
+    check_search_transition(false);
+}
+
+fn check_search_transition(blur: bool) {
     let ctx = Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 840.));
     let mut effects = Effects::default();
     let mut page = GlassPage {
         material: 3,
+        blur,
         ..Default::default()
     };
     let mut draw = |page: &mut GlassPage, time, events| {
@@ -55,28 +65,29 @@ fn search_skips_the_transparent_page_and_restores_the_scrolled_header_on_exit() 
     };
 
     let initial = draw(&mut page, 0., vec![]).0.unwrap();
-    draw(
-        &mut page,
-        0.1,
-        vec![
-            Event::PointerMoved(screen.center()),
-            Event::MouseWheel {
-                unit: MouseWheelUnit::Point,
-                delta: vec2(0., -6.),
-                modifiers: Modifiers::NONE,
-            },
-        ],
-    );
+    // Move past the large title so the list itself has scrolled. A small
+    // partial collapse now settles independently while search is opening.
+    let mut events = vec![Event::PointerMoved(screen.center())];
+    events.extend(std::iter::repeat_n(
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: vec2(0., -6.),
+            modifiers: Modifiers::NONE,
+        },
+        12,
+    ));
+    draw(&mut page, 0.1, events);
     let (scrolled, textures, _) = draw(&mut page, 0.5, vec![]);
     assert!(scrolled.unwrap() < initial && textures.contains(&PROGRESSIVE));
     page.open_search(&ctx);
     draw(&mut page, 0.6, vec![]);
-    assert!(draw(&mut page, 0.66, vec![]).1.contains(&FOREGROUND));
+    assert_eq!(draw(&mut page, 0.66, vec![]).1.contains(&FOREGROUND), blur);
     draw(&mut page, 1.1, vec![]);
     let (heading, textures, background) = draw(&mut page, 1.2, vec![Event::Text("abc".into())]);
     assert_eq!(page.query, "abc");
     assert!(background && heading.is_none());
     assert!(!textures.contains(&GLASS) && !textures.contains(&PROGRESSIVE));
+    assert!(!textures.contains(&crate::gpu::SEARCH_GLASS));
     let modal = ctx.memory(|m| m.top_modal_layer()).unwrap();
     let back = Event::Key {
         key: Key::BrowserBack,
@@ -89,7 +100,8 @@ fn search_skips_the_transparent_page_and_restores_the_scrolled_header_on_exit() 
     assert!(!page.search && page.query.is_empty());
     let (heading, textures, _) = draw(&mut page, 1.36, vec![]);
     assert_eq!(heading, scrolled);
-    assert!(textures.contains(&FOREGROUND) && textures.contains(&PROGRESSIVE));
+    assert_eq!(textures.contains(&FOREGROUND), blur);
+    assert!(textures.contains(&PROGRESSIVE));
     assert_eq!(ctx.memory(|m| m.top_modal_layer()), Some(modal));
     draw(&mut page, 1.9, vec![]);
     let (restored, textures, _) = draw(&mut page, 2., vec![]);

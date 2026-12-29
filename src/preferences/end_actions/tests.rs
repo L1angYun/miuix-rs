@@ -93,6 +93,33 @@ fn dropdown_anchor_wraps_all_selected_lines_and_centers_the_unbounded_icon() {
 }
 
 #[test]
+fn clipped_chevrons_keep_the_inherited_style_and_do_not_resolve_ink() {
+    use std::sync::Arc;
+
+    frame(true, 1., 320., false, |ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        let mut slot = ui.new_child(
+            UiBuilder::new()
+                .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(320., 24.)))
+                .layout(Layout::right_to_left(Align::Min)),
+        );
+        slot.shrink_clip_rect(Rect::from_min_size(egui::pos2(0., 300.), vec2(320., 60.)));
+        let inherited = slot.style().clone();
+        let anchor = dropdown(&mut slot, "");
+        assert!(anchor.is_positive());
+        assert!(Arc::ptr_eq(&inherited, slot.style()));
+        paint_arrow(
+            &slot,
+            Symbol::Next,
+            anchor,
+            || panic!("clipped ink"),
+            true,
+            true,
+        );
+    });
+}
+
+#[test]
 fn clipped_end_actions_keep_anchor_and_custom_geometry_without_painting() {
     for rtl in [false, true] {
         for icon in [Symbol::Next, Symbol::CallOutMenu] {
@@ -288,6 +315,107 @@ fn multiline_values_use_scoped_body2_and_center_the_icon_in_both_directions() {
                 assert!((icon.center().y - clip.center().y).abs() * 1.25 <= 1.01);
                 assert_eq!(icon.center().x < clip.center().x, rtl);
             }
+        }
+    }
+}
+
+#[test]
+fn trailing_values_inherit_the_main_face_and_leading_with_body2_size() {
+    let output = frame(true, 1.25, 400., false, |ui| {
+        let mut styles = TextStyles::of(ui);
+        styles.main = styles.main.medium().line_height(1.5);
+        styles.body2 = crate::typography::TextStyle::new(16.).line_height(2.);
+        styles.scope(ui, |ui| {
+            ui.add(SpinnerPreference::new("Mode", &mut 0, &["Manual"]));
+            ui.add(SliderPreference::new("Gain", &mut 0.5, 0.0..=1.).value_text("50%"));
+        });
+    });
+    for value in ["Manual", "50%"] {
+        let format = &label(&output, value).0.job.sections[0].format;
+        assert_eq!(format.font_id.family, FontWeight::Medium.family());
+        assert_eq!(format.font_id.size, 16.);
+        assert_eq!(format.line_height, Some(24.));
+    }
+}
+
+#[test]
+fn slider_tracks_match_the_headers_physical_insets_at_fractional_scale() {
+    use crate::RangeSliderPreference;
+
+    let margin = egui::Margin {
+        left: 10,
+        right: 14,
+        top: 6,
+        bottom: 10,
+    };
+    for density in [1.25, 1.75] {
+        for rtl in [false, true] {
+            frame(true, density, 400., rtl, |ui| {
+                for range in [false, true] {
+                    let row = ui.scope(|ui| {
+                        if range {
+                            RangeSliderPreference::new("Range", &mut [0., 1.], 0.0..=1.)
+                                .inside_margin(margin)
+                                .show(ui)
+                        } else {
+                            SliderPreference::new("Level", &mut 0.5, 0.0..=1.)
+                                .inside_margin(margin)
+                                .show(ui)
+                        }
+                    });
+                    let track = row.inner.inner.rect;
+                    let outer = row.response.rect;
+                    for (inset, points) in [
+                        (track.left() - outer.left(), margin.left),
+                        (outer.right() - track.right(), margin.right),
+                        (outer.bottom() - track.bottom(), margin.bottom),
+                    ] {
+                        let expected = (f32::from(points) * density).round();
+                        assert!((inset * density - expected).abs() < 0.05);
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn short_end_actions_are_centered_beside_their_indicators() {
+    use crate::{CheckboxPreference, ChoiceLocation, RadioButtonPreference, SwitchPreference};
+
+    for rtl in [false, true] {
+        let mut rows = [(Rect::NOTHING, Rect::NOTHING); 3];
+        frame(true, 1., 400., rtl, |ui| {
+            ui.spacing_mut().item_spacing.x = 17.;
+            for (kind, result) in rows.iter_mut().enumerate() {
+                let mut action = Rect::NOTHING;
+                let end = |ui: &mut Ui| {
+                    action = ui.allocate_exact_size(vec2(25., 12.), Sense::click()).0;
+                };
+                let row = match kind {
+                    0 => ui.add(SwitchPreference::new("Active", &mut false).end_actions(end)),
+                    1 => ui.add(
+                        CheckboxPreference::read_only("Sync", false)
+                            .location(ChoiceLocation::End)
+                            .end_actions(end),
+                    ),
+                    _ => ui.add(
+                        RadioButtonPreference::new("Mode", true)
+                            .location(ChoiceLocation::End)
+                            .end_actions(end),
+                    ),
+                };
+                *result = (row.rect, action);
+            }
+        });
+        for ((row, action), width) in rows.into_iter().zip([49., 26., 26.]) {
+            let inset = if rtl {
+                action.left() - row.left()
+            } else {
+                row.right() - action.right()
+            };
+            assert_eq!(inset, 16. + width + 8.);
+            assert_eq!(action.center().y, row.center().y);
         }
     }
 }

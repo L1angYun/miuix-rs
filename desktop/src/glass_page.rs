@@ -5,23 +5,27 @@
 
 pub(crate) mod action_frames;
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod search_tests;
 
 use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
+use crate::routes::header::{TitleMotion, bar_dimensions, glass_material, glass_scroll};
 use egui::{
-    Align2, Color32 as C, FontId, Frame, Margin, Popup, Rect, Response, Sense, TextureId, Ui,
-    UiBuilder, Vec2,
+    Align2, Color32 as C, FontId, Frame, Margin, Popup, Rect, Response, ScrollArea, Sense,
+    TextureId, Ui, UiBuilder, Vec2,
     emath::{GuiRounding, RectAlign},
     pos2, vec2,
 };
 use miuix::{
     ArrowPreference, Card, Divider, DropdownEntry, DropdownItem, EdgeStroke, GlassActionBar,
     GlassIconButton, GlassIconDropdownMenu, GlassNavigationBar, GlassNavigationLayout,
-    GlassSearchOverlay, GlassSurface, GlassTabRow, Palette, SliderPreference, SmallTitle,
-    SwitchPreference, Symbol, VerticalScrollBar,
+    GlassSearchOverlay, GlassShadow, GlassSurface, GlassTabRow, GlassTopAppBar, Palette,
+    SliderPreference, SmallTitle, SwitchPreference, Symbol, typography::platform_dp,
 };
 
+const TITLE: &str = "Glass Component";
 const GLASS: TextureId = TextureId::User(u64::MAX - 1);
 const PROGRESSIVE: TextureId = TextureId::User(u64::MAX - 3);
 const FOREGROUND: TextureId = TextureId::User(u64::MAX - 4);
@@ -53,23 +57,28 @@ struct Finish {
 }
 
 impl Finish {
-    fn surface(self) -> GlassSurface {
-        GlassSurface::new()
-            .backdrop_texture(GLASS)
-            .surface_alpha(self.alpha)
-            .stroke(self.stroke != 0)
+    fn edge_stroke(self, dark: bool) -> Option<EdgeStroke> {
+        match self.stroke {
+            1 => Some(EdgeStroke::small(dark)),
+            2 => Some(EdgeStroke::middle(dark)),
+            3 => Some(EdgeStroke::big(dark)),
+            _ => None,
+        }
     }
 
-    fn icon(self, symbol: Symbol, label: &str) -> GlassIconButton<'_> {
-        GlassIconButton::new(symbol, label)
-            .icon_size(28.)
-            .backdrop_texture(GLASS)
+    fn surface(self, dark: bool) -> GlassSurface {
+        GlassSurface::new()
+            .backdrop_texture(OVERLAY_GLASS)
             .surface_alpha(self.alpha)
-            .stroke(self.stroke != 0)
+            .edge_stroke(self.edge_stroke(dark))
     }
 }
 
 pub struct GlassPage {
+    pub(crate) squircle: bool,
+    pub(crate) blur: bool,
+    pub(crate) title_obstruction: Option<f32>,
+    pub(crate) search_insets: [f32; 2],
     finish: Finish,
     material: usize,
     radius: f32,
@@ -90,6 +99,7 @@ pub struct GlassPage {
     grouped: [usize; 2],
     options: Vec<String>,
     search: bool,
+    search_layer: Option<(u64, egui::LayerId)>,
     query: String,
     dialog: bool,
     nested: bool,
@@ -102,6 +112,10 @@ pub struct GlassPage {
 impl Default for GlassPage {
     fn default() -> Self {
         Self {
+            squircle: true,
+            blur: true,
+            title_obstruction: None,
+            search_insets: [0.; 2],
             finish: Finish {
                 alpha: 1.,
                 stroke: 2,
@@ -125,6 +139,7 @@ impl Default for GlassPage {
             grouped: [2, 0],
             options: (1..=20).map(|i| format!("Option {i}")).collect(),
             search: false,
+            search_layer: None,
             query: String::new(),
             dialog: false,
             nested: false,
@@ -152,11 +167,53 @@ fn bottom_bar_rect(screen: Rect, density: f32) -> Rect {
     )
 }
 
+#[derive(Clone, Copy)]
+struct HeaderLayout {
+    wide: bool,
+    fixed: f32,
+    travel: f32,
+}
+
+impl HeaderLayout {
+    fn measure(ui: &Ui, pinned_rows: usize) -> Self {
+        // The sidebar can narrow this destination without changing the window class.
+        let wide = crate::demo::Demo::is_wide(ui.ctx().screen_rect().size());
+        let (mut fixed, travel) =
+            bar_dimensions(ui, TITLE, "", GlassTopAppBar::MIN_TOP_INSET, true, wide);
+        if pinned_rows > 0 {
+            fixed += 6.;
+            for &height in &TAB_HEIGHTS[..pinned_rows] {
+                fixed += platform_dp(ui, height) + 12.;
+            }
+        }
+        Self {
+            wide,
+            fixed,
+            travel,
+        }
+    }
+
+    fn height(self, offset: f32) -> f32 {
+        self.fixed + (self.travel - offset).max(0.)
+    }
+}
+
 impl GlassPage {
     pub fn show(&mut self, ui: &mut Ui, effects: &mut Effects) -> bool {
+        let screen = ui.ctx().screen_rect();
+        let bounds = ui.max_rect();
+        let [safe_top, search_top] = self.search_insets;
         let search = GlassSearchOverlay::new(ui.id().with("search"))
+            .top_inset(safe_top)
+            .search_top_padding(search_top)
+            .horizontal_insets(
+                bounds.left() - screen.left(),
+                screen.right() - bounds.right(),
+            )
             .scroll_material_threshold(0.)
-            .backdrop_texture(OVERLAY_GLASS)
+            .blur_enabled(self.blur)
+            .backdrop_texture(crate::gpu::SEARCH_GLASS)
+            .backdrop_capture(crate::gpu::search_capture)
             .progressive_texture(PROGRESSIVE)
             .progressive_capture(crate::pages::search_header_capture)
             .foreground_filter(crate::gpu::popup_filter);
@@ -177,11 +234,19 @@ impl GlassPage {
         let back = page.opacity() > 0. && self.content(&mut page, effects, scale, blur);
         if ui.is_enabled() {
             self.overlays(ui);
-            // GlassPage.kt leaves the results slot empty. Applications with
-            // searchable content can provide their own scrolling results.
-            search.show(ui.ctx(), &mut self.search, &mut self.query, |_, _| {});
+            // The empty results layer sits below the sidebar through exit.
+            self.search_layer = search
+                .show(ui.ctx(), &mut self.search, &mut self.query, |ui, _| {
+                    ui.layer_id()
+                })
+                .map(|out| (ui.ctx().cumulative_pass_nr(), out.inner));
         }
         back
+    }
+
+    pub(crate) fn search_layer(&self, ctx: &egui::Context) -> Option<egui::LayerId> {
+        let (pass, layer) = self.search_layer?;
+        (pass == ctx.cumulative_pass_nr()).then_some(layer)
     }
 
     fn content(&mut self, ui: &mut Ui, effects: &mut Effects, scale: f32, blur: f32) -> bool {
@@ -190,27 +255,22 @@ impl GlassPage {
             effects.background(ui, screen.expand(5.));
         }
         let pinned = self.placement == 0;
-        let rows = self.count + 1;
-        let pinned_height = if pinned {
-            TAB_HEIGHTS[..rows].iter().sum::<f32>() + rows as f32 * 12. + 6.
-        } else {
-            0.
-        };
-        let appbar = miuix::GlassTopAppBar::new("Glass Component");
-        let top = appbar.expandable(screen.width() < 600.).expanded_height(ui) + pinned_height;
-        let fixed = miuix::GlassTopAppBar::new("Glass Component")
-            .expandable(false)
-            .expanded_height(ui);
-        let scroll = VerticalScrollBar::new()
+        let layout = HeaderLayout::measure(ui, if pinned { self.count + 1 } else { 0 });
+        let key = ui.make_persistent_id("glass-title-motion");
+        let mut motion = ui
+            .data(|d| d.get_temp::<TitleMotion>(key))
+            .unwrap_or_default();
+        let offset = motion.offset(ui, layout.travel, true);
+        let mut scroll = ScrollArea::vertical()
             .id_salt("glass-content")
-            .track_padding(Margin {
-                top: (fixed + pinned_height) as i8,
-                bottom: 82,
-                ..Default::default()
-            })
+            .vertical_scroll_offset(offset)
+            .min_scrolled_height(0.)
+            .min_scrolled_width(0.)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.set_width(screen.width());
-                ui.add_space(top);
+                ui.add_space(layout.height(0.));
                 if !pinned {
                     ui.add(SmallTitle::new("TabRow"));
                     Frame::NONE
@@ -220,18 +280,35 @@ impl GlassPage {
                 }
                 self.preferences(ui);
                 ui.add_space(94.);
+                ui.set_min_height(screen.height() + layout.travel);
+                ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
             });
-        let offset = scroll.state.offset.y;
-        if pinned != (self.placement == 0) {
-            let mut state = scroll.state;
-            state.offset.y = 0.;
-            state.store(ui.ctx(), scroll.id);
+        // TitleMotion attaches the single scrollbar with floating-point
+        // insets, including all pinned tabs and the visible title.
+        let offset = if pinned == (self.placement == 0) {
+            motion.finish(
+                ui,
+                key,
+                &mut scroll,
+                offset,
+                [layout.height(offset), 82.],
+                &[],
+            )
+        } else {
+            // A placement change resets the list, the collapse and any pending fling.
+            ui.data_mut(|d| {
+                d.remove::<TitleMotion>(key);
+                d.remove::<egui::scroll_area::State>(scroll.id);
+            });
+            ui.ctx()
+                .request_discard("Reset scroll after relocating glass tabs");
             ui.ctx().request_repaint();
-        }
+            0.
+        };
         let layer = ui.layer_id();
-        let start = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
-        let (back, band) = self.top_bar(ui, screen, offset);
-        if scale < 1. {
+        let start = (scale < 1.).then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
+        let (back, band) = self.top_bar(ui, screen, layout, offset);
+        if let Some(start) = start {
             let transform =
                 egui::emath::TSTransform::new(band.center().to_vec2() * (1. - scale), scale);
             ui.ctx().graphics_mut(|graphics| {
@@ -259,6 +336,7 @@ impl GlassPage {
 
     fn tab_rows(&mut self, ui: &mut Ui, count: usize, active: bool) {
         ui.spacing_mut().item_spacing.y = 0.;
+        let stroke = self.finish.edge_stroke(Palette::of(ui).dark);
         for (index, labels) in TABS.iter().enumerate().take(count) {
             if index != 0 {
                 ui.add_space(12.);
@@ -266,8 +344,9 @@ impl GlassPage {
             let row = GlassTabRow::new(&mut self.tabs[index], labels)
                 .backdrop_texture(GLASS)
                 .neutral(index == 1)
-                .surface_alpha(if active { self.finish.alpha } else { 0. })
-                .stroke(self.finish.stroke != 0)
+                .surface_alpha(f32::from(active))
+                .alpha(self.finish.alpha)
+                .edge_stroke(stroke)
                 .height(TAB_HEIGHTS[index]);
             ui.add(match index {
                 2 => row.segmented(true),
@@ -277,22 +356,36 @@ impl GlassPage {
         }
     }
 
-    fn top_bar(&mut self, ui: &mut Ui, screen: Rect, offset: f32) -> (bool, Rect) {
-        let scrolled = offset > 0.;
+    fn top_bar(
+        &mut self,
+        ui: &mut Ui,
+        screen: Rect,
+        layout: HeaderLayout,
+        offset: f32,
+    ) -> (bool, Rect) {
+        // GlassPage.kt uses LazyListState.canScrollBackward. Collapsing
+        // the large title alone does not float the controls or the tabs.
+        let scrolled = offset > layout.travel;
         let mut header = ui.new_child(UiBuilder::new().id_salt("glass-header").max_rect(screen));
+        header.interact(
+            Rect::from_min_size(screen.min, vec2(screen.width(), layout.height(offset))),
+            header.id().with("cover"),
+            Sense::click_and_drag() - Sense::focusable_noninteractive(),
+        );
         let mut back = false;
         let mut close = false;
         let mut search = false;
         let mut settings = None;
-        let bar = miuix::GlassTopAppBar::new("Glass Component")
-            .expandable(screen.width() < 600.)
-            .scroll_offset(offset)
-            .is_content_scrolled(scrolled);
+        let mut bar = GlassTopAppBar::new(TITLE).expandable(!layout.wide);
+        if let Some(x) = self.title_obstruction {
+            bar = bar.center_obstruction_start(x);
+        }
+        let bar = glass_scroll(bar, offset, layout.travel, scrolled);
         // The demo's switch controls the band independently of the floating buttons.
-        let bar = crate::routes::header::glass_material(bar, true)
+        let bar = glass_material(bar, true)
             .progressive_blur(self.progressive)
             .surface_alpha(self.finish.alpha)
-            .stroke(self.finish.stroke != 0)
+            .edge_stroke(self.finish.edge_stroke(Palette::of(ui).dark))
             .show_alternate_buttons(self.alternate)
             .alternate_navigation_icon(|nav| {
                 close = nav
@@ -360,9 +453,10 @@ impl GlassPage {
             .visible(self.actions)
             .enter_delay_millis(100)
             .horizontal_margin(0.)
+            .squircle_enabled(self.squircle)
             .default_window_insets_padding(false)
             .surface_alpha(self.finish.alpha)
-            .stroke_width([0., 0.5, 0.8, 1.2][self.finish.stroke])
+            .edge_stroke(self.finish.edge_stroke(Palette::of(ui).dark))
             .backdrop_texture(GLASS)
             .foreground_filter(crate::gpu::bar_filter)
             .show(&mut bar);
@@ -370,14 +464,16 @@ impl GlassPage {
 
     fn navigation_bar(&mut self, ui: &mut Ui, rect: Rect) {
         let p = Palette::of(ui);
+        let stroke = self.finish.edge_stroke(p.dark);
         let nav =
             GlassNavigationBar::new(&mut self.navigation, &["Home", "Add", "Image", "Settings"])
                 .horizontal_margin(0.)
                 .default_window_insets_padding(false)
                 .corner_radius(self.radius)
                 .corner_extension(self.extension)
+                .squircle_enabled(self.squircle)
                 .surface_alpha(self.finish.alpha)
-                .stroke_width([0., 0.5, 0.8, 1.2][self.finish.stroke])
+                .edge_stroke(stroke)
                 .backdrop_texture(GLASS)
                 .icon_painter(|p, i, r, c, _| NAV[i].paint(p, r, c));
         let (tabs, search) = GlassNavigationLayout::new("bottom", Vec2::splat(rect.height()))
@@ -392,11 +488,14 @@ impl GlassPage {
                 |action, &icon| {
                     action
                         .add(
-                            self.finish
-                                .icon(icon, "Search")
+                            GlassIconButton::new(icon, "Search")
+                                .icon_size(28.)
+                                .backdrop_texture(GLASS)
+                                .surface_alpha(self.finish.alpha)
                                 .size(rect.height())
                                 .content_color(p.on_surface)
-                                .shadow(true),
+                                .edge_stroke(stroke)
+                                .shadow_style(GlassShadow::FLOAT),
                         )
                         .clicked()
                 },
@@ -425,6 +524,7 @@ impl Finish {
     fn popup(
         self,
         anchor: &miuix::GlassPopupAnchor,
+        dark: bool,
         align: RectAlign,
         content: impl FnOnce(&mut Ui),
     ) {
@@ -433,7 +533,7 @@ impl Finish {
             .align(align)
             .width(244.)
             .padding(Margin::same(8))
-            .surface(self.surface().backdrop_texture(OVERLAY_GLASS))
+            .surface(self.surface(dark))
             .show(content);
     }
 
@@ -447,7 +547,7 @@ impl Finish {
     ) {
         let mut preference = miuix::GlassDropdownPreference::new(title, selected, labels)
             .width(244.)
-            .surface(self.surface().backdrop_texture(OVERLAY_GLASS));
+            .surface(self.surface(ui.visuals().dark_mode));
         if let Some(text) = summary {
             preference = preference.summary(text);
         }
@@ -539,7 +639,7 @@ impl GlassPage {
             .submenu((0, 1), 1)
             .collapse_on_selection(false)
             .width(244.)
-            .surface(self.finish.surface().backdrop_texture(OVERLAY_GLASS))
+            .surface(self.finish.surface(trigger.ctx.style().visuals.dark_mode))
             .show_at(trigger);
         match result.activated {
             Some((0, _)) => {
@@ -587,7 +687,7 @@ impl GlassPage {
                             .shadow(false),
                     )
                 });
-                finish.popup(&anchor, align, |ui| {
+                finish.popup(&anchor, ui.visuals().dark_mode, align, |ui| {
                     if choices(ui, &mut self.sort, &ORDER) {
                         ui.close();
                     }
@@ -633,7 +733,7 @@ impl GlassPage {
                     .summary("Multiple option groups with dividers")
                     .collapse_on_selection(false)
                     .width(244.)
-                    .surface(finish.surface().backdrop_texture(OVERLAY_GLASS))
+                    .surface(finish.surface(ui.visuals().dark_mode))
                     .show(ui);
             if let Some((group, index)) = grouped.activated {
                 self.grouped[group] = index;
@@ -698,30 +798,61 @@ impl GlassPage {
                 ),
             ] {
                 if ui
-                    .add(ArrowPreference::new(label).summary(summary))
+                    .add(
+                        ArrowPreference::new(label)
+                            .summary(summary)
+                            .hold_down_state(*open),
+                    )
                     .clicked()
                 {
                     *open = true;
                 }
             }
             ui.add(Divider);
-            for (label, value, range) in [
-                ("Navigation Bar Corner Radius", &mut self.radius, 0.0..=64.0),
-                (
-                    "Navigation Bar Corner Extension",
-                    &mut self.extension,
-                    1.0..=2.0,
-                ),
-                ("Alpha", &mut self.finish.alpha, 0.0..=1.0),
-            ] {
-                let text = if *range.end() > 2. {
-                    format!("{value:.0}")
-                } else {
-                    format!("{value:.2}")
-                };
-                ui.add(SliderPreference::new(label, value, range).value_text(&text));
-            }
+            self.material_sliders(ui);
         });
+    }
+
+    fn material_sliders(&mut self, ui: &mut Ui) {
+        let margin = Margin {
+            bottom: 0,
+            ..Margin::same(16)
+        };
+        let radius = (self.radius as u32).to_string();
+        ui.add(
+            SliderPreference::new("Navigation Bar Corner Radius", &mut self.radius, 0.0..=64.0)
+                .inside_margin(margin)
+                .value_text(&radius),
+        );
+        // A round corner always shows 1.0. Keep the user's previous
+        // extension available when the global squircle switch returns.
+        let mut circular = 1.;
+        let extension = if self.squircle {
+            &mut self.extension
+        } else {
+            &mut circular
+        };
+        let text = decimal(*extension);
+        ui.add_enabled(
+            self.squircle,
+            SliderPreference::new("Navigation Bar Corner Extension", extension, 1.0..=2.0)
+                .inside_margin(margin)
+                .value_text(&text),
+        );
+        let alpha = decimal(self.finish.alpha);
+        ui.add(
+            SliderPreference::new("Alpha", &mut self.finish.alpha, 0.0..=1.0).value_text(&alpha),
+        );
+    }
+}
+
+// GlassPage truncates the hundredths before displaying a Float.
+fn decimal(value: f32) -> String {
+    let hundredths = (value * 100.) as u32;
+    if hundredths.is_multiple_of(10) {
+        format!("{}.{}", hundredths / 100, hundredths / 10 % 10)
+    } else {
+        format!("{}.{:02}", hundredths / 100, hundredths % 100)
     }
 }
 
@@ -734,13 +865,7 @@ impl GlassPage {
             &mut self.dialog_text,
             self.finish.stroke != 0,
         );
-        let dark = Palette::of(ui).dark;
-        let stroke = match self.finish.stroke {
-            1 => Some(EdgeStroke::small(dark)),
-            2 => Some(EdgeStroke::middle(dark)),
-            3 => Some(EdgeStroke::big(dark)),
-            _ => None,
-        };
+        let stroke = self.finish.edge_stroke(Palette::of(ui).dark);
         self.sheets
             .show(ui, &mut self.sheet, &mut self.half, stroke);
     }
@@ -814,7 +939,9 @@ mod tests {
                         .frame(Frame::NONE)
                         .show(ctx, |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            page.top_bar(ui, screen, offset);
+                            let layout =
+                                HeaderLayout::measure(ui, if pinned { page.count + 1 } else { 0 });
+                            page.top_bar(ui, screen, layout, offset);
                         });
                 },
             );
@@ -1027,6 +1154,43 @@ mod tests {
             assert!(!page.search && page.query.is_empty());
             assert!(!Popup::is_any_open(&ctx));
         }
+    }
+
+    #[test]
+    fn tab_overlap_controls_the_backdrop_independently_of_alpha_and_stroke() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |active, alpha, stroke| {
+            let mut page = GlassPage {
+                finish: Finish { alpha, stroke },
+                ..Default::default()
+            };
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 120.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| page.tab_rows(ui, 1, active));
+                },
+            );
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(draw(false, 0., 2).is_empty());
+        let glass = draw(true, 0., 2);
+        assert_eq!(glass.len(), TABS[0].len());
+        assert!(glass.iter().all(|m| m.texture_id == GLASS));
+        // Even with no bloom, the unselected primary pill has a resting rim.
+        let rims = [0, 1, 2, 3].map(|stroke| draw(false, 1., stroke));
+        assert!(rims.iter().all(|meshes| meshes.len() == 1));
+        assert!(rims.windows(2).all(|pair| pair[0] != pair[1]));
     }
 
     #[test]

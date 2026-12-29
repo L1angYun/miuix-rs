@@ -1,9 +1,10 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Adapted from the Apache-2.0 SquircleBorder.kt and SquircleInnerStroke.skiko.kt.
+// Adapted from the Apache-2.0 SquircleBorder.kt, SquircleInnerStroke.skiko.kt
+// and EdgeStrokeDrawing.kt.
 
-use super::{DEFAULT_EXTENSION, squircle_points_with_extension};
+use super::{DEFAULT_EXTENSION, corner_span, sanitize_extension, squircle_points_with_extension};
 use egui::{
     Color32, Mesh, Painter, Pos2, Rect, Shape,
     cache::ComputerMut,
@@ -39,10 +40,8 @@ pub fn squircle_border_with_extension(
     extension: f32,
     stroke: impl Into<PathStroke>,
 ) {
-    if !painter.is_visible()
-        || !rect.is_finite()
-        || !rect.size().is_finite()
-        || !rect.intersect(painter.clip_rect()).is_positive()
+    let clip = rect.intersect(painter.clip_rect());
+    if !painter.is_visible() || !rect.is_finite() || !rect.size().is_finite() || !clip.is_positive()
     {
         return;
     }
@@ -56,11 +55,7 @@ pub fn squircle_border_with_extension(
         ColorMode::Solid(c) => *c,
         ColorMode::UV(_) => Color32::WHITE,
     };
-    let extension = if extension.is_nan() {
-        DEFAULT_EXTENSION
-    } else {
-        extension.clamp(1., 2.)
-    };
+    let extension = sanitize_extension(extension);
     // SquirclePath.kt caps infinite radii before converting to pixels. For
     // a circular stroke the centre path becomes square at radius <= width/2.
     let radius = if radius > 0. {
@@ -80,6 +75,19 @@ pub fn squircle_border_with_extension(
             0.
         }
     }) / painter.pixels_per_point();
+    // The mesh already covers just the perimeter. Skip even its lookup
+    // when a scrolling viewport sees only the empty interior. Each pair
+    // of parallel straight edges bounds an inscribed rectangle. Inset it
+    // by the full stroke and AA reach, never discarding a corner tile.
+    let inner = rect.shrink(width + feather);
+    if inner.contains_rect(clip) {
+        let span = corner_span(radius, rect.size() * 0.5, extension);
+        if (clip.left() >= inner.left() + span.x && clip.right() <= inner.right() - span.x)
+            || (clip.top() >= inner.top() + span.y && clip.bottom() <= inner.bottom() - span.y)
+        {
+            return;
+        }
+    }
     let key = Key {
         rect,
         radius,
@@ -155,6 +163,7 @@ impl ComputerMut<Key, Arc<Mesh>> for Builder {
                 && old.extension == key.extension
         });
         if !same_outline {
+            self.last = None;
             let points = squircle_points_with_extension(
                 Rect::from_center_size(Pos2::ZERO, key.rect.size()),
                 key.radius,
@@ -168,10 +177,9 @@ impl ComputerMut<Key, Arc<Mesh>> for Builder {
                     .map(|(&a, &b)| Face::new(a, b)),
             );
         }
-        if !same_outline
-            || self
-                .last
-                .is_none_or(|old| old.width != key.width || old.feather != key.feather)
+        if self
+            .last
+            .is_none_or(|old| old.width != key.width || old.feather != key.feather)
         {
             if self.prepare(key).is_none() {
                 self.last = None;
@@ -273,7 +281,6 @@ impl Builder {
         }
         let active = &mut self.active;
         let offsets = &mut self.offsets;
-        offsets.clear();
         let width = f64::from(key.width);
         let feather = f64::from(key.feather).min(limit);
         let fill = width >= limit;
@@ -281,7 +288,15 @@ impl Builder {
             + usize::from(!fill && width > feather)
             + usize::from(feather > 0.)
             + usize::from(!fill && feather > 0.);
-        offsets.reserve_exact(n * rings);
+        // As with Skiko's clipped double-width stroke, changing the width
+        // leaves the outer contour fixed. The exception is a subpixel
+        // stroke, whose coverage peak moves with its width.
+        let keep_outer = self.last.is_some_and(|old| {
+            old.feather == key.feather && f64::from(old.width).min(width) >= feather
+        });
+        let start = if feather > 0. { n } else { 0 };
+        offsets.truncate(if keep_outer { start + n } else { 0 });
+        offsets.reserve_exact(n * rings - offsets.len());
         let mut ring = |depth: f64| {
             let depth = depth.min(limit.next_down());
             if depth <= 0. {
@@ -317,10 +332,12 @@ impl Builder {
         } else {
             1.
         };
-        if feather > 0. {
-            ring(half - feather)?;
+        if !keep_outer {
+            if feather > 0. {
+                ring(half - feather)?;
+            }
+            ring(half)?;
         }
-        let start = ring(half)?;
         let end = if !fill && width > feather {
             ring(width - half)?
         } else {

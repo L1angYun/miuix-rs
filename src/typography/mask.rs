@@ -22,6 +22,7 @@ mod tests;
 
 pub(crate) const CACHE_SIZE: usize = 32;
 pub(crate) const CACHE_BYTES: usize = 2 * 1024 * 1024;
+const GRACE_PASSES: u8 = 120;
 // MiSans 4.003 OS/2 sCapHeight is 748 units for a 1000-unit em.
 pub(crate) const CAP_HEIGHT_EM: f32 = 0.748;
 
@@ -31,9 +32,39 @@ pub(crate) struct Mask {
     pub(crate) label: String,
     em: f32,
     half: bool,
+    phase: u8,
     ink: Option<u8>,
     pub(crate) texture: TextureHandle,
+    size: [usize; 2],
     offset: egui::Vec2,
+    idle: u8,
+}
+
+// egui temp data has no expiry. Age the masks independently so a visible
+// caption doesn't pin the textures of unrelated routes or previous scales.
+#[derive(Clone, Default)]
+struct ActiveCaches(Vec<Id>);
+
+fn age_masks(ctx: &egui::Context) {
+    if ctx.will_discard() {
+        return;
+    }
+    ctx.data_mut(|d| {
+        let mut ids = std::mem::take(&mut d.get_temp_mut_or_default::<ActiveCaches>(Id::NULL).0);
+        ids.retain(|&id| {
+            let masks = d.get_temp_mut_or_default::<Vec<Mask>>(id);
+            masks.retain_mut(|mask| {
+                mask.idle += 1;
+                mask.idle <= GRACE_PASSES
+            });
+            if masks.is_empty() {
+                d.remove::<Vec<Mask>>(id);
+                return false;
+            }
+            true
+        });
+        d.get_temp_mut_or_default::<ActiveCaches>(Id::NULL).0 = ids;
+    });
 }
 
 pub(crate) fn coverage(
@@ -77,6 +108,19 @@ impl Run<'_> {
         fits: impl Fn([usize; 2], egui::Vec2) -> bool,
         build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
     ) -> bool {
+        self.paint_at_phase(painter, 0, fits, build)
+    }
+
+    fn paint_at_phase(
+        self,
+        painter: &Painter,
+        phase: u8,
+        fits: impl Fn([usize; 2], egui::Vec2) -> bool,
+        build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
+    ) -> bool {
+        if painter.opacity() == 0. || !painter.clip_rect().is_positive() || !painter.is_visible() {
+            return true;
+        }
         let Self {
             face,
             label,
@@ -94,18 +138,23 @@ impl Run<'_> {
             let index = cache.iter().position(|m| {
                 m.em == em
                     && m.half == half
+                    && m.phase == phase
                     && m.ink == ink
                     && m.label == label
                     && std::ptr::eq(m.face.as_ptr(), Arc::as_ptr(&face))
             })?;
             cache[..=index].rotate_right(1);
-            Some((cache[0].texture.clone(), cache[0].offset))
+            // The cache owns the immutable texture. A draw only needs its
+            // ID and dimensions, avoiding texture-manager locks on a hit.
+            let mask = &mut cache[0];
+            mask.idle = 0;
+            Some((mask.texture.id(), mask.size, mask.offset))
         });
-        let (texture, offset) = if let Some((texture, offset)) = cached {
-            if !fits(texture.size(), offset) {
+        let (texture, [w, h], offset) = if let Some((texture, size, offset)) = cached {
+            if !fits(size, offset) {
                 return false;
             }
-            (texture, offset)
+            (texture, size, offset)
         } else {
             let Some((pixels, offset)) = build(&face) else {
                 return false;
@@ -113,8 +162,18 @@ impl Run<'_> {
             if !fits(pixels.size, offset) {
                 return false;
             }
+            let size = pixels.size;
             let texture = ctx.load_texture("miuix::glyph-mask", pixels, TextureOptions::LINEAR);
+            let texture_id = texture.id();
+            let mut install = false;
             ctx.data_mut(|d| {
+                let active = d.get_temp_mut_or_insert_with(Id::NULL, || {
+                    install = true;
+                    ActiveCaches::default()
+                });
+                if !active.0.contains(&id) {
+                    active.0.push(id);
+                }
                 let cache = d.get_temp_mut_or_default::<Vec<Mask>>(id);
                 cache.insert(
                     0,
@@ -123,9 +182,12 @@ impl Run<'_> {
                         label: label.into(),
                         em,
                         half,
+                        phase,
                         ink,
-                        texture: texture.clone(),
+                        texture,
+                        size,
                         offset,
+                        idle: 0,
                     },
                 );
                 let mut remaining = CACHE_BYTES;
@@ -133,7 +195,8 @@ impl Run<'_> {
                     .iter()
                     .take(CACHE_SIZE)
                     .take_while(|m| {
-                        let Some(rest) = remaining.checked_sub(m.texture.byte_size()) else {
+                        let [w, h] = m.size;
+                        let Some(rest) = remaining.checked_sub(w * h * size_of::<Color32>()) else {
                             return false;
                         };
                         remaining = rest;
@@ -142,11 +205,15 @@ impl Run<'_> {
                     .count();
                 cache.truncate(keep);
             });
-            (texture, offset)
+            if install {
+                ctx.on_end_pass("miuix::glyph-masks", Arc::new(age_masks));
+            }
+            (texture_id, size, offset)
         };
-        let rect = Rect::from_min_size((origin + offset) / density, texture.size_vec2() / density);
+        let size = egui::vec2(w as f32, h as f32);
+        let rect = Rect::from_min_size((origin + offset) / density, size / density);
         painter.image(
-            texture.id(),
+            texture,
             rect,
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
             color,
@@ -167,6 +234,7 @@ fn shaped_ink(
     desktop: bool,
     center: Option<bool>,
     coverage_key: Option<u8>,
+    phase: u8,
 ) -> Option<(ColorImage, egui::Vec2)> {
     let font = FontRef::try_from_slice_and_index(&face.font, face.index).ok()?;
     let units = font.units_per_em()?;
@@ -189,10 +257,13 @@ fn shaped_ink(
                 / units;
             (if half { 0.5 } else { 0. }) - 0.5 * width
         }
-        None => -0.5 * tracking,
+        // Apply the layer origin before rounding each shaped advance to
+        // the quarter-pixel grid. Filtering an integer mask blurs stems.
+        None => f32::from(phase) / 8. - 0.5 * tracking,
     };
     let mut outlines = Vec::with_capacity(glyphs.len());
     let mut bounds = Rect::NOTHING;
+    let space = font.glyph_id(' ');
     for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
         let id = GlyphId(info.glyph_id.try_into().ok()?);
         if id.0 == 0 {
@@ -201,7 +272,7 @@ fn shaped_ink(
         let x = ((pen + pos.x_offset as f32 * em / units) * 4.).round() * 0.25;
         let y = (if desktop { 0. } else { 0.25 }) - pos.y_offset as f32 * em / units;
         pen += pos.x_advance as f32 * em / units + tracking;
-        if id == font.glyph_id(' ') {
+        if id == space {
             continue;
         }
         let outline = font.outline_glyph(id.with_scale_and_position(scale, point(x, y)))?;
@@ -241,7 +312,7 @@ pub(crate) fn platform_label(
     center_baseline: Pos2,
     color: Color32,
 ) -> bool {
-    platform_line(painter, galley, center_baseline, color, true)
+    platform_line(painter, galley, center_baseline, color, true, 0)
 }
 
 /// Place a left-aligned run at the edge of its measured layout box. Rounding
@@ -252,7 +323,32 @@ pub(crate) fn platform_title(
     left_baseline: Pos2,
     color: Color32,
 ) -> bool {
-    platform_line(painter, galley, left_baseline, color, false)
+    platform_line(painter, galley, left_baseline, color, false, 0)
+}
+
+/// A 16sp layer scaled to 12sp has an origin on the eighth-pixel grid.
+/// Keep the integer part on the quad and share the existing title cache
+/// budget across all phases. The offset is physical, even in RTL layouts.
+pub(crate) fn platform_layer_title(
+    painter: &Painter,
+    galley: &Galley,
+    mut left_baseline: Pos2,
+    color: Color32,
+    offset_px: f32,
+) -> bool {
+    if offset_px == 0. {
+        return platform_title(painter, galley, left_baseline, color);
+    }
+    let eighths = (offset_px * 8.).round() as i32;
+    left_baseline.x += eighths.div_euclid(8) as f32 / painter.pixels_per_point();
+    platform_line(
+        painter,
+        galley,
+        left_baseline,
+        color,
+        false,
+        eighths.rem_euclid(8) as u8,
+    )
 }
 
 fn platform_line(
@@ -261,6 +357,7 @@ fn platform_line(
     baseline: Pos2,
     color: Color32,
     centered: bool,
+    phase: u8,
 ) -> bool {
     let Some(first) = galley.job.sections.first() else {
         return false;
@@ -328,8 +425,8 @@ fn platform_line(
         color,
         cache_id: Id::new(("miuix::platform::labels", centered)),
     }
-    .paint(painter, fits, |face| {
-        shaped_ink(face, label, em, true, centered.then_some(half), ink)
+    .paint_at_phase(painter, phase, fits, |face| {
+        shaped_ink(face, label, em, true, centered.then_some(half), ink, phase)
     })
 }
 
@@ -399,6 +496,6 @@ pub(crate) fn heading(painter: &Painter, line: &Galley, left_top: Pos2) -> bool 
         cache_id: Id::new(("miuix::heading::masks", desktop)),
     }
     .paint(painter, fits, |face| {
-        shaped_ink(face, label, em, desktop, None, ink)
+        shaped_ink(face, label, em, desktop, None, ink, 0)
     })
 }

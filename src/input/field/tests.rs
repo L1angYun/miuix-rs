@@ -8,7 +8,9 @@ use egui::{
 };
 
 mod clipboard_history;
+mod formatted;
 mod ime_handoff;
+mod layout;
 mod transactions;
 
 fn frame(

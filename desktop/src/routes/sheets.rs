@@ -10,7 +10,7 @@ use miuix::{
     GlassTextField, IconButton, PagerGesture, PagerState, Preference, SmallTitle, Surface,
     SwitchPreference, Symbol, TextField,
 };
-use std::cell::Cell;
+use std::{cell::Cell, fmt::Write};
 
 #[cfg(test)]
 mod tests;
@@ -189,6 +189,7 @@ pub(crate) struct GlassSheets {
     pager: PagerState,
     offsets: [f32; 2],
     text: String,
+    label: String,
 }
 
 impl Default for GlassSheets {
@@ -198,6 +199,7 @@ impl Default for GlassSheets {
             pager: PagerState::new(0),
             offsets: [0.; 2],
             text: String::new(),
+            label: String::new(),
         }
     }
 }
@@ -235,19 +237,18 @@ impl GlassSheets {
         stroke: Option<EdgeStroke>,
     ) {
         self.full_sheet(ui, full, stroke);
-        let ink = Colors::of(ui).on_surface;
         panel(ui, true, stroke)
             .title("Half BottomSheet")
-            .start_action(|ui| action(ui, Symbol::Close1, "Close", ink))
-            .end_action(|ui| action(ui, Symbol::Ok, "Confirm", ink))
+            .start_action(|ui| glass_action(ui, Symbol::Close1, "Close", 0.))
+            .end_action(|ui| glass_action(ui, Symbol::Ok, "Confirm", 0.))
             .show(ui.ctx(), half, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.;
                 ui.add(GlassTextField::new(&mut self.text).hint("Text field"));
                 GlassCard::new().show(ui, |ui| {
                     for i in 1..=5 {
-                        Preference::new(&format!("Setting {i}"))
-                            .clickable()
-                            .show(ui, |_| {});
+                        self.label.clear();
+                        write!(self.label, "Setting {i}").unwrap();
+                        Preference::new(&self.label).clickable().show(ui, |_| {});
                     }
                 });
                 let more = GlassCard::new().show(ui, |ui| {
@@ -275,8 +276,8 @@ impl GlassSheets {
             .progressive_texture(TextureId::User(u64::MAX - 3))
             .progressive_capture(header_capture)
             .body_scroll_id(page)
-            .start_action(|ui| glass_action(ui, Symbol::Close1, "Close"))
-            .end_action(|ui| glass_action(ui, Symbol::Ok, "Confirm"))
+            .start_action(|ui| glass_action(ui, Symbol::Close1, "Close", 12.))
+            .end_action(|ui| glass_action(ui, Symbol::Ok, "Confirm", 12.))
             .header_bottom_content(|ui| {
                 Frame::NONE
                     .inner_margin(Margin {
@@ -340,7 +341,7 @@ impl GlassSheets {
                 child.visuals_mut().disabled_alpha = 1.;
                 child.disable();
             }
-            if page_content(&mut child, index) {
+            if page_content(&mut child, index, &mut self.label) {
                 ui.close();
             }
             if index == current {
@@ -351,18 +352,19 @@ impl GlassSheets {
     }
 }
 
-fn glass_action(ui: &mut Ui, symbol: Symbol, label: &str) {
-    ui.add_space(12.);
+fn glass_action(ui: &mut Ui, symbol: Symbol, label: &str, inset: f32) {
+    // The half sheet already applies its inside margin to the header.
+    ui.add_space(inset);
     let button = GlassIconButton::new(symbol, label)
+        .icon_size(28.)
         .backdrop_texture(OVERLAY_GLASS)
-        .surface_alpha(GlassBottomSheet::header_material_progress(ui))
         .content_color(Colors::of(ui).on_surface);
     if ui.add(button).clicked() {
         ui.close();
     }
 }
 
-fn page_content(ui: &mut Ui, index: usize) -> bool {
+fn page_content(ui: &mut Ui, index: usize, label: &mut String) -> bool {
     Frame::NONE
         .inner_margin(Margin {
             left: 12,
@@ -392,7 +394,9 @@ fn page_content(ui: &mut Ui, index: usize) -> bool {
             for group in 0..4 {
                 GlassCard::new().show(ui, |ui| {
                     for i in 1..=4 {
-                        Preference::new(&format!("{name} {}", group * 4 + i))
+                        label.clear();
+                        write!(label, "{name} {}", group * 4 + i).unwrap();
+                        Preference::new(label)
                             .summary(summary)
                             .clickable()
                             .show(ui, |_| {});

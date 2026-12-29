@@ -231,6 +231,51 @@ fn half_sheet_is_content_sized_and_more_settings_closes_it() {
 }
 
 #[test]
+fn glass_sheet_actions_keep_the_same_icon_and_hit_bounds_at_rest() {
+    let mut s = Scene::new();
+    for (entry, title) in [
+        ("GlassBottomSheet", "Glass BottomSheet"),
+        ("Half GlassBottomSheet", "Half BottomSheet"),
+    ] {
+        for right in [false, true] {
+            s.click(entry);
+            assert_eq!(header_button_surfaces(&s), 0);
+            let y = s.label(title).y;
+            let screen = s.ctx.screen_rect();
+            let side = GlassBottomSheetDefaults::BUTTON_SIZE;
+            let inset = GlassBottomSheetDefaults::INSIDE_MARGIN.x;
+            let left = if right {
+                screen.right() - inset - side
+            } else {
+                screen.left() + inset
+            };
+            let (button, icon) = s
+                .output
+                .shapes
+                .iter()
+                .find_map(|item| {
+                    let Shape::Mesh(mesh) = &item.shape else {
+                        return None;
+                    };
+                    let clip = item.clip_rect;
+                    (matches!(mesh.texture_id, TextureId::Managed(_))
+                        && clip.left() == left
+                        && clip.size() == Vec2::splat(side)
+                        && clip.y_range().contains(y))
+                    .then(|| (clip, mesh.calc_bounds()))
+                })
+                .expect("missing glass action beside the sheet title");
+            assert_eq!(icon.size(), Vec2::splat(28.));
+            // Symbol painting snaps the centered bitmap to physical pixels.
+            assert!(icon.center().distance(button.center()) <= 0.5 / s.ctx.pixels_per_point());
+            // Exercise the tappable margin outside the icon.
+            s.click_at(button.left_center() + vec2(1., 0.));
+            assert!(!s.demo.half && !s.demo.full);
+        }
+    }
+}
+
+#[test]
 fn full_sheet_pins_tabs_and_restores_each_pages_scroll_before_done() {
     let mut s = Scene::new();
     s.click("GlassBottomSheet");

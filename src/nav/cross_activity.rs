@@ -94,25 +94,52 @@ impl Default for CrossActivityFrame {
     }
 }
 
-// Invert the monotone cubic's X coordinate before evaluating Y.
-fn cubic(x: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+// Invert the monotone cubic's X coordinate once for both Y and dy/dx.
+// All three curves below have strictly positive dx/dt, including at the knot.
+#[inline]
+fn cubic(x: f32, a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
     if x <= 0.0 || x >= 1.0 {
-        return x.clamp(0.0, 1.0);
+        // The second segment begins with a non-zero tangent at the join.
+        let slope = if x == 0.0 { a.1 / a.0 } else { 0.0 };
+        return (x.clamp(0.0, 1.0), slope);
     }
     let coord = |t: f64, u: f32, v: f32| {
         let s = 1.0 - t;
         3.0 * s * t * (s * f64::from(u) + t * f64::from(v)) + t * t * t
     };
+    let derivative = |t: f64, u: f32, v: f32| {
+        let s = 1.0 - t;
+        let (u, v) = (f64::from(u), f64::from(v));
+        3.0 * (s * s * u + 2.0 * s * t * (v - u) + t * t * (1.0 - v))
+    };
+    let x = f64::from(x);
+    let mut t = x;
     let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..32 {
-        let t = (lo + hi) * 0.5;
-        if coord(t, a.0, b.0) < f64::from(x) {
+    // Newton steps usually converge within a few iterations. Keep a bracket
+    // for the steep section of the second segment and bound the fallback.
+    for step in 0..40 {
+        let delta = coord(t, a.0, b.0) - x;
+        if delta.abs() <= f64::EPSILON {
+            break;
+        }
+        if delta < 0.0 {
             lo = t;
         } else {
             hi = t;
         }
+        if step < 8 {
+            let next = t - delta / derivative(t, a.0, b.0);
+            if next > lo && next < hi {
+                t = next;
+                continue;
+            }
+        }
+        t = (lo + hi) * 0.5;
     }
-    coord((lo + hi) * 0.5, a.1, b.1) as f32
+    (
+        coord(t, a.1, b.1) as f32,
+        (derivative(t, a.1, b.1) / derivative(t, a.0, b.0)) as f32,
+    )
 }
 
 impl CrossActivityFrame {
@@ -129,22 +156,27 @@ impl CrossActivityFrame {
 
 /// AOSP's two-segment `fast_out_extra_slow_in` interpolator.
 pub fn cross_activity_easing(fraction: f32) -> f32 {
+    easing_sample(fraction).0
+}
+
+pub(super) fn easing_sample(fraction: f32) -> (f32, f32) {
     const X: f32 = 0.166666;
     const Y: f32 = 0.4;
     if fraction < X {
-        Y * cubic(fraction / X, (0.05 / X, 0.0), (0.133333 / X, 0.06 / Y))
+        let (value, slope) = cubic(fraction / X, (0.05 / X, 0.0), (0.133333 / X, 0.06 / Y));
+        (Y * value, Y / X * slope)
     } else {
-        Y + (1.0 - Y)
-            * cubic(
-                (fraction - X) / (1.0 - X),
-                ((0.208333 - X) / (1.0 - X), (0.82 - Y) / (1.0 - Y)),
-                ((0.25 - X) / (1.0 - X), 1.0),
-            )
+        let (value, slope) = cubic(
+            (fraction - X) / (1.0 - X),
+            ((0.208333 - X) / (1.0 - X), (0.82 - Y) / (1.0 - Y)),
+            ((0.25 - X) / (1.0 - X), 1.0),
+        );
+        (Y + (1.0 - Y) * value, (1.0 - Y) / (1.0 - X) * slope)
     }
 }
 
 fn back_easing(progress: f32) -> f32 {
-    cubic(progress, (0.1, 0.1), (0.0, 1.0))
+    cubic(progress, (0.1, 0.1), (0.0, 1.0)).0
 }
 
 fn card_scale(top: f32) -> f32 {

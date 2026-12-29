@@ -9,6 +9,8 @@ use egui::{ClippedPrimitive, Rect, TextureId, epaint::Primitive};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use wgpu::{TextureFormat, TextureView, util::DeviceExt};
 
+#[path = "blur/bands.rs"]
+mod bands;
 #[path = "blur/foreground.rs"]
 mod foreground;
 #[path = "blur/levels.rs"]
@@ -17,6 +19,7 @@ mod levels;
 mod progressive;
 #[path = "blur/work.rs"]
 pub(super) mod work;
+use bands::GlassBands;
 use foreground::Foreground;
 use progressive::Progressive;
 
@@ -34,10 +37,12 @@ pub(super) const GLASS_NAV: TextureId = TextureId::User(u64::MAX - 9);
 // an already composited texture. The UI draws only its rim and its children.
 pub(super) const FLOATING_NAV: TextureId = TextureId::User(u64::MAX - 10);
 pub(super) const DOCKED_NAV: TextureId = TextureId::User(u64::MAX - 11);
+pub(super) const SEARCH: TextureId = TextureId::User(u64::MAX - 12);
 
 pub(super) struct FrameEffects {
     config: Config,
     overlay: GlassMaterial,
+    search: GlassMaterial,
     floating: egui::Color32,
     docked: egui::Color32,
 }
@@ -57,6 +62,7 @@ impl FrameEffects {
         Self {
             config,
             overlay,
+            search: GlassMaterial::Thin(dark).themed(colors),
             floating: colors.map_or(fallback.surface_container, |c| c.surface_container),
             docked: colors.map_or(fallback.page_surface, |c| c.surface),
         }
@@ -79,7 +85,8 @@ impl FrameEffects {
 #[derive(Clone)]
 pub(super) enum Boundary {
     BeforeScrim,
-    Bar { radius: f32 },
+    Search,
+    Bar { sigma_px: f32 },
     Preview(Preview, Rect),
     NavStart,
     NavEnd(std::sync::Arc<egui::Mesh>),
@@ -98,6 +105,8 @@ fn boundary(job: &ClippedPrimitive) -> Option<Boundary> {
 }
 // GlassMaterials.kt radius and BlurEffect.kt BLUR_RADIUS_TO_SIGMA.
 const RADIUS_TO_SIGMA: f32 = 0.45;
+// DrawBackdropModifier.kt reserves a full-resolution pass for deliberate grain.
+const NOISE_GRAIN_THRESHOLD: f32 = 0.005;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GlassMaterial {
     Thin(bool),
@@ -217,7 +226,7 @@ fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4]
 }
 
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
-    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV | GLASS_NAV | FLOATING_NAV | DOCKED_NAV))
+    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV | GLASS_NAV | SEARCH | FLOATING_NAV | DOCKED_NAV))
         || boundary(job).is_some()
 }
 
@@ -234,7 +243,7 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
         let count = mesh.vertices.len() / 4;
         if !matches!(
             mesh.texture_id,
-            PROGRESSIVE | FOREGROUND | BAR | NAV | GLASS_NAV | FLOATING_NAV | DOCKED_NAV
+            PROGRESSIVE | FOREGROUND | BAR | NAV | GLASS_NAV | SEARCH | FLOATING_NAV | DOCKED_NAV
         ) || count < 2
             || count * 4 != mesh.vertices.len()
             || count * 6 != mesh.indices.len()
@@ -614,6 +623,7 @@ impl Blur {
         let mut count = 0;
         let mut page_end = None;
         let mut before_scrim = None;
+        let mut results = None;
         // A trailing action and its enclosing navigation bar can both
         // disappear in one frame. Pair the inner marker before its parent.
         let mut bar_layers = Vec::new();
@@ -624,23 +634,38 @@ impl Blur {
         while cursor < jobs.len() {
             let index = cursor;
             if let Some(marker) = boundary(&jobs[index]) {
-                let clip_rect = jobs.remove(index).clip_rect;
+                let removed = jobs.remove(index);
+                let clip_rect = removed.clip_rect;
                 match marker {
                     // Both levels in GlassDialogDemo.kt share pageBackdrop.
                     // Keep the first boundary for nested dialogs, but leave
                     // unrelated popup captures at their own draw positions.
                     Boundary::BeforeScrim => before_scrim = Some(*page_end.get_or_insert(index)),
-                    Boundary::Bar { radius } => bar_layers.push((index, radius)),
+                    Boundary::Search => {
+                        if let Primitive::Callback(callback) = removed.primitive {
+                            let rect = callback.rect.intersect(clip_rect);
+                            results = rect.is_positive().then_some((index, rect));
+                        }
+                    }
+                    Boundary::Bar { sigma_px } => bar_layers.push((index, sigma_px)),
                     Boundary::Preview(effect, rect) => previews.push((index, effect, rect)),
                     Boundary::NavStart => {
-                        navigation.push((index, page_end.take(), before_scrim.take()));
+                        navigation.push((
+                            index,
+                            page_end.take(),
+                            before_scrim.take(),
+                            results.take(),
+                        ));
                     }
                     Boundary::NavEnd(mesh) => {
-                        let Some((start, parent_end, parent_scrim)) = navigation.pop() else {
+                        let Some((start, parent_end, parent_scrim, parent_results)) =
+                            navigation.pop()
+                        else {
                             continue;
                         };
                         page_end = parent_end;
                         before_scrim = parent_scrim;
+                        results = parent_results;
                         if start == index {
                             continue;
                         }
@@ -695,15 +720,18 @@ impl Blur {
             // A moving page has its own inline backdrop. The global shared
             // capture may belong to a different page or an earlier group.
             let inline = mesh.texture_id == BACKDROP && !navigation.is_empty();
-            let glass_nav = mesh.texture_id == GLASS_NAV;
-            let material = if inline || glass_nav {
+            let search = mesh.texture_id == SEARCH;
+            let glass_nav = mesh.texture_id == GLASS_NAV || search;
+            let material = if search {
+                effects.search
+            } else if inline || glass_nav {
                 t.material
             } else {
                 overlay
             };
             let (overlay_dark, overlay_preset) = material.uniforms();
             let mode = match mesh.texture_id {
-                GLASS_NAV => 5.0 + f32::from(overlay_dark),
+                GLASS_NAV | SEARCH => 5.0 + f32::from(overlay_dark),
                 BACKDROP if inline => 5.0 + f32::from(overlay_dark),
                 BACKDROP => {
                     if !glass {
@@ -734,7 +762,9 @@ impl Blur {
             };
             let popup = mesh.texture_id == OVERLAY;
             let dialog = popup && before_scrim.is_some();
-            let source_end = if popup {
+            let source_end = if search {
+                results.map_or(index, |(end, _)| end)
+            } else if popup {
                 before_scrim.take().unwrap_or(index)
             } else {
                 index
@@ -774,13 +804,13 @@ impl Blur {
             } else {
                 config
             };
-            let mut sigma = if let Some((_, radius)) = isolated {
-                radius * RADIUS_TO_SIGMA
+            let mut sigma = if let Some((_, sigma_px)) = isolated {
+                sigma_px
             } else if popup || inline || glass_nav {
-                material.sigma()
+                material.sigma() * t.density
             } else {
-                config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA
-            } * t.density;
+                config.radius.clamp(0., 100.) * RADIUS_TO_SIGMA * t.density
+            };
             // BlurEffect.kt omits the fixed Gaussian when variance <= 0.25.
             // A progressive ramp has its own independent radius threshold.
             if demo.is_some() && !progressive && sigma <= 0.5 {
@@ -845,7 +875,7 @@ impl Blur {
             let reserve = !nav
                 && t.layers.get(count).is_some_and(|l| l.nav)
                 && tail.iter().any(|j| {
-                    matches!(&j.primitive, Primitive::Mesh(m) if matches!(m.texture_id, NAV | GLASS_NAV | FLOATING_NAV | DOCKED_NAV))
+                    matches!(&j.primitive, Primitive::Mesh(m) if matches!(m.texture_id, NAV | GLASS_NAV | SEARCH | FLOATING_NAV | DOCKED_NAV))
                 });
             let incompatible = t
                 .layers
@@ -974,10 +1004,34 @@ impl Blur {
                 params[15] = miuix::GlassDefaults::NOISE_COEFFICIENT;
                 params[24..].copy_from_slice(&tint);
             } else if popup || inline || glass_nav {
+                if glass_nav {
+                    params[15] = miuix::GlassDefaults::NOISE_COEFFICIENT;
+                }
                 params[24..].copy_from_slice(&material.tint(dialog));
+                if search && let Some((_, rect)) = results {
+                    // The list excludes the keyboard and rail. Keep reads
+                    // within its texel centers, even during a page transform.
+                    params[19] = 1.;
+                    for i in 0..2 {
+                        let side = t.size[i] as f32;
+                        let min = (rect.min[i] * t.density).round().clamp(0., side - 1.);
+                        let max = (rect.max[i] * t.density).round().clamp(min + 1., side);
+                        params[20 + i] = (min + 0.5) / side;
+                        params[22 + i] = (max - 0.5) / side;
+                    }
+                }
             }
             match &mut layer.passes {
                 LayerFilters::Screen(passes) => {
+                    // Match the effect's recording level even when this small
+                    // preview shares a full-sized scratch texture.
+                    if demo.is_some()
+                        && !progressive
+                        && params[15] <= NOISE_GRAIN_THRESHOLD
+                        && foreground::level(sigma, extent[0].max(extent[1]) as f32) > 1.
+                    {
+                        params[15] = 0.;
+                    }
                     for (axis, pass) in passes.iter_mut().enumerate() {
                         params[axis] = 1.0 / t.size[axis] as f32;
                         pass.update(queue, params);
@@ -1262,136 +1316,6 @@ impl LayerPass {
     }
 }
 
-struct GlassBands {
-    x: u32,
-    width: u32,
-    height: u32,
-    rows: Vec<[u32; 2]>,
-}
-
-impl GlassBands {
-    #[cfg(test)]
-    fn collect(
-        jobs: &mut [ClippedPrimitive],
-        id: TextureId,
-        size: [u32; 2],
-        scale: f32,
-    ) -> Option<Self> {
-        Self::for_frame(jobs, id, size, scale, false)
-    }
-
-    fn for_frame(
-        jobs: &mut [ClippedPrimitive],
-        id: TextureId,
-        [w, h]: [u32; 2],
-        scale: f32,
-        full_region: bool,
-    ) -> Option<Self> {
-        let mut bounds = Rect::NOTHING;
-        let mut rows = Vec::new();
-        let mut fallback = false;
-        for job in jobs {
-            let Primitive::Mesh(mesh) = &mut job.primitive else {
-                fallback = true;
-                continue;
-            };
-            if mesh.texture_id != BACKDROP {
-                continue;
-            }
-            mesh.texture_id = id;
-            bounds = bounds.union(mesh.calc_bounds().intersect(job.clip_rect));
-            if full_region {
-                continue;
-            }
-            // UVs already include the odd-size correction in prepare(). A
-            // refracted contour can sample rows in a gap between screen rects.
-            // Use the entire UV hull, including transparent fringe vertices.
-            let mut include = |vertices: &[egui::epaint::Vertex]| {
-                let (mut lo, mut hi) = (1.0_f32, 0.0_f32);
-                for v in vertices {
-                    if !v.uv.is_finite() {
-                        fallback = true;
-                        return;
-                    }
-                    lo = lo.min(v.uv.y);
-                    hi = hi.max(v.uv.y);
-                }
-                let y = ((lo * h as f32).floor() as u32).saturating_sub(2);
-                let end = ((hi * h as f32).ceil() as u32).saturating_add(2);
-                rows.push([y, end]);
-            };
-            // Split only proven independent image quads. Keep a custom
-            // indexed mesh (including feathered contours) as one interval.
-            let (quads, tail) = mesh.vertices.as_chunks::<4>();
-            if quads.len() > 1
-                && tail.is_empty()
-                && quads.len() * 6 == mesh.indices.len()
-                && mesh
-                    .indices
-                    .as_chunks::<6>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .all(|(i, indices)| indices.iter().all(|&index| index as usize / 4 == i))
-            {
-                for quad in quads {
-                    include(quad);
-                }
-            } else {
-                include(&mesh.vertices);
-            }
-        }
-        // Preserve the original outer scissor, including its edge handling.
-        let min = bounds.min.to_vec2() * scale;
-        let max = bounds.max.to_vec2() * scale;
-        let x = (min.x.floor() as u32).saturating_sub(1);
-        let top = (min.y.floor() as u32).saturating_sub(1);
-        let right = (max.x.ceil() as u32).saturating_add(1).min(w);
-        let bottom = (max.y.ceil() as u32).saturating_add(1).min(h);
-        if x >= right || top >= bottom {
-            return None;
-        }
-        rows.retain_mut(|[a, b]| {
-            *a = (*a).max(top);
-            *b = (*b).min(bottom);
-            *a < *b
-        });
-        if fallback || rows.is_empty() {
-            rows.clear();
-            rows.push([top, bottom]);
-        }
-        rows.sort_unstable();
-        Some(Self {
-            x,
-            width: right - x,
-            height: h,
-            rows,
-        })
-    }
-
-    fn scissors(&self, padding: u32) -> impl Iterator<Item = [u32; 4]> + '_ {
-        // The horizontal pass also supplies the vertical pass's neighbors.
-        // Merge after expanding, so overlapping halos are drawn only once.
-        let mut rows = self
-            .rows
-            .iter()
-            .map(move |[start, end]| {
-                [
-                    start.saturating_sub(padding),
-                    end.saturating_add(padding).min(self.height),
-                ]
-            })
-            .peekable();
-        std::iter::from_fn(move || {
-            let [start, mut end] = rows.next()?;
-            while let Some([_, next]) = rows.next_if(|[y, _]| *y <= end) {
-                end = end.max(next);
-            }
-            Some([self.x, start, self.width, end - start])
-        })
-    }
-}
-
 #[cfg(test)]
 #[path = "blur/footprint_tests.rs"]
 mod footprint_tests;
@@ -1506,6 +1430,46 @@ mod tests {
         )
         .transform_rect(rect);
         p.image(texture, rect, uv, Color32::WHITE);
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn search_pills_share_results_before_the_header_and_clamp_to_the_list() -> crate::gpu::Result<()>
+    {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let size = [333, 155];
+        let results = Rect::from_min_max(pos2(26., 14.), pos2(306., 130.));
+        let pills = [
+            Rect::from_min_max(pos2(28., 15.), pos2(145., 64.)),
+            Rect::from_min_max(pos2(251., 15.), pos2(304., 64.)),
+        ];
+        let mut render = |list, outside, header| {
+            snapshot(&mut gpu, size, |p, screen| {
+                p.rect_filled(screen, 0., outside);
+                p.rect_filled(results, 0., list);
+                p.add(crate::gpu::marker(results, Boundary::Search));
+                p.rect_filled(results, 0., header);
+                backdrop(p, SEARCH, pills[0]);
+                p.rect_filled(pills[1], 0., Color32::BLACK);
+                backdrop(p, SEARCH, pills[1]);
+            })
+        };
+        let red = render(Color32::RED, Color32::WHITE, Color32::GREEN)?;
+        let same = render(Color32::RED, Color32::BLACK, Color32::YELLOW)?;
+        let blue = render(Color32::BLUE, Color32::BLACK, Color32::GREEN)?;
+        for pill in pills {
+            for point in [
+                pill.center(),
+                pill.left_top() + vec2(2., 2.),
+                pill.right_top() + vec2(-2., 2.),
+            ] {
+                let i = (point.y as usize * size[0] as usize + point.x as usize) * 4;
+                assert_eq!(&red[i..i + 4], &same[i..i + 4], "{point:?}");
+                assert!(red[i] > red[i + 2]);
+                assert!(blue[i] < blue[i + 2]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

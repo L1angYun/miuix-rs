@@ -3,6 +3,7 @@
 //! Badge.kt. The canvas clip and explicit placement rulers are independent.
 
 use super::*;
+use crate::typography::{FontWeight, TextStyles};
 use egui::{Painter, Vec2, emath::GuiRounding, epaint::Galley, pos2};
 use std::sync::Arc;
 
@@ -23,12 +24,56 @@ pub struct Badge<'a> {
     bounds: Option<Rect>,
 }
 
-struct Metrics {
-    size: Vec2,
-    style: TextStyle,
+// Rail placement needs the measured width before the final paint location
+// is known. Keep the exact galley for this pass, including its baseline.
+pub(crate) struct PreparedBadge {
+    pub(crate) size: Vec2,
+    offset: Vec2,
     text: Option<Arc<Galley>>,
     ink: Color32,
     fill: Color32,
+    squircle: bool,
+}
+
+impl PreparedBadge {
+    pub(crate) fn paint(self, ui: &Ui, rect: Rect) {
+        self.draw(ui.painter(), rect);
+    }
+
+    fn draw(self, painter: &Painter, rect: Rect) {
+        crate::glass::fill_capsule(painter, rect, self.fill, self.squircle);
+        if let Some(text) = self.text {
+            crate::typography::paint_galley(painter, rect.center() + self.offset, text, self.ink);
+        }
+    }
+}
+
+impl BadgeStyle {
+    fn colors(self, ui: &Ui) -> (Color32, Color32) {
+        if let (Some(fill), Some(ink)) = (self.container, self.content) {
+            return (fill, ink);
+        }
+        let colors = Colors::of(ui);
+        (
+            self.container.unwrap_or(colors.error),
+            self.content.unwrap_or(colors.on_error),
+        )
+    }
+
+    // Badge.kt merges footnote2 into main, replacing the line height with
+    // 16sp. Only the font scale changes that line height, not the role size.
+    fn label_style(self, styles: &TextStyles, scale: f32) -> TextStyle {
+        let mut style = styles.footnote2;
+        if style.font_weight == FontWeight::Normal {
+            style.font_weight = styles.main.font_weight;
+        }
+        if !style.font_size.is_finite() || style.font_size <= 0. {
+            style.font_size = TextStyles::default().footnote2.font_size;
+        }
+        let line_height = 16. / style.font_size;
+        style.font_size *= self.scale.unwrap_or(scale);
+        style.line_height(line_height)
+    }
 }
 
 impl<'a> Badge<'a> {
@@ -80,49 +125,35 @@ impl<'a> Badge<'a> {
         self
     }
 
-    fn measure(self, ui: &Ui, scale: f32) -> Metrics {
+    fn measure(self, ui: &Ui, scale: f32, squircle: bool) -> PreparedBadge {
         let density = ui.pixels_per_point();
-        let colors = Colors::of(ui);
-        let ink = self.style.content.unwrap_or(colors.on_error);
-        let fill = self.style.container.unwrap_or(colors.error);
-        let style = TextStyle::new(11. * self.style.scale.unwrap_or(scale)).line_height(16. / 11.);
-        let text = self.label.map(|label| {
+        let (fill, ink) = self.style.colors(ui);
+        let (size, offset, text) = if let Some(label) = self.label {
+            let style = self.style.label_style(&TextStyles::of(ui), scale);
             let mut job = style.layout_job(ui, label, ink, f32::INFINITY);
             job.break_on_newline = false;
-            ui.painter().layout_job(job)
-        });
-        let size = text.as_ref().map_or_else(
-            || Vec2::splat(6.).round_to_pixels(density),
-            |g| content_size(g.size(), density),
-        );
-        Metrics {
+            let text = ui.painter().layout_job(job);
+            let mut intrinsic = text.size();
+            if let Some(width) = style.single_line_width(ui, label) {
+                intrinsic.x = width;
+            }
+            let offset = style.galley_offset(ui, &text) - text.rect.min.to_vec2() - intrinsic * 0.5;
+            (content_size(intrinsic, density), offset, Some(text))
+        } else {
+            (Vec2::splat(6.).round_to_pixels(density), Vec2::ZERO, None)
+        };
+        PreparedBadge {
             size,
-            style,
+            offset,
             text,
             ink,
             fill,
+            squircle: self.style.squircle.unwrap_or(squircle),
         }
     }
 
-    pub(crate) fn size(self, ui: &Ui) -> Vec2 {
-        self.measure(ui, 1.).size
-    }
-    pub(crate) fn paint(self, ui: &Ui, rect: Rect) {
-        self.draw(ui, ui.painter(), rect, self.measure(ui, 1.), true);
-    }
-
-    fn draw(self, ui: &Ui, painter: &Painter, rect: Rect, metrics: Metrics, squircle: bool) {
-        crate::glass::fill_capsule(
-            painter,
-            rect,
-            metrics.fill,
-            self.style.squircle.unwrap_or(squircle),
-        );
-        if let Some(text) = metrics.text {
-            let at = rect.center() - text.rect.center().to_vec2()
-                + metrics.style.galley_offset(ui, &text);
-            painter.galley(at, text, metrics.ink);
-        }
+    pub(crate) fn prepare(self, ui: &Ui) -> PreparedBadge {
+        self.measure(ui, 1., true)
     }
 
     pub fn paint_on(self, ui: &Ui, anchor: Rect) -> Rect {
@@ -138,23 +169,51 @@ impl<'a> Badge<'a> {
         squircle: bool,
         item: Option<Rect>,
     ) -> Rect {
-        let metrics = self.measure(ui, scale);
-        let mut painter = item.map_or_else(|| ui.painter().clone(), |rect| ui.painter_at(rect));
-        painter.multiply_opacity(opacity);
+        let metrics = self.measure(ui, scale, squircle);
         let bounds = match (self.bounds, item) {
             (Some(a), Some(b)) => a.intersect(b),
             _ => self.bounds.or(item).unwrap_or(Rect::EVERYTHING),
         };
         let rect = position(ui, anchor, metrics.size, bounds);
-        self.draw(ui, &painter, rect, metrics, squircle);
+        if item.is_none() && opacity == 1. {
+            metrics.paint(ui, rect);
+        } else if opacity > 0. {
+            let mut painter = item.map_or_else(|| ui.painter().clone(), |rect| ui.painter_at(rect));
+            painter.multiply_opacity(opacity);
+            metrics.draw(&painter, rect);
+        }
         rect
     }
 
     /// Center custom content of the supplied intrinsic size inside a badge.
-    /// This slot replaces any text and inherits the resolved content color.
+    /// The row replaces any text. Its default text uses the badge's ink,
+    /// the surrounding footnote2 face, and a 16sp line height.
     pub fn show<R>(
         self,
         ui: &mut Ui,
+        intrinsic: Vec2,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> InnerResponse<R> {
+        self.custom(ui, None, intrinsic, content)
+    }
+
+    /// Overlay a custom badge on an existing anchor without advancing the
+    /// parent layout. The supplied row width can exceed the anchor width.
+    /// [Self::bounds] limits placement at the top and trailing edges.
+    pub fn show_on<R>(
+        self,
+        ui: &mut Ui,
+        anchor: Rect,
+        intrinsic: Vec2,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> InnerResponse<R> {
+        self.custom(ui, Some(anchor), intrinsic, content)
+    }
+
+    fn custom<R>(
+        self,
+        ui: &mut Ui,
+        anchor: Option<Rect>,
         intrinsic: Vec2,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> InnerResponse<R> {
@@ -163,16 +222,21 @@ impl<'a> Badge<'a> {
         } else {
             Vec2::ZERO
         };
-        let (rect, response) =
-            ui.allocate_exact_size(content_size(size, ui.pixels_per_point()), Sense::hover());
-        let mut metrics = Self {
-            label: None,
-            ..self
-        }
-        .measure(ui, 1.);
-        let ink = metrics.ink;
-        metrics.size = rect.size();
-        self.draw(ui, ui.painter(), rect, metrics, true);
+        let outer = content_size(size, ui.pixels_per_point());
+        let (rect, response) = if let Some(anchor) = anchor {
+            let rect = position(ui, anchor, outer, self.bounds.unwrap_or(Rect::EVERYTHING));
+            let id = ui.next_auto_id().with("badge.overlay");
+            (rect, ui.interact(rect, id, Sense::hover()))
+        } else {
+            ui.allocate_exact_size(outer, Sense::hover())
+        };
+        let (fill, ink) = self.style.colors(ui);
+        crate::glass::fill_capsule(
+            ui.painter(),
+            rect,
+            fill,
+            self.style.squircle.unwrap_or(true),
+        );
         let layout = if ui.layout().prefer_right_to_left() {
             Layout::right_to_left(Align::Center)
         } else {
@@ -181,11 +245,16 @@ impl<'a> Badge<'a> {
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(Rect::from_center_size(rect.center(), size))
-                .layout(layout),
+                .layout(layout)
+                .ui_stack_info(crate::text::content_scope()),
         );
         child.shrink_clip_rect(rect);
+        child.spacing_mut().item_spacing.x = 0.;
+        child.style_mut().interaction.selectable_labels = false;
         child.visuals_mut().override_text_color = Some(ink);
-        let inner = content(&mut child);
+        let mut styles = TextStyles::of(ui);
+        styles.main = self.style.label_style(&styles, 1.);
+        let inner = styles.scope(&mut child, content).inner;
         InnerResponse { inner, response }
     }
 }
@@ -215,12 +284,25 @@ fn position(ui: &Ui, anchor: Rect, size: Vec2, bounds: Rect) -> Rect {
 
 impl Widget for Badge<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let metrics = self.measure(ui, 1.);
-        let (rect, response) = ui.allocate_exact_size(metrics.size, Sense::hover());
-        self.draw(ui, ui.painter(), rect, metrics, true);
+        let metrics = self.prepare(ui);
+        let sense = if self.label.is_some() && ui.memory(|memory| memory.options.screen_reader) {
+            Sense::focusable_noninteractive()
+        } else {
+            Sense::hover()
+        };
+        let (rect, mut response) = ui.allocate_exact_size(metrics.size, sense);
+        response.intrinsic_size = Some(metrics.size);
+        if let Some(label) = self.label {
+            response
+                .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), label));
+        }
+        metrics.paint(ui, rect);
         response
     }
 }
+
+#[cfg(test)]
+mod custom_tests;
 
 #[cfg(test)]
 mod tests {
@@ -271,13 +353,13 @@ mod tests {
     fn theme_overrides_and_scaling_use_the_same_measured_galley() {
         scene(1., |ui| {
             let badge = Badge::new("88");
-            let base = badge.measure(ui, 1.);
+            let base = badge.prepare(ui);
             assert_eq!((base.fill, base.ink), (Color32::BLUE, Color32::YELLOW));
             let large = badge
                 .container_color(Color32::RED)
                 .content_color(Color32::GREEN)
                 .font_scale(2.)
-                .measure(ui, 1.);
+                .prepare(ui);
             assert_eq!((large.fill, large.ink), (Color32::RED, Color32::GREEN));
             assert!(large.size.x > base.size.x && large.size.y == 32.);
             let g = large.text.unwrap();

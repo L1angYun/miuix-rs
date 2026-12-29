@@ -189,6 +189,122 @@ fn invalid_parameters_never_reach_a_shader_or_poison_the_next_tint() {
 }
 
 #[test]
+fn transformed_panel_uses_local_scissor_and_physical_density() {
+    let source = LayerBackdrop::new(Id::new("viewport")).background(Color32::RED);
+    let ctx = Context::default();
+    frame(&ctx, 1., |ui, screen| {
+        source.record(ui, screen, |ui| {
+            let left = Rect::from_min_size(screen.min, vec2(24., 48.));
+            ui.painter().rect_filled(left, 0, Color32::BLUE);
+        });
+        let layer = LayerId::new(egui::Order::Foreground, Id::new("zoom"));
+        let mut consumer = ui.new_child(UiBuilder::new().layer_id(layer));
+        let transform = TSTransform::new(vec2(-200., -200.), 2.);
+        ctx.set_transform_layer(layer, transform);
+        let local = transform.inverse() * screen;
+        consumer.set_clip_rect(local.shrink(3.));
+        let mut clip = BackdropClip::new(crate::GlassShape::RECTANGLE);
+        let pipeline = BackdropPipeline {
+            front: &[ClippedShape {
+                clip_rect: local,
+                shape: Shape::rect_filled(
+                    Rect::from_center_size(local.center(), Vec2::splat(4.)),
+                    0,
+                    Color32::GREEN,
+                ),
+            }],
+            ..Default::default()
+        };
+        let tile = clip
+            .render(
+                &consumer,
+                &source,
+                local,
+                &BackdropEffects::new(),
+                &pipeline,
+                |_| None,
+            )
+            .unwrap();
+        assert_eq!(tile.rect, consumer.clip_rect());
+        assert_eq!(tile.image.size, [36, 36]);
+        assert_eq!(tile.image[(4, 18)], Color32::BLUE);
+        assert_eq!(tile.image[(18, 18)], Color32::GREEN);
+        assert_eq!(tile.image[(31, 18)], Color32::RED);
+        // A 1.5-point blur in the zoomed panel spans three screen pixels.
+        let zoomed = clip
+            .render(
+                &consumer,
+                &source,
+                local,
+                &BackdropEffects::new().blur(vec2(1.5, 0.)),
+                &BackdropPipeline::default(),
+                |_| None,
+            )
+            .unwrap();
+        let physical = source
+            .sample(
+                ui,
+                screen,
+                &BackdropEffects::new().blur(vec2(3., 0.)),
+                |s| s.image(),
+            )
+            .unwrap();
+        for x in 0..36 {
+            assert_eq!(zoomed.image[(x, 18)], physical[(x + 6, 24)]);
+        }
+    });
+}
+
+#[test]
+fn discarded_layers_never_load_source_textures_or_blur_them() {
+    let source = LayerBackdrop::new(Id::new("discard"));
+    let effects = BackdropEffects::new().blur(Vec2::splat(30.));
+    frame(&Context::default(), 1., |ui, rect| {
+        source.record(ui, rect, |ui| {
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+            ui.painter()
+                .image(TextureId::User(52), rect, uv, Color32::WHITE);
+        });
+        let fill = [ClippedShape {
+            clip_rect: rect,
+            shape: Shape::rect_filled(rect, 0, Color32::RED),
+        }];
+        let center = |pipeline: BackdropPipeline<'_>| {
+            source
+                .sample(ui, rect, &effects, |sample| {
+                    let region = sample.render_region(&pipeline, |_| panic!("discarded input"))?;
+                    Some(region.image[(24, 24)])
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            center(BackdropPipeline {
+                content: &fill,
+                content_blend: BlurBlendMode::Src,
+                ..Default::default()
+            }),
+            Color32::RED
+        );
+        assert_eq!(
+            center(BackdropPipeline {
+                content_blend: BlurBlendMode::DstIn,
+                front: &fill,
+                ..Default::default()
+            }),
+            Color32::RED
+        );
+        assert_eq!(
+            center(BackdropPipeline {
+                front: &fill,
+                mask: Some(&[]),
+                ..Default::default()
+            }),
+            Color32::TRANSPARENT
+        );
+    });
+}
+
+#[test]
 fn padding_tracks_active_filter_axes_and_box_prefilter() {
     let pad = |x, y| BackdropEffects::new().blur(vec2(x, y)).padding(1.);
     assert_eq!(pad(1., 0.), Vec2::ZERO);
@@ -737,6 +853,24 @@ fn fully_clear_opaque_ramps_leave_storage_intact_but_still_honor_coverage_and_ef
         chain.color_controls(0.25, 1., 1.).apply(&mut image, 1.);
         assert_ne!(image, original);
     }
+    // A non-SrcOver consumer composites a single layer. The clear end must
+    // remain on the 4x primary, with no independent sharp-band replay.
+    let mut isolated = striped_backdrop(64, 16);
+    BackdropEffects::new()
+        .progressive_blur(Vec2::splat(30.), clear)
+        .apply_tile(
+            &mut isolated,
+            1.,
+            Rect::from_min_size(Pos2::ZERO, vec2(64., 16.)),
+            Vec2::ZERO,
+            false,
+        );
+    assert!(
+        isolated
+            .pixels
+            .iter()
+            .all(|p| *p == Color32::from_gray(128))
+    );
 }
 
 #[test]
@@ -766,6 +900,124 @@ fn striped_backdrop(w: usize, h: usize) -> ColorImage {
         }
     }
     image
+}
+
+#[test]
+fn ordinary_controls_run_on_the_recorded_level_and_tint_precedes_quantization() {
+    // At 4x the black/white stripes average to 128. Brightening the
+    // recording yields 169, whereas brightening before recording yields 192.
+    let mut stripes = striped_backdrop(64, 8);
+    BackdropEffects::new()
+        .texture_blur(
+            Vec2::splat(22.),
+            0.,
+            BlurColors::default().with_controls(0.25, 1., 1.),
+        )
+        .apply(&mut stripes, 1.);
+    assert!(stripes.pixels.iter().all(|p| *p == Color32::from_gray(169)));
+
+    // Sigma 1.8 gives a center weight of 56.58 / 255. Applying the black
+    // tint to that sample yields 42.38, but rounding to 57 first gives 43.
+    for radius in [vec2(4., 0.), vec2(0., 4.)] {
+        let mut image = ColorImage::filled([17, 17], Color32::BLACK);
+        image[(8, 8)] = Color32::WHITE;
+        let colors = BlurColors::new([Color32::from_black_alpha(64).into()]);
+        BackdropEffects::new()
+            .texture_blur(radius, 0., colors)
+            .apply(&mut image, 1.);
+        assert_eq!(image[(8, 8)], Color32::from_gray(42));
+    }
+}
+
+#[test]
+fn downscaled_noise_skips_subtle_dither_and_replays_visible_grain_once() {
+    let full = ProgressiveBlur {
+        start_fraction: 1.,
+        end_fraction: 2.,
+        ..ProgressiveBlur::TOP
+    };
+    let source = ColorImage::filled([64, 16], Color32::from_gray(128));
+    let render = |chain: &BackdropEffects, noise| {
+        let mut image = source.clone();
+        chain.clone().noise_dither(noise).apply(&mut image, 1.);
+        image
+    };
+    let grain = render(&BackdropEffects::new(), 0.08);
+    assert_ne!(grain, source);
+    for effect in [
+        BackdropEffects::new().blur(Vec2::splat(22.)),
+        BackdropEffects::new().progressive_blur(Vec2::splat(22.), full),
+    ] {
+        assert_eq!(render(&effect, 0.005), source);
+        assert_eq!(render(&effect, 0.08), grain);
+    }
+    for effect in [
+        BackdropEffects::new().blur(Vec2::splat(4.)),
+        BackdropEffects::new().progressive_blur(Vec2::splat(4.), full),
+    ] {
+        let subtle = render(&effect, 0.005);
+        assert_ne!(subtle, source);
+        assert!(
+            subtle
+                .pixels
+                .iter()
+                .all(|p| p.r() == p.g() && p.g() == p.b())
+        );
+    }
+
+    // The budget is measured on the whole consumer even when only a small
+    // tile is recorded. An ordinary stack falls back to level-space noise,
+    // while a downscaled progressive stack skips the oversized grain layer.
+    let panel = Rect::from_min_size(Pos2::ZERO, vec2(4097., 16.));
+    let mut image = source.clone();
+    BackdropEffects::new()
+        .progressive_blur(Vec2::splat(22.), full)
+        .noise_dither(0.08)
+        .apply_region(&mut image, 1., panel);
+    assert_eq!(image, source);
+    BackdropEffects::new()
+        .blur(Vec2::splat(22.))
+        .noise_dither(0.08)
+        .apply_region(&mut image, 1., panel);
+    assert_ne!(image, grain);
+    assert_ne!(image, source);
+}
+
+#[test]
+fn downsampled_tiles_keep_the_full_recording_phase_and_neighbouring_texels() {
+    let source = LayerBackdrop::new(Id::new("tile-phase")).background(Color32::BLACK);
+    frame(&Context::default(), 4., |ui, rect| {
+        source.record(ui, rect, |ui| {
+            for x in (0..48).step_by(3) {
+                let stripe = Rect::from_min_size(rect.min + vec2(x as f32, 0.), vec2(1., 48.));
+                ui.painter().rect_filled(stripe, 0, Color32::WHITE);
+            }
+        });
+        let panel = rect.shrink2(vec2(0., 22.));
+        let pipeline = BackdropPipeline {
+            clip_rect: Rect::from_min_size(panel.min + vec2(22.25, 1.), vec2(4., 2.)),
+            ..Default::default()
+        };
+        for effects in [
+            BackdropEffects::new().blur(vec2(2., 0.)),
+            BackdropEffects::new().progressive_blur(vec2(4., 0.), ProgressiveBlur::LEFT),
+            BackdropEffects::new().blur(vec2(1., 0.)).noise_dither(0.08),
+        ] {
+            source
+                .sample(ui, panel, &effects, |sample| {
+                    let full = sample.render_region(&BackdropPipeline::default(), |_| None)?;
+                    let tile = sample.render_region(&pipeline, |_| None)?;
+                    assert_eq!(tile.image.size, [16, 8]);
+                    for y in 0..8 {
+                        for x in 0..16 {
+                            assert_eq!(tile.image[(x, y)], full.image[(89 + x, 4 + y)]);
+                        }
+                    }
+                    Some(())
+                })
+                .unwrap();
+        }
+    });
 }
 
 #[test]
@@ -998,6 +1250,17 @@ fn font_atlas_is_rendered_and_only_overlapping_callbacks_need_a_host() {
         assert!(letters.pixels.iter().any(|c| c.r() > 200 && c.g() == 0));
         assert!(letters.pixels.iter().any(|c| c.a() > 0 && c.a() < 255));
         assert!(source.sample(ui, right, &effects, |s| s.image()).is_none());
+        let adjacent = Rect::from_min_max(rect.min, right.left_bottom());
+        let tint = BackdropEffects::new()
+            .progressive_blur(Vec2::ZERO, ProgressiveBlur::LEFT)
+            .tint(Color32::BLUE);
+        assert!(source.sample(ui, adjacent, &tint, |s| s.image()).is_some());
+        let spatial = BackdropEffects::new().blur(vec2(2., 0.));
+        assert!(
+            source
+                .sample(ui, adjacent, &spatial, |s| s.image())
+                .is_none()
+        );
         let host = source
             .sample(ui, right, &effects, |s| Some(s.primitives()))
             .unwrap();

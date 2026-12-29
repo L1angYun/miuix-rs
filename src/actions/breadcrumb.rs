@@ -468,9 +468,10 @@ impl Widget for BreadcrumbBar<'_> {
                         pos2(x, view.top()),
                         vec2(item.width, Self::ITEM_HEIGHT),
                     );
-                    let hit = list
+                    let mut hit = list
                         .interact(face, id.with(i), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
+                    crate::controls::cancel_press(list, &mut hit);
                     hit.widget_info(|| {
                         WidgetInfo::labeled(WidgetType::Button, hit.enabled(), self.items.label(i))
                     });

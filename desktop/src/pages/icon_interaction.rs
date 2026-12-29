@@ -309,7 +309,7 @@ fn glass_search_clears_stale_scroll_material_in_the_same_frame() {
         let layers = |out: FullOutput| {
             let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
             [
-                crate::gpu::OVERLAY_GLASS,
+                crate::gpu::SEARCH_GLASS,
                 egui::TextureId::User(u64::MAX - 3),
             ]
             .map(|id| {

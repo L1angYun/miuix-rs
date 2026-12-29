@@ -196,23 +196,26 @@ fn cancelled_touch_cannot_replay_a_click_and_releases_its_press_data() {
     };
     let initial = draw(vec![]);
     let key = initial.id.with("slider-down-value");
-    let held = || ctx.data(|d| d.get_temp::<Option<f32>>(key)).is_some();
+    // SliderGesture stores the press value and its geometry together. The
+    // color slider's value is the optional tap target captured at down.
+    let held = || ctx.data(|d| d.get_temp::<(Option<f32>, Rect)>(key));
     let mut down = click(initial.rect, 0.5);
     let up = down.pop().unwrap();
-    draw(down);
-    assert!(held());
-    draw(vec![Event::Touch {
+    assert!(!draw(down).changed());
+    assert!(held().is_some_and(|(target, _)| target == Some(0.5)));
+    let cancelled = draw(vec![Event::Touch {
         device_id: egui::TouchDeviceId(1),
         id: egui::TouchId(1),
         phase: egui::TouchPhase::Cancel,
         pos: initial.rect.center(),
         force: None,
     }]);
-    assert!(!held());
+    assert!(!cancelled.clicked() && !cancelled.changed());
+    assert!(held().is_none());
     let stale = draw(vec![up]);
-    assert!(!stale.clicked() && !stale.changed());
+    assert!(!stale.clicked() && !stale.changed() && held().is_none());
     let fresh = draw(click(initial.rect, 0.5));
-    assert!(fresh.clicked() && fresh.changed() && !held());
+    assert!(fresh.clicked() && fresh.changed() && held().is_none());
     assert_eq!(color.s, 50.);
 }
 

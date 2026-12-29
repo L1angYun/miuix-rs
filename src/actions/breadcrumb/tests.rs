@@ -143,6 +143,24 @@ fn row_fills_available_width_including_empty_and_preserves_all_segments() {
 }
 
 #[test]
+fn cancelled_segment_drops_the_synthesized_release_and_accepts_a_fresh_tap() {
+    let mut bar = Sample::default();
+    let pos = bar.frame(vec![]).items.last().unwrap().rect.center();
+    bar.frame(vec![Event::PointerMoved(pos), button(pos, true)]);
+    bar.frame(vec![Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos,
+        force: None,
+    }]);
+    let up = bar.frame(vec![button(pos, false)]);
+    assert!(!up.outer.clicked());
+    assert_eq!(up.request, None);
+    assert_eq!(bar.click(pos).request, Some(PATH.len() - 1));
+}
+
+#[test]
 fn initial_and_animated_center_include_the_trailing_separator() {
     let mut bar = Sample {
         highlight: Some(2),

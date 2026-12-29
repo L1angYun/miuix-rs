@@ -309,25 +309,24 @@ fn aligned_half_recordings_round_once_and_duplicate_the_odd_edge() {
 }
 
 #[test]
-fn dither_and_grain_run_at_only_one_resolution() {
+fn reduced_ramps_keep_only_full_resolution_grain_within_budget() {
     let mut params = Params::default();
     params[2] = 15.75;
     params[4..8].copy_from_slice(&[0., 0., 1., 1.]);
     params[8..12].copy_from_slice(&[1., 0., 1. / 512., 1.]);
     params[13..15].fill(1.);
-    for (noise, coarse, full) in [
-        (0., 0., 0.),
-        (0.003, 0.006, 0.),
-        (0.005, 0.009, 0.),
-        (0.006, 0., 0.006),
+    for (width, noise, full) in [
+        (512, 0., 0.),
+        (512, 0.003, 0.),
+        (512, 0.005, 0.),
+        (512, 0.006, 0.006),
+        (4096, 0.04, 0.04),
+        (4097, 0.04, 0.),
     ] {
         params[15] = noise;
-        let plan = Plan::new(params, [512, 256], 1.75);
-        for (index, stage) in plan.stages.iter().enumerate() {
-            assert_eq!(
-                stage.params[15],
-                if index == plan.layers[0] { coarse } else { 0. }
-            );
+        let plan = Plan::new(params, [width, 256], 1.75);
+        for stage in &plan.stages {
+            assert_eq!(stage.params[15], 0.);
         }
         assert_eq!(plan.resolve[15], full);
     }

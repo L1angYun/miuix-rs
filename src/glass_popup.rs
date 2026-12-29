@@ -23,7 +23,7 @@ use crate::{
 use egui::{
     Align, Context, Event, Frame, Id, InnerResponse, LayerId, Margin, Order, PointerButton, Popup,
     PopupCloseBehavior, Rect, Response, ScrollArea, Sense, TouchPhase, Ui,
-    emath::{RectAlign, TSTransform},
+    emath::{GuiRounding, RectAlign, TSTransform},
     pos2,
     scroll_area::ScrollBarVisibility,
     vec2,
@@ -34,15 +34,116 @@ mod back;
 pub use back::*;
 mod dropdown;
 mod indication;
+mod item;
+pub use item::GlassPopupItem;
 #[cfg(test)]
 mod lifecycle_tests;
 mod transform;
 pub use dropdown::GlassDropdownPopup;
-pub(crate) use dropdown::{row as dropdown_row, row_width};
+#[cfg(test)]
+pub(crate) use dropdown::row as dropdown_row;
+pub(crate) use dropdown::{MenuFocus, MenuRows, divider, measure_rows};
 pub(crate) use transform::origin;
 pub use transform::{GlassPopupAnchor, GlassPopupFilter, GlassTransformPopup};
 
+/// Install the host's isolated layer compositor for animated glass menus.
+/// The callback receives an unattenuated group and a blur radius in physical
+/// pixels. With no callback, menus still animate their bounds and opacity.
+pub fn set_glass_popup_filter(ctx: &Context, filter: GlassPopupFilter) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("miuix.glass.popup.filter"), filter));
+}
+
+fn paint_layer(
+    painter: &egui::Painter,
+    filter: Option<GlassPopupFilter>,
+    rect: Rect,
+    alpha: f32,
+    radius_px: f32,
+    draw: impl FnOnce(&egui::Painter),
+) {
+    if alpha <= 0. {
+        return;
+    }
+    let mut layer = painter.clone();
+    if (radius_px > 0.5 || alpha < 1.)
+        && let Some(filter) = filter.or_else(|| {
+            painter
+                .ctx()
+                .data(|data| data.get_temp(Id::new("miuix.glass.popup.filter")))
+        })
+    {
+        layer.set_opacity(1.);
+        let slot = layer.add(egui::Shape::Noop);
+        draw(&layer);
+        filter(&layer, slot, rect, alpha, radius_px);
+    } else {
+        layer.set_opacity(alpha);
+        draw(&layer);
+    }
+}
+
 type ItemClick<'a> = Box<dyn FnOnce((usize, usize)) + 'a>;
+
+/// Glass popup size limits in logical points. Both the primary and cascading
+/// panels respect the available space inside the host's safe margins.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassPopupSizing {
+    pub min_width: f32,
+    pub max_width: f32,
+    pub max_height: f32,
+    pub safe_margin: f32,
+}
+
+impl Default for GlassPopupSizing {
+    fn default() -> Self {
+        Self {
+            min_width: 200.,
+            max_width: 288.,
+            max_height: 416.,
+            safe_margin: 12.,
+        }
+    }
+}
+
+impl GlassPopupSizing {
+    pub(crate) fn sanitized(self) -> Self {
+        let valid = |value: f32, fallback| {
+            if value.is_finite() {
+                value.max(0.)
+            } else {
+                fallback
+            }
+        };
+        let defaults = Self::default();
+        let max_width = valid(self.max_width, defaults.max_width);
+        Self {
+            min_width: valid(self.min_width, defaults.min_width).min(max_width),
+            max_width,
+            max_height: valid(self.max_height, defaults.max_height),
+            safe_margin: valid(self.safe_margin, defaults.safe_margin),
+        }
+    }
+
+    // GlassPopupSurface rounds the size limits but truncates the available
+    // pixels after subtracting both margins. Never round into the safe area.
+    pub(crate) fn constrained(self, host: Rect, ppp: f32) -> Self {
+        let limit = |value: f32, extent: f32| {
+            let available = ((extent - 2. * self.safe_margin) * ppp).floor().max(0.) / ppp;
+            value.round_to_pixels(ppp).min(available)
+        };
+        let max_width = limit(self.max_width, host.width());
+        Self {
+            min_width: self.min_width.round_to_pixels(ppp).min(max_width),
+            max_width,
+            max_height: limit(self.max_height, host.height()),
+            safe_margin: self.safe_margin,
+        }
+    }
+
+    pub(crate) fn maximum(self) -> egui::Vec2 {
+        vec2(self.max_width, self.max_height)
+    }
+}
 
 /// Only the current frame owns callbacks. The stored animation never captures
 /// application state or an earlier frame's completion handler.
@@ -54,11 +155,18 @@ pub(crate) struct MenuOptions<'a> {
     pub finished: Option<Box<dyn FnOnce() + 'a>>,
     pub back: f32,
     pub text_styles: Option<TextStyles>,
+    pub sizing: Option<GlassPopupSizing>,
 }
 
 // Keep the same controlled and automatic menu contract on all three builders.
 macro_rules! menu_options {
     () => {
+        /// Set the intrinsic width limits, scrolling height and safe margin.
+        pub fn sizing(mut self, sizing: $crate::glass_popup::GlassPopupSizing) -> Self {
+            self.options.sizing = Some(sizing.sanitized());
+            self
+        }
+
         /// Let the caller own visibility. Ignoring a dismissal request keeps
         /// the menu interactive. Without this option the trigger toggles it.
         pub fn open(mut self, open: bool) -> Self {
@@ -117,6 +225,7 @@ struct Picture {
 #[derive(Clone, Default)]
 struct Reveal {
     picture: Option<Picture>,
+    custom_probe: egui::Vec2,
     frame: Option<Rect>,
     outside: OutsidePress,
     last: Option<f64>,
@@ -127,6 +236,8 @@ struct Reveal {
     dropdown: bool,
     alpha: f32,
     from: f32,
+    sharpness: f32,
+    from_sharpness: f32,
     changed: f64,
     transform: Option<transform::TransformMotion>,
     open: bool,
@@ -163,6 +274,7 @@ impl Reveal {
         }
         if self.open != open {
             self.from = self.alpha;
+            self.from_sharpness = self.sharpness;
             self.changed = now;
             self.open = open;
         }
@@ -172,6 +284,7 @@ impl Reveal {
             self.position = goal;
             self.travel = 0.;
             self.alpha = goal;
+            self.sharpness = goal;
             self.speed = 0.;
             return;
         }
@@ -184,8 +297,16 @@ impl Reveal {
             spring(&mut self.progress, &mut self.speed, dt, goal, 0.82, 0.33);
             if open { 0.2 } else { 0.15 }
         };
-        let t = ((now - self.changed) as f32 / duration).clamp(0., 1.);
+        let elapsed = (now - self.changed) as f32;
+        let t = (elapsed / duration).clamp(0., 1.);
         self.alpha = egui::lerp(self.from..=goal, t);
+        // GlassMotion.arcBlur snaps on entry. A direction reveal runs a
+        // separate 200 ms linear blur clock even during the 150 ms fade-out.
+        self.sharpness = if self.dropdown && open {
+            1.
+        } else {
+            egui::lerp(self.from_sharpness..=goal, (elapsed / 0.2).clamp(0., 1.))
+        };
     }
 
     fn collapsed(&self) -> bool {
@@ -280,18 +401,32 @@ pub(crate) fn popup_rows<R>(
     height: f32,
     padding: Margin,
     rtl: bool,
+    custom: Option<bool>,
     content: impl FnOnce(&mut Ui) -> R,
-) -> (R, Id) {
+) -> (R, Id, egui::Vec2) {
     ui.set_max_height(height);
     ui.spacing_mut().item_spacing.y = 0.;
     let mut scroll = ScrollArea::vertical()
         .id_salt(viewport_key(ui.ctx(), Id::new("miuix.glass.scroll")))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        // With animation enabled egui applies even a zero-duration target
+        // after it has positioned the next frame's content. Reduced motion
+        // must commit the scroll offset before the next row hit map is built.
+        .animated(ui.style().animation_time > 0.)
         .min_scrolled_height(0.)
         .max_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            Frame::NONE.inner_margin(padding).show(ui, content).inner
+            Frame::NONE
+                .inner_margin(padding)
+                .show(ui, |ui| {
+                    if let Some(measure_width) = custom {
+                        item::RowProbe::scope(ui, rtl, measure_width, content)
+                    } else {
+                        (content(ui), egui::Vec2::ZERO)
+                    }
+                })
+                .inner
         });
     VerticalScrollBar::new()
         .interactive(false)
@@ -299,7 +434,7 @@ pub(crate) fn popup_rows<R>(
         .track_padding(Margin::symmetric(0, 16))
         .right_to_left(rtl)
         .attach(ui, &mut scroll);
-    (scroll.inner, scroll.id)
+    (scroll.inner.0, scroll.id, scroll.inner.1)
 }
 
 // GlassPopupDefaults keys both the pressed ink and the stack mask to the
@@ -402,7 +537,10 @@ impl Picture {
         if self.rows.host == host || !host.is_positive() {
             return self.area;
         }
-        let fit = fit_recording(self.area.size(), available_size(host));
+        let limits = popup
+            .sizing
+            .constrained(host, popup.anchor.ctx.pixels_per_point());
+        let fit = fit_recording(self.area.size(), limits.maximum());
         popup.placement(host)(self.area.size() * fit)
     }
 
@@ -422,27 +560,33 @@ impl Picture {
         if ctx.will_discard() || (popup.dropdown && (alpha <= 0. || (motion.open && t <= 0.1))) {
             return rect;
         }
-        let mut paint = ctx.layer_painter(layer).with_clip_rect(popup.host());
-        // Only the dropdown fades the entire panel. The directional menu
-        // reveals a solid surface and fades its contents independently.
-        if popup.dropdown {
-            paint.set_opacity(alpha);
-        }
+        let paint = ctx.layer_painter(layer).with_clip_rect(popup.host());
         let glass = popup
             .surface
             .corner_radius(egui::lerp(4.0..=popup.radius, t));
-        paint.add(glass.popup_face(&paint, self.palette, rect));
-        paint.set_opacity(alpha);
         let transform = row_transform(self.area, rect);
-        // Sample the texture again at the current panel bounds. Scale
-        // only the row display list, including the scroll thumb.
-        replay_rows(&paint, &self.rows.shapes, rect, transform);
+        let face = |p: &egui::Painter| {
+            p.add(glass.popup_face(p, self.palette, rect));
+        };
+        let rows = |p: &egui::Painter| replay_rows(p, &self.rows.shapes, rect, transform);
+        if popup.dropdown {
+            // GlassDropdownPopup fades and blurs the entire panel in dp.
+            let blur = (1. - motion.back.popup_fraction(motion.sharpness))
+                * 30.
+                * paint.pixels_per_point();
+            paint_layer(&paint, None, rect, alpha, blur, |p| {
+                face(p);
+                rows(p);
+            });
+        } else {
+            // The directional menu keeps its face sharp. Its row blur is
+            // specified in physical pixels, independent of display density.
+            face(&paint);
+            let blur = (1. - motion.sharpness) * 40.;
+            paint_layer(&paint.with_clip_rect(rect), None, rect, alpha, blur, rows);
+        }
         rect
     }
-}
-
-fn available_size(host: Rect) -> egui::Vec2 {
-    (host.size() - vec2(24., 24.)).max(egui::Vec2::splat(1.))
 }
 
 /// Miuix menu with automatic anchor toggling and an inert exit animation.
@@ -452,6 +596,7 @@ pub struct GlassPopup<'a> {
     align: RectAlign,
     surface: GlassSurface,
     width: Option<f32>,
+    sizing: GlassPopupSizing,
     rtl: bool,
     bounds: Option<Rect>,
     radius: f32,
@@ -468,6 +613,7 @@ impl<'a> GlassPopup<'a> {
             align: RectAlign::BOTTOM_END,
             surface: GlassSurface::new(),
             width: None,
+            sizing: GlassPopupSizing::default(),
             rtl: false,
             bounds: None,
             radius: 24.,
@@ -518,7 +664,8 @@ impl<'a> GlassPopup<'a> {
         let gap = self.transform.as_ref().map_or(0., |t| t.gap);
         let origin = self.origin().translate(vec2(0., gap));
         let edge = self.edge();
-        move |size| transform::place(origin, host, size, edge, false)
+        let margin = self.sizing.safe_margin;
+        move |size| transform::place(origin, host, size, edge, false, margin)
     }
     fn frame(&self, area: Rect, motion: &Reveal) -> Rect {
         if !area.is_positive() {
@@ -533,7 +680,8 @@ impl<'a> GlassPopup<'a> {
         if t == 1. && (!self.dropdown || position == 1.) {
             return area;
         }
-        let align_top = transform::align_top(anchor, self.host(), area.height());
+        let align_top =
+            transform::align_top(anchor, self.host(), area.height(), self.sizing.safe_margin);
         if self.dropdown {
             dropdown::arc_frame(
                 anchor,
@@ -553,8 +701,14 @@ impl<'a> GlassPopup<'a> {
     }
     pub fn width(mut self, width: f32) -> Self {
         if width.is_finite() {
-            self.width = Some(width.clamp(200., 288.))
+            self.width = Some(width)
         }
+        self
+    }
+    /// Limit width, height and window margins. A fixed width is still clamped
+    /// to these limits, regardless of builder order.
+    pub fn sizing(mut self, sizing: GlassPopupSizing) -> Self {
+        self.sizing = sizing.sanitized();
         self
     }
     pub fn corner_radius(mut self, radius: f32) -> Self {
@@ -572,15 +726,16 @@ impl<'a> GlassPopup<'a> {
     /// Call `ui.close()` in a row to dismiss. During exit we retain the
     /// clipped drawing and skip the content closure, including scrollbars.
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
-        self.show_with(MenuOptions::default(), |_| 0., content)
+        self.show_with(MenuOptions::default(), |_, _| egui::Vec2::ZERO, content)
     }
 
     pub(crate) fn show_with<R>(
-        self,
+        mut self,
         mut options: MenuOptions<'_>,
-        measure: impl FnOnce(&Ui) -> f32,
+        measure: impl FnOnce(&Ui, bool) -> egui::Vec2,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
+        self.sizing = options.sizing.unwrap_or(self.sizing);
         let ctx = &self.anchor.ctx;
         let id = Popup::default_response_id(self.anchor);
         let layer = LayerId::new(Order::Foreground, id);
@@ -590,7 +745,13 @@ impl<'a> GlassPopup<'a> {
             .unwrap_or_default();
         let stacked = self.transform.as_ref().is_some_and(|t| t.stacked);
         let was_open = Popup::is_id_open(ctx, id);
+        if !was_open && !state.has_opened && !options.open.unwrap_or_else(|| self.anchor.clicked())
+        {
+            return None;
+        }
         let host = self.host();
+        let limits = self.sizing.constrained(host, ctx.pixels_per_point());
+        let fits = host.is_positive() && limits.maximum().min_elem() > 0.;
         let interactive = options.open.unwrap_or(was_open) && !stacked;
         let back = interactive
             && ctx.input_mut(|i| {
@@ -622,7 +783,7 @@ impl<'a> GlassPopup<'a> {
             Popup::open_id(ctx, id);
         }
         let open = Popup::is_id_open(ctx, id);
-        if !open || stacked || !host.is_positive() {
+        if !open || stacked || !fits {
             clear_transform(ctx, layer);
         }
         if !open && !state.has_opened {
@@ -651,17 +812,26 @@ impl<'a> GlassPopup<'a> {
         }
         state.update(now, open, animate);
         let mut response = None;
-        if open && host.is_positive() && (!stacked || state.picture.is_none()) {
-            let available = available_size(host);
-            let height = available.y.min(416.);
+        if open && fits && (!stacked || state.picture.is_none()) {
+            let height = limits.max_height;
             let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
             let mut captured = None;
             let mut panel = Popup::from_response(self.anchor);
-            let expected = panel.get_expected_size().unwrap_or_default();
+            let mut expected = panel.get_expected_size().unwrap_or_default();
+            if state.custom_probe != egui::Vec2::ZERO {
+                let intrinsic = state.custom_probe + self.padding.sum();
+                expected.x = self
+                    .width
+                    .unwrap_or(intrinsic.x)
+                    .clamp(limits.min_width, limits.max_width);
+                if state.custom_probe.y > 0. {
+                    expected.y = intrinsic.y.min(height);
+                }
+            }
             let width = self
                 .width
-                .unwrap_or(expected.x.clamp(200., 288.))
-                .min(available.x);
+                .unwrap_or(expected.x)
+                .clamp(limits.min_width, limits.max_width);
             let placement = self.placement(host);
             let bounds = placement(vec2(width, expected.y.min(height)));
             let visible = self.frame(bounds, &state);
@@ -703,38 +873,77 @@ impl<'a> GlassPopup<'a> {
                         egui::Color32::WHITE
                     };
                     let layout = |ui: &mut Ui| {
-                        let width = self.width.unwrap_or_else(|| measure(ui).clamp(200., 288.));
-                        ui.set_width(width.min(available.x));
-                        popup_rows(ui, height, self.padding, self.rtl, content)
+                        let flexible = self.width.is_none() && limits.min_width < limits.max_width;
+                        let probe = measure(ui, flexible);
+                        let custom = (probe == egui::Vec2::ZERO).then_some(flexible);
+                        let probe = if custom.is_some() {
+                            state.custom_probe
+                        } else {
+                            probe
+                        };
+                        let intrinsic = probe + self.padding.sum();
+                        let width = self
+                            .width
+                            .unwrap_or(intrinsic.x)
+                            .clamp(limits.min_width, limits.max_width);
+                        ui.set_width(width);
+                        let viewport = if probe.y > 0. {
+                            intrinsic.y.min(height)
+                        } else {
+                            height
+                        };
+                        popup_rows(ui, viewport, self.padding, self.rtl, custom, content)
                     };
-                    let (inner, scroll) = if let Some(styles) = options.text_styles {
+                    let (inner, scroll, probe) = if let Some(styles) = options.text_styles {
                         styles.scope(ui, layout).inner
                     } else {
                         layout(ui)
                     };
-                    captured = Some((palette, mask, scroll));
+                    if (state.custom_probe - probe).abs().max_elem() > 0.5 / ui.pixels_per_point() {
+                        state.custom_probe = probe;
+                        ctx.request_discard("Measure custom glass popup rows");
+                        if !ctx.will_discard() {
+                            ctx.request_repaint();
+                        }
+                    }
+                    captured = Some((palette, mask, scroll, ui.is_sizing_pass()));
                     inner
                 });
-            if let (Some(r), Some((palette, mask, scroll))) = (&response, captured) {
+            if let (Some(r), Some((palette, mask, scroll, sizing_pass))) = (&response, captured) {
                 // egui registers the expected Area before measuring the rows.
                 // Rebuild even when only its bottom or trailing edge moved,
                 // so the old hit map cannot cover a newly exposed control.
                 let settled = placement(r.response.rect.size());
+                let mut replay = r.response.rect;
                 let tolerance = 0.5 / ctx.pixels_per_point();
                 if bounds.min.distance(settled.min) > tolerance
                     || (expected - settled.size()).abs().max_elem() > tolerance
                 {
                     ctx.request_discard("Align measured glass popup to its anchor");
+                    if !ctx.will_discard() {
+                        // A single-pass host may already have consumed the
+                        // sizing pass. Keep visible rows and targets together.
+                        replay = settled;
+                        ctx.set_transform_layer(
+                            layer,
+                            row_transform(r.response.rect, self.frame(settled, &state)),
+                        );
+                        ctx.request_repaint();
+                    }
                 }
-                let previous = state.picture.take().map(|p| p.rows);
-                state.picture = Some(Picture {
-                    area: r.response.rect,
-                    replay: r.response.rect,
-                    palette,
-                    mask,
-                    scroll,
-                    rows: RecordedRows::capture(ctx, layer, start, host, previous),
-                });
+                // egui's first Area pass is invisible and disabled. Never
+                // replace the trigger with an empty panel on a single-pass host.
+                if !sizing_pass {
+                    let previous = state.picture.take().map(|p| p.rows);
+                    state.picture = Some(Picture {
+                        area: r.response.rect,
+                        replay,
+                        palette,
+                        mask,
+                        scroll,
+                        rows: RecordedRows::capture(ctx, layer, start, host, previous),
+                    });
+                }
             }
         }
         let requested = dismiss || response.as_ref().is_some_and(|r| r.response.should_close());
@@ -792,7 +1001,9 @@ impl<'a> GlassPopup<'a> {
             picture.rows.refresh(ctx);
             picture.replay = picture.replay_area(&self);
         }
-        if let Some(picture) = &state.picture {
+        if !fits {
+            state.frame = None;
+        } else if let Some(picture) = &state.picture {
             state.frame = Some(picture.paint(ctx, replay_layer(ctx, layer), &self, &state));
         }
         if let Some(motion) = &state.transform {
@@ -802,6 +1013,7 @@ impl<'a> GlassPopup<'a> {
         } else if !live
             || state.back.is_recovering()
             || state.alpha < 1.
+            || state.sharpness < 1.
             || state.progress != 1.
             || state.speed != 0.
             || (self.dropdown && (state.position != 1. || state.travel != 0.))
@@ -866,8 +1078,8 @@ mod tests {
     fn a_short_panel_keeps_the_chosen_edge_even_inside_a_taller_trigger() {
         let host = Rect::from_min_size(Pos2::ZERO, vec2(400., 600.));
         let anchor = Rect::from_min_size(pos2(40., 140.), vec2(180., 92.));
-        let full = transform::place(anchor, host, vec2(200., 64.), Align::Min, false);
-        let top = transform::align_top(anchor, host, full.height());
+        let full = transform::place(anchor, host, vec2(200., 64.), Align::Min, false, 12.);
+        let top = transform::align_top(anchor, host, full.height(), 12.);
         assert!(anchor.center().y > full.center().y);
         assert_eq!(
             direction_frame(anchor, full, Align::Min, top, 0.).top(),
@@ -890,8 +1102,10 @@ mod tests {
         assert_eq!((anim.progress, anim.speed), before);
         anim.update(0.175, false, true);
         assert!((anim.alpha - 0.25).abs() < 1e-5);
+        assert!((anim.sharpness - 0.3125).abs() < 1e-5);
         anim.update(0.25, false, true);
         assert_eq!(anim.alpha, 0.);
+        assert!((anim.sharpness - 0.125).abs() < 1e-5);
         anim.update(0.25, true, false);
         assert_eq!((anim.alpha, anim.progress, anim.speed), (1., 1., 0.));
     }

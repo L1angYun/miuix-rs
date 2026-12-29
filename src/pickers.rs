@@ -4,11 +4,11 @@
 
 //! A vertical, integer-valued wheel picker with Miuix styling.
 
-use std::ops::RangeInclusive;
+use std::{borrow::Cow, ops::RangeInclusive};
 
 use egui::{
-    Align, Align2, Color32, CursorIcon, EventFilter, FontId, Key, Modifiers, Response, Sense, Ui,
-    Widget, WidgetInfo, vec2,
+    Align2, Color32, CursorIcon, EventFilter, FontId, Key, Modifiers, Response, Sense, Ui, Widget,
+    WidgetInfo, vec2,
 };
 
 use crate::{
@@ -16,6 +16,8 @@ use crate::{
     haptic::{HapticFeedbackType, perform_haptic_feedback, perform_haptic_feedback_at},
     typography::{FontWeight, TextStyle, TextStyles},
 };
+
+mod labels;
 
 const ROW: f32 = 42.0;
 
@@ -87,9 +89,15 @@ pub struct NumberPicker<'a> {
     count: usize,
     height: f32,
     wrap: bool,
-    label: Option<Box<dyn Fn(i32) -> String + 'a>>,
+    label: Label<'a>,
     colors: Option<NumberPickerColors>,
     style: Option<TextStyle>,
+}
+
+enum Label<'a> {
+    Number,
+    Format(Box<dyn Fn(i32) -> String + 'a>),
+    Names(&'a [&'a str]),
 }
 
 impl<'a> NumberPicker<'a> {
@@ -102,7 +110,7 @@ impl<'a> NumberPicker<'a> {
             count: 5,
             height: ROW,
             wrap: false,
-            label: None,
+            label: Label::Number,
             colors: None,
             style: None,
         }
@@ -152,14 +160,40 @@ impl<'a> NumberPicker<'a> {
 
     /// Format each visible value, e.g. for zero-padded dates or day names.
     pub fn label(mut self, format: impl Fn(i32) -> String + 'a) -> Self {
-        self.label = Some(Box::new(format));
+        self.label = Label::Format(Box::new(format));
         self
     }
 
-    fn text(&self, value: i32) -> String {
-        self.label
-            .as_ref()
-            .map_or_else(|| value.to_string(), |format| format(value))
+    /// Borrow names in range order, starting at the lower bound. Missing
+    /// entries fall back to the number. Useful for localized weekdays or
+    /// months without allocating a string for each visible row every frame.
+    ///
+    /// ```
+    /// # fn demo(ui: &mut egui::Ui, weekday: &mut i32) {
+    /// let days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    /// ui.add(miuix::NumberPicker::new(weekday, 1..=7).labels(&days).wrap_around(true));
+    /// # }
+    /// ```
+    pub fn labels(mut self, labels: &'a [&'a str]) -> Self {
+        self.label = Label::Names(labels);
+        self
+    }
+
+    fn caption(&self, value: i32) -> Option<Cow<'a, str>> {
+        match &self.label {
+            Label::Number => None,
+            Label::Format(format) => Some(Cow::Owned(format(value))),
+            Label::Names(names) => {
+                let index =
+                    usize::try_from(i64::from(value) - i64::from(*self.range.start())).ok()?;
+                names.get(index).copied().map(Cow::Borrowed)
+            }
+        }
+    }
+
+    fn text(&self, value: i32) -> Cow<'a, str> {
+        self.caption(value)
+            .unwrap_or_else(|| Cow::Owned(value.to_string()))
     }
 }
 
@@ -758,10 +792,20 @@ impl Widget for NumberPicker<'_> {
                 }
             });
             let clip = painter.clip_rect();
-            let first =
-                (((clip.top() - center.y) / pitch - offset - 1.).floor() as i32).max(-half - 1);
-            let last =
-                (((clip.bottom() - center.y) / pitch - offset + 1.).ceil() as i32).min(half + 1);
+            let (first, last) = if clip.top() <= rect.top() && clip.bottom() >= rect.bottom() {
+                (-half - 1, half + 1)
+            } else {
+                // A short pitch or a large themed font lets a label extend
+                // across several row centers. Include its unscaled line box
+                // without visiting the rest of a long, clipped wheel.
+                let extent = style.line_height_for(ui).max(style.font_size) * 0.5;
+                let index = |y: f32| (y - center.y) / pitch - offset;
+                (
+                    (index(clip.top() - extent).floor() as i32).max(-half - 1),
+                    (index(clip.bottom() + extent).ceil() as i32).min(half + 1),
+                )
+            };
+            let rows = labels::Rows::new(ui, style, colors.sample(enabled, 0.), width);
             for index in first..=last {
                 let Some(number) = wheel.row(value, index) else {
                     continue;
@@ -774,24 +818,12 @@ impl Widget for NumberPicker<'_> {
 
                 let normalized = distance / span;
                 let color = colors.sample(enabled, normalized);
-                let text = self.text(number);
-                // The color and scale are graphics-layer properties. A
-                // changing fade should not invalidate egui's text layout.
-                let mut job = style.layout_job(ui, &text, colors.selected, width);
-                job.halign = Align::Center;
-                job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-                let galley = painter.layout_job(job);
+                if color.a() == 0 {
+                    continue;
+                }
+                let caption = self.caption(number);
                 let pos = center + vec2(0.0, row * pitch);
-                let mut shape = egui::Shape::galley_with_override_text_color(
-                    egui::Pos2::ZERO - galley.rect.center().to_vec2(),
-                    galley,
-                    color,
-                );
-                shape.transform(egui::emath::TSTransform::new(
-                    pos.to_vec2(),
-                    1. - normalized * 0.2,
-                ));
-                painter.add(shape);
+                rows.paint(&painter, number, caption.as_deref(), pos, normalized, color);
             }
         }
 
@@ -921,6 +953,63 @@ mod tests {
     }
 
     #[test]
+    fn centered_platform_labels_use_the_measured_column_and_selected_ink() {
+        let ctx = Context::default();
+        // A registered fallback face keeps the galley visible in the output,
+        // so its desktop alignment anchor can be checked without a GPU.
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        crate::typography::set_platform_metrics(&ctx, true);
+        let density = 1.75;
+        let style = TextStyle::new(32.).semibold();
+        for (value, extra, enabled) in [(16, 101., true), (30, 100., false), (16, 101., false)] {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut expected = Pos2::ZERO;
+            let mut ink = Color32::TRANSPARENT;
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let colors = NumberPickerColors::of(ui);
+                    ink = colors.sample(enabled, 0.);
+                    let width = style.single_line_width(ui, &value.to_string()).unwrap();
+                    let mut current = value;
+                    let rect = ui
+                        .add_enabled(
+                            enabled,
+                            NumberPicker::new(&mut current, 0..=59)
+                                .width(width + extra / density)
+                                .text_style(style)
+                                .colors(colors),
+                        )
+                        .rect;
+                    expected = egui::pos2(
+                        rect.left() + (extra * 0.5).round() / density + width * 0.5,
+                        rect.center().y,
+                    );
+                });
+            });
+            let label = value.to_string();
+            let selected = out
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            assert!((selected.pos.x - expected.x).abs() * density < 0.01);
+            assert!((selected.pos.y + selected.galley.rect.center().y - expected.y).abs() < 0.01);
+            assert_eq!(selected.galley.job.sections[0].format.color, ink);
+        }
+    }
+
+    #[test]
     fn fractional_density_rounds_the_wheel_once_and_preserves_row_pitch() {
         let ctx = Context::default();
         let mut fonts = egui::FontDefinitions::default();
@@ -982,6 +1071,126 @@ mod tests {
         assert_eq!((picker.count, picker.height), (5, 36.));
         assert_eq!(picker.text(7), "07");
         assert_eq!(picker.visible_item_count(0).item_height(f32::NAN).count, 3);
+    }
+
+    #[test]
+    fn borrowed_names_follow_the_range_and_wrap_without_formatting() {
+        let names = ["Mon", "Tue", "Wed"];
+        let mut extreme = i32::MIN;
+        let picker = NumberPicker::new(&mut extreme, i32::MIN..=i32::MAX).labels(&names);
+        assert!(matches!(picker.text(i32::MIN + 1), Cow::Borrowed("Tue")));
+        assert_eq!(picker.text(i32::MAX), i32::MAX.to_string());
+        let mut value = 1;
+        let ctx = Context::default();
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.add(
+                    NumberPicker::new(&mut value, 1..=3)
+                        .wrap_around(true)
+                        .labels(&names),
+                );
+            });
+        });
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Tue", "Wed", "Mon", "Tue", "Wed"]);
+    }
+
+    #[test]
+    fn stable_rows_share_scaled_galleys_but_dynamic_labels_and_atlases_stay_live() {
+        use std::sync::Arc;
+        let ctx = Context::default();
+        let draw = |prefix: &str, width: f32, density: f32| {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut value = 6;
+                    ui.add(
+                        NumberPicker::new(&mut value, 0..=59)
+                            .label(|v| format!("{prefix}{v:02}"))
+                            .width(width),
+                    );
+                });
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|item| match item.shape {
+                    egui::Shape::Text(t) => Some(t.galley),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = draw("", 128., 1.);
+        let again = draw("", 128., 1.);
+        assert_eq!(first.len(), 5);
+        assert_eq!(again.len(), first.len());
+        assert!(first.iter().zip(&again).all(|(a, b)| Arc::ptr_eq(a, b)));
+        let old_outer = Arc::downgrade(&first[0]);
+        drop(first);
+        drop(again);
+        let renamed = draw("Minute ", 128., 1.);
+        assert_eq!(renamed[2].text(), "Minute 06");
+        assert!(old_outer.upgrade().is_none());
+        let narrow = draw("Minute ", 32., 1.);
+        assert!(narrow[2].elided);
+        let dense = draw("Minute ", 32., 2.);
+        assert_eq!(dense[2].pixels_per_point, 2.);
+        assert!(!Arc::ptr_eq(&narrow[2], &dense[2]));
+    }
+
+    #[test]
+    fn clipped_long_wheels_format_only_nearby_labels_including_overlapping_lines() {
+        use std::cell::Cell;
+        let ctx = Context::default();
+        let calls = Cell::new(0);
+        let pitch = 4.;
+        let count = 10_001;
+        let height = ROW + (count - 1) as f32 * pitch;
+        let clip = Rect::from_center_size(egui::pos2(100., height * 0.5), vec2(200., 12.));
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200., height))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.set_clip_rect(clip);
+                        calls.set(0);
+                        let mut value = 5000;
+                        ui.add(
+                            NumberPicker::new(&mut value, 0..=10_000)
+                                .visible_item_count(count)
+                                .item_height(pitch)
+                                .text_style(TextStyle::new(64.).line_height(1.))
+                                .label(|v| {
+                                    calls.set(calls.get() + 1);
+                                    v.to_string()
+                                }),
+                        );
+                    });
+            },
+        );
+        // The center of the fifth adjacent row is outside the viewport,
+        // but its 64-point line still intersects it at this pitch.
+        assert!(out.shapes.iter().any(|item| matches!(&item.shape,
+            egui::Shape::Text(t) if t.galley.text() == "5005"
+                && t.galley.rect.translate(t.pos.to_vec2()).intersects(clip)
+        )));
+        let visible = ((clip.height() + 64.) / pitch).ceil() as usize;
+        assert!(calls.get() <= visible + 3);
     }
 
     #[test]

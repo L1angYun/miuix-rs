@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{Colors, Symbol};
 use egui::{
-    Color32, CursorIcon, Rect, Response, Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
+    Color32, CursorIcon, Painter, Rect, Response, Sense, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
     WidgetType, emath::GuiRounding,
 };
 
@@ -20,7 +20,7 @@ pub type IconDropdownMenu<'a> = IconMenu<'a, false>;
 /// panel. Activating a leaf reports its original group and item indices.
 pub type IconCascadingDropdownMenu<'a> = IconMenu<'a, true>;
 
-/// State of an icon-triggered cascading menu for the current frame.
+/// State of a cascading menu for the current frame.
 pub struct CascadingDropdownResponse {
     pub response: Response,
     pub expanded: bool,
@@ -31,10 +31,21 @@ pub struct CascadingDropdownResponse {
     pub submenu: Option<(usize, usize)>,
 }
 
+type IconContent<'a> = dyn FnOnce(&Painter, Rect, Color32) + 'a;
+
+enum Trigger<'a> {
+    Symbol(Symbol),
+    Custom(Box<IconContent<'a>>),
+}
+
 #[must_use = "Call show or add the menu to a Ui"]
 pub struct IconMenu<'a, const CASCADING: bool> {
-    symbol: Symbol,
+    content: Trigger<'a>,
     description: &'a str,
+    size: Vec2,
+    radius: f32,
+    background: Color32,
+    tint: Option<Color32>,
     entries: &'a [DropdownEntry<'a>],
     colors: Option<DropdownColors>,
     enabled: bool,
@@ -43,14 +54,34 @@ pub struct IconMenu<'a, const CASCADING: bool> {
     window: bool,
     root_scaffold: bool,
     back: f32,
+    expansion: Option<Box<dyn FnOnce(bool) + 'a>>,
+    surface: Option<Box<cascade::Surface<'a>>>,
 }
 
 impl<'a, const C: bool> IconMenu<'a, C> {
     /// Empty groups are skipped without changing the reported indices.
     pub fn new(symbol: Symbol, entries: &'a [DropdownEntry<'a>]) -> Self {
+        Self::build(Trigger::Symbol(symbol), symbol.name(), entries)
+    }
+
+    /// Paint custom content in the trigger's bounds using its current tint.
+    /// The button owns accessibility, press feedback and input.
+    pub fn custom(
+        description: &'a str,
+        entries: &'a [DropdownEntry<'a>],
+        paint: impl FnOnce(&Painter, Rect, Color32) + 'a,
+    ) -> Self {
+        Self::build(Trigger::Custom(Box::new(paint)), description, entries)
+    }
+
+    fn build(content: Trigger<'a>, description: &'a str, entries: &'a [DropdownEntry<'a>]) -> Self {
         Self {
-            symbol,
-            description: symbol.name(),
+            content,
+            description,
+            size: Vec2::splat(40.),
+            radius: 40.,
+            background: Color32::TRANSPARENT,
+            tint: None,
             entries,
             colors: None,
             enabled: true,
@@ -59,7 +90,48 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             window: false,
             root_scaffold: true,
             back: 0.,
+            expansion: None,
+            surface: None,
         }
+    }
+
+    /// Observe changes in primary menu visibility, before any exit animation.
+    pub fn on_expanded_change(mut self, f: impl FnOnce(bool) + 'a) -> Self {
+        self.expansion = Some(Box::new(f));
+        self
+    }
+
+    /// Set the trigger's background independently of the popup surface.
+    pub fn background_color(mut self, color: Color32) -> Self {
+        self.background = color;
+        self
+    }
+
+    pub fn content_color(mut self, color: Color32) -> Self {
+        self.tint = Some(color);
+        self
+    }
+
+    /// The default 40-point radius gives a capsule or circle.
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        if radius.is_finite() {
+            self.radius = radius.max(0.);
+        }
+        self
+    }
+
+    pub fn min_width(mut self, width: f32) -> Self {
+        if width.is_finite() {
+            self.size.x = width.max(0.);
+        }
+        self
+    }
+
+    pub fn min_height(mut self, height: f32) -> Self {
+        if height.is_finite() {
+            self.size.y = height.max(0.);
+        }
+        self
     }
 
     /// Option colors shared by the primary and secondary lists.
@@ -122,31 +194,55 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             selected: None,
             colors: self.colors,
         };
-        let side = 40.0_f32.round_to_pixels(ui.pixels_per_point());
-        let (id, rect) = ui.allocate_space(Vec2::splat(side));
+        let size = match self.content {
+            Trigger::Symbol(_) => self.size.max(Vec2::splat(24.)),
+            Trigger::Custom(_) => self.size,
+        };
+        let (id, rect) = ui.allocate_space(size.round_to_pixels(ui.pixels_per_point()));
         let mut response =
             if self.enabled && self.entries.iter().any(|group| !group.items.is_empty()) {
+                // The disabled branch creates a child Ui. Reserve its id here
+                // too so a following open menu keeps the same anchor.
+                ui.skip_ahead_auto_ids(1);
                 ui.interact(rect, id, Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
             } else {
                 ui.new_child(UiBuilder::new().max_rect(rect).disabled())
                     .interact(rect, id, Sense::click())
             };
-        super::filter_activation(ui, &mut response);
+        if !C {
+            // The cascading popup also accepts arbitrary anchors, so it
+            // filters the trigger itself.
+            super::filter_activation(ui, &mut response);
+        }
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.description)
         });
         (response, items)
     }
 
-    fn paint(&self, ui: &Ui, hit: &Response, expanded: bool) {
+    fn paint(self, ui: &Ui, hit: &Response, expanded: bool) {
         if !ui.is_rect_visible(hit.rect) {
             return;
         }
         let colors = Colors::of(ui);
         let painter = ui.painter_at(hit.rect);
         let center = hit.rect.center();
-        let radius = hit.rect.width().min(hit.rect.height()) * 0.5;
+        let half = hit.rect.size().min_elem() * 0.5;
+        let radius = self.radius.min(half);
+        let circle = radius == half && hit.rect.width() == hit.rect.height();
+        let face = |color| {
+            if circle {
+                painter.circle_filled(center, radius, color);
+            } else if radius == half {
+                painter.rect_filled(hit.rect, radius, color);
+            } else {
+                crate::geometry::fill_squircle(&painter, hit.rect, radius, color);
+            }
+        };
+        if self.background.a() != 0 {
+            face(self.background);
+        }
         // Hold the pressed indication while the anchored popup owns input.
         let held = expanded
             || hit.is_pointer_button_down_on()
@@ -162,38 +258,51 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             } else {
                 Color32::from_black_alpha(alpha)
             };
-            painter.circle_filled(center, radius, fill);
+            face(fill);
             if hit.has_focus() {
-                painter.circle_stroke(center, (radius - 1.).max(0.), (1.5, colors.primary));
+                let stroke = (1.5, colors.primary);
+                if circle {
+                    painter.circle_stroke(center, (radius - 1.).max(0.), stroke);
+                } else {
+                    painter.rect_stroke(hit.rect, radius, stroke, egui::StrokeKind::Inside);
+                }
             }
         }
         let tint = if hit.enabled() {
-            colors.on_surface_variant_actions
+            self.tint.unwrap_or(colors.on_surface_variant_actions)
         } else {
             colors.disabled_on_secondary_variant
         };
-        let side = 24.0_f32.round_to_pixels(ui.pixels_per_point());
-        self.symbol.paint(
-            &painter,
-            Rect::from_center_size(center, Vec2::splat(side)),
-            tint,
-        );
+        match self.content {
+            Trigger::Symbol(symbol) => {
+                let side = 24.0_f32.round_to_pixels(ui.pixels_per_point());
+                symbol.paint(
+                    &painter,
+                    Rect::from_center_size(center, Vec2::splat(side)),
+                    tint,
+                );
+            }
+            Trigger::Custom(paint) => paint(&painter, hit.rect, tint),
+        }
     }
 }
 
 impl IconMenu<'_, false> {
-    pub fn show(self, ui: &mut Ui) -> DropdownResponse {
+    pub fn show(mut self, ui: &mut Ui) -> DropdownResponse {
         let (mut response, items) = self.trigger(ui);
+        let mut popup = crate::ListPopup::new(&response)
+            .max_height(self.max_height)
+            .window(self.window)
+            .back_progress(self.back);
+        popup.expansion = self.expansion.take();
         let (expanded, activated) = show_options(
             ui,
             &response,
             items,
             self.collapse,
-            crate::ListPopup::new(&response)
-                .max_height(self.max_height)
-                .window(self.window)
-                .back_progress(self.back),
+            popup,
             self.root_scaffold || self.window,
+            None,
         );
         super::menu_feedback(&response, expanded, activated);
         if activated.is_some() {
@@ -209,31 +318,24 @@ impl IconMenu<'_, false> {
     }
 }
 
-impl IconMenu<'_, true> {
-    pub fn show(self, ui: &mut Ui) -> CascadingDropdownResponse {
+impl<'a> IconMenu<'a, true> {
+    /// Paint both menu surfaces using their animated bounds and outlines.
+    pub fn surface(mut self, paint: impl Fn(&Painter, Rect, &[egui::Pos2]) + 'a) -> Self {
+        self.surface = Some(Box::new(paint));
+        self
+    }
+
+    pub fn show(mut self, ui: &mut Ui) -> CascadingDropdownResponse {
         let (response, items) = self.trigger(ui);
-        let mut bounds = ui.ctx().screen_rect();
-        if !self.root_scaffold
-            && !self.window
-            && let Some(pane) = super::scaffold_bounds(ui)
-        {
-            bounds = pane;
-        }
-        let host = super::host::Host::new(
-            ui.ctx(),
-            egui::Popup::default_response_id(&response),
-            bounds,
-            self.window,
-        );
-        let result = cascade::show(
-            ui,
-            response,
-            items,
-            self.collapse,
-            self.max_height,
-            host,
-            self.back,
-        );
+        let mut popup = cascade::CascadingListPopup::from_options(response, items)
+            .window(self.window)
+            .render_in_root_scaffold(self.root_scaffold)
+            .collapse_on_selection(self.collapse)
+            .max_height(self.max_height)
+            .back_progress(self.back);
+        popup.surface = self.surface.take();
+        popup.expansion = self.expansion.take();
+        let result = popup.show(ui);
         // Cascading lists only request feedback for the trigger in Miuix.
         super::menu_feedback(&result.response, result.expanded, None);
         self.paint(ui, &result.response, result.expanded);
@@ -295,6 +397,36 @@ mod tests {
     }
 
     #[test]
+    fn custom_trigger_paints_in_its_own_bounds_with_an_independent_face_and_tint() {
+        let ctx = Context::default();
+        let items = [DropdownItem::new("Edit")];
+        let groups = [DropdownEntry::new(&items)];
+        let mut observed = None;
+        let output = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let trigger =
+                    IconCascadingDropdownMenu::custom("Options", &groups, |p, rect, tint| {
+                        observed = Some((rect, tint));
+                        p.circle_filled(rect.center(), 8., tint);
+                    })
+                    .min_width(64.)
+                    .min_height(32.)
+                    .background_color(Color32::RED)
+                    .corner_radius(8.)
+                    .content_color(Color32::BLUE);
+                let hit = ui.add(trigger);
+                assert_eq!(hit.rect.size(), egui::vec2(64., 32.));
+                assert_eq!(observed, Some((hit.rect, Color32::BLUE)));
+            });
+        });
+        let rect = observed.unwrap().0;
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Path(path)
+                if path.fill == Color32::RED && path.points == crate::geometry::squircle_points(rect, 8.))
+        }));
+    }
+
+    #[test]
     fn each_enabled_icon_trigger_requests_feedback_only_when_opening() {
         use egui::{Event, Modifiers, PointerButton, RawInput};
 
@@ -303,6 +435,8 @@ mod tests {
         for cascading in [false, true] {
             for enabled in [false, true] {
                 let ctx = Context::default();
+                let changes = std::cell::RefCell::new(Vec::new());
+                let notify = |expanded| changes.borrow_mut().push(expanded);
                 let draw = |events| {
                     let mut trigger = None;
                     let _ = ctx.run(
@@ -315,11 +449,13 @@ mod tests {
                                 trigger = Some(if cascading {
                                     ui.add(
                                         IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
+                                            .on_expanded_change(notify)
                                             .enabled(enabled),
                                     )
                                 } else {
                                     ui.add(
                                         IconDropdownMenu::new(Symbol::Settings, &entries)
+                                            .on_expanded_change(notify)
                                             .enabled(enabled),
                                     )
                                 });
@@ -349,7 +485,43 @@ mod tests {
                 }
                 draw(vec![]);
                 assert!(crate::take_haptic_events(&ctx).is_empty());
+                assert_eq!(changes.borrow().len(), usize::from(enabled));
+                draw(vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+                draw(vec![]);
+                let expected: &[bool] = if enabled { &[true, false] } else { &[] };
+                assert_eq!(changes.borrow().as_slice(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn toggling_a_sibling_trigger_does_not_orphan_an_open_menu() {
+        let ctx = Context::default();
+        let items = [DropdownItem::new("Edit")];
+        let entries = [DropdownEntry::new(&items)];
+        let render = |enabled| {
+            let mut result = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.add(IconDropdownMenu::new(Symbol::Settings, &entries).enabled(enabled));
+                    result =
+                        Some(IconCascadingDropdownMenu::new(Symbol::Settings, &entries).show(ui));
+                });
+            });
+            result.unwrap()
+        };
+        let anchor = render(true).response;
+        egui::Popup::open_id(&ctx, egui::Popup::default_response_id(&anchor));
+        for enabled in [true, false, true] {
+            let menu = render(enabled);
+            assert_eq!(menu.response.id, anchor.id);
+            assert!(menu.expanded);
         }
     }
 

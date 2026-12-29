@@ -3,17 +3,15 @@
 // Progressive header treatment from GlassBottomSheet.kt (Apache-2.0).
 
 use super::{Decoration, GlassBottomSheetDefaults};
-use crate::{
-    Colors, ProgressiveBlur, glass_effect::GlassShape, material::backdrop, sheets::sheet_background,
-};
+use crate::{Colors, glass_effect::GlassShape, material::backdrop, sheets::sheet_background};
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Ui, layers::ShapeIdx, pos2};
 
 const SCRIM: [(f32, f32); 6] = [
-    (0., 0.5),
-    (0.25, 0.44),
-    (0.5, 0.32),
-    (0.75, 0.16),
-    (0.9, 0.05),
+    (0., 0.36),
+    (0.25, 0.31),
+    (0.5, 0.22),
+    (0.75, 0.11),
+    (0.9, 0.03),
     (1., 0.),
 ];
 
@@ -42,93 +40,68 @@ impl Decoration {
             return;
         }
         let p = Colors::of(ui);
-        let active = self.surface.texture.is_some();
-        let color = self
-            .surface
-            .color
-            .unwrap_or_else(|| {
-                if active {
-                    p.background
-                } else {
-                    sheet_background(p)
-                }
-            })
-            .to_opaque();
         let texture_mesh = self
-            .progressive
-            .filter(|_| active)
+            .surface
+            .texture
+            .and(self.progressive)
             .and_then(|id| backdrop(ui.painter(), &path, id, t));
-        let edge = right_edge(&path, band);
-        let mut gradient = Mesh::default();
-        if let Some(mesh) = texture_mesh {
+        let edge = right_edge(path, band);
+        let gradient = if let Some(mesh) = texture_mesh {
             if let Some(capture) = self.capture {
                 ui.painter()
                     .set(marker, Shape::Callback(capture(ui, mesh.texture_id)));
             }
             ui.painter().set(texture, Shape::mesh(mesh));
-            // The inline color follows the blur ramp. The separate scrim
-            // below retains the launcher's six original opacity stops.
-            let tint = tint_stops(band);
-            reserve(&mut gradient, 2 * edge.len() + tint.len() + SCRIM.len());
-            fade(&mut gradient, &edge, band, color, t * 0.2, &tint);
-            fade(&mut gradient, &edge, band, color, t, &SCRIM);
+            // progressiveTextureBlurBand draws an untinted scene. The only
+            // color on top is the theme scrim, independent of containerColor.
+            fade(&edge, band, p.surface_container.to_opaque(), t, &SCRIM)
         } else {
+            let color = self.surface.color.unwrap_or_else(|| sheet_background(p));
             let fraction = (header.height() / band.height()).min(0.9);
             let stops = [(0., 1.), (fraction * 0.75, 1.), (fraction, 0.85), (1., 0.)];
-            reserve(&mut gradient, edge.len() + stops.len());
-            fade(&mut gradient, &edge, band, color, t, &stops);
-        }
+            fade(&edge, band, color.to_opaque(), t, &stops)
+        };
         ui.painter().set(slot, Shape::mesh(gradient));
     }
 }
 
-fn reserve(mesh: &mut Mesh, rows: usize) {
-    mesh.vertices.reserve_exact(rows * 2);
-    mesh.indices.reserve_exact(rows * 6);
-}
-
-fn tint_stops(band: Rect) -> [(f32, f32); 17] {
-    std::array::from_fn(|index| {
-        let t = index as f32 / 16.;
-        let point = band.center_top().lerp(band.center_bottom(), t);
-        (t, ProgressiveBlur::TOP.strength(band, point))
-    })
-}
-
-fn right_edge(path: &[Pos2], band: Rect) -> Vec<(f32, f32)> {
-    let mut right = Vec::with_capacity(path.len() / 2 + 1);
-    right.extend(
-        path.iter()
-            .filter(|p| p.x >= band.center().x)
-            .map(|p| ((p.y - band.top()) / band.height(), p.x)),
-    );
-    right.sort_by(|a, b| a.0.total_cmp(&b.0));
+fn right_edge(path: Vec<Pos2>, band: Rect) -> Vec<(f32, f32)> {
+    // The texture no longer needs the contour. Consume it so collect can
+    // reuse the allocation for the (normalized height, x) pairs.
+    let mut right: Vec<_> = path
+        .into_iter()
+        .filter(|p| p.x >= band.center().x)
+        .map(|p| ((p.y - band.top()) / band.height(), p.x))
+        .collect();
+    right.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     right
 }
 
-/// Merge the ordered contour and opacity stops directly into the output
-/// mesh. Each strip keeps its own indices so only the intended layers blend.
+/// Merge the ordered contour and opacity stops into one triangle strip.
 fn fade(
-    mesh: &mut Mesh,
     right: &[(f32, f32)],
     band: Rect,
     color: Color32,
     alpha: f32,
     stops: &[(f32, f32)],
-) {
+) -> Mesh {
+    let mut mesh = Mesh::default();
     if right.is_empty() || stops.is_empty() {
-        return;
+        return mesh;
     }
+    let rows = right.len() + stops.len();
+    mesh.vertices.reserve_exact(rows * 2);
+    mesh.indices.reserve_exact((rows - 1) * 6);
     let sample = |points: &[(f32, f32)], index: usize, t: f32| {
         let (start, a) = points[index.saturating_sub(1)];
         let (end, b) = points[index.min(points.len() - 1)];
-        if start < end {
-            a + (b - a) * (t - start) / (end - start)
+        if t == end || start == end {
+            // Preserve exact stop values, especially zero at the lower edge.
+            b
         } else {
-            a
+            a + (b - a) * ((t - start) / (end - start))
         }
     };
-    let first = mesh.vertices.len() as u32;
     let (mut r, mut s) = (0, 0);
     while r < right.len() || s < stops.len() {
         let t = right
@@ -141,7 +114,7 @@ fn fade(
         let i = mesh.vertices.len() as u32;
         mesh.colored_vertex(pos2(2. * band.center().x - x, y), ink);
         mesh.colored_vertex(pos2(x, y), ink);
-        if i > first {
+        if i > 0 {
             mesh.add_triangle(i - 2, i - 1, i);
             mesh.add_triangle(i, i - 1, i + 1);
         }
@@ -152,60 +125,35 @@ fn fade(
             s += 1;
         }
     }
+    mesh
 }
 
 #[cfg(test)]
 #[test]
-fn tint_and_scrim_share_storage_without_joining_their_triangles() {
+fn scrim_uses_one_strip_without_an_additional_blur_tint() {
     let band = Rect::from_min_max(pos2(5., 17.), pos2(365., 177.));
     let edge = right_edge(
-        &GlassShape::corners(28., 28., 0., 0.).contour(band, false),
+        GlassShape::corners(28., 28., 0., 0.).contour(band, false),
         band,
     );
-    let mut mesh = Mesh::default();
-    let tint = tint_stops(band);
-    reserve(&mut mesh, 2 * edge.len() + tint.len() + SCRIM.len());
-    let capacity = (mesh.vertices.capacity(), mesh.indices.capacity());
-    fade(&mut mesh, &edge, band, Color32::RED, 0.2, &tint);
-    let split = mesh.vertices.len();
-    let indices = mesh.indices.len();
-    fade(&mut mesh, &edge, band, Color32::RED, 1., &SCRIM);
-    assert_eq!(
-        (mesh.vertices.capacity(), mesh.indices.capacity()),
-        capacity
-    );
-    assert!(mesh.indices[indices..].iter().all(|i| *i as usize >= split));
-    for (stop, alpha) in SCRIM {
-        assert!(mesh.vertices[split..].iter().any(|vertex| {
-            vertex.pos.y == band.top() + band.height() * stop
-                && vertex.color == Color32::RED.gamma_multiply(alpha)
-        }));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn progressive_tint_uses_the_top_ramp_and_clears_the_bottom_edge() {
-    let band = Rect::from_min_max(pos2(32., 50.), pos2(300., 210.));
-    let path = GlassShape::corners(28., 28., 0., 0.).contour(band, false);
     for alpha in [0.5, 1.] {
-        let mut mesh = Mesh::default();
-        fade(
-            &mut mesh,
-            &right_edge(&path, band),
-            band,
-            Color32::RED,
-            alpha * 0.2,
-            &tint_stops(band),
+        let mesh = fade(&edge, band, Color32::RED, alpha, &SCRIM);
+        assert!(mesh.vertices.len() <= (edge.len() + SCRIM.len()) * 2);
+        assert_eq!(mesh.indices.len(), (mesh.vertices.len() / 2 - 1) * 6);
+        assert!(
+            mesh.vertices
+                .windows(3)
+                .all(|row| row[0].pos.y < row[2].pos.y)
         );
         for (t, strength) in [
-            (0., 1.),
-            (0.25, 0.84375),
-            (0.5, 0.5),
-            (0.75, 0.15625),
+            (0., 0.36),
+            (0.25, 0.31),
+            (0.5, 0.22),
+            (0.75, 0.11),
+            (0.9, 0.03),
             (1., 0.),
         ] {
-            let color = Color32::RED.gamma_multiply(0.2 * alpha * strength);
+            let color = Color32::RED.gamma_multiply(alpha * strength);
             let y = band.top() + band.height() * t;
             assert!(
                 mesh.vertices

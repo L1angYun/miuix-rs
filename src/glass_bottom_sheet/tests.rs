@@ -321,6 +321,175 @@ fn progressive_header_has_separate_linear_fades_and_sleeps_when_idle() {
 }
 
 #[test]
+fn stacked_header_has_resting_buttons_and_disposes_the_floating_transition() {
+    use crate::{GlassIconButton, Symbol};
+    const PANEL: TextureId = TextureId::User(207);
+    const BAND: TextureId = TextureId::User(208);
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let frame = |time, progressive, expected: f32| {
+        let mut input = raw(vec![]);
+        input.time = Some(time);
+        let mut open = true;
+        let mut inset = 0.;
+        let mut action = Rect::NOTHING;
+        let output = ctx.run(input, |ctx| {
+            let check = |ui: &Ui| {
+                assert!((GlassBottomSheet::header_material_progress(ui) - expected).abs() < 0.001);
+                assert_eq!(
+                    crate::sheets::header_material(ui).unwrap().backdrop,
+                    Some(PANEL)
+                );
+            };
+            let result = GlassBottomSheet::new("switch-header")
+                .title("Photos")
+                .backdrop_texture(PANEL)
+                .progressive_texture(BAND)
+                .progressive_blur(progressive)
+                .scroll_offset(1.)
+                .start_action(|ui| {
+                    check(ui);
+                    action = ui.add(GlassIconButton::new(Symbol::Close1, "Close")).rect;
+                })
+                .end_action(|ui| check(ui))
+                .header_bottom_content(|ui| {
+                    check(ui);
+                    ui.add_space(12.);
+                })
+                .show(ctx, &mut open, |ui| {
+                    assert!(crate::sheets::header_material(ui).is_none());
+                    assert_eq!(GlassBottomSheet::header_material_progress(ui), 1.);
+                    let top = ui.cursor().top();
+                    ui.add_space(200.);
+                    top
+                });
+            inset = result.inner.unwrap() - result.rect.unwrap().top();
+        });
+        assert_eq!(inset, 24. + 6. + 44. + 12. + 12.);
+        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+        jobs.iter().find_map(|job| match &job.primitive {
+            Primitive::Mesh(mesh)
+                if mesh.texture_id == PANEL && action.contains(mesh.calc_bounds().center()) =>
+            {
+                mesh.vertices.iter().map(|v| v.color.a()).max()
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(frame(0., false, 0.), None);
+    assert_eq!(frame(0.1, true, 1.), Some(255));
+    ctx.style_mut(|style| style.animation_time = 0.2);
+    assert_eq!(frame(0.2, false, 0.), None);
+    // Enabling the overlay again starts a fresh 350 ms material fade.
+    assert_eq!(frame(0.3, true, 0.), None);
+    assert!(matches!(frame(0.475, true, 0.5), Some(127..=128)));
+    assert_eq!(frame(0.7, true, 1.), Some(255));
+}
+
+#[test]
+fn stacked_header_tabs_prefer_the_sheet_scene_and_fall_back_to_their_own() {
+    const PANEL: TextureId = TextureId::User(209);
+    const TABS: TextureId = TextureId::User(210);
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    for backdrop in [Some(PANEL), None] {
+        let mut row = Rect::NOTHING;
+        let mut open = true;
+        let mut selection = 0;
+        let out = ctx.run(raw(vec![]), |ctx| {
+            let mut sheet = GlassBottomSheet::new("header-tabs");
+            if let Some(texture) = backdrop {
+                sheet = sheet.backdrop_texture(texture);
+            }
+            sheet
+                .header_bottom_content(|ui| {
+                    row = ui
+                        .add(
+                            crate::GlassTabRow::new(&mut selection, &["A", "B"])
+                                .segmented(true)
+                                .backdrop_texture(TABS),
+                        )
+                        .rect;
+                })
+                .show(ctx, &mut open, |ui| ui.add_space(200.));
+        });
+        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let texture = jobs.iter().find_map(|job| match &job.primitive {
+            Primitive::Mesh(mesh)
+                if matches!(mesh.texture_id, TextureId::User(_))
+                    && row.contains(mesh.calc_bounds().center()) =>
+            {
+                Some(mesh.texture_id)
+            }
+            _ => None,
+        });
+        assert_eq!(texture, backdrop.or(Some(TABS)));
+    }
+}
+
+#[test]
+fn band_uses_surface_container_only_with_a_live_scene() {
+    use egui::Shape;
+    const PANEL: TextureId = TextureId::User(211);
+    const BAND: TextureId = TextureId::User(212);
+    let ctx = Context::default();
+    let mut colors = crate::Colors::fixed(false);
+    colors.background = Color32::WHITE;
+    colors.surface = Color32::BLACK;
+    colors.surface_container = Color32::GREEN;
+    colors.apply(&ctx);
+    let frame = |panel, scene, fallback| {
+        let mut sheet = GlassBottomSheet::new("band");
+        if panel {
+            sheet = sheet.backdrop_texture(PANEL);
+        }
+        if scene {
+            sheet = sheet.progressive_texture(BAND);
+        }
+        if let Some(color) = fallback {
+            sheet = sheet.container_color(color);
+        }
+        let out = ctx.run(raw(vec![]), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let (_, panel) = ui.allocate_space(vec2(200., 200.));
+                    let header = Rect::from_min_size(panel.min, vec2(200., 80.));
+                    let slots = std::array::from_fn(|_| ui.painter().add(Shape::Noop));
+                    sheet.paint.paint_band(ui, header, 0., 1., slots);
+                });
+        });
+        let mut meshes = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        });
+        if panel && scene {
+            assert_eq!(meshes.next().unwrap().texture_id, BAND);
+        }
+        let gradient = meshes.next().unwrap();
+        assert_eq!(gradient.texture_id, TextureId::default());
+        assert!(meshes.next().is_none());
+        assert_eq!(
+            gradient.vertices.last().unwrap().color,
+            Color32::TRANSPARENT
+        );
+        (gradient.vertices.len(), gradient.vertices[0].color)
+    };
+    for fallback in [None, Some(Color32::RED)] {
+        assert_eq!(
+            frame(true, true, fallback),
+            (12, Color32::GREEN.gamma_multiply(0.36))
+        );
+        for (panel, scene) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(
+                frame(panel, scene, fallback),
+                (8, fallback.unwrap_or(Color32::BLACK))
+            );
+        }
+    }
+}
+
+#[test]
 fn prepared_surface_captures_once_and_only_the_lighting_is_clipped_to_the_natural_body() {
     use egui::Shape;
     const PANEL: TextureId = TextureId::User(311);

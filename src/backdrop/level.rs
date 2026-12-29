@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from internal/BlurEffect.kt and DrawBackdropModifier.kt (Apache-2.0).
 
-use super::software::bilinear;
-use egui::{Color32, ColorImage, Vec2, pos2, vec2};
+use super::software::bilinear_at;
+use egui::{Color32, ColorImage, Vec2, vec2};
 
 /// The ordinary shader uses a quarter-octave grid. The box prefilter
 /// contributes part of the requested variance, leaving a bounded Gaussian.
 pub(super) struct Level {
-    scale: Vec2,
+    pub scale: Vec2,
     sigma: Vec2,
 }
 
@@ -50,22 +50,32 @@ impl Level {
         vec2(padding(0), padding(1)).ceil()
     }
 
-    pub fn apply(&self, image: &mut ColorImage, filter: impl FnOnce(&mut ColorImage, Vec2)) {
+    pub fn apply(
+        &self,
+        image: &mut ColorImage,
+        offset: Vec2,
+        filter: impl FnOnce(&mut ColorImage, Vec2),
+    ) {
         if self.scale.max_elem() <= 1. || image.pixels.is_empty() {
             filter(image, self.sigma);
             return;
         }
         let full_size = vec2(image.width() as f32, image.height() as f32);
-        let size = (full_size / self.scale).round().max(Vec2::splat(1.));
+        let step = self.scale;
+        let first = (offset / step).floor();
+        let size = (((offset + full_size) / step).round() - first).max(Vec2::splat(1.));
         let mut level =
             ColorImage::filled([size.x as usize, size.y as usize], Color32::TRANSPARENT);
         // Average every covered texel once for integral scales. Fractional
         // edge weights give the same footprint for intermediate levels.
-        let step = full_size / size;
+        // Both the recording and the replay use the selected scale, even
+        // if the texture dimensions round up or down. Stretching the level
+        // to the target would move its sampling phase with each resize.
         for y in 0..level.height() {
             for x in 0..level.width() {
-                let lo = vec2(x as f32, y as f32) * step;
-                let hi = (lo + step).min(full_size);
+                let cell = first + vec2(x as f32, y as f32);
+                let lo = (cell * step - offset).max(Vec2::ZERO);
+                let hi = ((cell + Vec2::splat(1.)) * step - offset).min(full_size);
                 let mut sum = [0.; 4];
                 for row in lo.y as usize..hi.y.ceil() as usize {
                     let h = hi.y.min(row as f32 + 1.) - lo.y.max(row as f32);
@@ -85,11 +95,8 @@ impl Level {
         filter(&mut level, self.sigma);
         for y in 0..image.height() {
             for x in 0..image.width() {
-                let uv = pos2(
-                    (x as f32 + 0.5) / full_size.x,
-                    (y as f32 + 0.5) / full_size.y,
-                );
-                image[(x, y)] = bilinear(&level, uv);
+                let p = (offset + vec2(x as f32 + 0.5, y as f32 + 0.5)) / step - first;
+                image[(x, y)] = bilinear_at(&level, p);
             }
         }
     }
