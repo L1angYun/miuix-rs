@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from capture import CASES, RAIL_CASES, REVISION, ROUTES, record
+from capture import CASES, DETAILS, RAIL_CASES, REVISION, ROUTES, record
 from compare import check_pair, load_manifest, main, measure, read, region
 
 
@@ -38,6 +38,25 @@ class CompareTest(unittest.TestCase):
                 check_pair(dict(info, routes=a), dict(info, routes=b))
         with self.assertRaisesRegex(ValueError, "routes"):
             check_pair(info, dict(info, routes=True))
+
+    def test_detail_pairs_keep_the_license_data_and_reject_mixed_routes(self):
+        for engine, version in [("compose", REVISION), ("rust", "fixture")]:
+            record(self.path / engine, (3, 2, 1), 120, engine, version,
+                   lambda tmp: self.draw(tmp, DETAILS), details=True)
+        html = self.path / "details.html"
+        with redirect_stdout(StringIO()):
+            main(["--details", "--reference", str(self.path / "compose"), "--rust",
+                  str(self.path / "rust"), "--html", str(html)])
+        report = html.read_text(encoding="utf-8")
+        self.assertIn("-ExpansionDetail", report)
+        self.assertIn("-License", report)
+        self.assertIn("实际依赖", report)
+        self.assertEqual(report.count("data:image/png;base64,"), 8)
+        detail = load_manifest(self.path / "compose", "compose")
+        for invalid in [dict(detail, details=False), dict(detail, details=1),
+                        dict(detail, routes=True), dict(detail, details="true")]:
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "details|routes"):
+                check_pair(detail, invalid)
 
     def test_only_wide_views_replace_the_bottom_bar(self):
         for width, height, density, wide in [(720, 1563, 1.75, False), (1024, 768, 1.25, True),

@@ -13,7 +13,7 @@ use crate::{
 use egui::{Context, Event, FullOutput, PointerButton, Theme, pos2};
 use std::path::Path;
 mod replay;
-pub(crate) use replay::replay;
+pub(crate) use replay::{replay, replay_controls};
 
 struct Scene {
     ctx: Context,

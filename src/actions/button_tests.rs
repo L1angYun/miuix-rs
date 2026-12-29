@@ -312,7 +312,7 @@ fn press_survives_release_for_200_ms_but_external_hold_takes_precedence() {
     };
     let frame = |time, events, held| {
         let mut result = None;
-        let _ = ctx.run(
+        let out = ctx.run(
             RawInput {
                 time: Some(time),
                 events,
@@ -321,25 +321,52 @@ fn press_survives_release_for_200_ms_but_external_hold_takes_precedence() {
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     let r = ui.add(IconButton::symbol(Symbol::Edit, "Edit").hold_down(held));
-                    let state = ui
-                        .data(|d| d.get_temp::<Indication>(r.id.with("icon.indication")))
-                        .unwrap();
-                    result = Some((r.clicked(), state.motion.position.x));
+                    let state = ui.data(|d| d.get_temp::<Indication>(r.id.with("icon.indication")));
+                    result = Some((r.clicked(), state.map(|s| s.motion.position.x)));
                 });
             },
         );
-        result.unwrap()
+        let (clicked, alpha) = result.unwrap();
+        // Idle buttons should neither retain motion nor paint a tint.
+        let painted = out.shapes.iter().find_map(|entry| match &entry.shape {
+            Shape::Circle(c) if c.radius == 20. => Some(c.fill),
+            _ => None,
+        });
+        assert_eq!(
+            painted,
+            alpha.map(|a| Palette::DARK.on_background.gamma_multiply(a))
+        );
+        (clicked, alpha)
     };
-    frame(0., vec![], false);
-    frame(0.1, vec![Event::PointerMoved(pos), click(true)], false);
+    let press = Some(36. / 255.);
+    assert_eq!(frame(0., vec![], false), (false, None));
+    assert!(
+        frame(0.1, vec![Event::PointerMoved(pos), click(true)], false)
+            .1
+            .is_some()
+    );
     assert!(frame(0.2, vec![click(false)], false).0);
     assert_eq!(
         frame(0.3, vec![Event::PointerMoved(pos2(80., 80.))], false),
-        (false, 36. / 255.)
+        (false, press)
     );
-    assert_eq!(frame(0.35, vec![], true), (false, 20. / 255.));
-    assert_eq!(frame(0.39, vec![], false), (false, 36. / 255.));
-    assert_eq!(frame(0.41, vec![], false), (false, 0.));
+    assert_eq!(frame(0.35, vec![], true), (false, Some(20. / 255.)));
+    assert_eq!(frame(0.39, vec![], false), (false, press));
+    assert_eq!(frame(0.41, vec![], false), (false, None));
+
+    // A touch backend can remove the pointer in the release batch. Only
+    // the hover contribution disappears. The release hold still runs.
+    assert!(
+        frame(0.5, vec![Event::PointerMoved(pos), click(true)], false)
+            .1
+            .is_some()
+    );
+    assert_eq!(
+        frame(0.55, vec![click(false), Event::PointerGone], false),
+        (true, press)
+    );
+    assert_eq!(frame(0.65, vec![], false), (false, press));
+    assert_eq!(frame(0.76, vec![], false), (false, None));
 }
 
 #[test]
@@ -360,31 +387,44 @@ fn hover_spring_settles_and_a_canceled_drag_has_no_release_hold() {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     let r = ui.add(IconButton::symbol(Symbol::Edit, "Edit"));
                     assert!(!r.clicked());
-                    result = ui.data(|d| d.get_temp::<Indication>(r.id.with("icon.indication")));
+                    result =
+                        Some(ui.data(|d| d.get_temp::<Indication>(r.id.with("icon.indication"))));
                 });
             },
         );
         let state = result.unwrap();
-        assert!(state.motion.position.is_finite() && state.motion.velocity.is_finite());
+        if let Some(s) = state {
+            assert!(s.motion.position.is_finite() && s.motion.velocity.is_finite());
+        }
         state
     };
-    frame(vec![]);
-    let first = frame(vec![Event::PointerMoved(pos)]).motion.position.x;
+    assert!(frame(vec![]).is_none());
+    let first = frame(vec![Event::PointerMoved(pos)])
+        .unwrap()
+        .motion
+        .position
+        .x;
     assert!(first > 0. && first < 0.08);
     for _ in 0..50 {
-        frame(vec![]);
+        assert!(frame(vec![]).is_some());
     }
-    assert_eq!(frame(vec![]).motion.position.x, 0.08);
+    assert_eq!(frame(vec![]).unwrap().motion.position.x, 0.08);
     let event = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
     };
-    assert!(frame(vec![event(pos, true)]).active[0]);
-    frame(vec![Event::PointerMoved(outside)]);
-    let released = frame(vec![event(outside, false)]);
+    assert!(frame(vec![event(pos, true)]).unwrap().active[0]);
+    assert!(frame(vec![Event::PointerMoved(outside)]).is_some());
+    let released = frame(vec![event(outside, false)]).unwrap();
     assert!(!released.active[0] && released.release.is_none());
+    assert!(released.motion.position.x > 0.);
+    // Cancelling starts the exit spring. Reclaim its state only after rest.
+    for _ in 0..60 {
+        let _ = frame(vec![]);
+    }
+    assert!(frame(vec![]).is_none());
 }
 
 #[test]

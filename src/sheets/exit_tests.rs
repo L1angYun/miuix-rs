@@ -171,3 +171,75 @@ fn fling_uses_drag_opacity_and_reduced_motion_finishes_immediately() {
         assert!(s.y >= s.exit_limit(860.));
     }
 }
+
+#[test]
+fn slides_and_scrims_share_the_first_animation_frame_and_absolute_clock() {
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 860.));
+    for motion in [SheetMotion::Default, SheetMotion::Glass] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| {
+            style.spacing.item_spacing.y = 0.;
+            style.animation_time = 0.2;
+        });
+        let key = BottomSheet::new("clock").id.with("motion");
+        let mut open = true;
+        let mut draw = |time, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                BottomSheet::new("clock")
+                    .motion(motion)
+                    .show(ctx, &mut open, |ui| ui.add_space(406.));
+            });
+            ctx.data(|d| d.get_temp::<State>(key)).unwrap()
+        };
+        // Uneven intervals include discarded fractional milliseconds.
+        // The initial measurement pass must not advance the spring twice.
+        let distance = if motion == SheetMotion::Glass {
+            430.
+        } else {
+            860.
+        };
+        for (time, play) in [
+            (1., 0.),
+            (1.012, 0.),
+            (1.0288, 0.016),
+            (1.0456, 0.033),
+            (1.1457, 0.133),
+        ] {
+            let s = draw(time, vec![]);
+            near(s.elapsed, play);
+            near(s.dim, 1. - (1. - play / 0.3).powi(3));
+            let (y, _) = Spring::slide().step(distance, 0., 0., play);
+            assert!((s.y - y).abs() < 0.001);
+        }
+        let outside = egui::pos2(20., 20.);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: outside,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        let s = draw(2., vec![egui::Event::PointerMoved(outside)]);
+        assert_eq!((s.y, s.dim), (0., 1.));
+        draw(2.02, vec![press(true)]);
+        let s = draw(2.04, vec![press(false)]);
+        assert_eq!(s.phase, Phase::Closing);
+        for (time, play) in [(2.052, 0.), (2.1357, 0.083)] {
+            let s = draw(time, vec![]);
+            near(s.elapsed, play);
+            let (y, _) = Spring::slide().step(0., 0., distance, play);
+            assert!((s.y - y).abs() < 0.001);
+            let alpha = if motion == SheetMotion::Glass {
+                1. - (play / 0.25).powi(3)
+            } else {
+                (1. - play / 0.096).powi(3)
+            };
+            near(s.dim, alpha);
+        }
+    }
+}

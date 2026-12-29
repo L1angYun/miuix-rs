@@ -3,14 +3,15 @@
 // Rust adaptation of miuix-nav's NavDriver.kt and NavMotion.kt (Apache-2.0).
 
 use super::{
-    CROSS_ACTIVITY_CANCEL_STIFFNESS, CROSS_ACTIVITY_DURATION, CrossActivityEdge,
-    CrossActivityGesture, CrossActivitySample, NAV_DURATION, NavEntryLifecycle, settle_sample,
+    CrossActivityEdge, CrossActivityGesture, CrossActivitySample, NavEntryLifecycle, NavMotion,
+    NavSettleSpec,
 };
 
 mod predictive;
 pub use predictive::{NavBackEvent, NavPredictiveBackStream};
 
-const STIFFNESS: f32 = 300.0;
+#[cfg(test)]
+use super::motion::STIFFNESS;
 pub(super) const VISIBILITY_THRESHOLD: f32 = 0.0025;
 pub(super) const MAX_PROGRESS: f32 = 0.999;
 
@@ -32,20 +33,6 @@ pub enum NavPhase {
     Cancel,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Curve {
-    Tween,
-    CrossActivity,
-    Spring { omega: f32 },
-}
-
-// Sample a unit push. The driver applies the signed remaining distance, so
-// commits start exactly at the release depth even when a pop was interrupted.
-fn activity_tween(t: f32) -> (f32, f32) {
-    let (travel, slope) = super::cross_activity::easing_sample(t / CROSS_ACTIVITY_DURATION);
-    (travel, slope / CROSS_ACTIVITY_DURATION)
-}
-
 /// One continuous depth coordinate shared by every page in a display.
 /// Times use the same monotonically increasing seconds as egui's InputState.
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +47,8 @@ pub struct NavDriver {
     seed: f32,
     started: f64,
     sampled_elapsed: f32,
-    curve: Curve,
+    curve: NavSettleSpec,
+    motion: Option<NavMotion>,
     cross_activity: bool,
     release_velocity: f32,
 }
@@ -78,7 +66,8 @@ impl NavDriver {
             seed: 0.0,
             started: 0.0,
             sampled_elapsed: -1.,
-            curve: Curve::Tween,
+            curve: NavMotion::DEFAULT.programmatic,
+            motion: None,
             cross_activity: false,
             release_velocity: 0.0,
         }
@@ -92,6 +81,12 @@ impl NavDriver {
     /// preserves the curve and clock of a transition that's already running.
     pub fn set_cross_activity(&mut self, enabled: bool) {
         self.cross_activity = enabled;
+    }
+
+    /// Override all three curves for subsequent settles. None selects the
+    /// built-in preset again. The in-flight curve retains its original clock.
+    pub fn set_motion(&mut self, motion: Option<NavMotion>) {
+        self.motion = motion;
     }
 
     /// Capture the tracks for both layers after advancing to `now`. Supply
@@ -130,6 +125,13 @@ impl NavDriver {
                 touch_delta_y: 0.0,
             }),
         }
+    }
+
+    // Custom transforms read the same live/frozen gesture as cross-activity
+    // rendering. Between platform callbacks no wall clock needs to be read.
+    pub(super) fn layer_sample(&self, bounds: egui::Rect, scale: f32) -> CrossActivitySample {
+        let now = self.started + f64::from(self.sampled_elapsed.max(0.));
+        self.cross_activity_sample(bounds.size(), scale, now)
     }
 
     /// A cancelled gesture keeps both pages paused until the spring returns
@@ -185,40 +187,18 @@ impl NavDriver {
             return;
         }
         self.sampled_elapsed = t;
-        let distance = self.from - self.target;
-        if let Curve::Spring { omega } = self.curve {
-            // Exact critically damped spring. Velocity at t=0 is the release
-            // velocity or the derivative of the interrupted transition.
-            let decay = (-omega * t).exp();
-            let travel = (self.seed + omega * distance) * t;
-            self.depth = self.target + (distance + travel) * decay;
-            self.velocity = (self.seed - omega * travel) * decay;
-            if !self.depth.is_finite()
-                || (self.depth - self.target).abs() < VISIBILITY_THRESHOLD
-                    && self.velocity.abs() < VISIBILITY_THRESHOLD * omega
-            {
-                self.finish();
-            }
-            return;
-        }
-        let activity = matches!(self.curve, Curve::CrossActivity);
-        let duration = if activity {
-            CROSS_ACTIVITY_DURATION
+        if let Some((depth, velocity)) = self.curve.sample(
+            self.from,
+            self.target,
+            self.seed,
+            t,
+            self.phase == NavPhase::Cancel,
+        ) {
+            self.depth = depth;
+            self.velocity = velocity;
         } else {
-            NAV_DURATION.as_secs_f32()
-        };
-        if t >= duration {
             self.finish();
-            return;
         }
-        let (progress, speed) = if activity {
-            activity_tween(t)
-        } else {
-            let (progress, slope) = settle_sample(t / duration);
-            (progress, slope / duration)
-        };
-        self.depth = self.from - distance * progress;
-        self.velocity = -distance * speed;
     }
 
     fn settle(&mut self, now: f64, phase: NavPhase, target: f32, velocity: f32) {
@@ -232,40 +212,16 @@ impl NavDriver {
             self.finish();
             return;
         }
-        let full_step =
-            phase == NavPhase::Programmatic && velocity == 0.0 && distance.abs() >= 0.999;
-        if full_step || (self.cross_activity && phase == NavPhase::Commit) {
-            self.curve = if self.cross_activity {
-                Curve::CrossActivity
-            } else {
-                Curve::Tween
-            };
-            // The release speed drives the predictive overlay only. A fixed
-            // duration tween has its own derivative and cannot take a seed.
-            self.velocity = 0.0;
-            return;
+        let motion = self
+            .motion
+            .unwrap_or_else(|| NavMotion::preset(self.cross_activity));
+        self.curve = motion.resolve(phase, velocity, distance);
+        if let Some(seed) = self.curve.seed(phase, distance, velocity) {
+            self.seed = seed;
+            self.velocity = seed;
+        } else {
+            self.finish();
         }
-        let omega = if self.cross_activity && phase == NavPhase::Cancel {
-            CROSS_ACTIVITY_CANCEL_STIFFNESS.sqrt()
-        } else {
-            STIFFNESS.sqrt()
-        };
-        self.curve = Curve::Spring { omega };
-        // Select the curve using the live velocity first. Reversing a running
-        // transition still uses the spring, but never drifts away from target.
-        let velocity = if phase == NavPhase::Programmatic && velocity * distance > 0.0 {
-            0.0
-        } else {
-            velocity
-        };
-        // Bound only a seed that would take the spring through its endpoint.
-        let limit = -omega * distance;
-        self.seed = if distance > 0.0 {
-            velocity.max(limit)
-        } else {
-            velocity.min(limit)
-        };
-        self.velocity = self.seed;
     }
 
     pub fn animate_to(&mut self, index: usize, now: f64) {

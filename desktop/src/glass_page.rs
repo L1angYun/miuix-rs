@@ -13,8 +13,8 @@ use crate::effects::Effects;
 use crate::gpu::OVERLAY_GLASS;
 use crate::routes::header::{TitleMotion, bar_dimensions, glass_material, glass_scroll};
 use egui::{
-    Align2, Color32 as C, FontId, Frame, Margin, Popup, Rect, Response, ScrollArea, Sense,
-    TextureId, Ui, UiBuilder, Vec2,
+    Color32 as C, Frame, Margin, Popup, Rect, Response, ScrollArea, Sense, TextureId, Ui,
+    UiBuilder, Vec2,
     emath::{GuiRounding, RectAlign},
     pos2, vec2,
 };
@@ -28,7 +28,6 @@ use miuix::{
 const TITLE: &str = "Glass Component";
 const GLASS: TextureId = TextureId::User(u64::MAX - 1);
 const PROGRESSIVE: TextureId = TextureId::User(u64::MAX - 3);
-const FOREGROUND: TextureId = TextureId::User(u64::MAX - 4);
 const TABS: [&[&str]; 4] = [
     &["Sound", "Haptics"],
     &["Home", "Widget", "Theme", "Paper"],
@@ -37,12 +36,8 @@ const TABS: [&[&str]; 4] = [
 ];
 const TAB_HEIGHTS: [f32; 4] = [40., 35., 40., 40.];
 const BAR_HEIGHT: f32 = 54.;
-const NAV: [Symbol; 4] = [
-    Symbol::Desktop,
-    Symbol::Add,
-    Symbol::Image,
-    Symbol::Settings,
-];
+const BAR_MARGIN: f32 = 24.;
+const NAV: [Symbol; 4] = [Symbol::Home, Symbol::Add, Symbol::Image, Symbol::Settings];
 const ACTIONS: [Symbol; 4] = [
     Symbol::Share,
     Symbol::MoveFile,
@@ -78,6 +73,7 @@ pub struct GlassPage {
     pub(crate) squircle: bool,
     pub(crate) blur: bool,
     pub(crate) title_obstruction: Option<f32>,
+    pub(crate) bar_top: f32,
     pub(crate) search_insets: [f32; 2],
     finish: Finish,
     material: usize,
@@ -115,6 +111,7 @@ impl Default for GlassPage {
             squircle: true,
             blur: true,
             title_obstruction: None,
+            bar_top: GlassTopAppBar::MIN_TOP_INSET,
             search_insets: [0.; 2],
             finish: Finish {
                 alpha: 1.,
@@ -156,7 +153,7 @@ impl Default for GlassPage {
 fn bottom_bar_rect(screen: Rect, density: f32) -> Rect {
     let height = BAR_HEIGHT.round_to_pixels(density);
     let gap = 21_f32.round_to_pixels(density);
-    let width = (screen.width() - 48.).clamp(
+    let width = (screen.width() - 2. * BAR_MARGIN).clamp(
         1.,
         GlassNavigationBar::max_width(NAV.len()) + BAR_HEIGHT + 12.,
     );
@@ -175,11 +172,10 @@ struct HeaderLayout {
 }
 
 impl HeaderLayout {
-    fn measure(ui: &Ui, pinned_rows: usize) -> Self {
+    fn measure(ui: &Ui, top: f32, pinned_rows: usize) -> Self {
         // The sidebar can narrow this destination without changing the window class.
-        let wide = crate::demo::Demo::is_wide(ui.ctx().screen_rect().size());
-        let (mut fixed, travel) =
-            bar_dimensions(ui, TITLE, "", GlassTopAppBar::MIN_TOP_INSET, true, wide);
+        let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
+        let (mut fixed, travel) = bar_dimensions(ui, TITLE, "", top, true, wide);
         if pinned_rows > 0 {
             fixed += 6.;
             for &height in &TAB_HEIGHTS[..pinned_rows] {
@@ -218,24 +214,38 @@ impl GlassPage {
             .progressive_capture(crate::pages::search_header_capture)
             .foreground_filter(crate::gpu::popup_filter);
         let (opacity, scale, blur) = search.page_transition(ui.ctx());
+        let covered = self.search || scale < 1.;
         let mut page = ui.new_child(
             UiBuilder::new()
                 .id_salt("glass-page")
-                .max_rect(ui.max_rect()),
+                .ui_stack_info(miuix::nav::page_stack_info(ui, !covered))
+                .max_rect(bounds),
         );
-        if self.search || scale < 1. {
+        if covered {
             page.disable();
+            page.set_opacity(ui.opacity());
         }
-        page.set_opacity(ui.opacity() * opacity);
         // The search surface and modal stack draw independently. Keep their
         // material, but skip the page (including blur callbacks) at zero alpha.
         // The scroll area restores its offset from the same ID on fade-in.
         crate::gpu::glass_preview(ui.ctx(), self.material);
-        let back = page.opacity() > 0. && self.content(&mut page, effects, scale, blur);
+        let was_searching = self.search;
+        let back =
+            opacity > 0. && page.opacity() > 0. && self.content(&mut page, effects, scale, blur);
+        if opacity > 0. && opacity < 1. {
+            // Scaffold fades as a single layer over the route's solid surface.
+            // Fade the composed page once, including overlapping ink and glass.
+            ui.painter().rect_filled(
+                bounds,
+                0.,
+                Palette::of(ui).page_surface.gamma_multiply(1. - opacity),
+            );
+        }
         if ui.is_enabled() {
             self.overlays(ui);
             // The empty results layer sits below the sidebar through exit.
             self.search_layer = search
+                .defer_entry(!was_searching && self.search)
                 .show(ui.ctx(), &mut self.search, &mut self.query, |ui, _| {
                     ui.layer_id()
                 })
@@ -255,7 +265,8 @@ impl GlassPage {
             effects.background(ui, screen.expand(5.));
         }
         let pinned = self.placement == 0;
-        let layout = HeaderLayout::measure(ui, if pinned { self.count + 1 } else { 0 });
+        let layout =
+            HeaderLayout::measure(ui, self.bar_top, if pinned { self.count + 1 } else { 0 });
         let key = ui.make_persistent_id("glass-title-motion");
         let mut motion = ui
             .data(|d| d.get_temp::<TitleMotion>(key))
@@ -270,6 +281,7 @@ impl GlassPage {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.set_width(screen.width());
+                ui.set_min_height(screen.height() + layout.travel);
                 ui.add_space(layout.height(0.));
                 if !pinned {
                     ui.add(SmallTitle::new("TabRow"));
@@ -280,8 +292,7 @@ impl GlassPage {
                 }
                 self.preferences(ui);
                 ui.add_space(94.);
-                ui.set_min_height(screen.height() + layout.travel);
-                ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+                TitleMotion::wheel_pending(ui)
             });
         // TitleMotion attaches the single scrollbar with floating-point
         // insets, including all pinned tabs and the visible title.
@@ -306,7 +317,7 @@ impl GlassPage {
             0.
         };
         let layer = ui.layer_id();
-        let start = (scale < 1.).then(|| ui.ctx().graphics_mut(|g| g.entry(layer).next_idx()));
+        let start = (scale < 1. || blur > 0.).then(|| ui.painter().add(egui::Shape::Noop));
         let (back, band) = self.top_bar(ui, screen, layout, offset);
         if let Some(start) = start {
             let transform =
@@ -315,15 +326,9 @@ impl GlassPage {
                 let shapes = graphics.entry(layer);
                 shapes.transform_range(start, shapes.next_idx(), transform);
             });
-            if blur > 0. {
-                let viewport = ui.ctx().screen_rect();
-                let uv = Rect::from_min_max(
-                    ((band.min - viewport.min) / viewport.size()).to_pos2(),
-                    ((band.max - viewport.min) / viewport.size()).to_pos2(),
-                );
-                ui.painter()
-                    .image(FOREGROUND, band, uv, C::WHITE.gamma_multiply(blur));
-            }
+            // glassSearchBarTransition blurs the recorded header by up to
+            // 50 physical pixels. GlassPage fades the entire Scaffold later.
+            crate::gpu::popup_filter(ui.painter(), start, band, 1., 50. * blur);
         }
         self.bottom_bar(ui, screen);
         back
@@ -376,7 +381,9 @@ impl GlassPage {
         let mut close = false;
         let mut search = false;
         let mut settings = None;
-        let mut bar = GlassTopAppBar::new(TITLE).expandable(!layout.wide);
+        let mut bar = GlassTopAppBar::new(TITLE)
+            .top_inset(self.bar_top)
+            .expandable(!layout.wide);
         if let Some(x) = self.title_obstruction {
             bar = bar.center_obstruction_start(x);
         }
@@ -389,7 +396,7 @@ impl GlassPage {
             .show_alternate_buttons(self.alternate)
             .alternate_navigation_icon(|nav| {
                 close = nav
-                    .icon_button(Symbol::Close1, "Close action mode")
+                    .icon_button(Symbol::Close, "Close action mode")
                     .clicked();
             })
             .alternate_actions(|_| {})
@@ -426,7 +433,8 @@ impl GlassPage {
     }
 
     fn bottom_bar(&mut self, ui: &mut Ui, screen: Rect) {
-        let rect = bottom_bar_rect(screen, ui.pixels_per_point());
+        let density = ui.pixels_per_point();
+        let rect = bottom_bar_rect(screen, density);
         let nav_id = ui.id().with("bottom-navigation");
         miuix::glass_navigation_transition(
             ui,
@@ -437,21 +445,31 @@ impl GlassPage {
             Some(crate::gpu::bar_filter),
             |ui| self.navigation_bar(ui, rect),
         );
-        let actions = Rect::from_center_size(
-            rect.center(),
-            vec2(
-                rect.width()
-                    .min(GlassNavigationBar::max_width(ACTIONS.len())),
-                rect.height(),
-            ),
+        // GlassPage pads each side before the action Box applies widthIn
+        // and BottomCenter. Resolve the odd spare pixel in that outer Box.
+        let screen_px = (screen.width() * density).round();
+        let limit_px = (GlassNavigationBar::max_width(ACTIONS.len()) * density).round();
+        let width_px = (screen_px - 2. * (BAR_MARGIN * density).round()).clamp(0., limit_px);
+        let left = screen.left() + ((screen_px - width_px) * 0.5).round() / density;
+        let actions = Rect::from_min_size(
+            pos2(left, rect.top()),
+            vec2(width_px / density, rect.height()),
         );
-        let mut bar = ui.new_child(UiBuilder::new().id_salt("bottom-actions").max_rect(actions));
+        // heightIn is a minimum. Let wrapped captions grow upward without
+        // a second measurement or changing the navigation inset.
+        let mut bar = ui.new_child(
+            UiBuilder::new()
+                .id_salt("bottom-actions")
+                .max_rect(actions)
+                .layout(egui::Layout::bottom_up(ui.layout().horizontal_placement())),
+        );
         // GlassPage.kt leaves the action callbacks empty. Only the ActionBar
         // preference changes which bar is shown.
         GlassActionBar::new(&["Share", "Move", "Delete", "More"])
             .icons(&ACTIONS)
             .visible(self.actions)
             .enter_delay_millis(100)
+            .min_height(rect.height())
             .horizontal_margin(0.)
             .squircle_enabled(self.squircle)
             .default_window_insets_padding(false)
@@ -531,8 +549,6 @@ impl Finish {
         miuix::GlassTransformPopup::anchored(anchor)
             .foreground_filter(crate::gpu::popup_filter)
             .align(align)
-            .width(244.)
-            .padding(Margin::same(8))
             .surface(self.surface(dark))
             .show(content);
     }
@@ -546,65 +562,12 @@ impl Finish {
         labels: &[&str],
     ) {
         let mut preference = miuix::GlassDropdownPreference::new(title, selected, labels)
-            .width(244.)
             .surface(self.surface(ui.visuals().dark_mode));
         if let Some(text) = summary {
             preference = preference.summary(text);
         }
         preference.show(ui);
     }
-}
-
-fn choices(ui: &mut Ui, selected: &mut usize, labels: &[&str]) -> bool {
-    let mut changed = false;
-    for (i, label) in labels.iter().enumerate() {
-        if menu_item(ui, label, *selected == i) {
-            *selected = i;
-            changed = true;
-        }
-    }
-    changed
-}
-
-fn menu_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
-    let p = Palette::of(ui);
-    let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::click());
-    if hit.hovered() || hit.has_focus() || selected {
-        ui.painter().rect_filled(
-            r,
-            14.,
-            if selected {
-                p.primary.gamma_multiply(0.11)
-            } else {
-                p.on_surface.gamma_multiply(0.06)
-            },
-        );
-    }
-    let ink = if selected { p.primary } else { p.on_surface };
-    ui.painter_at(r).text(
-        r.left_center() + vec2(12., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(16.),
-        ink,
-    );
-    if selected {
-        Symbol::Ok.paint(
-            ui.painter(),
-            Rect::from_center_size(r.right_center() - vec2(22., 0.), Vec2::splat(21.)),
-            ink,
-        );
-    }
-    hit.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::RadioButton,
-            hit.enabled(),
-            selected,
-            label,
-        )
-    });
-    hit.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
 }
 
 fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
@@ -656,6 +619,20 @@ impl GlassPage {
         }
     }
 
+    // GlassPage.kt uses SpaceBetween. Place each button at an integral
+    // offset within the padded row, including when the middle gap is odd.
+    fn popup_button(row: Rect, index: usize, ppp: f32) -> Rect {
+        let inset = (16. * ppp).round();
+        let side = (44. * ppp).round();
+        let span = (row.width() * ppp).round() - 2. * inset - side;
+        let dx = inset + (span * index as f32 * 0.5).round();
+        let left = ((row.left() * ppp).round() + dx) / ppp;
+        Rect::from_min_size(
+            pos2(left, row.center().y - side * 0.5 / ppp),
+            Vec2::splat(side / ppp),
+        )
+    }
+
     fn preferences(&mut self, ui: &mut Ui) {
         let finish = self.finish;
         group(ui, "Popup", |ui| {
@@ -669,18 +646,12 @@ impl GlassPage {
             .into_iter()
             .enumerate()
             {
-                let center = pos2(
-                    egui::lerp((rect.left() + 38.)..=(rect.right() - 38.), i as f32 * 0.5),
-                    rect.center().y,
-                );
-                let mut child = ui.new_child(
-                    UiBuilder::new()
-                        .id_salt(labels[i])
-                        .max_rect(Rect::from_center_size(center, Vec2::splat(44.))),
-                );
+                let bounds = Self::popup_button(rect, i, ui.pixels_per_point());
+                let mut child = ui.new_child(UiBuilder::new().id_salt(labels[i]).max_rect(bounds));
                 let anchor = miuix::GlassPopupAnchor::show(&mut child, |ui| {
                     ui.add(
                         GlassIconButton::new(Symbol::More, labels[i])
+                            .size(bounds.width())
                             .icon_size(28.)
                             .fill(C::TRANSPARENT)
                             .stroke(false)
@@ -688,8 +659,13 @@ impl GlassPage {
                     )
                 });
                 finish.popup(&anchor, ui.visuals().dark_mode, align, |ui| {
-                    if choices(ui, &mut self.sort, &ORDER) {
-                        ui.close();
+                    // GlassPage keeps the aligned menu open after a choice.
+                    for (index, label) in ORDER.iter().enumerate() {
+                        let item = miuix::GlassPopupItem::new(label).selected(self.sort == index);
+                        if ui.add(item).clicked() {
+                            self.sort = index;
+                            ui.ctx().request_repaint();
+                        }
                     }
                 });
             }
@@ -732,7 +708,6 @@ impl GlassPage {
                 miuix::GlassDropdownPreference::from_entries("Grouped Dropdown", &entries)
                     .summary("Multiple option groups with dividers")
                     .collapse_on_selection(false)
-                    .width(244.)
                     .surface(finish.surface(ui.visuals().dark_mode))
                     .show(ui);
             if let Some((group, index)) = grouped.activated {
@@ -858,14 +833,14 @@ fn decimal(value: f32) -> String {
 
 impl GlassPage {
     fn overlays(&mut self, ui: &mut Ui) {
+        let stroke = self.finish.edge_stroke(Palette::of(ui).dark);
         crate::examples::dialog::glass_dialogs(
             ui,
             &mut self.dialog,
             &mut self.nested,
             &mut self.dialog_text,
-            self.finish.stroke != 0,
+            stroke,
         );
-        let stroke = self.finish.edge_stroke(Palette::of(ui).dark);
         self.sheets
             .show(ui, &mut self.sheet, &mut self.half, stroke);
     }
@@ -939,8 +914,11 @@ mod tests {
                         .frame(Frame::NONE)
                         .show(ctx, |ui| {
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
-                            let layout =
-                                HeaderLayout::measure(ui, if pinned { page.count + 1 } else { 0 });
+                            let layout = HeaderLayout::measure(
+                                ui,
+                                page.bar_top,
+                                if pinned { page.count + 1 } else { 0 },
+                            );
                             page.top_bar(ui, screen, layout, offset);
                         });
                 },

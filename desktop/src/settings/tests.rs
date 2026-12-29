@@ -288,6 +288,32 @@ fn about_back_dismisses_the_variant_picker_before_the_sheet() {
 }
 
 #[test]
+fn holding_back_after_dismissing_the_picker_keeps_the_effect_sheet_open() {
+    let mut page = Page::new(vec2(420., 860.));
+    page.click(page.logo().unwrap().center());
+    page.settle();
+    page.click(page.center("Effect Variant"));
+    page.settle();
+    assert!(egui::Popup::is_any_open(&page.ctx));
+    let back = |pressed| Event::Key {
+        key: Key::BrowserBack,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    page.frame(vec![back(true)]);
+    assert!(!egui::Popup::is_any_open(&page.ctx));
+    // egui marks further presses as repeats until a release arrives.
+    page.frame(vec![back(true)]);
+    assert!(page.settings.about_state.sheet);
+    page.frame(vec![back(false)]);
+    page.key(Key::BrowserBack);
+    assert!(!page.settings.about_state.sheet);
+    assert_eq!(page.settings.sub, 2);
+}
+
+#[test]
 fn about_links_use_the_rust_project_and_gpl_viewer() {
     let mut page = Page::new(vec2(410., 860.));
     for (name, url) in [

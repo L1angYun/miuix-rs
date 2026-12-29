@@ -2,7 +2,7 @@
 // DialogMotion.kt, DialogContentLayout.kt and DialogPredictiveBackTest.kt.
 
 use super::*;
-use egui::{Event, PointerButton, Pos2, RawInput, Sense, pos2};
+use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Sense, pos2};
 
 const PHONE: Vec2 = Vec2::new(420., 840.);
 const DESKTOP: Vec2 = Vec2::new(960., 640.);
@@ -20,7 +20,7 @@ fn both_breakpoints_are_inclusive_and_an_explicit_mode_takes_priority() {
         (desktop.width, desktop.height, desktop.bottom),
         (420., 320., 12.)
     );
-    assert_eq!(desktop.margin, Margin::same(24));
+    assert_eq!(desktop.margin, Vec2::splat(24.));
     for size in [vec2(839., 480.), vec2(840., 479.)] {
         let phone = Bounds::new(&dialog, size);
         assert!(!phone.centered);
@@ -37,10 +37,94 @@ fn both_breakpoints_are_inclusive_and_an_explicit_mode_takes_priority() {
     assert_eq!((compact.width, compact.height), (300., 610.));
     let tiny = Bounds::new(&dialog.large_screen(true), vec2(18., 11.));
     assert!(tiny.centered);
-    assert_eq!(
-        (tiny.width, tiny.height, tiny.margin),
-        (1., 1., Margin::ZERO)
-    );
+    assert_eq!((tiny.width, tiny.height, tiny.margin), (1., 1., Vec2::ZERO));
+}
+
+#[test]
+fn pointer_dialog_uses_the_first_render_frame_for_both_panel_and_scrim() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("timed dialog");
+        let mut open = false;
+        let mut frame = |time, events| {
+            let mut center = Pos2::ZERO;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let trigger = ui.button("Open");
+                        center = trigger.rect.center();
+                        if trigger.clicked() {
+                            open = true;
+                            ctx.request_discard("Reflow on activation");
+                        }
+                    });
+                    let body = |ui: &mut Ui| ui.add_space(120.);
+                    if glass {
+                        Dialog::glass("").id(id).show(ctx, &mut open, body);
+                    } else {
+                        Dialog::new("").id(id).show_open(ctx, &mut open, body);
+                    }
+                },
+            );
+            let state = ctx.data(|d| d.get_temp::<State>(id.with("miuix.dialog")));
+            (center, state.map(|s| s.motion))
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let trigger = frame(0., vec![]).0;
+        frame(
+            0.1,
+            vec![Event::PointerMoved(trigger), button(trigger, true)],
+        );
+        frame(0.12, vec![button(trigger, false)]);
+        let first = frame(0.13, vec![]).1.unwrap();
+        assert!(first.is_open());
+        assert_eq!((first.position, first.dim), (0., 0.));
+        frame(0.1467, vec![]);
+        let entering = frame(0.1634, vec![]).1.unwrap();
+        let mut reference = Motion::new(glass);
+        reference.update(0., true, false, 0., 180., true);
+        reference.update(0.033, true, false, 0., 180., true);
+        near(entering.position, reference.position);
+        near(
+            entering.dim,
+            if glass {
+                0.334
+            } else {
+                1. - (1. - 0.0334_f32 / 0.3).powi(3)
+            },
+        );
+
+        frame(1., vec![]);
+        let outside = pos2(60., 180.);
+        frame(
+            1.1,
+            vec![Event::PointerMoved(outside), button(outside, true)],
+        );
+        frame(1.12, vec![button(outside, false)]);
+        let first = frame(1.145, vec![]).1.unwrap();
+        assert!(!first.is_open());
+        assert_eq!((first.position, first.dim), (1., 1.));
+        let exiting = frame(1.195, vec![]).1.unwrap();
+        assert!(exiting.dim > 0. && exiting.dim < 1.);
+        if glass {
+            near(exiting.dim, 0.5);
+            assert!(exiting.position > 0.5 && exiting.position < 1.);
+        } else {
+            near(exiting.position, 0.75_f32.powi(3));
+        }
+        assert!(frame(2., vec![]).1.is_none());
+    }
 }
 
 #[test]
@@ -392,6 +476,166 @@ fn reduced_motion_honors_dismiss_policy_and_explicit_close() {
 }
 
 #[test]
+fn synchronous_locked_dialog_blocks_scrim_taps_and_allows_an_explicit_close() {
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, PHONE);
+    let pos = screen.min + vec2(24., 24.);
+    let frame = |events, allow, explicit| {
+        let mut close = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(
+                        !ui.interact(screen, Id::new("page"), Sense::click())
+                            .clicked()
+                    );
+                });
+                let modal = Dialog::new("Locked").allow_dismiss(allow).show(ctx, |ui| {
+                    ui.add_space(60.);
+                    if explicit {
+                        ui.close();
+                    }
+                });
+                close |= modal.should_close();
+            },
+        );
+        close
+    };
+    let press = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![], false, false);
+    frame(vec![], false, false);
+    for allow in [false, true] {
+        assert!(!frame(
+            vec![Event::PointerMoved(pos), press(true)],
+            allow,
+            false
+        ));
+        assert_eq!(frame(vec![press(false)], allow, false), allow);
+    }
+    // A save can lock the dialog between pointer-down and release.
+    for modifiers in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT] {
+        assert!(!frame(
+            vec![Event::PointerMoved(pos), press(true)],
+            true,
+            false
+        ));
+        let mut release = key(Key::Escape);
+        for event in &mut release {
+            if let Event::Key {
+                modifiers: keys, ..
+            } = event
+            {
+                *keys = modifiers;
+            }
+        }
+        release.push(press(false));
+        assert!(!frame(release, false, false));
+        assert!(!ctx.memory(|m| m.has_focus(Id::new("page"))));
+        ctx.input(|i| {
+            assert!(!i.key_pressed(Key::Escape));
+            assert!(i.key_released(Key::Escape));
+        });
+    }
+    assert!(!frame(key(Key::Escape), false, false));
+    assert!(frame(vec![], false, true));
+}
+
+#[test]
+fn synchronous_dialog_consumes_only_unmodified_browser_back_presses_and_keeps_releases() {
+    let ctx = Context::default();
+    let frame = |events| {
+        let mut close = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                close |= Dialog::new("Owner")
+                    .show(ctx, |ui| ui.add_space(60.))
+                    .should_close();
+            },
+        );
+        close
+    };
+    frame(vec![]);
+    frame(vec![]);
+    for modifiers in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::NONE] {
+        let mut events = key(Key::BrowserBack);
+        for event in &mut events {
+            if let Event::Key {
+                modifiers: current, ..
+            } = event
+            {
+                *current = modifiers;
+            }
+        }
+        events.extend(key(Key::F4));
+        let back = modifiers == Modifiers::NONE;
+        assert_eq!(frame(events), back);
+        ctx.input(|i| {
+            assert_eq!(i.key_pressed(Key::BrowserBack), !back);
+            assert!(i.key_released(Key::BrowserBack) && i.key_pressed(Key::F4));
+        });
+    }
+}
+
+#[test]
+fn one_hardware_back_dismisses_only_the_inner_dialog_even_with_key_aliases_and_repeats() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut parent = true;
+    let mut child = false;
+    let mut frame = |events, add_child| {
+        child |= add_child;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                Dialog::new("parent").show_open(ctx, &mut parent, |ui| ui.label("parent"));
+                Dialog::glass("child").show(ctx, &mut child, |ui| ui.label("child"));
+                assert!(
+                    !ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack))
+                );
+                assert!(!ctx.input_mut(crate::nav::take_discrete_back));
+            },
+        );
+        (parent, child)
+    };
+    let side = |pressed| Event::PointerButton {
+        pos: PHONE.to_pos2() * 0.5,
+        button: PointerButton::Extra1,
+        modifiers: Modifiers::NONE,
+        pressed,
+    };
+    let aliases = || vec![key(Key::Escape).remove(0), key(Key::BrowserBack).remove(0)];
+    frame(vec![], false);
+    frame(vec![], true);
+    frame(vec![], false);
+    let mut down = aliases();
+    down.push(side(true));
+    assert_eq!(frame(down, false), (true, false));
+    // egui marks these as repeats while both physical keys remain down.
+    assert_eq!(frame(aliases(), false), (true, false));
+    assert_eq!(frame(vec![side(false)], false), (true, false));
+    assert_eq!(frame(vec![side(true)], false), (false, false));
+}
+
+#[test]
 fn consecutive_back_events_visit_only_the_live_top_dialog() {
     for animate in [false, true] {
         let ctx = Context::default();
@@ -461,7 +705,7 @@ fn consecutive_back_events_visit_only_the_live_top_dialog() {
         frame(4.2, None, None);
         assert!(!ctx.has_requested_repaint());
         let key = BackLayer::registry(&ctx);
-        assert!(ctx.data(|data| data.get_temp::<Vec<BackLayer>>(key).is_none()));
+        assert!(ctx.data(|data| data.get_temp::<BackLayers>(key).is_none()));
     }
 }
 
@@ -525,6 +769,116 @@ fn locked_top_dialog_consumes_back_until_explicitly_hidden() {
 }
 
 #[test]
+fn held_back_does_not_close_the_owner_and_a_fresh_mouse_back_does() {
+    for sheet in [false, true] {
+        for back in [Key::Escape, Key::BrowserBack] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut open = [true, false];
+            let mut frame = |events, mount| {
+                open[1] |= mount;
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let body = |ui: &mut Ui| ui.add_space(240.);
+                        if sheet {
+                            crate::sheets::BottomSheet::new("owner").window(true).show(
+                                ctx,
+                                &mut open[0],
+                                body,
+                            );
+                        } else {
+                            Dialog::new("Owner")
+                                .window(true)
+                                .show_open(ctx, &mut open[0], body);
+                        }
+                        Dialog::new("Child")
+                            .window(true)
+                            .show_open(ctx, &mut open[1], |ui| ui.add_space(80.));
+                    },
+                );
+                assert!(!ctx.input(|i| i.key_pressed(back)));
+                open
+            };
+            frame(vec![], false);
+            frame(vec![], true);
+            frame(vec![], false);
+            let press = |pressed| Event::Key {
+                key: back,
+                physical_key: Some(back),
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(frame(vec![press(true)], false), [true, false]);
+            frame(vec![], false);
+            // egui marks another down without a release as auto-repeat.
+            assert_eq!(frame(vec![press(true)], false), [true, false]);
+            assert!(crate::take_window_popup(&ctx));
+            frame(vec![press(false)], false);
+            let mouse = Event::PointerButton {
+                pos: PHONE.to_pos2() / 2.,
+                button: PointerButton::Extra1,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(frame(vec![mouse], false), [false, false]);
+            frame(vec![], false);
+            assert!(!crate::take_window_popup(&ctx));
+        }
+    }
+}
+
+#[test]
+fn detached_dialog_actions_follow_owner_direction_while_system_insets_stay_physical() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        for rtl in [false, false, true, false] {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let align = if rtl { Align::Max } else { Align::Min };
+                        ui.with_layout(egui::Layout::top_down(align), |owner| {
+                            let actions = |ui: &mut Ui| {
+                                assert_eq!(crate::controls::reading_rtl(ui), rtl);
+                                ui.horizontal(|ui| {
+                                    let cancel = ui.button("Cancel");
+                                    let confirm = ui.button("Confirm");
+                                    assert_eq!(
+                                        cancel.rect.center().x > confirm.rect.center().x,
+                                        rtl
+                                    );
+                                });
+                            };
+                            let output = if glass {
+                                Dialog::glass("Actions")
+                                    .horizontal_insets(36., 12.)
+                                    .show_in_ui(owner, &mut open, actions)
+                            } else {
+                                Dialog::new("Actions")
+                                    .horizontal_insets(36., 12.)
+                                    .show_in_ui(owner, &mut open, actions)
+                            };
+                            near(output.rect.unwrap().center().x, PHONE.x * 0.5 + 12.);
+                        });
+                    });
+                },
+            );
+        }
+    }
+}
+
+#[test]
 fn keyboard_and_asymmetric_system_bars_move_the_panel_without_changing_breakpoints() {
     for (size, insets, x, y) in [
         (vec2(400., 800.), true, 210., 488.),
@@ -560,6 +914,47 @@ fn keyboard_and_asymmetric_system_bars_move_the_panel_without_changing_breakpoin
             near(rect.width(), if insets { 336. } else { 376. });
         }
         assert!(rect.top() >= 40.);
+    }
+}
+
+#[test]
+fn custom_dialog_padding_preserves_large_and_fractional_pixel_insets() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        let margin = vec2(152.5, 18.5);
+        for _ in 0..2 {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(2.);
+            let _ = ctx.run(input, |ctx| {
+                let body = |ui: &mut Ui| {
+                    near(ui.available_width(), 560. - 2. * margin.x);
+                    ui.allocate_space(vec2(ui.available_width(), 40.));
+                };
+                let output = if glass {
+                    Dialog::glass("")
+                        .max_width(560.)
+                        .inside_margin(margin)
+                        .show(ctx, &mut open, body)
+                } else {
+                    Dialog::new("")
+                        .max_width(560.)
+                        .inside_margin(margin)
+                        .show_open(ctx, &mut open, body)
+                };
+                let panel = output.rect.unwrap();
+                near(panel.width(), 560.);
+                near(panel.height(), 40. + 2. * margin.y);
+            });
+        }
     }
 }
 
@@ -687,6 +1082,117 @@ fn long_content_scrolls_inside_the_panel_and_reopening_resets_the_viewport() {
         assert!(frame(0.4, vec![], false).finished);
         let reopened = frame(0.5, vec![], true);
         assert_eq!(reopened.inner, rest.inner);
+    }
+}
+
+#[test]
+fn shrinking_a_scrollable_dialog_moves_the_text_input_with_its_picture() {
+    for glass in [false, true] {
+        for viewport in [PHONE, DESKTOP] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let screen = Rect::from_min_size(pos2(10., 20.), viewport);
+            let mut text = String::new();
+            let mut open = true;
+            let mut frame = |spacer, events| {
+                let mut sample = None;
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let body = |ui: &mut Ui| {
+                            ui.add_space(spacer);
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut text)
+                                    .desired_width(ui.available_width()),
+                            );
+                            (edit.id, edit.interact_rect)
+                        };
+                        let result = if glass {
+                            Dialog::glass("").show(ctx, &mut open, body)
+                        } else {
+                            Dialog::new("").show_open(ctx, &mut open, body)
+                        };
+                        assert!(!result.dismiss_requested);
+                        sample = Some((result.rect.unwrap(), result.inner.unwrap()));
+                    },
+                );
+                sample.unwrap()
+            };
+            frame(viewport.y, vec![]);
+            let (large, _) = frame(viewport.y, vec![]);
+            let (compact, (field, hit)) = frame(0., vec![]);
+            assert!(compact.height() < large.height());
+            let pos = compact.center();
+            assert!(
+                hit.contains(pos),
+                "glass={glass}: {hit:?} missed {compact:?}"
+            );
+            let press = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            frame(0., vec![Event::PointerMoved(pos), press(true)]);
+            frame(0., vec![press(false)]);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(field));
+            frame(0., vec![Event::Text("x".into())]);
+            assert_eq!(text, "x");
+        }
+    }
+}
+
+#[test]
+fn tab_reveals_the_last_permission_action_on_a_short_landscape_screen() {
+    for window in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360., 168.));
+        let mut open = true;
+        let mut frame = |time, events| {
+            let mut sample = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let dialog = Dialog::new("")
+                        .window(window)
+                        .show_open(ctx, &mut open, |ui| {
+                            ui.spacing_mut().item_spacing.y = 12.;
+                            ui.add(crate::Button::new("Allow Once").primary());
+                            let middle = ui.add(crate::Button::new("Always Allow"));
+                            if time == 1. {
+                                middle.request_focus();
+                            }
+                            let deny = ui.add(crate::Button::new("Deny"));
+                            if deny.clicked() {
+                                ui.close();
+                            }
+                            (deny.id, deny.interact_rect.contains(deny.rect.center()))
+                        });
+                    sample = Some((dialog.inner.unwrap(), dialog.dismiss_requested));
+                },
+            );
+            sample.unwrap()
+        };
+        frame(0., vec![]);
+        frame(0.5, vec![]);
+        let ((deny, visible), _) = frame(1., vec![]);
+        assert!(!visible);
+        frame(1.1, key(Key::Tab));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(deny));
+        frame(1.5, vec![]);
+        let ((_, visible), _) = frame(2., vec![]);
+        assert!(visible);
+        assert!(frame(2.1, key(Key::Enter)).1);
     }
 }
 
@@ -950,12 +1456,9 @@ fn a_settled_panel_reuses_recording_storage_and_exit_rebinds_default_text() {
 }
 
 #[cfg(windows)]
-#[test]
-fn misans_and_icon_pages_survive_cache_eviction_until_glass_exit_finishes() {
-    use crate::typography::{FontWeight, MeshLabels, set_platform_metrics};
-    let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf") else {
-        return;
-    };
+fn misans_context() -> Option<Context> {
+    use crate::typography::{FontWeight, set_platform_metrics};
+    let bytes = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf").ok()?;
     let ctx = Context::default();
     let mut fonts = egui::FontDefinitions::default();
     fonts
@@ -968,6 +1471,81 @@ fn misans_and_icon_pages_survive_cache_eviction_until_glass_exit_finishes() {
     }
     ctx.set_fonts(fonts);
     set_platform_metrics(&ctx, true);
+    Some(ctx)
+}
+
+#[cfg(windows)]
+#[test]
+fn centered_header_masks_use_the_panel_axis_even_when_galley_bounds_are_asymmetric() {
+    use crate::typography::{MeshLabels, paint_galley};
+    let Some(ctx) = misans_context() else {
+        return;
+    };
+    let title = "Dialog";
+    let summary = "Blurred background with the dialog's own three-layer material.";
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / 1.75)),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&input.viewport_id)
+        .unwrap()
+        .native_pixels_per_point = Some(1.75);
+    let frame = || {
+        ctx.run(input.clone(), |ctx| {
+            Dialog::new(title).summary(summary).show(ctx, |ui| {
+                // Reference ink anchored to the physical screen axis. A second
+                // correction for the galley bounds changes the atlas UV phase.
+                let painter = ctx.debug_painter();
+                let styles = TextStyles::of(ui);
+                let c = Colors::of(ui);
+                for (text, style, ink) in [
+                    (title, styles.title4.medium(), c.on_background),
+                    (summary, styles.body1, c.on_surface_secondary),
+                ] {
+                    let mut job = style.layout_job(ui, text, ink, ui.available_width());
+                    job.halign = Align::Center;
+                    let line = painter.layout_job(job);
+                    let axis = pos2(ctx.screen_rect().center().x, 32.);
+                    paint_galley(&painter, axis, line, ink);
+                }
+            });
+        })
+    };
+    let _ = frame();
+    let _ = frame();
+    let (output, labels) = MeshLabels::capture(frame);
+    for text in [title, summary] {
+        let profiles = output
+            .shapes
+            .iter()
+            .filter_map(|entry| {
+                let Shape::Mesh(mesh) = &entry.shape else {
+                    return None;
+                };
+                let line = labels.get(mesh)?;
+                (line.text() == text).then(|| {
+                    assert_eq!(line.rows.len(), if text == title { 1 } else { 2 });
+                    mesh.vertices
+                        .iter()
+                        .map(|v| (v.pos.x, v.uv))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(profiles.len(), 2, "{text}");
+        assert_eq!(profiles[0], profiles[1], "{text}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn misans_and_icon_pages_survive_cache_eviction_until_glass_exit_finishes() {
+    use crate::typography::MeshLabels;
+    let Some(ctx) = misans_context() else {
+        return;
+    };
     let frame = |time, mut open| {
         ctx.run(
             RawInput {
@@ -1021,6 +1599,76 @@ fn misans_and_icon_pages_survive_cache_eviction_until_glass_exit_finishes() {
         assert!(gone.textures_delta.free.contains(&id));
         assert!(ctx.tex_manager().read().meta(id).is_none());
     }
+}
+
+#[test]
+fn glass_dialog_fades_one_opaque_group_and_honors_explicit_surface_alpha() {
+    let ctx = Context::default();
+    let texture = egui::TextureId::User(921);
+    crate::glass_popup::set_glass_popup_filter(&ctx, |painter, _, _, alpha, radius| {
+        assert_eq!(painter.opacity(), 1.);
+        assert_eq!(radius, 0.);
+        painter.ctx().data_mut(|d| {
+            let prior = d.get_temp::<f32>(Id::new("dialog group"));
+            assert!(prior.is_none(), "only one opacity group per pass");
+            d.insert_temp(Id::new("dialog group"), alpha);
+        });
+    });
+    let frame = |time, mut open, opacity: Option<f32>| {
+        let output = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, DESKTOP)),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.data_mut(|d| d.remove::<f32>(Id::new("dialog group")));
+                ctx.data_mut(|d| d.remove::<Color32>(Id::new("dialog input scrim")));
+                let mut dialog = Dialog::glass("Test")
+                    .backdrop_texture(texture)
+                    .capture_backdrop(|painter, scrim| {
+                        painter.ctx().data_mut(|d| {
+                            d.insert_temp(Id::new("dialog input scrim"), scrim);
+                        });
+                    });
+                if let Some(value) = opacity {
+                    dialog = dialog.surface_alpha(value);
+                }
+                dialog.show(ctx, &mut open, |ui| {
+                    ui.label("Sharp foreground");
+                });
+            },
+        );
+        let group = ctx.data_mut(|d| d.remove_temp::<f32>(Id::new("dialog group")));
+        let scrim = ctx.data_mut(|d| d.remove_temp::<Color32>(Id::new("dialog input scrim")));
+        if time == 0.05 || time == 1.15 {
+            assert_eq!(scrim, Some(Color32::from_black_alpha(26)));
+        }
+        if time == 1. {
+            assert_eq!(scrim, Some(crate::GlassDialogDefaults::SCRIM_COLOR));
+        }
+        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let alpha = jobs.iter().find_map(|job| match &job.primitive {
+            egui::epaint::Primitive::Mesh(m) if m.texture_id == texture => {
+                m.vertices.iter().map(|v| v.color.a()).max()
+            }
+            _ => None,
+        });
+        (group, alpha)
+    };
+    frame(0., true, None);
+    let (group, surface) = frame(0.05, true, None);
+    assert!(group.is_some_and(|a| a > 0. && a < 1.));
+    assert_eq!(surface, Some(255));
+    assert_eq!(frame(1., true, None), (None, Some(255)));
+    assert_eq!(frame(1.01, true, Some(0.5)), (None, Some(128)));
+    frame(1.02, true, None);
+    frame(1.1, false, None);
+    frame(1.15, false, None);
+    let (group, surface) = frame(1.2, false, None);
+    near(group.unwrap(), 0.125);
+    assert_eq!(surface, Some(255));
+    assert_eq!(frame(1.5, false, None), (None, None));
 }
 
 #[test]
@@ -1078,4 +1726,62 @@ fn glass_capture_precedes_the_scrim_and_stays_in_screen_space_through_exit() {
     assert_eq!(exiting.len(), 2);
     assert!(exiting[1].a() < glass[1].a());
     assert_eq!(frame(1.5, false, true), (false, vec![]));
+}
+
+#[test]
+fn a_narrow_titleless_body_and_its_live_hit_target_share_the_panel_center() {
+    for glass in [false, true] {
+        for viewport in [PHONE, DESKTOP] {
+            let ctx = Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let mut open = true;
+            let mut frame = |width, events| {
+                let mut result = None;
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, viewport)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let action =
+                            |ui: &mut Ui| ui.allocate_exact_size(vec2(width, 44.), Sense::click());
+                        let output = if glass {
+                            Dialog::glass("")
+                                .scrollable(false)
+                                .max_width(320.)
+                                .horizontal_insets(36., 12.)
+                                .show(ctx, &mut open, action)
+                        } else {
+                            Dialog::new("")
+                                .scrollable(false)
+                                .max_width(320.)
+                                .horizontal_insets(36., 12.)
+                                .show_open(ctx, &mut open, action)
+                        };
+                        assert!(!output.dismiss_requested);
+                        let (button, hit) = output.inner.unwrap();
+                        result = Some((output.rect.unwrap(), button, hit.clicked()));
+                    },
+                );
+                result.unwrap()
+            };
+            frame(96., vec![]);
+            for width in [96., 150., 68.] {
+                let (panel, button, _) = frame(width, vec![]);
+                near(panel.width(), width + 48.);
+                near(panel.center().x, viewport.x * 0.5 + 12.);
+                assert_eq!(panel.center(), button.center());
+                let pos = panel.center();
+                let press = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                assert!(!frame(width, vec![Event::PointerMoved(pos), press(true)]).2);
+                assert!(frame(width, vec![press(false)]).2);
+            }
+        }
+    }
 }

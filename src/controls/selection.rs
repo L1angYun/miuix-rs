@@ -97,6 +97,18 @@ pub(super) fn hit(ui: &mut Ui, size: Vec2, interactive: bool) -> Response {
     }
 }
 
+// The interaction collector feeds the next composition. LaunchedEffect
+// and animateFloatAsState then sample their new targets at play time zero,
+// before integrating elapsed time. Keep those stages distinct from the
+// immediate value callback and from direct manipulation during a drag.
+#[derive(Clone, Copy, Default)]
+struct SwitchEffects {
+    updated: Option<u64>,
+    checked: bool,
+    interaction: bool,
+    expanded: bool,
+}
+
 pub(super) fn show_switch(
     ui: &mut Ui,
     value: CheckValue<'_>,
@@ -120,11 +132,21 @@ pub(super) fn show_switch(
     let mut checked = old;
     let position_id = id.with("switch_position");
     let grab_id = id.with("switch_grab");
-    let previous = ui.data(|d| d.get_temp::<Grab>(grab_id));
+    let effects_id = id.with("switch_effects");
+    let (previous, effects) = ui.data_mut(|d| {
+        let previous = d.get_temp::<Grab>(grab_id);
+        let initial = SwitchEffects {
+            checked: old,
+            ..Default::default()
+        };
+        (previous, *d.get_temp_mut_or(effects_id, initial))
+    });
+    let animated = ui.style().animation_time > 0.;
+    let target_position = if animated { effects.checked } else { old };
     // While dragging, the finger owns the thumb. Advancing the spring
     // toward the bound value here would schedule another frame forever.
     let mut position = previous.map_or_else(
-        || spring(ui, position_id, f32::from(old)),
+        || spring(ui, position_id, f32::from(target_position)),
         |grab| grab.position,
     );
     let density = ui.pixels_per_point();
@@ -211,7 +233,7 @@ pub(super) fn show_switch(
             ui.data_mut(|d| d.remove::<Grab>(grab_id));
             position = spring(ui, position_id, f32::from(checked));
         }
-        if position != f32::from(checked) && ui.style().animation_time <= 0. {
+        if position != f32::from(checked) && !animated {
             position = f32::from(checked);
             snap(ui, position_id, position);
         }
@@ -227,17 +249,56 @@ pub(super) fn show_switch(
     if !ui.is_rect_visible(rect) {
         return hit;
     }
-    let active = hit.enabled()
-        && !cancelled
-        && (tracking
-            || hit.is_pointer_button_down_on()
-            || (hit.hovered() && !ui.input(|i| i.any_touches())));
-    let scale = thumb_scale(ui, id.with("thumb_scale"), active);
-    let colors = colors.unwrap_or_else(|| SwitchColors::of(ui));
-    let (track, thumb) = colors.pair(hit.enabled(), checked);
+    let hover = !cancelled && toggle_hover(&hit);
+    let palette = Palette::of(ui);
+    let (overlay, pressed) = if interactive {
+        use crate::actions::{Indication, IndicationSource};
+        let source = IndicationSource::Toggle {
+            hovered: hover,
+            dragging: tracking,
+        };
+        Indication::sample(ui, &hit, palette, source)
+    } else {
+        // A read-only switch only installs hoverable. Its row owns the indication.
+        (Color32::TRANSPARENT, false)
+    };
+    let active = hit.enabled() && !cancelled && (tracking || pressed || hover);
+    // A drag snaps directly to the user's position. On release keep
+    // springing towards the chosen endpoint even if the binding just changed.
+    let selected = if animated && drag.edit.as_ref().is_none_or(|g| g.tap) {
+        old
+    } else {
+        checked
+    };
+    let frame = ui.ctx().cumulative_frame_nr();
+    if effects.updated != Some(frame)
+        && (effects.checked != selected
+            || effects.interaction != active
+            || effects.expanded != active)
+    {
+        let expanded = if animated {
+            effects.interaction
+        } else {
+            active
+        };
+        let next = SwitchEffects {
+            updated: Some(frame),
+            checked: selected,
+            interaction: active,
+            expanded,
+        };
+        ui.data_mut(|d| d.insert_temp(effects_id, next));
+        if animated {
+            ui.ctx().request_repaint();
+        }
+    }
+    let expanded = if animated { effects.expanded } else { active };
+    let scale = thumb_scale(ui, id.with("thumb_scale"), expanded);
+    let colors = colors.unwrap_or_else(|| SwitchColors::from_palette(palette));
+    let (track, thumb) = colors.pair(hit.enabled(), selected);
     let bg = color_spring(ui, id.with("track_color"), track, 0.99, 438.6);
     let fg = color_spring(ui, id.with("thumb_color"), thumb, 1., 1500.);
-    fill_squircle(ui.painter(), rect, 14., bg);
+    Squircle::of(ui).fill_with_overlay(ui.painter(), rect, 14., bg, overlay);
     ui.painter()
         .circle_filled(center(position), diameter * 0.5 * scale, fg);
     focus(ui, &hit, colors.checked_track);
@@ -419,16 +480,28 @@ fn check_pressed(ui: &Ui, hit: &Response) -> bool {
     })
 }
 
-pub(super) fn sink_size(ui: &Ui, hit: &Response) -> f32 {
-    let pressed = check_pressed(ui, hit);
-    crate::typography::platform_dp(ui, 26.)
-        * spring_with(
-            ui,
-            hit.id.with("sink"),
-            if pressed { 0.85 } else { 1. },
-            0.99,
-            986.96,
-        )
+pub(super) fn sink_size(ui: &Ui, hit: &Response, toggle: bool) -> f32 {
+    let mut pressed = check_pressed(ui, hit);
+    let sink = hit.id.with("sink");
+    let scale = |down| if down { 0.85 } else { 1. };
+    if toggle && ui.style().animation_time > 0. {
+        // An idle Animatable starts at play time zero. Interrupting it instead
+        // carries the last painted sample and its velocity into the new spring.
+        let id = hit.id.with("checkbox.down");
+        let starting = ui.memory_mut(|m| {
+            let cache = m.caches.cache::<egui::cache::FramePublisher<Id, ()>>();
+            let down = cache.get(&id).is_some();
+            if pressed {
+                cache.set(id, ());
+            }
+            (pressed != down && crate::motion::spring_at_rest(m, sink, scale(down))).then_some(down)
+        });
+        if let Some(previous) = starting {
+            ui.ctx().request_repaint();
+            pressed = previous;
+        }
+    }
+    crate::typography::platform_dp(ui, 26.) * spring_with(ui, sink, scale(pressed), 0.99, 986.96)
 }
 
 pub(super) fn opacity(ui: &Ui, id: Id, on: bool) -> f32 {

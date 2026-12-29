@@ -15,7 +15,9 @@ pub(super) enum Edge {
 }
 
 pub(super) struct Face {
-    pub rest: Color32,
+    // Selected pills omit the base, even during a selection crossfade.
+    pub rest: Option<Color32>,
+    pub unselected: Color32,
     pub fill: Color32,
     pub overlay: Color32,
     pub ramp: f32,
@@ -111,7 +113,10 @@ impl Face {
         // The host captures the backdrop at the texture marker. Composite
         // the resting fill afterwards, compensating the texture opacity for
         // that layer even when the caller supplies a translucent track.
-        let rest = self.rest.gamma_multiply(1. - self.ramp);
+        let rest = self
+            .rest
+            .unwrap_or(Color32::TRANSPARENT)
+            .gamma_multiply(1. - self.ramp);
         if let Some(texture) = tabs.texture
             && self.ramp > 0.
             && ui.ctx().screen_rect().is_positive()
@@ -160,16 +165,20 @@ impl Face {
         } else {
             geometry.bloom = None;
         }
-        fill(self.fill);
+        // Only the settled unselected body follows the glass ramp. During
+        // selection changes Kotlin draws the animated fill at its own alpha.
+        if self.rest.is_some() && self.fill == self.unselected {
+            fill(self.fill.gamma_multiply(self.ramp));
+        } else {
+            fill(self.fill);
+        }
         fill(self.overlay);
 
         let alpha = tabs.alpha * self.rim * (1. - self.ramp);
         let edge = if alpha > 0.001 {
-            let surface = if self.rest == Color32::TRANSPARENT {
-                self.fill
-            } else {
-                mix_oklab(self.rest, self.fill, self.ramp)
-            };
+            let surface = self
+                .rest
+                .map_or(self.fill, |rest| mix_oklab(rest, self.fill, self.ramp));
             // A rim without a stroke uses an immutable full-alpha brush.
             // Fused drawGlassEdge includes alpha in its own shader key.
             let strength = if stroke.is_none() { 1. } else { alpha };

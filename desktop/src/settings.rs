@@ -19,6 +19,7 @@ pub(crate) mod about;
 mod brand;
 mod floating;
 mod licenses;
+pub(crate) use licenses::listed_crate_url;
 mod navigation;
 pub(crate) use navigation::SettingsNavigation;
 #[cfg(test)]
@@ -55,7 +56,7 @@ pub struct Settings {
     pub squircle: bool,
     seed: usize,
     scale: f32,
-    applied_scale: f32,
+    pub(crate) applied_scale: f32,
     scale_input: Option<scale::ScaleDialog>,
     pub(crate) scroll_end_haptic: bool,
     license: bool,
@@ -199,6 +200,9 @@ impl Settings {
                     &mut self.glass_top,
                 );
             }
+            // GroupedCardItems reads all visibility targets before clicks
+            // update AppState. Match the scaffold's sampling order.
+            let (nav, floating, glass) = (self.nav, self.floating, self.glass);
             toggle(
                 ui,
                 if self.wide {
@@ -208,43 +212,56 @@ impl Settings {
                 },
                 &mut self.nav,
             );
-            if self.nav {
-                if self.wide {
+            if self.wide {
+                if self.nav {
                     choice(
                         ui,
                         "Sidebar Style",
                         ["Original", "Glass"],
                         &mut self.glass_rail,
                     );
+                    toggle(ui, "Show Navigation Badge", &mut self.badges);
                 }
-                toggle(ui, "Show Navigation Badge", &mut self.badges);
-                if !self.wide {
-                    if !self.floating {
+            } else {
+                // Keep the compact controls separate from the wide badge
+                // switch, even when resizing with a key or pointer held.
+                ui.push_id("settings.navigation-bar-options", |ui| {
+                    navigation_item(ui, "navigationBadge", nav, |ui| {
+                        toggle(ui, "Show Navigation Badge", &mut self.badges);
+                    });
+                    navigation_item(ui, "navigationBarMode", nav && !floating, |ui| {
                         dropdown(
                             ui,
                             "NavigationBar Mode",
                             &mut self.nav_mode,
                             &["IconAndText", "IconOnly", "IconWithSelectedLabel"],
                         );
-                    }
-                    toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
-                    if self.floating {
+                    });
+                    navigation_item(ui, "useFloatingNavigationBar", nav, |ui| {
+                        toggle(ui, "Use FloatingNavigationBar", &mut self.floating);
+                    });
+                    navigation_item(ui, "floatingNavigationBarStyle", nav && floating, |ui| {
                         choice(
                             ui,
                             "FloatingNavigationBar Style",
                             ["Original", "Glass"],
                             &mut self.glass,
                         );
-                        if !self.glass {
+                    });
+                    navigation_item(
+                        ui,
+                        "floatingNavigationBarPosition",
+                        nav && floating && !glass,
+                        |ui| {
                             dropdown(
                                 ui,
                                 "FloatingNavigationBar Position",
                                 &mut self.floating_position,
                                 &["Center", "Start", "End"],
                             );
-                        }
-                    }
-                }
+                        },
+                    );
+                });
             }
             self.floating_actions.options(ui);
         });
@@ -424,9 +441,10 @@ impl Settings {
         if self.scale == self.applied_scale {
             return None;
         }
-        let ctx = ui.ctx();
-        ctx.set_zoom_factor(ctx.zoom_factor() * self.scale / self.applied_scale);
+        // Commit only after release. The next native input batch and the
+        // layout consuming it must switch density at the same boundary.
         self.applied_scale = self.scale;
+        ui.ctx().request_repaint();
         Some(format!("Global scale {:.0}%", self.scale))
     }
 
@@ -546,6 +564,59 @@ const fn rgb(c: u32) -> C {
 fn dp(ui: &Ui, value: f32) -> f32 {
     let density = ui.pixels_per_point();
     (value * density).round() / density
+}
+
+// GroupedCardItems.kt combines fade with a bottom-aligned
+// expandVertically/shrinkVertically for each conditional row independently.
+#[derive(Clone, Copy, Default)]
+struct NavigationItem {
+    motion: Option<crate::demo::Reveal>,
+    height: f32,
+    frame: u64,
+}
+
+fn navigation_item(ui: &mut Ui, key: &'static str, visible: bool, body: impl FnOnce(&mut Ui)) {
+    let id = ui.make_persistent_id(key);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut item = ui
+        .data(|d| d.get_temp::<NavigationItem>(id))
+        .filter(|s| frame.wrapping_sub(s.frame) <= 1)
+        .unwrap_or_default();
+    item.frame = frame;
+    let progress = crate::demo::Reveal::sample(&mut item.motion, ui, visible);
+    if progress == 0. {
+        // Even a hidden row owns its slot in the parent. Inserting Mode
+        // above the Floating switch must not move focus or press ownership.
+        ui.skip_ahead_auto_ids(1);
+    } else {
+        let mut bounds = ui.available_rect_before_wrap();
+        let mut clip = bounds;
+        if progress < 1. {
+            let shown = dp(ui, item.height * progress);
+            bounds.min.y -= item.height - shown;
+            clip.max.y = clip.min.y + shown;
+        }
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(key).max_rect(bounds));
+        if progress < 1. {
+            child.shrink_clip_rect(clip);
+            child.multiply_opacity(progress);
+        }
+        body(&mut child);
+        let height = child.min_rect().height();
+        if progress < 1. && dp(ui, height) != dp(ui, item.height) {
+            // A newly entering row may never have been measured. Reuse
+            // this pass's measurement without guessing its text height.
+            ui.ctx().request_discard("settings navigation item height");
+        }
+        item.height = height;
+        let extent = if progress == 1. {
+            height
+        } else {
+            dp(ui, height * progress)
+        };
+        ui.add_space(extent);
+    }
+    ui.data_mut(|d| d.insert_temp(id, item));
 }
 
 const PREVIEW_TEXT: TextStyle = TextStyle::new(14.).medium();

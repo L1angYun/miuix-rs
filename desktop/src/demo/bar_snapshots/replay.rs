@@ -8,6 +8,9 @@ use egui::{FullOutput, MouseWheelUnit, Shape, pos2, vec2};
 use miuix::typography::MeshLabels;
 use std::fmt::Write;
 
+mod controls;
+pub(crate) use controls::replay_controls;
+
 #[derive(Default)]
 struct Frame {
     events: Vec<Event>,
@@ -48,6 +51,30 @@ fn parse(input: &str) -> Result<Vec<Frame>> {
                     return Err("Invalid stage".into());
                 }
                 frame.capture = Some(stage.to_string());
+            }
+            ["event", _, time, "Commit", text, "0", "0", "0"]
+                if time.parse::<u64>()? == ns / 1_000_000 =>
+            {
+                let ch = text
+                    .parse::<char>()
+                    .map_err(|_| "Expected a single committed scalar")?;
+                if ch.is_control() {
+                    return Err("Control character in a commit".into());
+                }
+                frame
+                    .events
+                    .push(Event::Ime(egui::ImeEvent::Commit(ch.to_string())));
+            }
+            ["event", _, time, "Backspace", "0", "0", "0", "0"]
+                if time.parse::<u64>()? == ns / 1_000_000 =>
+            {
+                frame.events.extend([true, false].map(|pressed| Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }));
             }
             ["event", _, time, kind, x, y, dx, dy] if time.parse::<u64>()? == ns / 1_000_000 => {
                 let pos = pos2(number(x)? / scale, number(y)? / scale);
@@ -197,8 +224,13 @@ mod tests {
         assert_eq!(measured[0], 0);
         assert!(measured[..7].windows(2).all(|p| p[1] > p[0]));
         assert_eq!(measured[6], measured[7]);
-        assert!(measured[7..].windows(2).all(|p| p[1] < p[0]));
-        assert_eq!(measured[15], 0);
+        // With the latest padding the title finishes on frame 71.
+        // Verify the extra resting frame as well as the moving ones.
+        assert!(
+            measured[7..15].windows(2).all(|p| p[1] < p[0]),
+            "{measured:?}"
+        );
+        assert_eq!(&measured[14..], &[0, 0]);
         // These exact pixels are the MiSans reference. Other fonts can
         // change the height of the large title and the baseline phase.
         if std::env::var_os("MIUIX_FONT").is_none()
@@ -207,7 +239,7 @@ mod tests {
             assert_eq!(
                 measured,
                 [
-                    0, 11, 48, 111, 149, 186, 223, 223, 213, 175, 138, 101, 74, 63, 26, 0
+                    0, 48, 74, 111, 149, 186, 223, 223, 213, 175, 138, 101, 74, 26, 0, 0
                 ]
             );
         }
@@ -258,6 +290,46 @@ mod tests {
         ));
         assert_eq!(frames[9].capture.as_deref(), Some("press"));
         assert!(matches!(frames[10].events[0], Event::MouseWheel {delta,..} if delta.y==-3.0));
+        Ok(())
+    }
+
+    #[test]
+    fn committed_scalars_and_backspace_preserve_the_clock_and_event_order() -> Result<()> {
+        let frames = parse(concat!(
+            "capture\t0\t0\tidle\n",
+            "event\t1\t16\tCommit\t米\t0\t0\t0\n",
+            "event\t3\t50\tBackspace\t0\t0\t0\t0\n",
+        ))?;
+        assert!(matches!(frames[1].events.as_slice(),
+            [Event::Ime(egui::ImeEvent::Commit(value))] if value == "米"));
+        assert!(frames[2].events.is_empty());
+        assert!(matches!(
+            frames[3].events.as_slice(),
+            [
+                Event::Key {
+                    key: egui::Key::Backspace,
+                    pressed: true,
+                    ..
+                },
+                Event::Key {
+                    key: egui::Key::Backspace,
+                    pressed: false,
+                    ..
+                },
+            ]
+        ));
+        for row in [
+            "event\t1\t17\tCommit\t米\t0\t0\t0",
+            "event\t1\t16\tCommit\t\t0\t0\t0",
+            "event\t1\t16\tCommit\tAB\t0\t0\t0",
+            "event\t1\t16\tCommit\t\0\t0\t0\t0",
+            "event\t1\t16\tBackspace\t1\t0\t0\t0",
+        ] {
+            assert!(
+                parse(&format!("capture\t0\t0\tidle\n{row}")).is_err(),
+                "{row}"
+            );
+        }
         Ok(())
     }
 

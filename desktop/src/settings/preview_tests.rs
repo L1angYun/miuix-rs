@@ -411,3 +411,154 @@ fn exercise_setting_changes(ctx: Context) {
     let theme = click(restored.3.unwrap());
     assert_eq!(theme.4, 1);
 }
+
+fn floating_toggle_layout(
+    ctx: &Context,
+    settings: &mut Settings,
+) -> (Pos2, Option<(egui::Id, Rect)>) {
+    // After end_pass, read_response can refer to the previous widget map.
+    // Observe the focus rectangle and the painted label from the same layout.
+    let mut focused = None;
+    let output = frame(ctx, 720., 1., vec![], |ui| {
+        settings.main_page(ui);
+        focused = ctx
+            .memory(|m| m.focused())
+            .and_then(|id| ctx.read_response(id).map(|r| (id, r.rect)));
+    });
+    let center = output
+        .shapes
+        .iter()
+        .find_map(|item| match &item.shape {
+            Shape::Text(text) if text.galley.text() == "Use FloatingNavigationBar" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("compact navigation toggle");
+    (center, focused)
+}
+
+#[test]
+fn changing_the_floating_bar_mode_retains_keyboard_focus() {
+    use egui::Key;
+    for ctx in [platform_context(), Context::default()] {
+        let mut settings = Settings::new(false);
+        let (pos, _) = floating_toggle_layout(&ctx, &mut settings);
+        let key = |key| {
+            let events = [true, false].map(|pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            events.to_vec()
+        };
+        let focused = (0..32)
+            .find_map(|_| {
+                frame(&ctx, 720., 1., key(Key::Tab), |ui| settings.main_page(ui));
+                let id = ctx.memory(|m| m.focused())?;
+                ctx.read_response(id)?.rect.contains(pos).then_some(id)
+            })
+            .expect("Tab reaches the floating navigation row");
+        for expected in [false, true] {
+            frame(&ctx, 720., 1., key(Key::Space), |ui| settings.main_page(ui));
+            let (pos, current) = floating_toggle_layout(&ctx, &mut settings);
+            assert_eq!(settings.floating, expected);
+            assert!(!settings.badges);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(focused));
+            let (id, rect) = current.expect("focus row was drawn");
+            assert_eq!(id, focused);
+            assert!(rect.contains(pos), "focused {rect:?}, label {pos:?}");
+        }
+    }
+}
+
+#[test]
+fn widening_during_a_floating_toggle_press_does_not_change_badges() {
+    let ctx = platform_context();
+    let mut settings = Settings::new(false);
+    let (pos, _) = floating_toggle_layout(&ctx, &mut settings);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &ctx,
+        720.,
+        1.,
+        vec![Event::PointerMoved(pos), button(true)],
+        |ui| settings.main_page(ui),
+    );
+    settings.wide = true;
+    frame(&ctx, 1080., 1., vec![], |ui| settings.main_page(ui));
+    frame(&ctx, 1080., 1., vec![button(false)], |ui| {
+        settings.main_page(ui)
+    });
+    assert!(settings.floating);
+    assert!(!settings.badges);
+}
+
+#[test]
+fn navigation_items_fade_and_clip_from_the_bottom_at_physical_pixel_boundaries() {
+    let ctx = platform_context();
+    let density = 1.75;
+    let sample = |visible| {
+        let mut measured = None;
+        let mut extent = 0.;
+        frame(&ctx, 720., density, vec![], |ui| {
+            let top = ui.cursor().top();
+            navigation_item(ui, "item", visible, |child| {
+                let row = child.allocate_exact_size(vec2(200., 60.), Sense::hover()).0;
+                measured = Some((row, child.clip_rect(), child.opacity()));
+            });
+            extent = ui.cursor().top() - top;
+        });
+        (extent, measured)
+    };
+    let (full, _) = sample(true);
+    assert_eq!(full, 60.);
+    assert_eq!(sample(false).0, full);
+    sample(false);
+    let (visible, item) = sample(false);
+    let (row, clip, alpha) = item.unwrap();
+    assert!(alpha > 0. && alpha < 1.);
+    let pixels = |pt: f32| (pt * density).round();
+    assert_eq!(pixels(visible), pixels(full * alpha));
+    assert_eq!(pixels(clip.top()), 0.);
+    assert_eq!(pixels(clip.bottom()), pixels(visible));
+    assert_eq!(pixels(row.bottom()), pixels(visible));
+    assert!(row.top() < clip.top());
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(sample(false), (0., None));
+    assert_eq!(sample(true).0, full);
+}
+
+#[test]
+fn navigation_visibility_keeps_following_rows_in_place_until_the_exit_starts() {
+    let ctx = platform_context();
+    let mut settings = Settings::new(false);
+    let render = |settings: &mut Settings| {
+        let out = frame(&ctx, 840., 1.75, vec![], |ui| settings.main_page(ui));
+        out.shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                Shape::Text(text) if text.galley.text() == "Show FloatingToolbar" => {
+                    Some(text.visual_bounding_rect().center().y)
+                }
+                _ => None,
+            })
+            .expect("persistent toolbar setting")
+    };
+    let initial = render(&mut settings);
+    settings.nav = false;
+    assert_eq!(render(&mut settings), initial);
+    let moving = render(&mut settings);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let collapsed = render(&mut settings);
+    assert!(collapsed < moving && moving < initial);
+    settings.nav = true;
+    assert_eq!(render(&mut settings), initial);
+}

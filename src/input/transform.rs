@@ -12,8 +12,7 @@ use std::{borrow::Cow, sync::Arc};
 
 mod grapheme;
 pub(crate) use grapheme::Buffer;
-mod query;
-pub(crate) use query::{cancel_query_escape, edit_query, reset_query};
+pub mod query;
 
 pub(crate) type EditCheck<'a> = dyn Fn(&str, CCursorRange, &str, CCursorRange) -> bool + 'a;
 
@@ -75,6 +74,7 @@ fn restored_fragment<'a>(before: &str, after: &'a str) -> &'a str {
 #[derive(Clone, Default)]
 struct Mark {
     frame: u64,
+    password: bool,
     base: Option<(String, CCursorRange)>,
     text: String,
 }
@@ -103,17 +103,7 @@ fn selection(state: &TextEditState, text: &str) -> CCursorRange {
 
 /// Use a temporary native editor for preedit, so even a long composition
 /// cannot create a checkpoint containing partially typed phonetic input.
-pub(crate) fn preview(
-    ui: &Ui,
-    id: Id,
-    text: &str,
-    active: bool,
-    password: bool,
-) -> Option<Preview> {
-    preview_with_mode(ui, id, text, active, false, password)
-}
-
-fn preview_with_mode(
+pub(crate) fn preview_with_mode(
     ui: &Ui,
     id: Id,
     text: &str,
@@ -129,13 +119,6 @@ fn preview_with_mode(
     let pending = ui.data_mut(|d| d.remove_temp::<Mark>(key));
     let mark = ui.input(|i| {
         i.events.iter().rev().find_map(|event| match event {
-            Event::Ime(ImeEvent::Preedit(s)) if single_line && s.contains(['\r', '\n']) => {
-                Some(if matches!(s.as_str(), "\r" | "\n") {
-                    String::new()
-                } else {
-                    s.replace(['\r', '\n'], " ")
-                })
-            }
             Event::Ime(ImeEvent::Preedit(s)) => Some(s.clone()),
             Event::Cut if password => None,
             Event::Ime(ImeEvent::Commit(_) | ImeEvent::Disabled)
@@ -160,7 +143,10 @@ fn preview_with_mode(
         // A layout retry belongs to the same frame. A later mount or a
         // focus transfer must never revive another editor's phonetic input.
         let elapsed = frame.wrapping_sub(pending.frame);
-        elapsed == 0 || (elapsed == 1 && ui.memory(|m| m.had_focus_last_frame(id)))
+        // Reusing an id for an ordinary field must not reveal a password
+        // preedit. A visibility toggle stays within the same password mode.
+        pending.password == password
+            && (elapsed == 0 || (elapsed == 1 && ui.memory(|m| m.had_focus_last_frame(id))))
     });
     if mark.is_none() && pending.is_none() {
         return None;
@@ -176,6 +162,7 @@ fn preview_with_mode(
         // Keep one copy of the original query through successive updates.
         let mut pending = pending.unwrap_or_default();
         pending.frame = frame;
+        pending.password = password;
         pending.text = mark;
         // A commit can be followed by the next preedit in the same OS batch.
         // Apply the commit first, then anchor the new mark to its actual result.
@@ -198,11 +185,21 @@ fn preview_with_mode(
         pending.frame = frame;
         pending
     };
+    // A field can change its line limits during composition. Keep the original
+    // candidate, but display the same breaks as a commit under the current mode.
+    if single_line && matches!(pending.text.as_str(), "\r" | "\n") {
+        return None;
+    }
+    let marked = if single_line && pending.text.contains(['\r', '\n']) {
+        Cow::Owned(pending.text.replace(['\r', '\n'], " "))
+    } else {
+        Cow::Borrowed(pending.text.as_str())
+    };
     pending.base.get_or_insert_with(|| (text.into(), range));
     let mut display = text.to_owned();
     let start = display.delete_selected(&range);
     let mut end = start;
-    display.insert_text_at(&mut end, &pending.text, usize::MAX);
+    display.insert_text_at(&mut end, &marked, usize::MAX);
     let mut shadow = TextEditState::default();
     shadow
         .cursor
@@ -271,6 +268,20 @@ fn editor_event(event: &Event) -> bool {
     }
 }
 
+// An AltGr character can arrive as a Ctrl+Alt physical fallback key followed
+// by Text. egui also treats these letters as Select All or Emacs deletions.
+fn altgr_edit_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::A | Key::H | Key::K | Key::U | Key::W,
+            modifiers,
+            pressed: true,
+            ..
+        } if modifiers.ctrl && modifiers.alt
+    )
+}
+
 // Let egui handle unfiltered typing, paste and native history directly.
 // No model snapshot, speculative galley, pasted string clone or undo stack
 // is needed. Only the unrelated events survive the editor's dispatch.
@@ -283,7 +294,7 @@ fn native_batch(events: &[Event], rules: &Rules<'_>, empty: bool) -> Option<Batc
             }
             Event::Paste(_) if rules.transform.is_none() => {}
             _ if history_action(event).is_some() => history = true,
-            _ if mutates(event) || editing_key(event) => return None,
+            _ if mutates(event) || editing_key(event) || altgr_edit_key(event) => return None,
             _ => {}
         }
     }
@@ -326,10 +337,9 @@ pub(crate) fn filter(
 ) -> Option<Batch> {
     if !ui.input(|i| {
         !i.events.is_empty()
-            && (rules.pending
-                || i.events.iter().any(|e| {
-                    mutates(e) || editing_key(e) || (rules.password && matches!(e, Event::Copy))
-                }))
+            // Copy and selection shortcuts can be the entire edit batch.
+            // Consume them even when a later shortcut moves focus this pass.
+            && (rules.pending || i.events.iter().any(|e| editor_event(e) || editing_key(e)))
     }) {
         return None;
     }
@@ -570,7 +580,15 @@ pub(crate) fn filter(
             cursor = range;
             true
         };
-        for mut event in events {
+        let mut events = events.into_iter();
+        while let Some(mut event) = events.next() {
+            // Leave ordinary shortcuts intact. Only skip the physical half
+            // of a text-producing pair, before simulating any deletion.
+            if altgr_edit_key(&event)
+                && matches!(events.as_slice().first(), Some(Event::Text(s)) if !s.is_empty())
+            {
+                continue;
+            }
             if keep(&mut event, &mut filtered) {
                 filtered.push(event);
             }

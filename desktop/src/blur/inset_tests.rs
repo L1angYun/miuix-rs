@@ -114,8 +114,59 @@ fn inset_preview_clamps_to_the_recording_and_keeps_full_resolution_noise_phase()
     assert_eq!(&f.passes[n - 1].uploaded.unwrap()[12..15], &[0.25, 1., 1.]);
     assert_eq!(&f.passes[n + 1].uploaded.unwrap()[16..18], &[5., 1.]);
     let resolve = f.passes[n + 2].uploaded.unwrap();
-    assert_eq!(resolve[3], 4.);
+    assert_eq!(resolve[3], 6.);
+    // 201x133 reduces to 30x20. Relative bounds [11,23]..[190,110]
+    // cover texels [1,3]..[28,16], including both ends.
+    assert_eq!(
+        &resolve[20..24],
+        &[1.5 / 30., 3.5 / 20., 28.5 / 30., 16.5 / 20.]
+    );
     assert_eq!(&resolve[15..20], &[0.1, 0., 0., 0., 1.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn inset_upsampling_stops_at_the_first_visible_texel() -> crate::gpu::Result<()> {
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = Context::default();
+    let screen = rect(0., 0., 241., 320.);
+    let inset = rect(25., 130., 191., 60.);
+    let uv =
+        egui::emath::RectTransform::from_to(screen, rect(0., 0., 1., 1.)).transform_rect(inset);
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let mut scene = Mesh::default();
+            scene.add_colored_rect(screen, Color32::BLACK);
+            scene.add_colored_rect(rect(0., 130., 241., 190.), Color32::WHITE);
+            p.add(scene);
+            Preview {
+                config: Config {
+                    radius: 70.,
+                    ..Default::default()
+                },
+                texture: TEXTURE,
+                dark: false,
+                blend: 0,
+            }
+            .begin(&p, screen);
+            p.image(TEXTURE, inset, uv, Color32::WHITE);
+        },
+    );
+    let pixels = gpu.readback([241, 320], &ctx, output)?;
+    let red = |y: usize| pixels[4 * (241 * y + 120)];
+    // The 9-texel top halo leaves the first visible center at
+    // 130 + 0.5 * 2^3.75. Only the Gaussian sees the black surround.
+    let first = red(130);
+    assert!(first > 0 && first < red(146));
+    for y in 131..=136 {
+        assert_eq!(red(y), first, "y={y}");
+    }
     Ok(())
 }
 

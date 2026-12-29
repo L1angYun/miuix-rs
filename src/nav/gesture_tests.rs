@@ -917,3 +917,153 @@ fn predictive_completion_honors_reverse_fling_and_reduced_motion() {
     assert_eq!(h.display.driver().depth(), 0.0);
     assert_eq!(h.nav.back_stack, [1]);
 }
+
+#[test]
+fn back_aliases_and_a_native_press_each_reach_the_host_once() {
+    let mut h = Host::new();
+    let mut presses = 0;
+    h.display.set_on_back(move |nav| {
+        presses += 1;
+        if presses == 2 {
+            nav.pop();
+        }
+    });
+    h.frame(
+        0.,
+        vec![
+            key_down(Key::Escape),
+            key_down(Key::BrowserBack),
+            Event::PointerButton {
+                pos: Pos2::ZERO,
+                button: PointerButton::Extra1,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert!(
+        !h.ctx
+            .input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack))
+    );
+    let source = Context::default();
+    let _ = source.run(Default::default(), |_| {});
+    let mut bridge = WindowNavigationEventScope::new(&h.ctx)
+        .bridge_from(&source)
+        .unwrap();
+    assert!(bridge.back(&mut h.display, &mut h.nav));
+    assert_eq!(h.nav.back_stack, [1]);
+    assert!(!bridge.back(&mut h.display, &mut h.nav));
+}
+
+#[test]
+fn a_native_back_kept_by_the_host_is_consumed_and_clearing_the_handler_restores_pop() {
+    let mut h = Host::new();
+    h.frame(0., vec![]);
+    let source = Context::default();
+    let _ = source.run(Default::default(), |_| {});
+    let mut bridge = WindowNavigationEventScope::new(&h.ctx)
+        .bridge_from(&source)
+        .unwrap();
+    h.display.set_on_back(|_| {});
+    assert!(bridge.back(&mut h.display, &mut h.nav));
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    h.display.clear_on_back();
+    assert!(bridge.back(&mut h.display, &mut h.nav));
+    assert_eq!(h.nav.back_stack, [1]);
+}
+
+#[test]
+fn only_a_live_predictive_completion_can_request_confirmation() {
+    for (completed, velocity, expected) in [(false, 8., 0), (true, -1., 0), (true, 8., 1)] {
+        let mut h = Host::new();
+        h.frame(0., vec![]);
+        let top = h.display.current_id();
+        h.display.set_on_back(|_| panic!("stale handler"));
+        let session = h
+            .display
+            .begin_predictive_back_session(&h.ctx, &h.nav)
+            .unwrap();
+        h.display.predict_back(&h.ctx, 0.8);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = calls.clone();
+        h.display.set_on_back(move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let released = h.display.driver().depth();
+        assert!(!session.finish(&mut h.display, &h.ctx, &mut h.nav, completed, velocity));
+        assert!(!session.finish(&mut h.display, &h.ctx, &mut h.nav, true, 0.));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), expected);
+        assert_eq!(h.display.current_id(), top);
+        h.frame(0.016, vec![]);
+        assert!(h.display.driver().depth() > released);
+        assert_cancel_stays_paused(h);
+    }
+}
+
+#[test]
+fn predictive_back_follows_the_actual_number_of_popped_entries() {
+    for destination in [1, 2] {
+        let mut h = Host::new();
+        h.nav.push(3);
+        h.frame(0., vec![]);
+        let leaving = h.display.current_id().unwrap();
+        h.display
+            .set_on_back(move |nav| nav.pop_until(|key| *key == destination));
+        assert!(h.display.begin_predictive_back(&h.ctx, &h.nav));
+        h.display.predict_back(&h.ctx, 0.25);
+        assert!(h.display.end_predictive_back(&h.ctx, &mut h.nav, true, 1.));
+        let target = h.display.current_id().unwrap();
+        assert_ne!(target, leaving);
+        assert_eq!(h.nav.current(), Some(&destination));
+        if destination == 2 {
+            assert_eq!(h.display.driver().phase(), NavPhase::Commit);
+            assert_eq!(h.display.driver().velocity(), -1.);
+        }
+        h.frame(1., vec![]);
+        assert_eq!(h.display.driver().depth(), (destination - 1) as f32);
+        assert_eq!(h.display.current_id(), Some(target));
+        assert!(!h.display.contains(leaving));
+        assert!(!h.display.blocks_input());
+    }
+}
+
+#[test]
+fn swipe_handler_can_open_confirmation_in_the_same_context() {
+    let mut h = Host::new();
+    let ctx = h.ctx.clone();
+    let id = egui::Id::new("confirm");
+    h.display.set_on_back(move |nav| {
+        ctx.data_mut(|data| data.insert_temp(id, nav.current().copied().unwrap()));
+    });
+    h.frame(0., vec![button(10., true)]);
+    h.frame(0.2, vec![Event::PointerMoved(pos2(318., 200.))]);
+    assert_eq!(h.ctx.data(|data| data.get_temp::<u32>(id)), None);
+    h.frame(0.4, vec![button(318., false)]);
+    assert_eq!(h.ctx.data(|data| data.get_temp::<u32>(id)), Some(2));
+    assert_cancel_stays_paused(h);
+}
+
+#[test]
+fn a_focus_round_trip_cancels_before_the_hosts_synthetic_release() {
+    let mut h = Host::new();
+    h.display.swipe_direction = NavSwipeDirection::RightToLeft;
+    h.frame(0., vec![button(380., true)]);
+    h.frame(0.02, vec![Event::PointerMoved(pos2(260., 200.))]);
+    assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+    // On focus loss the desktop host releases pressed buttons outside
+    // the client area. For a leftward swipe that position implies a pop.
+    let outside = pos2(-100., -100.);
+    h.frame(
+        0.04,
+        vec![
+            Event::WindowFocused(false),
+            Event::PointerMoved(outside),
+            button_at(outside, false),
+            Event::PointerGone,
+            Event::WindowFocused(true),
+        ],
+    );
+    assert_eq!(h.nav.back_stack, [1, 2]);
+    assert_eq!(h.display.driver().phase(), NavPhase::Cancel);
+}

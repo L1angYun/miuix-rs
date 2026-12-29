@@ -13,9 +13,10 @@ use refresh::RefreshDemo;
 use egui::{Color32 as C, FontId, Frame, Id, Margin, Ui, vec2};
 use miuix::{
     ArrowPreference, Button, Card, CheckboxPreference, ChoiceLocation, Dialog, DropdownEntry,
-    DropdownItem, DropdownMenu, NumberPicker, Palette, Preference, RadioButtonPreference,
-    RangeSlider, RangeSliderPreference, Slider, SliderHapticEffect, SliderPreference, SmallTitle,
-    Snackbar, SpinnerPreference, SwitchPreference, Symbol, TextField,
+    DropdownItem, DropdownMenu, NumberPicker, Palette, Preference, PreferenceImeAction,
+    PreferenceKeyboardType, RadioButtonPreference, RangeSlider, RangeSliderPreference, Slider,
+    SliderHapticEffect, SliderPreference, SmallTitle, Snackbar, SpinnerPreference,
+    SwitchPreference, Symbol, TextField, TextFieldPreference,
 };
 use std::{collections::HashSet, time::Duration};
 
@@ -34,11 +35,18 @@ pub struct Examples {
     preferences: Preferences,
     /// One-shot request to enter Preferences at its menu examples.
     pub preferences_end: bool,
+    /// Align the network fields with the first section on the next visit.
+    pub preferences_fields: bool,
 }
 
 const COMPONENT_END: f32 = 12.;
 
 impl Examples {
+    /// Editor ID in the most recently laid out Preferences page.
+    pub(crate) fn preference_field_id(&self, title: &str) -> Id {
+        self.preferences.field_scope.with(title)
+    }
+
     // Standalone examples in component tests use the same content as the
     // route host, which supplies the scroll viewport and the adaptive bar.
     #[cfg(test)]
@@ -78,9 +86,22 @@ impl Examples {
             "ColorPicker" => feedback = self.picker.show(ui, false),
             "ColorPalette" => feedback = self.palette.show(ui, true),
             "NumberPicker" => self.numbers.show(ui),
-            "Preferences" => self
-                .preferences
-                .show(ui, std::mem::take(&mut self.preferences_end)),
+            "Preferences" => {
+                let end = std::mem::take(&mut self.preferences_end);
+                let fields = std::mem::take(&mut self.preferences_fields);
+                let offset = self.preferences.show(ui, end);
+                if fields && !end {
+                    // LazyColumn.scrollToItem keeps the leading content padding.
+                    // Align with the first heading even below an adaptive bar.
+                    let mut section = ui.min_rect();
+                    section.min.y += offset;
+                    ui.scroll_to_rect_animation(
+                        section,
+                        Some(egui::Align::Min),
+                        egui::style::ScrollAnimation::none(),
+                    );
+                }
+            }
             _ => {}
         }
         ui.add_space(COMPONENT_END);
@@ -286,83 +307,107 @@ fn demo_widths<const N: usize>(width: f32, weights: [f32; N], scale: f32) -> [f3
     shares
 }
 
-fn slider_row<'a>(
+fn slider_row<T: Copy + PartialEq>(
     ui: &mut Ui,
-    title: &'a str,
-    value: Option<&str>,
-    slider: impl egui::Widget + 'a,
+    title: &str,
+    value: &mut T,
+    label: Option<fn(T) -> String>,
+    slider: impl FnOnce(&mut Ui, &mut T),
 ) {
-    Preference::new(title)
+    let before = *value;
+    // Preference measures its end slot before laying out the bottom control.
+    // Defer the actual caption for input frames so its text and accessibility
+    // label observe this edit without rerunning the entire page on every drag.
+    let caption = Preference::new(title)
         .inside_margin(Margin {
-            bottom: if value.is_some() { 0 } else { 16 },
+            bottom: if label.is_some() { 0 } else { 16 },
             ..Margin::same(16)
         })
-        .bottom_action(move |ui| {
-            ui.add(slider);
-        })
+        .bottom_action(|ui| slider(ui, value))
         .show(ui, |ui| {
-            if let Some(value) = value {
-                ui.add(
-                    miuix::Text::new(value)
-                        .style(miuix::typography::TextStyles::of(ui).body2)
-                        .color(miuix::Colors::of(ui).on_surface_variant_actions),
-                );
+            let format = label?;
+            let style = miuix::typography::TextStyles::of(ui).body2;
+            let ink = miuix::Colors::of(ui).on_surface_variant_actions;
+            let make = move |s: String| miuix::Text::new(s).style(style).color(ink);
+            let text = make(format(before));
+            let mut slot = ui.new_child(egui::UiBuilder::new());
+            if ui.input(|i| i.events.is_empty()) {
+                ui.advance_cursor_after_rect(slot.add(text).rect);
+                return None;
             }
-        });
+            let size = text.layout(ui, ui.available_size()).size;
+            ui.allocate_space(size);
+            Some((slot, make, format, text, size))
+        })
+        .inner;
+    if let Some((mut slot, make, format, text, size)) = caption {
+        let current = if before == *value {
+            text
+        } else {
+            make(format(*value))
+        };
+        let response = slot.add(current);
+        // A wrapped caption can change the height of the entire row.
+        if before != *value
+            && (response.rect.height() - size.y).abs() * ui.pixels_per_point() >= 0.5
+        {
+            ui.ctx()
+                .request_discard("Remeasure a wrapped slider caption");
+        }
+    }
 }
 
 impl Sliders {
     fn show(&mut self, ui: &mut Ui) {
         group(ui, "Slider", 0, |ui| {
-            slider_row(
-                ui,
-                "Value",
-                Some(&percent(self.value)),
-                Slider::new(&mut self.value, 0.0..=1.0),
-            );
+            slider_row(ui, "Value", &mut self.value, Some(percent), |ui, v| {
+                ui.add(Slider::new(v, 0.0..=1.0));
+            });
             slider_row(
                 ui,
                 "Steps",
-                Some(&format!("{:.0}/8", self.steps)),
-                Slider::new(&mut self.steps, 0.0..=8.0)
-                    .steps(7)
-                    .show_key_points(true),
+                &mut self.steps,
+                Some(|v| format!("{v:.0}/8")),
+                |ui, v| {
+                    ui.add(Slider::new(v, 0.0..=8.0).steps(7).show_key_points(true));
+                },
             );
             ui.add_enabled_ui(false, |ui| {
-                slider_row(
-                    ui,
-                    "Disabled",
-                    None,
-                    Slider::new(&mut 0.7, 0.0..=1.0)
-                        .steps(9)
-                        .show_key_points(true),
-                );
+                slider_row(ui, "Disabled", &mut 0.7, None, |ui, v| {
+                    ui.add(Slider::new(v, 0.0..=1.0).steps(9).show_key_points(true));
+                });
             });
         });
         group(ui, "Range Slider", 0, |ui| {
-            let [a, b] = self.range.map(|v| (v * 100.) as i32);
             slider_row(
                 ui,
                 "Range",
-                Some(&format!("{a}% - {b}%")),
-                RangeSlider::new(&mut self.range, 0.0..=1.0),
+                &mut self.range,
+                Some(|values| {
+                    let [a, b] = values.map(|v| (v * 100.) as i32);
+                    format!("{a}% - {b}%")
+                }),
+                |ui, v| {
+                    ui.add(RangeSlider::new(v, 0.0..=1.0));
+                },
             );
-            let [a, b] = self.stops;
             slider_row(
                 ui,
                 "Steps",
-                Some(&format!("{a:.0} - {b:.0}")),
-                RangeSlider::new(&mut self.stops, 0.0..=8.0)
-                    .steps(7)
-                    .show_key_points(true),
+                &mut self.stops,
+                Some(|[a, b]| format!("{a:.0} - {b:.0}")),
+                |ui, v| {
+                    ui.add(
+                        RangeSlider::new(v, 0.0..=8.0)
+                            .steps(7)
+                            .show_key_points(true),
+                    );
+                },
             );
             ui.add_enabled_ui(false, |ui| {
-                slider_row(
-                    ui,
-                    "Disabled",
-                    None,
-                    RangeSlider::new(&mut [0.3, 0.7], 0.0..=1.0),
-                );
+                slider_row(ui, "Disabled", &mut [0.3, 0.7], None, |ui, v| {
+                    ui.add(RangeSlider::new(v, 0.0..=1.0));
+                });
             });
         });
         group(ui, "Vertical Slider", 12, |ui| self.vertical_row(ui));
@@ -488,6 +533,7 @@ impl Numbers {
                 let pick = |ui: &mut Ui, value: &mut i32, range, width: f32| {
                     ui.add(
                         NumberPicker::new(value, range)
+                            .click_to_select(false)
                             .width(width)
                             .visible_item_count(self.count as usize)
                             .item_height(self.height)
@@ -615,6 +661,9 @@ struct Preferences {
     edit_volume: Option<String>,
     custom: f32,
     custom_range: [f32; 2],
+    field_scope: Id,
+    fields: [String; 4],
+    disabled_field: String,
     menus: preference_menus::Menus,
 }
 
@@ -634,13 +683,37 @@ impl Default for Preferences {
             edit_volume: None,
             custom: 25.,
             custom_range: [20., 80.],
+            field_scope: Id::NULL,
+            fields: Default::default(),
+            disabled_field: "Text".into(),
             menus: preference_menus::Menus::new(),
         }
     }
 }
 
 impl Preferences {
-    fn show(&mut self, ui: &mut Ui, jump_to_menus: bool) {
+    // TextFieldSection.kt, textFieldPreferenceSection. The numeric keyboard
+    // is a hint for the prefix length. The demo applies no input filter.
+    const FIELDS: [(&str, &str, PreferenceKeyboardType, PreferenceImeAction); 4] = {
+        use PreferenceImeAction::{Done, Next};
+        use PreferenceKeyboardType::{Number, Text};
+        [
+            ("IP address", "192.168.1.128", Text, Next),
+            ("Router", "192.168.1.1", Text, Next),
+            ("Prefix length", "24", Number, Next),
+            (
+                "DNS 1 (unless overridden by Private DNS)",
+                "8.8.8.8",
+                Text,
+                Done,
+            ),
+        ]
+    };
+
+    /// Return the measured distance from the first heading to TextFieldPreference.
+    fn show(&mut self, ui: &mut Ui, jump_to_menus: bool) -> f32 {
+        let first = ui.cursor().top();
+        self.field_scope = ui.make_persistent_id("network-fields");
         let jump = self.scroll_shortcut(ui, jump_to_menus);
         let styles = miuix::typography::TextStyles::of(ui);
         group(ui, "SwitchPreference", 0, |ui| {
@@ -803,6 +876,25 @@ impl Preferences {
             );
         });
         self.volume_dialog(ui.ctx());
+        let fields_offset = ui.cursor().top() - first;
+        group(ui, "TextFieldPreference", 0, |ui| {
+            for ((title, hint, keyboard, action), value) in
+                Self::FIELDS.into_iter().zip(&mut self.fields)
+            {
+                ui.add(
+                    TextFieldPreference::new(title, value)
+                        .id(self.field_scope.with(title))
+                        .placeholder(hint)
+                        .keyboard_type(keyboard)
+                        .ime_action(action),
+                );
+            }
+            ui.add(
+                TextFieldPreference::new("Disabled", &mut self.disabled_field)
+                    .id(self.field_scope.with("Disabled"))
+                    .enabled(false),
+            );
+        });
         self.menus.show(ui);
         if let Some(edge) = jump {
             // Include the page's final spacer so End reaches the same
@@ -811,6 +903,7 @@ impl Preferences {
             contents.max.y += COMPONENT_END;
             ui.scroll_to_rect_animation(contents, Some(edge), egui::style::ScrollAnimation::none());
         }
+        fields_offset
     }
 
     fn volume_dialog(&mut self, ctx: &egui::Context) {
@@ -860,9 +953,17 @@ impl Preferences {
         {
             return None;
         }
+        let focused = ui.memory(|m| m.focused());
+        // Keep both plain and modified Home/End in the focused text editor.
+        if focused.is_some_and(|id| {
+            Self::FIELDS
+                .iter()
+                .any(|&(title, ..)| id == self.field_scope.with(title))
+        }) {
+            return None;
+        }
         // Focused sliders use plain Home and End to reach their endpoints.
-        let editing = ui
-            .memory(|m| m.focused())
+        let editing = focused
             .and_then(|id| ui.ctx().read_response(id))
             .is_some_and(|r| r.sense.senses_drag());
         ui.input_mut(|input| {

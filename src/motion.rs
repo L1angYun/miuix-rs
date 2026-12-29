@@ -53,6 +53,14 @@ impl Spring {
     }
 }
 
+/// Test the previous target before interrupting an Animatable.
+pub(crate) fn spring_at_rest(memory: &egui::Memory, id: Id, target: f32) -> bool {
+    memory
+        .data
+        .get_temp::<Spring>(id)
+        .is_none_or(|s| s.position == target && s.velocity == 0.)
+}
+
 /// Place a spring at `value` with no residual velocity, e.g. during a drag.
 pub fn snap(ui: &Ui, id: Id, value: f32) {
     let state = Spring::resting(value, ui.ctx().cumulative_frame_nr());
@@ -96,6 +104,72 @@ fn oscillator(ui: &Ui, id: Id, target: f32, damping: f32, omega: f32) -> f32 {
         ui.ctx().request_repaint();
     }
     state.position
+}
+
+// animateFloatAsState starts a new animation on the next frame clock sample.
+// The interval ending at a retarget still belongs to the previous target.
+// A new target restarts the slider from the sampled position at rest.
+// Releasing at an unchanged value keeps the current spring and its clock.
+#[derive(Clone, Copy)]
+struct TargetSpring {
+    spring: Spring,
+    target: f32,
+    damping: f32,
+    omega: f32,
+    clock: Option<f64>,
+}
+
+pub(crate) fn target_spring(ui: &Ui, id: Id, target: f32, damping: f32, stiffness: f32) -> f32 {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let reduced = ui.style().animation_time <= 0.;
+    let (sample, moving) = ui.data_mut(|data| {
+        let rest = || TargetSpring {
+            spring: Spring::resting(target, frame),
+            target,
+            damping,
+            omega: stiffness.sqrt(),
+            clock: None,
+        };
+        let state = data.get_temp_mut_or_insert_with(id, rest);
+        if reduced || frame.wrapping_sub(state.spring.frame) > 1 {
+            *state = rest();
+        }
+        if state.spring.frame != frame {
+            state.spring.frame = frame;
+            if state.spring.position != state.target || state.spring.velocity != 0. {
+                let clock = state.clock.get_or_insert(now);
+                // FloatSpringSpec samples whole milliseconds. Carry residual
+                // time over instead of truncating every 60 Hz interval.
+                let ms = (((now - *clock) * 1e9).round() as u64) / 1_000_000;
+                if ms != 0 {
+                    *clock += ms as f64 * 0.001;
+                    state.spring.advance(
+                        state.target,
+                        ms as f32 * 0.001,
+                        state.damping,
+                        state.omega,
+                    );
+                }
+            }
+        }
+        if state.target != target {
+            state.clock = None;
+            state.spring.velocity = 0.;
+            state.target = target;
+            state.damping = damping;
+            state.omega = stiffness.sqrt();
+        }
+        let moving = state.spring.position != target || state.spring.velocity != 0.;
+        if !moving {
+            state.clock = None;
+        }
+        (state.spring.position, moving)
+    });
+    if moving {
+        ui.ctx().request_repaint();
+    }
+    sample
 }
 
 #[cfg(test)]

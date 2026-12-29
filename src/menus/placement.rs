@@ -3,7 +3,12 @@
 // Adapted from ListPopup.kt, ListPopupLayout.kt, CascadingListPopupLayout.kt,
 // CascadingMorphContent.kt and MorphHeaderRow.kt in compose-miuix-ui (Apache-2.0).
 
-use crate::{ListPopupAlign, list_popup::pivot};
+pub use crate::list_popup::{PopupPosition, PopupPositionProvider};
+use crate::{
+    ListPopupAlign,
+    list_popup::{pivot, safe_bounds, valid_margins},
+};
+use egui::epaint::MarginF32;
 use egui::{Popup, Pos2, Rect, Response, Vec2, emath::TSTransform, lerp, pos2, vec2};
 
 #[cfg(test)]
@@ -24,7 +29,7 @@ pub struct MenuPlacement {
     anchor: Rect,
     visible: Rect,
     align: ListPopupAlign,
-    margin: Option<Vec2>,
+    margin: Option<MarginF32>,
     rtl: bool,
     min_width: f32,
     max_height: Option<f32>,
@@ -80,14 +85,19 @@ impl MenuPlacement {
     }
 
     /// Override horizontal and vertical margins at both the anchor and host.
-    pub fn margin(mut self, margin: Vec2) -> Self {
-        if margin.is_finite() {
-            self.margin = Some(margin.max(Vec2::ZERO));
+    pub fn margin(self, margin: Vec2) -> Self {
+        self.margin_sides(margin.into())
+    }
+
+    /// Set physical clearances for both panels, before measurement.
+    pub fn margin_sides(mut self, margins: MarginF32) -> Self {
+        if let Some(valid) = valid_margins(margins) {
+            self.margin = Some(valid);
         }
         self
     }
 
-    fn margins(self) -> Vec2 {
+    fn margins(self) -> MarginF32 {
         self.margin.unwrap_or_else(|| self.align.margins())
     }
 
@@ -118,7 +128,7 @@ impl MenuPlacement {
     }
 
     pub fn constraints(self) -> MenuConstraints {
-        let available = (self.visible.size() - self.margins() * 2.).max(Vec2::ZERO);
+        let available = (self.visible.size() - self.margins().sum()).max(Vec2::ZERO);
         let height = match self.max_height {
             None => available.y,
             Some(requested) => {
@@ -149,11 +159,28 @@ impl MenuPlacement {
     /// Measure, then prefer below, above, or centered over the anchor.
     /// Explicit corner alignments select a side before edge clamping.
     pub fn primary(self, natural_size: Vec2) -> MenuLayout {
-        let size = self.constraints().fit(natural_size);
-        let origin = self
-            .align
-            .position(self.anchor, self.visible, size, self.margins(), self.rtl);
-        MenuLayout::resolve(self.anchor, Rect::from_min_size(origin, size))
+        self.primary_position(natural_size).resolve(None)
+    }
+
+    /// Supply a measured primary position without changing the anchor used
+    /// for the reveal. Secondary placement still follows the selected row.
+    pub fn primary_with(
+        self,
+        natural_size: Vec2,
+        provider: &PopupPositionProvider<'_>,
+    ) -> MenuLayout {
+        self.primary_position(natural_size).resolve(Some(provider))
+    }
+
+    pub(crate) fn primary_position(self, natural_size: Vec2) -> PopupPosition {
+        PopupPosition {
+            anchor: self.anchor,
+            bounds: self.visible,
+            size: self.constraints().fit(natural_size),
+            margins: self.margins(),
+            align: self.align,
+            rtl: self.rtl,
+        }
     }
 
     /// Measure the submenu at least as wide as the primary. The row belongs
@@ -183,6 +210,13 @@ impl MenuPlacement {
     /// Use a separate animation fraction for the faster chevron spring.
     pub fn arrow_rotation_degrees(self, fraction: f32) -> f32 {
         fraction * if self.rtl { 90. } else { -90. }
+    }
+}
+
+impl PopupPosition {
+    pub(crate) fn resolve(self, provider: Option<&PopupPositionProvider<'_>>) -> MenuLayout {
+        let origin = provider.map_or_else(|| self.default_position(), |f| self.provided_origin(f));
+        MenuLayout::resolve(self.anchor, Rect::from_min_size(origin, self.size))
     }
 }
 
@@ -269,14 +303,8 @@ impl MenuLayout {
 
 // A cascading menu overlays the selected row. When there is no room at
 // its leading edge, the upstream LTR and RTL fallback rules are asymmetric.
-fn secondary_rect(anchor: Rect, size: Vec2, visible: Rect, margin: Vec2, rtl: bool) -> Rect {
-    let mut safe = visible;
-    for axis in 0..2 {
-        if size[axis] <= visible.size()[axis] - 2. * margin[axis] {
-            safe.min[axis] += margin[axis];
-            safe.max[axis] -= margin[axis];
-        }
-    }
+fn secondary_rect(anchor: Rect, size: Vec2, visible: Rect, margin: MarginF32, rtl: bool) -> Rect {
+    let safe = safe_bounds(visible, size, margin);
     let last = (safe.max - size).max(safe.min);
     let x = if rtl {
         if anchor.right() - size.x >= safe.left() {

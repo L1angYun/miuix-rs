@@ -50,6 +50,54 @@ class CaptureTest(unittest.TestCase):
                     self.assertIn("--fixed-theme", call.args)
                     self.assertIn("--viewport=1024x768@1.25", call.args)
 
+    def license_inventory(self):
+        source = self.root / "example/desktop/src/desktopMain/resources/aboutlibraries.json"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(json.dumps({"libraries": [{"uniqueId": "a"}, {"uniqueId": "b"}]}), encoding="utf-8")
+
+    def test_detail_deep_links_keep_a_separate_set_and_their_parent_routes(self):
+        out = self.root / "details"
+        self.license_inventory()
+        out.mkdir()
+        for mode in ("light", "dark"):
+            (out / f"{mode}-License.keys").write_text("a\nb", encoding="utf-8")
+        with patch.object(c, "run") as run:
+            c.capture_reference(self.root, out, (720, 1563, 1.75), 90, details=True)
+            self.assertEqual(run.call_args.args[-3:], ("--rail=glass", "ExpansionDetail", "License"))
+
+        def render(binary, flag, path, *args):
+            self.assertIn("--page=7" if "License" in path.name else "--route=Expansion detail", args)
+            path.write_bytes(b"fixture")
+
+        with patch.object(c, "TARGET", self.root), patch.object(c, "run", side_effect=render):
+            c.main(["--rust", str(self.binary), "--details"])
+        info = json.loads((out / "rust/manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual((info["routes"], info["details"]), (False, True))
+        self.assertEqual(set(info["sha256"]), {f"{mode}{key}.png"
+                                              for mode in ("light", "dark") for key in c.DETAILS})
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            c.main(["--rust", str(self.binary), "--routes", "--details"])
+
+    def test_license_images_without_both_ordered_key_sets_do_not_publish(self):
+        self.license_inventory()
+        output = self.root / "compose"
+        size = (720, 1563, 1.75)
+        for bad in (None, "", "a", "b\na", "a\nb\nc"):
+            def render(java, args, dest, *flags, **kwargs):
+                for mode in ("light", "dark"):
+                    for suffix in c.DETAILS:
+                        (dest / f"{mode}{suffix}.png").write_bytes(b"fixture")
+                (dest / "light-License.keys").write_text("a\nb", encoding="utf-8")
+                if bad is not None:
+                    (dest / "dark-License.keys").write_text(bad, encoding="utf-8")
+
+            with self.subTest(bad=bad), patch.object(c, "run", side_effect=render):
+                with self.assertRaisesRegex(ValueError, "dark at frame 120"):
+                    c.record(output, size, 120, "compose", c.REVISION,
+                             lambda tmp: c.capture_reference(self.root, tmp, size, 120, details=True),
+                             details=True)
+                self.assertFalse((output / "manifest.json").exists())
+
     def test_original_capture_uses_a_separate_directory_and_records_the_style(self):
         def render(binary, flag, path, *args):
             self.assertIn("--rail=original", args)

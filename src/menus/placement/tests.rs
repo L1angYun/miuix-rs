@@ -153,3 +153,62 @@ fn secondary_slides_at_final_width_while_row_corners_and_header_morph() {
     let narrow = placement.secondary(primary, anchor, vec2(120., 180.));
     assert_eq!(narrow.secondary.width(), primary.width());
 }
+
+#[test]
+fn custom_positions_keep_asymmetric_margins_constraints_and_the_real_pivot() {
+    let margins = MarginF32 {
+        left: 13.,
+        top: 4.,
+        right: 27.,
+        bottom: 16.,
+    };
+    let bounds = rect(20., 30., 320., 230.);
+    let anchor = rect(142., 50., 182., 80.);
+    let popup = MenuPlacement::new(anchor, bounds)
+        .margin_sides(margins)
+        .rtl(true);
+    let size = vec2(200., 80.);
+    let centered = popup.primary_with(size, &|p| {
+        assert_eq!(
+            (p.anchor, p.bounds, p.margins, p.size),
+            (anchor, bounds, margins, size)
+        );
+        assert!(p.rtl);
+        assert_eq!(p.align, ListPopupAlign::End);
+        assert_eq!(p.default_position(), pos2(93., 96.));
+        pos2(p.anchor.center().x - p.size.x / 2., p.default_position().y)
+    });
+    assert_eq!(centered.rect, rect(62., 96., 262., 176.));
+    assert_eq!(centered.pivot, pos2(162., 96.));
+    assert_eq!(centered.reveal(0.5).0 * centered.pivot, centered.pivot);
+    assert_eq!(
+        popup.primary_with(size, &|_| pos2(f32::NAN, 20.)),
+        popup.primary(size)
+    );
+    assert_eq!(
+        popup.primary_with(size, &|_| pos2(900., -5.)).rect.min,
+        pos2(93., 34.)
+    );
+    assert_eq!(
+        popup
+            .primary_with(Vec2::INFINITY, &|p| {
+                assert_eq!(p.size, vec2(260., 180.));
+                p.bounds.max
+            })
+            .rect,
+        rect(33., 34., 293., 214.)
+    );
+    let overlay = popup.max_height(200.);
+    assert_eq!(
+        overlay.primary_with(Vec2::INFINITY, &|p| p.bounds.max).rect,
+        rect(33., 30., 293., 230.)
+    );
+    let empty = popup.bounds(Rect::ZERO);
+    assert_eq!(
+        empty
+            .primary_with(size, &|_| panic!("empty host"))
+            .rect
+            .size(),
+        Vec2::ZERO
+    );
+}

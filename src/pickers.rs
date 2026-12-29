@@ -64,7 +64,7 @@ impl NumberPickerColors {
 /// An integer picker with an emphasized center selection.
 ///
 /// Drag vertically to change the value. A touch tap leaves the wheel alone.
-/// With a mouse, you can also click a visible row or scroll.
+/// With a mouse, you can also scroll or, by default, click a visible row.
 /// When focused, use ↑/↓ for single steps, Page Up/Down for ten steps,
 /// and Home/End to jump to the bounds.
 /// During a drag or its fling, changes of the nearest row request
@@ -89,6 +89,7 @@ pub struct NumberPicker<'a> {
     count: usize,
     height: f32,
     wrap: bool,
+    click_to_select: bool,
     label: Label<'a>,
     colors: Option<NumberPickerColors>,
     style: Option<TextStyle>,
@@ -110,6 +111,7 @@ impl<'a> NumberPicker<'a> {
             count: 5,
             height: ROW,
             wrap: false,
+            click_to_select: true,
             label: Label::Number,
             colors: None,
             style: None,
@@ -155,6 +157,14 @@ impl<'a> NumberPicker<'a> {
     /// Continue from the opposite bound for pointer, wheel and arrow input.
     pub fn wrap_around(mut self, enabled: bool) -> Self {
         self.wrap = enabled;
+        self
+    }
+
+    /// Allow clicking a visible row with the mouse. Enabled by default.
+    /// Disable this to match Compose's vertical drag gesture. A stationary
+    /// press then leaves a moving wheel alone. Scrolling and keys still work.
+    pub fn click_to_select(mut self, enabled: bool) -> Self {
+        self.click_to_select = enabled;
         self
     }
 
@@ -215,11 +225,12 @@ struct PickerState {
     // Only animation and painting use a fractional number of rows.
     input_points: f64,
     last_wheel: f64,
+    wheel_tail: bool,
     last_y: Option<f32>,
     // Only the primary press acquired by this picker may finish a drag.
     // egui may keep reporting the same drag after a touch cancellation.
     held: bool,
-    touch: bool,
+    drag_only: bool,
     // Changes during touch drags belong to the wheel until fling and snap finish.
     preview: Option<i32>,
     from: f32,
@@ -298,27 +309,58 @@ fn nearest_row(position: f64) -> f64 {
     }
 }
 
-// Use egui's velocity window with only the captured pointer positions.
-// PointerState::velocity includes hover motion after release in the same
-// packet. Samples are already in the layer's local coordinate system.
-fn drag_velocity(ui: &Ui, id: egui::Id, pressed: bool, y: f32) -> f64 {
+// Record actual pointer events for the release tangent. Repaint-only
+// frames and UP have no movement, even though slider_pointer still returns
+// a position. A real MOVE can repeat the previous coordinate while braking.
+fn drag_velocity(
+    ui: &Ui,
+    id: egui::Id,
+    pressed: bool,
+    y: f32,
+    drag: Option<&crate::controls::SliderPointer>,
+) -> f64 {
     let frame = ui.ctx().cumulative_frame_nr();
-    let now = ui.input(|i| i.time);
-    // Only one wheel can own the primary pointer. Reuse its bounded history
-    // instead of retaining one allocation per picker ever visited.
+    let (now, moved) = ui.input(|i| {
+        let moved = drag.is_some_and(|p| {
+            matches!(
+                i.events.get(p.input_index),
+                Some(egui::Event::PointerMoved(_))
+            )
+        });
+        (i.time, moved)
+    });
+    // PointerInputChange uses whole milliseconds, including at 60 Hz.
+    let stamp = ((now * 1e9).round() / 1e6).floor() / 1000.;
     let key = egui::Id::new(("miuix.number_picker.velocity", ui.ctx().viewport_id()));
     ui.data_mut(|data| {
-        let (owner, last_frame, history) = data.get_temp_mut_or_insert_with(key, || {
-            (id, frame, egui::util::History::<f32>::new(2..1000, 0.1))
+        let (owner, last_frame, history, motion) = data.get_temp_mut_or_insert_with(key, || {
+            (
+                id,
+                frame,
+                egui::util::History::<f32>::new(2..1000, 0.1),
+                crate::nav::GestureVelocity::default(),
+            )
         });
         if pressed || *owner != id {
             *owner = id;
             history.clear();
+            *motion = Default::default();
         }
         if *last_frame != frame || history.is_empty() {
             history.add(now, y);
+            if pressed || moved {
+                motion.add(stamp, y);
+            }
             *last_frame = frame;
         }
+        if !drag.is_some_and(|p| p.released) {
+            return 0.;
+        }
+        if let Some(velocity) = motion.velocity_before_up(stamp) {
+            return f64::from(velocity);
+        }
+        // A backend may coalesce a flick into one move. Keep the bounded
+        // frame average for this case, including the short hold until UP.
         if history.len() >= 3 && history.duration() > 0.01 {
             f64::from(history.velocity().unwrap_or_default())
         } else {
@@ -492,15 +534,9 @@ impl Widget for NumberPicker<'_> {
         let (pressed, down, cancelled, touch_start) = ui.input(|i| {
             let cancel = !i.focused
                 || (state.held && i.key_pressed(Key::Escape))
-                || i.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Touch {
-                            phase: egui::TouchPhase::Cancel,
-                            ..
-                        } | egui::Event::WindowFocused(false)
-                    )
-                });
+                || i.events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::WindowFocused(false)));
             (
                 i.pointer.primary_pressed(),
                 i.pointer.primary_down(),
@@ -518,8 +554,9 @@ impl Widget for NumberPicker<'_> {
                         })),
             )
         });
-        // A parent can take pointer capture or call stop_dragging without
-        // a matching release. Its velocity must not launch our preview.
+        // slider_pointer drops its samples on cancellation or lost capture.
+        // Only abort an accepted drag. A cancelled touch elsewhere or below
+        // slop must not roll back a fling that was already in progress.
         let cancelled = cancelled || (state.last_y.is_some() && drag.is_none());
         if !active || state.value != bound || cancelled || frame.wrapping_sub(state.frame) > 1 {
             state = PickerState::default();
@@ -528,23 +565,32 @@ impl Widget for NumberPicker<'_> {
         let owns_press = state.held || (pressed && response.is_pointer_button_down_on());
         let drag = drag.filter(|_| owns_press);
         let dragging = drag.is_some_and(|p| !p.released);
-        // NumberPicker.kt installs only a vertical draggable. A touch that
-        // never clears slop must not select a label or interrupt a fling.
-        let touch = if pressed { touch_start } else { state.touch };
-        if touch && response.clicked_by(egui::PointerButton::Primary) {
+        // NumberPicker.kt only installs a vertical draggable. Wait for
+        // movement past slop before catching a fling in that mode.
+        let drag_only = !self.click_to_select
+            || if pressed {
+                touch_start
+            } else {
+                state.drag_only
+            };
+        if drag_only && response.clicked_by(egui::PointerButton::Primary) {
             response.flags.remove(egui::response::Flags::CLICKED);
         }
         let clicked = (owns_press || pressed) && response.clicked_by(egui::PointerButton::Primary);
-        state.held = active
-            && !cancelled
-            && owns_press
-            && down
-            && (dragging || response.is_pointer_button_down_on());
-        state.touch = state.held && touch;
+        state.held =
+            active && !cancelled && owns_press && down && (dragging || gesture.pending.is_some());
+        state.drag_only = state.held && drag_only;
         value = state.preview.unwrap_or(bound);
         let before = value;
         let mut defer = state.preview.is_some();
 
+        // egui spreads a wheel notch over several frames. Moving from the
+        // hour to the minute column must not redirect the remaining points.
+        // A new physical event hit-tests again. A layout retry is not a gap.
+        let tail = state.wheel_tail && ui.is_rect_visible(rect);
+        if state.wheel_tail && ui.ctx().current_pass_index() == 0 {
+            state.wheel_tail = false;
+        }
         if active && !cancelled {
             response = response.on_hover_cursor(if dragging {
                 CursorIcon::Grabbing
@@ -575,7 +621,7 @@ impl Widget for NumberPicker<'_> {
             let velocity = drag
                 .map(|p| p.pos)
                 .or(gesture.pending.filter(|_| state.held))
-                .map_or(0., |pos| drag_velocity(ui, id, pressed, pos.y));
+                .map_or(0., |pos| drag_velocity(ui, id, pressed, pos.y, drag));
             if let Some(pointer) = drag {
                 defer = true;
                 let pitch = f64::from(pitch);
@@ -633,17 +679,23 @@ impl Widget for NumberPicker<'_> {
                             value = next;
                         }
                     }
-                } else if response.hovered() {
+                } else if response.hovered() || tail {
+                    let hovered = response.hovered();
                     ui.input_mut(|input| {
                         let delta = input.smooth_scroll_delta.y;
-                        if delta == 0.0 || !delta.is_finite() || input.modifiers != Modifiers::NONE
+                        let fresh = input.raw_scroll_delta.y != 0.;
+                        let target = if fresh { hovered } else { tail };
+                        if !target
+                            || delta == 0.0
+                            || !delta.is_finite()
+                            || input.modifiers != Modifiers::NONE
                         {
                             return;
                         }
                         // A fresh wheel gesture supersedes a held tap. Its
                         // later release must not activate the moving label.
                         // egui's smoothing tail has no new physical event.
-                        if input.raw_scroll_delta.y != 0. {
+                        if fresh {
                             state.held = false;
                         }
                         if input.time - state.last_wheel > WHEEL_TIMEOUT {
@@ -663,6 +715,7 @@ impl Widget for NumberPicker<'_> {
                         }
                         input.smooth_scroll_delta.y = 0.0;
                         state.last_wheel = input.time;
+                        state.wheel_tail = true;
                         direction = -delta.signum();
                         value = wheel.advance_points(
                             value,
@@ -693,7 +746,7 @@ impl Widget for NumberPicker<'_> {
                         let step = if value == before { 0. } else { direction };
                         state.snap((state.painted_offset + step).clamp(-1., 1.), now);
                     }
-                } else if state.held && !touch {
+                } else if state.held && !drag_only {
                     state.hold();
                 } else if state.velocity != 0. {
                     // Integrate the exponential decay once per frame, even during
@@ -732,7 +785,7 @@ impl Widget for NumberPicker<'_> {
         if settling {
             ui.ctx().request_repaint();
         }
-        let pending = defer && ((state.held && (!touch || dragging)) || settling);
+        let pending = defer && ((state.held && (!drag_only || dragging)) || settling);
         state.preview = pending.then_some(value);
         let committed = if pending { bound } else { value };
         if ui.is_enabled() && !empty && committed != *self.value {
@@ -750,7 +803,7 @@ impl Widget for NumberPicker<'_> {
         }
 
         let wheel_pending = state.input_points != 0. && now - state.last_wheel <= WHEEL_TIMEOUT;
-        if state.held || settling || wheel_pending {
+        if state.held || settling || wheel_pending || state.wheel_tail {
             state.value = committed;
             ui.memory_mut(|m| m.caches.cache::<Wheels>().set(id, Some((config, state))));
         } else if previous.is_some() {
@@ -762,7 +815,7 @@ impl Widget for NumberPicker<'_> {
             let painter = ui.painter_at(rect);
             let center = rect.center();
             let enabled = ui.is_enabled() && !empty;
-            if active && response.has_focus() && !response.hovered() {
+            if active && gesture.focus_visible(ui, &response) {
                 painter.rect_stroke(
                     rect.shrink(1.),
                     12.,
@@ -1247,7 +1300,11 @@ mod tests {
         let _ = ctx.run(input, |ctx| {
             CentralPanel::default().show(ctx, |ui| {
                 ui.style_mut().animation_time = 0.;
-                ui.input_mut(|i| i.smooth_scroll_delta.y = scroll);
+                // Each supplied scroll is a new unsmoothed wheel packet.
+                ui.input_mut(|i| {
+                    i.raw_scroll_delta.y = scroll;
+                    i.smooth_scroll_delta.y = scroll;
+                });
                 let response = ui.add(
                     NumberPicker::new(value, 0..=23)
                         .visible_item_count(7)

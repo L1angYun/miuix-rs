@@ -51,6 +51,39 @@ fn back_follows_focus_to_the_outside_action_and_suggestions_only() {
 }
 
 #[test]
+fn a_covering_menu_owns_enter_even_when_a_search_action_kept_focus() {
+    for focus in 0..3 {
+        let ctx = Context::default();
+        let menu = Id::new("search-menu");
+        let mut query = "Alarm".to_owned();
+        let mut show = |time, covered| {
+            let mut outside = None;
+            let mut item = None;
+            let events = if covered { key(Key::Enter) } else { vec![] };
+            let (bar, _) = frame(&ctx, time, events, |ui| {
+                if covered {
+                    Popup::open_id(ui.ctx(), menu);
+                }
+                SearchBar::new(&mut query)
+                    .expanded(true)
+                    .width(320.)
+                    .outside_end_action(72., |ui| outside = Some(ui.button("Cancel")))
+                    .content(|ui| item = Some(ui.button("Suggestion")))
+                    .show(ui)
+            });
+            [bar.clear.unwrap(), outside.unwrap(), item.unwrap()]
+        };
+        show(0., false)[focus].request_focus();
+        for action in show(0.1, true) {
+            assert!(!action.enabled() && !action.clicked());
+        }
+        Popup::close_id(&ctx, menu);
+        assert!(show(0.2, false).iter().all(Response::enabled));
+        assert_eq!(query, "Alarm");
+    }
+}
+
+#[test]
 fn opening_behind_a_popup_defers_focus_until_it_leaves() {
     let ctx = Context::default();
     let menu = Id::new("menu");

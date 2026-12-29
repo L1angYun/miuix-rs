@@ -91,6 +91,33 @@ fn fling_updates_the_tab_only_when_the_new_page_is_nearest() {
 }
 
 #[test]
+fn short_reversal_after_crossing_the_midpoint_changes_the_settled_tab_only_on_up() {
+    for rtl in [false, true] {
+        for (phase, expected) in [(TouchPhase::End, 1), (TouchPhase::Cancel, 2)] {
+            let mut t = Tabs::new(1);
+            t.pager.set_layout_direction(rtl, false);
+            let x = |p| if rtl { 400. - p } else { p };
+            t.frame(finger(TouchPhase::Start, x(350.)));
+            for p in [210., 90., 95.] {
+                t.frame(finger(TouchPhase::Move, x(p)));
+            }
+            assert_eq!(t.selected, 2);
+            // At 60 Hz the last segment reverses at only 300 points/s.
+            // The four-sample quadratic tangent is 1215 points/s, over 400.
+            t.frame(finger(phase, x(95.)));
+            assert!(!t.pager.is_dragging());
+            for _ in 0..60 {
+                assert_eq!(t.frame(vec![]), t.pager.position().round() as usize);
+            }
+            assert_eq!(
+                (t.selected, t.pager.position()),
+                (expected, expected as f32)
+            );
+        }
+    }
+}
+
+#[test]
 fn wheel_selection_can_reverse_before_settling() {
     let mut t = Tabs::new(2);
     let pan = |x| wheel(vec2(x, 0.), MouseWheelUnit::Point, Modifiers::NONE);
@@ -189,6 +216,27 @@ fn navigation_matches_desktop_physical_offsets_at_sixty_hz() {
                 "frame {} at {rate} Hz",
                 i + 1
             );
+        }
+    }
+}
+
+#[test]
+fn high_index_springs_reach_exact_rest_instead_of_repainting_forever() {
+    for rate in [60, 120, 144, 240] {
+        for destination in [512, 4096] {
+            for start in [destination - 1, destination + 1] {
+                let mut pager = PagerState::new(start);
+                pager.select(destination);
+                for _ in 0..4 * rate {
+                    pager.step(1. / rate as f32, 3840., destination + 2);
+                    if pager.position() == destination as f32 && pager.velocity == 0. {
+                        break;
+                    }
+                }
+                assert_eq!(pager.position(), destination as f32, "{start} at {rate} Hz");
+                assert_eq!(pager.velocity, 0.);
+                assert_eq!(pager.visible_pages(destination + 3).count(), 1);
+            }
         }
     }
 }

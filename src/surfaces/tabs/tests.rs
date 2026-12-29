@@ -8,6 +8,8 @@ struct Scene {
     ctx: Context,
     output: egui::FullOutput,
     selected_hit: Option<Response>,
+    first_visible_hit: Option<Response>,
+    view: Option<TabRowState>,
     width: f32,
     selected: usize,
     contour: bool,
@@ -22,6 +24,8 @@ impl Default for Scene {
             ctx,
             output: egui::FullOutput::default(),
             selected_hit: None,
+            first_visible_hit: None,
+            view: None,
             width: 300.,
             selected: 0,
             contour: true,
@@ -50,10 +54,18 @@ impl Scene {
                         if !self.contour {
                             row = row.plain();
                         }
+                        if let Some(view) = &mut self.view {
+                            row = row.list_state(view);
+                        }
                         let hit = ui.add(row);
                         // egui swaps this_pass and prev_pass at end_pass. Read
                         // the current bounds now, while this_pass is current.
                         self.selected_hit = ctx.read_response(hit.id.with(self.selected));
+                        self.first_visible_hit = self
+                            .view
+                            .as_ref()
+                            .and_then(TabRowState::first_visible_item)
+                            .and_then(|(index, _)| ctx.read_response(hit.id.with(index)));
                         response = Some(hit);
                     });
                 });
@@ -113,6 +125,42 @@ fn only_contour_indicator_animates_and_retargeting_keeps_the_current_position() 
 }
 
 #[test]
+fn returning_to_the_last_settled_tab_snaps_only_before_scroll_completion() {
+    for contour in [false, true] {
+        for rtl in [false, true] {
+            let mut scene = Scene {
+                contour,
+                rtl,
+                ..Default::default()
+            };
+            let (_, initial) = scene.frame(0., vec![]);
+            scene.selected = 4;
+            scene.frame(1., vec![]);
+            let (_, forward) = scene.frame(1.06, vec![]);
+            assert!(forward.travel.is_some());
+            assert_ne!(forward.offset, initial.offset);
+            scene.selected = 0;
+            let (_, back) = scene.frame(1.07, vec![]);
+            assert_eq!(back.offset, initial.offset);
+            assert_eq!(back.indicator, 0.);
+            assert!(back.travel.is_none() && back.slide.is_none());
+
+            // A completed trip advances the settled index. This return
+            // should now animate, even though it has the same destination.
+            scene.selected = 4;
+            scene.frame(2., vec![]);
+            let (_, settled) = scene.frame(3., vec![]);
+            assert!(settled.travel.is_none());
+            scene.selected = 0;
+            let (_, returning) = scene.frame(3.01, vec![]);
+            assert!(returning.travel.is_some());
+            assert_eq!(returning.offset, settled.offset);
+            assert_eq!(returning.indicator, if contour { 4. } else { 0. });
+        }
+    }
+}
+
+#[test]
 fn key_navigation_can_reveal_the_last_item_and_rtl_arrows_follow_the_screen() {
     for rtl in [false, true] {
         let mut scene = Scene {
@@ -146,6 +194,75 @@ fn key_navigation_can_reveal_the_last_item_and_rtl_arrows_follow_the_screen() {
 }
 
 #[test]
+fn cancelled_or_disabled_tabs_never_replay_the_pointer_release() {
+    for plain in [false, true] {
+        for rtl in [false, true] {
+            let ctx = Context::default();
+            let mut selected = 0;
+            let mut calls = Vec::new();
+            let mut draw = |enabled: bool, events| {
+                let mut center = egui::Pos2::ZERO;
+                let mut clicked = false;
+                let _ = ctx.run(
+                    RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            let align = if rtl { Align::Max } else { Align::Min };
+                            ui.with_layout(Layout::top_down(align), |ui| {
+                                if !enabled {
+                                    ui.disable();
+                                }
+                                let row = TabRow::new(&mut selected, &["A", "B"])
+                                    .width(240.)
+                                    .on_select(|i| calls.push(i));
+                                let response = ui.add(if plain { row.plain() } else { row });
+                                center = ctx
+                                    .read_response(response.id.with(1usize))
+                                    .unwrap()
+                                    .rect
+                                    .center();
+                                clicked = response.clicked() || response.changed();
+                            });
+                        });
+                    },
+                );
+                (center, clicked)
+            };
+            let pos = draw(true, vec![]).0;
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            draw(true, vec![Event::PointerMoved(pos), button(true)]);
+            draw(false, vec![]);
+            draw(true, vec![]);
+            assert!(!draw(true, vec![button(false)]).1);
+            draw(true, vec![button(true)]);
+            draw(
+                true,
+                vec![Event::Touch {
+                    device_id: egui::TouchDeviceId(1),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Cancel,
+                    pos,
+                    force: None,
+                }],
+            );
+            assert!(!draw(true, vec![button(false)]).1);
+            draw(true, vec![button(true)]);
+            assert!(draw(true, vec![button(false)]).1);
+            assert_eq!(calls, [1]);
+            assert_eq!(selected, 1);
+        }
+    }
+}
+
+#[test]
 fn drag_scrolls_the_strip_without_selecting_the_tab_under_the_finger() {
     let mut scene = Scene::default();
     let (hit, _) = scene.frame(0., vec![]);
@@ -162,6 +279,56 @@ fn drag_scrolls_the_strip_without_selecting_the_tab_under_the_finger() {
     let (_, state) = scene.frame(0.2, vec![button(end, false)]);
     assert!(state.offset > 0.);
     assert_eq!(scene.selected, 0);
+}
+
+#[test]
+fn replacing_or_disabling_the_strip_does_not_resume_a_held_drag() {
+    for (count, enabled) in [(0, true), (1, true), (5, true), (6, false)] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut view = TabRowState::default();
+        let mut draw = |n: usize, enabled: bool, events| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        ui.add(
+                            TabRow::new(&mut selected, &LABELS[..n])
+                                .width(176.)
+                                .list_state(&mut view)
+                                .on_select(|_| panic!("drag selected a tab")),
+                        );
+                    });
+                },
+            );
+            view.offset()
+        };
+        let button = |x, pressed| Event::PointerButton {
+            pos: pos2(x, 22.),
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let moved = |x| Event::PointerMoved(pos2(x, 22.));
+        draw(6, true, vec![]);
+        draw(6, true, vec![moved(144.), button(144., true)]);
+        let scrolled = draw(6, true, vec![moved(105.)]);
+        assert!(scrolled > 0.);
+        draw(count, enabled, vec![]);
+        let n = if count > 1 { count } else { 6 };
+        let resting = if enabled { 0. } else { scrolled };
+        assert_eq!(draw(n, true, vec![moved(90.)]), resting);
+        assert_eq!(draw(n, true, vec![moved(68.)]), resting);
+        assert_eq!(draw(n, true, vec![button(68., false)]), resting);
+        draw(n, true, vec![moved(144.), button(144., true)]);
+        assert!(draw(n, true, vec![moved(100.)]) > resting);
+    }
 }
 
 #[test]
@@ -222,6 +389,57 @@ fn reselecting_a_tab_notifies_once_without_changing_the_response() {
     assert!(draw(click()).changed());
     assert!(!draw(click()).changed());
     assert_eq!(activations, [1, 1]);
+}
+
+#[test]
+fn plain_desktop_selection_precedes_the_first_pixel_of_centering() {
+    let ctx = crate::typography::test_metrics_context(true);
+    let density = 1.75;
+    ctx.set_pixels_per_point(density);
+    let mut selected = 0;
+    let mut draw = |frame: u32, pressed: Option<bool>| {
+        let pos = pos2(339. / density, 20.);
+        let mut events = vec![Event::PointerMoved(pos)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let mut left = None;
+        let input = RawInput {
+            time: Some(f64::from(frame) / 60.),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let row = ui.add(
+                    TabRow::new(&mut selected, &LABELS[..3])
+                        .plain()
+                        .width(678. / density),
+                );
+                let tab = ctx.read_response(row.id.with(1_usize)).unwrap();
+                left = Some((tab.rect.left() - row.rect.left()) * density);
+            });
+        });
+        (selected, left.unwrap())
+    };
+    // The 678px row has three 216px tabs and two 16px gaps. Centering
+    // the second tab moves its left edge from 232 to 231 physical pixels.
+    let idle = draw(5, None);
+    assert_eq!((idle.0, idle.1.round()), (0, 232.));
+    assert_eq!(draw(7, Some(true)), idle);
+    assert_eq!(draw(8, None), idle);
+    assert_eq!(draw(9, Some(false)), (1, idle.1));
+    for frame in 10..=12 {
+        assert_eq!(draw(frame, None), (1, idle.1));
+    }
+    let middle = draw(18, None);
+    assert_eq!((middle.0, middle.1.round()), (1, 231.));
+    assert_eq!(draw(57, None), middle);
 }
 
 #[test]
@@ -461,4 +679,347 @@ fn active_and_resting_labels_use_scoped_sizes_colors_and_logical_alignment() {
             }
         }
     }
+}
+
+#[test]
+fn an_external_viewport_aligns_the_requested_item_without_selecting_it() {
+    for contour in [true, false] {
+        for rtl in [true, false] {
+            let mut scene = Scene {
+                contour,
+                rtl,
+                width: 150.,
+                view: Some(TabRowState::default()),
+                ..Default::default()
+            };
+            scene.frame(0., vec![]);
+            scene.view.as_mut().unwrap().scroll_to_item(2);
+            let (row, state) = scene.frame(0.1, vec![]);
+            assert!(!row.changed() && !row.clicked());
+            assert_eq!(scene.selected, 0);
+            let stride = if contour { 67. } else { 85. };
+            let view = scene.view.unwrap();
+            assert_eq!(view.offset(), stride * 2.);
+            assert_eq!(view.first_visible_item(), Some((2, 0.)));
+            let tab = scene.first_visible_hit.as_ref().unwrap();
+            assert_eq!(tab.id, row.id.with(2_usize));
+            let clip = row.rect.shrink(state.layout.inset);
+            assert!(tab.interact_rect.is_positive());
+            if rtl {
+                assert_eq!(tab.rect.right(), clip.right());
+            } else {
+                assert_eq!(tab.rect.left(), clip.left());
+            }
+            assert!(
+                scene
+                    .output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Three"))
+            );
+
+            // The same tab stays visible. Its hit target must move on the
+            // request frame, even if the previous pass also registered it.
+            let aligned = tab.rect;
+            scene.view.as_mut().unwrap().scroll_to(2. * stride + 7.);
+            scene.frame(0.2, vec![]);
+            let shifted = scene.first_visible_hit.as_ref().unwrap();
+            assert_eq!(shifted.id, row.id.with(2_usize));
+            assert_eq!(
+                shifted.rect,
+                aligned.translate(vec2(if rtl { 7. } else { -7. }, 0.))
+            );
+            // Forget the ephemeral widget and its private ScrollArea.
+            let _ = scene.ctx.run(RawInput::default(), |_| {});
+            assert!(State::load(&scene.ctx, row.id).is_none());
+            scene.frame(0.3, vec![]);
+            assert_eq!(scene.view.unwrap().first_visible_item(), Some((2, 7.)));
+            scene.rtl = !rtl;
+            scene.frame(0.35, vec![]);
+            assert_eq!(scene.view.unwrap().first_visible_item(), Some((2, 7.)));
+            scene.width = 200.;
+            scene.frame(0.4, vec![]);
+            assert_eq!(scene.view.unwrap().offset(), 0.);
+        }
+    }
+}
+
+#[test]
+fn scrolling_commands_replace_each_other_and_yield_to_later_selections() {
+    let mut scene = Scene {
+        width: 140.,
+        view: Some(TabRowState::default()),
+        ..Default::default()
+    };
+    scene.frame(0., vec![]);
+    scene.view.as_mut().unwrap().animate_scroll_to_item(3);
+    scene.frame(1., vec![]);
+    scene.frame(1.04, vec![]);
+    let moving = scene.view.unwrap().offset();
+    assert!(moving > 0. && moving < 201.);
+    let view = scene.view.as_mut().unwrap();
+    view.scroll_to_item(1);
+    view.scroll_to(32.);
+    view.scroll_to(f32::NAN);
+    view.scroll_to(f32::INFINITY);
+    scene.frame(1.05, vec![]);
+    scene.frame(2., vec![]);
+    assert_eq!(scene.view.unwrap().offset(), 32.);
+    assert_eq!(scene.selected, 0);
+
+    scene.selected = 5;
+    scene.frame(3., vec![]);
+    scene.frame(3.04, vec![]);
+    scene.view.as_mut().unwrap().scroll_to(-10.);
+    let (_, state) = scene.frame(3.1, vec![]);
+    assert!(state.travel.is_none() && state.slide.is_some());
+    let (_, state) = scene.frame(4., vec![]);
+    assert_eq!((state.indicator, scene.view.unwrap().offset()), (5., 0.));
+
+    scene.ctx.style_mut(|s| s.animation_time = 0.);
+    scene
+        .view
+        .as_mut()
+        .unwrap()
+        .animate_scroll_to_item(usize::MAX);
+    let (_, end) = scene.frame(4.1, vec![]);
+    assert_eq!(scene.view.unwrap().offset(), end.layout.max_scroll());
+    assert!(end.travel.is_none());
+    scene.selected = 2;
+    let (_, centered) = scene.frame(4.2, vec![]);
+    assert_eq!(centered.offset, centered.layout.centered(2));
+    scene.width = 500.;
+    scene.frame(4.3, vec![]);
+    let view = scene.view.unwrap();
+    assert_eq!((view.offset(), view.max_offset()), (0., 0.));
+}
+
+#[test]
+fn an_explicit_jump_stops_drag_momentum_and_never_changes_the_selection() {
+    let mut scene = Scene {
+        width: 160.,
+        view: Some(TabRowState::default()),
+        ..Default::default()
+    };
+    let (row, _) = scene.frame(0., vec![]);
+    let start = row.rect.center() + vec2(40., 0.);
+    let end = start - vec2(75., 0.);
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    scene.frame(0.1, vec![Event::PointerMoved(start), button(start, true)]);
+    scene.frame(0.13, vec![Event::PointerMoved(end)]);
+    scene.frame(0.15, vec![button(end, false)]);
+    assert!(scene.view.unwrap().offset() > 0.);
+    scene.view.as_mut().unwrap().scroll_to_item(1);
+    scene.frame(0.16, vec![]);
+    scene.frame(0.17, vec![]);
+    assert_eq!((scene.view.unwrap().offset(), scene.selected), (67., 0));
+    assert_eq!(scene.ctx.data(|d| d.count::<ScrollState>()), 0);
+}
+
+#[test]
+fn previewing_a_page_keeps_the_controlled_glass_row_independent_on_a_repeat_pass() {
+    use crate::{GlassTabColors, GlassTabRow};
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut view = crate::TabRowState::default();
+    view.scroll_to_item(2);
+    let mut calls = Vec::new();
+    let mut target = None;
+    for click in [false, true] {
+        let mut input = RawInput::default();
+        if let Some(pos) = target {
+            input.events.push(Event::PointerMoved(pos));
+            for pressed in [true, false] {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+        let mut passes = 0;
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let row = ui.add(
+                    TabRow::new(&mut selected, &LABELS)
+                        .controlled(true)
+                        .width(150.)
+                        .list_state(&mut view)
+                        .on_select(|index| calls.push(index)),
+                );
+                assert!(!row.changed());
+                target = Some(
+                    ctx.read_response(row.id.with(2_usize))
+                        .unwrap()
+                        .rect
+                        .center(),
+                );
+                let glass = ui.add(
+                    GlassTabRow::new(&mut selected, &["Alpha", "Beta", "Gamma"])
+                        .width(150.)
+                        .scrollable(true)
+                        .controlled(true)
+                        .colors(GlassTabColors {
+                            selected_content_color: Some(Color32::RED),
+                            ..Default::default()
+                        }),
+                );
+                assert!(!glass.changed());
+                passes += 1;
+                if click && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("Repeat tab layout");
+                }
+            });
+        });
+        if click {
+            assert_eq!(passes, 2);
+        }
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == "Alpha" && t.fallback_color == Color32::RED)));
+        assert_eq!((view.offset(), selected), (134., 0));
+    }
+    assert_eq!(calls, [2]);
+}
+
+#[test]
+fn empty_rows_keep_both_boxes_and_the_next_widgets_id() {
+    for (plain, height, inset, item, gap) in [(true, 42., 0., 76., 9.), (false, 45., 5., 62., 5.)] {
+        for rtl in [false, true] {
+            let ctx = Context::default();
+            let mut selected = 1;
+            let mut view = TabRowState::default();
+            let mut following = None;
+            for count in [0, LABELS.len(), 0, 1] {
+                let mut bounds = Rect::NOTHING;
+                let output = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let layout = if rtl {
+                            Layout::right_to_left(Align::Min)
+                        } else {
+                            Layout::left_to_right(Align::Min)
+                        };
+                        ui.with_layout(layout, |ui| {
+                            let colors = TabRowColors {
+                                selected_background_color: Color32::RED,
+                                background_color: Color32::BLUE,
+                                ..TabRowColors::of(ui)
+                            };
+                            let row = TabRow::new(&mut selected, &LABELS[..count])
+                                .width(240.)
+                                .colors(colors)
+                                .list_state(&mut view)
+                                .on_select(|_| panic!("layout change selected a tab"));
+                            let row = if plain { row.plain() } else { row };
+                            assert_eq!(row.is_scrollable(ui), count == LABELS.len());
+                            let hit = ui.add(row);
+                            assert!(!hit.changed());
+                            bounds = hit.rect;
+                            let next = ui.next_auto_id();
+                            assert_eq!(*following.get_or_insert(next), next);
+                        });
+                    });
+                });
+                assert_eq!(bounds.size(), vec2(240., height));
+                assert_eq!(selected, 1);
+                if count == 0 {
+                    assert_eq!(view.first_visible_item(), None);
+                    let fill = |color| {
+                        output.shapes.iter().find_map(|s| match &s.shape {
+                            Shape::Path(p) if p.fill == color => Some(Rect::from_points(&p.points)),
+                            Shape::Rect(r) if r.fill == color => Some(r.rect),
+                            _ => None,
+                        })
+                    };
+                    assert_eq!(fill(Color32::BLUE), Some(bounds));
+                    let track = bounds.shrink(inset);
+                    let x = if rtl {
+                        track.right() - 2. * item - gap
+                    } else {
+                        track.left() + item + gap
+                    };
+                    assert_eq!(
+                        fill(Color32::RED),
+                        Some(Rect::from_min_size(
+                            pos2(x, track.top()),
+                            vec2(item, track.height())
+                        ))
+                    );
+                    assert!(
+                        !output
+                            .shapes
+                            .iter()
+                            .any(|s| matches!(s.shape, Shape::Text(_)))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pending_item_waits_for_content_and_uses_the_enclosing_reading_direction() {
+    let ctx = Context::default();
+    let mut selected = 0;
+    let mut view = TabRowState::default();
+    view.scroll_to_item(2);
+    for (labels, clipped) in [
+        (&LABELS[..0], false),
+        (&LABELS[..], true),
+        (&LABELS[..], false),
+    ] {
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut slot = ui.new_child(
+                    UiBuilder::new()
+                        .layout(Layout::left_to_right(Align::Min))
+                        .ui_stack_info(
+                            egui::UiStackInfo::default().with_tag_value("miuix.reading.rtl", true),
+                        ),
+                );
+                if clipped {
+                    slot.set_clip_rect(Rect::NOTHING);
+                }
+                let row = slot.add(
+                    TabRow::new(&mut selected, labels)
+                        .width(150.)
+                        .list_state(&mut view),
+                );
+                if labels.is_empty() || clipped {
+                    assert!(view.first_visible_item().is_none());
+                } else {
+                    let third = ctx.read_response(row.id.with(2_usize)).unwrap();
+                    assert_eq!(third.rect.right(), row.rect.right() - CONTOUR_PADDING);
+                    assert_eq!(view.first_visible_item(), Some((2, 0.)));
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn fractional_rtl_item_jumps_report_the_requested_index_at_the_boundary() {
+    egui::__run_test_ui(|ui| {
+        let mut selected = 0;
+        let mut layout = TabRow::new(&mut selected, &["Tab"; 12])
+            .width(150.)
+            .metrics(ui);
+        layout.rtl = true;
+        layout.density = 1.5;
+        layout.item = 62.;
+        layout.gap = 8. / layout.density;
+        layout.inset = layout.gap;
+        let mut view = TabRowState::default();
+        let mut state = State::new(layout, 0);
+        for index in 0..8 {
+            state.update(ui, 0, 0., Some(Request::Item(index)));
+            view.record(&state);
+            assert_eq!(view.first_visible_item(), Some((index, 0.)));
+        }
+    });
 }

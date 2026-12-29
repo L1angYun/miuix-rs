@@ -173,7 +173,7 @@ impl Widget for ColorSlider<'_> {
         describe(&hit, *self.value, name);
         if rect.is_positive() && ui.is_rect_visible(rect) {
             if self.channel == ALPHA {
-                checkerboard(ui, rect);
+                checkerboard(ui, rect, crate::Squircle::of(ui).extension());
             }
             let stops = self.space.stops(ui.ctx(), self.channel, self.channels);
             paint(ui, &hit, &stops, position, dragging);

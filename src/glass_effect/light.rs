@@ -27,25 +27,62 @@ impl EdgeLightSource {
         }
     }
 
-    pub(crate) fn strength(self, normal: Vec2, z: f32, peak: EdgePeak, sign: f32) -> f32 {
+    fn prepare(self, peak: EdgePeak, sign: f32) -> Light {
         let axis = vec2(self.x - 0.5, self.y - 0.7);
-        let length = (axis.length_sq() + self.z * self.z).sqrt().max(1e-6);
-        let projected = normal.dot(axis) / length;
         let gate = match peak {
-            EdgePeak::Dual => return projected.powi(2) * self.intensity.max(0.0),
-            EdgePeak::Vertical => sign * normal.y,
-            EdgePeak::Axial => {
-                let dir = if axis.length() > 0.001 {
-                    axis.normalized()
-                } else {
-                    vec2(0.0, sign)
-                };
-                normal.dot(dir).max(0.0)
-            }
+            EdgePeak::Dual => Gate::Dual,
+            EdgePeak::Vertical => Gate::Vertical(sign),
+            EdgePeak::Axial => Gate::Axial(if axis.length() > 0.001 {
+                axis.normalized()
+            } else {
+                vec2(0.0, sign)
+            }),
         };
-        let lit = ((projected + z * self.z / length) * gate).clamp(0.0, 1.0);
-        lit * lit * self.intensity.max(0.0)
+        // EdgeStrokeDrawing.kt normalizes XYZ before the shader takes
+        // its dot products. Axial's separate gate uses XY only.
+        let length = (axis.length_sq() + self.z * self.z).sqrt().max(1e-6);
+        Light {
+            axis: axis / length,
+            z: self.z / length,
+            intensity: self.intensity.max(0.0),
+            color: rgb(self.color),
+            gate,
+        }
     }
+}
+
+// The two light vectors and their peak directions are uniforms in
+// EdgeStrokeShader. Only the surface normal changes between vertices.
+enum Gate {
+    Vertical(f32),
+    Axial(Vec2),
+    Dual,
+}
+
+struct Light {
+    axis: Vec2,
+    z: f32,
+    intensity: f32,
+    color: [f32; 3],
+    gate: Gate,
+}
+
+impl Light {
+    #[inline]
+    fn strength(&self, normal: Vec2, z: f32) -> f32 {
+        let projected = normal.dot(self.axis);
+        let gate = match self.gate {
+            Gate::Dual => return projected.powi(2) * self.intensity,
+            Gate::Vertical(sign) => sign * normal.y,
+            Gate::Axial(dir) => normal.dot(dir).max(0.0),
+        };
+        let lit = ((projected + z * self.z) * gate).clamp(0.0, 1.0);
+        lit * lit * self.intensity
+    }
+}
+
+fn rgb(color: Color32) -> [f32; 3] {
+    std::array::from_fn(|i| f32::from(color[i]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +107,44 @@ pub struct EdgeStroke {
 }
 
 impl EdgeStroke {
+    /// OS3 bloom with a broad bevel and axial lighting (EdgeStrokes.Big).
+    pub fn bloom_big(dark: bool) -> Self {
+        Self {
+            width: 0.8,
+            bevel: if dark { 1.7 } else { 3.5 },
+            color: Color32::from_white_alpha(13),
+            primary: EdgeLightSource::new(0.5, 0.5, -0.5, if dark { 0.4 } else { 0.3 }),
+            secondary: EdgeLightSource::new(0.5, 0.6, -0.5, if dark { 0.25 } else { 0.2 }),
+            peak: EdgePeak::Axial,
+        }
+    }
+
+    /// OS3 bloom used by the original floating toolbar. The light variant
+    /// corresponds to EdgeStrokes.Default.
+    pub fn bloom_middle(dark: bool) -> Self {
+        Self {
+            width: 0.8,
+            bevel: if dark { 2. } else { 2.8 },
+            color: Color32::from_white_alpha(if dark { 15 } else { 13 }),
+            primary: EdgeLightSource::new(0.5, 0.5, -0.5, if dark { 0.5 } else { 0.4 }),
+            secondary: EdgeLightSource::new(0.5, 0.8, -0.5, 0.25),
+            peak: EdgePeak::Axial,
+        }
+    }
+
+    /// OS3 bloom for compact surfaces (EdgeStrokes.Small).
+    pub fn bloom_small(dark: bool) -> Self {
+        let (z, intensity) = if dark { (-0.36, 0.25) } else { (-0.5, 0.35) };
+        Self {
+            width: 0.8,
+            bevel: if dark { 2.3 } else { 2.6 },
+            color: Color32::from_white_alpha(if dark { 20 } else { 13 }),
+            primary: EdgeLightSource::new(0.5, 0.5, -0.5, 0.6),
+            secondary: EdgeLightSource::new(0.5, 0.95, z, intensity),
+            peak: EdgePeak::Axial,
+        }
+    }
+
     pub fn middle(dark: bool) -> Self {
         Self {
             width: 0.8,
@@ -99,7 +174,36 @@ impl EdgeStroke {
         }
     }
 
-    fn at(self, profile: &StrokeProfile, coord: Vec2, normal: Vec2, d: f32) -> [f32; 3] {
+    pub(crate) fn prepare(self) -> PreparedStroke {
+        PreparedStroke {
+            width: self.width,
+            bevel: self.bevel,
+            color: rgb(self.color),
+            primary: self.primary.prepare(self.peak, -1.0),
+            secondary: self.secondary.prepare(self.peak, 1.0),
+        }
+    }
+}
+
+pub(crate) struct PreparedStroke {
+    width: f32,
+    bevel: f32,
+    color: [f32; 3],
+    primary: Light,
+    secondary: Light,
+}
+
+impl PreparedStroke {
+    #[inline]
+    pub(crate) fn sample(&self, n: Vec2, z: f32, band: f32) -> [f32; 3] {
+        let a = self.primary.strength(n, z);
+        let b = self.secondary.strength(n, z);
+        std::array::from_fn(|i| {
+            self.color[i] * band + self.primary.color[i] * a + self.secondary.color[i] * b
+        })
+    }
+
+    fn at(&self, profile: &StrokeProfile, coord: Vec2, normal: Vec2, d: f32) -> [f32; 3] {
         // GlassShaderCore rejects the stroke's interior independently of
         // the wider rim. The unrounded half-size defines this cutoff.
         let delta = coord - profile.half;
@@ -109,13 +213,7 @@ impl EdgeStroke {
         }
         let band = smooth(d + self.width).powi(2);
         let (n, z) = profile.rim_normal(coord, normal, d, self.bevel);
-        let a = self.primary.strength(n, z, self.peak, -1.0);
-        let b = self.secondary.strength(n, z, self.peak, 1.0);
-        std::array::from_fn(|i| {
-            self.color[i] as f32 * band
-                + self.primary.color[i] as f32 * a
-                + self.secondary.color[i] as f32 * b
-        })
+        self.sample(n, z, band)
     }
 }
 
@@ -282,7 +380,7 @@ pub(crate) fn lighting(
     let stroke = stroke.filter(|s| s.width > 0.0).map(|mut s| {
         s.width = (s.width * density + 0.5).min(limit).max(0.75);
         s.bevel = (s.bevel * density + 0.5).max(0.5).min(limit.max(0.5));
-        (s, StrokeProfile::new(points, rect, density))
+        (s.prepare(), StrokeProfile::new(points, rect, density))
     });
     let edge = rim.map_or(0.0, |(r, _)| {
         ((r.width * density / 3.0).min(limit) * 0.33).max(1.0)
@@ -297,19 +395,40 @@ pub(crate) fn lighting(
     if extent <= 0.0 {
         return mesh;
     }
-    let steps = (extent * 2.0).ceil().clamp(6.0, 32.0) as usize;
+    const MAX_STEPS: usize = 32;
+    let steps = (extent * 2.0).ceil().clamp(6.0, MAX_STEPS as f32) as usize;
     let stride = steps + 2;
-    mesh.reserve_vertices(points.len() * stride);
-    for (i, &pt) in points.iter().enumerate() {
-        let before = (pt - points[(i + points.len() - 1) % points.len()]).normalized();
-        let after = (points[(i + 1) % points.len()] - pt).normalized();
-        let normal = (before + after).normalized().rot90();
-        for j in 0..stride {
-            let d = if j == 0 {
-                0.5
-            } else {
-                -extent * (j - 1) as f32 / steps as f32
-            };
+    let mut distances = [0.0; MAX_STEPS + 2];
+    distances[0] = 0.5;
+    for (j, d) in distances[1..stride].iter_mut().enumerate() {
+        *d = -extent * j as f32 / steps as f32;
+    }
+    // EdgeStrokeShader evaluates the nonlinear band and lights at pixel
+    // centres. For stroke-only panels, move the nearest interior ring to
+    // each such depth. At two or more steps per pixel these are distinct.
+    // Preserve the silhouette, terminal ring, mesh size and shaded rim.
+    if rim.is_none() && extent * 2.0 <= steps as f32 {
+        let mut depth = 0.5;
+        while depth < extent {
+            let i = (depth * steps as f32 / extent).round() as usize;
+            distances[1 + i.min(steps - 1)] = -depth;
+            depth += 1.0;
+        }
+    }
+    // A square join has only one contour vertex. Its diagonal normal must
+    // not interpolate across an entire straight edge. At the bevel plus
+    // the fold displacement the tangential component of rimNormal is zero.
+    let (span, extra) = match &stroke {
+        Some((s, profile)) if rim.is_none() && profile.radii.contains(&0.) => {
+            let bias = (profile.half - profile.fold).abs().max_elem();
+            let corners = profile.radii.iter().filter(|&&r| r == 0.).count();
+            ((s.bevel + bias) / density, 2 * corners)
+        }
+        _ => (0., 0),
+    };
+    mesh.reserve_vertices((points.len() + extra) * stride);
+    let mut emit = |pt: Pos2, normal: Vec2| {
+        for &d in &distances[..stride] {
             let coverage = (0.5 - d).clamp(0.0, 1.0) * alpha;
             // Avoid inward folds at corners smaller than the bevel.
             let inset = (d / density).max(-rect.size().min_elem() * 0.5);
@@ -328,6 +447,23 @@ pub(crate) fn lighting(
             };
             let [r, g, b] = std::array::from_fn(|k| ((a[k] + b[k]) * coverage).round() as u8);
             mesh.colored_vertex(pos, Color32::from_rgb_additive(r, g, b));
+        }
+    };
+    for (i, &pt) in points.iter().enumerate() {
+        let incoming = pt - points[(i + points.len() - 1) % points.len()];
+        let outgoing = points[(i + 1) % points.len()] - pt;
+        let before = incoming.normalized();
+        let after = outgoing.normalized();
+        let square = span > 0.
+            && (pt.x == rect.left() || pt.x == rect.right())
+            && (pt.y == rect.top() || pt.y == rect.bottom());
+        // Adjacent corners must never cross, even on a very short side.
+        if square && incoming.length_sq() > 4. * span * span {
+            emit(pt - before * span, before.rot90());
+        }
+        emit(pt, (before + after).normalized().rot90());
+        if square && outgoing.length_sq() > 4. * span * span {
+            emit(pt + after * span, after.rot90());
         }
     }
     connect_rings(&mut mesh, stride, false);
@@ -353,6 +489,105 @@ mod tests {
     }
 
     #[test]
+    fn bloom_and_glass_presets_keep_their_distinct_halo_and_light_gates() {
+        for dark in [false, true] {
+            let bloom = [
+                EdgeStroke::bloom_big(dark),
+                EdgeStroke::bloom_middle(dark),
+                EdgeStroke::bloom_small(dark),
+            ];
+            let glass = [
+                EdgeStroke::big(dark),
+                EdgeStroke::middle(dark),
+                EdgeStroke::small(dark),
+            ];
+            assert_eq!(
+                bloom.map(|s| s.bevel),
+                if dark {
+                    [1.7, 2., 2.3]
+                } else {
+                    [3.5, 2.8, 2.6]
+                }
+            );
+            assert_eq!(
+                bloom.map(|s| s.color.a()),
+                if dark { [13, 15, 20] } else { [13; 3] }
+            );
+            assert_eq!(
+                bloom.map(|s| s.primary.intensity),
+                if dark {
+                    [0.4, 0.5, 0.6]
+                } else {
+                    [0.3, 0.4, 0.6]
+                }
+            );
+            assert_eq!(bloom.map(|s| s.secondary.y), [0.6, 0.8, 0.95]);
+            for (a, b) in bloom.into_iter().zip(glass) {
+                assert_eq!(a.peak, EdgePeak::Axial);
+                assert_eq!(b.peak, EdgePeak::Vertical);
+                let light = |s: EdgeStroke| s.prepare().sample(vec2(0., -1.), 0., 0.);
+                assert_ne!(light(a), light(b));
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_lights_preserve_each_channel_before_additive_clipping() {
+        // Evaluate the shader directly as if the light uniforms were read
+        // at every vertex. Exact equality includes nonzero depth and the
+        // fallback axis of a source at the reference point.
+        let reference = |s: EdgeStroke, n: Vec2, z: f32, band: f32| -> [f32; 3] {
+            let energy = |light: EdgeLightSource, sign: f32| {
+                let axis = vec2(light.x - 0.5, light.y - 0.7);
+                let length = (axis.length_sq() + light.z * light.z).sqrt().max(1e-6);
+                let projected = n.x * (axis.x / length) + n.y * (axis.y / length);
+                let gate = match s.peak {
+                    EdgePeak::Dual => return projected.powi(2) * light.intensity.max(0.0),
+                    EdgePeak::Vertical => sign * n.y,
+                    EdgePeak::Axial => {
+                        let dir = if axis.length() > 0.001 {
+                            axis.normalized()
+                        } else {
+                            vec2(0., sign)
+                        };
+                        n.dot(dir).max(0.0)
+                    }
+                };
+                let lit = ((projected + z * (light.z / length)) * gate).clamp(0., 1.);
+                lit * lit * light.intensity.max(0.0)
+            };
+            let a = energy(s.primary, -1.);
+            let b = energy(s.secondary, 1.);
+            std::array::from_fn(|i| {
+                f32::from(s.color[i]) * band
+                    + f32::from(s.primary.color[i]) * a
+                    + f32::from(s.secondary.color[i]) * b
+            })
+        };
+        let mut custom = EdgeStroke::big(false);
+        custom.primary = EdgeLightSource {
+            color: Color32::from_rgb(15, 90, 247),
+            ..EdgeLightSource::new(0.5, 0.7, -0.48, 1.85)
+        };
+        custom.secondary.color = Color32::from_white_alpha(71);
+        for mut s in [EdgeStroke::middle(false), EdgeStroke::small(true), custom] {
+            for peak in [EdgePeak::Vertical, EdgePeak::Axial, EdgePeak::Dual] {
+                s.peak = peak;
+                let lights = s.prepare();
+                for i in 0..32 {
+                    let angle = std::f32::consts::TAU * i as f32 / 32.;
+                    for z in [0_f32, -0.71, -1.] {
+                        let n = Vec2::angled(angle) * (1. - z * z).sqrt();
+                        for band in [0., 0.37, 1.] {
+                            assert_eq!(lights.sample(n, z, band), reference(s, n, z, band));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_wide_stroke_stops_inside_the_bevel_even_when_the_rim_extends_farther() {
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(81., 41.));
         let points = GlassShape::RECTANGLE.contour(rect, false);
@@ -363,6 +598,7 @@ mod tests {
             color: Color32::RED,
             ..EdgeStroke::middle(false)
         };
+        let stroke = stroke.prepare();
         let at = |y| stroke.at(&profile, vec2(40.5, y), -Vec2::Y, -y);
         assert!(at(2.)[0] > 0.);
         assert_eq!(at(2.25), [0.; 3]);
@@ -419,6 +655,94 @@ mod tests {
                 assert_eq!(top.b(), bottom.b());
             } else {
                 assert!(top.b() < bottom.b());
+            }
+        }
+    }
+
+    #[test]
+    fn small_dark_stroke_samples_pixel_centres_on_straight_edges() {
+        let density = 1.75;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(160., 81.) / density);
+        let points = [
+            rect.left_top(),
+            rect.center_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            rect.center_bottom(),
+            rect.left_bottom(),
+        ];
+        let mesh = lighting(
+            &points,
+            rect,
+            density,
+            1.,
+            Some(EdgeStroke::small(true)),
+            None,
+        );
+        let stride = 8;
+        assert_eq!(mesh.vertices.len(), (points.len() + 2 * 4) * stride);
+        // EdgeStrokeShader.kt with width 1.9 px, bevel 2.6 px, and an odd
+        // height. The normal folds on the pixel boundary above the middle.
+        for (i, expected) in [(1, [17, 2, 0]), (4, [59, 23, 3])] {
+            let samples = mesh
+                .vertices
+                .chunks_exact(stride)
+                .find(|ring| ring[1].pos == points[i])
+                .expect("original straight-edge anchor");
+            // The outer AA ring is also half a pixel from the edge, but
+            // its coverage is zero. Measure depth towards the panel centre.
+            let inward = (rect.center().y - points[i].y).signum();
+            assert_eq!(samples[0].color, Color32::TRANSPARENT);
+            for (pixel, light) in expected.into_iter().enumerate() {
+                let depth = pixel as f32 + 0.5;
+                let sample = samples
+                    .iter()
+                    .find(|v| ((v.pos.y - points[i].y) * inward * density - depth).abs() < 1e-4)
+                    .expect("sample on the interior pixel centre");
+                assert_eq!(
+                    sample.color,
+                    Color32::from_rgb_additive(light, light, light)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn square_joins_do_not_cast_horizontal_light_across_a_flat_top() {
+        // For a horizontal Dual light, EdgeStrokeShader's projected
+        // normal is zero everywhere on the straight part of the top.
+        let mut stroke = EdgeStroke::middle(true);
+        stroke.peak = EdgePeak::Dual;
+        stroke.primary = EdgeLightSource::new(1., 0.7, 0., 1.);
+        stroke.secondary.intensity = 0.;
+        stroke.color = Color32::TRANSPARENT;
+        for density in [1., 1.25, 1.75, 2.] {
+            let size = (vec2(320., 54.) * density).round();
+            let rect = Rect::from_min_size(Pos2::ZERO, size / density);
+            for rtl in [false, true] {
+                for shape in [
+                    GlassShape::RECTANGLE,
+                    GlassShape::corners(0., 12., 12., 0.).extension(1.),
+                ] {
+                    let points = shape.contour(rect, rtl);
+                    let mesh = lighting(&points, rect, density, 1., Some(stroke), None);
+                    assert!(mesh.is_valid());
+                    let local = |p: Pos2| {
+                        let x = if rtl { rect.right() - p.x } else { p.x };
+                        vec2(x, p.y) * density
+                    };
+                    let mut flat = false;
+                    for v in &mesh.vertices {
+                        let p = local(v.pos);
+                        assert!(p.is_finite());
+                        if (p.y - 0.5).abs() < 1e-4 && p.x > 1. && p.x < size.x * 0.5 {
+                            assert_eq!(v.color, Color32::TRANSPARENT);
+                            flat = true;
+                        }
+                    }
+                    assert!(flat);
+                    assert!(mesh.vertices.iter().any(|v| v.color.r() > 0));
+                }
             }
         }
     }

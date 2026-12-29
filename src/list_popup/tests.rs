@@ -4,7 +4,8 @@
 
 use super::*;
 use egui::{
-    CentralPanel, Event, PointerButton, Pos2, RawInput, Sense, TouchDeviceId, TouchId, TouchPhase,
+    CentralPanel, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Sense, TouchDeviceId,
+    TouchId, TouchPhase,
 };
 
 #[test]
@@ -291,6 +292,53 @@ impl Scene {
 }
 
 #[test]
+fn resizing_an_open_list_flips_placement_and_hits_together() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let anchor = Rect::from_min_size(pos2(40., 300.), vec2(80., 28.));
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(400., 440.));
+    let draw = |count| {
+        let mut last = Rect::NOTHING;
+        let mut panel = Rect::NOTHING;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let trigger = ui.interact(anchor, Id::new("resize"), Sense::click());
+                    let mut open = true;
+                    panel = ListPopup::new(&trigger)
+                        .open(&mut open)
+                        .show_rows(count, |ui, _| {
+                            last = ui
+                                .allocate_response(vec2(ui.available_width(), 44.), Sense::click())
+                                .interact_rect;
+                        })
+                        .unwrap()
+                        .response
+                        .rect;
+                });
+            },
+        );
+        (panel, last)
+    };
+    draw(2);
+    draw(2);
+    for count in [6, 2] {
+        let (panel, last) = draw(count);
+        if count == 6 {
+            assert_eq!(panel.bottom(), anchor.top() - 8.);
+        } else {
+            assert_eq!(panel.top(), anchor.bottom() + 8.);
+        }
+        assert_eq!(panel.height(), count as f32 * 44.);
+        assert!(last.contains(panel.center_bottom() - vec2(0., 22.)));
+    }
+}
+
+#[test]
 fn a_stable_difference_between_measured_and_actual_height_does_not_poll() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
@@ -482,6 +530,22 @@ fn reopening_during_exit_preserves_scroll_and_cancels_completion() {
 }
 
 #[test]
+fn side_button_on_a_row_dismisses_without_selecting_it() {
+    let mut s = Scene::opened(150.);
+    let pos = s.row;
+    for pressed in [true, false] {
+        s.frame(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Extra1,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(!s.open);
+        assert_eq!((s.requests, s.selected), (1, 0));
+    }
+}
+
+#[test]
 fn disabled_animation_finishes_immediately_on_back() {
     let mut s = Scene::opened(150.);
     s.ctx.style_mut(|style| style.animation_time = 0.);
@@ -511,4 +575,183 @@ fn interrupted_back_resets_on_reopen_and_cancel_wakes_at_zero_dt() {
     motion.update(2., true, 0., true);
     assert_eq!(motion.values(), (1., 1., 1.));
     assert!(!motion.moving());
+}
+
+#[test]
+fn reduced_motion_reveals_the_scroll_target_on_the_next_layout() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let draw = |to_end: bool| {
+        let mut hit = None;
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let anchor = ui.button("Actions");
+                let mut open = true;
+                ListPopup::new(&anchor)
+                    .open(&mut open)
+                    .max_height(96.)
+                    .show_rows(16, |ui, index| {
+                        let row =
+                            ui.allocate_response(vec2(ui.available_width(), 44.), Sense::click());
+                        if index == 15 {
+                            if to_end {
+                                row.scroll_to_me_animation(
+                                    None,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
+                            hit = Some(row);
+                        }
+                    })
+                    .unwrap();
+            });
+        });
+        hit.unwrap()
+    };
+    draw(false);
+    draw(false);
+    assert!(!draw(true).interact_rect.is_positive());
+    let last = draw(false);
+    assert!(last.interact_rect.contains(last.rect.center()));
+}
+
+#[test]
+fn sampling_eight_rows_does_not_override_the_host_margin_contract() {
+    for (host_height, explicit, window, expected_height, inset) in [
+        (180., false, false, 164., 8.),
+        (60., false, false, 44., 8.),
+        (180., true, false, 180., 0.),
+        (180., true, true, 164., 8.),
+        (60., true, true, 44., 8.),
+    ] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let host = Rect::from_min_size(pos2(30., 70.), vec2(320., host_height));
+        let mut open = true;
+        let mut panel = Rect::NOTHING;
+        let mut last = Rect::NOTHING;
+        for _ in 0..4 {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let anchor = ui.interact(
+                            Rect::from_center_size(host.center(), vec2(80., 32.)),
+                            Id::new("short host"),
+                            Sense::click(),
+                        );
+                        let popup = ListPopup::new(&anchor)
+                            .bounds(host)
+                            .open(&mut open)
+                            .window(window);
+                        let popup = if explicit {
+                            popup.max_height(400.)
+                        } else {
+                            popup
+                        };
+                        panel = popup
+                            .show_rows(12, |ui, index| {
+                                let row = ui.allocate_response(
+                                    vec2(ui.available_width(), 44.),
+                                    Sense::click(),
+                                );
+                                if index == 11 {
+                                    last = row.rect;
+                                }
+                            })
+                            .unwrap()
+                            .response
+                            .rect;
+                    });
+                },
+            );
+        }
+        assert_eq!(
+            panel.height(),
+            expected_height,
+            "{host:?} explicit={explicit} window={window}"
+        );
+        assert_eq!(panel.top(), host.top() + inset);
+        assert_eq!(panel.bottom(), host.bottom() - inset);
+        assert!(
+            last.top() > panel.bottom(),
+            "the tail must remain in the scroll content"
+        );
+    }
+}
+
+#[test]
+fn custom_list_position_sees_measured_rows_and_the_clipped_scaled_anchor() {
+    use std::cell::Cell;
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let bounds = Rect::from_min_max(pos2(20., 30.), pos2(680., 510.));
+    let anchor = Rect::from_min_max(pos2(310., 130.), pos2(390., 180.));
+    let toolbar = 465.;
+    let draw = |width: f32, rtl: bool, closing: bool| {
+        let mut result = (Rect::NOTHING, Rect::NOTHING);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 780.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.set_clip_rect(Rect::from_min_max(pos2(0., 50.), pos2(460., 320.)));
+                    ctx.set_transform_layer(ui.layer_id(), TSTransform::new(vec2(20., 30.), 2.));
+                    let trigger = ui.interact(
+                        Rect::from_min_max(pos2(145., 40.), pos2(185., 75.)),
+                        Id::new("scaled list"),
+                        Sense::click(),
+                    );
+                    let mut open = !closing;
+                    let called = Cell::new(false);
+                    let popup = ListPopup::new(&trigger)
+                        .bounds(if closing {
+                            bounds.with_max_x(420.)
+                        } else {
+                            bounds
+                        })
+                        .open(&mut open)
+                        .rtl(rtl)
+                        .position_provider(&|p| {
+                            assert!(!closing && !called.replace(true));
+                            assert_eq!((p.anchor, p.bounds, p.rtl), (anchor, bounds, rtl));
+                            assert_eq!(p.size, vec2(width, 64.));
+                            let left =
+                                (p.anchor.center().x - p.size.x / 2.).min(toolbar - p.size.x);
+                            pos2(left, p.default_position().y)
+                        })
+                        .show(|ui| {
+                            assert!(!called.get());
+                            ui.allocate_response(vec2(width, 64.), Sense::click())
+                                .interact_rect
+                        });
+                    if closing {
+                        assert!(popup.is_none() && !called.get());
+                    } else {
+                        let popup = popup.unwrap();
+                        assert!(called.get());
+                        result = (popup.response.rect, popup.inner);
+                    }
+                });
+            },
+        );
+        result
+    };
+    draw(200., false, false);
+    for (width, rtl, left) in [(200., false, 250.), (270., true, 195.), (200., false, 250.)] {
+        let (panel, hit) = draw(width, rtl, false);
+        assert_eq!(
+            panel,
+            Rect::from_min_size(pos2(left, 188.), vec2(width, 64.))
+        );
+        assert!(hit.contains(panel.center()));
+        assert!(panel.right() <= toolbar);
+    }
+    ctx.style_mut(|s| s.animation_time = 0.2);
+    draw(200., false, true);
 }

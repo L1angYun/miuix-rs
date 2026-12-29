@@ -177,6 +177,15 @@ impl<'a> GlassBottomSheet<'a> {
         self
     }
 
+    /// Control the body's scroll bar without changing nested scrolling.
+    pub fn scroll_bar_visibility(
+        mut self,
+        visibility: egui::scroll_area::ScrollBarVisibility,
+    ) -> Self {
+        self.sheet = self.sheet.scroll_bar_visibility(visibility);
+        self
+    }
+
     pub fn enable_window_dim(mut self, enabled: bool) -> Self {
         self.sheet = self.sheet.enable_window_dim(enabled);
         self
@@ -205,6 +214,30 @@ impl<'a> GlassBottomSheet<'a> {
     pub fn sheet_max_width(mut self, width: f32) -> Self {
         self.sheet = self.sheet.sheet_max_width(width);
         self
+    }
+
+    /// Restrict the visible panel and scrim to this screen-space client area.
+    pub fn window_bounds(mut self, bounds: Rect) -> Self {
+        self.sheet = self.sheet.window_bounds(bounds);
+        self
+    }
+
+    /// Use the viewport (default) or the nearest scaffold for [Self::show_in_ui].
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.sheet = self.sheet.render_in_root_scaffold(root);
+        self
+    }
+
+    /// Share the plain sheet's local host. Backdrop textures remain in
+    /// screen coordinates. See [BottomSheet::show_in_ui].
+    pub fn show_in_ui<R>(
+        mut self,
+        ui: &Ui,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> GlassBottomSheetResponse<R> {
+        self.sheet = self.sheet.in_owner(ui);
+        self.show(ui.ctx(), open, content)
     }
 
     /// Apply automatic keyboard padding. The top safe area remains independent.

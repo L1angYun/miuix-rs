@@ -132,7 +132,8 @@ impl FloatingActions {
                     UiBuilder::new()
                         .id_salt(("floating.toolbar", vertical))
                         .max_rect(rect)
-                        .layout(Layout::top_down(Align::Min)),
+                        // AppContent's Row starts with Edit at the logical start.
+                        .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min })),
                 );
                 panel.multiply_opacity(opacity * visible);
                 if !self.toolbar || self.vertical != vertical {
@@ -271,6 +272,46 @@ mod tests {
                         });
                     });
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn rtl_toolbar_places_edit_at_start_and_keeps_the_outer_insets() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let safe = Rect::from_min_max(pos2(12., 44.), pos2(408., 810.));
+        for glass_toolbar in [false, true] {
+            let actions = FloatingActions {
+                toolbar: true,
+                vertical: false,
+                glass_toolbar,
+                ..Default::default()
+            };
+            let rect = actions.toolbar_bounds(safe, false, true);
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                        actions.show(ui, safe, safe.bottom(), None);
+                    });
+                });
+            });
+            // IconButton paints each symbol through the button's own clip.
+            let hits: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+                        Some(s.clip_rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(hits.len(), 3);
+            for (i, hit) in hits.iter().enumerate() {
+                let corner = rect.right_top() + vec2(-20. - 48. * i as f32, 16.);
+                assert_eq!(hit.right_top(), corner);
+                assert_eq!(hit.size(), Vec2::splat(40.));
             }
         }
     }

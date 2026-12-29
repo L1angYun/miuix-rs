@@ -489,11 +489,11 @@ impl Gallery {
         title(ui, "玻璃导航栏");
         let labels = ["Home", "Icon", "Color", "TextStyle", "Settings"];
         let icons = [
-            Symbol::HomeScreen,
+            Symbol::HomeFill,
             Symbol::Photos,
             Symbol::DecorationMaintenance,
             Symbol::Book,
-            Symbol::AppSettings,
+            Symbol::SettingsFill,
         ];
         Card::new().show(ui, |ui| {
             ui.add_space(20.);

@@ -117,6 +117,7 @@ impl Tiles {
     }
 }
 
+#[derive(Default)]
 pub(super) struct GlassBands {
     outer: Band,
     height: u32,
@@ -189,6 +190,7 @@ impl GlassBands {
         Self::for_frame(jobs, id, size, scale, false)
     }
 
+    #[cfg(test)]
     pub(super) fn for_frame(
         jobs: &mut [ClippedPrimitive],
         id: TextureId,
@@ -196,9 +198,25 @@ impl GlassBands {
         scale: f32,
         full_region: bool,
     ) -> Option<Self> {
+        let mut bands = Self::default();
+        bands.prepare(jobs, id, size, scale, full_region)?;
+        Some(bands)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        jobs: &mut [ClippedPrimitive],
+        id: TextureId,
+        size: [u32; 2],
+        scale: f32,
+        full_region: bool,
+    ) -> Option<&Self> {
         let mut bounds = Rect::NOTHING;
         let mut fallback = full_region;
-        let mut rows = Vec::new();
+        // Reuse only the allocation. Rebuild regions from this frame's UVs
+        // even when the number of consumers and the target size are stable.
+        let rows = &mut self.rows;
+        rows.clear();
         let mut tiles = Tiles::default();
         for job in jobs {
             let Primitive::Mesh(mesh) = &mut job.primitive else {
@@ -263,12 +281,10 @@ impl GlassBands {
             rows.push([outer.top, outer.bottom]);
         }
         rows.sort_unstable();
-        Some(Self {
-            outer,
-            height: h,
-            rows,
-            tiles: (tiles.count > 0).then_some(tiles),
-        })
+        self.outer = outer;
+        self.height = h;
+        self.tiles = (tiles.count > 0).then_some(tiles);
+        Some(self)
     }
 
     pub(super) fn scissors(&self, padding: u32) -> impl Iterator<Item = [u32; 4]> + '_ {
@@ -308,5 +324,46 @@ impl GlassBands {
                 .scissor(),
             )
         })
+    }
+}
+
+#[test]
+fn retained_rows_match_fresh_scissors_through_empty_and_fallback_frames() {
+    use egui::{Color32, Mesh, Pos2, pos2, vec2};
+    let mut bands = GlassBands::default();
+    let mut allocation = None;
+    let id = TextureId::User(51);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(128., 256.));
+    for (count, offset, full) in [
+        (12, 0., false),
+        (2, 42., false),
+        (0, 0., false),
+        (1, 8., true),
+        (2, 21., false),
+        (2, 81., false),
+        (12, 1., false),
+    ] {
+        let mut jobs = Vec::new();
+        for i in 0..count {
+            let mut mesh = Mesh::with_texture(BACKDROP);
+            let area = Rect::from_min_size(pos2(12., offset + 20. * i as f32), vec2(24., 7.));
+            let uv = Rect::from_min_max(
+                (area.min.to_vec2() / screen.size()).to_pos2(),
+                (area.max.to_vec2() / screen.size()).to_pos2(),
+            );
+            mesh.add_rect_with_uv(area, uv, Color32::WHITE);
+            jobs.push(ClippedPrimitive {
+                clip_rect: screen,
+                primitive: Primitive::Mesh(mesh),
+            });
+        }
+        let expected = GlassBands::for_frame(&mut jobs.clone(), id, [128, 256], 1., full);
+        let actual = bands.prepare(&mut jobs, id, [128, 256], 1., full);
+        for pad in [0, 5, 24] {
+            let scissors = |s: &GlassBands| s.scissors(pad).collect::<Vec<_>>();
+            assert_eq!(actual.map(scissors), expected.as_ref().map(scissors));
+        }
+        let storage = (bands.rows.as_ptr(), bands.rows.capacity());
+        assert_eq!(*allocation.get_or_insert(storage), storage);
     }
 }

@@ -49,9 +49,12 @@ pub struct PagerState {
     target: usize,
     navigating: bool,
     spring_remainder_ns: u32,
+    spring_residual: f32,
     drag: Option<Drag>,
+    cross_axis_starts: usize,
     wheel: Option<Wheel>,
-    viewport: Option<(Rect, f32, usize)>,
+    wheel_tail: bool,
+    viewport: Option<(Vec2, f32, usize)>,
     frame: Option<u64>,
     requested: Option<usize>,
     reversed: bool,
@@ -66,8 +69,11 @@ impl PagerState {
             target: page,
             navigating: false,
             spring_remainder_ns: 0,
+            spring_residual: 0.,
             drag: None,
+            cross_axis_starts: 0,
             wheel: None,
+            wheel_tail: false,
             viewport: None,
             frame: None,
             requested: None,
@@ -82,6 +88,27 @@ impl PagerState {
 
     pub fn is_dragging(&self) -> bool {
         self.drag.as_ref().is_some_and(|d| d.acquired) || self.wheel.is_some()
+    }
+
+    /// Drain this frame's touch drag starts for [`PagerGesture::CrossAxis`].
+    /// This corresponds to Kotlin's `pagerGestureOverride(onTriggered = ...)`.
+    /// A gesture counts once when it clears horizontal slop, even at a page
+    /// boundary or if it ends in the same input batch. Wheel and keyboard
+    /// navigation do not count. Unread starts expire on the next frame's
+    /// update, and a repeated layout pass cannot deliver them twice.
+    ///
+    /// ```
+    /// # fn draw(ctx: &egui::Context, pager: &mut miuix::PagerState, page: &mut usize,
+    /// #         viewport: egui::Rect, hint_visible: &mut bool) {
+    /// let gesture = Some(miuix::PagerGesture::CrossAxis);
+    /// *page = pager.update_selection(ctx, *page, 3, viewport, gesture, false);
+    /// if pager.take_cross_axis_starts() > 0 {
+    ///     *hint_visible = false;
+    /// }
+    /// # }
+    /// ```
+    pub fn take_cross_axis_starts(&mut self) -> usize {
+        std::mem::take(&mut self.cross_axis_starts)
     }
 
     /// Visible page indices and their left offsets as fractions of the viewport.
@@ -104,6 +131,7 @@ impl PagerState {
         let reversed = rtl ^ reverse_layout;
         if reversed != self.reversed {
             self.reversed = reversed;
+            self.reset_spring();
             self.drag = None;
             self.wheel = None;
             self.velocity = 0.;
@@ -115,7 +143,7 @@ impl PagerState {
     /// the request. Ordinary per-frame selection sync has no such effect.
     pub fn request_page(&mut self, page: usize) {
         self.navigating = true;
-        self.spring_remainder_ns = 0;
+        self.reset_spring();
         self.drag = None;
         self.wheel = None;
         self.velocity = 0.;
@@ -156,7 +184,7 @@ impl PagerState {
         if self.target != page {
             self.target = page;
             self.navigating = true;
-            self.spring_remainder_ns = 0;
+            self.reset_spring();
             // springAnimateToPage restarts from the actual offset at rest.
             self.velocity = 0.;
             self.drag = None;
@@ -172,13 +200,18 @@ impl PagerState {
         } else {
             self.position.round()
         } as usize;
-        self.spring_remainder_ns = 0;
+        self.reset_spring();
         let velocity = speed / width;
         self.velocity = if self.position == self.target as f32 || !velocity.is_finite() {
             0.
         } else {
             velocity
         };
+    }
+
+    fn reset_spring(&mut self) {
+        self.spring_remainder_ns = 0;
+        self.spring_residual = 0.;
     }
 
     fn step(&mut self, dt: f32, scale: f32, last: usize) {
@@ -189,24 +222,35 @@ impl PagerState {
         let dt = (ns / 1_000_000) as f32 * 0.001;
         let dest = self.target as f32;
         let omega = (PAGER_STIFFNESS - DECAY * DECAY).sqrt();
-        let x = self.position - dest;
+        // animateToPage integrates displacement relative to the destination.
+        // Retain the rounding error from adding a large page index. Otherwise
+        // every small step can round to the very same position forever.
+        let x = (self.position - dest) + self.spring_residual;
         let v = self.velocity;
         let envelope = (-DECAY * dt).exp();
         let (s, c) = (omega * dt).sin_cos();
-        self.position = dest + envelope * (x * c + (v + DECAY * x) * s / omega);
+        let relative = envelope * (x * c + (v + DECAY * x) * s / omega);
+        self.position = dest + relative;
+        self.spring_residual = relative - (self.position - dest);
         self.velocity = envelope * (v * c - (PAGER_STIFFNESS * x + DECAY * v) * s / omega);
         if self.position < 0. || self.position > last as f32 {
             self.position = self.position.clamp(0., last as f32);
+            self.spring_residual = 0.;
             self.velocity = 0.;
         }
         if (self.position - dest).abs() * scale <= 0.5 && self.velocity.abs() * scale <= 31.25 {
             self.position = dest;
+            self.spring_residual = 0.;
             self.velocity = 0.;
         }
     }
 
-    fn cancel_touch(&mut self, width: f32) {
-        if self.drag.take().is_some_and(|drag| drag.acquired) {
+    // A cancelled user scroll settles without fling velocity. Before
+    // horizontal slop, or after an explicit request superseded the gesture,
+    // leave the programmatic destination and its spring alone.
+    fn cancel_input(&mut self, width: f32) {
+        let acquired = self.drag.take().is_some_and(|drag| drag.acquired);
+        if self.wheel.take().is_some() || acquired {
             self.release(0., width);
         }
     }
@@ -247,7 +291,7 @@ impl PagerState {
                     return drag.acquired;
                 }
             } else {
-                self.wheel = None;
+                self.cancel_input(rect.width());
                 let mut history = GestureVelocity::default();
                 history.add(now, pos.x);
                 self.drag = Some(Drag {
@@ -278,7 +322,7 @@ impl PagerState {
         }
         if phase == TouchPhase::Cancel {
             let acquired = drag.acquired;
-            self.cancel_touch(rect.width());
+            self.cancel_input(rect.width());
             return acquired;
         }
         if phase == TouchPhase::End && !drag.other.is_empty() {
@@ -291,6 +335,14 @@ impl PagerState {
             drag.history.add(now, drag.last.x);
             return drag.acquired;
         }
+        // Compose Desktop tracks DOWN and MOVE for the cross-axis drag.
+        // UP only expires the fit. On reversal the fitted tangent can exceed
+        // the last segment's speed and change which page wins the fling.
+        let fitted = if cross_axis && phase == TouchPhase::End {
+            drag.history.velocity_before_up(now)
+        } else {
+            None
+        };
         drag.history.add(now, pos.x);
         let delta = pos - drag.last;
         if phase == TouchPhase::Move
@@ -310,6 +362,9 @@ impl PagerState {
             let threshold = y * if cross_axis { 1. } else { 2. };
             if x > slop && x > threshold {
                 drag.acquired = true;
+                if cross_axis {
+                    self.cross_axis_starts += 1;
+                }
                 dx = drag.accumulated.x - slop.copysign(drag.accumulated.x);
             } else if (y > slop && x < threshold) || phase == TouchPhase::End {
                 self.drag = None;
@@ -322,19 +377,18 @@ impl PagerState {
         self.velocity = 0.;
         self.position = (self.position + sign * dx / rect.width()).clamp(0., last as f32);
         if phase == TouchPhase::End {
-            // A sparse touch stream can deliver a single slop-crossing
-            // move after the tracker's 40 ms gap, then a stationary UP.
-            // Only that pair reports zero despite movement. An expired UP
-            // reports None, and a second move owns its own velocity.
-            let speed = sign
-                * match (drag.history.velocity(), drag.single_move_start) {
+            let speed = fitted.unwrap_or_else(|| {
+                // Keep the sparse-input fallback for a single slop-crossing
+                // move after the tracker's 40 ms gap and a stationary UP.
+                match (drag.history.velocity(), drag.single_move_start) {
                     (Some(0.), Some(start)) if delta.x == 0. && now <= start + 0.100 => {
                         drag.accumulated.x / (now - start) as f32
                     }
                     (velocity, _) => velocity.unwrap_or_default(),
-                };
+                }
+            });
             self.drag = None;
-            self.release(speed, rect.width());
+            self.release(sign * speed, rect.width());
         }
         true
     }
@@ -425,8 +479,29 @@ impl PagerState {
             } else {
                 (delta.x.abs() / 0.1).min(1000.)
             };
+        // The pager has already applied the full horizontal distance. egui
+        // can keep emitting part of it after the wheel gesture has settled.
+        self.wheel_tail = smooth || input.smooth_scroll_delta.x != delta.x;
         input.raw_scroll_delta.x = 0.;
         input.smooth_scroll_delta.x = 0.;
+    }
+
+    fn consume_wheel_tail(&mut self, ctx: &Context) {
+        self.wheel_tail = ctx.input_mut(|input| {
+            // Give fresh input to the normal hit test, even if another pager
+            // already took its raw delta. Leave vertical scrolling alone.
+            if input.raw_scroll_delta.x != 0.
+                || input.events.iter().any(|event| {
+                    matches!(event, Event::MouseWheel { delta, modifiers, .. }
+                        if delta.x != 0. || modifiers.shift)
+                })
+            {
+                return false;
+            }
+            // A discarded pass with no elapsed time can have a zero sample
+            // even though a remainder will still arrive on the next frame.
+            std::mem::take(&mut input.smooth_scroll_delta.x) != 0. || input.stable_dt == 0.
+        });
     }
 
     fn input(
@@ -437,7 +512,11 @@ impl PagerState {
         mode: Option<PagerGesture>,
         owner: Option<egui::LayerId>,
     ) {
-        let geometry = (viewport, ctx.pixels_per_point(), last);
+        // The parent can still be sliding when an incoming child receives
+        // a down. Touch deltas are already in screen space. Only a change in
+        // measured extent, density or page bounds invalidates this gesture.
+        let density = ctx.pixels_per_point();
+        let geometry = ((viewport.size() * density).round(), density, last);
         let resized = self
             .viewport
             .replace(geometry)
@@ -447,6 +526,7 @@ impl PagerState {
             self.wheel = None;
             self.position = self.target as f32;
             self.velocity = 0.;
+            self.reset_spring();
             return;
         }
         // Programmatic animations and idle pages have no contacts to
@@ -467,14 +547,12 @@ impl PagerState {
             || ctx.memory(|m| m.top_modal_layer().is_some_and(|top| Some(top) != owner))
             || egui::Popup::is_any_open(ctx)
         {
-            self.drag = None;
-            self.wheel = None;
+            self.cancel_input(viewport.width());
             return;
         }
         if ctx.input(|i| !i.focused) {
             // The host may deliver Cancel in the same frame as focus loss.
-            self.cancel_touch(viewport.width());
-            self.wheel = None;
+            self.cancel_input(viewport.width());
             return;
         }
 
@@ -490,8 +568,7 @@ impl PagerState {
             .or_else(|| ctx.drag_stopped_id())
             .is_some_and(child_drag)
         {
-            self.drag = None;
-            self.wheel = None;
+            self.cancel_input(viewport.width());
             return;
         }
         let over_control = self.drag.is_none()
@@ -511,7 +588,7 @@ impl PagerState {
                 }) || (i.raw_scroll_delta.x != 0. && i.pointer.hover_pos().is_some_and(inside))
             });
         if over_control || reserved {
-            self.wheel = None;
+            self.cancel_input(viewport.width());
             return;
         }
         let slop = ctx.options(|o| o.input_options.max_click_dist).max(0.);
@@ -528,13 +605,25 @@ impl PagerState {
         ctx.input_mut(|i| {
             // Other widgets may remove consumed key events between calls.
             // Number the touch changes alone to preserve their ordering.
-            let touches = i.events.iter().filter(|e| matches!(e, Event::Touch { .. }));
-            for (idx, event) in touches.enumerate() {
+            let mut touch_index = 0;
+            for event in &i.events {
+                // Focus can leave and return before a single redraw. Cancel
+                // the old contact before a synthetic Up, while still allowing
+                // a fresh down later in this same batch.
+                if matches!(event, Event::WindowFocused(false)) {
+                    self.cancel_input(viewport.width());
+                    continue;
+                }
+                if !matches!(event, Event::Touch { .. }) {
+                    continue;
+                }
+                let idx = touch_index;
+                touch_index += 1;
                 if consumed.get(idx) == Some(&true) {
                     if matches!((event, &self.drag),
                         (Event::Touch { device_id, id, .. }, Some(d)) if d.id == (*device_id, *id))
                     {
-                        self.cancel_touch(viewport.width());
+                        self.cancel_input(viewport.width());
                     }
                     continue;
                 }
@@ -655,6 +744,13 @@ impl PagerState {
         self.select(selected.min(last));
         self.position = self.position.min(last as f32);
         let frame = ctx.cumulative_frame_nr();
+        if self.wheel_tail && (self.frame != Some(frame) || ctx.current_pass_index() > 0) {
+            if self.frame.is_some_and(|last| frame.wrapping_sub(last) > 1) {
+                self.wheel_tail = false;
+            } else {
+                self.consume_wheel_tail(ctx);
+            }
+        }
         if self.frame != Some(frame) {
             if self
                 .frame
@@ -667,13 +763,14 @@ impl PagerState {
                     self.target = self.position.round() as usize;
                     self.position = self.target as f32;
                     self.velocity = 0.;
-                    self.spring_remainder_ns = 0;
+                    self.reset_spring();
                 }
                 self.drag = None;
                 self.wheel = None;
                 self.horizontal_children.clear();
             }
             self.frame = Some(frame);
+            self.cross_axis_starts = 0;
             self.input(ctx, viewport, last, gesture, owner);
             if !self.is_dragging() {
                 // A wide rail snaps commanded page changes only. A touch
@@ -681,6 +778,7 @@ impl PagerState {
                 if (snap && self.navigating) || ctx.style().animation_time <= 0. {
                     self.position = self.target as f32;
                     self.velocity = 0.;
+                    self.reset_spring();
                 } else if self.position != self.target as f32 || self.velocity != 0. {
                     self.step(
                         ctx.input(|i| i.stable_dt),

@@ -9,7 +9,7 @@
 //! ```
 //! use miuix::{GlassNavigationRail, Symbol};
 //! fn destinations(ui: &mut egui::Ui, selected: &mut usize, expanded: &mut bool) {
-//!     let icons = [Symbol::HomeScreen, Symbol::Settings];
+//!     let icons = [Symbol::HomeFill, Symbol::Settings];
 //!     ui.add(GlassNavigationRail::new(selected, &["Home", "Settings"], &icons)
 //!         .expanded(expanded));
 //! }
@@ -49,13 +49,16 @@ const TOUCH_SLOP: f32 = 8.;
 
 /// The toggle is pinned while the destination column scrolls. In the
 /// capsule, drag horizontally. Expanded vertical drags are for scrolling.
-/// Selection commits on release. Escape cancels an in-progress gesture.
+/// Selection commits on release unless the host uses [Self::controlled].
+/// Escape cancels an in-progress gesture.
 /// An index outside `labels` leaves the rail unselected until a destination
 /// is activated. Layout never rewrites the caller's selection.
 #[must_use = "Add this rail with ui.add(...)"]
 pub struct GlassNavigationRail<'a> {
     id: Option<egui::Id>,
     selected: &'a mut usize,
+    selection: crate::navigation::Selection<'a>,
+    scroll_offset: Option<&'a mut f32>,
     labels: &'a [&'a str],
     icons: &'a [Symbol],
     paint_icon: Option<Box<IconPainter<'a>>>,
@@ -102,6 +105,8 @@ impl<'a> GlassNavigationRail<'a> {
         Self {
             id: None,
             selected,
+            selection: Default::default(),
+            scroll_offset: None,
             labels,
             icons,
             paint_icon: None,
@@ -196,6 +201,28 @@ impl<'a> GlassNavigationRail<'a> {
         if width.is_finite() {
             self.width = width.max(68.);
         }
+        self
+    }
+
+    /// Keep the host's selection until it accepts an [Self::on_select] request.
+    /// Activation still reports a click, even when the host rejects the request.
+    pub fn controlled(mut self, enabled: bool) -> Self {
+        self.selection.controlled = enabled;
+        self
+    }
+
+    /// Report committed activations, including reselections. Secondary rows
+    /// use their index in the combined list. The toggle is independent.
+    pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
+        self.selection.on_select = Some(Box::new(select));
+        self
+    }
+
+    /// Bind the expanded column's scroll offset in points. The header stays
+    /// pinned. The bound offset takes precedence over automatic selection
+    /// reveal on resize or expansion. Scrolling and keyboard focus update it.
+    pub fn scroll_offset(mut self, offset: &'a mut f32) -> Self {
+        self.scroll_offset = Some(offset);
         self
     }
 
@@ -1061,12 +1088,22 @@ impl Widget for GlassNavigationRail<'_> {
         } else {
             self.primary
         };
-        let focus = ui
-            .memory(|m| m.focused())
-            .and_then(|owner| (0..visible_count).find(|&i| owner == id.with(i)));
+        let focused = ui.memory(|m| m.focused());
+        let focus = focused.and_then(|owner| (0..visible_count).find(|&i| owner == id.with(i)));
+        let focused_control =
+            focused.filter(|&owner| focus.is_some() || (self.toggle && owner == id.with("toggle")));
         let resize = panel_h != state.panel_height || structure_changed || expanding;
         state.panel_height = panel_h;
-        if expanded
+        if let Some(&offset) = self.scroll_offset.as_deref() {
+            let offset = crate::navigation::points(offset).min(max_scroll);
+            // Reading back our own last write must preserve a live drag or
+            // fling. An explicit host jump supersedes that old velocity.
+            if offset != state.offset {
+                state.offset = offset;
+                state.speed = 0.;
+                state.scrolling = false;
+            }
+        } else if expanded
             && (resize || state.last_selected != selected)
             && let Some(index) = if resize { focus.or(selected) } else { selected }
         {
@@ -1120,7 +1157,7 @@ impl Widget for GlassNavigationRail<'_> {
             state.cancelled = true;
         }
         // Move focus and reveal it before making any hit or paint rectangles.
-        if cancel || escape || focus != state.key.map(|(owner, _)| owner) {
+        if cancel || escape || focused_control != state.key.map(|(owner, _)| owner) {
             state.key = None;
         }
         if let Some(from) = focus
@@ -1157,6 +1194,9 @@ impl Widget for GlassNavigationRail<'_> {
                     state.reveal(index, self.primary, panel_h, max_scroll);
                 }
             }
+        }
+        if let Some(offset) = self.scroll_offset.as_deref_mut() {
+            *offset = state.offset;
         }
         // Input preceded this frame's animation step. Resolve a new down
         // against the rows that were actually on screen when it happened.
@@ -1239,28 +1279,7 @@ impl Widget for GlassNavigationRail<'_> {
                             },
                         )
                     });
-                    ui.input(|input| {
-                        for event in &input.events {
-                            if let egui::Event::Key {
-                                key: key @ (Key::Enter | Key::Space),
-                                pressed,
-                                repeat,
-                                ..
-                            } = event
-                            {
-                                if *pressed {
-                                    // egui synthesizes a click on key down, including repeats.
-                                    hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
-                                    if !repeat && state.key.is_none() {
-                                        state.key = Some((i, *key));
-                                    }
-                                } else if state.key == Some((i, *key)) {
-                                    state.key = None;
-                                    activated = true;
-                                }
-                            }
-                        }
-                    });
+                    activated = state.key_release(ui, &mut hit);
                 }
                 // The primary group has one pointer recognizer. Keep native
                 // clicks for secondary rows and accessibility actions.
@@ -1286,11 +1305,18 @@ impl Widget for GlassNavigationRail<'_> {
             state.other_touches = Vec::new();
         }
         if fresh {
-            state.activation = activation.map(|i| (i, *self.selected != i));
-            if let Some(index) = activation {
-                selected = Some(index);
-                *self.selected = index;
-            }
+            // Only the completed gesture reaches the host. A repeated
+            // layout reuses the response and paints the host's latest index.
+            state.activation = activation.map(|index| {
+                let changed = self.selection.activate(index, self.selected);
+                if changed {
+                    selected = Some(index);
+                }
+                (index, changed)
+            });
+        } else if state.activation.is_some() {
+            // The host may have scrolled the activated row out of view.
+            response.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
         }
         if let Some((_, true)) = state.activation {
             response.mark_changed();
@@ -1576,9 +1602,19 @@ impl Widget for GlassNavigationRail<'_> {
                 rtl,
             );
             let area = button.intersect(panel);
-            let toggle = ui
+            let mut toggle = ui
                 .interact(area, id.with("toggle"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
+            if cancel || escape {
+                toggle
+                    .flags
+                    .remove(Flags::FAKE_PRIMARY_CLICKED | Flags::CLICKED);
+            } else if toggle.enabled() && toggle.has_focus() && state.key_release(ui, &mut toggle) {
+                toggle.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
+            }
+            if state.cancelled {
+                toggle.flags.remove(Flags::CLICKED);
+            }
             toggle.widget_info(|| {
                 WidgetInfo::labeled(
                     WidgetType::Button,
@@ -1669,7 +1705,7 @@ struct State {
     last_selected: Option<usize>,
     frame: u64,
     panel_height: f32,
-    key: Option<(usize, Key)>,
+    key: Option<(egui::Id, Key)>,
     activation: Option<(usize, bool)>,
     rows: Vec<Spring>,
     badge_text: Vec<Option<std::sync::Arc<str>>>,
@@ -1725,6 +1761,34 @@ impl State {
             other_touches: Vec::new(),
             cancelled: false,
         }
+    }
+
+    // A focused toggle and a destination both commit on matching key-up.
+    // Keep accessibility clicks, but suppress egui's key-down and auto-repeat clicks.
+    fn key_release(&mut self, ui: &Ui, hit: &mut Response) -> bool {
+        ui.input(|input| {
+            let mut released = false;
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key: key @ (Key::Enter | Key::Space),
+                    pressed,
+                    repeat,
+                    ..
+                } = event
+                {
+                    if *pressed {
+                        hit.flags.remove(Flags::FAKE_PRIMARY_CLICKED);
+                        if !repeat && self.key.is_none() {
+                            self.key = Some((hit.id, *key));
+                        }
+                    } else if self.key == Some((hit.id, *key)) {
+                        self.key = None;
+                        released = true;
+                    }
+                }
+            }
+            released
+        })
     }
 
     fn reconcile(&mut self, count: usize, primary: usize, slots: &[f32]) -> bool {
@@ -1934,7 +1998,7 @@ mod tests {
                             let mut rail = GlassNavigationRail::new(
                                 &mut selected,
                                 &["Home", "Library"],
-                                &[Symbol::HomeScreen, Symbol::Book],
+                                &[Symbol::HomeFill, Symbol::Book],
                             );
                             if visible {
                                 rail = rail.badge(0, Badge::new("8"));

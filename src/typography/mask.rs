@@ -16,6 +16,8 @@ use std::sync::{Arc, Weak};
 
 pub(super) mod atlas;
 mod desktop;
+mod synthetic;
+pub use synthetic::{synthetic_bold_mask, synthetic_bold_mask_with_phase};
 
 #[cfg(test)]
 mod tests;

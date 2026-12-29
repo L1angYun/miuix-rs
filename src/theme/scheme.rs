@@ -5,7 +5,7 @@
 //! Color roles and native Material You theme generation.
 //!
 //! ```
-//! use miuix::{ThemeController, ColorSchemeMode, ThemePaletteStyle};
+//! use miuix::{ColorSchemeMode, ThemeController, ThemePaletteStyle, egui};
 //! let ctx = egui::Context::default();
 //! let theme = ThemeController {
 //!     mode: ColorSchemeMode::MonetDark,
@@ -13,8 +13,18 @@
 //!     palette_style: ThemePaletteStyle::Vibrant,
 //!     ..Default::default()
 //! };
-//! let palette = theme.apply(&ctx);
-//! assert!(palette.dark);
+//! let input = egui::RawInput {
+//!     system_theme: Some(egui::Theme::Light),
+//!     ..Default::default()
+//! };
+//! let _ = ctx.run(input, |ctx| {
+//!     let palette = theme.apply(ctx);
+//!     egui::CentralPanel::default().show(ctx, |ui| {
+//!         assert!(palette.dark && ui.visuals().dark_mode);
+//!         assert_eq!(ui.visuals().panel_fill, palette.background);
+//!         assert_eq!(ColorSchemeMode::of(ui), Some(theme.mode));
+//!     });
+//! });
 //! ```
 
 use super::{Palette, Scheme};

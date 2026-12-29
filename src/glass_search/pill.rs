@@ -67,7 +67,7 @@ impl GlassSearchOverlay<'_> {
         // Cache only stationary geometry. Changing the scroll position
         // refreshes the source pixels, never the screen UVs or the rings.
         let pill = if ui.opacity() == 1. && ui.is_enabled() {
-            let screen = ui.ctx().screen_rect();
+            let screen = crate::material::backdrop_screen(ui.painter());
             let feather = ui.ctx().tessellation_options(|o| {
                 if o.feathering {
                     o.feathering_size_in_pixels

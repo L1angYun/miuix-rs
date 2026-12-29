@@ -59,6 +59,7 @@ pub struct GlassTopAppBar<'a> {
     overscroll: f32,
     obstruction: Option<f32>,
     title_alpha: f32,
+    title_colors: Option<[Color32; 3]>,
     title_blur: f32,
     background_alpha: f32,
     band_color: Option<Color32>,
@@ -108,6 +109,7 @@ impl<'a> GlassTopAppBar<'a> {
             overscroll: 0.,
             obstruction: None,
             title_alpha: 1.,
+            title_colors: None,
             title_blur: 8.,
             background_alpha: 1.,
             band_color: None,
@@ -411,12 +413,25 @@ impl<'a> GlassTopAppBar<'a> {
         // Measure against the same bounds scope_builder will give the bar.
         // Publish one material context for all slots, including bottom tabs.
         let width = ui.available_rect_before_wrap().width().max(0.);
+        let salt = ("glass_top_app_bar", key);
+        let id = ui.id().with(salt);
+        let colors = crate::Colors::of(ui);
+        self.title_colors = Some(crate::appbar::title_colors(
+            ui,
+            id,
+            [
+                colors.on_surface,
+                colors.on_surface,
+                colors.on_surface_variant_summary,
+            ],
+            self.expandable,
+            !self.subtitle.is_empty(),
+        ));
         let full = self.fraction == Some(1.) && (self.offset.is_none() || self.scrolled.is_some());
         let large = if full { None } else { self.large(ui, width) };
         let expansion = large.as_ref().map_or(0., Titles::height);
         let floating = self.floating(expansion, ui.pixels_per_point());
-        let salt = ("glass_top_app_bar", key);
-        let [mask, material] = paint::float_progress(ui, ui.id().with(salt), floating);
+        let [mask, material] = paint::float_progress(ui, id, floating);
         let backdrop = self
             .backdrop
             .or(self.progressive_texture.filter(|_| self.progressive));
@@ -427,7 +442,10 @@ impl<'a> GlassTopAppBar<'a> {
         buttons.alpha *= material;
         let builder = UiBuilder::new()
             .id_salt(salt)
-            .ui_stack_info(crate::sheets::material_info(buttons.alpha, backdrop))
+            .ui_stack_info(
+                crate::sheets::material_info(buttons.alpha, backdrop)
+                    .with_tag_value("miuix.reading.rtl", rtl),
+            )
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
             .sense(Sense::click());
         let result = ui.scope_builder(builder, |ui| {
@@ -645,14 +663,20 @@ impl GlassTopAppBarSlot {
     pub fn icon_button<'a>(&mut self, icon: impl Into<GlassIcon<'a>>, label: &str) -> Response {
         let buttons = self.buttons;
         let side = buttons.size.min(self.ui.available_width()).max(0.);
-        let (rect, response) = self
-            .ui
-            .allocate_exact_size(Vec2::splat(side), Sense::click());
+        // Once the row runs out of space, its next cursor can be inside
+        // Back. Keep the allocation and ID, but no invisible focus or hit.
+        if side < 2. {
+            return self.ui.allocate_response(Vec2::splat(side), Sense::hover());
+        }
+        let (rect, response) = self.ui.allocate_exact_size(
+            Vec2::splat(side),
+            crate::actions::icon_button_sense(&self.ui),
+        );
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), label));
         if !response.enabled() {
             response.surrender_focus();
         }
-        if side < 2. || self.ui.opacity() <= 0. || !self.ui.is_rect_visible(rect) {
+        if self.ui.opacity() <= 0. || !self.ui.is_rect_visible(rect) {
             return response;
         }
         let p = Palette::of(&self.ui);
@@ -680,7 +704,7 @@ impl GlassTopAppBarSlot {
             } else {
                 Color32::from_black_alpha(26)
             };
-            crate::geometry::fill_squircle(
+            crate::Squircle::of(&self.ui).fill(
                 self.ui.painter(),
                 face,
                 face.width() / 2.,
@@ -692,7 +716,7 @@ impl GlassTopAppBarSlot {
         let painter = self.ui.painter_at(face);
         let area = Rect::from_center_size(face.center(), Vec2::splat(size));
         match icon.into() {
-            GlassIcon::Symbol(symbol) => symbol.paint(&painter, area, ink),
+            GlassIcon::Symbol(symbol) => symbol.paint_button(&self.ui, &painter, area, ink),
             GlassIcon::Glyph(text) => {
                 painter.text(
                     face.center(),

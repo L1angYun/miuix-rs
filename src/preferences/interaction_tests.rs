@@ -689,6 +689,284 @@ fn touch_tap_and_cancel_follow_the_desktop_primary_pointer() {
 }
 
 #[test]
+fn switch_row_hover_starts_at_the_pointer_frame_and_continues_through_activation() {
+    for (palette, scrollable) in [
+        (Palette::LIGHT, false),
+        (Palette::DARK, false),
+        (Palette::LIGHT, true),
+        (Palette::DARK, true),
+    ] {
+        let ctx = Context::default();
+        palette.apply(&ctx);
+        let mut checked = false;
+        let mut row = Rect::ZERO;
+        for frame in 0_i32..=13 {
+            // Press the unoccupied half of the track, outside the draggable thumb.
+            let inset = if scrollable { 28. } else { 40.5 };
+            let pos = row.right_center() - vec2(inset, 0.);
+            let events = match frame {
+                1 => vec![Event::PointerMoved(pos)],
+                2 | 4 => pointer(pos, frame == 2),
+                _ => vec![],
+            };
+            let output = ctx.run(
+                RawInput {
+                    events,
+                    time: Some(f64::from(frame) / 60.),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 480.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if scrollable {
+                            // Match ScrollArea's drag recognizer behind its clickable content.
+                            let scroll =
+                                ui.interact(ui.max_rect(), ui.id().with("scroll"), Sense::drag());
+                            if frame == 2 || frame == 3 {
+                                assert!(scroll.dragged());
+                            }
+                        }
+                        row = ui.add(SwitchPreference::new("Power", &mut checked)).rect;
+                    });
+                },
+            );
+            assert_eq!(checked, frame >= 4);
+            // Critical damping, 0.6 s response. No elapsed tick on hover enter.
+            let t = (frame - 1).max(0) as f32 / 60.;
+            let x = std::f32::consts::TAU * t / 0.6;
+            let target = if palette.dark { 0.06 } else { 0.08 };
+            let expected = palette
+                .on_background
+                .gamma_multiply(target * (1. - (1. + x) * (-x).exp()));
+            let tint = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Path(path) if Rect::from_points(&path.points) == row => Some(path.fill),
+                _ => None,
+            });
+            assert_eq!(
+                tint.unwrap_or(egui::Color32::TRANSPARENT),
+                expected,
+                "frame {frame}, scrollable={scrollable}"
+            );
+        }
+    }
+}
+
+#[test]
+fn glass_bars_block_hover_on_the_dropdown_row_beneath_them() {
+    use crate::{GlassActionBar, GlassDropdownPreference, GlassNavigationBar};
+
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        for actions in [true, false] {
+            let ctx = Context::default();
+            palette.apply(&ctx);
+            let mut selected = 0;
+            let mut material = 0;
+            let mut callbacks = Vec::new();
+            let mut draw = |events| {
+                let (row, output) = frame(&ctx, events, |ui| {
+                    let row = GlassDropdownPreference::new(
+                        "Material",
+                        &mut material,
+                        &["Glass", "Solid"],
+                    )
+                    .show(ui);
+                    let mut overlay =
+                        ui.new_child(UiBuilder::new().id_salt("bar").max_rect(row.response.rect));
+                    if actions {
+                        GlassActionBar::new(&["Share", "Move"])
+                            .default_window_insets_padding(false)
+                            .on_action(|index| callbacks.push(index))
+                            .show(&mut overlay);
+                    } else {
+                        overlay.add(
+                            GlassNavigationBar::new(&mut selected, &["Home", "Add"])
+                                .default_window_insets_padding(false)
+                                .on_select(|index| callbacks.push(index)),
+                        );
+                    }
+                    row
+                });
+                let tint = row_tint(&output, row.response.rect);
+                (row, tint)
+            };
+            let bounds = draw(vec![]).0.response.rect;
+            let item = bounds.center() + vec2(bounds.width() * 0.2, 0.);
+            let margin = bounds.left_center() + vec2(6., 0.);
+            let hover =
+                palette
+                    .on_background
+                    .gamma_multiply(if palette.dark { 0.06 } else { 0.08 });
+            assert_eq!(draw(vec![Event::PointerMoved(margin)]).1, Some(hover));
+            for events in [
+                vec![Event::PointerMoved(item)],
+                pointer(item, true),
+                pointer(item, false),
+                vec![],
+            ] {
+                let (row, tint) = draw(events);
+                assert!(row.response.contains_pointer());
+                assert!(!row.response.clicked() && !row.expanded);
+                assert_eq!(tint, None);
+            }
+            assert_eq!(draw(vec![Event::PointerMoved(margin)]).1, Some(hover));
+            assert_eq!(callbacks, [1]);
+            assert_eq!(selected, usize::from(!actions));
+            assert_eq!(material, 0);
+        }
+    }
+}
+
+#[test]
+fn a_scroll_parent_preserves_the_label_press_but_not_a_sibling_press() {
+    let ctx = Context::default();
+    let palette = Palette::LIGHT;
+    palette.apply(&ctx);
+    let mut checked = false;
+    let mut draw = |events| {
+        let ((row, front), output) = frame(&ctx, events, |ui| {
+            let _ = ui.interact(ui.max_rect(), ui.id().with("scroll"), Sense::drag());
+            let row = ui.add(SwitchPreference::new("Power", &mut checked));
+            // A later sibling covers part of the switch's click-only track.
+            let edge = row.rect.right_center() - vec2(28., 0.);
+            let cover = Rect::from_center_size(edge - vec2(5., 0.), vec2(10., 20.));
+            (
+                row,
+                ui.interact(cover, ui.id().with("front"), Sense::click()),
+            )
+        });
+        let tint = row_tint(&output, row.rect);
+        (row, front, tint)
+    };
+    let (row, front, _) = draw(vec![]);
+    let edge = front.rect.right_center();
+    draw(pointer(edge - vec2(2., 0.), true));
+    let (under, owner, tint) = draw(vec![Event::PointerMoved(edge + vec2(2., 0.))]);
+    assert!(under.contains_pointer() && owner.is_pointer_button_down_on());
+    assert_eq!(tint, None);
+    let (under, owner, _) = draw(pointer(edge + vec2(2., 0.), false));
+    assert!(owner.clicked() && !under.changed());
+    let at = row.rect.center();
+    let (pressed, _, tint) = draw(pointer(at, true));
+    assert!(pressed.is_pointer_button_down_on() && !pressed.changed());
+    assert_eq!(
+        tint,
+        Some(palette.on_background.gamma_multiply(0.08 + 20. / 255.))
+    );
+    assert!(draw(pointer(at, false)).0.changed());
+}
+
+#[test]
+fn a_scroll_drag_does_not_hover_the_row_it_crosses() {
+    let ctx = Context::default();
+    let draw = |events| {
+        let ((drag, row), output) = frame(&ctx, events, |ui| {
+            let drag = ui.interact(ui.max_rect(), ui.id().with("scroll"), Sense::drag());
+            let row = Preference::new("Label")
+                .clickable()
+                .show(ui, |_| ())
+                .response;
+            (drag, row)
+        });
+        let tint = row_tint(&output, row.rect);
+        (drag, row, tint)
+    };
+    let bounds = draw(vec![]).1.rect;
+    let center = bounds.center();
+    assert!(draw(vec![Event::PointerMoved(center)]).2.is_some());
+    let start = bounds.center_bottom() + vec2(0., 48.);
+    draw(pointer(start, true));
+    let (scroll, row, tint) = draw(vec![Event::PointerMoved(center)]);
+    assert!(scroll.dragged() && row.contains_pointer());
+    assert_eq!(tint, None);
+    draw(pointer(center, false));
+    assert!(draw(vec![]).2.is_some());
+}
+
+fn row_tint(output: &FullOutput, rect: Rect) -> Option<egui::Color32> {
+    output.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Path(path) if path.points.len() == 4 && Rect::from_points(&path.points) == rect => {
+            Some(path.fill)
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn overlay_launcher_starts_press_and_hold_at_zero_play_time() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        let ctx = Context::default();
+        palette.apply(&ctx);
+        let draw = |events, held| {
+            let (row, output) = frame(&ctx, events, |ui| {
+                ui.style_mut().animation_time = 0.2;
+                ui.add(
+                    ArrowPreference::new("BottomSheet")
+                        .summary("Standard overlay sheet")
+                        .hold_down_state(held),
+                )
+            });
+            let tint = row_tint(&output, row.rect);
+            (row, tint)
+        };
+        let pos = draw(vec![], false).0.rect.center();
+        assert_eq!(draw(vec![Event::PointerMoved(pos)], false).1, None);
+        assert_eq!(draw(pointer(pos, true), false).1, None);
+
+        // controls.py captures the frame after DOWN. A 0.99/0.15 spring
+        // advances 15.57% at 60 Hz, with hover and press both contributing.
+        let pressed = draw(vec![], false).1.unwrap();
+        let target = if palette.dark {
+            36. / 255. + 0.06
+        } else {
+            20. / 255. + 0.08
+        };
+        assert_eq!(
+            pressed,
+            palette.on_background.gamma_multiply(target * 0.15572)
+        );
+        let (row, released) = draw(pointer(pos, false), false);
+        assert!(row.clicked());
+        assert!(released.unwrap().a() > pressed.a());
+        assert_eq!(draw(vec![], true).1, released);
+    }
+}
+
+#[test]
+fn hovering_the_switch_tints_the_whole_row_without_stealing_its_press() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        let ctx = Context::default();
+        palette.apply(&ctx);
+        let mut checked = false;
+        let mut draw = |events, enabled| {
+            let (row, output) = frame(&ctx, events, |ui| {
+                ui.add_enabled(enabled, SwitchPreference::new("Power", &mut checked))
+            });
+            let overlay = row_tint(&output, row.rect);
+            (row, overlay, checked)
+        };
+        let (row, idle, _) = draw(vec![], true);
+        assert!(idle.is_none());
+        let center = row.rect.right_center() - vec2(40.5, 0.);
+        let hover = palette
+            .on_background
+            .gamma_multiply(if palette.dark { 0.06 } else { 0.08 });
+        for events in [vec![Event::PointerMoved(center)], pointer(center, true)] {
+            let (hit, tint, value) = draw(events, true);
+            assert_eq!(tint, Some(hover));
+            assert!(!hit.changed() && !value);
+        }
+        let (hit, tint, value) = draw(pointer(center, false), true);
+        assert_eq!(tint, Some(hover));
+        assert!(hit.changed() && value);
+        let (hit, tint, value) = draw(vec![], true);
+        assert_eq!(tint, Some(hover));
+        assert!(!hit.changed() && value);
+        assert_eq!(draw(vec![], false).1, None);
+        assert_eq!(draw(vec![Event::PointerGone], true).1, None);
+    }
+}
+
+#[test]
 fn switch_drag_commits_once_on_release_in_both_directions() {
     for (rtl, direction) in [
         (false, None),

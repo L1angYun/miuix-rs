@@ -6,13 +6,14 @@
 
 use super::{GRACE_PASSES, desktop, plain_run};
 use crate::typography::{advances, face_metrics, platform_enabled};
-use ab_glyph::{Font, FontRef, GlyphId, point};
+use ab_glyph::{Glyph, GlyphId, Outline, PxScaleFactor, point};
 use egui::{
     Color32, ColorImage, Context, Mesh, Painter, Pos2, Rect, TextureHandle, TextureId,
     TextureOptions, Vec2,
     epaint::text::{FontData, Galley},
     pos2, vec2,
 };
+use rustybuzz::ttf_parser;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
@@ -327,7 +328,7 @@ impl Page {
 struct Request<'a> {
     manager: Arc<egui::epaint::mutex::RwLock<egui::epaint::TextureManager>>,
     face: &'a Arc<FontData>,
-    font: Option<FontRef<'a>>,
+    font: Option<ttf_parser::Face<'a>>,
     rasterizer: Option<desktop::Rasterizer<'a>>,
     em: f32,
     ink: u8,
@@ -345,16 +346,43 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn outline(&mut self, key: Key) -> Option<ab_glyph::OutlinedGlyph> {
-        // Reuse the parsed face across misses without parsing on cache hits.
-        if self.font.is_none() {
-            let face: &'a FontData = self.face;
-            self.font = FontRef::try_from_slice_and_index(&face.font, face.index).ok();
+    fn measure(&mut self, key: Key) -> Option<(Glyph, ab_glyph::Rect)> {
+        // The first visible miss moves the parsed face into the scanner.
+        // Clipped misses only need bounds and never allocate a scan buffer.
+        let font = if let Some(rasterizer) = &self.rasterizer {
+            &rasterizer.font
+        } else {
+            if self.font.is_none() {
+                let face: &'a FontData = self.face;
+                self.font = ttf_parser::Face::parse(&face.font, face.index).ok();
+            }
+            self.font.as_ref()?
+        };
+        let bb = font.glyph_bounding_box(ttf_parser::GlyphId(key.id))?;
+        if bb.x_min >= bb.x_max || bb.y_min >= bb.y_max {
+            return None;
         }
-        let font = self.font.as_ref()?;
-        let size = font.height_unscaled() * self.em / font.units_per_em()?;
-        let x = f32::from(key.phase) * 0.25;
-        font.outline_glyph(GlyphId(key.id).with_scale_and_position(size, point(x, 0.)))
+        // Preserve ab_glyph's scale order and signed subpixel rounding.
+        // Its bounds conversion needs no copy of the glyph's curves.
+        let height = f32::from(font.ascender()) - f32::from(font.descender());
+        let size = height * self.em / f32::from(font.units_per_em());
+        let scale = PxScaleFactor {
+            horizontal: size / height,
+            vertical: size / height,
+        };
+        let origin = point(f32::from(key.phase) * 0.25, 0.);
+        let bounds = Outline {
+            bounds: ab_glyph::Rect {
+                min: point(bb.x_min.into(), bb.y_max.into()),
+                max: point(bb.x_max.into(), bb.y_min.into()),
+            },
+            curves: Vec::new(),
+        }
+        .px_bounds(scale, origin);
+        Some((
+            GlyphId(key.id).with_scale_and_position(size, origin),
+            bounds,
+        ))
     }
 }
 
@@ -456,20 +484,19 @@ impl Atlas {
         }
         // Only a known outline outside the clip is safe to omit. A missing
         // outline still requests the original whole-galley fallback.
-        let outline = r.outline(key)?;
-        let bb = outline.px_bounds();
+        let (glyph, bb) = r.measure(key)?;
         let bounds = Rect::from_min_max(pos2(bb.min.x, bb.min.y), pos2(bb.max.x, bb.max.y));
         let rect = at.rect(bounds.min.to_vec2(), bounds.size());
         if !at.clip.intersects(rect) {
             return Some(Lookup::Outside);
         }
         if r.rasterizer.is_none() {
-            r.rasterizer = desktop::Rasterizer::new(r.face, r.em);
+            r.rasterizer = desktop::Rasterizer::from_face(r.font.take()?, r.em);
         }
-        let (bitmap, offset) = r
-            .rasterizer
-            .as_mut()?
-            .rasterize(&[outline], bounds, key.ink)?;
+        let (bitmap, offset) =
+            r.rasterizer
+                .as_mut()?
+                .draw(std::iter::once((&glyph, bb)), bounds, key.ink)?;
         let (index, pos) = self.place(r, bitmap.size)?;
         let page = &mut self.pages[index];
         let size = vec2(bitmap.width() as f32, bitmap.height() as f32);
@@ -505,6 +532,20 @@ fn anchor_x(origin: f32, first: f32, align: egui::Align) -> f32 {
     }
 }
 
+// Use sequential placement for short, complete left-aligned runs.
+// Keep absolute positions for long runs (avoid cumulative f32 drift), row
+// splits, ellipses and alignment relative to the unrounded end of the run.
+fn ink_pen(line: &Galley, shaped: &advances::Run, em: f32) -> Option<advances::InkPen> {
+    if line.job.halign != egui::Align::Min
+        || line.elided
+        || line.rows.len() != 1
+        || shaped.positions.len() > MAX_LINE_GLYPHS
+    {
+        return None;
+    }
+    shaped.ink_pen(em)
+}
+
 fn displayed_text(line: &Galley) -> Option<std::borrow::Cow<'_, str>> {
     if line.elided {
         let [row] = line.rows.as_slice() else {
@@ -518,7 +559,7 @@ fn displayed_text(line: &Galley) -> Option<std::borrow::Cow<'_, str>> {
 
 // The next row's first glyph or the line break carries the advance at
 // the split. Align the ink without reshaping rows or dropping spaces.
-fn row_shift(
+pub(super) fn row_shift(
     align: egui::Align,
     row: &egui::epaint::text::Row,
     positions: &[advances::Placed],
@@ -621,6 +662,7 @@ pub(in crate::typography) fn paint(
         advances::cached(ctx, &face, &text)?
     };
     let mut glyphs = shaped.positions.iter();
+    let mut pen = ink_pen(line, &shaped, em);
     let mut r = Request::new(ctx, &face, em, desktop::ink(color));
     let mut meshes: Vec<Mesh> = Vec::new();
     let mut partial_clip = None;
@@ -637,13 +679,21 @@ pub(in crate::typography) fn paint(
             let phase_offset = (x0 - base.x) - shift;
             for glyph in &placed.glyphs {
                 let pos = glyphs.next()?;
-                if !visible || glyph.chr == ' ' || glyph.chr == '\u{3000}' {
+                if !visible {
+                    continue;
+                }
+                // Spaces advance the pen even though they need no atlas tile.
+                let local_x = match &mut pen {
+                    Some(pen) => pen.place(pos),
+                    None => (pos.em - start) * em,
+                };
+                if glyph.chr == ' ' || glyph.chr == '\u{3000}' {
                     continue;
                 }
                 if pos.id == 0 {
                     return None;
                 }
-                let (x, phase) = quarter((pos.em - start) * em + phase_offset);
+                let (x, phase) = quarter(local_x + phase_offset);
                 let at = Placement {
                     pen: base + vec2(x, 0.),
                     density,

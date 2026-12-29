@@ -2,22 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use crate::GlassShape;
+use crate::{
+    GlassShape,
+    geometry::{DEFAULT_EXTENSION, fill_squircle_with_corners},
+};
 use egui::{TextureId, cache::FramePublisher, emath::GuiRounding, response::Flags};
 use std::cell::OnceCell;
-
-// AppContent.kt applies material.EdgeStrokes to the original toolbar.
-// The glass capsule has its own narrower, vertically lit preset.
-fn floating_stroke(dark: bool) -> crate::EdgeStroke {
-    crate::EdgeStroke {
-        width: 0.8,
-        bevel: if dark { 2. } else { 2.8 },
-        color: Color32::from_white_alpha(if dark { 15 } else { 13 }),
-        primary: crate::EdgeLightSource::new(0.5, 0.5, -0.5, if dark { 0.5 } else { 0.4 }),
-        secondary: crate::EdgeLightSource::new(0.5, 0.8, -0.5, 0.25),
-        peak: crate::EdgePeak::Axial,
-    }
-}
 
 #[derive(Clone, Copy)]
 enum BarBackdrop {
@@ -25,30 +15,28 @@ enum BarBackdrop {
     Material(TextureId),
 }
 
-pub(super) struct Options<'a> {
+pub(super) struct Options {
     align: Align,
     outside: f32,
     radius: f32,
     shadow: bool,
+    pub(super) squircle: bool,
     colors: Option<[Color32; 2]>,
     blur: Option<BarBackdrop>,
     caption_motion: OnceCell<Id>,
-    pub(super) controlled: bool,
-    on_select: Option<Box<dyn FnMut(usize) + 'a>>,
 }
 
-impl Default for Options<'_> {
+impl Default for Options {
     fn default() -> Self {
         Self {
             align: Align::Center,
             outside: 36.,
             radius: 50.,
             shadow: true,
+            squircle: true,
             colors: None,
             blur: None,
             caption_motion: OnceCell::new(),
-            controlled: false,
-            on_select: None,
         }
     }
 }
@@ -87,17 +75,11 @@ impl Navigation<'_, false, true> {
 }
 
 impl<'a, const F: bool> Navigation<'a, false, F> {
-    /// Notify the host on every activation, including a tap on the active
-    /// destination. Programmatic selection changes do not invoke this callback.
-    pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
-        self.bar.on_select = Some(Box::new(select));
-        self
-    }
-
-    /// Leave selection to the host. Activations still trigger [Self::on_select]
-    /// and report a click, but never write or clamp the supplied index.
-    pub fn controlled(mut self, enabled: bool) -> Self {
-        self.bar.controlled = enabled;
+    /// Use continuous corners for the floating surface and navigation badges.
+    /// Defaults to true. Disable for circular corners with the same radii.
+    /// An explicit [Badge::squircle_enabled] takes precedence.
+    pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.bar.squircle = enabled;
         self
     }
 
@@ -321,8 +303,8 @@ struct Feedback {
     changed: bool,
 }
 
-impl Options<'_> {
-    pub(super) fn activate(
+impl Selection<'_> {
+    pub(super) fn activate_tabs(
         &mut self,
         ui: &Ui,
         response: &mut Response,
@@ -365,12 +347,8 @@ impl Options<'_> {
         // Pointer and keyboard releases can be interleaved between redraws.
         events.sort_unstable_by_key(|&(order, _)| order);
         for (_, index) in events {
-            if !self.controlled && *active != index {
-                *active = index;
+            if self.activate(index, active) {
                 response.mark_changed();
-            }
-            if let Some(select) = &mut self.on_select {
-                select(index);
             }
         }
         let feedback = Feedback {
@@ -379,8 +357,17 @@ impl Options<'_> {
         };
         ui.memory_mut(|m| m.caches.cache::<Clicks>().set(response.id, feedback));
     }
+}
 
-    fn floating(&self, width: f32, count: f32, divider: f32, ppp: f32) -> FloatingLayout {
+impl Options {
+    fn floating(
+        &self,
+        width: f32,
+        count: f32,
+        divider: f32,
+        ppp: f32,
+        rtl: bool,
+    ) -> FloatingLayout {
         // Column padding is applied before the Row measures its fixed gutters,
         // spacing, and icon padding. Centered bars have no outside padding.
         let outside = if self.align == Align::Center {
@@ -396,7 +383,12 @@ impl Options<'_> {
         let free = width_limit - width;
         let start = match self.align {
             Align::Min => outside,
-            Align::Center => centered(free, ppp).min(free),
+            Align::Center => {
+                // Column centers the row from the physical left. Only the
+                // logical start changes sides when the spare pixel is odd.
+                let left = centered(free, ppp).min(free);
+                if rtl { free - left } else { left }
+            }
             Align::Max => free,
         };
         FloatingLayout {
@@ -507,6 +499,14 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
     fn bar_surface(&self, ui: &Ui, rect: Rect, id: Id, bottom: f32) {
         let divider = self.bar_divider(ui);
         let radius = if F { self.bar.radius } else { 0. };
+        let extension = if self.bar.squircle {
+            DEFAULT_EXTENSION
+        } else {
+            1.
+        };
+        let solid = |bounds, color| {
+            fill_squircle_with_corners(ui.painter(), bounds, [radius; 4], extension, color);
+        };
         let inner = if F { rect.shrink(divider) } else { rect };
         // Compose installs the gesture consumer inside the floating row's
         // horizontal padding, after the optional divider. On docked bars
@@ -522,17 +522,17 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         if !ui.is_rect_visible(rect) {
             // While the bar slides out, its drop shadow can still be visible.
             if F && self.bar.shadow {
-                blur_shadow::paint(ui, inner, radius, self.bar.blur.is_some());
+                blur_shadow::paint(ui, inner, radius, extension, self.bar.blur.is_some());
             }
             return;
         }
         let p = Palette::of(ui);
         if F && self.bar.blur.is_none() {
             if self.divider {
-                fill_squircle(ui.painter(), rect, radius, p.divider);
+                solid(rect, p.divider);
             }
             if self.bar.shadow {
-                blur_shadow::paint(ui, inner, radius, false);
+                blur_shadow::paint(ui, inner, radius, extension, false);
             }
         }
         let default = if F {
@@ -542,10 +542,11 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         };
         let fill = self.color.unwrap_or(default);
         if let Some(backdrop) = self.bar.blur {
+            let shape = GlassShape::new(radius).extension(extension);
             let surface = crate::GlassSurface::new()
-                .corner_radius(radius)
+                .shape(shape)
                 .shadow(false)
-                .edge_stroke(F.then(|| floating_stroke(p.dark)))
+                .edge_stroke(F.then(|| crate::EdgeStroke::bloom_middle(p.dark)))
                 .fill(fill);
             // AppContent blends its tint inside textureBlur. Only a raw
             // backdrop needs a separate layer. Both paths add the edge last.
@@ -564,15 +565,15 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             }
             .paint(ui, inner);
             if F && self.bar.shadow {
-                blur_shadow::paint(ui, inner, radius, true);
+                blur_shadow::paint(ui, inner, radius, extension, true);
             }
             if F && self.divider {
-                let path = GlassShape::new(radius).contour(rect, false);
+                let path = shape.contour(rect, false);
                 let line = egui::epaint::PathStroke::new(divider, p.divider).inside();
                 ui.painter().add(egui::Shape::closed_line(path, line));
             }
         } else if F {
-            fill_squircle(ui.painter(), inner, radius, fill);
+            solid(inner, fill);
         } else {
             ui.painter().rect_filled(rect, 0., fill);
         }
@@ -614,10 +615,16 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         };
         let usable = (width - start - end).max(0.);
         let divider = self.bar_divider(ui);
-        let floating = self.bar.floating(usable, count, divider, ppp);
+        let floating = self.bar.floating(
+            usable,
+            count,
+            divider,
+            ppp,
+            ui.layout().prefer_right_to_left(),
+        );
         let icon_and_padding = 8.0_f32.round_to_pixels(ppp) + 26.0_f32.round_to_pixels(ppp);
         let minimum = padding.minimum_height.round_to_pixels(ppp);
-        let selected = (*self.selected).min(self.labels.len() - 1);
+        let selected = self.effective_selection();
         let mut row = if F {
             FLOATING_HEIGHT
                 .round_to_pixels(ppp)
@@ -735,10 +742,18 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             padding,
             floating,
         } = self.measure_bar(ui, false);
-        let selected = (*self.selected).min(self.labels.len() - 1);
+        let selected = self.effective_selection();
         let ppp = ui.pixels_per_point();
-        let (rect, mut response) =
-            ui.allocate_exact_size(vec2(width, top + row + padding.bottom), Sense::hover());
+        let size = vec2(width, top + row + padding.bottom);
+        let (allocated, mut response) = ui.allocate_exact_size(size, Sense::hover());
+        // egui rounds the allocation in points. Place the surface, hit
+        // targets and their contents from one physical origin on desktop.
+        let platform = crate::typography::uses_platform_metrics(ui);
+        let rect = if platform {
+            Rect::from_min_size(allocated.min.round_to_pixels(ppp), size)
+        } else {
+            allocated
+        };
         let rtl = ui.layout().prefer_right_to_left();
         let x = |offset| {
             if rtl {
@@ -756,7 +771,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         } else {
             rect
         };
-        let bounds = if crate::typography::uses_platform_metrics(ui) {
+        let bounds = if platform {
             bounds.round_to_pixels(ppp)
         } else {
             bounds
@@ -880,7 +895,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 tab.focus(ui, cell);
             }
         }
-        response.with_new_rect(rect)
+        response.with_new_rect(allocated)
     }
 }
 
@@ -953,6 +968,36 @@ mod tests {
         });
         frame(&ctx, 0.1, |ui| {
             assert!(ui.memory_mut(|m| m.caches.cache::<Measurement>().cells.is_empty()));
+        });
+    }
+
+    #[test]
+    fn controlled_missing_route_drops_the_cached_bold_label_and_hides_its_caption() {
+        frame(&Context::default(), 0., |ui| {
+            let labels = ["Home", "Settings"];
+            let mut selected = 1;
+            let mode = NavigationBarDisplayMode::IconWithSelectedLabel;
+            let _ = NavigationBar::new(&mut selected, &labels)
+                .icons(&["A", "B"])
+                .mode(mode)
+                .height(ui);
+            selected = labels.len();
+            let bar = NavigationBar::new(&mut selected, &labels)
+                .icons(&["A", "B"])
+                .controlled(true)
+                .mode(mode);
+            let height = bar.height(ui);
+            ui.memory_mut(|m| {
+                let cache = m.caches.cache::<Measurement>();
+                assert!(!cache.cells[1].caption.as_ref().unwrap().synthesize_bold);
+            });
+            let response = ui.add(bar);
+            assert_eq!(response.rect.height(), height);
+            let label = response.id.with(1_usize).with("label");
+            assert_eq!(
+                ui.memory_mut(|m| m.caches.cache::<BarTweens>().0[&label].at(0.)),
+                0.
+            );
         });
     }
 

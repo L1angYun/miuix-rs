@@ -125,6 +125,7 @@ pub struct GlassDropdownPreference<'a> {
     bottom: Option<Slot<'a>>,
     on_expanded_change: Option<Box<dyn FnOnce(bool) + 'a>>,
     options: MenuOptions<'a>,
+    icons: &'a [crate::DropdownIcon<'a>],
 }
 
 impl<'a> GlassDropdownPreference<'a> {
@@ -175,10 +176,12 @@ impl<'a> GlassDropdownPreference<'a> {
             bottom: None,
             on_expanded_change: None,
             options: MenuOptions::default(),
+            icons: &[],
         }
     }
 
     crate::glass_popup::menu_options!();
+    crate::menus::row_icon_options!(icons);
 
     pub fn summary(mut self, summary: &'a str) -> Self {
         self.summary = Some(summary);
@@ -370,11 +373,13 @@ impl<'a> GlassDropdownPreference<'a> {
             .layer_transform_to_global(response.layer_id)
             .map_or(value_rect, |transform| transform * value_rect);
         let mut popup = GlassDropdownPopup::new(&response)
+            .row_icons(self.icons)
             .surface(self.surface)
             .value_anchor(bounds)
             .right_to_left(crate::controls::reading_rtl(ui))
             .collapse_on_selection(self.collapse);
         popup.options = self.options;
+        popup.options.preference = true;
         popup.options.text_styles = Some(TextStyles::of(ui));
         if !self.root_scaffold
             && let Some(host) = crate::menus::scaffold_bounds(ui)
@@ -397,14 +402,18 @@ impl<'a> GlassDropdownPreference<'a> {
             );
         }
         let preview = GlassDropdownPopup::anchor_progress(ctx, id);
-        if mounted != preview.is_some() {
-            ctx.data_mut(|d| d.insert_temp(mounted_id, preview.is_some()));
+        // The row is held from expansion through dismissal. Only its value
+        // waits for the popup's first transition sample before fading.
+        let hold = expanded || preview.is_some();
+        if mounted != hold {
+            ctx.data_mut(|d| d.insert_temp(mounted_id, hold));
             ctx.request_repaint();
         }
         let alpha = value_alpha(ui, id, preview);
-        if alpha < 1. {
-            // Only the trailing value and chevron belong to the dropdown
-            // anchor. The title and independent actions stay fully visible.
+        if alpha < 1. && !commands.is_empty() && !ctx.will_discard() {
+            // GlassPopupAnchorValue applies a 4dp blur to the value and
+            // chevron as they fade. The rest of the preference stays sharp.
+            let mut value_shapes = Vec::new();
             ctx.graphics_mut(|graphics| {
                 let list = graphics.entry(response.layer_id);
                 for idx in commands {
@@ -412,19 +421,32 @@ impl<'a> GlassDropdownPreference<'a> {
                     if alpha <= 0. {
                         list.reset_shape(idx);
                     } else {
-                        list.mutate_shape(idx, |item| {
-                            egui::epaint::shape_transform::adjust_colors(
-                                &mut item.shape,
-                                move |color| {
-                                    if *color != egui::Color32::PLACEHOLDER {
-                                        *color = color.gamma_multiply(alpha);
-                                    }
-                                },
-                            );
+                        list.mutate_shape(idx, |entry| {
+                            let shape = std::mem::replace(&mut entry.shape, egui::Shape::Noop);
+                            value_shapes.push((entry.clip_rect, shape));
                         });
                     }
                 }
             });
+            if !value_shapes.is_empty() {
+                // Recorded commands already carry their parent's opacity.
+                let painter = ctx
+                    .layer_painter(response.layer_id)
+                    .with_clip_rect(ui.clip_rect());
+                let radius_px = 4. * ui.pixels_per_point() * (1. - alpha);
+                crate::glass_popup::paint_layer(
+                    &painter,
+                    None,
+                    value_rect,
+                    alpha,
+                    radius_px,
+                    |p| {
+                        for (clip, shape) in value_shapes {
+                            p.with_clip_rect(clip).add(shape);
+                        }
+                    },
+                );
+            }
         }
         if was_open
             && !expanded

@@ -96,6 +96,17 @@ impl From<GlassStyle> for GlassRim {
     }
 }
 
+/// How a lit [EdgeStroke] composites over the surface and its content.
+/// The separate glass rim always contributes additive light.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EdgeBlendMode {
+    /// Add light without attenuating the destination, as in the glass presets.
+    #[default]
+    Plus,
+    /// Attenuate the destination by the brightest premultiplied light channel.
+    SrcOver,
+}
+
 /// Color operations available with egui's premultiplied alpha blending.
 /// For all nine shader operations, see [GlassMaterialLayer].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +126,18 @@ enum RenderSource<'a> {
     Custom(Box<RenderMaterial<'a>>),
     Styled(Box<RenderMaterial<'a>>),
     Software(&'a LayerBackdrop, &'a mut Option<TextureHandle>),
+}
+
+// Both content paths share the silhouette. Only GlassPanel applies the
+// surface opacity to its children when the backdrop is unavailable.
+#[derive(Clone, Copy)]
+pub(crate) enum GlassTarget {
+    Body,
+    Content,
+    Panel(Option<GlassShadow>),
+    // A bar draws its surface before its own clipped foreground. Its reading
+    // direction can differ from the parent UI's packing direction.
+    Bar(Option<GlassShadow>, bool),
 }
 
 /// A glass modifier without layout, hit targets or an implicit shadow.
@@ -143,6 +166,7 @@ pub struct GlassEffect<'a> {
     underlay: Option<GlassMaterial>,
     noise_coefficient: f32,
     stroke: Option<EdgeStroke>,
+    stroke_blend: EdgeBlendMode,
     deferred: Option<Box<dyn FnOnce() -> Option<EdgeStroke> + 'a>>,
     rim: Option<GlassRim>,
     alpha: f32,
@@ -171,6 +195,7 @@ impl<'a> GlassEffect<'a> {
             underlay: None,
             noise_coefficient: GlassMaterialRequest::DEFAULT_NOISE_COEFFICIENT,
             stroke: None,
+            stroke_blend: EdgeBlendMode::Plus,
             deferred: None,
             rim: None,
             alpha: 1.0,
@@ -345,6 +370,9 @@ impl<'a> GlassEffect<'a> {
         self
     }
 
+    /// Scale surface colors, shading and the stroke. An unshaded material
+    /// leaves the underlying blur and full-strength underlay intact even
+    /// at zero. Use [Self::enabled] to turn off the entire effect.
     pub fn alpha(mut self, alpha: f32) -> Self {
         if alpha.is_finite() {
             self.alpha = alpha.clamp(0.0, 1.0);
@@ -361,6 +389,13 @@ impl<'a> GlassEffect<'a> {
     pub fn stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
         self.stroke = stroke.into();
         self.deferred = None;
+        self
+    }
+
+    /// Select the compositing mode for a static or animated stroke.
+    /// Defaults to [EdgeBlendMode::Plus].
+    pub fn stroke_blend_mode(mut self, mode: EdgeBlendMode) -> Self {
+        self.stroke_blend = mode;
         self
     }
 
@@ -384,21 +419,29 @@ impl<'a> GlassEffect<'a> {
     }
 
     pub fn paint(self, ui: &Ui, rect: Rect) {
-        if self.enabled && self.alpha > 0.0 && ui.is_rect_visible(rect) {
+        if self.enabled && self.draws_body() && ui.is_rect_visible(rect) {
             let slot = ui.painter().add(Shape::Noop);
-            self.decorate(ui, rect, slot, None);
+            self.decorate(ui, rect, slot, GlassTarget::Body);
         }
     }
 
-    /// Paint content between the glass body and its lit edge. The content
-    /// painter has egui's rectangular clip. The material uses the full contour.
+    fn draws_body(&self) -> bool {
+        self.alpha > 0.0
+            || (!self.shading
+                && (self.renderer.is_some()
+                    || (self.texture.is_some() && self.layers[0].is_some())))
+    }
+
+    /// Paint content between the glass body and its lit edge. Same-layer
+    /// child meshes share the body's silhouette. Native paint callbacks
+    /// retain egui's rectangular scissor.
     pub fn paint_with<R>(self, ui: &Ui, rect: Rect, content: impl FnOnce(&Painter) -> R) -> R {
         if !self.enabled {
             return content(ui.painter());
         }
         let slot = ui.painter().add(Shape::Noop);
         let result = content(&ui.painter_at(rect));
-        self.decorate(ui, rect, slot, None);
+        self.decorate(ui, rect, slot, GlassTarget::Content);
         result
     }
 
@@ -408,6 +451,20 @@ impl<'a> GlassEffect<'a> {
         } else {
             self.texture
         }
+    }
+
+    pub(crate) fn bar_defaults(
+        mut self,
+        texture: Option<TextureId>,
+        fill: Color32,
+        alpha: f32,
+    ) -> Self {
+        self.texture = self.texture.or(texture);
+        self.fallback.get_or_insert(fill);
+        self.alpha *= alpha;
+        // Bar children are drawn independently after the material.
+        self.content_blend = None;
+        self
     }
 
     pub(crate) fn fallback_opacity(&self) -> f32 {
@@ -422,7 +479,7 @@ impl<'a> GlassEffect<'a> {
         &mut self,
         ui: &Ui,
         rect: Rect,
-        slot: ShapeIdx,
+        panel_slot: Option<ShapeIdx>,
         right_to_left: bool,
     ) -> Option<(TextureId, f32)> {
         // A prepared texture alone is the finished surface. When it is the
@@ -438,8 +495,12 @@ impl<'a> GlassEffect<'a> {
         let Some(renderer) = self.renderer.take() else {
             return prepared;
         };
-        let end = (prepared.is_none() && self.alpha < 1.0)
-            .then(|| ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx()));
+        let fallback_range = panel_slot
+            .filter(|_| prepared.is_none() && self.alpha < 1.0)
+            .map(|slot| {
+                let end = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+                slot.0 + 1..end.0
+            });
         let material = renderer.material.unwrap_or_else(|| {
             GlassMaterial::new(
                 self.style.blur.small / GlassDefaults::SOURCE_DENSITY,
@@ -473,14 +534,18 @@ impl<'a> GlassEffect<'a> {
             }
             return Some((id, 1.0));
         }
-        if let Some(end) = end {
+        if let Some(range) = fallback_range {
             // The panel measured content at full opacity before the host
             // could decline. Fade just that range on a flat fallback.
             let alpha = self.alpha;
             ui.ctx().graphics_mut(|g| {
                 let list = g.entry(ui.layer_id());
-                for i in slot.0 + 1..end.0 {
+                for i in range {
                     list.mutate_shape(ShapeIdx(i), |entry| {
+                        if alpha == 0.0 {
+                            entry.shape = Shape::Noop;
+                            return;
+                        }
                         egui::epaint::shape_transform::adjust_colors(
                             &mut entry.shape,
                             move |color| {
@@ -496,25 +561,62 @@ impl<'a> GlassEffect<'a> {
 
     // Reserving the body before the caller draws keeps children out of the
     // host capture even when a panel learns its final size from its content.
-    pub(crate) fn decorate(
-        mut self,
-        ui: &Ui,
-        rect: Rect,
-        slot: ShapeIdx,
-        shadow: Option<GlassShadow>,
-    ) {
-        if !self.enabled || self.alpha <= 0.0 || !ui.is_rect_visible(rect) {
+    pub(crate) fn decorate(mut self, ui: &Ui, rect: Rect, slot: ShapeIdx, target: GlassTarget) {
+        if !self.enabled {
             return;
         }
-        let right_to_left = ui.layout().prefer_right_to_left();
+        let clip_children = matches!(target, GlassTarget::Content | GlassTarget::Panel(_));
+        if !ui.is_rect_visible(rect) {
+            if clip_children {
+                crate::material::clip::children(ui, slot, rect, &[], true);
+            }
+            return;
+        }
+        let right_to_left = match target {
+            // The bar already resolved its explicit corner preference and
+            // reading direction for hit testing and foreground clipping.
+            GlassTarget::Bar(_, rtl) => rtl,
+            _ => {
+                if self.shape.extension != 1. && !crate::Squircle::of(ui).enabled() {
+                    self.shape = self.shape.extension(1.);
+                }
+                crate::controls::reading_rtl(ui)
+            }
+        };
         let path = self.shape.contour(rect, right_to_left);
+        // DrawBackdropModifier clips the entire layer. Clip only the
+        // children reserved since the body slot, before a host renderer
+        // can emit additional commands or consume them for blending.
+        if clip_children {
+            crate::material::clip::children(ui, slot, rect, &path, false);
+        }
         if path.len() < 3 {
             return;
         }
-        let palette = Palette::of(ui);
+        let panel_slot = matches!(target, GlassTarget::Panel(_)).then_some(slot);
+        if !self.draws_body() {
+            // At zero opacity a shaded panel's children remain visible only
+            // over a working backdrop. A host can still decline this frame.
+            if panel_slot.is_some()
+                && self.renderer.is_some()
+                && self.texture().is_none()
+                && ui.ctx().graphics(|g| {
+                    g.get(ui.layer_id()).is_some_and(|list| {
+                        list.all_entries()
+                            .skip(slot.0 + 1)
+                            .any(|entry| !matches!(entry.shape, Shape::Noop))
+                    })
+                })
+            {
+                let _ = self.resolve_texture(ui, rect, panel_slot, right_to_left);
+            }
+            return;
+        }
         let density = ui.pixels_per_point();
-        let mut body = Vec::with_capacity(5);
-        if let Some(shadow) = shadow {
+        let mut body = Vec::with_capacity(if self.alpha > 0.0 { 5 } else { 1 });
+        if let GlassTarget::Panel(Some(shadow)) | GlassTarget::Bar(Some(shadow), _) = target
+            && self.alpha > 0.0
+        {
             let mesh = shadow.mesh(&path, density, self.alpha);
             if !mesh.vertices.is_empty() {
                 body.push(Shape::mesh(mesh));
@@ -527,7 +629,8 @@ impl<'a> GlassEffect<'a> {
         });
         let surface = self.tint.unwrap_or(self.style.inner.tint);
         let texture = self
-            .resolve_texture(ui, rect, slot, right_to_left)
+            .resolve_texture(ui, rect, panel_slot, right_to_left)
+            .filter(|&(_, opacity)| opacity > 0.0)
             .and_then(|(id, opacity)| backdrop(ui.painter(), &path, id, opacity));
         let flat = |color: Color32| {
             Shape::convex_polygon(path.clone(), color.gamma_multiply(self.alpha), Stroke::NONE)
@@ -535,11 +638,13 @@ impl<'a> GlassEffect<'a> {
         let mut rim = None;
         if let Some(mesh) = texture {
             body.push(Shape::mesh(mesh));
-            for layer in self.layers.into_iter().flatten() {
-                body.push(flat(match layer {
-                    GlassColorLayer::SrcOver(color) => color,
-                    GlassColorLayer::PlusLighter(color) => color.additive(),
-                }));
+            if self.alpha > 0.0 {
+                for layer in self.layers.into_iter().flatten() {
+                    body.push(flat(match layer {
+                        GlassColorLayer::SrcOver(color) => color,
+                        GlassColorLayer::PlusLighter(color) => color.additive(),
+                    }));
+                }
             }
             if self.shading {
                 if let Some(tint) = self.tint {
@@ -549,8 +654,13 @@ impl<'a> GlassEffect<'a> {
                     rim = Some((self.rim.unwrap_or_else(|| self.style.into()), surface));
                 }
             }
+        } else if self.alpha > 0.0 {
+            body.push(flat(
+                self.fallback
+                    .unwrap_or_else(|| Palette::of(ui).surface_container),
+            ));
         } else {
-            body.push(flat(self.fallback.unwrap_or(palette.surface_container)));
+            return;
         }
         if let Some((blend, end)) = blend
             && let Some(combined) =
@@ -560,7 +670,24 @@ impl<'a> GlassEffect<'a> {
             body.push(combined);
         }
         ui.painter().set(slot, Shape::Vec(body));
-        let stroke = self.deferred.map_or(self.stroke, |read| read());
+        if self.alpha == 0.0 {
+            return;
+        }
+        let mut stroke = self.deferred.map_or(self.stroke, |read| read());
+        // GlassPipeline.drawFront combines the stroke and rim only for Plus.
+        // EdgeStrokeShader emits premultiplied RGB with alpha = max(R,G,B).
+        if self.stroke_blend == EdgeBlendMode::SrcOver
+            && let Some(edge) = stroke.take()
+        {
+            let mut mesh = light::lighting(&path, rect, density, self.alpha, Some(edge), None);
+            for vertex in &mut mesh.vertices {
+                let [r, g, b, _] = vertex.color.to_array();
+                vertex.color = Color32::from_rgba_premultiplied(r, g, b, r.max(g).max(b));
+            }
+            if !mesh.vertices.is_empty() {
+                ui.painter().add(mesh);
+            }
+        }
         if stroke.is_some() || rim.is_some() {
             let mesh = light::lighting(&path, rect, density, self.alpha, stroke, rim);
             if !mesh.vertices.is_empty() {

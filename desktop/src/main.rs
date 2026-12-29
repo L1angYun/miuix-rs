@@ -86,8 +86,13 @@ fn main() -> Result<()> {
             args.get(1).ok_or("Missing action snapshot directory")?,
         ));
     }
-    if args.first().is_some_and(|a| a == "--replay-bars") {
-        return demo::bar_snapshots::replay(
+    if let Some(mode @ ("--replay-bars" | "--replay-controls")) = args.first().map(String::as_str) {
+        let replay = if mode == "--replay-bars" {
+            demo::bar_snapshots::replay
+        } else {
+            demo::bar_snapshots::replay_controls
+        };
+        return replay(
             Path::new(args.get(1).ok_or("Missing Compose traces")?),
             Path::new(args.get(2).ok_or("Missing replay destination")?),
         );
@@ -149,7 +154,7 @@ fn main() -> Result<()> {
         ui.page = page.min(2);
     } else {
         ui.demo = Some(demo::Demo::new(
-            page.min(6),
+            page.min(7),
             args.iter().any(|a| a == "--dark"),
             readme,
         ));

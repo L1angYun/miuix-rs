@@ -65,7 +65,7 @@ impl ScaleDialog {
         if blur {
             dialog = dialog
                 .backdrop_texture(crate::gpu::OVERLAY_GLASS)
-                .before_scrim(crate::gpu::dialog_capture);
+                .capture_backdrop(crate::gpu::dialog_backdrop);
         }
         let active = self.open;
         let response = dialog.show(ctx, &mut self.open, |ui| {

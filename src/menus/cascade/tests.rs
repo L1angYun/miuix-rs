@@ -607,6 +607,58 @@ fn confirm_does_not_activate_a_newly_focused_header() {
 }
 
 #[test]
+fn side_button_press_collapses_one_level_and_its_release_never_taps_the_parent_scrim() {
+    for window in [false, true] {
+        let mut s = Scene::standalone();
+        s.window = window;
+        s.expand();
+        let outside = s.ctx.screen_rect().left_bottom() + vec2(8., -8.);
+        let side = |pressed| Event::PointerButton {
+            pos: outside,
+            button: PointerButton::Extra1,
+            modifiers: Modifiers::NONE,
+            pressed,
+        };
+        let collapsed = s.frame(vec![Event::PointerMoved(outside), side(true)]);
+        assert!(collapsed.expanded && collapsed.submenu.is_none());
+        assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+        assert!(s.frame(vec![side(false)]).expanded);
+        assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(PARENT)));
+        s.assert_bound(true, 0, 0);
+        let closed = s.frame(vec![side(true)]);
+        assert!(!closed.expanded && closed.response.has_focus());
+        let released = s.frame(vec![side(false)]);
+        assert!(!released.expanded && released.response.has_focus());
+        s.assert_bound(false, 1, 1);
+    }
+}
+
+#[test]
+fn declined_primary_dismissal_preserves_focus_without_opening_a_submenu() {
+    for activate in [Key::Enter, Key::Space, Key::ArrowRight] {
+        let mut s = Scene::standalone();
+        let menu = s.bound.as_mut().unwrap();
+        menu.controlled = true;
+        menu.open = true;
+        s.settle();
+        let target = Some(s.id.with(PARENT));
+        assert_eq!(s.ctx.memory(|m| m.focused()), target);
+        assert!(s.fast_key(Key::Escape).expanded);
+        assert_eq!(s.ctx.memory(|m| m.focused()), target);
+        let result = s.frame(vec![
+            Scene::key_event(Key::BrowserBack, true),
+            Scene::key_event(activate, true),
+            Scene::key_event(activate, false),
+            Scene::key_event(Key::BrowserBack, false),
+        ]);
+        assert!(result.expanded && result.submenu.is_none());
+        assert!(result.activated.is_none());
+        s.assert_bound(true, 2, 0);
+        assert_eq!(s.fast_key(activate).submenu, Some(PARENT));
+    }
+}
+
+#[test]
 fn back_and_a_simultaneous_confirmation_do_not_reopen_the_child() {
     for activate in [Key::Enter, Key::Space, Key::ArrowRight] {
         let mut s = Scene::new();
@@ -914,6 +966,14 @@ fn long_cascades_size_both_viewports_from_the_first_eight_children() {
     assert!(!ninth.interact_rect.is_positive());
     let expanded = draw(vec![Scene::key_event(Key::ArrowRight, true)]);
     assert_eq!(expanded.submenu, Some((0, 0)));
+    let scroll = state().child_scroll.unwrap();
+    assert_eq!(
+        egui::scroll_area::State::load(&ctx, scroll)
+            .unwrap()
+            .offset
+            .y,
+        0.
+    );
     draw(vec![Scene::key_event(Key::ArrowRight, false)]);
     draw(vec![]);
     let child = state().child.unwrap().rect;
@@ -926,6 +986,58 @@ fn long_cascades_size_both_viewports_from_the_first_eight_children() {
     ctx.memory_mut(|m| m.request_focus(last));
     let chosen = draw(vec![Scene::key_event(Key::Enter, true)]);
     assert_eq!(chosen.activated, Some((0, 0, Some(6))));
+}
+
+#[test]
+fn reduced_motion_keeps_both_keyboard_wrap_targets_visible() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let items = [DropdownItem::new("Choice"); 16];
+    let entries = [DropdownEntry::new(&items)];
+    let draw = |events, index: usize| {
+        let mut id = Id::NULL;
+        let mut hit = None;
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.button("Menu");
+                    id = Popup::default_response_id(&anchor);
+                    CascadingListPopup::new(&anchor, &entries)
+                        .visible(true)
+                        .max_height(96.)
+                        .show(ui);
+                    // egui swaps the widget maps at end_pass. Sample after
+                    // layout on every pass so the final one wins, including
+                    // when the arrow key discarded the first layout.
+                    hit = ctx.read_response(id.with((0usize, index)));
+                });
+            },
+        );
+        (id, hit)
+    };
+    draw(vec![], 0);
+    let (id, tail) = draw(vec![], items.len() - 1);
+    let first = id.with((0usize, 0usize));
+    let last = id.with((0usize, items.len() - 1));
+    assert_eq!(ctx.memory(|m| m.focused()), Some(first));
+    assert!(!tail.unwrap().interact_rect.is_positive());
+    for (key, target, index) in [
+        (Key::ArrowUp, last, items.len() - 1),
+        (Key::ArrowDown, first, 0),
+    ] {
+        let (_, hit) = draw(
+            vec![Scene::key_event(key, true), Scene::key_event(key, false)],
+            index,
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), Some(target));
+        let hit = hit.unwrap();
+        assert_eq!(hit.id, target);
+        assert!(hit.interact_rect.contains(hit.rect.center()), "{key:?}");
+    }
 }
 
 #[test]
@@ -1093,4 +1205,86 @@ fn the_next_click_reaches_a_button_behind_the_fading_menu() {
             "close_by_keyboard={close_by_keyboard}, animation_time={animation_time}"
         );
     }
+}
+
+#[test]
+fn a_custom_cascade_positions_only_the_primary_then_tracks_the_moved_parent_row() {
+    use std::cell::Cell;
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let host = Rect::from_min_max(pos2(20., 20.), pos2(600., 520.));
+    let trigger = Rect::from_min_size(pos2(280., 80.), vec2(60., 28.));
+    let draw = |text: &str, rtl: bool, events: Vec<Event>| {
+        let mut id = Id::NULL;
+        let mut row = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 850.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.interact(trigger, Id::new("custom cascade"), Sense::click());
+                    id = Popup::default_response_id(&anchor);
+                    let children = [DropdownItem::new("File")];
+                    let items = [DropdownItem::new(text).children(&children)];
+                    let entries = [DropdownEntry::new(&items)];
+                    let called = Cell::new(false);
+                    CascadingListPopup::new(&anchor, &entries)
+                        .visible(true)
+                        .bounds(host)
+                        .rtl(rtl)
+                        .margin_sides(egui::epaint::MarginF32::symmetric(12., 8.))
+                        .position_provider(&|p| {
+                            assert!(!called.replace(true), "provider ran for a child");
+                            assert_eq!((p.anchor, p.bounds, p.rtl), (trigger, host, rtl));
+                            pos2(
+                                p.anchor.center().x - p.size.x / 2.,
+                                p.anchor.bottom() + p.margins.bottom,
+                            )
+                        })
+                        .show(ui);
+                    assert!(called.get());
+                    // Context::end_pass swaps the widget maps. Read the new row
+                    // here so we compare the child with this same layout pass.
+                    row = ctx.read_response(id.with((0_usize, 0_usize)));
+                });
+            },
+        );
+        let state = ctx
+            .data(|d| d.get_temp::<State>(id.with("cascade")))
+            .unwrap();
+        (row, state)
+    };
+    draw("Sort", false, vec![]);
+    let (parent, first) = draw("Sort", false, vec![]);
+    let original = first.primary.unwrap().rect;
+    assert_eq!(original.center().x, trigger.center().x);
+    let parent = parent.unwrap();
+    ctx.memory_mut(|m| m.request_focus(parent.id));
+    draw(
+        "Sort",
+        false,
+        vec![
+            Scene::key_event(Key::Enter, true),
+            Scene::key_event(Key::Enter, false),
+        ],
+    );
+    let (row, changed) = draw(
+        "Sort this list using the selected file's modification time",
+        true,
+        vec![],
+    );
+    let primary = changed.primary.unwrap().rect;
+    assert!(primary.width() > original.width());
+    assert_eq!(primary.center().x, trigger.center().x);
+    let child = changed.child_geometry.unwrap().0;
+    assert_eq!(child.primary, primary);
+    let row = row.unwrap();
+    assert_eq!(row.id, parent.id);
+    assert_ne!(row.rect, parent.rect);
+    assert_eq!(child.anchor, row.rect);
+    assert_eq!(child.secondary.right(), child.anchor.right());
+    assert!(host.contains_rect(child.secondary));
 }

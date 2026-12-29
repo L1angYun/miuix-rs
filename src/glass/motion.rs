@@ -8,12 +8,17 @@ use egui::{Color32, Ui};
 // Default FloatSpringSpec displacement, in the animated value's own units.
 const VISIBILITY_THRESHOLD: f32 = 0.01;
 
+fn press_fill_spec(held: bool) -> (f32, f32) {
+    if held { (1., 0.2) } else { (0.95, 0.35) }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct Timing {
     pub(super) changed: bool,
     pub(super) stationary: Option<[f32; 2]>,
     running: [bool; 2],
     edge_ns: [u32; 2],
+    slot: Option<f32>,
     held: bool,
     pending_press: bool,
     press_ns: u32,
@@ -63,7 +68,6 @@ impl Motion {
         if !moving {
             let step = millis(&mut self.timing.press_ns, dt);
             let scale_spec = if was_held { (0.99, 0.15) } else { (0.99, 0.3) };
-            let fill_spec = if was_held { (1., 0.2) } else { (0.95, 0.35) };
             moving = self.scale.step(
                 if was_held { pressed_scale } else { 1. },
                 scale_spec,
@@ -72,7 +76,7 @@ impl Motion {
             );
             moving |= self.fill.step(
                 f32::from(was_held),
-                fill_spec,
+                press_fill_spec(was_held),
                 step,
                 VISIBILITY_THRESHOLD / self.timing.fill_span.max(VISIBILITY_THRESHOLD),
             );
@@ -91,9 +95,16 @@ impl Motion {
         moving
     }
 
-    fn advance(&mut self, dt: f32, pressed_scale: f32, rest: [f32; 2], density: f32) -> bool {
+    fn advance(
+        &mut self,
+        dt: f32,
+        pressed_scale: f32,
+        rest: [f32; 2],
+        density: f32,
+        resized: bool,
+    ) -> bool {
         let held = self.gesture.is_some();
-        let release = !held && self.timing.held;
+        let after_layout = !held && (self.timing.held || resized);
         // A mouse in a remeasured bar has zero delta on the next layout.
         // Remove the transient stretch if no newer movement arrived.
         if !self.timing.changed
@@ -101,14 +112,16 @@ impl Motion {
         {
             self.aim(target, true, None);
         }
-        if !held && !release {
+        if !held && !after_layout {
             self.aim(rest, false, None);
         }
         let mut moving = self.step_edges(dt, density);
         moving |= self.step_press(held, pressed_scale, dt);
-        if release {
-            // The final drag step belongs to the old pointer handler.
-            // Commit the selected slot after that frame, using its velocity.
+        if after_layout {
+            // GlassNavigationBar.kt observes onSizeChanged via snapshotFlow.
+            // A moving trailing action changes the measured slot after this
+            // frame's spring sample, just as release commits after the drag.
+            // Keep the sampled velocity for the new destination.
             self.timing.stationary = None;
             self.aim(rest, false, None);
             moving |= self.timing.changed;
@@ -120,10 +133,12 @@ impl Motion {
         &mut self,
         ui: &Ui,
         min_height: f32,
-        rest: [f32; 2],
+        active: usize,
+        slot: f32,
         frame: u64,
         density: f32,
     ) -> ContentFrame {
+        let rest = super::at_slot(active, slot);
         let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
         let immediate = ui.style().animation_time <= 0.;
         let mut moving = false;
@@ -145,7 +160,8 @@ impl Motion {
                 ..Timing::default()
             };
         } else if self.frame != frame {
-            moving = self.advance(dt, pressed_scale, rest, density);
+            let resized = self.timing.slot.replace(slot).is_some_and(|s| s != slot);
+            moving = self.advance(dt, pressed_scale, rest, density, resized);
         }
         self.frame = frame;
         ContentFrame {
@@ -185,6 +201,19 @@ impl<T: Copy + PartialEq> ContentTween<T> {
         now: f64,
         interpolate: impl Fn(T, T, f32) -> T,
     ) -> T {
+        self.sample_at(target, frame, now, |from, to, time| {
+            let fraction = (time / 0.150).clamp(0., 1.) as f32;
+            (fraction < 1.).then(|| interpolate(from, to, super::nav_content(fraction)))
+        })
+    }
+
+    fn sample_at(
+        &mut self,
+        target: T,
+        frame: u64,
+        now: f64,
+        interpolate: impl Fn(T, T, f64) -> Option<T>,
+    ) -> T {
         if frame.wrapping_sub(self.frame) > 1 {
             *self = Self::still(target, frame);
         }
@@ -194,12 +223,11 @@ impl<T: Copy + PartialEq> ContentTween<T> {
             self.from
         } else {
             let start = *self.start.get_or_insert(now);
-            let fraction = ((now - start) / 0.150).clamp(0., 1.) as f32;
-            if fraction >= 1. {
+            if let Some(value) = interpolate(self.from, self.to, now - start) {
+                value
+            } else {
                 self.from = self.to;
                 self.to
-            } else {
-                interpolate(self.from, self.to, super::nav_content(fraction))
             }
         };
         if target != self.to {
@@ -231,6 +259,40 @@ impl ContentFrame {
         target: Color32,
         held: bool,
     ) -> (Color32, f32) {
+        self.sample_with(item, target, held, |color, frame, now| {
+            color.sample(target, frame, now, crate::nav::mix_oklab)
+        })
+    }
+
+    // GlassActionBar has a constant icon tint. Its per-item color animation
+    // belongs to the indicator, independently of the 150 ms content fade.
+    pub(super) fn action(
+        &mut self,
+        item: &mut Content,
+        pressed: Color32,
+        held: bool,
+    ) -> (Color32, f32) {
+        let target = if held { pressed } else { Color32::TRANSPARENT };
+        self.sample_with(item, target, held, |color, frame, now| {
+            color.sample_at(target, frame, now, |from, to, time| {
+                // On reversal this sample still belongs to the previous target.
+                let spec = press_fill_spec(to != Color32::TRANSPARENT);
+                let mut amount = Spring::at(0.);
+                let elapsed = (time.clamp(0., 4.) * 1000.).floor() as f32 * 0.001;
+                amount
+                    .step(1., spec, elapsed, VISIBILITY_THRESHOLD)
+                    .then(|| crate::nav::mix_oklab(from, to, amount.value))
+            })
+        })
+    }
+
+    fn sample_with(
+        &mut self,
+        item: &mut Content,
+        target: Color32,
+        held: bool,
+        sample_color: impl FnOnce(&mut ContentTween<Color32>, u64, f64) -> Color32,
+    ) -> (Color32, f32) {
         let strength = f32::from(held);
         if self.immediate {
             item.0 = None;
@@ -241,7 +303,7 @@ impl ContentFrame {
                 ContentTween::still(strength, self.frame),
             )
         });
-        let tint = color.sample(target, self.frame, self.now, crate::nav::mix_oklab);
+        let tint = sample_color(color, self.frame, self.now);
         let alpha = press.sample(strength, self.frame, self.now, |a, b, t| {
             egui::lerp(a..=b, t)
         });
@@ -254,6 +316,37 @@ impl ContentFrame {
 mod tests {
     use super::super::{DragLayout, Motion, at_slot};
     use super::{Color32, ContentFrame, ContentTween};
+
+    #[test]
+    fn action_fill_springs_independently_of_the_content_fade() {
+        let mut item = super::Content::default();
+        let ink = Color32::from_rgba_unmultiplied(23, 157, 31, 177);
+        let mut sample = |frame, now, held| {
+            let mut clock = ContentFrame {
+                frame,
+                now,
+                immediate: false,
+                moving: false,
+            };
+            let (fill, strength) = clock.action(&mut item, ink, held);
+            (fill, strength, clock.moving)
+        };
+        assert_eq!(sample(1, 0., false), (Color32::TRANSPARENT, 0., false));
+        assert_eq!(sample(2, 0.1, true), (Color32::TRANSPARENT, 0., true));
+        assert_eq!(sample(3, 0.125, true), (Color32::TRANSPARENT, 0., true));
+        // The old target is sampled at release. GlassMotion.navPressEnter()
+        // is critically damped while navContentFloat() is halfway through.
+        let (peak, alpha, moving) = sample(4, 0.2, false);
+        let x = std::f32::consts::TAU * 0.075 / 0.2;
+        let t = 1. - (1. + x) * (-x).exp();
+        assert_eq!(peak, crate::nav::mix_oklab(Color32::TRANSPARENT, ink, t));
+        assert!(moving && (alpha - 0.5).abs() < 0.0001);
+        assert_eq!(sample(5, 0.25, false), (peak, alpha, true));
+        let (tail, alpha, moving) = sample(6, 0.45, false);
+        assert!(moving && tail.a() > 0 && tail.a() < peak.a());
+        assert_eq!(alpha, 0.);
+        assert_eq!(sample(7, 0.8, false), (Color32::TRANSPARENT, 0., false));
+    }
 
     #[test]
     fn a_still_neighbor_cannot_cancel_the_shared_content_repaint() {
@@ -286,7 +379,8 @@ mod tests {
         for (hz, density, left) in [(120, 1.75, 2560.), (240, 3.5, 16381.)] {
             let mut state = Motion::new([3., 93.]);
             let rest = [left, left + 90.];
-            let advance = |state: &mut Motion| state.advance(1. / hz as f32, 0.9, rest, density);
+            let advance =
+                |state: &mut Motion| state.advance(1. / hz as f32, 0.9, rest, density, false);
             let mut frames = 0;
             while advance(&mut state) {
                 frames += 1;
@@ -334,16 +428,16 @@ mod tests {
         let second = [126.85 / density, 265.95 / density];
         let mut state = Motion::new(first);
         for frame in 4..=67 {
-            let moving = state.advance(1. / 60., 0.9, second, density);
+            let moving = state.advance(1. / 60., 0.9, second, density, false);
             assert_eq!(moving, frame < 67);
             assert_eq!(state.timing.running, [frame < 67, frame < 58]);
             if frame == 58 {
                 let mut reversed = state;
-                assert!(reversed.advance(1. / 60., 0.9, first, density));
+                assert!(reversed.advance(1. / 60., 0.9, first, density, false));
                 assert_ne!(reversed.edges[0].value, state.edges[0].value);
                 assert_eq!(reversed.edges[1].value, second[1]);
                 assert_eq!(reversed.edges[1].velocity, 0.);
-                assert!(reversed.advance(1. / 60., 0.9, first, density));
+                assert!(reversed.advance(1. / 60., 0.9, first, density, false));
                 assert!(reversed.edges[1].value < second[1]);
             }
         }
@@ -415,7 +509,7 @@ mod tests {
                 22 => active = state.release(last, layout).unwrap(),
                 _ => {}
             }
-            state.advance(1. / 60., 0.9, at_slot(active, layout.slot), scale);
+            state.advance(1. / 60., 0.9, at_slot(active, layout.slot), scale, false);
             let expected = match frame {
                 9 => [5.25, 144.35, 0.923271],
                 15 => [23.787949, 212.86922, 0.9],

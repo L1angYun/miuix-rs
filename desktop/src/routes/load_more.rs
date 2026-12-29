@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from the Apache-2.0 OverscrollLoadMorePage.kt.
 
+use super::header::Header;
 use std::{f32::consts::TAU, fmt::Write, time::Duration};
 
 use egui::{PointerButton, Rect, Response, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use miuix::{
-    Colors, GlassTopAppBar, IconButton, InfiniteProgressIndicator, Symbol, TopAppBar,
+    Colors, IconButton, InfiniteProgressIndicator, Symbol,
     geometry::fill_squircle,
     typography::{TextStyles, paint_galley, platform_dp},
 };
@@ -37,7 +38,7 @@ impl LoadMore {
         30 + 20 * self.pages
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, show_top: bool, glass: bool, blur: bool) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, chrome: Header) -> bool {
         let now = ui.input(|input| input.time);
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.pages += 1;
@@ -46,22 +47,9 @@ impl LoadMore {
         let count = self.count();
         let colors = Colors::of(ui);
         let styles = TextStyles::of(ui);
-        // Split-pane mode follows the window, even when this route is only
-        // given the narrower detail pane.
-        let size = ui.ctx().screen_rect().size();
-        let wide = size.x >= 840. || (size.x >= 600. && size.y < 1.2 * size.x);
-        let bar = GlassTopAppBar::new(TITLE).expandable(!wide);
-        let expansion = if show_top && !wide {
-            (bar.expanded_height(ui) - 64.).max(0.)
-        } else {
-            0.
-        };
-        // The compact classic bar omits the 4-point title bottom padding.
-        let inset = if show_top {
-            expansion + if wide && !glass { 60. } else { 64. }
-        } else {
-            0.
-        };
+        let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
+        let (fixed, expansion) = chrome.dimensions(ui, TITLE, wide);
+        let inset = fixed + expansion;
         let (view, hit) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
         if !view.is_positive() {
             return false;
@@ -200,15 +188,16 @@ impl LoadMore {
                 summary,
             );
         }
-        if !show_top {
+        if !chrome.enabled {
             return false;
         }
         // Paint over the list so the backdrop includes the rows beneath the
         // bar. LazyListState.canScrollBackward excludes the title's travel.
         let mut header = ui.new_child(UiBuilder::new().id_salt("load-more-header").max_rect(view));
         let mut back = false;
-        if glass {
-            super::header::glass_material(bar, blur)
+        if chrome.glass {
+            chrome
+                .glass_bar(TITLE, wide)
                 .scroll_offset(self.motion.scroll)
                 .is_content_scrolled(self.motion.scroll > expansion)
                 .show(
@@ -217,19 +206,11 @@ impl LoadMore {
                     |_| {},
                 );
         } else {
-            let mut classic = TopAppBar::new(TITLE);
-            classic = if wide {
-                classic.small()
-            } else {
-                classic.collapsed_fraction(self.motion.scroll / expansion.max(1.))
-            };
-            if blur {
-                classic = classic.backdrop_texture(crate::gpu::NAV_BLUR);
-            }
-            let (inset, _) = header.allocate_exact_size(
-                vec2(view.width(), GlassTopAppBar::MIN_TOP_INSET),
-                Sense::hover(),
-            );
+            let classic = chrome
+                .classic_bar(TITLE, wide)
+                .collapsed_fraction(self.motion.scroll / expansion.max(1.));
+            let (inset, _) =
+                header.allocate_exact_size(vec2(view.width(), chrome.bar_top), Sense::hover());
             header.painter().rect_filled(inset, 0., colors.surface);
             classic.show(
                 &mut header,

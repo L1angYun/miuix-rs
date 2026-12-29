@@ -153,9 +153,9 @@ fn platform_mask_is_cached_at_its_density_and_respects_explicit_fonts() {
     let colors = miuix::Colors::fixed(true);
     colors.apply(&ctx);
     let mut effects = Effects::default();
-    let render = |effects: &mut Effects, scale| {
+    let render_at = |effects: &mut Effects, scale, width| {
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 500.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 500.))),
             ..Default::default()
         };
         input
@@ -171,6 +171,7 @@ fn platform_mask_is_cached_at_its_density_and_respects_explicit_fonts() {
                 });
         })
     };
+    let render = |effects: &mut Effects, scale| render_at(effects, scale, 440.);
     let first = render(&mut effects, 1.);
     let mask = effects.black.as_ref().expect("synthesized platform mask");
     let id = mask.texture.id();
@@ -185,10 +186,31 @@ fn platform_mask_is_cached_at_its_density_and_respects_explicit_fonts() {
     let next = render(&mut effects, 1.);
     assert_eq!(effects.black.as_ref().unwrap().texture.id(), id);
     assert!(!next.textures_delta.set.iter().any(|(key, _)| *key == id));
+    // The same centered lines can fit in either width without rewrapping.
+    // An odd physical width needs a separate, reusable mask.
+    assert_eq!(effects.black.as_ref().unwrap().phase_x, 0.);
+    let _ = render_at(&mut effects, 1., 441.);
+    let odd = effects.black.as_ref().unwrap();
+    assert_eq!(odd.phase_x, 0.5);
+    let odd_id = odd.texture.id();
+    assert_ne!(odd_id, id);
+    let _ = render_at(&mut effects, 1., 441.);
+    assert_eq!(effects.black.as_ref().unwrap().texture.id(), odd_id);
     let _ = render(&mut effects, 1.75);
     let resized = effects.black.as_ref().unwrap();
     assert_eq!(resized.source.pixels_per_point, 1.75);
     assert_ne!(resized.texture.id(), id);
+
+    // DstIn keeps the same paint opacity. The desktop transfer function
+    // still depends on the original ink color used to draw the text.
+    let previous = resized.texture.id();
+    let mut recolored = colors;
+    recolored.on_surface_container = Color32::from_black_alpha(colors.on_surface_container.a());
+    recolored.apply(&ctx);
+    let _ = render(&mut effects, 1.75);
+    let next = effects.black.as_ref().unwrap();
+    assert_eq!(next.ink, recolored.on_surface_container);
+    assert_ne!(previous, next.texture.id());
 
     ctx.set_fonts(fonts(true));
     let custom = render(&mut effects, 1.75);

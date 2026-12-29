@@ -91,6 +91,13 @@ def is_routes(info):
     return routes
 
 
+def is_details(info):
+    details = info.get("details", False)
+    if not isinstance(details, bool) or (details and is_routes(info)):
+        raise ValueError("Expected a boolean details flag separate from routes")
+    return details
+
+
 def rail_style(info):
     # Legacy captures used AppState's glass default. The old "-original"
     # image suffix selected a bottom bar, never a navigation rail.
@@ -105,7 +112,7 @@ def load_manifest(directory, engine):
         raise ValueError(f"Malformed capture manifest in {directory}")
     if info.get("engine") != engine or (engine == "compose" and info.get("revision") != REVISION):
         raise ValueError(f"Unexpected engine or version in {directory}")
-    cases = capture_keys(is_routes(info), rail_style(info))
+    cases = capture_keys(is_routes(info), rail_style(info), is_details(info))
     expected = {mode + key + ".png" for mode in ("light", "dark") for key in cases}
     different = expected ^ info["sha256"].keys()
     if different:
@@ -120,6 +127,8 @@ def load_manifest(directory, engine):
 def check_pair(compose, rust):
     if is_routes(compose) != is_routes(rust):
         raise ValueError("Different routes flags: cannot compare secondary pages with main pages")
+    if is_details(compose) != is_details(rust):
+        raise ValueError("Different details flags: cannot compare distinct page sets")
     for field in ("width", "height", "density", "frame"):
         if compose[field] != rust[field]:
             raise ValueError(f"Different {field}: {compose[field]} vs {rust[field]}")
@@ -131,14 +140,16 @@ def check_pair(compose, rust):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--routes", action="store_true", help="use the secondary pages under target/routes")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--routes", action="store_true", help="use the secondary pages under target/routes")
+    group.add_argument("--details", action="store_true", help="use the pages under target/details")
     parser.add_argument("--rail", choices=RAILS, help="require captures of this navigation rail style")
     parser.add_argument("--reference", type=Path)
     parser.add_argument("--rust", type=Path)
     parser.add_argument("--html", type=Path)
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
-    default = TARGET / capture_folder(args.routes, args.rail)
+    default = TARGET / capture_folder(args.routes, args.rail, args.details)
     args.reference = args.reference or default / "compose"
     args.rust = args.rust or default / "rust"
     upstream = load_manifest(args.reference, "compose")
@@ -150,13 +161,18 @@ def main(argv=None):
         raise ValueError(f"--rail={args.rail} requested, captures use --rail={rail}")
     if args.routes and not routes:
         raise ValueError("--routes requires secondary page captures")
-    if routes:
+    details = is_details(upstream)
+    if args.details and not details:
+        raise ValueError("--details requires detail page captures")
+    if details:
+        cases = {"-ExpansionDetail": "组件展开详情", "-License": "第三方许可"}
+    elif routes:
         cases = ROUTES
     elif rail == "original":
         cases = {key: "首页" if key == "-home" else CASES[key] for key in capture_keys(False, rail)}
     else:
         cases = CASES
-    nav_label = "Rail" if rail == "original" else ("" if routes or wide else "Bar")
+    nav_label = "Rail" if rail == "original" else ("" if routes or details or wide else "Bar")
     column = max(18, max(map(len, cases)) + len("light") + 1)
     results = []
     print(f"{'Scene':<{column}} Whole RGB MAE    >16%" + (f"   {nav_label} RGB MAE" if nav_label else "") +
@@ -179,7 +195,7 @@ def main(argv=None):
                   f" {diff['changedPercent']:10.2f}   {peak:<16} {area}")
             results.append(row)
     data = {"upstream": REVISION, "rust": port["revision"], "frame": port["frame"],
-            "density": port["density"], "wide": wide, "routes": routes, "rail": rail,
+            "density": port["density"], "wide": wide, "routes": routes, "details": details, "rail": rail,
             "railExpanded": expanded_rail(port["width"], port["density"]), "items": results}
     if args.json:
         args.json.parent.mkdir(exist_ok=True, parents=True)

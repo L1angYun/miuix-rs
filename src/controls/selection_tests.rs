@@ -725,6 +725,177 @@ fn selection_color_overrides_are_local_and_keep_the_disabled_roles() {
     }
 }
 
+fn checkbox_layers(shapes: &[Shape]) -> (Color32, f32, Color32) {
+    let mut circles = shapes.iter().filter_map(|s| match s {
+        Shape::Circle(c) => Some(c),
+        _ => None,
+    });
+    let body = circles.next().unwrap();
+    let tint = circles.find(|c| c.radius == body.radius);
+    if let Some(layer) = tint {
+        assert_eq!(layer.center, body.center);
+        // The indication must also tint both round caps and the inner tick.
+        assert!(
+            matches!(shapes.iter().rev().find(|s| matches!(s, Shape::Path(_) | Shape::Circle(_))), Some(Shape::Circle(c)) if c == layer)
+        );
+    }
+    (
+        body.fill,
+        body.radius,
+        tint.map_or(Color32::TRANSPARENT, |c| c.fill),
+    )
+}
+
+#[test]
+fn checkbox_activation_samples_the_new_selection_on_the_next_composition() {
+    let ctx = Context::default();
+    let p = Palette::LIGHT;
+    p.apply(&ctx);
+    let mut checked = false;
+    let mut draw = |time, events| run(&ctx, time, events, |ui| ui.add(Checkbox::new(&mut checked)));
+    let (idle, shapes) = draw(0., vec![]);
+    let (_, radius, _) = checkbox_layers(&shapes);
+    let at = idle.rect.center();
+    let (_, start) = draw(0.01, vec![Event::PointerMoved(at), press(at, true)]);
+    assert_eq!(checkbox_layers(&start).1, radius);
+    let (_, down) = draw(0.03, vec![]);
+    let (color, smaller, tint) = checkbox_layers(&down);
+    assert_eq!(color, p.unchecked);
+    assert!(smaller < radius && smaller > radius * 0.85);
+    assert!(tint.a() > 0);
+    let (release, _) = draw(0.04, vec![press(at, false)]);
+    assert!(release.changed());
+    let (_, first) = draw(0.07, vec![]);
+    assert_eq!(checkbox_layers(&first).0, p.unchecked);
+    assert!(
+        !first
+            .iter()
+            .any(|s| matches!(s, Shape::Path(path) if !path.closed))
+    );
+    let (_, early) = draw(0.11, vec![]);
+    assert_eq!(tick_path(&early).len(), 2);
+    let (_, middle) = draw(0.21, vec![]);
+    assert_eq!(tick_path(&middle).len(), 3);
+    let (_, settled) = draw(0.4, vec![]);
+    assert_eq!(checkbox_layers(&settled).0, p.checked);
+    assert!(checked);
+}
+
+#[test]
+fn checkbox_keeps_mouse_hover_during_a_press_inside_a_scroll_owner() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        let sample = |scroll: bool| {
+            let ctx = Context::default();
+            palette.apply(&ctx);
+            let mut checked = false;
+            let mut draw = |time, events| {
+                let (hit, shapes) = run(&ctx, time, events, |ui| {
+                    if scroll {
+                        // OverscrollArea installs this drag target before its children.
+                        ui.interact(ui.max_rect(), ui.id().with("scroll"), Sense::drag());
+                    }
+                    ui.add(Checkbox::new(&mut checked))
+                });
+                (hit, checkbox_layers(&shapes).2)
+            };
+            let at = draw(0., vec![]).0.rect.center();
+            draw(0.01, vec![Event::PointerMoved(at)]);
+            draw(0.03, vec![press(at, true)]);
+            let (hit, pressed) = draw(0.05, vec![]);
+            assert!(hit.is_pointer_button_down_on() && hit.contains_pointer());
+            assert_ne!(pressed, Color32::TRANSPARENT);
+            assert!(draw(0.07, vec![press(at, false)]).0.changed());
+            [pressed, draw(0.12, vec![]).1, draw(0.22, vec![]).1]
+        };
+        assert_eq!(sample(true), sample(false));
+    }
+}
+
+#[test]
+fn checkbox_indication_follows_the_sink_release_hover_and_enabled_roles() {
+    for p in [Palette::LIGHT, Palette::DARK] {
+        let ctx = Context::default();
+        p.apply(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |time, events, enabled, passive| {
+            let (hit, shapes) = run(&ctx, time, events, |ui| {
+                let check = if passive {
+                    Checkbox::read_only(true)
+                } else {
+                    Checkbox::controlled(ToggleableState::On)
+                };
+                ui.add_enabled(enabled, check)
+            });
+            (hit, checkbox_layers(&shapes))
+        };
+        let (idle, (_, radius, clear)) = draw(0., vec![], true, false);
+        assert_eq!(clear, Color32::TRANSPARENT);
+        let pos = idle.rect.center();
+        let enter = || vec![Event::PointerMoved(pos)];
+        let leave = || vec![Event::PointerMoved(idle.rect.max + Vec2::splat(20.))];
+        let hover = if p.dark { 0.06 } else { 0.08 };
+        let press_alpha = if p.dark { 36. / 255. } else { 20. / 255. };
+        let tint = |alpha| p.on_background.gamma_multiply(alpha);
+        assert_eq!(
+            draw(0.01, enter(), true, false).1,
+            (p.checked, radius, tint(hover))
+        );
+        let (_, (_, smaller, down)) = draw(0.02, vec![press(pos, true)], true, false);
+        assert_eq!(smaller, radius * 0.85);
+        assert_eq!(down, tint(hover + press_alpha));
+        let (released, (_, restored, hold)) = draw(0.03, vec![press(pos, false)], true, false);
+        assert!(released.clicked());
+        assert_eq!((restored, hold), (radius, down));
+        assert_eq!(
+            draw(0.12, leave(), true, false).1,
+            (p.checked, radius, tint(press_alpha))
+        );
+        assert_eq!(
+            draw(0.24, vec![], true, false).1,
+            (p.checked, radius, clear)
+        );
+        draw(0.25, enter(), true, false);
+        let (disabled, layers) = draw(
+            0.26,
+            vec![press(pos, true), press(pos, false)],
+            false,
+            false,
+        );
+        assert!(!disabled.clicked());
+        assert_eq!(layers, (p.disabled_primary, radius, clear));
+        assert_eq!(draw(0.27, vec![], true, true).1, (p.checked, radius, clear));
+    }
+}
+
+#[test]
+fn interrupted_checkbox_sink_retargets_from_the_last_visible_sample() {
+    let ctx = Context::default();
+    let mut checked = false;
+    let mut draw = |time, events| {
+        let (hit, shapes) = run(&ctx, time, events, |ui| ui.add(Checkbox::new(&mut checked)));
+        (hit.rect.center(), checkbox_layers(&shapes).1)
+    };
+    let (at, radius) = draw(0., vec![]);
+    let dt = 1. / 60.;
+    assert_eq!(
+        draw(dt, vec![Event::PointerMoved(at), press(at, true)]).1,
+        radius
+    );
+    let held = draw(2. * dt, vec![]).1;
+    draw(3. * dt, vec![press(at, false)]);
+    let released = draw(4. * dt, vec![]).1;
+    // One interval towards 0.85, then two towards 1.0, without another
+    // interval towards the pressed target on the release frame.
+    let step = |t: f64| {
+        let decay = 0.99 * 986.96_f64.sqrt();
+        let w = (986.96 - decay * decay).sqrt();
+        1. - (-decay * t).exp() * ((w * t).cos() + decay / w * (w * t).sin())
+    };
+    assert!((held / radius - (1. - 0.15 * step(dt) as f32)).abs() < 1e-5);
+    let expected = 1. - 0.15 * (step(3. * dt) - step(2. * dt)) as f32;
+    assert!((released / radius - expected).abs() < 1e-5);
+}
+
 #[test]
 fn independent_trims_extend_once_then_retract_without_a_second_overshoot() {
     let ctx = Context::default();
@@ -831,12 +1002,254 @@ fn switch_colors_are_local_and_follow_commit_instead_of_drag_position() {
 }
 
 fn switch_fills(shapes: &[Shape]) -> [Color32; 2] {
-    let mut fills = shapes.iter().filter_map(|s| match s {
-        Shape::Path(p) if p.closed => Some(p.fill),
-        Shape::Circle(c) => Some(c.fill),
+    // The indication, if present, sits between the track and the thumb.
+    let mut layers = shapes.iter();
+    let bg = layers
+        .find_map(|s| match s {
+            Shape::Path(p) if p.closed => Some(p.fill),
+            Shape::Circle(c) => Some(c.fill),
+            _ => None,
+        })
+        .unwrap();
+    let fg = layers
+        .find_map(|s| match s {
+            Shape::Circle(c) => Some(c.fill),
+            _ => None,
+        })
+        .unwrap();
+    [bg, fg]
+}
+
+fn switch_paint(shapes: &[Shape]) -> (Color32, Color32, f32, f32) {
+    let mut layers = shapes.iter().filter_map(|s| match s {
+        Shape::Path(path) if path.closed => Some(path),
         _ => None,
     });
-    [fills.next().unwrap(), fills.next().unwrap()]
+    let track = layers.next().unwrap();
+    let tint = layers.next().map_or(Color32::TRANSPARENT, |overlay| {
+        assert_eq!(overlay.points, track.points);
+        overlay.fill
+    });
+    assert!(layers.next().is_none());
+    let thumb = shapes
+        .iter()
+        .find_map(|s| match s {
+            Shape::Circle(c) => Some(c),
+            _ => None,
+        })
+        .unwrap();
+    (track.fill, tint, thumb.center.x, thumb.radius)
+}
+
+#[test]
+fn changing_corners_mid_press_keeps_the_switch_tint_thumb_and_click_timeline() {
+    let sequence = |animated: bool, change: bool| {
+        let ctx = Context::default();
+        Palette::LIGHT.apply(&ctx);
+        if !animated {
+            ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let mut checked = false;
+        let mut point = Pos2::ZERO;
+        let mut samples = Vec::new();
+        for frame in 0..9 {
+            let events = match frame {
+                1 => vec![Event::PointerMoved(point)],
+                2 => vec![press(point, true)],
+                4 => vec![press(point, false)],
+                _ => vec![],
+            };
+            let smooth = !change || !(3..=5).contains(&frame);
+            let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+                Squircle::new(smooth)
+                    .scope(ui, |ui| ui.add(Switch::new(&mut checked)))
+                    .inner
+            });
+            point = hit.rect.center();
+            let expected = crate::geometry::squircle_points_with_extension(
+                hit.rect,
+                14.,
+                if smooth {
+                    crate::geometry::DEFAULT_EXTENSION
+                } else {
+                    1.
+                },
+            );
+            let paint = switch_paint(&shapes);
+            assert!(
+                shapes
+                    .iter()
+                    .any(|s| matches!(s, Shape::Path(p) if p.points == expected))
+            );
+            if frame == 3 {
+                assert!(paint.1.a() > 0);
+            }
+            assert_eq!(hit.changed(), frame == 4);
+            samples.push((hit.id, checked, paint));
+        }
+        samples
+    };
+    for animated in [true, false] {
+        assert_eq!(sequence(animated, false), sequence(animated, true));
+    }
+}
+
+#[test]
+fn switch_interactions_and_committed_selection_start_at_zero_play_time() {
+    for p in [Palette::LIGHT, Palette::DARK] {
+        let ctx = Context::default();
+        p.apply(&ctx);
+        let mut checked = false;
+        let mut draw = |frame: u32, events| {
+            let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+                ui.add(Switch::new(&mut checked))
+            });
+            (hit, switch_paint(&shapes))
+        };
+        let (idle, (_, _, left, radius)) = draw(0, vec![]);
+        let pos = idle.rect.center();
+        draw(1, vec![Event::PointerMoved(pos)]);
+        let (_, (_, _, _, first)) = draw(2, vec![press(pos, true)]);
+        assert_eq!(first, radius);
+        let (_, (track, tint, _, expanded)) = draw(3, vec![]);
+        assert_eq!(track, p.unchecked);
+        assert!(expanded > radius && expanded < radius * 1.127);
+        assert!(tint.a() > 0);
+        let (release, (_, _, x, _)) = draw(4, vec![press(pos, false)]);
+        assert!(release.changed());
+        assert_eq!(x, left);
+        let (_, (track, _, x, _)) = draw(5, vec![]);
+        assert_eq!((track, x), (p.unchecked, left));
+        let (_, (track, _, x, _)) = draw(6, vec![]);
+        assert!(x > left && x < left + 21.);
+        assert_ne!(track, p.unchecked);
+        assert_ne!(track, p.checked);
+        for frame in 7..70 {
+            draw(frame, vec![]);
+        }
+        let (_, (track, tint, x, _)) = draw(70, vec![]);
+        assert_eq!(track, p.checked);
+        assert_eq!(x, left + 21.);
+        assert_eq!(
+            tint,
+            p.on_background
+                .gamma_multiply(if p.dark { 0.06 } else { 0.08 })
+        );
+        draw(71, vec![Event::PointerGone]);
+        for frame in 72..130 {
+            draw(frame, vec![]);
+        }
+        let (_, (track, tint, _, rest)) = draw(130, vec![]);
+        assert_eq!(
+            (track, tint, rest),
+            (p.checked, Color32::TRANSPARENT, radius)
+        );
+    }
+}
+
+#[test]
+fn switch_track_press_in_a_scroll_parent_keeps_the_same_hover_and_release_spring() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        let sequence = |scroll_parent: bool| {
+            let ctx = Context::default();
+            palette.apply(&ctx);
+            let mut checked = false;
+            let mut draw = |frame: u32, events| {
+                let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+                    if scroll_parent {
+                        // ScrollArea registers a drag-only region behind the controls.
+                        let _ = ui.interact(ui.max_rect(), ui.id().with("scroll"), Sense::drag());
+                    }
+                    ui.add(Switch::new(&mut checked))
+                });
+                (hit, switch_paint(&shapes))
+            };
+            // Click the exposed track, well outside the draggable thumb.
+            let pos = draw(0, vec![]).0.rect.right_center() - vec2(10., 0.);
+            draw(1, vec![Event::PointerMoved(pos)]);
+            let (down, _) = draw(2, vec![press(pos, true)]);
+            assert!(down.is_pointer_button_down_on() && down.contains_pointer());
+            let (_, pressed) = draw(3, vec![]);
+            assert!(pressed.1.a() > 0);
+            assert!(draw(4, vec![press(pos, false)]).0.changed());
+            let mut samples = vec![pressed];
+            for frame in 5..=14 {
+                samples.push(draw(frame, vec![]).1);
+            }
+            samples
+        };
+        assert_eq!(sequence(true), sequence(false));
+    }
+}
+
+#[test]
+fn switch_drag_release_never_springs_back_toward_the_old_binding() {
+    let ctx = Context::default();
+    let mut checked = false;
+    let mut draw = |frame: u32, events| {
+        let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+            ui.add(Switch::new(&mut checked))
+        });
+        let (_, _, x, _) = switch_paint(&shapes);
+        (hit.changed(), x)
+    };
+    let (_, left) = draw(0, vec![]);
+    let start = pos2(left, 14.);
+    let end = start + vec2(21., 0.);
+    draw(1, vec![Event::PointerMoved(start), press(start, true)]);
+    assert_eq!(draw(2, vec![Event::PointerMoved(end)]), (false, end.x));
+    assert_eq!(draw(3, vec![press(end, false)]), (true, end.x));
+    assert_eq!(draw(4, vec![]), (false, end.x));
+}
+
+#[test]
+fn switch_holds_only_a_completed_press_and_never_tints_a_disabled_or_passive_track() {
+    let ctx = Context::default();
+    let p = Palette::LIGHT;
+    p.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut checked = false;
+    let mut draw = |t, events, enabled, passive| {
+        let (hit, shapes) = run(&ctx, t, events, |ui| {
+            let switch = if passive {
+                Switch::read_only(checked)
+            } else {
+                Switch::new(&mut checked)
+            };
+            ui.add_enabled(enabled, switch)
+        });
+        (hit, switch_paint(&shapes))
+    };
+    let (hit, (_, _, left, radius)) = draw(0., vec![], true, false);
+    let pos = hit.rect.center();
+    draw(
+        0.01,
+        vec![Event::PointerMoved(pos), press(pos, true)],
+        true,
+        false,
+    );
+    let (hit, (track, _, x, _)) = draw(0.02, vec![press(pos, false)], true, false);
+    assert!(hit.changed());
+    assert_eq!((track, x), (p.checked, left + 21.));
+    let (_, (_, held, _, rest)) = draw(0.2, vec![Event::PointerGone], true, false);
+    assert_eq!(held, Color32::from_black_alpha(20));
+    assert_eq!(rest, radius);
+    let (_, (_, tint, _, _)) = draw(0.23, vec![], true, false);
+    assert_eq!(tint, Color32::TRANSPARENT);
+    draw(
+        0.24,
+        vec![Event::PointerMoved(pos), press(pos, true)],
+        true,
+        false,
+    );
+    let (disabled, (track, tint, _, rest)) = draw(0.25, vec![press(pos, false)], false, false);
+    assert!(!disabled.changed());
+    assert_eq!(
+        (track, tint, rest),
+        (p.disabled_primary, Color32::TRANSPARENT, radius)
+    );
+    let (_, (_, tint, _, _)) = draw(0.26, vec![Event::PointerMoved(pos)], true, true);
+    assert_eq!(tint, Color32::TRANSPARENT);
 }
 
 #[test]

@@ -28,12 +28,12 @@ use crate::{
         GlassPopupSizing, OutsidePress, clear_transform, dismiss_layer, outside_release,
         popup_rows, release_targets, replay_layer, spring,
     },
-    list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_state, viewport_key},
+    list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_with_input, viewport_key},
     typography::TextStyles,
 };
 use egui::{
-    Area, Context, Event, Id, InnerResponse, Key, LayerId, Margin, Modifiers, Order, Rect, Sense,
-    Ui, Vec2, emath::TSTransform, pos2, vec2,
+    Area, Context, Event, Id, InnerResponse, LayerId, Margin, Order, Rect, Sense, Ui, Vec2,
+    emath::TSTransform, pos2, vec2,
 };
 use std::hash::Hash;
 
@@ -326,8 +326,11 @@ impl<'a> GlassSecondaryPopup<'a> {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<InnerResponse<R>> {
         self.show_with(ctx, open, None, None::<fn(&Ui, bool) -> Vec2>, content)
+            .0
     }
 
+    // A closing panel still owns the child layer, anchor and scroll offset
+    // until its exit completes. Report this separately from live row output.
     pub(crate) fn show_with<R>(
         mut self,
         ctx: &Context,
@@ -335,13 +338,13 @@ impl<'a> GlassSecondaryPopup<'a> {
         styles: Option<TextStyles>,
         measure: Option<impl FnOnce(&Ui, bool) -> Vec2>,
         content: impl FnOnce(&mut Ui) -> R,
-    ) -> Option<InnerResponse<R>> {
+    ) -> (Option<InnerResponse<R>>, bool) {
         let key = viewport_key(ctx, self.id.with("state"));
         let mut state = ctx
             .data_mut(|d| d.remove_temp::<State>(key))
             .unwrap_or_default();
         if !*open && state.anchor.is_none() {
-            return None;
+            return (None, false);
         }
         let screen = ctx.screen_rect();
         let host = self
@@ -362,20 +365,29 @@ impl<'a> GlassSecondaryPopup<'a> {
                 state.previous_focus = ctx.memory(|m| m.focused());
             }
         }
-        let layer = LayerId::new(Order::Foreground, self.id);
+        let input_host = crate::menus::host::Host::new(ctx, self.id, host, self.bounds.is_none());
+        let layer = input_host.layer;
         if !*open {
             clear_transform(ctx, layer);
         }
-        let anchor = state.anchor?;
+        let Some(anchor) = state.anchor else {
+            return (None, false);
+        };
         let was_open = state.motion.open;
-        let mut requested = false;
-        if *open && was_open {
-            requested = ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Escape)
-                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                    || state.outside_release(&i.events, host)
+        // A single-pass host can deliver Back before the first child layout.
+        // Only backdrop gestures need a previous frame's visible bounds.
+        let mut requested = *open
+            && ctx.input_mut(|i| {
+                let back = crate::nav::take_discrete_back(i);
+                let reverse = if self.rtl {
+                    egui::Key::ArrowRight
+                } else {
+                    egui::Key::ArrowLeft
+                };
+                let parent =
+                    self.primary.is_some() && i.consume_key(egui::Modifiers::NONE, reverse);
+                back || parent || (was_open && state.outside_release(&i.events, host))
             });
-        }
         if requested || !allowed {
             *open = false;
             clear_transform(ctx, layer);
@@ -397,6 +409,7 @@ impl<'a> GlassSecondaryPopup<'a> {
                     content,
                 },
             );
+            input_host.consume_scroll(ctx);
             if result.response.should_close() {
                 *open = false;
                 requested = true;
@@ -427,10 +440,13 @@ impl<'a> GlassSecondaryPopup<'a> {
             if let Some(picture) = state.picture {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
             }
+            if output.is_some() {
+                store_popup_with_input(ctx, key, None::<State>, [None; 2], Some(layer));
+            }
             if let Some(callback) = self.finished {
                 callback();
             }
-            return output;
+            return (output, false);
         }
         if let Some(picture) = &mut state.picture {
             if output.is_none() {
@@ -457,7 +473,7 @@ impl<'a> GlassSecondaryPopup<'a> {
             // The independent clip returns to the row. Closing both levels
             // also scales and fades it around the original toolbar icon.
             let (parent, alpha) = if let Some((id, _, progress)) = self.primary {
-                let parent = LayerId::new(Order::Foreground, id);
+                let parent = LayerId::new(Order::Foreground, viewport_key(ctx, id));
                 ctx.set_sublayer(parent, layer);
                 (parent, progress)
             } else {
@@ -483,8 +499,9 @@ impl<'a> GlassSecondaryPopup<'a> {
             ctx.request_repaint();
         }
         let scroll = state.picture.as_ref().map(|picture| picture.scroll);
-        store_popup_state(ctx, key, state, [scroll, None]);
-        output
+        let input = ctx.layer_transform_to_global(layer).map(|_| layer);
+        store_popup_with_input(ctx, key, Some(state), [scroll, None], input);
+        (output, true)
     }
 
     fn layout<R>(
@@ -521,7 +538,7 @@ impl<'a> GlassSecondaryPopup<'a> {
         ctx.set_transform_layer(layer, transform);
         let local_host = transform.inverse() * host;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
-        let mut area = Area::new(self.id)
+        let mut area = Area::new(layer.id)
             .order(Order::Foreground)
             .movable(false)
             .sense(Sense::hover())

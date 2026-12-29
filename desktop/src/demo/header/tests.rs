@@ -3,6 +3,57 @@
 use super::*;
 
 #[test]
+fn scaled_settings_subtitle_limits_height_without_shortening_title_travel() {
+    use miuix::typography::{TextStyle, TextStyles};
+
+    let ctx = Context::default();
+    TextStyles {
+        title1: TextStyle::new(64.),
+        title3: TextStyle::new(40.),
+        body2: TextStyle::new(28.),
+        ..Default::default()
+    }
+    .apply(&ctx);
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            ui.set_width(360.);
+            for glass in [false, true] {
+                let header = PrimaryHeader {
+                    page: 4,
+                    sub: 0,
+                    enabled: true,
+                    wide: false,
+                    glass,
+                    blur: false,
+                    primary_title_alpha: 1.,
+                    center_obstruction_start: None,
+                    inset: 8.,
+                    bottom: 0.,
+                };
+                let layout = header.layout(ui);
+                let bar = TopAppBar::new(header.title()).subtitle(header.subtitle());
+                let travel = bar.title_travel(ui);
+                let expanded = if glass {
+                    header.glass_bar().expanded_height(ui)
+                } else {
+                    header.inset + bar.expanded_height(ui)
+                };
+                let pinned = PrimaryHeader {
+                    wide: true,
+                    ..header
+                }
+                .layout(ui);
+                assert!(expanded - pinned.fixed < travel);
+                assert_eq!(layout.travel, travel);
+                assert_eq!(layout.height(0.), expanded);
+                assert_eq!(layout.height(travel), pinned.fixed);
+                assert_eq!(pinned.travel, 0.);
+            }
+        });
+    });
+}
+
+#[test]
 fn only_main_settings_has_a_subtitle() {
     let mut header = PrimaryHeader {
         page: 4,
@@ -37,6 +88,7 @@ struct Page {
     origin: f32,
     thumb: Option<Rect>,
     back: bool,
+    rtl: bool,
     host: Rect,
 }
 
@@ -62,6 +114,7 @@ impl Page {
             origin: 0.,
             thumb: None,
             back: false,
+            rtl: false,
             host: Rect::from_min_size(pos2(32., 20.), vec2(420., 800.)),
         };
         scene.catalog.icon_options(glass, true);
@@ -83,7 +136,13 @@ impl Page {
         };
         self.ctx.run(raw, |ctx| {
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                let mut panel = ui.new_child(UiBuilder::new().max_rect(self.host));
+                let mut panel = ui.new_child(UiBuilder::new().max_rect(self.host).layout(
+                    egui::Layout::top_down(if self.rtl {
+                        egui::Align::Max
+                    } else {
+                        egui::Align::Min
+                    }),
+                ));
                 panel.shrink_clip_rect(self.host);
                 panel.spacing_mut().item_spacing = Vec2::ZERO;
                 let head = self.head;
@@ -115,7 +174,6 @@ impl Page {
                     .read_response(scroll.with("miuix-thumb"))
                     .map(|r| r.rect);
             });
-            self.options.show(ctx);
         })
     }
 
@@ -169,6 +227,36 @@ fn contains_texture(output: &FullOutput, needle: TextureId) -> bool {
         }
     }
     output.shapes.iter().any(|s| uses(&s.shape, needle))
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn home_uses_the_current_line_wheel_tick_for_both_title_and_list() {
+    for glass in [false, true] {
+        let mut page = Page::new(0, glass);
+        let expanded = page.origin;
+        page.frame(
+            0.01,
+            vec![
+                Event::PointerMoved(page.host.center()),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: vec2(0., -1.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        // The 6 dp initial impulse is followed by 10 ms at 1 dp/ms.
+        page.frame(0.010, vec![]);
+        assert!(
+            (expanded - page.origin - 16.).abs() < 0.1,
+            "glass {glass}, shift {}",
+            expanded - page.origin
+        );
+        let current = page.origin;
+        page.frame(0., vec![]);
+        assert_eq!(current, page.origin);
+    }
 }
 
 #[test]
@@ -324,6 +412,26 @@ fn settings_keeps_its_subtitle_when_collapsed_and_about_owns_its_entire_viewport
         page.frame(0.02, vec![]);
         assert_eq!(page.origin, page.host.top());
         page.click(page.host.min + vec2(34., page.head.inset + 28.));
+        assert!(page.back);
+    }
+}
+
+#[test]
+fn about_back_moves_its_hit_target_and_flips_the_arrow_in_rtl() {
+    for glass in [false, true] {
+        let mut page = Page::new(4, glass);
+        page.rtl = true;
+        page.head.sub = 2;
+        let out = page.frame(0.02, vec![]);
+        let edge = if glass { 34. } else { 36. };
+        let y = page.host.top() + page.head.inset + 26.;
+        let center = pos2(page.host.right() - edge, y);
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Mesh(m)
+            if m.texture_id != TextureId::default() && m.calc_bounds().contains(center)
+                && m.vertices[0].uv.x > m.vertices[1].uv.x)));
+        page.click(pos2(page.host.left() + edge, y));
+        assert!(!page.back);
+        page.click(center);
         assert!(page.back);
     }
 }

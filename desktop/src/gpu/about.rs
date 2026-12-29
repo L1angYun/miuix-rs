@@ -21,6 +21,7 @@ mod tests;
 
 /// The same points and colors as the CPU title sampler, after animation.
 pub(crate) struct Background {
+    pub surface: Color32,
     pub time: f32,
     pub center: f32,
     pub height: f32,
@@ -30,8 +31,8 @@ pub(crate) struct Background {
     pub colors: [[f32; 4]; 4],
 }
 
-// Eleven vec4f uniforms in the order declared in about.wgsl.
-type Params = [[f32; 4]; 11];
+// Twelve vec4f uniforms in the order declared in about.wgsl.
+type Params = [[f32; 4]; 12];
 
 #[derive(Clone, Copy)]
 struct Request {
@@ -50,12 +51,13 @@ impl Background {
         if !size.is_finite() || size.min_elem() < 1. || size.x > viewport.x || size.y > viewport.y {
             return false;
         }
-        let mut params = [[0.; 4]; 11];
+        let mut params = Params::default();
         params[0] = [size.x, size.y, self.time, 1.];
         params[1] = [0., 1. - self.center - 0.5 * self.height, 1., self.height];
         params[2] = [1.5, 1., self.saturation, self.light];
         params[3..7].copy_from_slice(&self.points);
-        params[7..].copy_from_slice(&self.colors);
+        params[7..11].copy_from_slice(&self.colors);
+        params[11] = self.surface.to_array().map(|c| f32::from(c) / 255.);
         let request = Request {
             id: ui.id().with("about.background"),
             size: [size.x as u32, size.y as u32],

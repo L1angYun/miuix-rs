@@ -44,6 +44,18 @@ fn viewport_points(extent: f32, density: f32) -> f32 {
     (extent * density).round() / density
 }
 
+// TopAppBar.kt consumes the complete upward step while title travel
+// remains. Preserve the absolute target on return, including the body's
+// unconsumed downward remainder. This applies to every wheel unit.
+fn title_step(previous: f32, proposed: f32, travel: f32) -> f32 {
+    let next = proposed.max(0.);
+    if previous < travel {
+        next.min(travel)
+    } else {
+        next
+    }
+}
+
 fn lines(ui: &Ui) -> f32 {
     ui.input(|i| {
         i.events
@@ -98,13 +110,7 @@ impl Wheel {
     }
 
     fn advance(&mut self, frame: u64, offset: f32, travel: f32, delta: f32, defer: bool) -> f32 {
-        // MiuixScrollBehavior.onPreScroll consumes the entire upward
-        // change while the bar can still collapse, even at the last step.
-        let logical = if delta > 0. && offset < travel {
-            (offset + delta).min(travel)
-        } else {
-            (offset + delta).max(0.)
-        };
+        let logical = title_step(offset, offset + delta, travel);
         // A change to glass padding shows up at the next measurement.
         // Classic padding normally tracks the bar immediately, except
         // when the list reached its start and onPostScroll expanded the
@@ -180,16 +186,20 @@ impl Wheel {
     ) -> f32 {
         let deferred = self.deferred.map(|p| p.logical);
         let offset = deferred.unwrap_or(current);
-        if !cfg!(target_os = "windows") || !consumed {
+        if !consumed {
             return offset;
         }
         let frame = ui.ctx().cumulative_frame_nr();
         if self.last_event == Some(frame) {
             return offset;
         }
-        let amount = lines(ui);
+        let amount = if cfg!(target_os = "windows") {
+            lines(ui)
+        } else {
+            0.
+        };
         if amount == 0. {
-            return offset;
+            return title_step(previous, offset, travel);
         }
         self.last_event = Some(frame);
         let animated = ui.style().animation_time > 0.;
@@ -214,7 +224,7 @@ impl Wheel {
             self.deferred.map_or(visible, |p| p.logical)
         } else {
             self.deferred = None;
-            (origin + delta).max(0.)
+            title_step(origin, origin + delta, travel)
         };
         ui.ctx().request_repaint();
         offset

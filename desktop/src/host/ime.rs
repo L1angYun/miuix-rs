@@ -39,7 +39,9 @@ pub(super) fn dispatch(
                     ..
                 }
                 | Event::Key {
-                    key: Key::Tab | Key::Escape,
+                    // Keep all aliases of one Back press in the post-commit
+                    // pass, including BrowserBack before a mouse side button.
+                    key: Key::Tab | Key::Escape | Key::BrowserBack,
                     pressed: true,
                     ..
                 }
@@ -199,15 +201,26 @@ mod tests {
         }
 
         fn frame_at(&mut self, scale: f32, edits: impl IntoIterator<Item = Edit>) -> FullOutput {
+            self.zoomed_frame(scale, 1., edits)
+        }
+
+        fn zoomed_frame(
+            &mut self,
+            scale: f32,
+            zoom: f32,
+            edits: impl IntoIterator<Item = Edit>,
+        ) -> FullOutput {
             for edit in edits {
                 self.input.ime(edit);
             }
             // Leave enough time between batches for egui to checkpoint a
             // stationary preedit if it ever leaks into the real undo history.
-            let raw = self.input.take(
+            let raw = self.input.take_zoomed(
+                &self.ctx,
                 [(420. * scale) as u32, (840. * scale) as u32],
                 scale,
                 self.ctx.cumulative_frame_nr() as f64 * 2.,
+                zoom,
             );
             let before = self.value.clone();
             let out = self.ctx.run(raw, |ctx| {
@@ -227,7 +240,7 @@ mod tests {
                 .filter(|e| matches!(e, OutputEvent::ValueChanged(_)))
                 .count();
             assert_eq!(changes, usize::from(before != self.value));
-            assert_eq!(out.pixels_per_point, scale);
+            assert_eq!(out.pixels_per_point, scale * zoom);
             out
         }
 
@@ -415,6 +428,60 @@ mod tests {
     }
 
     #[test]
+    fn browser_back_commits_to_the_visible_editor_and_consumes_a_side_button_alias_once() {
+        use miuix::nav::{NavController, NavDisplay, WindowNavigationEventScope};
+
+        for side_button in [false, true] {
+            let ctx = Context::default();
+            let mut input = Input::default();
+            let mut display = NavDisplay::new("owner");
+            let mut nav = NavController::new(0);
+            nav.push(1);
+            nav.push(2);
+            let id = Id::new("editor");
+            let mut value = String::new();
+            let mut frame = |raw| {
+                dispatch(raw, |raw| {
+                    Ok(ctx.run(raw, |ctx| {
+                        WindowNavigationEventScope::new(ctx).handle_input(&mut display, &mut nav);
+                        if nav.current() == Some(&2) {
+                            CentralPanel::default().show(ctx, |ui| {
+                                ui.add(miuix::TextField::new(&mut value).id(id));
+                            });
+                        }
+                    }))
+                })
+                .unwrap()
+            };
+            frame(input.take([420, 840], 1., 0.));
+            ctx.memory_mut(|m| m.request_focus(id));
+            frame(input.take([420, 840], 1., 0.1));
+            input.ime(Edit::Commit("你".into()));
+            input.ime(Edit::End);
+            let mut raw = input.take([420, 840], 1., 0.2);
+            raw.events.push(Event::Key {
+                key: Key::BrowserBack,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            if side_button {
+                raw.events.push(Event::PointerButton {
+                    pos: pos2(40., 40.),
+                    button: egui::PointerButton::Extra1,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let out = frame(raw);
+            assert_eq!(value, "你");
+            assert_eq!(nav.back_stack, [0, 1]);
+            assert!(out.platform_output.ime.is_none());
+        }
+    }
+
+    #[test]
     fn click_and_native_result_in_either_order_only_edit_the_composition_owner() {
         for old in [0, 1] {
             for result_first in [false, true] {
@@ -516,6 +583,30 @@ mod tests {
                 .count(),
             usize::from(commit)
         );
+    }
+
+    #[test]
+    fn global_scale_keeps_ime_candidates_on_the_preedit_caret() {
+        for glass in [false, true] {
+            let mut editor = Editor::new("X", glass);
+            editor.frame([Edit::Begin, Edit::Preedit("ni".into())]);
+            for (native, zoom) in [(1.75, 1.1), (1.25, 0.8), (1.75, 1.)] {
+                for _ in 0..3 {
+                    let out = editor.zoomed_frame(native, zoom, []);
+                    let rect = rendered(&out, "Xni", 1..3);
+                    assert_eq!(
+                        candidate(&editor.ctx, &out, false),
+                        Some(((false, editor.id), rect))
+                    );
+                    assert_eq!(
+                        (editor.ctx.screen_rect().size() * out.pixels_per_point).round(),
+                        egui::vec2(420., 840.) * native
+                    );
+                }
+            }
+            editor.frame([Edit::Commit("你".into()), Edit::End]);
+            assert_eq!(editor.value, "X你");
+        }
     }
 
     #[test]

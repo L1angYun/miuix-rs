@@ -103,6 +103,97 @@ fn glass_row_assigns_odd_pixels_to_the_first_logical_destinations() {
 }
 
 #[test]
+fn centered_bar_keeps_its_physical_origin_when_destinations_reverse() {
+    fn check<const FLOAT: bool>(rtl: bool) {
+        let ctx = context();
+        frame(&ctx, true, |ui| {
+            let ppp = ui.pixels_per_point();
+            let mut selected = 0;
+            let labels = [
+                "Home",
+                "Notifications and privacy settings",
+                "Edit",
+                "Recent",
+                "More",
+            ];
+            let parent = ui.max_rect().translate(vec2(0.25, 0.25));
+            let align = if rtl {
+                egui::Align::Max
+            } else {
+                egui::Align::Min
+            };
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(parent)
+                    .layout(egui::Layout::top_down(align)),
+            );
+            let painted = Cell::new(0);
+            let bar = super::Navigation::<false, FLOAT>::new(&mut selected, &labels).icon_painter(
+                |_, i, rect, _, _| {
+                    // 700 px parent. A 551 px floating face starts at 75 px
+                    // in both directions, with a 21 px gutter and 18 px padding.
+                    let column = if rtl { 4 - i } else { i } as f32;
+                    let left = if FLOAT {
+                        75. + 21. + 18. + 106. * column
+                    } else {
+                        47. + 140. * column
+                    };
+                    assert!(
+                        (rect.left() * ppp - left).abs() < 0.001,
+                        "{FLOAT} {rtl} {i} {rect:?}"
+                    );
+                    let top = rect.top() * ppp;
+                    assert!((top - top.round()).abs() < 0.001);
+                    painted.set(painted.get() + 1);
+                },
+            );
+            let measured = bar.height(&child);
+            let shown = child.add(bar).rect;
+            assert!((shown.height() - measured).abs() < 0.04);
+            if !FLOAT {
+                assert!(measured > 60., "long label must wrap");
+            }
+            assert_eq!(painted.get(), labels.len());
+        });
+    }
+    for rtl in [false, true] {
+        check::<false>(rtl);
+        check::<true>(rtl);
+    }
+}
+
+#[test]
+fn selected_labels_keep_their_weight_with_only_a_regular_face() {
+    for alias in [false, true] {
+        let ctx = Context::default();
+        let mut defs = FontDefinitions::default();
+        let stack = defs.families[&FontFamily::Proportional].clone();
+        defs.families
+            .insert(FontWeight::Normal.family(), stack.clone());
+        if alias {
+            defs.families.insert(FontWeight::Medium.family(), stack);
+        }
+        ctx.set_fonts(defs);
+        for desktop in [false, true] {
+            let mut page = 0;
+            let out = frame(&ctx, desktop, |ui| {
+                ui.add(NavigationBar::new(&mut page, &["Home", "Icon"]).icons(&["A", "B"]));
+                ui.add(FloatingNavigationBar::new(&mut page, &["Text", "More"]));
+            });
+            for label in ["Home", "Text"] {
+                // The two synthetic ink passes must survive the platform mask shortcut.
+                let passes = out
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+                    .count();
+                assert_eq!(passes, 2, "{label}, alias={alias}, desktop={desktop}");
+            }
+        }
+    }
+}
+
+#[test]
 fn docked_bar_uses_native_descent_only_for_platform_hosts() {
     let ctx = context();
     let mut selected = 0;

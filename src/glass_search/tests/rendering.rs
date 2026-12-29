@@ -52,6 +52,46 @@ fn the_weighted_hint_wraps_and_recovers_immediately_on_delete_and_clear() {
 }
 
 #[test]
+fn the_first_commit_reserves_the_clear_slot_for_text_and_native_ime() {
+    let value = "Long search query ".repeat(6);
+    for rtl in [false, true] {
+        for input in [
+            Event::Paste(value.clone()),
+            Event::Ime(ImeEvent::Commit(value.clone())),
+        ] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut query = String::new();
+            let mut open = true;
+            let mut draw = |events| {
+                let mut clear = None;
+                let output = ctx.run(raw(events), |ctx| {
+                    let result = GlassSearchOverlay::new("commit")
+                        .right_to_left(rtl)
+                        .show(ctx, &mut open, &mut query, |_, _| ())
+                        .unwrap();
+                    clear = result.clear.map(|r| r.rect);
+                });
+                let clip = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == value => Some(s.clip_rect),
+                    _ => None,
+                });
+                (clear, clip, output.platform_output.ime)
+            };
+            draw(vec![]);
+            draw(vec![]);
+            let (button, clip, ime) = draw(vec![input]);
+            let (button, clip, ime) = (button.unwrap(), clip.unwrap(), ime.unwrap());
+            assert!(!clip.intersects(button));
+            assert!(!ime.rect.intersects(button));
+            let (_, settled, cursor) = draw(vec![]);
+            assert_eq!(settled, Some(clip));
+            assert_eq!(cursor.unwrap().cursor_rect, ime.cursor_rect);
+        }
+    }
+}
+
+#[test]
 fn the_empty_hint_disappears_on_the_first_mark_without_hiding_the_caret() {
     for palette in [Palette::LIGHT, Palette::DARK] {
         let ctx = Context::default();

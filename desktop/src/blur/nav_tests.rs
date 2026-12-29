@@ -206,7 +206,71 @@ fn skiko_preserves_the_padded_recording_and_limits_the_final_output() {
     assert_eq!(last.size, [107, 29]);
     let (crop, bounds) = glass_crop(last, &p, screen, origin);
     assert_eq!(crop, [6, 9, 95, 15]);
+    assert_eq!(plan.weights[15], 4.);
+    let horizontal = horizontal_scissor(crop, last.size, plan.weights[15] as u32);
+    assert_eq!(horizontal, [5, 1, 97, 28]);
     assert_eq!(bounds, [6.5 / 107., 9.5 / 29., 100.5 / 107., 23.5 / 29.]);
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn cropped_horizontal_pass_matches_full_recording_at_both_edges() -> crate::gpu::Result<()> {
+    use super::super::{DOCKED_NAV, FLOATING_NAV, GLASS_NAV};
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    gpu.blur = Some(super::super::Blur::new(&gpu.device));
+    for density in [1., 1.25, 1.75, 2.] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(397., 273.) / density);
+        let uv = egui::emath::RectTransform::from_to(
+            screen,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        );
+        let mut draw = |full, texture, x, y| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let frame = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                let mut stripes = Mesh::default();
+                for i in 0..397 {
+                    let value = (i * 79) as u8;
+                    stripes.add_colored_rect(
+                        Rect::from_min_size(
+                            pos2(i as f32 / density, 0.),
+                            vec2(1. / density, screen.height()),
+                        ),
+                        Color32::from_rgb(value, !value, value.rotate_left(3)),
+                    );
+                }
+                p.add(stripes);
+                let bar = Rect::from_min_size(pos2(x, y) / density, vec2(205., 63.) / density);
+                p.rect_filled(bar.expand(7. / density), 0., Color32::from_white_alpha(101));
+                p.image(texture, bar, uv.transform_rect(bar), Color32::WHITE);
+            });
+            gpu.blur.as_mut().unwrap().full_region = full;
+            gpu.readback([397, 273], &ctx, frame)
+        };
+        for (texture, x, y) in [
+            (GLASS_NAV, 96., 105.),
+            (FLOATING_NAV, 0., 0.),
+            (DOCKED_NAV, 192., 210.),
+            (GLASS_NAV, 96., 105.),
+        ] {
+            let reference = draw(true, texture, x, y)?;
+            let cropped = draw(false, texture, x, y)?;
+            assert!(
+                reference == cropped,
+                "{texture:?} density={density} x={x} y={y}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

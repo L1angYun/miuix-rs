@@ -136,10 +136,21 @@ def summarize(file, frames, compare):
             clipped.append(b)
         if sum(r["full_first"] for r in rows) * 2 != len(rows):
             raise ValueError(f"Unbalanced comparison in {file}")
-        # Uploads and cache refreshes can fall on only the first draw.
+        # Warmup can start a measured cycle at either ABBA or BAAB. Equal
+        # totals alone admit ABAB, which assigns every sixth scroll input
+        # (and its first-draw uploads) to the same renderer.
+        cycle = (1, 0, 0, 1) if rows[0]["full_first"] else (0, 1, 1, 0)
+        if any(r["full_first"] != cycle[r["frame"] % 4] for r in rows):
+            raise ValueError(f"Expected repeating ABBA or BAAB order in {file}")
         deltas = [a-b for a, b in zip(full, clipped)]
+        # Keep the original per-frame distribution. Also average each
+        # chronological quartet before taking percentiles so a constant
+        # first-draw penalty cancels within each block. The CLI requires
+        # complete cycles, but older CSVs may end halfway through one.
+        blocks = (sum(deltas[i:i+4]) / 4 for i in range(0, len(deltas), 4))
         report.update(full_ms=stats(full), clipped_ms=stats(clipped),
                       paired_delta_ms=stats(deltas),
+                      paired_block_mean_delta_ms=stats(blocks) if len(deltas) % 4 == 0 else None,
                       paired_delta_by_first_ms={
                           name: stats(d for d, r in zip(deltas, rows) if r["full_first"] == first)
                           for name, first in (("full", 1), ("clipped", 0))
@@ -169,7 +180,7 @@ def main(argv=None):
     args.output.mkdir(exist_ok=True, parents=True)
     data = {"sha256": checksum, "frames": args.frames, "compare_blur": args.compare_blur, "scenes": {}}
     if args.compare_blur:
-        print("Scene          Full (ms)   Clipped (ms)   Paired gain (ms)    full / clipped p95"
+        print("Scene          Full (ms)   Clipped (ms)   Paired gain (ms)  4-frame gain (ms)    full / clipped p95"
               "    full / clipped filter pixels")
     else:
         print("Scene          Frame (ms)    p95 (ms)   UI (ms)   now/delayed/asleep    uploads"
@@ -192,7 +203,9 @@ def main(argv=None):
                 a, b = m["full_ms"], m["clipped_ms"]
                 pixels = " / ".join(str(w["filter_pixels"]) for w in work.values()) if work else "-"
                 print(f"{name:13} {a['median']:10.3f} {b['median']:13.3f} "
-                      f"{m['paired_delta_ms']['median']:17.3f} {a['p95']:11.3f} / {b['p95']:.3f}"
+                      f"{m['paired_delta_ms']['median']:17.3f} "
+                      f"{m['paired_block_mean_delta_ms']['median']:17.4f} "
+                      f"{a['p95']:11.3f} / {b['p95']:.3f}"
                       f"    {pixels}", flush=True)
             else:
                 total = m["frame_ms"]

@@ -2,61 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! AppContent.kt's nested bottom navigation visibility transitions.
 
-use super::{ICONS, LABELS, Settings, destinations};
+use super::{ICONS, LABELS, Reveal, Settings, destinations};
 use egui::{Align, Layout, Rect, Sense, Shape, Ui, UiBuilder, emath::GuiRounding, pos2, vec2};
 use miuix::{
     Badge, FloatingNavigationBar, GlassNavigationBar, NavigationBar, NavigationBarDisplayMode,
 };
-
-#[derive(Clone, Copy, Debug)]
-struct Reveal {
-    value: f32,
-    speed: f32,
-    target: f32,
-    time: f64,
-}
-
-impl Reveal {
-    fn rest(visible: bool, time: f64) -> Self {
-        let target = u8::from(visible) as f32;
-        Self {
-            value: target,
-            speed: 0.,
-            target,
-            time,
-        }
-    }
-
-    /// AndroidX fadeIn/out and expand/shrinkVertically share a critically
-    /// damped spring with stiffness 400. Sample before retargeting so a
-    /// long idle interval cannot skip an entrance or interrupt a reversal.
-    fn sample(state: &mut Option<Self>, ui: &Ui, visible: bool) -> f32 {
-        let now = ui.input(|i| i.time);
-        let rest = Self::rest(visible, now);
-        let r = state.get_or_insert(rest);
-        if ui.style().animation_time <= 0.
-            || !now.is_finite()
-            || !r.time.is_finite()
-            || now < r.time
-        {
-            *r = rest;
-        }
-        let dt = (now - r.time).min(2.) as f32;
-        r.time = now;
-        let displacement = r.value - r.target;
-        let shift = (r.speed + 20. * displacement) * dt;
-        let decay = (-20. * dt).exp();
-        r.value = r.target + (displacement + shift) * decay;
-        r.speed = (r.speed - 20. * shift) * decay;
-        r.target = rest.target;
-        if (r.value - r.target).abs() < 0.0005 && r.speed.abs() < 0.01 {
-            *r = rest;
-        } else {
-            ui.ctx().request_repaint();
-        }
-        r.value.clamp(0., 1.)
-    }
-}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -86,7 +36,7 @@ pub(super) struct Bottom {
 
 fn glass(page: &mut usize) -> GlassNavigationBar<'_> {
     GlassNavigationBar::new(page, &LABELS)
-        .icon_painter(|p, i, r, c, _| ICONS[i].paint(p, r, c))
+        .icon_painter(|p, i, r, c, _| ICONS[i].paint_vector(p, r, c))
         .default_window_insets_padding(false)
 }
 
@@ -131,7 +81,13 @@ impl State {
         } else {
             0.
         };
-        let gap = safe.max(21.);
+        // The original bar measures its minimum inset in physical pixels
+        // before adding it to the row. The glass API keeps a logical gap.
+        let gap = if s.glass {
+            safe.max(21.)
+        } else {
+            safe.max(21.).round_to_pixels(ui.pixels_per_point())
+        };
         let float_height = if !s.floating {
             0.
         } else if s.glass {
@@ -192,7 +148,7 @@ impl Bottom {
         let rect = |h| Rect::from_min_size(origin, vec2(bounds.width(), h));
         let mut layer = ui.new_child(
             UiBuilder::new()
-                .id_salt(("navigation", self.generation))
+                .id_salt("navigation")
                 .max_rect(rect(self.parent_height)),
         );
         // The outer transition reveals the bottom edge first. The child
@@ -205,14 +161,23 @@ impl Bottom {
             ));
             layer.painter().add(Shape::Noop)
         });
-        let child = |key, bounds| {
+        // A centered vertical egui layout discards the parent's RTL flag.
+        // These children fill the width and position the bar internally.
+        let align = if ui.layout().prefer_right_to_left() {
+            Align::Max
+        } else {
+            Align::Center
+        };
+        let child = |bounds| {
             UiBuilder::new()
-                .id_salt(key)
-                .layout(Layout::bottom_up(Align::Center))
+                .layout(Layout::bottom_up(align))
                 .max_rect(bounds)
         };
         if self.dock_reveal > 0. {
-            let mut nav = layer.new_child(child("dock", rect(self.dock_height)));
+            // A dock still in AnimatedVisibility owns its 300 ms label
+            // and icon tweens. Disabling the row below cancels its press
+            // without also restarting those animations.
+            let mut nav = layer.new_child(child(rect(self.dock_height)).id_salt("dock"));
             let slot = (self.dock_opacity < 1.).then(|| {
                 nav.shrink_clip_rect(rect(self.dock_reveal));
                 nav.painter().add(Shape::Noop)
@@ -227,6 +192,7 @@ impl Bottom {
                     nav.set_opacity(ui.opacity());
                 }
                 let mut bar = NavigationBar::new(page, &LABELS)
+                    .squircle_enabled(s.squircle)
                     .mode(self.mode)
                     .bottom_inset(self.safe);
                 if s.blur {
@@ -239,7 +205,14 @@ impl Bottom {
             }
         }
         if self.floating {
-            let mut nav = layer.new_child(child("floating", rect(self.float_height - self.gap)));
+            // Reserve the preceding child slot after the dock finishes
+            // shrinking. A floating press can straddle its last frame.
+            if self.dock_reveal <= 0. {
+                layer.skip_ahead_auto_ids(1);
+            }
+            let mut nav = layer.new_child(
+                child(rect(self.float_height - self.gap)).id_salt(("floating", self.generation)),
+            );
             if !self.enabled {
                 nav.disable();
                 nav.set_opacity(ui.opacity());
@@ -260,6 +233,7 @@ impl Bottom {
                     _ => Align::Center,
                 };
                 let mut bar = FloatingNavigationBar::new(page, &LABELS)
+                    .squircle_enabled(s.squircle)
                     .horizontal_alignment(align)
                     .default_window_insets_padding(false);
                 if s.blur {

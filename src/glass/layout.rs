@@ -69,6 +69,21 @@ pub(super) struct Item {
 }
 
 impl Item {
+    // Row centers each heightIn Box before Box centers its Column. With
+    // mixed line counts, both alignments can round an odd pixel upward.
+    pub(super) fn item_bounds(&self, mut slot: Rect, minimum: f32, density: f32) -> Rect {
+        if slot.height() > minimum {
+            let label = self.caption.as_ref().map_or(0., |g| g.size().y);
+            let height = (self.icon_height + label + padding(density, self.desktop_cell.is_some()))
+                .max(minimum);
+            if height < slot.height() {
+                slot.min.y += centered(slot.height() - height, density);
+                slot.max.y = slot.min.y + height;
+            }
+        }
+        slot
+    }
+
     pub(super) fn paint_glyph(&self, painter: &Painter, text: &str, center: Pos2, color: Color32) {
         // As in Painter::text, but lay out on first paint only and apply the
         // current tint when drawing. A height query never needs the glyph.
@@ -92,9 +107,9 @@ impl Row {
         start: f32,
         size: f32,
         platform: bool,
+        rtl: bool,
     ) -> Self {
         let density = ui.pixels_per_point();
-        let rtl = ui.layout().prefer_right_to_left();
         let atlas = ui.fonts(|fonts| fonts.texture_atlas());
         // GlassBarItemContent copies the themed footnote2 and replaces
         // only its font size. Icon-only rows have no typography dependency.
@@ -279,15 +294,22 @@ pub(super) fn icon_top(ui: &Ui, bar: Rect, icon: f32, caption: Option<&Galley>) 
     bar.top() + centered(bar.height() - icon - label, density)
 }
 
-pub(super) fn label(
-    painter: &Painter,
-    g: &Arc<Galley>,
-    offset: Vec2,
-    bounds: Rect,
-    color: Color32,
-    platform: bool,
-) {
-    let origin = pos2(bounds.center().x - g.rect.center().x, bounds.top()) + offset;
+// GlassBarItemContent's Column centers its two children independently.
+// TextAlign.Center applies inside the already placed text box. When an
+// icon is wider, the box's left edge still lands on a whole pixel.
+fn caption_center(column: Rect, text_width: f32, density: f32) -> f32 {
+    let width = text_width.min(column.width());
+    column.left() + centered(column.width() - width, density) + width * 0.5
+}
+
+pub(super) fn label(painter: &Painter, g: &Arc<Galley>, item: &Item, bounds: Rect, color: Color32) {
+    let platform = item.desktop_cell.is_some();
+    let center = if platform {
+        caption_center(bounds, item.width, painter.pixels_per_point())
+    } else {
+        bounds.center().x
+    };
+    let origin = pos2(center - g.rect.center().x, bounds.top()) + item.offset;
     if !platform {
         crate::typography::paint_galley(painter, origin, g.clone(), color);
         return;
@@ -297,7 +319,7 @@ pub(super) fn label(
         && platform_label(
             painter,
             g,
-            pos2(bounds.center().x, origin.y + row.pos.y + first.pos.y),
+            pos2(center, origin.y + row.pos.y + first.pos.y),
             color,
         )
     {
@@ -312,10 +334,59 @@ mod tests {
     use egui::{CentralPanel, Context, Frame, RawInput, Shape, vec2};
 
     #[test]
+    fn shorter_labels_center_inside_their_own_measured_pixel_box() {
+        let density = 1.75;
+        let center = |column_px: f32, text_px: f32| {
+            let column =
+                Rect::from_min_size(pos2(19., 0.) / density, vec2(column_px, 26.) / density);
+            caption_center(column, text_px / density, density) * density - 19.
+        };
+        // A 25 dp icon is 44 px. "Add" in 11 sp MiSans measures 37 px,
+        // leaving 4 px on the left and 3 px on the right.
+        assert!((center(44., 37.) - 22.5).abs() < 0.001);
+        assert!((center(44., 38.) - 22.).abs() < 0.001);
+        assert!((center(53., 53.) - 26.5).abs() < 0.001);
+        assert!((center(38., 53.) - 19.).abs() < 0.001);
+    }
+
+    #[test]
+    fn mixed_line_counts_center_each_box_before_placing_its_content() {
+        use std::cell::Cell;
+
+        for platform in [false, true] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    assert_eq!(crate::typography::uses_platform_metrics(ui), platform);
+                    TextStyles {
+                        footnote2: TextStyle::new(11.).line_height(14. / 11.),
+                        ..Default::default()
+                    }
+                    .scope(ui, |ui| {
+                        for actions in [false, true] {
+                            let tops = [Cell::new(f32::NAN), Cell::new(f32::NAN)];
+                            let mut selected = 0;
+                            let mut fired = None;
+                            let bar = GlassNavigationBar::new(&mut selected, &["A", "B\nC"])
+                                .default_window_insets_padding(false)
+                                .icon_painter(|_, i, icon, _, _| tops[i].set(icon.top()));
+                            let row = bar.render(ui, actions.then_some(&mut fired)).rect;
+                            // Tall item = 25 + 2 * 14 + 12. The shorter item has
+                            // an 11 px outer gap and 15 px left for centering.
+                            assert_eq!(row.height(), 65.);
+                            assert_eq!(tops[0].get() - row.top(), 6. + 8.);
+                            assert_eq!(tops[1].get() - row.top(), 6.);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    #[test]
     fn icon_only_height_matches_render_with_empty_and_trimmed_glyphs() {
         for platform in [false, true] {
-            let ctx = Context::default();
-            crate::typography::set_platform_metrics(&ctx, platform);
+            let ctx = crate::typography::test_metrics_context(platform);
             let mut input = RawInput::default();
             input
                 .viewports
@@ -482,7 +553,7 @@ mod tests {
                         let labels = [label];
                         let icons = [glyph];
                         let bar = GlassNavigationBar::new(&mut selected, &labels).icons(&icons);
-                        Row::measure(ui, &bar, width, 8., size, false)
+                        Row::measure(ui, &bar, width, 8., size, false, false)
                     };
                     let base = measure("Destination", "A", 160., 11.);
                     assert!(base.items()[0].glyph.get().is_none());

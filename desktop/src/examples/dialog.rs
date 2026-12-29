@@ -3,10 +3,11 @@
 // Rust adaptation of the Apache-2.0 DialogSection.kt and GlassDialogDemo.kt.
 
 use super::group;
-use crate::gpu::{OVERLAY_GLASS, dialog_capture};
+use crate::gpu::{OVERLAY_GLASS, dialog_backdrop};
 use egui::{Align, Stroke, Ui, Vec2};
 use miuix::{
-    ArrowPreference, Button, Colors, Dialog, GlassDialog, GlassDialogButton, GlassTextField,
+    ArrowPreference, Button, Colors, Dialog, EdgeStroke, GlassDialog, GlassDialogButton,
+    GlassDialogDefaults, GlassTextField,
     typography::{TextStyles, platform_dp},
 };
 
@@ -86,7 +87,13 @@ impl DialogPage {
             return;
         };
         let finished = if kind == Kind::Glass {
-            glass_dialogs(ui, &mut self.open, &mut self.nested, &mut self.text, true)
+            glass_dialogs(
+                ui,
+                &mut self.open,
+                &mut self.nested,
+                &mut self.text,
+                Some(GlassDialogDefaults::stroke(&Colors::of(ui))),
+            )
         } else {
             let screen = ui.ctx().screen_rect();
             let columns = kind == Kind::Wide && screen.width() > screen.height();
@@ -137,18 +144,22 @@ impl DialogPage {
 }
 
 fn action_pair(ui: &mut Ui, glass: bool) {
-    ui.spacing_mut().item_spacing.x = if glass { 12. } else { 20. };
+    let gap = platform_dp(ui, if glass { 12. } else { 20. });
+    ui.spacing_mut().item_spacing.x = gap;
     ui.horizontal(|ui| {
-        let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).max(1.);
+        // Row.weight gives the second action the extra pixel after spacing.
+        let [first, last] =
+            super::demo_widths(ui.available_width() - gap, [1.; 2], ui.pixels_per_point())
+                .map(|w| w.max(1.));
         let (cancel, confirm) = if glass {
             (
-                ui.add(GlassDialogButton::new("Cancel").width(width)),
-                ui.add(GlassDialogButton::new("Confirm").primary().width(width)),
+                ui.add(GlassDialogButton::new("Cancel").width(first)),
+                ui.add(GlassDialogButton::new("Confirm").primary().width(last)),
             )
         } else {
             (
-                ui.add(Button::new("Cancel").width(width)),
-                ui.add(Button::new("Confirm").primary().width(width)),
+                ui.add(Button::new("Cancel").width(first)),
+                ui.add(Button::new("Confirm").primary().width(last)),
             )
         };
         if cancel.clicked() || confirm.clicked() {
@@ -230,20 +241,19 @@ fn wide_columns(ui: &mut Ui) {
     });
 }
 
-/// Shared by the component page and the glass gallery. Each modal captures
-/// its own backdrop before painting its scrim, including the panel below it.
+/// Both dialogs sample the same page recording with their own animated scrim.
 pub(crate) fn glass_dialogs(
     ui: &Ui,
     open: &mut bool,
     nested: &mut bool,
     text: &mut String,
-    stroke: bool,
+    stroke: Option<EdgeStroke>,
 ) -> bool {
     let dialog = |title| {
         GlassDialog::new(title)
             .backdrop_texture(OVERLAY_GLASS)
-            .before_scrim(dialog_capture)
-            .stroke(stroke)
+            .capture_backdrop(dialog_backdrop)
+            .edge_stroke(stroke)
     };
     let outer = dialog("Glass Dialog")
         .id(ui.id().with("glass-dialog"))

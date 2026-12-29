@@ -48,6 +48,7 @@ pub struct IconMenu<'a, const CASCADING: bool> {
     tint: Option<Color32>,
     entries: &'a [DropdownEntry<'a>],
     colors: Option<DropdownColors>,
+    icons: &'a [crate::DropdownIcon<'a>],
     enabled: bool,
     collapse: bool,
     max_height: f32,
@@ -84,6 +85,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             tint: None,
             entries,
             colors: None,
+            icons: &[],
             enabled: true,
             collapse: C || entries.len() <= 1,
             max_height: f32::INFINITY,
@@ -133,6 +135,8 @@ impl<'a, const C: bool> IconMenu<'a, C> {
         }
         self
     }
+
+    super::row_icon_options!(icons);
 
     /// Option colors shared by the primary and secondary lists.
     pub fn colors(mut self, colors: DropdownColors) -> Self {
@@ -193,6 +197,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             items: Items::Groups(self.entries),
             selected: None,
             colors: self.colors,
+            icons: self.icons,
         };
         let size = match self.content {
             Trigger::Symbol(_) => self.size.max(Vec2::splat(24.)),
@@ -237,7 +242,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
             } else if radius == half {
                 painter.rect_filled(hit.rect, radius, color);
             } else {
-                crate::geometry::fill_squircle(&painter, hit.rect, radius, color);
+                crate::Squircle::of(ui).fill(&painter, hit.rect, radius, color);
             }
         };
         if self.background.a() != 0 {
@@ -290,7 +295,7 @@ impl<'a, const C: bool> IconMenu<'a, C> {
 impl IconMenu<'_, false> {
     pub fn show(mut self, ui: &mut Ui) -> DropdownResponse {
         let (mut response, items) = self.trigger(ui);
-        let mut popup = crate::ListPopup::new(&response)
+        let mut popup = crate::ListPopup::new_in(ui, &response)
             .max_height(self.max_height)
             .window(self.window)
             .back_progress(self.back);

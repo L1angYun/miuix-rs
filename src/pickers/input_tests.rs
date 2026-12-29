@@ -15,8 +15,10 @@ struct Scene {
     labels: Vec<(i32, f32)>,
     info: Option<WidgetInfo>,
     focused: bool,
+    focus_ring: bool,
     enabled: bool,
     wrap: bool,
+    drag_only: bool,
     remeasure: bool,
     pitch: f32,
     range: RangeInclusive<i32>,
@@ -33,8 +35,10 @@ impl Scene {
             labels: vec![],
             info: None,
             focused: true,
+            focus_ring: false,
             enabled: true,
             wrap: false,
+            drag_only: false,
             remeasure: false,
             pitch: 40.,
             range: 0..=10,
@@ -58,9 +62,13 @@ impl Scene {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     ui.style_mut().animation_time = 0.3;
                     let before = self.value;
+                    let mut picker = NumberPicker::new(&mut self.value, self.range.clone());
+                    if self.drag_only {
+                        picker = picker.click_to_select(false);
+                    }
                     let response = ui.add_enabled(
                         self.enabled,
-                        NumberPicker::new(&mut self.value, self.range.clone())
+                        picker
                             .width(160.)
                             .wrap_around(self.wrap)
                             .item_height(self.pitch),
@@ -95,6 +103,10 @@ impl Scene {
             .find(|info| info.typ == egui::WidgetType::Slider)
             .cloned();
         self.labels.clear();
+        self.focus_ring = out
+            .shapes
+            .iter()
+            .any(|item| matches!(&item.shape, Shape::Rect(r) if r.stroke.width > 0.));
         for item in out.shapes {
             if let Shape::Text(text) = item.shape {
                 let y = text.pos.y + text.galley.rect.center().y - self.center.y;
@@ -175,6 +187,31 @@ fn touch(phase: egui::TouchPhase, pos: Pos2) -> Event {
 }
 
 #[test]
+fn drag_only_mouse_press_neither_selects_a_row_nor_stops_a_fling() {
+    let mut s = Scene::new(5);
+    s.drag_only = true;
+    let below = s.center + vec2(0., s.pitch);
+    s.down(below);
+    s.idle(1);
+    s.frame(vec![button(below, false)]);
+    let above = s.center - vec2(0., s.pitch);
+    s.frame(vec![
+        Event::PointerMoved(above),
+        button(above, true),
+        button(above, false),
+    ]);
+    s.assert_rest(5, &[]);
+    assert_eq!(s.ticks, 0);
+
+    s.flick(-16.);
+    s.down(below);
+    s.idle(3);
+    s.frame(vec![button(below, false)]);
+    s.assert_rest(7, &[7]);
+    assert_eq!(s.ticks, 2);
+}
+
+#[test]
 fn a_touch_tap_does_not_select_the_adjacent_row_or_catch_a_fling() {
     for (fling, batched) in [(false, false), (false, true), (true, false)] {
         let mut s = Scene::new(5);
@@ -211,6 +248,26 @@ fn a_touch_tap_does_not_select_the_adjacent_row_or_catch_a_fling() {
 }
 
 #[test]
+fn cancelling_a_touch_before_drag_capture_preserves_the_previous_fling() {
+    for x in [0., 180.] {
+        let mut s = Scene::new(5);
+        s.flick(-16.);
+        // Try the same wheel, then the space occupied by a neighboring column.
+        let at = s.center + vec2(x, 0.);
+        s.frame(vec![
+            touch(egui::TouchPhase::Start, at),
+            Event::PointerMoved(at),
+            button(at, true),
+        ]);
+        s.frame(vec![touch(egui::TouchPhase::Cancel, at)]);
+        s.frame(vec![button(at, false), Event::PointerGone]);
+        assert!(s.changes.is_empty());
+        s.assert_rest(7, &[7]);
+        assert_eq!(s.ticks, 2);
+    }
+}
+
+#[test]
 fn touch_drag_still_previews_and_commits_after_a_short_hold() {
     let mut s = Scene::new(5);
     let at = s.center;
@@ -235,6 +292,27 @@ fn touch_drag_still_previews_and_commits_after_a_short_hold() {
     ]);
     s.assert_rest(6, &[6]);
     assert_eq!(s.ticks, 1);
+}
+
+#[test]
+fn leaving_a_dragged_wheel_keeps_keyboard_focus_without_a_pointer_outline() {
+    let mut s = Scene::new(5);
+    s.drag_only = true;
+    let end = s.drag(-s.pitch);
+    s.idle(12);
+    s.frame(vec![button(end, false), Event::PointerGone]);
+    s.idle(1);
+    assert_eq!(s.value, 6);
+    assert!(!s.focus_ring);
+    s.frame(vec![Event::Key {
+        key: Key::Home,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(s.value, 0);
+    assert!(s.focus_ring);
 }
 
 #[test]
@@ -317,6 +395,57 @@ fn a_half_row_release_commits_at_the_float_spring_threshold() {
         assert!(s.y(target).abs() < 0.01);
         s.assert_rest(target, &[target]);
         assert_eq!(s.ticks, 1);
+    }
+}
+
+#[test]
+fn moving_between_time_columns_does_not_transfer_a_wheel_tail() {
+    let ctx = Context::default();
+    let mut values = [16, 30];
+    let mut draw = |events| {
+        let mut centers = [Pos2::ZERO; 2];
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 480.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, hi) in [23, 59].into_iter().enumerate() {
+                            centers[i] = ui
+                                .add(
+                                    NumberPicker::new(&mut values[i], 0..=hi)
+                                        .width(140.)
+                                        .item_height(40.)
+                                        .wrap_around(true)
+                                        .click_to_select(false),
+                                )
+                                .rect
+                                .center();
+                        }
+                    });
+                });
+            },
+        );
+        (values, centers)
+    };
+    let (_, [hour, minute]) = draw(vec![]);
+    for (from, to, expected) in [(hour, minute, [17, 30]), (minute, hour, [17, 31])] {
+        draw(vec![
+            Event::PointerMoved(from),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -40.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        draw(vec![Event::PointerMoved(to)]);
+        for _ in 0..20 {
+            draw(vec![]);
+        }
+        assert_eq!(draw(vec![]).0, expected);
     }
 }
 
@@ -484,6 +613,42 @@ fn each_coalesced_move_clamps_before_reversing_or_wrapping() {
         s.frame(vec![button(s.center, false)]);
         s.assert_rest(10, &[]);
         assert_eq!(s.ticks, 3);
+    }
+}
+
+#[test]
+fn braking_drag_uses_the_final_move_tangent_and_commits_after_snap() {
+    // NumberPicker at 60 Hz and 1.75 px/point. DOWN is at 116 ms, then an
+    // idle frame and five MOVE events at 150, 166, 183, 200 and 216 ms.
+    // The last MOVE repeats the coordinate. UP at 233 ms adds no sample.
+    let density = 1.75;
+    for step in [-1, 1] {
+        let mut s = Scene::new(5);
+        s.drag_only = true;
+        s.pitch = 42.;
+        s.idle(5);
+        s.down(s.center);
+        s.idle(1);
+        let mut end = s.center;
+        for pixels in [22., 47., 72., 77., 77.] {
+            end = s.center - vec2(0., step as f32 * pixels / density);
+            s.frame(vec![Event::PointerMoved(end)]);
+        }
+        s.frame(vec![button(end, false)]);
+        // Endpoint derivative of the quadratic fit to these six samples,
+        // in px/s. The frame-window average here would be 770 px/s.
+        let speed = 520.81445_f32;
+        for (frames, elapsed) in [(3, 0.05_f32), (6, 0.15)] {
+            s.idle(frames);
+            let coast = speed * (1. - (-8.4 * elapsed).exp()) / 8.4;
+            let painted = s.y(5 + step) * density * step as f32;
+            assert!((painted - (s.pitch * density - 77. - coast)).abs() < 0.02);
+            assert!(s.changes.is_empty());
+        }
+        s.idle(39);
+        let target = 5 + 2 * step;
+        assert_eq!(s.changes, [target]);
+        assert!(s.y(target).abs() < 0.01);
     }
 }
 

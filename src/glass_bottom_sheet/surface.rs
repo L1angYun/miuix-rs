@@ -4,7 +4,7 @@
 
 use crate::{
     Colors, Palette,
-    glass_effect::{EdgeStroke, GlassColorLayer, GlassEffect, GlassShape, lighting},
+    glass_effect::{EdgeStroke, GlassColorLayer, GlassEffect, GlassShape, GlassTarget, lighting},
     material::backdrop,
     sheets::{SheetPaint, sheet_background},
 };
@@ -159,7 +159,7 @@ impl GlassBottomSheetSurface {
                 .fill(fallback())
                 .backdrop_texture(id)
                 .material(dim.into_iter().chain(self.layers.into_iter().flatten()))
-                .decorate(ui, extended, slot, None);
+                .decorate(ui, extended, slot, GlassTarget::Body);
         } else {
             // A prepared texture or solid fallback needs just one shape.
             // Move the contour into the fill instead of cloning it for a layer.

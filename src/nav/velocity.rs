@@ -47,6 +47,30 @@ impl GestureVelocity {
     }
 
     pub(crate) fn velocity(&self) -> Option<f32> {
+        self.fit(true, true)
+    }
+
+    /// A draggable feeds the fitted tangent into its release spring. On
+    /// a reversal it can be steeper than every sampled segment.
+    pub(crate) fn draggable_velocity(&self) -> Option<f32> {
+        self.fit(false, true)
+    }
+
+    /// For callers that record DOWN and MOVE but keep UP separate. An
+    /// explicit MOVE at the same coordinate is evidence of deceleration.
+    /// Leave a sparse, underdetermined fit to the caller's fallback.
+    pub(crate) fn velocity_before_up(&self, up: f64) -> Option<f32> {
+        let (last, _) = self.latest?;
+        if up > last + STOPPED_AFTER {
+            return Some(0.);
+        }
+        if self.samples.len() < 2 {
+            return None;
+        }
+        self.fit(false, false)
+    }
+
+    fn fit(&self, bound_to_segments: bool, trim_hold: bool) -> Option<f32> {
         let (end, last) = self.latest?;
         let &(start, first) = self.samples.front()?;
         let span = end - start;
@@ -59,7 +83,7 @@ impl GestureVelocity {
         // over the whole interval (including any short hold).
         let mut points = self.samples.iter().rev().copied().peekable();
         let mut origin = end;
-        while let Some((time, _)) = points.next_if(|&(_, x)| x == last) {
+        while let Some((time, _)) = points.next_if(|&(_, x)| trim_hold && x == last) {
             origin = time;
         }
         if points.len() < 2 {
@@ -74,10 +98,12 @@ impl GestureVelocity {
         let mut previous = (origin, last);
         let (mut min_speed, mut max_speed) = (0_f64, 0_f64);
         for (time, position) in points {
-            let speed = f64::from(previous.1 - position) / (previous.0 - time);
-            min_speed = min_speed.min(speed);
-            max_speed = max_speed.max(speed);
-            previous = (time, position);
+            if bound_to_segments {
+                let speed = f64::from(previous.1 - position) / (previous.0 - time);
+                min_speed = min_speed.min(speed);
+                max_speed = max_speed.max(speed);
+                previous = (time, position);
+            }
             let t = time - origin;
             let x = f64::from(position - last);
             t1 += t;
@@ -96,9 +122,13 @@ impl GestureVelocity {
             return Some(average);
         }
         let slope = ((x1 - x0 * t1 / n) * c - (x2 - x0 * t2 / n) * b) / det;
-        // Sparse, uneven frames mustn't invent a reverse fling from
-        // monotone movement, or exceed the fastest observed segment.
-        Some(slope.clamp(min_speed, max_speed) as f32)
+        // Navigation and paging bound sparse input to observed speeds.
+        let velocity = if bound_to_segments {
+            slope.clamp(min_speed, max_speed)
+        } else {
+            slope
+        };
+        Some(velocity as f32)
     }
 }
 

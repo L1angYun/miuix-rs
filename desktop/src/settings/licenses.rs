@@ -4,7 +4,9 @@
 
 use std::sync::LazyLock;
 
+use egui::emath::GuiRounding;
 use egui::{Align, Frame, Id, Key, Margin, Modifiers, Rect, Response, ScrollArea, Ui, vec2};
+use miuix::typography::{TextStyles, uses_platform_metrics};
 use miuix::{ArrowPreference, Button, Card, Dialog, Palette, SmallTitle, Text};
 
 #[cfg(test)]
@@ -14,7 +16,8 @@ const NOTICE: &str = include_str!("../../../NOTICE");
 const APACHE: &str = include_str!("../../../licenses/Apache-2.0.txt");
 const SCOPE: &str = "Windows x64 (MSVC), default features. License fields are shown as \
     declared in Cargo. Build dependencies include procedural macros. Select a crate to \
-    copy its crates.io link.";
+    open its page on crates.io. Hold Shift to copy the link.";
+const REGISTRY: &str = "https://crates.io/crates/";
 const GAP: f32 = 12.;
 
 struct Library {
@@ -42,6 +45,21 @@ static LIBRARIES: LazyLock<[Vec<Library>; 3]> = LazyLock::new(|| {
     }
     groups
 });
+
+// Only exact, versioned entries from the embedded inventory may be opened.
+// This runs on an explicit URL command, never on the per-row painting path.
+pub(crate) fn listed_crate_url(url: &str) -> bool {
+    let Some((name, version)) = url
+        .strip_prefix(REGISTRY)
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    LIBRARIES
+        .iter()
+        .flatten()
+        .any(|lib| lib.name == name && lib.version == version)
+}
 
 pub(super) fn show(ui: &mut Ui) -> Option<String> {
     let id = ui.id().with("miuix.notice");
@@ -73,12 +91,15 @@ pub(super) fn show(ui: &mut Ui) -> Option<String> {
             let sections = ["Normal only", "Normal and build", "Build only"];
             for (title, libraries) in sections.into_iter().zip(LIBRARIES.iter()) {
                 ui.add(SmallTitle::new(&format!("{title} ({})", libraries.len())).inset(16.));
-                if let Some(lib) = rows(ui, libraries, upstream.rect.height() + GAP) {
+                if let Some((lib, copy)) = rows(ui, libraries, upstream.rect.height() + GAP) {
                     let Library { name, version, .. } = lib;
-                    // Registry links are outside the desktop host's URL allowlist.
-                    ui.ctx()
-                        .copy_text(format!("https://crates.io/crates/{name}/{version}"));
-                    message = Some(format!("Copied link to {name} {version}"));
+                    let url = format!("{REGISTRY}{name}/{version}");
+                    if copy {
+                        ui.ctx().copy_text(url);
+                        message = Some(format!("Copied link to {name} {version}"));
+                    } else {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
                 }
             }
             message
@@ -100,39 +121,158 @@ fn card(ui: &mut Ui, name: &str, summary: &str) -> Response {
     response
 }
 
-fn rows<'a>(ui: &mut Ui, libraries: &'a [Library], step: f32) -> Option<&'a Library> {
-    // The settings shell owns the scroll area. Measure its uniform two-line
-    // cards once, leaving two extra rows on either side for keyboard focus.
-    let top = ui.cursor().top();
+// The NOTICE row is only an estimate. A crate's name and its Cargo license
+// expression can each wrap. Retain those extra lines after the row leaves
+// the viewport so the subsequent cards don't jump under the pointer.
+#[derive(Clone, Default)]
+struct RowOffsets {
+    layout: Option<(f32, f32, bool, TextStyles, f32)>,
+    tops: Vec<f32>,
+}
+
+// The user can release Shift after a click but before the next redraw.
+// Read the activation event first so that a copy never launches the browser.
+fn copy_requested(response: &Response) -> bool {
+    use egui::{Event, PointerButton};
+    let pointer = response.clicked_by(PointerButton::Primary);
+    let max_dist = response.ctx.options(|o| o.input_options.max_click_dist);
+    response.ctx.input(|input| {
+        // egui keeps the last click in a batch. A later drag release is
+        // still in events, but it did not activate the row. Likewise a
+        // repeated key must not override a fresh press in the same batch.
+        let mut origin = None;
+        let mut dragged = false;
+        let mut copy = input.modifiers.shift;
+        for event in &input.events {
+            match event {
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed,
+                    pos,
+                    modifiers,
+                } if pointer => {
+                    if *pressed {
+                        origin = Some(*pos);
+                        dragged = false;
+                    } else if !dragged {
+                        copy = modifiers.shift;
+                    }
+                }
+                Event::PointerMoved(pos) if pointer => {
+                    dragged |= origin.is_some_and(|start| start.distance(*pos) > max_dist);
+                }
+                Event::Key {
+                    key: Key::Enter | Key::Space,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if !pointer => copy = modifiers.shift,
+                _ => {}
+            }
+        }
+        copy
+    })
+}
+
+fn rows<'a>(ui: &mut Ui, libraries: &'a [Library], step: f32) -> Option<(&'a Library, bool)> {
+    let count = libraries.len();
+    let step = step.round_ui();
+    let layout = (
+        ui.available_width(),
+        ui.pixels_per_point(),
+        uses_platform_metrics(ui),
+        TextStyles::of(ui),
+        step,
+    );
+    let id = ui.next_auto_id();
+    let mut cache = ui
+        .data_mut(|d| d.remove_temp::<RowOffsets>(id))
+        .unwrap_or_default();
+    if cache.layout != Some(layout) || cache.tops.len() != count + 1 {
+        cache.layout = Some(layout);
+        cache.tops.clear();
+        cache.tops.extend((0..=count).map(|i| i as f32 * step));
+    }
+    let tops = &mut cache.tops;
+    let origin = ui.cursor().top();
     let clip = ui.clip_rect().expand(2. * step);
-    let start = (((clip.top() - top) / step).floor() as usize).min(libraries.len());
-    let end = (((clip.bottom() - top) / step).ceil() as usize).clamp(start, libraries.len());
-    ui.add_space(step * start as f32);
+    let start = tops
+        .partition_point(|&y| y <= clip.top() - origin)
+        .saturating_sub(1);
+    ui.add_space(tops[start]);
+    // Keep one push_id per row, including the clipped groups before this one.
     ui.skip_ahead_auto_ids(start);
     let mut clicked = None;
-    for lib in &libraries[start..end] {
+    let mut end = start;
+    let mut delta = 0.;
+    while end < count && ui.cursor().top() < clip.bottom() {
+        let top = ui.cursor().top();
+        let lib = &libraries[end];
         let response = ui
             .push_id((lib.name, lib.version), |ui| {
                 card(ui, lib.name, &format!("{}, {}", lib.version, lib.license))
             })
             .inner;
         if response.clicked() {
-            clicked = Some(lib);
+            clicked = Some((lib, copy_requested(&response)));
         }
         ui.add_space(GAP);
+        let bottom = tops[end] + (ui.cursor().top() - top).round_ui();
+        end += 1;
+        delta = bottom - tops[end];
+        tops[end] = bottom;
     }
-    ui.add_space(step * (libraries.len() - end) as f32);
-    ui.skip_ahead_auto_ids(libraries.len() - end);
+    if delta != 0. {
+        for y in &mut tops[end + 1..] {
+            *y += delta;
+        }
+    }
+    ui.add_space(tops[count] - tops[end]);
+    ui.skip_ahead_auto_ids(count - end);
+    ui.data_mut(|d| d.insert_temp(id, cache));
     clicked
 }
 
 fn scroll_keys(ui: &Ui, rect: Rect) {
+    if !ui.is_enabled() {
+        return;
+    }
     let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
     let page = ui.clip_rect().height() * 0.8;
+    // End can cross previously unseen multiline cards. Follow changes to
+    // the estimated extent only during that jump, never after new input.
+    let id = ui.id().with("license-end");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let pending = ui
+        .data_mut(|d| d.remove_temp::<(u64, f32)>(id))
+        .filter(|&(next, _)| next == pass)
+        .filter(|_| {
+            ui.input(|i| {
+                !i.pointer.any_down()
+                    && i.raw_scroll_delta.y == 0.
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            })
+        });
     if pressed(Key::Home) {
-        ui.scroll_to_rect(rect, Some(Align::Min));
-    } else if pressed(Key::End) {
-        ui.scroll_to_rect(rect, Some(Align::Max));
+        // PrimaryHeader puts the expanded app bar's padding inside the
+        // scroll area, before the license list. Keep that padding on Home.
+        let content = ui
+            .stack()
+            .iter()
+            .find(|node| node.kind() == Some(egui::UiKind::ScrollArea))
+            .map_or(rect, |node| node.max_rect);
+        ui.scroll_to_rect(content, Some(Align::Min));
+    } else if pressed(Key::End) || pending.is_some() {
+        if pending.is_none_or(|(_, h)| h != rect.height()) {
+            ui.scroll_to_rect(rect, Some(Align::Max));
+        }
+        if rect.bottom() > ui.clip_rect().bottom() {
+            ui.data_mut(|d| d.insert_temp(id, (pass + 1, rect.height())));
+        }
     } else if pressed(Key::PageUp) {
         ui.scroll_with_delta(vec2(0., page));
     } else if pressed(Key::PageDown) {
@@ -141,9 +281,6 @@ fn scroll_keys(ui: &Ui, rect: Rect) {
 }
 
 fn notice(ui: &Ui, id: Id, mut open: bool, reset_scroll: bool) {
-    if open && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
-        open = false;
-    }
     Dialog::new("Miuix · Apache-2.0")
         .id(id)
         .scrollable(false)

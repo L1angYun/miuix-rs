@@ -421,7 +421,7 @@ fn icon_only_rows_keep_the_native_half_dp_divider_between_sections() {
                                     GlassNavigationRail::new(
                                         &mut selected,
                                         &["", "", ""],
-                                        &[Symbol::HomeScreen, Symbol::Book, Symbol::Settings],
+                                        &[Symbol::HomeFill, Symbol::Book, Symbol::Settings],
                                     )
                                     .secondary_start(2)
                                     .show_toggle(false)

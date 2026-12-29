@@ -161,7 +161,7 @@ impl GlassNavigationLayout {
         let layout = self.measure(
             rect,
             ui.pixels_per_point(),
-            ui.layout().prefer_right_to_left(),
+            crate::controls::reading_rtl(ui),
             motion.opacity,
         );
         let mut bar = ui.new_child(
@@ -223,6 +223,70 @@ mod tests {
 
     fn group() -> GlassNavigationLayout {
         GlassNavigationLayout::new("test", Vec2::splat(54.)).capsule_max_width(344.)
+    }
+
+    #[test]
+    fn retained_action_keeps_its_ink_and_backdrop_until_the_layer_fades() {
+        use egui::{Color32, epaint::Primitive};
+        let ctx = Context::default();
+        crate::Palette::LIGHT.apply(&ctx);
+        let texture = TextureId::User(91);
+        let draw = |time, visible: bool, disabled: bool| {
+            let mut ink = None;
+            let output = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        if disabled {
+                            ui.disable();
+                        }
+                        let (_, result) = group()
+                            .backdrop_texture(texture)
+                            .foreground_filter(|_, _, _, _| {})
+                            .show_retained_at(
+                                ui,
+                                Rect::from_min_size(Pos2::ZERO, vec2(300., 54.)),
+                                visible.then_some(1u8),
+                                |_| {},
+                                |ui, _| {
+                                    let response = ui.add(
+                                        crate::GlassIconButton::custom("Search", |ui| {
+                                            ink = ui.visuals().override_text_color;
+                                        })
+                                        .size(54.)
+                                        .content_color(Color32::GREEN)
+                                        .backdrop_texture(texture),
+                                    );
+                                    assert_eq!(response.enabled(), visible && !disabled);
+                                },
+                            );
+                        assert_eq!(result.is_some(), visible && !disabled);
+                    });
+                },
+            );
+            let alpha = ctx
+                .tessellate(output.shapes, output.pixels_per_point)
+                .into_iter()
+                .filter_map(|job| match job.primitive {
+                    Primitive::Mesh(mesh) if mesh.texture_id == texture => {
+                        mesh.vertices.iter().map(|v| v.color.a()).max()
+                    }
+                    _ => None,
+                })
+                .max();
+            (ink, alpha)
+        };
+        let regular = (Some(Color32::GREEN), Some(255));
+        assert_eq!(draw(0., true, false), regular);
+        assert_eq!(draw(0.01, false, false), regular);
+        assert_eq!(draw(0.05, false, false), regular);
+        let (ink, alpha) = draw(0.06, false, true);
+        assert_eq!(ink, Some(crate::Palette::LIGHT.disabled_text));
+        assert!(alpha.is_some_and(|a| a < 255));
+        assert_eq!(draw(1., false, false), (None, None));
     }
 
     #[test]
@@ -301,6 +365,58 @@ mod tests {
             },
         );
         frame
+    }
+
+    #[test]
+    fn the_trailing_slot_follows_the_same_reading_direction_as_the_capsule() {
+        use egui::{Align, Layout};
+        for rtl in [false, true] {
+            // A row can pack its children against the ambient direction.
+            let horizontal = if rtl {
+                Layout::left_to_right(Align::Min)
+            } else {
+                Layout::right_to_left(Align::Min)
+            };
+            let vertical = Layout::top_down(if rtl { Align::Min } else { Align::Max });
+            for packing in [horizontal, vertical] {
+                let ctx = Context::default();
+                let panel = Rect::from_min_size(Pos2::ZERO, vec2(300., 54.));
+                for (time, visible) in [(0., true), (0.01, false), (0.05, false), (0.05, true)] {
+                    let _ = ctx.run(
+                        RawInput {
+                            time: Some(time),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                                let mut parent = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(panel)
+                                        .layout(packing)
+                                        .ui_stack_info(crate::menus::direction_info(rtl)),
+                                );
+                                let mut action = None;
+                                let (bar, result) = group().show_at(
+                                    &mut parent,
+                                    panel,
+                                    visible,
+                                    |bar| bar.max_rect(),
+                                    |button| action = Some(button.max_rect()),
+                                );
+                                assert_eq!(result.is_some(), visible);
+                                let button = action.unwrap();
+                                assert_eq!(button.center().x, if rtl { 27. } else { 273. });
+                                assert_eq!(
+                                    if rtl { bar.right() } else { bar.left() },
+                                    if rtl { 300. } else { 0. }
+                                );
+                                assert_eq!(button.center().y, bar.center().y);
+                            });
+                        },
+                    );
+                }
+            }
+        }
     }
 
     #[test]

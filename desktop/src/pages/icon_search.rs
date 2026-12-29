@@ -20,6 +20,7 @@ pub(super) struct ResultRows {
     has_keyword: bool,
     scroll: Option<Id>,
     block_press: bool,
+    block_wheel_tail: bool,
     metrics: Option<(f32, f32, bool, miuix::typography::TextStyle)>,
     offsets: Vec<f32>,
 }
@@ -354,6 +355,7 @@ impl Pages {
             // list. Forget a previous fling, pending scroll and drag target.
             egui::scroll_area::State::default().store(ui.ctx(), id);
             self.search_rows.scroll = Some(id);
+            self.search_rows.block_wheel_tail = true;
         }
         // Don't transfer an in-progress press or drag to the new list.
         // Include the release frame, even after several query changes.
@@ -368,7 +370,19 @@ impl Pages {
         let source = if !active || blocked {
             egui::scroll_area::ScrollSource::NONE
         } else {
-            egui::scroll_area::ScrollSource::ALL
+            // Resetting ScrollArea doesn't clear the previous query's wheel
+            // decay in egui's viewport. Ignore only its remaining samples,
+            // leaving other controls, the thumb and new drags untouched.
+            if self.search_rows.block_wheel_tail {
+                self.search_rows.block_wheel_tail = ui.input(|input| {
+                    input.raw_scroll_delta.y == 0.
+                        && (input.smooth_scroll_delta.y != 0. || input.stable_dt == 0.)
+                });
+            }
+            egui::scroll_area::ScrollSource {
+                mouse_wheel: !self.search_rows.block_wheel_tail,
+                ..egui::scroll_area::ScrollSource::ALL
+            }
         };
         let scroll = ScrollArea::vertical()
             .id_salt(RESULTS_ID)
@@ -560,6 +574,53 @@ mod tests {
             assert!(first > 0.);
             assert_eq!(draw(112.) - first, 32.);
             assert_eq!(draw(0.), 0.);
+        }
+    }
+
+    #[test]
+    fn editing_during_wheel_decay_keeps_the_replacement_at_the_top() {
+        use egui::{Event, Modifiers, MouseWheelUnit, pos2};
+
+        for glass in [false, true] {
+            let ctx = Context::default();
+            let mut pages = Pages::default();
+            pages.icon_options(glass, false);
+            pages.toggle_search();
+            let mut frame = 0;
+            let mut draw = |query: &str, delta: f32| {
+                frame += 1;
+                let mut events = vec![Event::PointerMoved(pos2(120., 100.))];
+                if delta != 0. {
+                    events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., delta),
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 240.))),
+                    time: Some(f64::from(frame) / 60.),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        pages.search_results(ui, query, 0.);
+                    });
+                });
+                pages.search_offset
+            };
+            draw("S", 0.);
+            assert!(draw("S", -200.) > 0.);
+            // A case-only edit keeps the same long result set, so short
+            // content cannot hide a second scroll after scrollToItem(0).
+            assert_eq!(draw("s", 0.), 0.);
+            for _ in 0..20 {
+                assert_eq!(draw("s", 0.), 0.);
+            }
+            let fresh = draw("s", -80.);
+            assert!(fresh > 0.);
+            assert!(draw("s", 0.) > fresh);
         }
     }
 

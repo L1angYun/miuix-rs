@@ -403,6 +403,202 @@ fn drawn_thumbs(output: FullOutput) -> Vec<(Pos2, f32)> {
 }
 
 #[test]
+fn themed_sliders_sample_before_applying_each_new_target() {
+    let response = |ms: f32, damping: f32, stiffness: f32| {
+        let t = ms * 0.001;
+        let decay = damping * stiffness.sqrt();
+        let w = (stiffness - decay * decay).sqrt();
+        1. - (-decay * t).exp() * ((w * t).cos() + decay * (w * t).sin() / w)
+    };
+    for range in [false, true] {
+        let ctx = Context::default();
+        Colors::fixed(false).apply(&ctx);
+        let mut values = [0.25, 0.875];
+        let mut draw = |events| {
+            let out = frame(&ctx, events, |ui| {
+                if range {
+                    ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+                } else {
+                    ui.add(Slider::new(&mut values[0], 0.0..=1.).width(228.));
+                }
+            });
+            let (center, radius) = drawn_thumbs(out)
+                .into_iter()
+                .min_by(|a, b| a.0.x.total_cmp(&b.0.x))
+                .unwrap();
+            (center.x, radius, values[0])
+        };
+        let start = pos2(64., 14.);
+        let target = pos2(139., 14.);
+        let initial = draw(vec![]);
+        assert_eq!(draw(vec![Event::PointerMoved(start)]), initial);
+        assert_eq!(draw(press(start)), initial);
+        let (_, radius, _) = draw(vec![]);
+        assert!((radius / initial.1 - 1. - 0.127 * response(16., 0.6, 987.)).abs() < 1e-5);
+
+        // The edit is immediate. The first clock tick has play time zero.
+        let (origin, _, value) = draw(vec![Event::PointerMoved(target)]);
+        assert_eq!((origin, value), (start.x, 0.625));
+        assert_eq!(draw(vec![button(target, false)]).0, origin);
+        draw(vec![]);
+        draw(vec![]);
+        let x = draw(vec![]).0;
+        // Release at the same position retains the dragging spring.
+        let progress = (x - origin) / (target.x - origin);
+        assert!((progress - response(50., 0.9, 1755.)).abs() < 1e-5);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        assert_eq!(draw(vec![]).0, target.x);
+    }
+}
+
+#[test]
+fn settling_knob_reenters_the_mouse_after_release_but_not_a_touch() {
+    for range in [false, true] {
+        for touch in [false, true] {
+            let ctx = Context::default();
+            Colors::fixed(false).apply(&ctx);
+            let mut values = [0.25, 0.875];
+            let mut draw = |events| {
+                let output = frame(&ctx, events, |ui| {
+                    if range {
+                        ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+                    } else {
+                        ui.add(Slider::new(&mut values[0], 0.0..=1.).width(228.));
+                    }
+                });
+                drawn_thumbs(output)
+                    .into_iter()
+                    .min_by(|a, b| a.0.x.total_cmp(&b.0.x))
+                    .unwrap()
+            };
+            let (start, rest) = draw(vec![]);
+            let end = pos2(139., start.y);
+            let with_touch = |mut events: Vec<Event>, pos, phase| {
+                if touch {
+                    events.push(Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(1),
+                        pos,
+                        phase,
+                        force: None,
+                    });
+                }
+                events
+            };
+            draw(with_touch(press(start), start, egui::TouchPhase::Start));
+            draw(with_touch(
+                vec![Event::PointerMoved(end)],
+                end,
+                egui::TouchPhase::Move,
+            ));
+            let (released, _) = draw(with_touch(
+                vec![button(end, false)],
+                end,
+                egui::TouchPhase::End,
+            ));
+            assert!(end.x - released.x > 14. * 1.22);
+            for _ in 0..45 {
+                draw(vec![]);
+            }
+            let (center, radius) = draw(vec![]);
+            assert_eq!(center, end);
+            assert!((radius / rest - if touch { 1. } else { 1.127 }).abs() < 1e-4);
+            // Releasing on an already stationary knob must still clear hover.
+            draw(press(end));
+            draw(vec![button(end, false)]);
+            for _ in 0..45 {
+                draw(vec![]);
+            }
+            assert_eq!(draw(vec![]).1, rest);
+        }
+    }
+}
+
+#[test]
+fn track_tween_reverses_from_its_current_alpha() {
+    let ctx = Context::default();
+    let sample = |dragging| {
+        let mut alpha = 0;
+        frame(&ctx, vec![], |ui| {
+            alpha = slider_overlay(ui, Id::new("alpha"), dragging);
+        });
+        alpha
+    };
+    assert_eq!(sample(false), 0);
+    for _ in 0..3 {
+        assert_eq!(sample(true), 0);
+    }
+    assert_eq!(sample(false), 2);
+    for _ in 0..3 {
+        assert_eq!(sample(false), 2);
+    }
+    for _ in 0..10 {
+        sample(false);
+    }
+    assert_eq!(sample(false), 0);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(sample(true), 11);
+}
+
+#[test]
+fn themed_sliders_restart_on_each_new_target_from_the_last_sample() {
+    // Replay an uninterrupted sweep, a pause, then a reversal. Input values
+    // update on every move even when the display clock has not advanced.
+    for range in [false, true] {
+        let ctx = Context::default();
+        Colors::fixed(false).apply(&ctx);
+        let mut values = [0.25, 0.875];
+        let at = |t: f32| pos2(14. + 200. * t, 14.);
+        let mut draw = |events| {
+            let output = frame(&ctx, events, |ui| {
+                if range {
+                    ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+                } else {
+                    ui.add(Slider::new(&mut values[0], 0.0..=1.).width(228.));
+                }
+            });
+            let (center, _) = drawn_thumbs(output)
+                .into_iter()
+                .min_by(|a, b| a.0.x.total_cmp(&b.0.x))
+                .unwrap();
+            (values[0], center.x)
+        };
+        let start = at(0.25);
+        let end = at(0.75);
+        assert_eq!(draw(vec![]), (0.25, start.x));
+        draw(press(start));
+        for target in [0.375, 0.5, 0.625, 0.75] {
+            assert_eq!(
+                draw(vec![Event::PointerMoved(at(target))]),
+                (target, start.x)
+            );
+        }
+        // An unchanged target gets its first frame-clock sample at t = 0.
+        assert_eq!(draw(vec![]), (0.75, start.x));
+        let (_, forward) = draw(vec![]);
+        assert!(forward > start.x && forward < end.x);
+        // Finish the previous interval before interrupting the spring.
+        let (value, turn) = draw(vec![Event::PointerMoved(at(0.625))]);
+        assert_eq!(value, 0.625);
+        assert!(turn > forward && turn < end.x);
+        for target in [0.5, 0.375, 0.25] {
+            assert_eq!(draw(vec![Event::PointerMoved(at(target))]), (target, turn));
+        }
+        assert_eq!(draw(vec![button(start, false)]), (0.25, turn));
+        let (_, back) = draw(vec![]);
+        // The new spring starts at rest: its normalized first step in
+        // reverse matches that of the original forward spring.
+        let advance = (forward - start.x) / (end.x - start.x);
+        let retreat = (back - turn) / (start.x - turn);
+        assert!((advance - retreat).abs() < 1e-5);
+        for _ in 0..60 {
+            draw(vec![]);
+        }
+        assert_eq!(draw(vec![]), (0.25, start.x));
+    }
+}
+
+#[test]
 fn a_held_thumb_stays_pressed_across_external_updates_until_cancellation() {
     for kind in 0..3 {
         let ctx = Context::default();
@@ -621,6 +817,61 @@ fn collapsed_range_keeps_the_pressed_thumb_until_the_next_delta() {
     let end = pos2(174., 14.);
     assert_eq!(draw(vec![Event::PointerMoved(end)]), ([0.5, 0.8], false));
     assert_eq!(draw(vec![button(end, false)]), ([0.5, 0.8], true));
+}
+
+#[test]
+fn overlapping_thumbs_remember_who_received_the_last_delta_before_release() {
+    for rtl in [false, true] {
+        for upper in [false, true] {
+            for continued in [false, true] {
+                let ctx = Context::default();
+                let mut values = if upper { [0.5, 0.75] } else { [0.25, 0.5] };
+                let at = |t: f32| pos2(14. + 200. * if upper != rtl { 1. - t } else { t }, 14.);
+                let mut draw = |events| {
+                    let mut finished = false;
+                    frame(&ctx, events, |ui| {
+                        let row =
+                            egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                        ui.scope_builder(row, |ui| {
+                            finished |= RangeSlider::new(&mut values, 0.0..=1.)
+                                .width(228.)
+                                .steps(3)
+                                .show(ui)
+                                .finished;
+                        });
+                    });
+                    (values, finished)
+                };
+                draw(vec![]);
+                draw(press(at(0.25)));
+                assert_eq!(draw(vec![Event::PointerMoved(at(0.4))]), ([0.5; 2], false));
+
+                // Both moves resolve to the same stop. The first hands off
+                // the drag. Only a further delta belongs to the other thumb.
+                let mut packet = vec![Event::PointerMoved(at(0.42))];
+                if continued {
+                    packet.push(Event::PointerMoved(at(0.44)));
+                }
+                packet.push(button(at(if continued { 0.44 } else { 0.42 }), false));
+                assert_eq!(draw(packet), ([0.5; 2], true));
+
+                // Reopen with just one move, before a second handoff can
+                // hide a wrong choice at the overlapping centers.
+                draw(press(at(0.5)));
+                let end = at(if continued { 0.75 } else { 0.25 });
+                let expected = if upper != continued {
+                    [0.5, 0.75]
+                } else {
+                    [0.25, 0.5]
+                };
+                assert_eq!(
+                    draw(vec![Event::PointerMoved(end), button(end, false)]),
+                    (expected, true),
+                    "rtl={rtl}, upper={upper}, continued={continued}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -914,6 +1165,51 @@ fn accepted_drag_finishes_once_on_interrupt_without_applying_a_stale_release() {
 }
 
 #[test]
+fn range_fill_spans_both_animated_thumbs_during_a_crossing() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut values = [0.125, 0.25];
+        let mut draw = |events| {
+            let output = frame(&ctx, events, |ui| {
+                let row = egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                ui.scope_builder(row, |ui| {
+                    let colors = SliderColors {
+                        foreground: Color32::RED,
+                        ..SliderColors::of(ui)
+                    };
+                    ui.add(
+                        RangeSlider::new(&mut values, 0.0..=1.)
+                            .width(228.)
+                            .colors(colors),
+                    );
+                });
+            });
+            let fill = output.shapes.iter().find_map(|entry| match &entry.shape {
+                Shape::Path(p) if p.fill == Color32::RED => Some(Rect::from_points(&p.points)),
+                _ => None,
+            });
+            let thumbs = drawn_thumbs(output);
+            assert_eq!(thumbs.len(), 2);
+            let span = Rect::from_two_pos(thumbs[0].0, thumbs[1].0).expand(14.);
+            assert_eq!(fill, Some(span));
+            values
+        };
+        // Tap to move the upper bound, then catch it with a faster drag
+        // of the lower bound while the upper spring is still settling.
+        let at = |t: f32| pos2(14. + 200. * if rtl { 1. - t } else { t }, 14.);
+        draw(vec![]);
+        let end = at(0.875);
+        assert_eq!(draw(tap(end)), [0.125, 0.875]);
+        draw(press(at(0.125)));
+        assert_eq!(draw(vec![Event::PointerMoved(end)]), [0.875; 2]);
+        for _ in 0..10 {
+            assert_eq!(draw(vec![]), [0.875; 2]);
+        }
+        assert_eq!(draw(vec![button(end, false)]), [0.875; 2]);
+    }
+}
+
+#[test]
 fn range_animates_external_values_and_never_repairs_the_input_on_its_own() {
     for rtl in [false, true] {
         let ctx = Context::default();
@@ -1082,6 +1378,30 @@ fn range_hands_a_drag_to_the_other_thumb_without_losing_grab_offset() {
 }
 
 #[test]
+fn releasing_an_unchanged_drag_target_preserves_the_active_spring() {
+    let ctx = Context::default();
+    let sample = |target, dragging| {
+        let mut pair = [0.; 2];
+        frame(&ctx, vec![], |ui| {
+            pair[0] = slider_fraction(ui, Id::new("released"), target, dragging);
+            pair[1] = slider_fraction(ui, Id::new("held"), target, true);
+        });
+        pair
+    };
+    assert_eq!(sample(0.125, false), [0.125; 2]);
+    for _ in 0..3 {
+        sample(0.75, true);
+    }
+    for _ in 0..8 {
+        let [released, held] = sample(0.75, false);
+        assert_eq!(released, held);
+    }
+    // Only the next edit outside a drag should take the softer spring.
+    let [released, held] = sample(0.125, false);
+    assert!(released > held);
+}
+
+#[test]
 fn accepted_drag_uses_the_faster_spring_and_retargets_after_release() {
     let draw = |range: bool, drag: bool| {
         let ctx = Context::default();
@@ -1163,6 +1483,52 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
+fn pointer_focus_keeps_keyboard_control_without_painting_a_focus_ring() {
+    for kind in 0..3 {
+        let ctx = Context::default();
+        let mut values = [0.25, 0.875];
+        let mut draw = |events| {
+            let mut focused = false;
+            let output = frame(&ctx, events, |ui| {
+                let response = if kind == 2 {
+                    ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.))
+                } else {
+                    let slider = Slider::new(&mut values[0], 0.0..=1.).width(228.);
+                    ui.add(if kind == 1 { slider.vertical() } else { slider })
+                };
+                focused = response.has_focus();
+            });
+            let rings = output
+                .shapes
+                .iter()
+                .filter(|entry| match &entry.shape {
+                    Shape::Rect(r) => r.stroke.width > 0.,
+                    Shape::Circle(c) => c.stroke.width > 0.,
+                    _ => false,
+                })
+                .count();
+            (values[0], focused, rings)
+        };
+        let at = |v: f32| {
+            if kind == 1 {
+                pos2(14., 214. - v * 200.)
+            } else {
+                pos2(14. + v * 200., 14.)
+            }
+        };
+        draw(vec![]);
+        draw(press(at(0.25)));
+        assert_eq!(draw(vec![Event::PointerMoved(at(0.5))]), (0.5, true, 0));
+        assert_eq!(draw(vec![button(at(0.5), false)]), (0.5, true, 0));
+        assert_eq!(draw(vec![Event::PointerGone]), (0.5, true, 0));
+        assert_eq!(draw(key(Key::Home)), (0., true, 1));
+        assert_eq!(draw(vec![]), (0., true, 1));
+        assert_eq!(draw(tap(at(0.25))), (0.25, true, 0));
+        assert_eq!(draw(vec![]), (0.25, true, 0));
+    }
+}
+
+#[test]
 fn keyboard_moves_to_the_adjacent_tick_and_leaves_command_shortcuts_alone() {
     for vertical in [false, true] {
         for reverse in [false, true] {
@@ -1210,6 +1576,48 @@ fn keyboard_moves_to_the_adjacent_tick_and_leaves_command_shortcuts_alone() {
                 }
             }
             assert_eq!(draw(shortcut, 3.5), (3.5, false, true));
+        }
+    }
+}
+
+#[test]
+fn arrows_immediately_after_drag_handoff_stay_with_the_final_thumb() {
+    for rtl in [false, true] {
+        for from_upper in [false, true] {
+            let ctx = Context::default();
+            let mut values = if from_upper { [0.5, 0.75] } else { [0.25, 0.5] };
+            let mut draw = |events| {
+                frame(&ctx, events, |ui| {
+                    let row =
+                        egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                    ui.scope_builder(row, |ui| {
+                        ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.).steps(7));
+                    });
+                });
+                values
+            };
+            let mirrored = from_upper != rtl;
+            let at = |t: f32| pos2(14. + 200. * if mirrored { 1. - t } else { t }, 14.);
+            let inward = if mirrored {
+                Key::ArrowRight
+            } else {
+                Key::ArrowLeft
+            };
+            draw(vec![]);
+            draw(press(at(0.25)));
+            assert_eq!(draw(vec![Event::PointerMoved(at(0.5))]), [0.5; 2]);
+            let end = at(0.625);
+            let expected = if from_upper {
+                [0.375, 0.5]
+            } else {
+                [0.5, 0.625]
+            };
+            assert_eq!(draw(vec![Event::PointerMoved(end)]), expected);
+            draw(vec![button(end, false)]);
+            // No intervening idle frame. The second key must hit the same
+            // bound even though its neighbor is in the arrow's direction.
+            assert_eq!(draw(key(inward)), [0.5; 2]);
+            assert_eq!(draw(key(inward)), [0.5; 2]);
         }
     }
 }
@@ -1381,6 +1789,59 @@ fn disabled_magnets_and_discrete_steps_keep_independent_visible_marks() {
         run(tap(pos2(96., 14.)));
         assert_eq!(value, expected);
     }
+}
+
+#[test]
+fn range_rtl_steps_mirror_the_visual_fraction_before_rounding() {
+    let ctx = Context::default();
+    let draw = |range: &mut [f32; 2], events| {
+        frame(&ctx, events, |ui| {
+            let row = egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(true));
+            ui.scope_builder(row, |ui| {
+                ui.add(RangeSlider::new(range, 0.0..=10.).width(228.).steps(9));
+            });
+        });
+    };
+    // Track centers span x=14..214. Kotlin evaluates 1f - 170f / 200f
+    // before multiplying by ten; that product is just below 1.5.
+    for (mut range, expected) in [
+        ([0., 10.], [1., 10.]),  // nearest lower bound
+        ([0., 3.], [0., 1.]),    // equidistant, upper bound
+        ([1.5, 10.], [1., 10.]), // on an externally supplied off-grid thumb
+    ] {
+        draw(&mut range, vec![]);
+        draw(&mut range, tap(pos2(184., 14.)));
+        assert_eq!(range, expected);
+    }
+
+    // A touch 17 points from the lower center is also within range of
+    // the upper knob. The grab offset must survive a handoff at the midpoint.
+    let mut range = [0., 1.];
+    draw(&mut range, vec![]);
+    let touch = |x, phase, button_state: Option<bool>| {
+        let pos = pos2(x, 14.);
+        let mut events = vec![Event::PointerMoved(pos)];
+        if let Some(pressed) = button_state {
+            events.push(button(pos, pressed));
+        }
+        events.push(Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            pos,
+            phase,
+            force: None,
+        });
+        events
+    };
+    draw(&mut range, touch(197., egui::TouchPhase::Start, Some(true)));
+    draw(&mut range, touch(177., egui::TouchPhase::Move, None));
+    assert_eq!(range, [1., 1.]);
+    draw(&mut range, touch(167., egui::TouchPhase::Move, None));
+    assert_eq!(range, [1., 1.]);
+    draw(&mut range, touch(166.5, egui::TouchPhase::Move, None));
+    assert_eq!(range, [1., 2.]);
+    draw(&mut range, touch(166.5, egui::TouchPhase::End, Some(false)));
+    assert_eq!(range, [1., 2.]);
 }
 
 #[test]

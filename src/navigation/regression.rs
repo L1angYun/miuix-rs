@@ -140,6 +140,92 @@ fn check_badges<const FLOAT: bool>(rtl: bool, scale: f32) {
 }
 
 #[test]
+fn docked_badges_inherit_corner_style_unless_overridden() {
+    use crate::geometry::{DEFAULT_EXTENSION, squircle_points_with_extension};
+
+    let ctx = Context::default();
+    for mode in [
+        NavigationBarDisplayMode::IconOnly,
+        NavigationBarDisplayMode::IconAndText,
+        NavigationBarDisplayMode::IconWithSelectedLabel,
+    ] {
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                    let mut selected = 0;
+                    ui.add(
+                        NavigationBar::new(
+                            &mut selected,
+                            &["Home", "Notifications and privacy settings"],
+                        )
+                        .width(200.)
+                        .mode(mode)
+                        .icons(&["H", "S"])
+                        .squircle_enabled(false)
+                        .badge(0, Badge::new("99+").container_color(Color32::BLUE))
+                        .badge(
+                            1,
+                            Badge::new("99+")
+                                .container_color(Color32::GREEN)
+                                .squircle_enabled(true),
+                        ),
+                    );
+                });
+            });
+        });
+        for (color, extension) in [(Color32::BLUE, 1.), (Color32::GREEN, DEFAULT_EXTENSION)] {
+            let path = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Path(p) if p.fill == color => Some(&p.points),
+                    _ => None,
+                })
+                .expect("badge");
+            let bounds = Rect::from_points(path);
+            assert!(bounds.width() > bounds.height());
+            let expected = squircle_points_with_extension(bounds, bounds.height() * 0.5, extension);
+            assert_eq!(path, &expected);
+        }
+    }
+}
+
+#[test]
+fn a_trailing_space_does_not_force_a_third_caption_line_after_resize() {
+    for platform in [false, true] {
+        let ctx = crate::typography::test_metrics_context(platform);
+        frame(&ctx, vec![], |ui| {
+            let label = "MM MM MMM";
+            let probe = Caption::layout(ui, label, TextStyle::new(24.), 420., false, false);
+            let glyphs = &probe.galley.rows[0].glyphs;
+            // The first two words fit, but their trailing blank does not.
+            let slot = ((glyphs[4].max_x() + glyphs[5].max_x()) * 0.5).round();
+            assert!(glyphs[4].max_x() <= slot && slot < glyphs[5].max_x());
+
+            for align in [Align::Min, Align::Max] {
+                let mut row = ui.new_child(UiBuilder::new().layout(egui::Layout::top_down(align)));
+                let mut show = |text: &str, width| {
+                    let mut page = 0;
+                    let labels = ["A", text];
+                    let bar = NavigationBar::new(&mut page, &labels)
+                        .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                        .icons(&["X", "Y"])
+                        .font_scale(2.)
+                        .width(2. * width);
+                    let height = bar.height(&row);
+                    assert_eq!(height, row.add(bar).rect.height());
+                    height
+                };
+                let two = show("MM MM\nMMM", slot);
+                assert_eq!(show(label, slot), two);
+                assert!(show(label, 2. * slot) < two);
+                assert_eq!(show(label, slot), two);
+            }
+        });
+    }
+}
+
+#[test]
 fn hidden_wrapped_label_still_reserves_height() {
     frame(&Context::default(), vec![], |ui| {
         let mut selected = 0;
@@ -328,6 +414,47 @@ fn pressed_tints_and_selection_update_together() {
 }
 
 #[test]
+fn controlled_bottom_bars_report_taps_without_selecting_a_missing_route() {
+    fn check<const FLOAT: bool>() {
+        let ctx = Context::default();
+        let mut selected = usize::MAX;
+        for (controlled, tap) in [(true, false), (true, true), (false, false)] {
+            let mut reports = Vec::new();
+            let events = if tap {
+                vec![button(240., 25., true), button(240., 25., false)]
+            } else {
+                vec![]
+            };
+            frame(&ctx, events, |ui| {
+                let painted = Cell::new([None; 2]);
+                let response = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                        .controlled(controlled)
+                        .on_select(|i| reports.push(i))
+                        .icon_painter(|_, i, _, _, active| {
+                            let mut items = painted.get();
+                            items[i] = Some(active);
+                            painted.set(items);
+                        }),
+                );
+                assert_eq!(painted.get(), [Some(false), Some(!controlled)]);
+                assert_eq!((response.clicked(), response.changed()), (tap, !controlled));
+                if tap {
+                    assert!(ui.output(|o| o.events.iter().any(|event| {
+                        matches!(event, egui::output::OutputEvent::Clicked(info)
+                            if info.label.as_deref() == Some("More") && info.selected == Some(false))
+                    })));
+                }
+            });
+            assert_eq!(selected, if controlled { usize::MAX } else { 1 });
+            assert_eq!(reports, if tap { vec![1] } else { vec![] });
+        }
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
 fn host_controlled_bars_notify_on_taps_and_reselections_without_moving_selection() {
     fn run<const FLOAT: bool>() {
         let ctx = Context::default();
@@ -367,6 +494,116 @@ fn host_controlled_bars_notify_on_taps_and_reselections_without_moving_selection
     }
     run::<false>();
     run::<true>();
+}
+
+#[test]
+fn a_final_disabled_tap_preserves_earlier_activations_in_the_batch() {
+    fn check<const FLOAT: bool>() {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |taps: &[f32]| {
+            let mut reports = Vec::new();
+            let mut flags = (false, false);
+            let events = taps
+                .iter()
+                .flat_map(|&x| [button(x, 25., true), button(x, 25., false)])
+                .collect();
+            frame(&ctx, events, |ui| {
+                let response = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                        .icons(&["H", "M"])
+                        .item_enabled(0, false)
+                        .on_select(|i| reports.push(i)),
+                );
+                flags = (response.clicked(), response.changed());
+            });
+            (selected, flags, reports)
+        };
+        draw(&[]);
+        assert_eq!(draw(&[180., 180.]), (0, (false, false), vec![]));
+        assert_eq!(draw(&[240., 180.]), (1, (true, true), vec![1]));
+        assert_eq!(draw(&[240., 240., 180.]), (1, (true, false), vec![1, 1]));
+        assert_eq!(draw(&[180., 240.]), (1, (true, false), vec![1]));
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
+fn rails_report_reselections_once_and_paint_only_the_accepted_index() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |events, selected: &mut usize, controlled| {
+            let targets = Cell::new([Rect::NOTHING; 3]);
+            let mut reports = Vec::new();
+            let mut passes = Vec::new();
+            frame(&ctx, events, |ui| {
+                let painted = Cell::new(None);
+                let paint = |_: &Painter, i: usize, icon: Rect, _: Color32, active: bool| {
+                    let mut rects = targets.get();
+                    rects[i] = icon;
+                    targets.set(rects);
+                    if active {
+                        assert_eq!(painted.replace(Some(i)), None);
+                    }
+                };
+                let notify = |i| reports.push(i);
+                let labels = ["Home", "Library", "Settings"];
+                let response = if glass {
+                    ui.add(
+                        crate::GlassNavigationRail::new(selected, &labels, &[])
+                            .secondary_start(2)
+                            .controlled(controlled)
+                            .on_select(notify)
+                            .icon_painter(paint),
+                    )
+                } else {
+                    ui.add(
+                        NavigationRail::new(selected, &labels)
+                            .expanded(true)
+                            .controlled(controlled)
+                            .on_select(notify)
+                            .icon_painter(paint),
+                    )
+                };
+                passes.push((painted.get(), response.clicked(), response.changed()));
+                if ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("test rail layout retry");
+                }
+            });
+            (targets.get(), reports, passes)
+        };
+        let mut selected = 0;
+        let (targets, _, _) = draw(vec![], &mut selected, true);
+        let tap = |i: usize| {
+            let pos = targets[i].center();
+            vec![
+                Event::PointerMoved(pos),
+                button(pos.x, pos.y, true),
+                button(pos.x, pos.y, false),
+            ]
+        };
+        for i in [1, 2, 0] {
+            let (_, reports, passes) = draw(tap(i), &mut selected, true);
+            assert_eq!(reports, [i]);
+            assert_eq!(selected, 0);
+            assert_eq!(passes, [(Some(0), true, false); 2]);
+        }
+        for (value, active) in [(usize::MAX, None), (2, Some(2))] {
+            selected = value;
+            let (_, reports, passes) = draw(vec![], &mut selected, true);
+            assert!(reports.is_empty());
+            assert_eq!(selected, value);
+            assert_eq!(passes, [(active, false, false); 2]);
+        }
+        for changed in [true, false] {
+            let (_, reports, passes) = draw(tap(1), &mut selected, false);
+            assert_eq!(reports, [1]);
+            assert_eq!(selected, 1);
+            assert_eq!(passes, [(Some(1), true, changed); 2]);
+        }
+    }
 }
 
 #[test]
@@ -887,6 +1124,66 @@ fn raw_and_echoed_touch_press_the_original_tab_and_commit_once() {
         check::<false>(echo);
         check::<true>(echo);
     }
+}
+
+#[test]
+fn a_held_tab_does_not_open_a_context_menu_or_commit_after_leaving_its_edge() {
+    use egui::TouchPhase::{End, Move, Start};
+    fn check<const FLOAT: bool>(x: f32) {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |time, events| {
+            let mut reports = Vec::new();
+            let mut hit = None;
+            let tint = Cell::new(0);
+            let base = Color32::from_white_alpha(200);
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 720.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        hit = Some(
+                            ui.add(
+                                Navigation::<false, FLOAT>::new(&mut selected, &["Home", "More"])
+                                    .colors(base, base)
+                                    .icon_painter(|_, index, _, color, _| {
+                                        if index == 1 {
+                                            tint.set(color.a());
+                                        }
+                                    })
+                                    .on_select(|i| reports.push(i)),
+                            ),
+                        );
+                    });
+                },
+            );
+            let hit = hit.unwrap();
+            assert!(!hit.secondary_clicked());
+            (selected, hit.clicked(), tint.get(), reports)
+        };
+        let input = |phase, x| touch_events(1, phase, pos2(x, 25.), Echo::TouchFirst);
+        draw(0., vec![]);
+        for (time, leave) in [(0.1, true), (2., false)] {
+            draw(time, input(Start, x));
+            assert_eq!(draw(time + 1.5, vec![]), (0, false, 120, vec![]));
+            assert!(ctx.interaction_snapshot(|s| s.long_touched.is_some()));
+            if leave {
+                assert_eq!(
+                    draw(time + 1.6, input(Move, x - 2.)),
+                    (0, false, 80, vec![])
+                );
+                assert_eq!(draw(time + 1.7, input(End, x)), (0, false, 80, vec![]));
+            } else {
+                assert_eq!(draw(time + 1.7, input(End, x)), (1, true, 200, vec![1]));
+            }
+        }
+    }
+    check::<false>(211.);
+    check::<true>(217.);
 }
 
 #[test]

@@ -30,6 +30,12 @@ enum Motion {
         start: f64,
         from: f32,
     },
+    ScrollBar {
+        start: f64,
+        from: f32,
+        body: f32,
+        release_at_top: Option<bool>,
+    },
 }
 
 /// Hoisted title and content positions for [super::TopAppBar] and
@@ -167,7 +173,10 @@ impl TopAppBarState {
     }
 
     pub fn is_snapping(&self) -> bool {
-        matches!(self.motion, Motion::Spring { .. })
+        matches!(
+            self.motion,
+            Motion::Spring { .. } | Motion::ScrollBar { .. }
+        )
     }
 
     /// Absolute egui input time for a pending snap, if any.
@@ -202,6 +211,58 @@ impl TopAppBarState {
     fn collapse_to(&mut self, collapsed: f32) {
         self.scroll = (self.scroll - self.collapsed) + collapsed;
         self.collapsed = collapsed;
+    }
+
+    // ScrollBar.kt reads the actual visual adapter position in physical pixels.
+    // It animates only the title; the adapter already scrolled the body.
+    pub(crate) fn scrollbar_moved(&mut self, ui: &Ui, offset: f32) {
+        if self.travel == 0. {
+            return;
+        }
+        let scale = ui.pixels_per_point();
+        let body = if offset * scale <= 0.5 { 0. } else { offset };
+        let target = if body == 0. { 0. } else { self.travel };
+        if ui.style().animation_time <= 0.
+            || (!matches!(self.motion, Motion::ScrollBar { .. })
+                && (self.collapsed - target).abs() * scale < 0.5)
+        {
+            self.collapsed = target;
+            self.motion = Motion::Idle;
+        } else if let Motion::ScrollBar { body: previous, .. } = &mut self.motion
+            && (*previous == 0.) == (body == 0.)
+        {
+            // A stream of deltas toward the same endpoint must not restart the spring.
+            *previous = body;
+        } else {
+            self.motion = Motion::ScrollBar {
+                start: ui.input(|i| i.time),
+                from: self.collapsed,
+                body,
+                release_at_top: None,
+            };
+        }
+        self.scroll = self.collapsed + body;
+        ui.ctx().request_repaint();
+    }
+
+    pub(crate) fn scrollbar_pressed(&mut self) {
+        if let Motion::ScrollBar { release_at_top, .. } = &mut self.motion {
+            *release_at_top = None;
+        }
+    }
+
+    pub(crate) fn scrollbar_released(&mut self, ui: &Ui, offset: f32) {
+        if self.travel == 0. {
+            return;
+        }
+        let at_top = offset * ui.pixels_per_point() <= 0.5;
+        // The zero-velocity post-fling follows the title animation, including
+        // when the last move and release arrived in the same input batch.
+        if let Motion::ScrollBar { release_at_top, .. } = &mut self.motion {
+            *release_at_top = Some(at_top);
+        } else {
+            self.finish_scroll(ui, f32::from(at_top));
+        }
     }
 
     /// Update from a ScrollArea after layout. Pass Active until the viewport
@@ -316,6 +377,25 @@ impl TopAppBarState {
                 (now, self.collapsed, now)
             }
             Motion::Spring { start, from } => (start, from, ui.input(|i| i.time)),
+            Motion::ScrollBar {
+                start,
+                from,
+                body,
+                release_at_top,
+            } => {
+                let target = if body == 0. { 0. } else { self.travel };
+                // ScrollBar.kt uses Spring.StiffnessMediumLow (400).
+                let t = 20. * (ui.input(|i| i.time) - start).max(0.) as f32;
+                self.collapsed = spring(ui, from, target, t);
+                self.scroll = body + self.collapsed;
+                if self.collapsed == target {
+                    self.motion = Motion::Idle;
+                    if let Some(at_top) = release_at_top {
+                        self.finish_scroll(ui, f32::from(at_top));
+                    }
+                }
+                return self.scroll_offset();
+            }
         };
         let target = if from < self.travel * 0.5 {
             0.
@@ -324,18 +404,24 @@ impl TopAppBarState {
         };
         // Unit mass, critical damping and stiffness 2500 from MiuixScrollBehavior.
         let t = 50. * (now - start).max(0.) as f32;
-        let position = target + (from - target) * (1. + t) * (-t).exp();
-        if ui.style().animation_time <= 0.
-            || (position - target).abs() * ui.pixels_per_point() < 0.01
-        {
-            self.motion = Motion::Idle;
-            self.collapse_to(target);
+        let position = spring(ui, from, target, t);
+        self.collapse_to(position);
+        self.motion = if position == target {
+            Motion::Idle
         } else {
-            self.motion = Motion::Spring { start, from };
-            self.collapse_to(position);
-            ui.ctx().request_repaint();
-        }
+            Motion::Spring { start, from }
+        };
         self.scroll_offset()
+    }
+}
+
+fn spring(ui: &Ui, from: f32, target: f32, t: f32) -> f32 {
+    let position = target + (from - target) * (1. + t) * (-t).exp();
+    if ui.style().animation_time <= 0. || (position - target).abs() * ui.pixels_per_point() < 0.01 {
+        target
+    } else {
+        ui.ctx().request_repaint();
+        position
     }
 }
 

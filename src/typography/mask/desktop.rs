@@ -32,7 +32,7 @@ pub(super) fn ink(color: Color32) -> u8 {
 
 // The contrast and gamma are stored as unsigned 0.8 and 2.6 values in
 // Skia's scaler context. The blender estimates the backdrop as 1 - source.
-static COVERAGE: LazyLock<[[u8; 17]; 8]> = LazyLock::new(|| {
+pub(super) static COVERAGE: LazyLock<[[u8; 17]; 8]> = LazyLock::new(|| {
     const GAMMA: f32 = 115. / 64.;
     const CONTRAST: f32 = 128. / 255.;
     std::array::from_fn(|index| {
@@ -386,17 +386,20 @@ pub(super) fn rasterize(
 // Multiple atlas misses in one run share the parsed font, smoothing
 // settings and scratch buffer. Nothing borrows the font across frames.
 pub(super) struct Rasterizer<'a> {
-    font: Face<'a>,
+    pub(super) font: Face<'a>,
     expected: f32,
     scan: Scan,
 }
 
 impl<'a> Rasterizer<'a> {
     pub(super) fn new(face: &'a FontData, em: f32) -> Option<Self> {
+        Self::from_face(Face::parse(&face.font, face.index).ok()?, em)
+    }
+
+    pub(super) fn from_face(font: Face<'a>, em: f32) -> Option<Self> {
         if !(8.0..=192.).contains(&em) {
             return None;
         }
-        let font = Face::parse(&face.font, face.index).ok()?;
         let raw = font.raw_face();
         raw.table(Tag::from_bytes(b"glyf"))?;
         let grid = Grid::from_gasp(raw.table(Tag::from_bytes(b"gasp"))?, em)?;
@@ -415,8 +418,20 @@ impl<'a> Rasterizer<'a> {
         bounds: Rect,
         ink: u8,
     ) -> Option<(ColorImage, Vec2)> {
-        if outlines.is_empty()
-            || outlines.len() > 512
+        self.draw(
+            outlines.iter().map(|o| (o.glyph(), o.px_bounds())),
+            bounds,
+            ink,
+        )
+    }
+
+    pub(super) fn draw<'g>(
+        &mut self,
+        glyphs: impl ExactSizeIterator<Item = (&'g ab_glyph::Glyph, ab_glyph::Rect)>,
+        bounds: Rect,
+        ink: u8,
+    ) -> Option<(ColorImage, Vec2)> {
+        if !(1..=512).contains(&glyphs.len())
             || !bounds.is_finite()
             || !bounds.is_positive()
             || bounds.width() > 2048.
@@ -432,9 +447,7 @@ impl<'a> Rasterizer<'a> {
         let size = [bounds.width() as usize, bounds.height() as usize];
         let mut image = ColorImage::filled(size, Color32::TRANSPARENT);
         let mut budget = 2 * size[0] * size[1];
-        for outline in outlines {
-            let glyph = outline.glyph();
-            let bb = outline.px_bounds();
+        for (glyph, bb) in glyphs {
             let width = bb.width() as usize;
             let height = bb.height() as usize;
             if glyph.id.0 == 0
@@ -457,8 +470,7 @@ impl<'a> Rasterizer<'a> {
             budget = budget.checked_sub(width * height)?;
             let offset = glyph.position - bb.min;
             scan.begin(vec2(offset.x, offset.y), width, height);
-            // OutlinedGlyph exposes the placed glyph, but keeps its curves
-            // private. Stream the same font's curves directly into the scanner.
+            // Stream the curves directly into the scanner.
             self.font.outline_glyph(GlyphId(glyph.id.0), scan)?;
             if scan.remaining == 0 {
                 return None;

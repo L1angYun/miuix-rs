@@ -111,6 +111,37 @@ fn a_programmatic_timer_cannot_shorten_a_mouse_hover_on_the_same_anchor() {
 }
 
 #[test]
+fn a_consumed_side_press_does_not_dismiss_the_tooltip_as_an_outside_click() {
+    let ctx = no_motion();
+    let state = TooltipState::new("side");
+    let draw = |ui: &mut Ui| {
+        TooltipBox::new("Help")
+            .persistent(true)
+            .state(state)
+            .attach(ui, &anchor(ui, 32.));
+    };
+    let side = |pressed| Event::PointerButton {
+        pos: pos2(280., 170.),
+        button: PointerButton::Extra1,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    state.show(&ctx);
+    frame(&ctx, 0., vec![], draw);
+    frame(&ctx, 0.1, vec![side(true)], |ui| {
+        if ui.ctx().current_pass_index() == 0 {
+            assert!(ui.ctx().input_mut(crate::nav::take_discrete_back));
+        }
+        draw(ui);
+    });
+    assert!(state.is_open(&ctx));
+    frame(&ctx, 0.2, vec![side(false)], draw);
+    frame(&ctx, 0.3, vec![side(true)], draw);
+    assert!(!state.is_open(&ctx));
+    assert!(ctx.input(crate::nav::pending_discrete_back).is_none());
+}
+
+#[test]
 fn pointer_exit_dismisses_only_transient_tooltips_and_allows_immediate_reentry() {
     for persistent in [false, true] {
         let ctx = no_motion();
@@ -360,6 +391,64 @@ fn hovering_another_anchor_replaces_an_already_rendered_popup_in_the_same_pass()
     assert!(!b.is_visible(&ctx));
     frame(&ctx, 0.7, vec![Event::PointerGone], draw);
     assert!(!b.is_visible(&ctx));
+}
+
+#[test]
+fn replacing_a_rich_tooltip_releases_the_first_press_over_its_old_body() {
+    let ctx = no_motion();
+    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+    let a = TooltipState::new("rich");
+    let b = TooltipState::new("replacement");
+    let draw = |time, replace, events| {
+        let mut clicked = false;
+        let out = frame(&ctx, time, events, |ui| {
+            clicked |= ui
+                .interact(ui.max_rect(), ui.id().with("page"), Sense::click())
+                .clicked();
+            RichTooltipBox::new("First")
+                .state(a)
+                .visible(true)
+                .attach(ui, &anchor(ui, 10.));
+            TooltipBox::new("Next")
+                .state(b)
+                .visible(replace)
+                .attach(ui, &anchor(ui, 240.));
+        });
+        (out, clicked)
+    };
+    draw(0., false, vec![]);
+    let pos = label(&draw(0.1, false, vec![]).0, "First").unwrap();
+    let replaced = draw(0.2, true, vec![]).0;
+    assert!(b.is_open(&ctx) && !a.is_visible(&ctx));
+    assert!(label(&replaced, "First").is_none());
+    draw(
+        0.3,
+        true,
+        vec![Event::PointerMoved(pos), pointer(pos, true)],
+    );
+    assert!(draw(0.4, true, vec![pointer(pos, false)]).1);
+    assert!(
+        ctx.layer_transform_to_global(LayerId::new(Order::Tooltip, a.key(&ctx)))
+            .is_none()
+    );
+}
+
+#[test]
+fn unmounting_during_entry_releases_the_tooltip_transform() {
+    let ctx = Context::default();
+    let state = TooltipState::new("animated");
+    let layer = LayerId::new(Order::Tooltip, state.key(&ctx));
+    state.show(&ctx);
+    for time in [0., 0.05] {
+        frame(&ctx, time, vec![], |ui| {
+            RichTooltipBox::new("Help")
+                .state(state)
+                .attach(ui, &anchor(ui, 120.));
+        });
+    }
+    assert!(ctx.layer_transform_to_global(layer).is_some());
+    frame(&ctx, 0.1, vec![], |_| {});
+    assert!(ctx.layer_transform_to_global(layer).is_none());
 }
 
 #[test]

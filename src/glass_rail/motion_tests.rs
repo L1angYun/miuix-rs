@@ -46,7 +46,7 @@ impl Scene {
                                     GlassNavigationRail::new(
                                         &mut self.selected,
                                         &["Home", "Library", "More"],
-                                        &[Symbol::HomeScreen, Symbol::Book, Symbol::Settings],
+                                        &[Symbol::HomeFill, Symbol::Book, Symbol::Settings],
                                     )
                                     .expanded(&mut self.expanded)
                                     .secondary_start(2)
@@ -135,6 +135,143 @@ fn label_rect(out: &FullOutput, label: &str) -> Option<Rect> {
         Shape::Text(t) if t.galley.text() == label => Some(e.clip_rect),
         _ => None,
     })
+}
+
+#[test]
+fn bound_scroll_restores_before_paint_and_clamps_after_resize_or_removal() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let id = egui::Id::new("bound-rail");
+    let labels = [
+        "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven",
+    ];
+    let draw = |offset: &mut f32, count: usize, height: f32, mut expanded: bool, events| {
+        let mut selected = 0;
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., height))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.add(
+                            GlassNavigationRail::new(&mut selected, &labels[..count], &[])
+                                .id(id)
+                                .secondary_start(4)
+                                .expanded(&mut expanded)
+                                .scroll_offset(offset),
+                        );
+                        if ui.ctx().current_pass_index() == 0 {
+                            ui.ctx()
+                                .request_discard("verify rail scroll survives layout retry");
+                        }
+                    });
+            },
+        )
+    };
+    let mut offset = 2. * PITCH;
+    let first = draw(&mut offset, 8, 224., true, vec![]);
+    assert!(label_rect(&first, "Zero").is_none());
+    assert_eq!(label_rect(&first, "Two").unwrap().top(), MARGIN + FIRST);
+    draw(&mut offset, 8, 224., false, vec![]);
+    let reopened = draw(&mut offset, 8, 224., true, vec![]);
+    assert_eq!(label_rect(&reopened, "Two"), label_rect(&first, "Two"));
+    assert_eq!(offset, 2. * PITCH);
+
+    offset = f32::MAX;
+    for (count, last) in [(8, "Seven"), (5, "Four")] {
+        let out = draw(&mut offset, count, 224., true, vec![]);
+        assert_eq!(offset, content_height(count, 4) - (224. - 2. * MARGIN));
+        assert_eq!(label_rect(&out, last).unwrap().bottom(), 224. - 2. * MARGIN);
+    }
+    draw(&mut offset, 5, 600., true, vec![]);
+    assert_eq!(offset, 0.);
+    for bad in [-12., f32::NAN] {
+        offset = bad;
+        draw(&mut offset, 8, 224., true, vec![]);
+        assert_eq!(offset, 0.);
+    }
+
+    ctx.memory_mut(|m| m.request_focus(id.with(0usize)));
+    for (key_code, label) in [(Key::End, "Seven"), (Key::Home, "Zero")] {
+        let out = draw(
+            &mut offset,
+            8,
+            224.,
+            true,
+            vec![key(key_code, true), key(key_code, false)],
+        );
+        assert_eq!(label_rect(&out, label).unwrap().height(), ROW);
+        assert_eq!(offset > 0., key_code == Key::End);
+    }
+
+    let out = draw(
+        &mut offset,
+        8,
+        224.,
+        true,
+        vec![
+            Event::PointerMoved(pos2(100., 120.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -6.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(offset, 6.);
+    assert_eq!(
+        label_rect(&out, "One").unwrap().top(),
+        MARGIN + FIRST + PITCH - offset
+    );
+}
+
+#[test]
+fn controlled_capsule_drag_reports_the_release_and_returns_to_the_host_selection() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut selected = 0;
+    let mut draw = |events| {
+        let mut expanded = false;
+        let mut requests = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 240.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let response = ui.add(
+                            GlassNavigationRail::new(&mut selected, &["Home", "Library"], &[])
+                                .expanded(&mut expanded)
+                                .controlled(true)
+                                .on_select(|i| requests.push(i)),
+                        );
+                        assert!(!response.changed());
+                    });
+            },
+        );
+        assert_eq!(selected, 0);
+        (out, requests)
+    };
+    let (initial, _) = draw(vec![]);
+    let home = label_rect(&initial, "Home").unwrap().center();
+    let library = label_rect(&initial, "Library").unwrap().center();
+    assert!(
+        draw(vec![Event::PointerMoved(home), button(home, true)])
+            .1
+            .is_empty()
+    );
+    assert!(draw(vec![Event::PointerMoved(library)]).1.is_empty());
+    let (release, requests) = draw(vec![button(library, false)]);
+    assert_eq!(requests, [1]);
+    assert_eq!(indicator(&release).unwrap(), indicator(&initial).unwrap());
 }
 
 #[test]
@@ -841,6 +978,59 @@ fn interrupted_rebounds_restart_at_the_visible_panel_edge_in_both_directions() {
         }
         assert_eq!(edge(&mut scene), MARGIN);
     }
+}
+
+fn focus_toggle(scene: &mut Scene) {
+    scene.frame(vec![]);
+    let width = if scene.expanded { CAPSULE } else { 38. };
+    // Tab past the primary and optional secondary destinations.
+    for _ in 0..4 {
+        scene.frame(vec![key(Key::Tab, true), key(Key::Tab, false)]);
+        if let Some(owner) = scene.ctx.memory(|m| m.focused())
+            && scene
+                .ctx
+                .read_response(owner)
+                .is_some_and(|r| r.rect.width() == width)
+        {
+            return;
+        }
+    }
+    panic!("toggle missing from keyboard traversal");
+}
+
+#[test]
+fn toggle_holds_through_key_repeat_and_switches_once_on_release() {
+    for (expanded, action) in [(false, Key::Space), (true, Key::Enter)] {
+        let mut scene = Scene::new(expanded, false);
+        focus_toggle(&mut scene);
+        for _ in 0..3 {
+            let (hit, _) = scene.frame(vec![key(action, true)]);
+            assert!(!hit.clicked() && !hit.changed());
+            assert_eq!(scene.expanded, expanded);
+        }
+        let (hit, _) = scene.frame(vec![key(action, false)]);
+        assert!(hit.clicked() && !hit.changed());
+        assert_eq!(scene.expanded, !expanded);
+        assert_eq!(scene.selected, 0);
+    }
+}
+
+#[test]
+fn escape_cancels_keyboard_and_pointer_toggle_presses() {
+    let mut scene = Scene::new(false, false);
+    focus_toggle(&mut scene);
+    scene.frame(vec![key(Key::Space, true)]);
+    scene.frame(vec![key(Key::Escape, true), key(Key::Escape, false)]);
+    let (hit, _) = scene.frame(vec![key(Key::Space, false)]);
+    assert!(!hit.clicked() && !scene.expanded);
+    let center = hit.rect.left_center() + vec2(28., 0.);
+    scene.frame(vec![Event::PointerMoved(center), button(center, true)]);
+    scene.frame(vec![key(Key::Escape, true), key(Key::Escape, false)]);
+    let (hit, _) = scene.frame(vec![button(center, false)]);
+    assert!(!hit.clicked() && !scene.expanded);
+    scene.frame(vec![button(center, true)]);
+    scene.frame(vec![button(center, false)]);
+    assert!(scene.expanded);
 }
 
 #[test]

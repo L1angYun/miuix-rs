@@ -26,7 +26,7 @@ fn frame(ctx: &Context, index: u32, events: Vec<Event>, travel: f32, glass: bool
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |list| {
                         list.set_min_height(900.);
-                        list.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+                        TitleMotion::wheel_pending(list)
                     });
                 motion.finish(ui, key, &mut out, offset, [0., 0.], &[]);
             });
@@ -171,4 +171,81 @@ fn a_partial_line_wheel_snap_waits_for_the_terminal_title_tick() {
             }
         }
     }
+}
+
+fn point_tick(distance: f32) -> Vec<Event> {
+    vec![
+        Event::PointerMoved(pos2(120., 300.)),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -distance),
+            modifiers: Default::default(),
+        },
+    ]
+}
+
+#[test]
+fn a_precise_tick_finishes_the_title_before_the_body_can_move() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        frame(&ctx, 0, vec![], 40., glass);
+        for index in 1..=6 {
+            frame(&ctx, index, point_tick(6.), 40., glass);
+        }
+        // The last six-point impulse has only four points of title left.
+        // onPreScroll consumes all six, leaving no overlap for the buttons.
+        let edge = frame(&ctx, 7, point_tick(6.), 40., glass);
+        assert_eq!(edge.state.height_offset(), -40.);
+        assert_eq!(edge.state.content_offset(), 0.);
+        assert_eq!(edge.state.settle_deadline(), None);
+        let body = frame(&ctx, 8, point_tick(6.), 40., glass);
+        assert_eq!(body.state.content_offset(), -6.);
+        let back = frame(&ctx, 9, point_tick(-7.), 40., glass);
+        assert_eq!(back.state.height_offset(), -39.);
+        assert_eq!(back.state.content_offset(), 0.);
+    }
+}
+
+#[test]
+fn a_smoothed_point_event_settles_from_its_last_consumed_tick() {
+    let ctx = Context::default();
+    frame(&ctx, 0, vec![], 40., true);
+    let mut previous = 0.;
+    let mut last = 0;
+    for index in 1..=10 {
+        let events = if index == 1 { point_tick(12.) } else { vec![] };
+        let motion = frame(&ctx, index, events, 40., true);
+        let actual = motion.state.scroll_offset();
+        if actual > previous {
+            last = index;
+        }
+        let expected = f64::from(last) / 60. + 0.18;
+        assert!((motion.state.settle_deadline().unwrap() - expected).abs() < 1e-6);
+        assert!(!motion.state.is_snapping());
+        previous = actual;
+    }
+    assert!(last > 1);
+    assert!((previous - 12.).abs() < 0.01);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn disabling_motion_does_not_let_a_line_wheel_step_skip_the_title() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    frame(&ctx, 0, vec![], 40., true);
+    let event = || {
+        vec![
+            Event::PointerMoved(pos2(120., 300.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0., -3.),
+                modifiers: Default::default(),
+            },
+        ]
+    };
+    let first = frame(&ctx, 1, event(), 40., true);
+    assert_eq!(first.state.scroll_offset(), 40.);
+    let next = frame(&ctx, 2, event(), 40., true);
+    assert_eq!(next.state.content_offset(), -90.);
 }

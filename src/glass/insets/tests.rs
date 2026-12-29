@@ -81,6 +81,59 @@ fn horizontal_cutouts_surround_the_hosts_margin_and_relocate_both_hit_and_icon()
 }
 
 #[test]
+fn an_oppositely_packed_slot_preserves_logical_edges_icons_and_pointer_selection() {
+    for rtl in [true, false] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |time, events| {
+            let mut target = Pos2::ZERO;
+            pass(&ctx, 1., time, events, |ui| {
+                let pack = if rtl {
+                    Layout::left_to_right(Align::Min)
+                } else {
+                    Layout::right_to_left(Align::Min)
+                };
+                let slot = egui::UiBuilder::new()
+                    .layout(pack)
+                    .ui_stack_info(crate::menus::direction_info(rtl));
+                ui.scope_builder(slot, |ui| {
+                    let icon = Cell::new(Rect::NOTHING);
+                    let bar = GlassNavigationBar::new(&mut selected, &["", ""])
+                        .horizontal_insets(60., 12.)
+                        .capsule_max_width(280.)
+                        .icon_painter(|_, index, rect, _, _| {
+                            if index == 1 {
+                                icon.set(rect);
+                            }
+                        });
+                    let response = ui.add(bar);
+                    let first = item(&ctx, &response, 2, 0, rtl);
+                    let second = item(&ctx, &response, 2, 1, rtl);
+                    assert_eq!(first.center().x > second.center().x, rtl);
+                    near(
+                        first.union(second).center().x,
+                        if rtl { 176. } else { 224. },
+                    );
+                    assert!(second.contains_rect(icon.get()));
+                    target = second.center();
+                });
+            });
+            target
+        };
+        let pos = draw(0., vec![]);
+        let event = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        draw(0.1, vec![Event::PointerMoved(pos), event(true)]);
+        draw(0.2, vec![event(false)]);
+        assert_eq!(selected, 1);
+    }
+}
+
+#[test]
 fn fractional_safe_edges_and_capped_bar_center_in_integer_pixels_relative_to_start() {
     let ppp = 1.75;
     for rtl in [false, true] {

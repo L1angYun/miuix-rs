@@ -77,6 +77,27 @@ pub(crate) fn points(value: f32) -> f32 {
     if value.is_finite() { value.max(0.) } else { 0. }
 }
 
+/// Selection policy shared by navigation bars and both rail materials.
+/// Input ownership and layout retries are resolved before dispatch.
+#[derive(Default)]
+pub(crate) struct Selection<'a> {
+    pub(crate) controlled: bool,
+    pub(crate) on_select: Option<Box<dyn FnMut(usize) + 'a>>,
+}
+
+impl Selection<'_> {
+    pub(crate) fn activate(&mut self, index: usize, active: &mut usize) -> bool {
+        let changed = !self.controlled && *active != index;
+        if changed {
+            *active = index;
+        }
+        if let Some(select) = &mut self.on_select {
+            select(index);
+        }
+        changed
+    }
+}
+
 /// Shared implementation of the navigation widgets.
 #[must_use = "Add this widget to a Ui with ui.add(...)"]
 pub struct Navigation<'a, const VERTICAL: bool, const FLOATING: bool = false> {
@@ -91,12 +112,14 @@ pub struct Navigation<'a, const VERTICAL: bool, const FLOATING: bool = false> {
     color: Option<Color32>,
     font_scale: f32,
     insets: Insets,
-    bar: bars::Options<'a>,
+    selection: Selection<'a>,
+    bar: bars::Options,
     rail: rail::Options<'a>,
 }
 
 impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
-    /// Empty lists preserve the selection. Enabled widgets clamp stale indices.
+    /// Empty lists preserve the selection. By default enabled widgets clamp
+    /// stale indices. [Self::controlled] leaves the supplied value unchanged.
     pub fn new(selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
         Self {
             selected,
@@ -110,9 +133,26 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
             color: None,
             font_scale: 1.,
             insets: Insets::default(),
+            selection: Selection::default(),
             bar: bars::Options::default(),
             rail: rail::Options::default(),
         }
+    }
+
+    /// Notify the host on every activation, including a tap on the active
+    /// destination. Programmatic selection changes do not invoke this callback.
+    pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
+        self.selection.on_select = Some(Box::new(select));
+        self
+    }
+
+    /// Leave selection to the host. Activations still trigger [Self::on_select]
+    /// and report a click, but never write or clamp the supplied index.
+    /// An index outside `labels` (e.g. `usize::MAX`) leaves every destination
+    /// unselected until the host supplies a valid index.
+    pub fn controlled(mut self, enabled: bool) -> Self {
+        self.selection.controlled = enabled;
+        self
     }
 
     /// Set the total width, including any divider. Invalid values restore the default.
@@ -212,6 +252,15 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         self
     }
 
+    // Use the same index for caption measurement, painting and tab semantics.
+    fn effective_selection(&self) -> usize {
+        if self.selection.controlled {
+            *self.selected
+        } else {
+            (*self.selected).min(self.labels.len() - 1)
+        }
+    }
+
     fn item(&self, index: usize) -> Item<'a> {
         self.options.get(index).copied().unwrap_or_default()
     }
@@ -255,7 +304,14 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         }
         // A badge can remain visible just beyond its icon.
         if let Some(badge) = self.item(tab.index).badge {
-            badge.overlay(ui, bounds, self.font_scale, 1., true, Some(tab.hit.rect));
+            badge.overlay(
+                ui,
+                bounds,
+                self.font_scale,
+                1.,
+                self.bar.squircle,
+                Some(tab.hit.rect),
+            );
         }
     }
 
@@ -267,7 +323,7 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         response: &mut Response,
         rects: impl ExactSizeIterator<Item = Rect>,
     ) -> Vec<Tab> {
-        let mut active = (*self.selected).min(self.labels.len() - 1);
+        let mut active = self.effective_selection();
         let mut tabs = Vec::with_capacity(rects.len());
         response.widget_info(|| WidgetInfo::new(WidgetType::RadioGroup));
         for (index, rect) in rects.enumerate() {
@@ -290,18 +346,9 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
                 selected: false,
             });
         }
-        if V {
-            let input = interaction::Input::read(ui, response.id, tabs.iter().map(|tab| &tab.hit));
-            for tab in &mut tabs {
-                tab.pressed = input.update(ui, &mut tab.hit);
-                if tab.hit.clicked() {
-                    active = tab.index;
-                }
-            }
-        } else {
-            self.bar.activate(ui, response, &mut tabs, &mut active);
-        }
-        if ui.is_enabled() && !self.bar.controlled && *self.selected != active {
+        self.selection
+            .activate_tabs(ui, response, &mut tabs, &mut active);
+        if ui.is_enabled() && !self.selection.controlled && *self.selected != active {
             *self.selected = active;
             response.mark_changed();
             ui.ctx().request_repaint();
@@ -413,6 +460,24 @@ struct Caption {
 }
 
 impl Caption {
+    fn needs_synthetic_bold(ui: &Ui, family: &egui::FontFamily) -> bool {
+        use crate::typography::FontWeight;
+
+        if *family == egui::FontFamily::Proportional || *family == FontWeight::Normal.family() {
+            return true;
+        }
+        // A host with only the Medium file may register it for both weights.
+        // Keep an actual heavier face when the two stacks differ.
+        *family == FontWeight::Medium.family()
+            && ui.fonts(|fonts| {
+                let lock = fonts.lock();
+                let stacks = &lock.fonts.definitions().families;
+                let primary =
+                    |face: &egui::FontFamily| stacks.get(face).and_then(|stack| stack.first());
+                primary(family) == primary(&FontWeight::Normal.family())
+            })
+    }
+
     fn rail_style(ui: &Ui, size: f32) -> TextStyle {
         let mut style = TextStyle::new(size).medium();
         if !crate::typography::uses_platform_metrics(ui) {
@@ -442,13 +507,13 @@ impl Caption {
         } else {
             job.halign = Align::Center;
         }
-        let galley = ui.painter().layout_job(job);
+        let galley = crate::typography::layout_paragraph(ui, job);
         let synthesize_bold = bold
             && galley
                 .job
                 .sections
                 .first()
-                .is_some_and(|s| s.format.font_id.family == egui::FontFamily::Proportional);
+                .is_some_and(|s| Self::needs_synthetic_bold(ui, &s.format.font_id.family));
         let offset = style.galley_offset(ui, &galley);
         Self {
             offset,
@@ -468,6 +533,7 @@ impl Caption {
         }
         let at = center - self.galley.rect.center().to_vec2() + self.offset;
         if self.platform
+            && !self.synthesize_bold
             && let Some(row) = self.galley.rows.first()
             && let Some(first) = row.glyphs.first()
             && crate::typography::mask::platform_label(

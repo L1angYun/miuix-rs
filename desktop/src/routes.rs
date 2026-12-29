@@ -81,6 +81,7 @@ pub struct Routes {
     pub(crate) show_top_app_bar: bool,
     pub(crate) start_inset: f32,
     pub(crate) title_obstruction: Option<f32>,
+    pub(crate) bar_top: f32,
     pub(crate) search_insets: [f32; 2],
     pub(crate) glass_top: bool,
     pub(crate) blur: bool,
@@ -95,6 +96,7 @@ impl Default for Routes {
             nav: NavController::new("Home"),
             start_inset: 0.,
             title_obstruction: None,
+            bar_top: miuix::GlassTopAppBar::MIN_TOP_INSET,
             search_insets: [0.; 2],
             display: NavDisplay::new("component-routes"),
             presented_len: 0,
@@ -127,6 +129,7 @@ struct Destination {
     // textures. Allocate only the ones this entry actually presents.
     examples: Option<Box<Examples>>,
     title_obstruction: Option<f32>,
+    bar_top: f32,
     search_insets: [f32; 2],
     message: Option<Snackbar>,
     glass: Option<Box<crate::glass_page::GlassPage>>,
@@ -150,6 +153,7 @@ impl Destination {
             navigation_title: None,
             examples: None,
             title_obstruction: None,
+            bar_top: miuix::GlassTopAppBar::MIN_TOP_INSET,
             search_insets: [0.; 2],
             message: None,
             glass: None,
@@ -326,6 +330,17 @@ impl Routes {
         self.nav.current().copied().unwrap_or("Home")
     }
 
+    // Probe only the live route. An outgoing copy can still own its editors.
+    pub(crate) fn current_preferences(&mut self) -> Option<&mut Examples> {
+        if self.current_route() != "Preferences" {
+            return None;
+        }
+        self.pages
+            .get_mut(&self.display.current_id()?)?
+            .examples
+            .as_deref_mut()
+    }
+
     pub(crate) fn glass_search_layer(&self, ctx: &Context) -> Option<LayerId> {
         let destination = self.pages.get(&self.display.current_id()?)?;
         destination.glass.as_ref()?.search_layer(ctx)
@@ -337,6 +352,18 @@ impl Routes {
     }
 
     pub fn open(&mut self, name: &str) -> Result<(), String> {
+        // Deep-link to the settled detail with its real parent. Only a
+        // pointer activation can supply a transition source for the handoff.
+        if name.eq_ignore_ascii_case("Expansion detail") {
+            if !matches!(
+                self.nav.current().copied(),
+                Some("Navigation test" | "Expansion detail")
+            ) {
+                self.nav.push("Navigation test");
+            }
+            self.nav.push("Expansion detail");
+            return Ok(());
+        }
         let Some(&route) = GROUPS
             .iter()
             .flat_map(|(_, r)| r.iter())
@@ -380,7 +407,8 @@ impl Routes {
     /// Lay out the shell before the entry above it, so a returning expansion
     /// sees the live placement after scrolling, resizing or filtering.
     pub fn present(&mut self, ctx: &Context, p: Palette, shell: impl FnOnce(&mut Self)) -> bool {
-        let mut screen = ctx.available_rect();
+        let viewport = ctx.available_rect();
+        let mut screen = viewport;
         screen.min.x += self.start_inset.max(0.).min(screen.width());
         let previous = self.display.current_id();
         let inner_owner = previous.filter(|id| {
@@ -457,6 +485,18 @@ impl Routes {
         };
         ctx.set_transform_layer(LayerId::background(), transform);
         let has_home = home.is_some();
+        // Home normally paints the entire background. A pushed destination
+        // covers only the content pane. Fill the exposed rail gutter before
+        // any page widget requests the shared glass capture, or it records
+        // the GPU clear color instead of the page surface.
+        if !has_home && screen.left() > viewport.left() {
+            let gutter = egui::Rect::from_min_max(viewport.min, screen.left_bottom());
+            egui::Painter::new(ctx.clone(), LayerId::background(), gutter).rect_filled(
+                gutter,
+                0.,
+                p.page_surface,
+            );
+        }
         let home_interactive = home.as_ref().is_some_and(|layer| layer.interactive);
         let home_opacity = if expansion.is_some() {
             1.
@@ -534,7 +574,8 @@ impl Routes {
         let mut host = Ui::new(
             ctx.clone(),
             id,
-            UiBuilder::new().layer_id(layer_id).max_rect(screen),
+            miuix::Squircle::new(self.squircle)
+                .attach(UiBuilder::new().layer_id(layer_id).max_rect(screen)),
         );
         host.spacing_mut().item_spacing = Vec2::ZERO;
         if has_home && home_opacity < 1. {
@@ -567,6 +608,7 @@ impl Routes {
             }
             page.show_top_app_bar = self.show_top_app_bar;
             page.title_obstruction = self.title_obstruction;
+            page.bar_top = self.bar_top;
             page.search_insets = self.search_insets;
             page.glass_top = self.glass_top;
             page.blur = self.blur;
@@ -619,25 +661,17 @@ impl Destination {
         nav: &mut NavController<&'static str>,
     ) {
         let route = *layer.key;
+        let chrome = header::Header::new(self);
         let routed_back = match route {
-            "MultiScaffold Test" => {
-                Some(
-                    self.multi
-                        .show(ui, self.show_top_app_bar, self.glass_top, self.blur),
-                )
+            "MultiScaffold Test" => Some(self.multi.show(ui, chrome)),
+            "Overscroll + Load More Test" => {
+                Some(self.load_more.get_or_insert_default().show(ui, chrome))
             }
-            "Overscroll + Load More Test" => Some(self.load_more.get_or_insert_default().show(
-                ui,
-                self.show_top_app_bar,
-                self.glass_top,
-                self.blur,
-            )),
-            "PullToRefresh" => Some(self.examples.get_or_insert_default().show_refresh_styled(
-                ui,
-                self.show_top_app_bar,
-                self.glass_top,
-                self.blur,
-            )),
+            "PullToRefresh" => Some(
+                self.examples
+                    .get_or_insert_default()
+                    .show_refresh_styled(ui, chrome),
+            ),
             _ => None,
         };
         if let Some(back) = routed_back {
@@ -651,6 +685,7 @@ impl Destination {
             glass.squircle = self.squircle;
             glass.blur = self.blur;
             glass.title_obstruction = self.title_obstruction;
+            glass.bar_top = self.bar_top;
             glass.search_insets = self.search_insets;
             if glass.show(ui, self.effects.get_or_insert_default()) && layer.interactive {
                 nav.pop();
@@ -675,7 +710,7 @@ impl Destination {
             NESTED_ROUTE => "Nested Navigation",
             _ => route,
         };
-        let back = header::Header::new(self).show(ui, route, title, |ui| match route {
+        let back = chrome.show(ui, route, title, |ui| match route {
             NESTED_ROUTE => self.show_nested(ui, p, nav),
             "Navigation test" | "Expansion detail" => self.navigation_page(ui, nav),
             route if route.ends_with("Blur") => {
@@ -930,6 +965,107 @@ mod tests {
             assert!(
                 matches!(routes.pending.unwrap().shape, NavSourceShape::Corners(r) if r == expected)
             );
+        }
+    }
+
+    // These routes own their scroll containers, but must use the same
+    // window breakpoints and compact-title clearance as ComponentPage.
+    const CUSTOM_HEADERS: [(&str, &str, &str); 3] = [
+        ("PullToRefresh", "PullToRefresh", "Pull Progress"),
+        ("MultiScaffold Test", "Multi-Scaffold Test", "Top Left"),
+        (
+            "Overscroll + Load More Test",
+            "Overscroll + Load More",
+            "Item 1",
+        ),
+    ];
+
+    fn route_label(
+        route: &str,
+        text: &str,
+        glass: bool,
+        size: Vec2,
+        inset: f32,
+        obstruction: Option<f32>,
+    ) -> Rect {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut routes = Routes {
+            glass_top: glass,
+            start_inset: inset,
+            title_obstruction: obstruction,
+            ..Default::default()
+        };
+        routes.open(route).unwrap();
+        let mut frame = |time| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    routes.show(ctx, Palette::LIGHT);
+                },
+            )
+        };
+        frame(0.);
+        frame(1.)
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(label) = &shape.shape else {
+                    return None;
+                };
+                let rect = label.galley.rect.translate(label.pos.to_vec2());
+                (label.galley.text() == text && shape.clip_rect.contains(rect.center()))
+                    .then_some(rect)
+            })
+            .unwrap_or_else(|| panic!("missing {text} in {route}, glass={glass}, window={size:?}"))
+    }
+
+    #[test]
+    fn custom_headers_follow_the_window_ratio_even_in_a_narrow_pane() {
+        for (route, _, body) in CUSTOM_HEADERS {
+            // Keep the content width constant, so the hint above Item 1
+            // always wraps identically. Only the title height can change.
+            let sample = |glass, width, height| {
+                route_label(route, body, glass, vec2(width, height), width - 420., None).top()
+            };
+            let pinned = sample(true, 900., 720.);
+            for glass in [true, false] {
+                let expanded = sample(glass, 420., 840.);
+                assert!(expanded > pinned, "{route}, glass={glass}");
+                for (width, height, wide) in [
+                    (599., 600., false),
+                    (600., 719., true),
+                    (600., 720., false),
+                    (660., 791., true),
+                    (660., 792., false),
+                    (839., 1050., false),
+                    (840., 1050., true),
+                ] {
+                    assert_eq!(
+                        sample(glass, width, height),
+                        if wide { pinned } else { expanded },
+                        "{route}, glass={glass}, {width}x{height}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_headers_keep_their_compact_title_before_the_sidebar() {
+        let size = vec2(1024., 768.);
+        let edge = 400.;
+        for (route, title, _) in CUSTOM_HEADERS {
+            for glass in [true, false] {
+                let free = route_label(route, title, glass, size, 0., None);
+                let clear = route_label(route, title, glass, size, 0., Some(edge));
+                assert!(free.center().x > edge, "{route}, glass={glass}, {free:?}");
+                assert!(clear.right() <= edge, "{route}, glass={glass}, {clear:?}");
+            }
         }
     }
 

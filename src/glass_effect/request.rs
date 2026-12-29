@@ -374,9 +374,27 @@ struct Inputs {
 
 impl Inputs {
     fn new(mut panel: StyledGlassMaterialRequest, sample: &BackdropSample<'_>) -> Self {
-        // Directional lights belong exclusively to the front mesh. A tilt
-        // must not invalidate the cached blur, color and refraction texture.
-        panel.style.light = GlassDefaults::STYLE.light;
+        if panel.request.shading {
+            // Directional lights belong exclusively to the front mesh.
+            panel.style.light = GlassDefaults::STYLE.light;
+        } else {
+            // The blur radius is already resolved on the material. When
+            // refraction is off the live mesh clips the cached texture.
+            panel.style = GlassDefaults::STYLE;
+            panel.tint = None;
+            panel.request.shape = GlassShape::RECTANGLE;
+            panel.request.right_to_left = false;
+            // Only the primary layers use alpha. A blur and its underlay
+            // alone remain constant throughout a surface fade.
+            if panel
+                .request
+                .material
+                .layers()
+                .all(|layer| layer.srgba[3] == 0)
+            {
+                panel.request.alpha = 1.0;
+            }
+        }
         Self {
             panel,
             viewport: sample.ctx.viewport_id(),

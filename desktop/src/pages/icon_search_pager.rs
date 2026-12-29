@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of the Apache-2.0 component/SuperSearchBar.kt and SearchStatus.kt.
 
-use super::{Pages, icon_action, keyboard_back};
+use super::{Pages, icon_action};
 use egui::{
-    Align, Align2, Color32, Context, Frame, Galley, Id, Layout, Margin, Modal, PointerButton, Rect,
-    Sense, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align, Align2, Color32, Context, Frame, Galley, Id, Layout, Margin, Modal, Rect, Sense, Ui,
+    UiBuilder, Vec2, pos2, vec2,
 };
 use miuix::{
     Colors, SearchClearButton, Symbol,
     geometry::fill_squircle,
+    input::query::{edit_query, exit_alpha, prepare_query_escape, reset_query},
     typography::{TextStyle, TextStyles, paint_galley, platform_dp, uses_platform_metrics},
 };
 use std::sync::Arc;
@@ -195,6 +196,11 @@ impl Motion {
             self.escape = Default::default();
             self.start = now;
         }
+        // A completed expansion must stay expanded if motion is switched
+        // back on before the former 300 ms tween would have ended.
+        if !animate {
+            self.from = self.sample(now, false);
+        }
     }
 }
 
@@ -343,14 +349,14 @@ impl Pages {
         let animate = ctx.style().animation_time > 0.;
         let mut motion = self.search_pager.motion.unwrap_or_default();
         if self.searching && !motion.expanding {
-            TextEdit::store_state(ctx, edit_id, Default::default());
+            reset_query(ctx, edit_id);
         }
         motion.target(self.searching, now, animate);
         let sample = motion.sample(now, animate);
         if !self.searching && sample.position <= 0. {
             self.search_pager.motion = None;
             ctx.memory_mut(|m| m.surrender_focus(edit_id));
-            TextEdit::store_state(ctx, edit_id, Default::default());
+            reset_query(ctx, edit_id);
             ctx.request_repaint();
             return false;
         }
@@ -383,7 +389,12 @@ impl Pages {
             .constrain(false);
         let topmost = ctx.memory(|m| m.top_modal_layer().is_none_or(|l| l == area.layer()))
             && !egui::Popup::is_any_open(ctx);
-        let escape = motion.escape.released(ctx, self.searching && topmost);
+        let active = self.searching && topmost;
+        if active {
+            prepare_query_escape(ctx, edit_id);
+        }
+        let escape = motion.escape.released(ctx, active);
+        let back = active && miuix::SearchEscape::consume_system_back(ctx);
         let modal = Modal::new(id)
             .area(area)
             .frame(Frame::NONE)
@@ -395,16 +406,12 @@ impl Pages {
                 let colors = Colors::of(ui);
                 ui.painter()
                     .rect_filled(bounds, 0., colors.surface.gamma_multiply(sample.alpha));
-                if !self.searching {
+                if !active {
+                    motion.focus_pending |= self.searching && ui.memory(|m| m.has_focus(edit_id));
                     let opacity = ui.opacity();
                     ui.disable();
                     ui.set_opacity(opacity);
                 }
-                let back = self.searching
-                    && topmost
-                    && ui.input(|i| i.focused)
-                    && (keyboard_back(ui)
-                        || ui.input(|i| i.pointer.button_pressed(PointerButton::Extra1)));
                 let main = TextStyles::of(ui).main;
                 let action = main.bold();
                 // SuperSearchBar measures Cancel first and gives the rest to
@@ -426,6 +433,17 @@ impl Pages {
                 let margin = platform_dp(ui, MARGIN).min(remaining * 0.5);
                 let field_width = remaining - 2. * margin;
                 let mut query = std::mem::take(&mut self.query);
+                // SuperSearchBar delegates to the same InputField as Home.
+                // Its inner text finishes before the 300 ms pager exit.
+                let text_alpha = if self.searching {
+                    1.
+                } else {
+                    exit_alpha(now - motion.start, animate)
+                };
+                if text_alpha == 0. && !query.is_empty() {
+                    query.clear();
+                    reset_query(ctx, edit_id);
+                }
                 let visibility = ctx.animate_bool_with_time(
                     edit_id.with("clear"),
                     !query.is_empty(),
@@ -458,12 +476,6 @@ impl Pages {
                     ui.memory_mut(|m| m.request_focus(edit_id));
                     motion.focus_pending = false;
                 }
-                let text_alpha = if self.searching {
-                    1.
-                } else {
-                    // InputField waits 100ms before fading an uncleared value.
-                    1. - ease(((now - motion.start) as f32 - 0.1) / 0.2, 0.4)
-                };
                 editor(
                     ui, rect, edit_id, &mut query, &field, visibility, text_alpha,
                 );
@@ -564,23 +576,25 @@ fn editor(
     edit.shrink_clip_rect(layout.text(rect).expand(1.).intersect(rect));
     edit.multiply_opacity(alpha);
     edit.visuals_mut().text_cursor.stroke.color = colors.primary;
-    let response = edit.add(
-        TextEdit::singleline(query)
-            .id(id)
-            .font(layout.font.clone())
-            .interactive(ui.is_enabled())
-            .return_key(None)
-            .text_color(colors.on_surface)
-            .frame(false)
-            .vertical_align(Align::Center)
-            .desired_width(f32::INFINITY)
-            .min_size(vec2(0., rect.height()))
-            .margin(Margin {
-                left: layout.leading.round() as i8,
-                right: layout.trailing.round() as i8,
-                top: 0,
-                bottom: 0,
-            }),
+    // SuperSearchBar's onSearch is empty. Enter submits without dismissal.
+    let (response, _, _) = edit_query(
+        &mut edit,
+        id,
+        query,
+        ui.is_enabled(),
+        Margin {
+            left: layout.leading.round() as i8,
+            right: layout.trailing.round() as i8,
+            top: 0,
+            bottom: 0,
+        },
+        layout.font.clone(),
+        |editor| {
+            editor
+                .text_color(colors.on_surface)
+                .vertical_align(Align::Center)
+                .min_size(vec2(0., rect.height()))
+        },
     );
     if pad.clicked() {
         response.request_focus();
@@ -604,7 +618,7 @@ fn editor(
         if query.is_empty() {
             clear_ui.disable();
         }
-        clear_ui.set_opacity(ui.opacity() * visibility * alpha);
+        clear_ui.set_opacity(ui.opacity() * visibility);
         if clear_ui
             .put(
                 target,
@@ -613,7 +627,7 @@ fn editor(
             .clicked()
         {
             query.clear();
-            TextEdit::store_state(ui.ctx(), id, Default::default());
+            reset_query(ui.ctx(), id);
             response.request_focus();
             ui.ctx().request_repaint();
         }
@@ -623,7 +637,7 @@ fn editor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Key, Modifiers, Popup, RawInput};
+    use egui::{Event, ImeEvent, Key, Modifiers, PointerButton, Popup, RawInput, Shape};
 
     fn desktop_context() -> Context {
         let ctx = Context::default();
@@ -746,6 +760,124 @@ mod tests {
     }
 
     #[test]
+    fn plain_search_filters_commits_and_escape_first_cancels_a_candidate() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        let frame = |pages: &mut Pages, events| {
+            ctx.run(scaled_input(380., events), |ctx| {
+                pages.show_icon_search(ctx);
+            })
+        };
+        frame(&mut pages, vec![]);
+        frame(&mut pages, vec![]);
+        frame(&mut pages, vec![Event::Text("Search".into())]);
+        let previous = pages.matches.clone();
+        assert_eq!(previous.first(), Some(&Symbol::Search));
+        let composing = frame(
+            &mut pages,
+            vec![
+                Event::Ime(ImeEvent::Enabled),
+                Event::Ime(ImeEvent::Preedit("ni".into())),
+            ],
+        );
+        assert!(
+            composing
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "Searchni"))
+        );
+        assert_eq!(pages.query, "Search");
+        assert_eq!(pages.last_query, "Search");
+        assert_eq!(pages.matches, previous);
+        frame(&mut pages, vec![escape(true)]);
+        frame(&mut pages, vec![escape(false)]);
+        assert!(
+            pages.searching
+                && ctx.memory(|m| m.has_focus(Id::new("icon.search.pager").with("query")))
+        );
+        frame(
+            &mut pages,
+            vec![Event::Ime(ImeEvent::Commit("你\n好".into()))],
+        );
+        assert_eq!(pages.query, "Search你 好");
+        assert_eq!(pages.last_query, pages.query);
+        frame(&mut pages, vec![escape(true), escape(false)]);
+        assert!(!pages.searching);
+    }
+
+    #[test]
+    fn plain_search_fades_only_the_editor_and_restores_the_label_before_exit() {
+        let ctx = Context::default();
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        pages.query.push_str("NoMatchingIcon");
+        let current_field = std::cell::Cell::new(Rect::NOTHING);
+        let frame = |pages: &mut Pages, time, events| {
+            ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..scaled_input(380., events)
+                },
+                |ctx| {
+                    pages.show_icon_search(ctx);
+                    // The input widens while Cancel slides out. Inspect its
+                    // bounds during the same pass that recorded the icon.
+                    let pad = Id::new("icon.search.pager").with("query").with("pad");
+                    current_field.set(ctx.read_response(pad).unwrap().rect);
+                },
+            )
+        };
+        let clear_ink = |out: &egui::FullOutput| {
+            let field = current_field.get();
+            out.shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Mesh(m) = &s.shape else {
+                        return None;
+                    };
+                    let bounds = m.calc_bounds();
+                    (field.contains(bounds.center()) && bounds.left() > field.center().x)
+                        .then(|| m.vertices[0].color)
+                })
+                .unwrap()
+        };
+        frame(&mut pages, 0., vec![]);
+        frame(&mut pages, 0.4, vec![]);
+        let text_ink = |out: &egui::FullOutput| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == "NoMatchingIcon" => Some(
+                        t.override_text_color
+                            .unwrap_or(t.fallback_color)
+                            .gamma_multiply(t.opacity_factor)
+                            .a(),
+                    ),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let initial = frame(&mut pages, 0.6, vec![]);
+        let clear = clear_ink(&initial);
+        frame(&mut pages, 1., vec![escape(true), escape(false)]);
+        let fading = frame(&mut pages, 1.19, vec![]);
+        assert_eq!(clear_ink(&fading), clear);
+        assert!(text_ink(&fading) > 0 && text_ink(&fading) < text_ink(&initial));
+        let restored = frame(&mut pages, 1.28, vec![]);
+        assert!(pages.query.is_empty() && pages.search_pager.motion.is_some());
+        assert!(
+            restored
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == TITLE))
+        );
+    }
+
+    #[test]
     fn plain_search_ignores_a_popups_escape_and_a_press_from_a_detached_page() {
         let ctx = Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
@@ -781,6 +913,103 @@ mod tests {
         assert!(pages.searching && pages.query == "Alarm");
         frame(&mut pages, vec![escape(true), escape(false)], false);
         assert!(!pages.searching);
+    }
+
+    #[test]
+    fn covering_menu_owns_text_and_held_back_cannot_close_the_revealed_search() {
+        for glass in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut pages = Pages::default();
+            pages.icon_options(glass, false);
+            pages.toggle_search();
+            let menu = Id::new("search-filter");
+            let frame = |pages: &mut Pages, events, covered| {
+                let _ = ctx.run(scaled_input(380., events), |ctx| {
+                    if covered {
+                        Popup::open_id(ctx, menu);
+                    } else {
+                        Popup::close_id(ctx, menu);
+                    }
+                    pages.show_icon_search(ctx);
+                });
+            };
+            let back = |pressed| Event::Key {
+                key: Key::BrowserBack,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut pages, vec![], false);
+            frame(&mut pages, vec![], false);
+            frame(&mut pages, vec![Event::Text("Alarm".into())], false);
+            frame(
+                &mut pages,
+                vec![Event::Text("menu".into()), back(true)],
+                true,
+            );
+            assert!(pages.searching && pages.query == "Alarm");
+            // egui derives repeat from the key that is still down.
+            frame(&mut pages, vec![back(true)], false);
+            assert!(pages.searching && pages.query == "Alarm");
+            frame(
+                &mut pages,
+                vec![back(false), Event::Text("s".into())],
+                false,
+            );
+            assert_eq!(pages.query, "Alarms");
+            frame(&mut pages, vec![back(true)], false);
+            assert!(!pages.searching && pages.query.is_empty());
+        }
+    }
+
+    #[test]
+    fn mouse_back_already_consumed_by_the_route_cannot_also_close_the_pager() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut pages = Pages::default();
+        pages.icon_options(false, false);
+        pages.toggle_search();
+        let tap = || {
+            [true, false]
+                .map(|pressed| Event::PointerButton {
+                    pos: pos2(80., 150.),
+                    button: PointerButton::Extra1,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        let frame = |pages: &mut Pages, events, consumed| {
+            let _ = ctx.run(scaled_input(380., events), |ctx| {
+                if consumed && ctx.current_pass_index() == 0 {
+                    assert!(miuix::SearchEscape::consume_system_back(ctx));
+                }
+                pages.show_icon_search(ctx);
+            });
+        };
+        frame(&mut pages, vec![], false);
+        frame(&mut pages, vec![], false);
+        frame(&mut pages, tap(), true);
+        assert!(pages.searching);
+        frame(&mut pages, tap(), false);
+        assert!(!pages.searching);
+    }
+
+    #[test]
+    fn enabling_motion_does_not_replay_an_already_completed_search_entry() {
+        for animated_entry in [false, true] {
+            let mut motion = Motion::default();
+            motion.target(true, 0., animated_entry);
+            motion.target(true, 0.05, false);
+            motion.target(true, 0.06, true);
+            let shown = motion.sample(0.06, true);
+            assert_eq!((shown.position, shown.alpha, shown.cancel), (1., 1., 1.));
+            motion.target(false, 0.07, true);
+            assert_eq!(motion.sample(0.07, true).position, 1.);
+            assert_eq!(motion.sample(0.38, true).position, 0.);
+        }
     }
 
     #[test]

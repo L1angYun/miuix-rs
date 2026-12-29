@@ -152,7 +152,7 @@ pub struct ProgressIndicator {
     stroke: f32,
     foreground: Option<Color32>,
     background: Option<Color32>,
-    squircle: bool,
+    squircle: Option<crate::Squircle>,
 }
 
 impl ProgressIndicator {
@@ -174,7 +174,7 @@ impl ProgressIndicator {
             stroke: 4.,
             foreground: None,
             background: None,
-            squircle: true,
+            squircle: None,
         }
     }
 
@@ -213,7 +213,7 @@ impl ProgressIndicator {
 
     /// Set to false for ordinary circular caps.
     pub fn squircle_enabled(mut self, enabled: bool) -> Self {
-        self.squircle = enabled;
+        self.squircle = Some(crate::Squircle::new(enabled));
         self
     }
 
@@ -267,7 +267,11 @@ impl ProgressIndicator {
     fn paint_bar(&self, ui: &Ui, rect: Rect, bg: Color32, fg: Color32, time: f64) {
         let height = rect.height();
         let width = rect.width();
-        let smooth = self.squircle && width > height;
+        let smooth = width > height
+            && self
+                .squircle
+                .unwrap_or_else(|| crate::Squircle::of(ui))
+                .enabled();
         let path = |r: Rect| {
             let extension = if smooth && r.width() > height {
                 DEFAULT_EXTENSION

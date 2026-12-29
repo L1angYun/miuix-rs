@@ -9,7 +9,7 @@ fn due_animation_wakes_once_without_turning_the_next_timer_into_a_poll() {
     let due = Repaint::deadline(start, Duration::ZERO).unwrap();
     let timer = start + Duration::from_millis(33);
     for now in [start, start + Duration::from_millis(8)] {
-        let mut flow = wake.schedule(due.min(timer), now);
+        let mut flow = wake.schedule(due.min(timer), now, |_| unreachable!());
         if cfg!(windows) {
             assert_eq!(flow, ControlFlow::Poll);
             assert!(wake.consume_poll(&StartCause::Poll, &mut flow));
@@ -18,7 +18,10 @@ fn due_animation_wakes_once_without_turning_the_next_timer_into_a_poll() {
             assert_eq!(flow, ControlFlow::WaitUntil(due));
         }
         // A different window's retry must still sleep until its deadline.
-        assert_eq!(wake.schedule(timer, now), ControlFlow::WaitUntil(timer));
+        assert_eq!(
+            wake.schedule(timer, now, |_| unreachable!()),
+            ControlFlow::WaitUntil(timer)
+        );
         let mut external = ControlFlow::Poll;
         assert!(!wake.consume_poll(&StartCause::Poll, &mut external));
         assert_eq!(external, ControlFlow::Poll);
@@ -29,13 +32,93 @@ fn due_animation_wakes_once_without_turning_the_next_timer_into_a_poll() {
 fn frame_wakes_never_override_startup_or_an_exit() {
     let mut wake = FrameWake::default();
     let now = Instant::now();
-    let mut flow = wake.schedule(now, now);
+    let mut flow = wake.schedule(now, now, |_| false);
     assert!(!wake.consume_poll(&StartCause::Init, &mut flow));
     assert!(!wake.consume_poll(&StartCause::Poll, &mut flow));
-    wake.schedule(now, now);
+    wake.schedule(now, now, |_| false);
     flow = ControlFlow::ExitWithCode(5);
     assert!(!wake.consume_poll(&StartCause::Poll, &mut flow));
     assert_eq!(flow, ControlFlow::ExitWithCode(5));
+}
+
+#[cfg(windows)]
+#[test]
+fn sustained_frames_share_one_wake_without_repeated_timer_cancellation() {
+    use super::Message;
+
+    let mut wake = FrameWake::default();
+    let now = Instant::now();
+    let mut flow = wake.schedule(now, now, |_| unreachable!());
+    assert_eq!(flow, ControlFlow::Poll);
+    assert!(wake.consume_poll(&StartCause::Poll, &mut flow));
+
+    for _ in 0..120 {
+        let mut queued = None;
+        let flow = wake.schedule(now, now, |message| {
+            queued = Some(message);
+            true
+        });
+        assert_eq!(flow, ControlFlow::Wait);
+        // A peer draws before the queued task arrives. It must not post a
+        // second wake or consume an unrelated lifecycle notification.
+        assert_eq!(
+            wake.schedule(now, now, |_| unreachable!()),
+            ControlFlow::Wait
+        );
+        let mut external = ControlFlow::Poll;
+        assert!(!wake.consume_poll(&StartCause::Poll, &mut external));
+        let Some(Message::Task(ack)) = queued else {
+            panic!("missing frame acknowledgement");
+        };
+        assert_eq!(std::mem::size_of_val(&*ack), 0);
+        ack();
+    }
+    // The animated owner can be minimized before delivery. Its late wake
+    // must not turn a peer's surface retry into another immediate frame.
+    let mut pending = None;
+    let flow = wake.schedule(now, now, |message| {
+        pending = Some(message);
+        true
+    });
+    assert_eq!(flow, ControlFlow::Wait);
+    let retry = now + Duration::from_millis(33);
+    assert_eq!(
+        wake.schedule(retry, now, |_| unreachable!()),
+        ControlFlow::WaitUntil(retry)
+    );
+    let Some(Message::Task(ack)) = pending else {
+        panic!("missing final wake");
+    };
+    ack();
+    assert_eq!(
+        wake.schedule(retry, now, |_| unreachable!()),
+        ControlFlow::WaitUntil(retry)
+    );
+    // Restarting animation must cancel a real pending timer again.
+    assert_eq!(
+        wake.schedule(now, now, |_| unreachable!()),
+        ControlFlow::Poll
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_proxy_wake_falls_back_to_poll_and_allows_another_post() {
+    let mut wake = FrameWake::default();
+    let now = Instant::now();
+    let mut flow = wake.schedule(now, now, |_| unreachable!());
+    assert!(wake.consume_poll(&StartCause::Poll, &mut flow));
+    for _ in 0..2 {
+        let mut attempted = false;
+        let mut flow = wake.schedule(now, now, |_| {
+            attempted = true;
+            false
+        });
+        assert!(attempted);
+        assert_eq!(flow, ControlFlow::Poll);
+        assert!(wake.consume_poll(&StartCause::Poll, &mut flow));
+        assert_eq!(flow, ControlFlow::Wait);
+    }
 }
 
 #[test]
@@ -128,6 +211,74 @@ fn covered_owner_and_hidden_popup_paints_leave_window_deadlines_alone() {
     colors.expose(now, false, false);
     assert_eq!(main.next, Some(now));
     assert_eq!(colors.next, Some(now));
+}
+
+#[test]
+fn repeated_acquisition_failures_back_off_per_window_and_keep_the_last_frame() {
+    let mut blocked = Repaint::default();
+    let mut peer = Repaint::default();
+    let mut now = Instant::now();
+    let mut output = egui::FullOutput::default();
+    let texture = egui::TextureId::Managed(17);
+    output.textures_delta.free.push(texture);
+    let mut frame = (output, true);
+    for delay in [33, 66, 132, 264, 528, 1000, 1000] {
+        blocked.timed_out(now, frame, None);
+        now += Duration::from_millis(delay);
+        assert_eq!(blocked.next, Some(now));
+        assert!(blocked.wait_for_retry(now - Duration::from_millis(1)));
+        assert!(!blocked.wait_for_retry(now));
+        let pending = blocked.pending.take().unwrap();
+        assert_eq!(pending.after_present, None);
+        frame = pending.output;
+    }
+    assert!(frame.1);
+    assert_eq!(frame.0.textures_delta.free, [texture]);
+    // The peer is animating. Its own retry clock stays independent, even
+    // once the deadline passes and the next egui pass is already overdue.
+    let deadline = Some(now + Repaint::RETRY);
+    for _ in 0..3 {
+        peer.timed_out(now, (egui::FullOutput::default(), false), deadline);
+        now += Repaint::RETRY;
+        assert_eq!(peer.next, Some(now));
+        assert_eq!(peer.pending.take().unwrap().after_present, deadline);
+    }
+}
+
+#[test]
+fn visible_exposure_and_input_shorten_only_extended_retries() {
+    for check in [None, Some(false), Some(true)] {
+        let mut view = Repaint::default();
+        let start = Instant::now();
+        view.timed_out(start, (egui::FullOutput::default(), true), None);
+        let prior = view.pending.take().unwrap();
+        view.timed_out(prior.retry_at, prior.output, prior.after_present);
+        let wake = view.next;
+        let event = prior.retry_at + Duration::from_millis(5);
+        view.expose(event, false, true);
+        assert_eq!(view.next, wake);
+        let soon = event + Repaint::RETRY;
+        if let Some(check_window) = check {
+            if check_window {
+                view.invalidate_layout();
+            }
+            view.request(event, check_window);
+            assert_eq!(view.next, Some(if check_window { event } else { soon }));
+        } else {
+            view.expose(event, true, true);
+            assert_eq!(view.next, Some(soon));
+        }
+        // A later OS paint must not postpone recovery or replace a DPI change.
+        view.expose(event + Duration::from_millis(1), true, true);
+        assert!(view.wait_for_retry(event));
+        assert_eq!(view.next, Some(soon));
+        assert!(!view.wait_for_retry(soon));
+        let saved = view.pending.take().unwrap();
+        assert_eq!(saved.stale, check == Some(true));
+        assert_eq!(saved.after_present, check.map(|_| event));
+        view.timed_out(soon, saved.output, saved.after_present);
+        assert_eq!(view.next, Some(soon + Repaint::RETRY));
+    }
 }
 
 #[test]
@@ -261,4 +412,52 @@ fn repeated_dpi_retries_keep_only_the_latest_full_atlas_and_its_patches() {
         assert_eq!(updates[2].0, atlas);
         assert_eq!(updates[2].1.pos, Some([0, 0]));
     }
+}
+
+#[test]
+fn expired_masks_are_not_uploaded_when_a_stale_surface_recovers() {
+    use egui::{Color32, ColorImage, FullOutput, TextureId, TextureOptions, epaint::ImageDelta};
+
+    let mut view = Repaint::default();
+    let mut frame = (FullOutput::default(), false);
+    for n in 1..=32 {
+        let mut current = FullOutput::default();
+        let id = TextureId::Managed(n);
+        let pixel = || ColorImage::filled([1, 1], Color32::WHITE);
+        current.textures_delta.set.extend([
+            (id, ImageDelta::full(pixel(), TextureOptions::LINEAR)),
+            (
+                id,
+                ImageDelta::partial([0, 0], pixel(), TextureOptions::LINEAR),
+            ),
+        ]);
+        if n > 1 {
+            // The prior scale's icon may still be referenced by this pass.
+            current.textures_delta.free.push(TextureId::Managed(n - 1));
+        }
+        view.timed_out(Instant::now(), frame, None);
+        view.invalidate_layout();
+        frame = view.pending.take().unwrap().refresh((current, false));
+        let uploads = &frame.0.textures_delta.set;
+        assert_eq!(uploads.len(), if n == 1 { 2 } else { 4 });
+        assert_eq!(uploads[0].0, TextureId::Managed(n.saturating_sub(1).max(1)));
+        assert_eq!(uploads.last().unwrap().0, id);
+    }
+    // No new uploads. The last old scale is now safe to discard too.
+    view.timed_out(Instant::now(), frame, None);
+    view.invalidate_layout();
+    let retry = view.pending.take().unwrap();
+    let (out, _) = retry.refresh((FullOutput::default(), false));
+    let delta = out.textures_delta;
+    assert_eq!(delta.set.len(), 2);
+    assert!(
+        delta
+            .set
+            .iter()
+            .all(|(id, _)| *id == TextureId::Managed(32))
+    );
+    assert_eq!(
+        delta.free,
+        (1..32).map(TextureId::Managed).collect::<Vec<_>>()
+    );
 }

@@ -57,6 +57,200 @@ fn press(pos: Pos2) -> Vec<Event> {
     ]
 }
 
+#[derive(Default)]
+struct SnappingList {
+    offset: f32,
+    landing: f32,
+    seeks: usize,
+}
+
+impl ScrollBarAdapter for SnappingList {
+    fn scroll_offset(&self) -> f32 {
+        self.offset
+    }
+    fn viewport_size(&self) -> f32 {
+        200.
+    }
+    fn content_size(&self) -> f32 {
+        1000.
+    }
+    fn scroll_to(&mut self, _: f32) {
+        self.seeks += 1;
+        self.offset = self.landing;
+    }
+}
+
+fn scrub(
+    ctx: &Context,
+    time: f64,
+    events: Vec<Event>,
+    title: &mut crate::TopAppBarState,
+    adapter: &mut dyn ScrollBarAdapter,
+) {
+    let mut input = RawInput {
+        time: Some(time),
+        events,
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120., 200.))),
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .native_pixels_per_point = Some(2.);
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default()
+            .frame(Frame::NONE)
+            .show(ctx, |ui| {
+                title.advance(ui);
+                let view = ui.max_rect();
+                let response = VerticalScrollBar::new()
+                    .fade(false)
+                    .right_to_left(true)
+                    .attach_adapter_with_top_app_bar(ui, Id::new("title"), view, adapter, title)
+                    .unwrap();
+                if response.changed() {
+                    ctx.request_discard("verify that a title relayout cannot seek twice");
+                }
+            });
+    });
+}
+
+fn lift(pos: Pos2) -> Event {
+    Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    }
+}
+
+#[test]
+fn dragging_tracks_real_row_landings_and_does_not_restart_the_title_spring() {
+    let ctx = Context::default();
+    let mut bar = crate::TopAppBarState::new(64.);
+    let mut list = SnappingList::default();
+    let at = |y| pos2(6., y);
+    scrub(&ctx, 0., vec![], &mut bar, &mut list);
+    scrub(&ctx, 0.01, press(at(20.)), &mut bar, &mut list);
+    assert_eq!(list.seeks, 0);
+    list.landing = 4.;
+    scrub(
+        &ctx,
+        0.02,
+        vec![Event::PointerMoved(at(40.))],
+        &mut bar,
+        &mut list,
+    );
+    assert_eq!(list.seeks, 1);
+    assert_eq!(bar.content_offset(), -4.);
+    assert!(bar.is_snapping());
+    list.landing = 8.;
+    scrub(
+        &ctx,
+        0.07,
+        vec![Event::PointerMoved(at(60.))],
+        &mut bar,
+        &mut list,
+    );
+    assert_eq!(list.seeks, 2);
+    scrub(&ctx, 0.12, vec![], &mut bar, &mut list);
+    let expected = 64. * (1. - 3. * (-2_f32).exp());
+    assert!((bar.height_offset() + expected).abs() < 1e-4);
+    scrub(&ctx, 1., vec![], &mut bar, &mut list);
+    assert_eq!((bar.height_offset(), bar.content_offset()), (-64., -8.));
+    assert_eq!(bar.scroll_offset(), 72.);
+
+    // Exactly half a physical pixel counts as the start, even on a 2x display.
+    list.landing = 0.25;
+    scrub(
+        &ctx,
+        1.01,
+        vec![Event::PointerMoved(at(20.)), lift(at(14.))],
+        &mut bar,
+        &mut list,
+    );
+    assert_eq!(list.seeks, 3);
+    assert_eq!(bar.content_offset(), 0.);
+    assert!(bar.is_snapping());
+    scrub(&ctx, 1.06, vec![], &mut bar, &mut list);
+    assert!((bar.height_offset() + 64. * 2. * (-1_f32).exp()).abs() < 1e-4);
+    scrub(&ctx, 2., vec![], &mut bar, &mut list);
+    assert_eq!(bar.scroll_offset(), 0.);
+    assert!(!bar.is_snapping());
+    assert_eq!(bar.settle_deadline(), None);
+}
+
+#[test]
+fn track_jumps_use_visual_offsets_and_leave_pinned_titles_alone() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut offset = 800.;
+    let mut list = ScrollOffsetAdapter::new(&mut offset, 1000., 200.).reverse_layout(true);
+    let mut title = crate::TopAppBarState::new(64.);
+    scrub(&ctx, 0., vec![], &mut title, &mut list);
+    let middle = pos2(6., 100.);
+    let mut click = press(middle);
+    click.push(lift(middle));
+    scrub(&ctx, 0.02, click, &mut title, &mut list);
+    assert_eq!(list.scroll_offset(), 400.);
+    assert_eq!(
+        (title.height_offset(), title.content_offset()),
+        (-64., -400.)
+    );
+    assert!(!title.is_snapping());
+    title.set_travel(0.);
+    let top = pos2(6., 10.);
+    scrub(&ctx, 0.04, press(top), &mut title, &mut list);
+    scrub(&ctx, 0.06, vec![lift(top)], &mut title, &mut list);
+    assert_eq!(list.scroll_offset(), 0.);
+    assert_eq!(title.content_offset(), -400.);
+}
+
+#[test]
+fn a_quantized_seek_can_update_the_title_without_changing_the_list() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut title = crate::TopAppBarState::new(64.);
+    // 0.75 physical pixels is already away from the top.
+    let mut list = SnappingList {
+        offset: 0.375,
+        landing: 0.375,
+        seeks: 0,
+    };
+    scrub(&ctx, 0., vec![], &mut title, &mut list);
+    assert_eq!(title.height_offset(), 0.);
+    scrub(&ctx, 0.02, press(pos2(6., 100.)), &mut title, &mut list);
+    assert_eq!(list.seeks, 1);
+    assert_eq!(
+        (title.height_offset(), title.content_offset()),
+        (-64., -0.375)
+    );
+}
+
+#[test]
+fn release_without_motion_settles_once_but_focus_loss_does_not() {
+    for cancelled in [false, true] {
+        let ctx = Context::default();
+        let mut bar = crate::TopAppBarState::from_scroll_offset(64., 20.);
+        let mut list = SnappingList::default();
+        let top = pos2(6., 20.);
+        scrub(&ctx, 0., vec![], &mut bar, &mut list);
+        scrub(&ctx, 0.02, press(top), &mut bar, &mut list);
+        let end = if cancelled {
+            Event::WindowFocused(false)
+        } else {
+            lift(top)
+        };
+        scrub(&ctx, 0.04, vec![end], &mut bar, &mut list);
+        assert_eq!(bar.settle_deadline(), (!cancelled).then_some(0.04));
+        scrub(&ctx, 0.05, vec![], &mut bar, &mut list);
+        scrub(&ctx, 1., vec![], &mut bar, &mut list);
+        assert_eq!(bar.scroll_offset(), if cancelled { 20. } else { 0. });
+        assert_eq!(list.seeks, 0);
+    }
+}
+
 #[test]
 fn resizing_a_held_thumb_recomputes_the_scale_for_both_axes_and_directions() {
     fn run<const H: bool>(rtl: bool) {

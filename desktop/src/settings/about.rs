@@ -9,8 +9,8 @@ mod tests;
 
 use super::{REPOSITORY, Settings, brand, glass_group};
 use egui::{
-    Align, Color32, CursorIcon, Galley, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense,
-    Shape, Ui, Vec2, WidgetInfo, WidgetType, emath::TSTransform, pos2, vec2,
+    Align, Color32, CursorIcon, Galley, Pos2, Rect, Response, Sense, Shape, Ui, Vec2, WidgetInfo,
+    WidgetType, emath::TSTransform, pos2, vec2,
 };
 use miuix::{
     ArrowPreference, Button, Colors, Dialog, GlassBottomSheet, GlassDropdownPreference,
@@ -116,7 +116,13 @@ impl Header {
         };
         // AboutContent adds both offsets to the same PaddingValues. Compose
         // rounds the combined padding only once, even at fractional density.
-        let logo = bar.center_bottom() + vec2(0., dp(40. + 52.) + dp(TILE) * 0.5);
+        // Column centers the tile at an integer pixel before the scroll
+        // layer scales it. An odd spare pixel goes to the left.
+        let free_px = (bar.width() * ppp).round() - (TILE * ppp).round();
+        let logo = pos2(
+            dp(bar.left()) + (free_px * 0.5).round() / ppp + dp(TILE) * 0.5,
+            bar.bottom() + dp(40. + 52.) + dp(TILE) * 0.5,
+        );
         let title_top = logo.y + dp(TILE) * 0.5 + dp(12.);
         let (title, title_center) =
             label(NAME, TextStyle::new(35.).bold(), Color32::WHITE, title_top);
@@ -173,7 +179,12 @@ impl Header {
             layer(fade).add(shape);
         };
         let fade = stage(0.35);
-        brand::paint(&layer(fade), self.logo, 1. - 0.05 * fade);
+        brand::paint(
+            &layer(fade),
+            self.logo,
+            1. - 0.05 * fade,
+            miuix::Squircle::of(ui),
+        );
         if stage(0.20) < 1. {
             let mut text = self.title.clone();
             let origin = self.title_center - text.rect.center().to_vec2();
@@ -327,7 +338,10 @@ impl Settings {
             preset,
             colors.dark,
             state.full,
-            header.background.size(),
+            // Match the physical raster extent used by Background::paint.
+            // A fractional scale can leave the logical bounds off by a
+            // fraction of a pixel after egui rounds its layout.
+            (header.background.size() * ui.pixels_per_point()).round(),
             phase,
             palette,
         );
@@ -422,15 +436,8 @@ impl About {
 
     fn overlays(&mut self, ui: &Ui, blur: bool, license: &mut bool) {
         let ctx = ui.ctx();
-        let mouse_back = ctx.current_pass_index() == 0
-            && ctx.input(|i| i.pointer.button_pressed(PointerButton::Extra1));
-        if (self.sheet || *license)
-            && !egui::Popup::is_any_open(ctx)
-            && (mouse_back || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::BrowserBack)))
-        {
-            self.sheet = false;
-            *license = false;
-        }
+        // The picker, sheet and dialog arbitrate Back in stack order. A
+        // second page-level handler would also close the sheet on key repeat.
         let mut panel = GlassBottomSheet::new(ui.id().with("about.effect"))
             .title("Background Effect")
             .inside_margin(Vec2::ZERO);
@@ -448,12 +455,7 @@ impl About {
                 if blur {
                     variant = variant.backdrop_texture(crate::gpu::OVERLAY_GLASS);
                 }
-                let menu = variant.show(ui);
-                if mouse_back && menu.expanded {
-                    egui::Popup::close_id(ctx, egui::Popup::default_response_id(&menu.response));
-                    menu.response.request_focus();
-                    ctx.request_repaint();
-                }
+                variant.show(ui);
                 ui.add(SwitchPreference::new(
                     "Dynamic Background",
                     &mut self.dynamic,

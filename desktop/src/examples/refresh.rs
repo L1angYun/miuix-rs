@@ -3,10 +3,11 @@
 // Adapted from example/shared PullToRefreshPage.kt (Apache-2.0).
 
 use super::{Examples, OPTIONS, group};
+use crate::routes::header::Header;
 use egui::{FontId, RichText, Ui, UiBuilder, vec2};
 use miuix::{
-    Colors, GlassTopAppBar, IconButton, Preference, PullToRefresh, SliderPreference,
-    SpinnerPreference, Symbol, TopAppBar, VerticalScrollBar, typography::TextStyles,
+    Colors, IconButton, Preference, PullToRefresh, SliderPreference, SpinnerPreference, Symbol,
+    VerticalScrollBar, typography::TextStyles,
 };
 
 #[cfg(test)]
@@ -39,24 +40,18 @@ impl Default for RefreshDemo {
 
 impl Examples {
     pub fn show_refresh(&mut self, ui: &mut Ui, show_top: bool) -> bool {
-        self.show_refresh_styled(ui, show_top, true, true)
+        self.show_refresh_styled(ui, Header::unobstructed(show_top, true, true))
     }
 
-    pub fn show_refresh_styled(
-        &mut self,
-        ui: &mut Ui,
-        show_top: bool,
-        glass: bool,
-        blur: bool,
-    ) -> bool {
+    pub(crate) fn show_refresh_styled(&mut self, ui: &mut Ui, chrome: Header) -> bool {
         ui.spacing_mut().item_spacing = vec2(12., 0.);
         ui.style_mut().override_font_id = Some(FontId::proportional(17.));
-        self.refresh.show(ui, show_top, glass, blur)
+        self.refresh.show(ui, chrome)
     }
 }
 
 impl RefreshDemo {
-    fn show(&mut self, ui: &mut Ui, show_top: bool, glass: bool, blur: bool) -> bool {
+    fn show(&mut self, ui: &mut Ui, chrome: Header) -> bool {
         let now = ui.input(|i| i.time);
         if self.refreshing && now >= self.finish {
             self.refreshing = false;
@@ -64,16 +59,9 @@ impl RefreshDemo {
         }
 
         let viewport = ui.available_rect_before_wrap();
-        let wide = viewport.width() >= 840.
-            || (viewport.width() >= 600. && viewport.height() < 1.2 * viewport.width());
-        let bar = GlassTopAppBar::new(TITLE).expandable(!wide);
-        // Both styles have the same title and inset. The compact classic
-        // variant omits the 4-point bottom margin.
-        let top = if show_top {
-            12. + bar.expanded_height(ui) - if !glass && wide { 4. } else { 0. }
-        } else {
-            12.
-        };
+        let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
+        let (fixed, travel) = chrome.dimensions(ui, TITLE, wide);
+        let top = 12. + fixed + travel;
         let scrollbar = VerticalScrollBar::new().track_padding_f32(egui::epaint::MarginF32 {
             top,
             bottom: 12.,
@@ -85,6 +73,10 @@ impl RefreshDemo {
             .scroll_bar(Some(scrollbar))
             .refresh_threshold(self.threshold)
             .show_with_state(ui, |ui, state| {
+                // pageScrollModifiers lets the title collapse before the list
+                // scrolls, even when all six initial rows fit. Measure against
+                // the current list viewport, which excludes the pull indicator.
+                ui.set_min_height(ui.available_height() + travel);
                 ui.add_space(top);
                 group(ui, "", 0, |ui| {
                     let percent = (state.full_drag_progress * 100.) as u32;
@@ -125,29 +117,29 @@ impl RefreshDemo {
         // buttons stationary while the large title collapses with the list.
         let mut back = false;
         let mut manual = false;
-        if show_top {
+        if chrome.enabled {
             let mut header =
                 ui.new_child(UiBuilder::new().id_salt("refresh-bar").max_rect(viewport));
             let offset = output.scroll.state.offset.y;
-            if glass {
-                let bar = crate::routes::header::glass_material(bar, blur);
-                bar.scroll_offset(offset).show(
-                    &mut header,
-                    |nav| back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked(),
-                    |actions| manual = actions.icon_button(Symbol::Refresh, "Refresh").clicked(),
-                );
+            if chrome.glass {
+                chrome
+                    .glass_bar(TITLE, wide)
+                    .scroll_offset(offset)
+                    .overscroll_offset(output.state.overscroll_offset())
+                    .show(
+                        &mut header,
+                        |nav| back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked(),
+                        |actions| {
+                            manual = actions.icon_button(Symbol::Refresh, "Refresh").clicked()
+                        },
+                    );
             } else {
-                let large_height = (bar.expanded_height(&header) - 64.).max(1.);
-                let mut classic = TopAppBar::new(TITLE).collapsed_fraction(offset / large_height);
-                if wide {
-                    classic = classic.small();
-                }
-                if blur {
-                    classic = classic.backdrop_texture(crate::gpu::NAV_BLUR);
-                }
+                let classic = chrome
+                    .classic_bar(TITLE, wide)
+                    .collapsed_fraction(offset / travel.max(1.));
                 let colors = Colors::of(&header);
                 let (inset, _) = header.allocate_exact_size(
-                    vec2(header.available_width(), GlassTopAppBar::MIN_TOP_INSET),
+                    vec2(header.available_width(), chrome.bar_top),
                     egui::Sense::hover(),
                 );
                 header.painter().rect_filled(inset, 0., colors.surface);

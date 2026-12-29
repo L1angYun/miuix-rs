@@ -9,7 +9,7 @@
 //! backdrop. Without either, the bar uses the theme surface container.
 
 use crate::{
-    Badge, EdgeStroke, Palette,
+    Badge, EdgeStroke, GlassShadow, GlassShape, Palette,
     geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
     navigation::{Insets, centered},
 };
@@ -21,6 +21,7 @@ use std::f32::consts::TAU;
 
 mod backdrop;
 mod caption;
+mod effect;
 mod insets;
 mod layout;
 mod motion;
@@ -114,12 +115,18 @@ impl<'a> Badges<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BarCorners {
+    Uniform(Option<f32>),
+    Custom(GlassShape),
+}
+
 /// Equal-width destinations with an animated indicator. Dragging previews the
 /// hovered destination and commits only on release. Empty captions omit text.
 #[must_use = "Add this widget to a Ui with ui.add(...)"]
 pub struct GlassNavigationBar<'a> {
-    selected: &'a mut usize,
-    labels: &'a [&'a str],
+    selected: Option<&'a mut usize>,
+    pub(crate) labels: &'a [&'a str],
     descriptions: Vec<Option<&'a str>>,
     icons: &'a [&'a str],
     paint_icon: Option<Box<IconPainter<'a>>>,
@@ -132,11 +139,14 @@ pub struct GlassNavigationBar<'a> {
     min_height: f32,
     backdrop: Option<Color32>,
     backdrop_texture: Option<TextureId>,
-    radius: Option<f32>,
+    effect: Option<Box<crate::GlassEffect<'a>>>,
+    corners: BarCorners,
     extension: f32,
     squircle: bool,
+    inherit_squircle: bool,
     surface_alpha: f32,
     pub(crate) stroke: BarStroke,
+    pub(crate) shadow: Option<GlassShadow>,
     dynamic: Option<bool>,
     selected_color: Option<Color32>,
     unselected_color: Option<Color32>,
@@ -152,7 +162,15 @@ impl<'a> GlassNavigationBar<'a> {
     /// The example app uses 24 points on either side and 21 below.
     pub fn new(selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
         Self {
-            selected,
+            selected: Some(selected),
+            ..Self::actions(labels)
+        }
+    }
+
+    /// The action row uses the same item layout without a selected destination.
+    pub(crate) fn actions(labels: &'a [&'a str]) -> Self {
+        Self {
+            selected: None,
             labels,
             descriptions: Vec::new(),
             icons: &[],
@@ -166,11 +184,14 @@ impl<'a> GlassNavigationBar<'a> {
             min_height: HEIGHT,
             backdrop: None,
             backdrop_texture: None,
-            radius: None,
+            effect: None,
+            corners: BarCorners::Uniform(None),
             extension: DEFAULT_EXTENSION,
             squircle: true,
+            inherit_squircle: true,
             surface_alpha: 1.0,
             stroke: BarStroke::Width(0.8),
+            shadow: Some(GlassShadow::FLOAT),
             dynamic: None,
             selected_color: None,
             unselected_color: None,
@@ -276,9 +297,22 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
+    /// Set the outer shape for the face, rim, shadow and child clip.
+    /// Logical corners follow the layout direction. Use [GlassShape::absolute]
+    /// for physical left/right corners. The indicator keeps its capsule shape.
+    ///
+    /// This also sets the corner extension. Calling [Self::corner_extension]
+    /// afterwards overrides that span without replacing the four radii.
+    pub fn shape(mut self, shape: GlassShape) -> Self {
+        self.extension = shape.extension;
+        self.corners = BarCorners::Custom(shape);
+        self
+    }
+
     /// Override the capsule's default radius of half its measured height.
+    /// Replaces a previously supplied [Self::shape] with a uniform radius.
     pub fn corner_radius(mut self, radius: f32) -> Self {
-        self.radius = Some(radius.max(0.0));
+        self.corners = BarCorners::Uniform(Some(radius.max(0.0)));
         self
     }
 
@@ -290,9 +324,10 @@ impl<'a> GlassNavigationBar<'a> {
         self
     }
 
-    /// Use the host's squircle setting for the body, indicator and badges.
+    /// Override the inherited [crate::Squircle] for the body, indicator and badges.
     /// When disabled, all corners are circular regardless of corner extension.
     pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.inherit_squircle = false;
         self.squircle = enabled;
         self
     }
@@ -315,6 +350,19 @@ impl<'a> GlassNavigationBar<'a> {
     /// the rim independently of the shadow. The last stroke setter wins.
     pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
         self.stroke = BarStroke::Custom(stroke.into());
+        self
+    }
+
+    /// Set the capsule shadow independently of the rim and trailing action.
+    /// The default is [GlassShadow::FLOAT]. Pass `None` to remove it. Offsets
+    /// and radius use [GlassShadow]'s design units (three per logical point).
+    pub fn shadow_style(mut self, shadow: impl Into<Option<GlassShadow>>) -> Self {
+        self.shadow = shadow.into().filter(|s| {
+            s.color.a() != 0
+                && s.offset.is_finite()
+                && s.radius.is_finite()
+                && s.dispersion.is_finite()
+        });
         self
     }
 
@@ -437,26 +485,32 @@ fn surface(
     color: Color32,
     dark: bool,
     style: &GlassNavigationBar<'_>,
-) {
-    if style.surface_alpha <= 0.0 || !painter.is_visible() {
-        return;
+    rtl: bool,
+) -> Option<std::sync::Arc<crate::material::clip::PreparedClip>> {
+    // An invisible material can still have visible content to clip.
+    let custom = matches!(style.corners, BarCorners::Custom(_));
+    if !painter.is_visible() || (!custom && style.surface_alpha <= 0.0) {
+        return None;
     }
     let mut painter = painter.clone();
     painter.multiply_opacity(style.surface_alpha);
-    let radius = style.radius.unwrap_or(bar.height() / 2.);
+    let radii = match style.corners {
+        BarCorners::Uniform(radius) => [radius.unwrap_or(bar.height() / 2.); 4],
+        BarCorners::Custom(shape) => shape.radii(bar.size(), rtl),
+    };
     let extension = if style.squircle { style.extension } else { 1. };
-    if style.backdrop_texture.is_none() {
+    if !custom && style.backdrop_texture.is_none() && style.shadow == Some(GlassShadow::FLOAT) {
         let shadow = egui::epaint::Shadow {
             blur: 24,
             color: Color32::from_black_alpha(13),
             ..Default::default()
         }
-        .as_shape(bar, radius.round() as u8);
+        .as_shape(bar, radii[0].round() as u8);
         if !painter
             .clip_rect()
             .intersects(shadow.visual_bounding_rect())
         {
-            return;
+            return None;
         }
         painter.add(shadow);
     }
@@ -465,10 +519,14 @@ fn surface(
         bar,
         style.backdrop_texture,
         color,
-        radius,
-        extension,
+        backdrop::Outline {
+            radii,
+            extension,
+            custom,
+        },
         style.stroke.resolve(dark),
-    );
+        style.shadow,
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -542,28 +600,22 @@ type PointerEvent = (egui::Pos2, TouchPhase, Option<Contact>);
 
 pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, PointerEvent)> {
     use egui::{Event, PointerButton};
-    // Some platforms queue the touch before its pointer echo and some
-    // queue it after. Each start belongs to at most one primary press.
+    // Suppress one synthetic press per matching touch, keeping the
+    // original order of all native starts. A secondary contact can share
+    // the next primary's position without having its own pointer echo.
     let mut touch_stream = input.any_touches();
     let mut starts: Vec<_> = input
         .events
         .iter()
-        .enumerate()
-        .filter_map(|(order, event)| match *event {
-            Event::Touch {
-                device_id,
-                id,
-                pos,
-                phase,
-                ..
-            } => {
+        .filter_map(|event| match *event {
+            Event::Touch { pos, phase, .. } => {
                 touch_stream = true;
-                (phase == TouchPhase::Start).then_some((pos, (device_id, id), order))
+                (phase == TouchPhase::Start).then_some(pos)
             }
             _ => None,
         })
         .collect();
-    let mut events: Vec<_> = input
+    input
         .events
         .iter()
         .enumerate()
@@ -575,11 +627,11 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
                     pressed: true,
                     ..
                 } => {
-                    let contact = starts
-                        .iter()
-                        .position(|(down, _, _)| *down == pos)
-                        .map(|i| starts.remove(i).1);
-                    Some((pos, TouchPhase::Start, contact))
+                    if let Some(i) = starts.iter().position(|&down| down == pos) {
+                        starts.swap_remove(i);
+                        return None;
+                    }
+                    Some((pos, TouchPhase::Start, None))
                 }
                 Event::PointerButton {
                     pos,
@@ -608,22 +660,12 @@ pub(crate) fn navigation_events(input: &egui::InputState) -> Vec<(usize, Pointer
                     pos,
                     phase,
                     ..
-                } if phase != TouchPhase::Start => Some((pos, phase, Some((device_id, id)))),
+                } => Some((pos, phase, Some((device_id, id)))),
                 _ => None,
             }?;
             Some((order, pointer))
         })
-        .collect();
-    // Keep unpaired native touch starts in their original event order.
-    if !starts.is_empty() {
-        events.extend(
-            starts
-                .into_iter()
-                .map(|(pos, contact, order)| (order, (pos, TouchPhase::Start, Some(contact)))),
-        );
-        events.sort_unstable_by_key(|(order, _)| *order);
-    }
-    events
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -634,7 +676,7 @@ struct Gesture {
     origin: f32,
     down: f32,
     last: f32,
-    slot: f32,
+    slot_px: f32,
     grab: f32,
     current: usize,
     pressed: usize,
@@ -653,8 +695,17 @@ struct DragLayout {
     slop: f32,
 }
 
-fn index_at(x: f32, slot: f32, count: usize) -> usize {
-    (((x - INSET) / slot) as usize).min(count - 1)
+impl DragLayout {
+    // Compose compares positions and slop in physical pixels. Converting
+    // the difference instead can lose a pixel boundary at fractional DPI.
+    fn delta_px(self, x: f32, origin: f32) -> f32 {
+        self.sign * (x * self.density - origin * self.density)
+    }
+
+    fn index_at(self, x: f32, origin: f32, slot_px: f32) -> usize {
+        let offset = self.delta_px(x, origin) - INSET * self.density;
+        ((offset / slot_px) as usize).min(self.count - 1)
+    }
 }
 
 fn at_slot(i: usize, slot: f32) -> [f32; 2] {
@@ -703,7 +754,8 @@ fn drag_target(
     changed: bool,
     density: f32,
 ) -> [f32; 2] {
-    let start = left.clamp(0., (bar - width).max(0.));
+    let limit = (bar - width).max(0.);
+    let start = left.clamp(0., limit);
     let end = start + width;
     let trail = if changed {
         0.
@@ -711,7 +763,9 @@ fn drag_target(
         (delta.abs() * 4.).min(60. / density)
     };
     [
-        if delta > 0. && end < bar {
+        // At fractional densities (bar - width) + width can be less
+        // than bar by one ulp. A clamped chip must never grow a trail.
+        if delta > 0. && start < limit {
             start - trail
         } else {
             start
@@ -733,6 +787,7 @@ struct Motion {
     scale: Spring,
     fill: Spring,
     gesture: Option<Gesture>,
+    input_rtl: bool,
     armed: [Option<usize>; 2],
     focus_target: Option<usize>,
     feedback: Option<(usize, bool)>,
@@ -749,6 +804,7 @@ impl Motion {
             scale: Spring::at(1.),
             fill: Spring::default(),
             gesture: None,
+            input_rtl: false,
             armed: [None; 2],
             focus_target: None,
             feedback: None,
@@ -773,7 +829,12 @@ impl Motion {
 
     fn press(&mut self, x: f32, layout: DragLayout, contact: Option<Contact>) {
         let local = layout.sign * (x - layout.edge);
-        let current = index_at(local, layout.slot, layout.count);
+        let content_px = (layout.width * layout.density).round() - 2. * INSET * layout.density;
+        if content_px <= 0. {
+            return;
+        }
+        let slot_px = content_px / layout.count as f32;
+        let current = layout.index_at(x, layout.edge, slot_px);
         let target = at_slot(current, layout.slot);
         // A release and the next down may arrive between two animation
         // frames. The old drag's pending stretch reset belongs to it alone.
@@ -786,7 +847,7 @@ impl Motion {
             origin: layout.edge,
             down: x,
             last: x,
-            slot: layout.slot,
+            slot_px,
             grab: local - target[0],
             current,
             pressed: current,
@@ -799,9 +860,9 @@ impl Motion {
         let Some(mut drag) = self.gesture else { return };
         // Selection uses the press-time slots. Only the floating chip follows
         // a relocated or resized bar during the gesture.
-        drag.pressed = index_at(layout.sign * (x - drag.origin), drag.slot, layout.count);
-        if drag.following || (x - drag.down).abs() >= layout.slop {
-            let delta = layout.sign * (x - drag.last);
+        drag.pressed = layout.index_at(x, drag.origin, drag.slot_px);
+        if drag.following || layout.delta_px(x, drag.down).abs() >= layout.slop * layout.density {
+            let delta = layout.delta_px(x, drag.last) / layout.density;
             let changed = drag.current != drag.pressed;
             let target = drag_target(
                 layout.sign * (x - layout.edge) - drag.grab,
@@ -829,11 +890,7 @@ impl Motion {
 
     fn release(&mut self, x: f32, layout: DragLayout) -> Option<usize> {
         let drag = self.gesture.take()?;
-        Some(index_at(
-            layout.sign * (x - drag.origin),
-            drag.slot,
-            layout.count,
-        ))
+        Some(layout.index_at(x, drag.origin, drag.slot_px))
     }
 
     // egui synthesizes a click on every key-down, including OS repeats.
@@ -843,10 +900,10 @@ impl Motion {
         ui: &Ui,
         items: &[Response],
         index: usize,
+        rtl: bool,
         activations: &mut Vec<(usize, usize)>,
     ) {
         self.armed = self.armed.map(|slot| slot.filter(|owner| *owner == index));
-        let rtl = ui.layout().prefer_right_to_left();
         let mut focus = index;
         let mut arrow = false;
         let mut moved = false;
@@ -933,6 +990,7 @@ impl Widget for GlassNavigationBar<'_> {
 }
 
 struct BarLayout {
+    rtl: bool,
     width: f32,
     center_shift: f32,
     gap: f32,
@@ -953,7 +1011,10 @@ impl GlassNavigationBar<'_> {
     fn measure(&self, ui: &Ui) -> BarLayout {
         let n = self.labels.len();
         let available = ui.available_width();
-        let (left, right) = self.side_padding(ui);
+        // A slot can be packed in the opposite direction from the ambient
+        // reading order. Resolve it once for layout, input and physical corners.
+        let rtl = crate::controls::reading_rtl(ui);
+        let (left, right) = self.side_padding(ui, rtl);
         let width = if available.is_finite() {
             available.max(0.)
         } else {
@@ -961,7 +1022,6 @@ impl GlassNavigationBar<'_> {
         };
         let ppp = ui.pixels_per_point();
         let pixels = |value: f32| (value * ppp).round() / ppp;
-        let rtl = ui.layout().prefer_right_to_left();
         let usable = (width - left - right - 2. * self.margin).max(0.);
         let w = usable.min(pixels(self.limit));
         // GlassNavigationBarLayout uses placeRelative((width - groupWidth) / 2).
@@ -985,8 +1045,9 @@ impl GlassNavigationBar<'_> {
             bounds.right() - width * 0.5
         };
         let row_start = center + center_shift - w * 0.5 + INSET;
-        let row = layout::Row::measure(ui, self, w, row_start, label_size, platform);
+        let row = layout::Row::measure(ui, self, w, row_start, label_size, platform, rtl);
         BarLayout {
+            rtl,
             width,
             center_shift,
             gap: self.bottom_padding(ui),
@@ -1001,6 +1062,9 @@ impl GlassNavigationBar<'_> {
     }
 
     pub(crate) fn render(mut self, ui: &mut Ui, action: Option<&mut Option<usize>>) -> Response {
+        if self.inherit_squircle {
+            self.squircle = crate::Squircle::of(ui).enabled();
+        }
         let mut action = action;
         if let Some(fired) = action.as_deref_mut() {
             *fired = None;
@@ -1008,9 +1072,20 @@ impl GlassNavigationBar<'_> {
         let actions = action.is_some();
         let n = self.labels.len();
         if n == 0 {
-            return ui.allocate_response(Vec2::ZERO, Sense::hover());
+            // GlassNavigationBar.kt returns before measuring the row.
+            // Even a zero-size allocation would advance by item_spacing.
+            let id = ui.next_auto_id();
+            ui.skip_ahead_auto_ids(1);
+            let mut response = ui.interact(
+                Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
+                id,
+                Sense::hover(),
+            );
+            response.intrinsic_size = Some(Vec2::ZERO);
+            return response;
         }
         let BarLayout {
+            rtl,
             width,
             center_shift,
             gap,
@@ -1022,7 +1097,6 @@ impl GlassNavigationBar<'_> {
             row,
             platform,
         } = self.measure(ui);
-        let rtl = ui.layout().prefer_right_to_left();
         let visual_index = |i: usize| if rtl { n - 1 - i } else { i };
         let ppp = ui.pixels_per_point();
         let pixels = |value: f32| (value * ppp).round() / ppp;
@@ -1038,12 +1112,33 @@ impl GlassNavigationBar<'_> {
             vec2(w, height),
         );
         let id = response.id.with(("glass", n, actions, rtl));
-        let mut active = (*self.selected).min(n - 1);
+        let mut active = self.selected.as_deref().copied().unwrap_or(0).min(n - 1);
         let viewport = ui.ctx().viewport_id();
         let frame = ui.ctx().cumulative_frame_nr_for(viewport);
-        let key = (viewport, id);
+        // The edge springs live in logical coordinates. Changing direction
+        // mirrors their placement and restarts only the pointer handler.
+        let motion_id = if actions {
+            id
+        } else {
+            response.id.with("glass_motion")
+        };
+        let key = (viewport, motion_id);
         let mut session = session::Session::take(ui.ctx(), key, n, at_slot(active, slot));
         let state = &mut session.motion;
+        if session.content.len() != n || state.input_rtl != rtl {
+            state.input_rtl = rtl;
+            session.content.resize_with(n, Default::default);
+            session.extra_touches.clear();
+            state.gesture = None;
+            state.timing.stationary = None;
+            state.armed = [None; 2];
+            state.focus_target = None;
+            state.feedback = None;
+            if state.frame == frame {
+                // A second layout pass must not step the springs twice.
+                ui.ctx().request_repaint();
+            }
+        }
         // Compose restarts pointerInput when the pixel insets and
         // overhang change. A width-only resize keeps the original slots.
         if state.gesture.is_some_and(|drag| drag.density != ppp) {
@@ -1059,18 +1154,91 @@ impl GlassNavigationBar<'_> {
             }
             return response;
         }
-        let (release, cancel, key_down) = ui.input(|i| {
+        let (release, cancel, key_down, action_start) = ui.input(|i| {
+            let action_start = if actions && i.pointer.primary_pressed() {
+                // A complete click can arrive in one pass, after egui has
+                // cleared press_origin(). Validate the down, not the up.
+                i.events.iter().rev().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            } else {
+                None
+            };
             (
                 i.pointer.primary_released(),
                 !i.focused
                     || (actions && i.key_pressed(Key::Escape))
                     || (i.pointer.primary_down() && !i.pointer.has_pointer()),
                 i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
+                action_start,
             )
         });
         let cancel =
             cancel || !ui.is_enabled() || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
+        let p = Palette::of(ui);
+        let theme = crate::Colors::of(ui);
+        let body = self.backdrop.map_or(p.surface_container, |c| {
+            material(
+                c,
+                p.dark,
+                theme.is_dynamic().then_some(theme.surface_container_high),
+            )
+        });
+        // Compact hosts still measure in dp. Snap only the raster layer,
+        // keeping the safe margin, pointer targets and label baselines fixed.
+        let mut surface_rect = bar;
+        if !platform
+            && (self.backdrop_texture.is_some() || self.effect.is_some())
+            && pixels(height) > 0.
+        {
+            surface_rect.max.y = pixels(bar.bottom());
+            surface_rect.min.y = surface_rect.max.y - pixels(height);
+        }
+        let clip = if slot <= 0. {
+            None
+        } else if let Some(effect) = self.effect.take() {
+            self.effect_surface(ui, surface_rect, *effect, body, p.dark, rtl)
+        } else {
+            surface(ui.painter(), surface_rect, body, p.dark, &self, rtl)
+        };
+        let contains_down = |pos| match self.corners {
+            BarCorners::Custom(_) => clip.as_ref().is_none_or(|clip| clip.contains(pos)),
+            // glassPanel clips the pointerInput modifier even for
+            // the default uniform shape or a transparent face.
+            BarCorners::Uniform(radius) => crate::geometry::contains_uniform(
+                bar,
+                pos,
+                radius.unwrap_or(bar.height() * 0.5),
+                if self.squircle { self.extension } else { 1. },
+            ),
+        };
+        // GlassActionBar uses clickable buttons inside the same clipped
+        // panel. egui may keep a click candidate through a disabled frame.
+        // Gate only pointer feedback and clicks, leaving accessibility and
+        // keyboard activation on their own paths.
+        let action_pointer = !actions || {
+            let valid = !cancel
+                && action_start.is_none_or(|global| {
+                    let pos = ui
+                        .ctx()
+                        .layer_transform_from_global(ui.layer_id())
+                        .map_or(global, |transform| transform * global);
+                    ui.clip_rect().contains(pos) && contains_down(pos)
+                });
+            crate::remember_visibility_press_guard(ui, id.with(viewport), valid).allows_press()
+        };
         let first_pass = state.frame != frame;
+        let item_min = if platform {
+            pixels(self.min_height)
+        } else {
+            self.min_height
+        };
         let items = &mut session.hits;
         let mut capture = false;
         let mut activations = Vec::new();
@@ -1082,6 +1250,11 @@ impl GlassNavigationBar<'_> {
                 (bar.left() + INSET + column as f32 * slot, slot)
             };
             let mut cell = Rect::from_min_size(pos2(start, bar.top()), vec2(cell_width, height));
+            // Actions click their own Box. The navigation gesture still
+            // belongs to the full capsule, even above a shorter column.
+            if actions {
+                cell = measured.item_bounds(cell, item_min, ppp);
+            }
             if !actions && column == 0 {
                 cell.min.x = bar.left();
             }
@@ -1098,6 +1271,10 @@ impl GlassNavigationBar<'_> {
                 },
             );
             use egui::response::Flags;
+            if !action_pointer {
+                item.flags
+                    .remove(Flags::IS_POINTER_BUTTON_DOWN_ON | Flags::CLICKED);
+            }
             capture |= item.is_pointer_button_down_on();
             if !actions
                 && item.long_touched()
@@ -1134,7 +1311,7 @@ impl GlassNavigationBar<'_> {
             state.armed = [None; 2];
         } else if first_pass {
             if let Some(index) = focused {
-                state.keyboard(ui, items, index, &mut activations);
+                state.keyboard(ui, items, index, rtl, &mut activations);
             } else {
                 state.armed = [None; 2];
             }
@@ -1158,6 +1335,19 @@ impl GlassNavigationBar<'_> {
                         .any(|e| matches!(e, egui::Event::Touch { .. })));
             (touch_only, any_touches)
         });
+        // A parent can take the drag while egui still lists this item as
+        // a potential click. If up is next, only drag_stopped remembers
+        // who consumed the gesture. Cancel the old contact before replaying
+        // the batch so a later, independent down can still start a gesture.
+        if state.gesture.is_some()
+            && !touch_only
+            && ui.ctx().interaction_snapshot(|s| {
+                let owner = if release { s.drag_stopped } else { s.dragged };
+                owner.is_some_and(|id| items.iter().all(|item| item.id != id))
+            })
+        {
+            state.gesture = None;
+        }
         if actions
             || cancel
             || (!capture && !release && !touch_only && session.extra_touches.is_empty())
@@ -1184,6 +1374,11 @@ impl GlassNavigationBar<'_> {
             // against the clip and the frontmost layer in that case.
             for (order, (global, phase, contact)) in ui.input(navigation_events) {
                 let pos = to_local * global;
+                // Only the initial down must hit the visible shape. A drag
+                // that starts inside keeps its owner while crossing the edge.
+                if phase == TouchPhase::Start && !contains_down(pos) {
+                    continue;
+                }
                 // awaitEachGesture commits on the initiating up, then waits
                 // for every other contact on this capsule to lift. Never
                 // transfer the gesture to a third finger in the meantime.
@@ -1274,16 +1469,20 @@ impl GlassNavigationBar<'_> {
         // each callback, including reselections, in the host's event order.
         activations.sort_unstable_by_key(|&(order, _)| order);
         let select = activations.last().map(|&(_, index)| index);
-        if let Some(fired) = action {
-            *fired = select;
-        } else if first_pass {
+        if first_pass {
+            if let Some(fired) = action {
+                *fired = select;
+            }
             for &(_, index) in &activations {
-                if !self.controlled {
+                if !actions
+                    && !self.controlled
+                    && let Some(selected) = self.selected.as_deref_mut()
+                {
                     active = index;
-                }
-                if !self.controlled && *self.selected != active {
-                    *self.selected = active;
-                    response.mark_changed();
+                    if *selected != active {
+                        *selected = active;
+                        response.mark_changed();
+                    }
                 }
                 if let Some(on_select) = self.on_select.as_mut() {
                     on_select(index);
@@ -1305,8 +1504,6 @@ impl GlassNavigationBar<'_> {
             session.save(ui.ctx(), key);
             return response;
         }
-        let p = Palette::of(ui);
-        let theme = crate::Colors::of(ui);
         let dynamic = self.dynamic.unwrap_or_else(|| theme.is_dynamic());
         let tint = if dynamic {
             p.primary
@@ -1329,23 +1526,12 @@ impl GlassNavigationBar<'_> {
                 // Custom fills can also animate hue, even at equal alpha.
                 1.
             };
-        let mut content = state.animate(ui, self.min_height, at_slot(active, slot), frame, ppp);
+        let mut content = state.animate(ui, self.min_height, active, slot, frame, ppp);
 
-        let body = self.backdrop.map_or(p.surface_container, |c| {
-            material(
-                c,
-                p.dark,
-                theme.is_dynamic().then_some(theme.surface_container_high),
-            )
+        let clip = clip.map(|clip| {
+            let first = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
+            (clip, first)
         });
-        // Compact hosts still measure in dp. Snap only the raster layer,
-        // keeping the safe margin, pointer targets and label baselines fixed.
-        let mut surface_rect = bar;
-        if !platform && self.backdrop_texture.is_some() && pixels(height) > 0. {
-            surface_rect.max.y = pixels(bar.bottom());
-            surface_rect.min.y = surface_rect.max.y - pixels(height);
-        }
-        surface(ui.painter(), surface_rect, body, p.dark, &self);
         let chip = indicator_rect(
             bar,
             state.edges.map(|edge| edge.value),
@@ -1364,6 +1550,20 @@ impl GlassNavigationBar<'_> {
             };
             fill_capsule(ui.painter(), chip, fill, self.squircle);
         }
+        // Native press and focus capsules fit the bar, but their square
+        // bounds can cross the corners. Only inspect the extensible draws.
+        let uniform = if let BarCorners::Uniform(radius) = self.corners
+            && ui.is_visible()
+            && slot > 0.
+        {
+            Some(backdrop::UniformClip {
+                bar: surface_rect,
+                radius: radius.unwrap_or(surface_rect.height() * 0.5),
+                extension: if self.squircle { self.extension } else { 1. },
+            })
+        } else {
+            None
+        };
         let unselected_color = self.unselected_color.unwrap_or(p.on_background);
         let selected_color =
             self.selected_color
@@ -1405,29 +1605,29 @@ impl GlassNavigationBar<'_> {
                     description,
                 )
             });
-            let held = if actions {
-                item.is_pointer_button_down_on() && item.enabled()
+            let pressed = if actions {
+                item.enabled()
+                    && (item.is_pointer_button_down_on() || state.armed.contains(&Some(i)))
             } else {
                 state.gesture.is_some_and(|g| g.pressed == i)
             };
-            let (mut color, strength) = content.sample(
-                &mut session.content[i],
-                if selected {
+            let (mut color, strength) = if actions {
+                let (fill, strength) = content.action(&mut session.content[i], held, pressed);
+                if fill != Color32::TRANSPARENT {
+                    // GlassActionBar rounds each modifier separately while
+                    // keeping the button's hit box at the weighted cell.
+                    let r = item.rect.expand2(vec2(pixels(OVERHANG), -pixels(EDGE)));
+                    fill_capsule(ui.painter(), r, fill, self.squircle);
+                }
+                (unselected_color, strength)
+            } else {
+                let tint = if selected {
                     selected_color
                 } else {
                     unselected_color
-                },
-                held,
-            );
-            if actions && strength > 0. {
-                let r = item.rect.expand2(vec2(OVERHANG, -EDGE));
-                fill_capsule(
-                    ui.painter(),
-                    r,
-                    tint.gamma_multiply(*alpha.end() * strength),
-                    self.squircle,
-                );
-            }
+                };
+                content.sample(&mut session.content[i], tint, pressed)
+            };
             // Preserve activation, accessibility and the transition clock
             // for clipped tabs. A badge may still extend outside its cell.
             if !visible || (!item.rect.intersects(ui.clip_rect()) && self.badges.get(i).is_none()) {
@@ -1452,7 +1652,12 @@ impl GlassNavigationBar<'_> {
             let column = start + centered(width - column_width, ppp);
             let x = column + centered(column_width - measured_icon, ppp) + measured_icon * 0.5;
             let center = if platform || (!tracked_caption && caption.is_some()) {
-                let top = layout::icon_top(ui, bar, icon_height, caption.as_deref());
+                let bounds = if actions {
+                    item.rect
+                } else {
+                    measured.item_bounds(bar, item_min, ppp)
+                };
+                let top = layout::icon_top(ui, bounds, icon_height, caption.as_deref());
                 pos2(x, top + icon_height / 2.)
             } else {
                 let text_h = caption
@@ -1462,7 +1667,12 @@ impl GlassNavigationBar<'_> {
             };
             let icon = Rect::from_center_size(center, Vec2::splat(measured_icon));
             if let Some(draw) = &self.paint_icon {
-                draw(&painter, i, icon, color, selected);
+                let paint = || draw(&painter, i, icon, color, selected);
+                if let Some(mask) = uniform.filter(|m| !m.contains(painter.clip_rect())) {
+                    mask.icon(ui, paint);
+                } else {
+                    paint();
+                }
             } else {
                 let glyph = self.glyph(i);
                 if !glyph.is_empty() {
@@ -1474,14 +1684,20 @@ impl GlassNavigationBar<'_> {
             {
                 // BadgedBox is inside the pressed graphics layer. Its own
                 // error color is independent of the animated icon tint.
-                Badges::paint(ui, badge, icon, self.font_scale, press_alpha, self.squircle);
+                let paint =
+                    || Badges::paint(ui, badge, icon, self.font_scale, press_alpha, self.squircle);
+                if let Some(mask) = uniform {
+                    mask.badge(ui, paint);
+                } else {
+                    paint();
+                }
             }
             if !tracked_caption && let Some(g) = caption.as_ref() {
                 let bounds = Rect::from_min_size(
                     pos2(column, center.y + icon_height * 0.5),
                     vec2(column_width, g.size().y),
                 );
-                layout::label(&painter, g, measured.offset, bounds, color, platform);
+                layout::label(&painter, g, measured, bounds, color);
             } else if let Some(g) = caption {
                 let center = pos2(
                     // Snap within the same measured column as the icon.
@@ -1507,6 +1723,9 @@ impl GlassNavigationBar<'_> {
             }
             response |= item;
         }
+        if let Some((clip, first)) = clip {
+            clip.children(ui, first, surface_rect);
+        }
         session.save(ui.ctx(), key);
         if content.moving {
             ui.ctx().request_repaint();
@@ -1520,6 +1739,9 @@ mod interaction_tests;
 
 #[cfg(test)]
 mod options_tests;
+
+#[cfg(test)]
+mod shape_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1549,12 +1771,13 @@ mod tests {
                     if let Some(stroke) = stroke {
                         style = style.edge_stroke(stroke);
                     }
-                    surface(
+                    let _ = surface(
                         &ctx.layer_painter(egui::LayerId::background()),
                         bar,
                         Color32::BLACK,
                         dark,
                         &style,
+                        false,
                     );
                 });
                 let mesh = result
@@ -1910,9 +2133,15 @@ mod tests {
         assert_eq!(GlassNavigationBar::max_width(5), 344.);
         assert_eq!(at_slot(0, slot), [3., 95.]);
         assert_eq!(at_slot(3, slot), [249., 341.]);
-        assert_eq!(index_at(-200., slot, 4), 0);
-        assert_eq!(index_at(90., slot, 4), 1);
-        assert_eq!(index_at(500., slot, 4), 3);
+        let layout = DragLayout {
+            width: bar,
+            slot,
+            count: 4,
+            ..drag_layout()
+        };
+        assert_eq!(layout.index_at(-200., 0., slot), 0);
+        assert_eq!(layout.index_at(90., 0., slot), 1);
+        assert_eq!(layout.index_at(500., 0., slot), 3);
     }
 
     fn drag_layout() -> DragLayout {
@@ -1924,6 +2153,31 @@ mod tests {
             count: 3,
             density: 1.,
             slop: 8.,
+        }
+    }
+
+    #[test]
+    fn the_last_destination_stops_stretching_at_fractional_scale() {
+        for (pixels, density) in [(314., 1.25), (383., 1.5), (437., 1.75)] {
+            let width = pixels / density;
+            for rtl in [false, true] {
+                let layout = DragLayout {
+                    edge: if rtl { width } else { 0. },
+                    sign: if rtl { -1. } else { 1. },
+                    slot: (width - 2. * INSET) / 3.,
+                    width,
+                    density,
+                    ..drag_layout()
+                };
+                let x = |logical| if rtl { width - logical } else { logical };
+                let mut motion = Motion::new(at_slot(2, layout.slot));
+                motion.press(x(width - 40.), layout, None);
+                motion.move_to(x(width - 20.), layout);
+                let chip = layout.slot + 2. * OVERHANG;
+                assert_eq!(motion.target[0], width - chip);
+                assert_eq!(motion.specs, [FOLLOW; 2]);
+                assert_eq!(motion.release(x(width / 2.), layout), Some(1));
+            }
         }
     }
 
@@ -1940,6 +2194,37 @@ mod tests {
         assert_eq!(motion.target, [13., 103.]);
         assert_eq!(motion.specs, [TRAIL, LEAD]);
         assert_eq!(motion.release(175., layout), Some(2));
+    }
+
+    #[test]
+    fn slop_and_release_include_the_exact_physical_boundary() {
+        // 306 px at 1.5x leaves three 94 px slots after the 12 px
+        // insets. The third starts at x = 200 px. Keep the adjacent
+        // subpixel position on the second destination.
+        for rtl in [false, true] {
+            let layout = DragLayout {
+                width: 204.,
+                density: 1.5,
+                edge: if rtl { 204. } else { 0. },
+                sign: if rtl { -1. } else { 1. },
+                slot: 94. / 1.5,
+                ..drag_layout()
+            };
+            let x = |px: f32| (if rtl { 306. - px } else { px }) / 1.5;
+            let mut motion = Motion::new(at_slot(0, layout.slot));
+            motion.press(x(38.), layout, None);
+            motion.move_to(x(49.75), layout);
+            assert!(!motion.gesture.unwrap().following);
+            motion.move_to(x(50.), layout);
+            assert!(motion.gesture.unwrap().following);
+            motion.move_to(x(199.75), layout);
+            assert_eq!(motion.gesture.unwrap().pressed, 1);
+            assert_eq!(motion.release(x(200.), layout), Some(2));
+
+            motion.press(x(200.), layout, None);
+            assert_eq!(motion.gesture.unwrap().current, 2);
+            assert_eq!(motion.release(x(199.75), layout), Some(1));
+        }
     }
 
     #[test]
@@ -2081,12 +2366,13 @@ mod tests {
                     style = style.corner_radius(radius);
                 }
                 let rect = Rect::from_min_size(pos2(10., 10.), vec2(300., 54.));
-                surface(
+                let _ = surface(
                     &ctx.layer_painter(egui::LayerId::background()),
                     rect,
                     Color32::BLACK,
                     false,
                     &style,
+                    false,
                 );
             });
             result

@@ -10,9 +10,17 @@ use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Clock {
     last: Option<f64>,
-    visible: bool,
+    points: Option<PointAnimation>,
     os3: bool,
     phase: Phase,
+}
+
+// BgEffectModifier starts a coroutine when attached or resumed. Its first
+// frame supplies the origin. Only subsequent frames can advance uAnimTime.
+struct PointAnimation {
+    offset: f32,
+    origin: Option<i64>,
+    last_emit: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -25,29 +33,46 @@ impl Clock {
     pub fn sample(&mut self, ui: &Ui, playing: bool, visible: bool, os3: bool) -> Phase {
         if playing && ui.style().animation_time > 0. {
             let now = ui.input(|i| i.time);
-            if let Some(last) = self.last.replace(now) {
-                let delta = (now - last).max(0.) as f32;
-                // At zero opacity BgEffectModifier stops moving its points.
-                // BgEffectBackground's independent palette cycle continues.
-                if visible && self.visible {
-                    self.phase.points += delta;
-                }
-                // OS2 animates its points but has a fixed palette. Compose
-                // retains the previous OS3 color stage across variant changes.
-                if os3 && self.os3 {
-                    self.phase.palette += delta;
-                }
+            // The independent palette cycle keeps running at zero opacity.
+            if let Some(last) = self.last.replace(now)
+                && os3
+                && self.os3
+            {
+                self.phase.palette += (now - last).max(0.) as f32;
             }
-            self.visible = visible;
             self.os3 = os3;
             if visible {
+                let tick = (now * 1e9).round() as i64;
+                let points = self.points.get_or_insert(PointAnimation {
+                    offset: self.phase.points,
+                    origin: None,
+                    last_emit: tick,
+                });
+                // Repeated layout passes and input-driven redraws must not
+                // rebase the animation or advance it faster than 60 Hz.
+                if let Some(origin) = points.origin {
+                    if tick.saturating_sub(points.last_emit) >= 1_000_000_000 / 60 {
+                        points.last_emit = tick;
+                        self.phase.points =
+                            points.offset + tick.saturating_sub(origin) as f32 / 1e9;
+                    }
+                } else if tick > points.last_emit {
+                    points.origin = Some(tick);
+                    points.last_emit = tick;
+                }
+                let since_emit =
+                    Duration::from_nanos(tick.saturating_sub(points.last_emit).max(0) as u64);
                 // egui subtracts predicted_dt from delayed requests. Preserve
                 // the full frame interval for an otherwise stationary scene.
                 let prediction =
                     ui.input(|i| Duration::try_from_secs_f32(i.predicted_dt).unwrap_or_default());
                 ui.ctx().request_repaint_after(
-                    Duration::from_secs_f64(1. / 60.).saturating_add(prediction),
+                    Duration::from_secs_f64(1. / 60.)
+                        .saturating_sub(since_emit)
+                        .saturating_add(prediction),
                 );
+            } else {
+                self.points = None;
             }
         } else {
             self.pause();
@@ -57,6 +82,7 @@ impl Clock {
 
     pub fn pause(&mut self) {
         self.last = None;
+        self.points = None;
     }
 }
 
@@ -218,8 +244,7 @@ impl Field {
     }
 
     pub fn paint(&self, ui: &Ui, bounds: Rect, opacity: f32, surface: Color32) {
-        ui.painter().rect_filled(bounds, 0., surface);
-        self.paint_field(ui, bounds, opacity, None);
+        self.paint_field(ui, bounds, opacity, surface, None);
     }
 
     /// ForegroundBlurDemo captures the same animated field inside a Card.
@@ -229,19 +254,48 @@ impl Field {
         if path.len() < 3 {
             return;
         }
-        ui.painter().add(egui::Shape::convex_polygon(
-            path.clone(),
-            surface,
-            egui::Stroke::NONE,
-        ));
-        self.paint_field(ui, bounds, 1., Some(&path));
+        self.paint_field(ui, bounds, 1., surface, Some(&path));
     }
 
-    fn paint_field(&self, ui: &Ui, bounds: Rect, opacity: f32, path: Option<&[Pos2]>) {
-        if opacity <= 0. || !bounds.is_positive() || !ui.is_rect_visible(bounds) {
+    fn paint_field(
+        &self,
+        ui: &Ui,
+        bounds: Rect,
+        opacity: f32,
+        surface: Color32,
+        path: Option<&[Pos2]>,
+    ) {
+        if !bounds.is_positive() || !ui.is_rect_visible(bounds) {
+            return;
+        }
+        let fill = || {
+            if let Some(path) = path {
+                ui.painter().add(egui::Shape::convex_polygon(
+                    path.to_vec(),
+                    surface,
+                    egui::Stroke::NONE,
+                ));
+            } else {
+                ui.painter().rect_filled(bounds, 0., surface);
+            }
+        };
+        // For an opaque surface, fade the composited texture toward the
+        // same surface. Scrolling then changes only the mesh tint, keeping
+        // a paused texture reusable. Translucent themes need separate layers.
+        let composite = surface.a() == 255;
+        let needs_fill = !composite || opacity < 1.;
+        if needs_fill {
+            fill();
+        }
+        if opacity <= 0. {
             return;
         }
         let background = crate::gpu::about::Background {
+            surface: if composite {
+                surface
+            } else {
+                Color32::TRANSPARENT
+            },
             time: self.time,
             center: self.center,
             height: self.height,
@@ -256,6 +310,9 @@ impl Field {
             return;
         }
         // A subpixel or oversized panel does not need a dedicated GPU target.
+        if !needs_fill {
+            fill();
+        }
         let mut mesh = Mesh::default();
         const NX: u32 = 32;
         const NY: u32 = 48;
@@ -599,6 +656,7 @@ mod tests {
         let mut clock = Clock::default();
         for (time, os3, palette) in [
             (0., true, 0.),
+            (0.5, true, 0.5),
             (3., true, 3.),
             (4., false, 3.),
             (9., false, 3.),
@@ -616,7 +674,7 @@ mod tests {
                         assert_eq!(
                             phase,
                             Phase {
-                                points: time as f32,
+                                points: (time as f32 - 0.5).max(0.),
                                 palette
                             }
                         );
@@ -677,18 +735,55 @@ mod tests {
     }
 
     #[test]
+    fn shader_time_uses_the_first_frame_as_origin_and_skips_early_redraws() {
+        let ctx = egui::Context::default();
+        let mut clock = Clock::default();
+        let mut sample = |nanos: i64| {
+            let mut points = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(nanos as f64 / 1e9),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let first = clock.sample(ui, true, true, true);
+                        assert_eq!(first, clock.sample(ui, true, true, true));
+                        points = Some(first.points);
+                    });
+                },
+            );
+            points.unwrap()
+        };
+        // Integer nanoseconds, following withFrameNanos at 60 Hz.
+        let frame = |n: i64| (n * 1_000_000_000 + 30) / 60;
+        assert_eq!(sample(0), 0.);
+        assert_eq!(sample(frame(1)), 0.);
+        assert_eq!(sample(frame(2) - 1), 0.);
+        let first = sample(frame(2));
+        assert_eq!(first, 16_666_666_f32 / 1e9);
+        assert_eq!(sample(frame(2) + 8_000_000), first);
+        for n in 3..=60 {
+            assert_eq!(sample(frame(n)), (frame(n) - frame(1)) as f32 / 1e9);
+        }
+    }
+
+    #[test]
     fn clock_resumes_from_the_paused_phase() {
         let ctx = egui::Context::default();
         let mut clock = Clock::default();
         for (time, playing, visible, points, palette) in [
             (1., true, true, 0., 0.),
-            (2., true, true, 1., 1.),
-            (3., false, true, 1., 1.),
-            (20., true, true, 1., 1.),
-            (21., true, true, 2., 2.),
-            (22., true, false, 2., 3.),
-            (26., true, true, 2., 7.),
-            (27., true, true, 3., 8.),
+            (1.5, true, true, 0., 0.5),
+            (2., true, true, 0.5, 1.),
+            (3., false, true, 0.5, 1.),
+            (20., true, true, 0.5, 1.),
+            (20.5, true, true, 0.5, 1.5),
+            (21., true, true, 1., 2.),
+            (22., true, false, 1., 3.),
+            (26., true, true, 1., 7.),
+            (26.5, true, true, 1., 7.5),
+            (27., true, true, 1.5, 8.),
         ] {
             let _ = ctx.run(
                 egui::RawInput {

@@ -56,6 +56,36 @@ pub(super) fn preference<R>(
     .1
 }
 
+// Center the custom Row beside the chevron without limiting text to the
+// icon's 16dp box. Only the placement is cached, never the action or its size.
+pub(super) fn custom(ui: &mut Ui, center: bool, action: PreferenceAction<'_>) {
+    if ui.layout().vertical_align() != Align::Min {
+        action(ui);
+        return;
+    }
+    let id = ui.next_auto_id().with("chevron.action");
+    let offset = if center {
+        ui.data(|d| d.get_temp::<f32>(id)).unwrap_or_default()
+    } else {
+        0.
+    };
+    let shift = vec2(0., offset);
+    let bounds = ui.available_rect_before_wrap().translate(shift);
+    // Keep the same child identity when the optional slider arrow comes and goes.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+    action(&mut child);
+    let rect = child.min_rect().translate(-shift);
+    if center {
+        let density = ui.pixels_per_point();
+        let next = (center_in_row(rect, ui.min_rect(), density).top() - rect.top()).max(0.);
+        if (next - offset).abs() * density >= 0.5 {
+            ui.data_mut(|d| d.insert_temp(id, next));
+            ui.ctx().request_discard("Miuix chevron action placement");
+        }
+    }
+    ui.advance_cursor_after_rect(rect);
+}
+
 // End slots are packed from the outer edge towards the title. Reserve the
 // fixed icon first. The value and custom actions may be taller than its slot,
 // so paint the two built-in elements after measuring the whole row.
@@ -107,7 +137,8 @@ fn group<R>(
         // SliderPreference puts the value and custom actions in a separate
         // Row. Only the gap from that group to the chevron is eight dp.
         super::horizontal_gap(ui, 0.);
-        before(ui);
+        // With a value, both children share the inner Row's top alignment.
+        custom(ui, arrow.is_some() && value.is_empty(), before);
     }
     let width = ui.available_width();
     let text = (!value.is_empty() && width > 0.).then(|| {

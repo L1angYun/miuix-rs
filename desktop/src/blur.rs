@@ -84,7 +84,7 @@ impl FrameEffects {
 /// Draw-list boundaries, consumed before issuing any egui render commands.
 #[derive(Clone)]
 pub(super) enum Boundary {
-    BeforeScrim,
+    BeforeScrim(egui::Color32),
     Search,
     Bar { sigma_px: f32 },
     Preview(Preview, Rect),
@@ -103,6 +103,28 @@ fn boundary(job: &ClippedPrimitive) -> Option<Boundary> {
         None
     }
 }
+
+fn navigation_mask(
+    marker: ClippedPrimitive,
+    mesh: std::sync::Arc<egui::Mesh>,
+    texture_id: TextureId,
+    scale: egui::Vec2,
+) -> ClippedPrimitive {
+    let clip_rect = marker.clip_rect;
+    // boundary() cloned the NavEnd Arc. Release our callback's reference
+    // before taking the buffers. A retained draw list still gets its own copy.
+    drop(marker);
+    let mut mesh = std::sync::Arc::unwrap_or_clone(mesh);
+    mesh.texture_id = texture_id;
+    for vertex in &mut mesh.vertices {
+        vertex.uv = (vertex.pos.to_vec2() * scale).to_pos2();
+    }
+    ClippedPrimitive {
+        clip_rect,
+        primitive: Primitive::Mesh(mesh),
+    }
+}
+
 // GlassMaterials.kt radius and BlurEffect.kt BLUR_RADIUS_TO_SIGMA.
 const RADIUS_TO_SIGMA: f32 = 0.45;
 // DrawBackdropModifier.kt reserves a full-resolution pass for deliberate grain.
@@ -225,9 +247,80 @@ fn progressive_ramp(mesh: &egui::Mesh, density: f32, config: Config) -> [f32; 4]
     ]
 }
 
+// A progressive preview owns the entire scene during its isolated capture.
+// Translate the source and its sample coordinates together. Discard only
+// whole reduction cells beyond the kernel halo so dragging preserves phase.
+fn fit_wallpaper(
+    source: &mut egui::Mesh,
+    rect: Rect,
+    density: f32,
+    screen: [u32; 2],
+    sigma: f32,
+    padding: u32,
+) -> (Rect, egui::Vec2) {
+    use egui::Vec2;
+    let mut shift = Vec2::ZERO;
+    let [first, _, _, last] = source.vertices.as_slice() else {
+        return (rect, shift);
+    };
+    if !rect.is_positive() || !rect.is_finite() || first.pos != rect.min || last.pos != rect.max {
+        return (rect, shift);
+    }
+    let uv_scale = (last.uv - first.uv) / rect.size();
+    let step = (1 << progressive::exponent(sigma)) as f32;
+    // ceil(radius) + 1 at the reduced level can add up to one whole cell.
+    let guard = padding as f32 + step;
+    let mut min = (rect.min.to_vec2() * density).round();
+    let mut max = (rect.max.to_vec2() * density).round();
+    for i in 0..2 {
+        let side = screen[i] as f32;
+        min[i] += ((-min[i] - guard) / step).floor().max(0.) * step;
+        max[i] -= ((max[i] - side - guard) / step).floor().max(0.) * step;
+        if max[i] - min[i] <= side {
+            shift[i] = (-min[i]).max(0.) - (max[i] - side).max(0.);
+        }
+        min[i] = (min[i] + shift[i]).max(0.);
+        max[i] = (max[i] + shift[i]).min(side);
+    }
+    let clip = Rect::from_min_max((min / density).to_pos2(), (max / density).to_pos2());
+    if !clip.is_positive() {
+        return (rect, Vec2::ZERO);
+    }
+    // Scissors round a half-pixel right or bottom edge up, but the triangle
+    // excludes its last sample center. Cover the same integer rectangle while
+    // retaining the original crop and subpixel UV interpolation.
+    let corners = [
+        clip.left_top(),
+        clip.right_top(),
+        clip.left_bottom(),
+        clip.right_bottom(),
+    ];
+    for (v, pos) in source.vertices.iter_mut().zip(corners) {
+        v.uv += (pos - shift / density - v.pos) * uv_scale;
+        v.pos = pos;
+    }
+    (clip, shift)
+}
+
 pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
-    matches!(&job.primitive, Primitive::Mesh(m) if matches!(m.texture_id, BACKDROP | TEXTURE | PROGRESSIVE | FOREGROUND | OVERLAY | BAR | NAV | GLASS_NAV | SEARCH | FLOATING_NAV | DOCKED_NAV))
-        || boundary(job).is_some()
+    match &job.primitive {
+        Primitive::Mesh(m) => matches!(
+            m.texture_id,
+            BACKDROP
+                | TEXTURE
+                | PROGRESSIVE
+                | FOREGROUND
+                | OVERLAY
+                | BAR
+                | NAV
+                | GLASS_NAV
+                | SEARCH
+                | FLOATING_NAV
+                | DOCKED_NAV
+        ),
+        // Probing for filters does not require cloning the NavEnd Arc.
+        Primitive::Callback(cb) => cb.callback.is::<Boundary>() || cb.callback.is::<Preview>(),
+    }
 }
 
 // egui batches consecutive images with the same texture and clipping rectangle.
@@ -404,6 +497,7 @@ pub(super) struct Targets {
 }
 
 struct SharedGlass {
+    bands: GlassBands,
     passes: [(wgpu::BindGroup, TextureView); 2],
     uniforms: [wgpu::Buffer; 2],
     density: f32,
@@ -472,6 +566,7 @@ impl SharedGlass {
         );
         let id = renderer.register_native_texture(device, &glass, wgpu::FilterMode::Linear);
         Self {
+            bands: GlassBands::default(),
             passes: [(horizontal, intermediate), (vertical, glass)],
             uniforms,
             density,
@@ -612,12 +707,13 @@ impl Blur {
         renderer: &mut Renderer,
         jobs: &mut Vec<ClippedPrimitive>,
         effects: FrameEffects,
-    ) -> Vec<Capture> {
+        captures: &mut Vec<Capture>,
+    ) {
         let config = effects.config;
         let overlay = effects.overlay;
         separate_regions(jobs);
         let t = self.targets.as_mut().expect("prepared blur targets");
-        let mut captures = Vec::new();
+        captures.clear();
         let mut needs_scratch = false;
         let mut glass = false;
         let mut count = 0;
@@ -635,15 +731,16 @@ impl Blur {
             let index = cursor;
             if let Some(marker) = boundary(&jobs[index]) {
                 let removed = jobs.remove(index);
-                let clip_rect = removed.clip_rect;
                 match marker {
                     // Both levels in GlassDialogDemo.kt share pageBackdrop.
                     // Keep the first boundary for nested dialogs, but leave
                     // unrelated popup captures at their own draw positions.
-                    Boundary::BeforeScrim => before_scrim = Some(*page_end.get_or_insert(index)),
+                    Boundary::BeforeScrim(scrim) => {
+                        before_scrim = Some((*page_end.get_or_insert(index), scrim));
+                    }
                     Boundary::Search => {
                         if let Primitive::Callback(callback) = removed.primitive {
-                            let rect = callback.rect.intersect(clip_rect);
+                            let rect = callback.rect.intersect(removed.clip_rect);
                             results = rect.is_positive().then_some((index, rect));
                         }
                     }
@@ -685,20 +782,9 @@ impl Blur {
                             t.groups.push((target.create_view(&Default::default()), id));
                         }
                         let (view, id) = &t.groups[groups];
-                        let mut mesh = std::sync::Arc::unwrap_or_clone(mesh);
-                        mesh.texture_id = *id;
                         let scale =
                             egui::vec2(t.density / t.size[0] as f32, t.density / t.size[1] as f32);
-                        for vertex in &mut mesh.vertices {
-                            vertex.uv = (vertex.pos.to_vec2() * scale).to_pos2();
-                        }
-                        jobs.insert(
-                            index,
-                            ClippedPrimitive {
-                                clip_rect,
-                                primitive: Primitive::Mesh(mesh),
-                            },
-                        );
+                        jobs.insert(index, navigation_mask(removed, mesh, *id, scale));
                         captures.push(Capture {
                             index,
                             isolated_from: Some(start),
@@ -761,13 +847,11 @@ impl Blur {
                 _ => continue,
             };
             let popup = mesh.texture_id == OVERLAY;
-            let dialog = popup && before_scrim.is_some();
+            let dialog = if popup { before_scrim.take() } else { None };
             let source_end = if search {
                 results.map_or(index, |(end, _)| end)
-            } else if popup {
-                before_scrim.take().unwrap_or(index)
             } else {
-                index
+                dialog.map_or(index, |(end, _)| end)
             };
             let isolated = if mesh.texture_id == BAR {
                 bar_layers.pop()
@@ -830,6 +914,21 @@ impl Blur {
             } else {
                 None
             };
+            // Only the progressive demo encloses a wallpaper mesh between
+            // its Preview marker and the output.
+            let mut shift = egui::Vec2::ZERO;
+            let wallpaper = if progressive
+                && let Some((start, _, rect)) = demo
+                && let [source] = &mut prefix[start..]
+                && let Primitive::Mesh(source) = &mut source.primitive
+                && matches!(source.texture_id, TextureId::Managed(_))
+            {
+                let (clip, offset) = fit_wallpaper(source, rect, t.density, t.size, sigma, padding);
+                shift = offset;
+                Some((start, clip))
+            } else {
+                None
+            };
             let mut region = Rect::NOTHING;
             if nav {
                 region = navigation_region(mesh, t.size);
@@ -840,9 +939,27 @@ impl Blur {
                 // clear end of a progressive band twice.
                 let pixels = egui::vec2(t.size[0] as f32, t.size[1] as f32);
                 for vertex in &mut mesh.vertices {
-                    let pos = vertex.pos.to_vec2() * t.density;
+                    let pos = vertex.pos.to_vec2() * t.density + shift;
                     vertex.uv = (pos / pixels).to_pos2();
                     region.extend_with(pos.to_pos2());
+                }
+                if let Some((_, rect)) = wallpaper {
+                    // The outer Card's AA fringe belongs to the final mask.
+                    // Including it before reduction shifts every 2x box by a
+                    // pixel relative to the rectangular layerBackdrop.
+                    let card = Rect::from_min_max(
+                        (rect.min.to_vec2() * t.density)
+                            .round()
+                            .max(egui::Vec2::ZERO)
+                            .to_pos2(),
+                        (rect.max.to_vec2() * t.density)
+                            .round()
+                            .min(pixels)
+                            .to_pos2(),
+                    );
+                    if card.is_positive() {
+                        region = card;
+                    }
                 }
                 region = Rect::from_min_max(
                     (region.min.to_vec2().floor().max(egui::Vec2::ZERO) / pixels).to_pos2(),
@@ -961,7 +1078,9 @@ impl Blur {
                 region.right(),
                 region.bottom(),
             ]);
-            if let Some(ramp) = ramp {
+            if let Some(mut ramp) = ramp {
+                let axis = usize::from(ramp[0] == 0.);
+                ramp[1] += shift[axis];
                 params[8..12].copy_from_slice(&ramp);
             } else if popup || inline || glass_nav {
                 params[8] = overlay_preset;
@@ -986,6 +1105,7 @@ impl Blur {
                 ]);
                 // Blur only the example's own backdrop, not nearby controls.
                 let size = egui::vec2(t.size[0] as f32, t.size[1] as f32);
+                let rect = wallpaper.map_or(rect, |(_, clip)| clip);
                 let mut min = rect.min.to_vec2() * t.density;
                 let mut max = rect.max.to_vec2() * t.density;
                 if progressive || inset.is_some() {
@@ -1007,7 +1127,15 @@ impl Blur {
                 if glass_nav {
                     params[15] = miuix::GlassDefaults::NOISE_COEFFICIENT;
                 }
-                params[24..].copy_from_slice(&material.tint(dialog));
+                params[24..].copy_from_slice(&material.tint(dialog.is_some()));
+                if let Some((_, scrim)) = dialog
+                    && scrim.a() > 0
+                {
+                    // Premultiplied SrcAtop input. Search uses these four
+                    // lanes for recording bounds and never has a scrim.
+                    params[9] = 1.;
+                    params[20..24].copy_from_slice(&scrim.to_array().map(|v| f32::from(v) / 255.));
+                }
                 if search && let Some((_, rect)) = results {
                     // The list excludes the keyboard and rail. Keep reads
                     // within its texel centers, even during a page transform.
@@ -1053,6 +1181,7 @@ impl Blur {
                             screen: t.size,
                         },
                         params,
+                        self.full_region,
                     );
                 }
                 LayerFilters::Progressive(filter) => {
@@ -1078,9 +1207,17 @@ impl Blur {
                 vertex.uv = ((vertex.uv - region.min) / region.size()).to_pos2();
             }
             mesh.texture_id = layer.id;
+            // Keep the output's scissor but let the kernel read across a
+            // partially scrolled viewport.
+            let isolated_from = if let Some((start, rect)) = wallpaper {
+                prefix[start].clip_rect = rect;
+                Some(start)
+            } else {
+                isolated.map(|(start, _)| start)
+            };
             captures.push(Capture {
                 index: source_end,
-                isolated_from: isolated.map(|(start, _)| start),
+                isolated_from,
                 direct: None,
                 layer: Some(LayerPass {
                     index: count,
@@ -1115,7 +1252,6 @@ impl Blur {
         } else if let Some(shared) = t.shared.take() {
             renderer.free_texture(&shared.id);
         }
-        captures
     }
 
     pub fn scene_clip(&self, capture: &Capture) -> Option<Rect> {
@@ -1128,13 +1264,13 @@ impl Blur {
     }
 
     pub fn apply(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         jobs: &mut [ClippedPrimitive],
         capture: Capture,
         recorder: &mut impl work::Recorder,
     ) {
-        let t = self.targets.as_ref().expect("prepared glass targets");
+        let t = self.targets.as_mut().expect("prepared glass targets");
         if let Some(filter) = capture.layer {
             let layer = &t.layers[filter.index];
             match &layer.passes {
@@ -1175,15 +1311,16 @@ impl Blur {
                         .expect("progressive pipeline"),
                     encoder,
                     layer,
+                    self.full_region,
                     recorder,
                 ),
             }
             return;
         }
-        let shared = t.shared.as_ref().expect("prepared glass");
+        let shared = t.shared.as_mut().expect("prepared glass");
         let scale = t.density * 0.5;
         let size = t.size.map(|n| n.div_ceil(2));
-        let Some(bands) = GlassBands::for_frame(
+        let Some(bands) = shared.bands.prepare(
             &mut jobs[capture.index..],
             shared.id,
             size,
@@ -1405,6 +1542,66 @@ mod tests {
     use crate::gpu::Gpu;
     use egui::{Color32, Pos2, pos2, vec2};
 
+    #[test]
+    fn nav_end_reuses_unique_buffers_and_preserves_retained_callbacks() {
+        let rect = Rect::from_min_max(pos2(3., 7.), pos2(130., 91.));
+        let clip_rect = rect.shrink(1.);
+        let scale = vec2(1.75 / 321., 1.75 / 245.);
+        let target = TextureId::User(17);
+        let buffers = |mesh: &egui::Mesh| (mesh.vertices.as_ptr(), mesh.indices.as_ptr());
+        for shared in [false, true] {
+            let mesh = crate::gpu::navigation_mesh(
+                &[
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ],
+                0.75,
+                1.75,
+            );
+            assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
+            let original = buffers(&mesh);
+            let end = Boundary::NavEnd(std::sync::Arc::new(mesh));
+            let egui::Shape::Callback(callback) = crate::gpu::marker(rect, end) else {
+                panic!("expected navigation marker");
+            };
+            let retained = shared.then(|| callback.clone());
+            let marker = ClippedPrimitive {
+                clip_rect,
+                primitive: Primitive::Callback(callback),
+            };
+            assert!(is_backdrop(&marker));
+            let Some(Boundary::NavEnd(mesh)) = boundary(&marker) else {
+                panic!("missing navigation mesh");
+            };
+            let result = navigation_mask(marker, mesh, target, scale);
+            assert_eq!(result.clip_rect, clip_rect);
+            let Primitive::Mesh(mesh) = result.primitive else {
+                panic!("missing mask");
+            };
+            assert_eq!(mesh.texture_id, target);
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.uv == (v.pos.to_vec2() * scale).to_pos2())
+            );
+            if let Some(callback) = retained {
+                let Some(Boundary::NavEnd(source)) = callback.callback.downcast_ref::<Boundary>()
+                else {
+                    panic!("lost retained navigation mesh");
+                };
+                assert_eq!(buffers(source), original);
+                assert_ne!(mesh.vertices.as_ptr(), original.0);
+                assert_ne!(mesh.indices.as_ptr(), original.1);
+                assert_eq!(source.texture_id, TextureId::default());
+                assert!(source.vertices.iter().all(|v| v.uv == Pos2::ZERO));
+            } else {
+                assert_eq!(buffers(&mesh), original);
+            }
+        }
+    }
+
     fn snapshot(
         gpu: &mut Gpu,
         [w, h]: [u32; 2],
@@ -1574,7 +1771,10 @@ mod tests {
                     scheme.apply(p.ctx());
                     p.rect_filled(rect, 0., Color32::BLACK);
                     if dialog {
-                        p.add(crate::gpu::marker(rect, Boundary::BeforeScrim));
+                        p.add(crate::gpu::marker(
+                            rect,
+                            Boundary::BeforeScrim(Color32::TRANSPARENT),
+                        ));
                         // This scrim must not enter the dialog capture.
                         p.rect_filled(rect, 0., Color32::WHITE);
                     }
@@ -1879,6 +2079,188 @@ mod tests {
                     &pixels[index..index + 3]
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wallpaper_covers_the_rounded_scissor_and_preserves_sample_phase() {
+        let uv = Rect::from_min_max(pos2(0.125, 0.), pos2(0.875, 1.));
+        for density in [1., 1.25, 1.75] {
+            for origin in [
+                pos2(6.5, 8.5),
+                pos2(-7., -5.),
+                pos2(-95., -91.),
+                pos2(65., 41.),
+            ] {
+                let rect = Rect::from_min_size(origin / density, vec2(160., 144.) / density);
+                let mut source = egui::Mesh::with_texture(TextureId::Managed(1));
+                source.add_rect_with_uv(rect, uv, Color32::WHITE);
+                let (clip, shift) =
+                    fit_wallpaper(&mut source, rect, density, [192, 160], 15.75, 32);
+                let lo = (clip.min.to_vec2() * density).round();
+                let hi = (clip.max.to_vec2() * density).round();
+                assert!(lo.min_elem() >= 0. && hi.x <= 192. && hi.y <= 160.);
+                for axis in 0..2 {
+                    let omitted = lo[axis] - shift[axis] - origin[axis].round();
+                    assert_eq!(omitted % 4., 0.);
+                    if origin[axis] < 0. {
+                        assert!(lo[axis] - shift[axis] <= origin[axis].max(-36.));
+                    }
+                }
+                let [a, _, _, b] = source.vertices.as_slice() else {
+                    unreachable!()
+                };
+                assert_eq!((a.pos, b.pos), (clip.min, clip.max));
+                assert!((b.pos.to_vec2() * density - hi).length() < 0.001);
+                let at = hi - egui::Vec2::splat(0.5);
+                let got = a.uv + (at - lo) / (hi - lo) * (b.uv - a.uv);
+                let expected =
+                    uv.min + (at - shift - origin.to_vec2()) / vec2(160., 144.) * uv.size();
+                assert!(got.distance(expected) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn progressive_recording_retains_offscreen_samples_when_dragged() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        let stripes: Vec<[u8; 3]> = (0..160 * 144)
+            .map(|i| {
+                if (i % 160 / 3 + i / 160 / 5) % 2 == 0 {
+                    [255; 3]
+                } else {
+                    [0; 3]
+                }
+            })
+            .collect();
+        for (direction, radius) in [(0, 5.), (1, 20.), (2, 35.), (3, 35.)] {
+            let mut render = |origin, full| {
+                gpu.blur
+                    .get_or_insert_with(|| Blur::new(&gpu.device))
+                    .full_region = full;
+                snapshot(&mut gpu, [192, 160], |p, _| {
+                    let tex = p.ctx().load_texture(
+                        "stripes",
+                        egui::ColorImage::from_rgb([160, 144], stripes.as_flattened()),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    let rect = Rect::from_min_size(origin, vec2(160., 144.));
+                    Preview {
+                        config: Config {
+                            direction,
+                            radius,
+                            ..Default::default()
+                        },
+                        blend: 0,
+                        dark: false,
+                        texture: PROGRESSIVE,
+                    }
+                    .begin(p, rect);
+                    p.image(tex.id(), rect, uv, Color32::WHITE);
+                    p.image(PROGRESSIVE, rect, uv, Color32::WHITE);
+                })
+            };
+            let whole = render(Pos2::ZERO, true)?;
+            let dragged = render(pos2(-7., -5.), false)?;
+            for y in 0..139 {
+                let src = 4 * ((y + 5) * 192 + 7);
+                let dst = 4 * y * 192;
+                for i in 0..4 * 153 {
+                    assert!(
+                        whole[src + i].abs_diff(dragged[dst + i]) <= 1,
+                        "direction={direction} radius={radius} x={} y={y}",
+                        i / 4
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn progressive_preview_grid_excludes_the_card_feather() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        let mut preview = crate::effects::Effects::default();
+        let size = [519, 543];
+        let pixels = vec2(size[0] as f32, size[1] as f32);
+        for density in [1., 1.25, 1.75] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, pixels / density)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)))
+                    .show(ctx, |ui| preview.show(ui, "Progressive Blur"));
+            });
+            gpu.readback(size, &ctx, output)?;
+            let targets = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            let layer = &targets.layers[0];
+            let origin = (vec2(12., 8.) * density).round();
+            assert_eq!((layer.region.min.to_vec2() * pixels).round(), origin);
+            assert_eq!(
+                layer.size,
+                [
+                    size[0] - 2 * origin.x as u32,
+                    (280. * density).round() as u32
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn progressive_card_samples_unclipped_wallpaper_only() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        let mut preview = crate::effects::Effects::default();
+        let mut frame = |background, top| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 320.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let rect = ui.max_rect();
+                            ui.painter().rect_filled(rect, 0., background);
+                            ui.set_clip_rect(Rect::from_min_max(pos2(0., top), rect.max));
+                            preview.show(ui, "Progressive Blur");
+                        });
+                },
+            );
+            gpu.readback([360, 320], &ctx, output)
+        };
+        let light = frame(Color32::WHITE, 0.)?;
+        let dark = frame(Color32::BLACK, 0.)?;
+        let clipped = frame(Color32::BLACK, 70.)?;
+        let offset = |x: usize, y: usize| 4 * (y * 360 + x);
+        // No square underlay may escape the 16dp card. On the straight
+        // edge its opaque interior must not sample the page's corner.
+        assert_eq!(&light[..3], &[255; 3]);
+        assert_eq!(&dark[..3], &[0; 3]);
+        for y in 1..8 {
+            let row = offset(18, y)..offset(342, y);
+            assert_eq!(light[row.clone()], dark[row]);
+        }
+        // A scroll clip hides output, never samples just beyond the clip.
+        assert_eq!(&clipped[offset(48, 69)..][..3], &[0; 3]);
+        for y in 70..78 {
+            let row = offset(18, y)..offset(342, y);
+            assert_eq!(clipped[row.clone()], dark[row]);
         }
         Ok(())
     }

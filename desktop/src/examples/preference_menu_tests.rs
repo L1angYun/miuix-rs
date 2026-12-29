@@ -8,7 +8,17 @@ use egui::{
 };
 
 fn frame(ctx: &Context, examples: &mut Examples, events: Vec<Event>) -> FullOutput {
-    ctx.run(
+    frame_with(ctx, examples, events, |_| ()).0
+}
+
+fn frame_with<T>(
+    ctx: &Context,
+    examples: &mut Examples,
+    events: Vec<Event>,
+    mut inspect: impl FnMut(&Examples) -> T,
+) -> (FullOutput, T) {
+    let mut observed = None;
+    let output = ctx.run(
         RawInput {
             time: Some(ctx.cumulative_pass_nr() as f64 * 0.05),
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
@@ -22,8 +32,12 @@ fn frame(ctx: &Context, examples: &mut Examples, events: Vec<Event>) -> FullOutp
                 ui.add_space(60.);
                 examples.show(ui, "Preferences");
             });
+            // egui swaps its widget maps at end_pass. Read hit boxes from
+            // the pass that painted the labels, including after a scroll.
+            observed = Some(inspect(examples));
         },
-    )
+    );
+    (output, observed.unwrap())
 }
 
 fn key(key: Key) -> Vec<Event> {
@@ -89,6 +103,68 @@ fn end_on_first_frame_reaches_menu_buttons_and_home_returns_to_switches() {
     let top = frame(&ctx, &mut examples, vec![]);
     assert!(label(&top, "SwitchPreference").is_some());
     assert!(label(&top, "Icon Menus").is_none());
+}
+
+#[test]
+fn network_fields_keep_section_padding_and_edit_independently_before_the_menus() {
+    let ctx = Context::default();
+    let mut examples = Examples::default();
+    let top = frame(&ctx, &mut examples, vec![]);
+    let first = label(&top, "SwitchPreference").unwrap();
+    examples.preferences_fields = true;
+    frame(&ctx, &mut examples, vec![]);
+    frame(&ctx, &mut examples, vec![]);
+    let titles = [
+        "IP address",
+        "Router",
+        "Prefix length",
+        "DNS 1 (unless overridden by Private DNS)",
+        "Disabled",
+    ];
+    let (fields, editors) = frame_with(&ctx, &mut examples, vec![], |page| {
+        titles.map(|title| ctx.read_response(page.preference_field_id(title)).unwrap())
+    });
+    assert!(!examples.preferences_fields);
+    let heading = label(&fields, "TextFieldPreference").unwrap();
+    assert!((heading.y - first.y).abs() <= 1.);
+    let mut last = heading.y;
+    for (title, editor) in titles.into_iter().zip(&editors) {
+        assert!(editor.interact_rect.is_positive(), "{title}");
+        assert_eq!(editor.enabled(), title != "Disabled");
+        assert!(editor.rect.center().y > last);
+        last = editor.rect.center().y;
+    }
+    assert!(label(&fields, "Dropdown").unwrap().y > last);
+
+    let router = examples.preference_field_id("Router");
+    let at = editors
+        .iter()
+        .find(|e| e.id == router)
+        .unwrap()
+        .interact_rect
+        .center();
+    click(&ctx, &mut examples, at);
+    assert!(ctx.memory(|m| m.has_focus(router)));
+    frame(&ctx, &mut examples, vec![Event::Text("10.0.0.1".into())]);
+    assert_eq!(examples.preferences.fields, ["", "10.0.0.1", "", ""]);
+    assert_eq!(examples.preferences.disabled_field, "Text");
+    let mut home = key(Key::Home);
+    for event in &mut home {
+        if let Event::Key { modifiers, .. } = event {
+            *modifiers = Modifiers::CTRL;
+        }
+    }
+    frame(&ctx, &mut examples, home);
+    frame(&ctx, &mut examples, vec![]);
+    let after = frame(&ctx, &mut examples, vec![]);
+    assert!(label(&after, "TextFieldPreference").is_some());
+
+    examples.preferences_end = true;
+    frame(&ctx, &mut examples, vec![]);
+    frame(&ctx, &mut examples, vec![]);
+    let menus = frame(&ctx, &mut examples, vec![]);
+    assert!(label(&menus, "Window Cascading Menu").is_some());
+    assert_eq!(examples.preferences.fields[1], "10.0.0.1");
 }
 
 #[test]

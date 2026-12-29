@@ -14,7 +14,8 @@ struct BlurParams {
     region: vec4f,
     // Progressive: horizontal axis, full-strength pixel, signed inverse
     // span in physical pixels, exponent. Independent of the cropped output.
-    // For glass, x instead selects thin (0), popup (1) or action (2).
+    // For glass, x selects thin (0), popup (1) or action (2).
+    // y marks a dialog's premultiplied SrcAtop color in bounds.
     ramp: vec4f,
     // Brightness, contrast, saturation, dither coefficient.
     controls: vec4f,
@@ -544,9 +545,13 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
         if kernel.y != 0.0 { xy += round(region.xy * size); }
         let strength = progressive(xy);
         let at = xy / size;
-        var color = progressive_kernel(at, strength, 2.0 * kernel.z - 1.0);
+        let max_radius = 2.0 * kernel.z - 1.0;
+        var color = progressive_kernel(at, strength, max_radius);
         if kernel.y == 0.0 || color.a == 0.0 { return color; }
-        if color.a > 0.0039 && color.a < 0.996 {
+        // Skiko skips alpha recovery when neither axis nor a ramp blend runs.
+        // An active axis still recovers alpha at the clear end of its ramp.
+        let recover = max_radius >= 0.5 || params.demo.x != 0.0;
+        if recover && color.a > 0.0039 && color.a < 0.996 {
             color = vec4f(color.rgb / color.a, 1.0);
         }
         return finish(color, v.position.xy, 1.0, strength);
@@ -603,6 +608,12 @@ fn gaussian(v: Vertex) -> @location(0) vec4f {
             total += 2.0 * weight;
         }
         sum = sum / total;
+    }
+    if kernel.y == 0.0 && (kernel.w == 5.0 || kernel.w == 6.0) && params.ramp.y == 1.0 {
+        // ScrimBackdrop.kt: constant SrcAtop commutes with the linear
+        // horizontal convolution, including coverage on transparent edges.
+        let scrim = params.bounds;
+        sum = vec4f(sum.rgb * (1.0 - scrim.a) + scrim.rgb * sum.a, sum.a);
     }
     if kernel.y == 0.0 || sum.a == 0.0 { return sum; }
     if kernel.w >= 2.0 && kernel.w < 5.0 { return finish(sum, v.position.xy, mask, 1.0); }

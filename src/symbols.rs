@@ -10,6 +10,24 @@ use ab_glyph_rasterizer::{Point, Rasterizer, point};
 use egui::{Color32, ColorImage, Painter, Pos2, Rect, Vec2, emath::GuiRounding, pos2, vec2};
 
 mod cache;
+mod vector;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Coverage {
+    Area,
+    Vector,
+}
+
+fn desktop_coverage_key() -> egui::Id {
+    egui::Id::new("miuix::desktop_symbol_coverage")
+}
+
+/// Use desktop vector coverage for small symbols in this context, including
+/// variable weights and icon buttons. Defaults to full area coverage.
+/// Explicit [`Symbol::paint_vector`] calls always request vector coverage.
+pub fn set_desktop_coverage(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|data| data.insert_temp(desktop_coverage_key(), enabled));
+}
 
 macro_rules! catalog {
     ($(($name:ident, $offset:literal, $category:literal, $argb:literal),)*) => {
@@ -106,6 +124,13 @@ fn small_quad(raster: &mut Rasterizer, a: Point, b: Point, c: Point) {
     raster.draw_line(previous, c);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Frame,
+    Fit,
+    Mirror,
+}
+
 impl Symbol {
     /// Intrinsic width divided by height at the regular weight. The painter's
     /// layout remains stable as the outline weight changes.
@@ -125,6 +150,36 @@ impl Symbol {
         self.paint_weighted(painter, rect, tint, REGULAR);
     }
 
+    // BackNavigationIcon.kt mirrors the icon layer, preserving the original
+    // hit area and material. Direct Symbol painting keeps the catalog outline.
+    pub(crate) fn paint_button(self, ui: &egui::Ui, painter: &Painter, rect: Rect, tint: Color32) {
+        if matches!(self, Self::Back | Self::ChevronBackward) && crate::controls::reading_rtl(ui) {
+            self.paint_with_coverage(
+                painter,
+                rect,
+                tint,
+                REGULAR,
+                Placement::Mirror,
+                Coverage::Area,
+            );
+        } else {
+            self.paint(painter, rect, tint);
+        }
+    }
+
+    /// Paint a regular symbol with approximate desktop ImageVector coverage
+    /// for small UI icons. Larger images retain normal area coverage.
+    pub fn paint_vector(self, painter: &Painter, rect: Rect, tint: Color32) {
+        self.paint_with_coverage(
+            painter,
+            rect,
+            tint,
+            REGULAR,
+            Placement::Frame,
+            Coverage::Vector,
+        );
+    }
+
     /// Draw with a continuous weight clamped to the range 150–700.
     pub fn paint_weighted(self, painter: &Painter, rect: Rect, tint: Color32, weight: f32) {
         self.paint_in_box(painter, rect, tint, weight, false);
@@ -137,6 +192,23 @@ impl Symbol {
         tint: Color32,
         weight: f32,
         fit_painter: bool,
+    ) {
+        let placement = if fit_painter {
+            Placement::Fit
+        } else {
+            Placement::Frame
+        };
+        self.paint_with_coverage(painter, rect, tint, weight, placement, Coverage::Area);
+    }
+
+    fn paint_with_coverage(
+        self,
+        painter: &Painter,
+        rect: Rect,
+        tint: Color32,
+        weight: f32,
+        placement: Placement,
+        coverage: Coverage,
     ) {
         if !painter.is_visible()
             || !rect.is_finite()
@@ -157,7 +229,7 @@ impl Symbol {
         // Symbol draws into an integer layout box. Icon uses ContentScale.Fit
         // at the regular advance. Compose rounds only the alignment offset,
         // then passes the unrounded fitted dimensions to the painter.
-        let bounds = if fit_painter {
+        let bounds = if placement == Placement::Fit {
             let ratio = self.width_ratio();
             let fitted = vec2(frame.x.min(frame.y * ratio), frame.y.min(frame.x / ratio));
             origin += ((frame - fitted.round()) * 0.5).round() / ppp;
@@ -170,22 +242,40 @@ impl Symbol {
         let dims = [pixels.x, pixels.y].map(|v| ((v * ratio).round() as usize).clamp(1, max));
         let texels = vec2(dims[0] as f32, dims[1] as f32);
         let extent = bounds * (texels / pixels);
-        let (id, footprint) = self.mask(ctx, dims, extent, weight, max);
         let texel_scale = pixels / texels;
-        let origin = origin + footprint.min.to_vec2() * texel_scale / ppp;
-        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-        painter.image(
-            id,
-            Rect::from_min_size(origin, footprint.size() * texel_scale / ppp),
-            uv,
-            tint,
+        let shape = self.with_mask(
+            ctx,
+            (dims, extent),
+            weight,
+            max,
+            coverage,
+            |id, footprint, quad| {
+                let mut offset = footprint.min.to_vec2() * texel_scale;
+                let mut uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                if placement == Placement::Mirror {
+                    // Reflect ink overhang about the frame's center and keep
+                    // using the same cached mask in both directions.
+                    offset.x = frame.x - footprint.max.x * texel_scale.x;
+                    std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+                }
+                let origin = origin + offset / ppp;
+                let rect = Rect::from_min_size(origin, footprint.size() * texel_scale / ppp);
+                quad.image(id, rect, uv, tint)
+            },
         );
+        painter.add(shape);
     }
 
     #[cfg(test)]
     fn rasterize(self, dims: [usize; 2], weight: f32) -> ColorImage {
-        self.rasterize_bounds(dims, vec2(dims[0] as f32, dims[1] as f32), weight, 4096)
-            .0
+        self.rasterize_bounds(
+            dims,
+            vec2(dims[0] as f32, dims[1] as f32),
+            weight,
+            4096,
+            Coverage::Area,
+        )
+        .0
     }
 
     fn rasterize_bounds(
@@ -194,6 +284,7 @@ impl Symbol {
         bounds: Vec2,
         weight: f32,
         max: usize,
+        coverage: Coverage,
     ) -> (ColorImage, Rect) {
         // Header: advance and its two master deltas, then exclusive contour ends.
         let bytes = &OUTLINES[self.offset()..];
@@ -242,7 +333,16 @@ impl Symbol {
         let dims = [size.x as usize, size.y as usize];
         let mut raster = Rasterizer::new(dims[0], dims[1]);
         // Use the tighter tolerance for UI symbols only.
-        let quad = if dims[0].max(dims[1]) <= 128 {
+        let small = dims[0].max(dims[1]) <= 128;
+        let vector = small && coverage == Coverage::Vector;
+        let line = if vector {
+            vector::line
+        } else {
+            Rasterizer::draw_line
+        };
+        let quad = if vector {
+            vector::quad
+        } else if small {
             small_quad
         } else {
             Rasterizer::draw_quad
@@ -271,7 +371,7 @@ impl Symbol {
                     if let Some(ctrl) = control.take() {
                         quad(&mut raster, pen, ctrl, p);
                     } else {
-                        raster.draw_line(pen, p);
+                        line(&mut raster, pen, p);
                     }
                     pen = p;
                 } else if let Some(ctrl) = control.replace(p) {
@@ -306,7 +406,7 @@ mod tests {
         // These samples lie on curves the default rasterizer approximates
         // too coarsely, including both outer corners and inner cutouts.
         for (symbol, samples) in [
-            (Symbol::HomeScreen, [(4, 9, 75), (3, 11, 30), (4, 10, 225)]),
+            (Symbol::HomeFill, [(4, 9, 75), (3, 11, 30), (4, 10, 225)]),
             (Symbol::Photos, [(8, 8, 223), (8, 9, 234), (5, 20, 180)]),
             (
                 Symbol::DecorationMaintenance,
@@ -314,7 +414,7 @@ mod tests {
             ),
             (Symbol::Book, [(7, 20, 92), (3, 19, 220), (3, 4, 64)]),
             (
-                Symbol::AppSettings,
+                Symbol::SettingsFill,
                 [(4, 7, 142), (20, 17, 142), (10, 10, 87)],
             ),
         ] {
@@ -345,7 +445,7 @@ mod tests {
         assert_eq!(wide.advance_width_at(1200.0), 1990.0);
         assert_eq!(Symbol::Selfie.advance_width_at(0.0), 1331.0);
         assert_eq!(Symbol::Selfie.advance_width_at(240.0), 1330.5);
-        assert_eq!(Symbol::Security1.advance_width_at(240.0), 1330.5);
+        assert_eq!(Symbol::SecurityBolt.advance_width_at(240.0), 1330.5);
         assert_eq!(Symbol::ForestDisasters.advance_width_at(515.0), 1329.0);
         for &symbol in Symbol::ALL {
             assert_eq!(
@@ -357,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_entire_catalog_rasterizes_at_each_master() {
-        assert_eq!(Symbol::ALL.len(), 920);
+        assert_eq!(Symbol::ALL.len(), 919);
         for &symbol in Symbol::ALL {
             for weight in [150.0, REGULAR, 700.0] {
                 let image = symbol.rasterize([32; 2], weight);
@@ -395,8 +495,10 @@ mod tests {
     fn overhang_respects_the_texture_limit_without_rescaling_the_glyph() {
         let glyph = Symbol::CompressedFile;
         let size = Vec2::splat(56.0);
-        let (full, _) = glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 57);
-        let (limited, frame) = glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 56);
+        let (full, _) =
+            glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 57, Coverage::Area);
+        let (limited, frame) =
+            glyph.rasterize_bounds([56; 2], size, SymbolWeights::MAX, 56, Coverage::Area);
         assert_eq!(full.size, [56, 57]);
         assert_eq!(limited.size, [56, 56]);
         assert_eq!(frame, Rect::from_min_size(Pos2::ZERO, size));
@@ -427,7 +529,14 @@ mod tests {
         let ctx = Context::default();
         let mask = |ctx: &Context| {
             Symbol::Settings
-                .mask(ctx, [24; 2], Vec2::splat(24.0), REGULAR, 4096)
+                .mask(
+                    ctx,
+                    [24; 2],
+                    Vec2::splat(24.0),
+                    REGULAR,
+                    4096,
+                    Coverage::Area,
+                )
                 .0
         };
         let mut first = None;
@@ -454,7 +563,14 @@ mod tests {
         let ctx = Context::default();
         let mask = |symbol: Symbol, side: usize, weight| {
             symbol
-                .mask(&ctx, [side; 2], Vec2::splat(side as f32), weight, 4096)
+                .mask(
+                    &ctx,
+                    [side; 2],
+                    Vec2::splat(side as f32),
+                    weight,
+                    4096,
+                    Coverage::Area,
+                )
                 .0
         };
         let symbol = Symbol::Settings;
@@ -484,9 +600,23 @@ mod tests {
             ctx.run(Default::default(), |ctx| {
                 ids.clear();
                 for weight in [250.0, 305.0, 330.0, 430.0, 500.0] {
-                    ids.push(Symbol::Next.mask(ctx, [28; 2], Vec2::splat(28.0), weight, 4096));
+                    ids.push(Symbol::Next.mask(
+                        ctx,
+                        [28; 2],
+                        Vec2::splat(28.0),
+                        weight,
+                        4096,
+                        Coverage::Area,
+                    ));
                 }
-                let id = Symbol::Next.mask(ctx, [56; 2], Vec2::splat(56.0), preview, 4096);
+                let id = Symbol::Next.mask(
+                    ctx,
+                    [56; 2],
+                    Vec2::splat(56.0),
+                    preview,
+                    4096,
+                    Coverage::Area,
+                );
                 assert!(!ids.contains(&id));
             })
         };

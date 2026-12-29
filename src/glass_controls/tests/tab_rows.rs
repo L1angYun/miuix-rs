@@ -140,6 +140,210 @@ fn chip(frame: &FullOutput) -> Rect {
 }
 
 #[test]
+fn controlled_activation_preserves_host_selection_and_reports_reselection_once() {
+    for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |events, accepted: Option<usize>, discard| {
+            if let Some(page) = accepted {
+                selected = page;
+            }
+            let mut reported = Vec::new();
+            let mut flags = Vec::new();
+            let out = frame(&ctx, events, |ui| {
+                let mut tabs = GlassTabRow::new(&mut selected, &["A", "B"])
+                    .colors(GlassTabColors {
+                        selected_content_color: Some(Color32::RED),
+                        content_color: Some(Color32::BLUE),
+                        ..Default::default()
+                    })
+                    .controlled(true)
+                    .on_select(|i| reported.push(i));
+                tabs = match mode {
+                    Mode::Pills => tabs,
+                    Mode::Scroll => tabs.scrollable(true),
+                    Mode::Segmented => tabs.segmented(true),
+                };
+                let hit = ui.add(tabs);
+                flags.push((hit.clicked(), hit.changed()));
+                if discard && ctx.current_pass_index() == 0 {
+                    ctx.request_discard("Repeat controlled tabs");
+                }
+            });
+            (out, selected, reported, flags)
+        };
+        let (initial, ..) = draw(vec![], None, false);
+        for (label, index) in [("B", 1), ("A", 0)] {
+            let p = text_slot(&initial, label).center();
+            let (preview, ..) = draw(vec![Event::PointerMoved(p), button(p, true)], None, false);
+            if matches!(mode, Mode::Segmented) {
+                assert!(chip(&preview).contains(p));
+            }
+            let (released, selected, events, flags) = draw(vec![button(p, false)], None, true);
+            assert_eq!(selected, 0, "{mode:?}");
+            assert_eq!(events, [index], "{mode:?}");
+            assert_eq!(flags, [(true, false); 2], "{mode:?}");
+            assert_eq!(text(&released, "A").fallback_color, Color32::RED);
+            assert_eq!(text(&released, "B").fallback_color, Color32::BLUE);
+            if matches!(mode, Mode::Segmented) {
+                assert_eq!(chip(&released), chip(&initial));
+            }
+        }
+        if matches!(mode, Mode::Segmented) {
+            let taps = ["A", "B", "A"]
+                .into_iter()
+                .flat_map(|label| {
+                    let p = text_slot(&initial, label).center();
+                    [button(p, true), button(p, false)]
+                })
+                .collect();
+            let (out, selected, reports, flags) = draw(taps, None, true);
+            assert_eq!((selected, reports), (0, vec![0, 1, 0]));
+            assert_eq!(flags, [(true, false); 2]);
+            assert_eq!(chip(&out), chip(&initial));
+        }
+        let (accepted, _, events, flags) = draw(vec![], Some(1), false);
+        assert!(events.is_empty());
+        assert_eq!(flags, [(false, false)]);
+        assert_eq!(text(&accepted, "B").fallback_color, Color32::RED);
+    }
+}
+
+fn fills(out: &FullOutput) -> Vec<Color32> {
+    out.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            Shape::Path(p) if p.fill.a() > 0 => Some(p.fill),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn custom_pill_tints_follow_the_actual_material_ramp_and_transition() {
+    let rest = Color32::from_rgb(80, 45, 90);
+    let body = Color32::from_rgba_unmultiplied(100, 30, 90, 160);
+    let active = Color32::from_rgb(14, 110, 87);
+    for scroll in [false, true] {
+        let ctx = Context::default();
+        let draw = |mut selected, backdrop, ramp, animate| {
+            let out = frame(&ctx, vec![], |ui| {
+                if animate {
+                    ui.style_mut().animation_time = 0.2;
+                }
+                let mut row = GlassTabRow::new(&mut selected, &["A", "B"])
+                    .colors(GlassTabColors {
+                        selected_container_color: Some(active),
+                        resting_container_color: Some(rest),
+                        container_color: Some(body),
+                        ..Default::default()
+                    })
+                    .scrollable(scroll)
+                    .shadow(false)
+                    .stroke(false)
+                    .surface_alpha(ramp);
+                if backdrop {
+                    row = row.backdrop_texture(TextureId::User(122));
+                }
+                ui.add(row);
+            });
+            fills(&out)
+        };
+        assert_eq!(draw(0, false, 1., false), [active, rest]);
+        assert_eq!(draw(0, true, 1., false), [active, body]);
+        assert_eq!(
+            draw(0, true, 0.5, false),
+            [active, rest.gamma_multiply(0.5), body.gamma_multiply(0.5)]
+        );
+        // With no backdrop a settled unselected fill is hidden. Its outgoing
+        // selected tint must still be drawn until the crossfade completes.
+        draw(0, false, 0., true);
+        let changing = draw(1, false, 0., true);
+        assert_eq!(changing, [rest, active, body]);
+        for _ in 0..12 {
+            draw(1, false, 0., true);
+        }
+        assert_eq!(draw(1, false, 0., true), [rest, active]);
+    }
+}
+
+#[test]
+fn a_neutral_pill_accepts_a_custom_resting_rim_and_scales_its_mesh() {
+    let ctx = Context::default();
+    let draw = |strength| {
+        let out = frame(&ctx, vec![], |ui| {
+            ui.add(
+                GlassTabRow::new(&mut 0, &["A", "B"])
+                    .neutral(true)
+                    .shadow(false)
+                    .edge_stroke(None)
+                    .colors(GlassTabColors {
+                        resting_stroke_alpha: strength,
+                        ..Default::default()
+                    }),
+            );
+        });
+        out.shapes.into_iter().find_map(|s| match s.shape {
+            Shape::Mesh(m) => Some(m),
+            _ => None,
+        })
+    };
+    assert!(draw(None).is_none());
+    assert!(draw(Some(f32::NAN)).is_none());
+    let full = draw(Some(1.)).unwrap();
+    let half = draw(Some(0.5)).unwrap();
+    assert!(!full.vertices.is_empty());
+    assert_eq!(full.indices, half.indices);
+    assert!(
+        full.vertices
+            .iter()
+            .zip(&half.vertices)
+            .all(|(a, b)| a.pos == b.pos && a.color.gamma_multiply(0.5) == b.color)
+    );
+}
+
+#[test]
+fn custom_segment_indicator_uses_the_theme_exception_and_the_pressed_opacity_cap() {
+    for dark in [false, true] {
+        let normal = if dark {
+            Color32::from_white_alpha(34)
+        } else {
+            Color32::from_black_alpha(15)
+        };
+        let held = if dark {
+            Color32::from_white_alpha(66)
+        } else {
+            Color32::from_black_alpha(36)
+        };
+        let red = |a| Color32::from_rgba_premultiplied(a, 0, 0, a);
+        for (indicator, pressed) in [(normal, held), (red(20), red(36)), (red(160), red(115))] {
+            let ctx = Context::default();
+            crate::Colors::fixed(dark).apply(&ctx);
+            let draw = |events| {
+                frame(&ctx, events, |ui| {
+                    ui.add(
+                        GlassTabRow::new(&mut 0, &["A", "B"])
+                            .segmented(true)
+                            .dynamic_color(false)
+                            .track_color(Color32::TRANSPARENT)
+                            .indicator_color(indicator)
+                            .shadow(false),
+                    );
+                })
+            };
+            let initial = draw(vec![]);
+            let p = text_slot(&initial, "A").center();
+            assert_eq!(fills(&initial), [indicator]);
+            assert_eq!(
+                fills(&draw(vec![Event::PointerMoved(p), button(p, true)])),
+                [pressed]
+            );
+            assert_eq!(fills(&draw(vec![button(p, false)])), [indicator]);
+        }
+    }
+}
+
+#[test]
 fn temporary_tab_removal_never_commits_a_display_fallback() {
     for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
         let ctx = Context::default();
@@ -207,7 +411,7 @@ fn plain_pills_only_select_clicks_and_scroll_drags_do_not_select() {
 
     let mut scroll = Tabs::new(Mode::Scroll, false);
     scroll.width = 160.;
-    // ScrollArea registers its drag target after measuring overflow.
+    // Also exercise a drag after the area has settled.
     scroll.run(vec![]);
     let initial = scroll.run(vec![]);
     let down = text(&initial, "Two").visual_bounding_rect().center();
@@ -217,6 +421,29 @@ fn plain_pills_only_select_clicks_and_scroll_drags_do_not_select() {
     let released = scroll.up(start);
     assert_eq!((scroll.selected, scroll.changed), (0, false));
     assert!(text(&released, "Two").visual_bounding_rect().center().x < down.x - 20.);
+}
+
+#[test]
+fn scroll_pills_accept_the_first_drag_and_drop_inertia_on_unmount() {
+    for rtl in [false, true] {
+        let mut row = Tabs::new(Mode::Scroll, rtl);
+        row.width = 160.;
+        let x = |out: &FullOutput| text(out, "Two").visual_bounding_rect().center().x;
+        let start = pos2(x(&row.run(vec![])), 18.);
+        let direction = if rtl { 1. } else { -1. };
+        let end = start + vec2(direction * 78., 0.);
+        row.down(start);
+        row.run(vec![Event::PointerMoved(start + vec2(direction * 28., 0.))]);
+        row.run(vec![Event::PointerMoved(end)]);
+        let released = row.up(end);
+        assert!((x(&released) - start.x) * direction > 20.);
+        assert_eq!(row.selected, 0);
+        assert_eq!(row.ctx.data(|d| d.count::<egui::scroll_area::State>()), 0);
+        frame(&row.ctx, vec![], |_| {});
+        let remounted = row.run(vec![]);
+        assert_eq!(x(&remounted), start.x);
+        assert_eq!(x(&row.run(vec![])), start.x);
+    }
 }
 
 #[test]
@@ -424,24 +651,56 @@ fn narrow_segmented_labels_keep_the_full_sixteen_point_inset() {
 }
 
 #[test]
-fn desktop_tab_captions_center_left_origin_runs_in_both_directions() {
-    for rtl in [false, true] {
-        let mut tabs = Tabs::new(Mode::Segmented, rtl);
-        // Platform layout requires a registered family, even in a
-        // deterministic test that uses egui's bundled face.
-        let mut fonts = egui::FontDefinitions::default();
-        let default = fonts.families[&egui::FontFamily::Proportional].clone();
-        fonts
-            .families
-            .insert(crate::typography::FontWeight::Normal.family(), default);
-        tabs.ctx.set_fonts(fonts);
-        crate::typography::set_platform_metrics(&tabs.ctx, true);
-        let out = tabs.run(vec![]);
-        for label in ["One", "Two", "Three"] {
-            let run = text(&out, label);
-            assert_eq!(run.galley.job.halign, Align::Min);
-            let bounds = run.galley.rect.translate(run.pos.to_vec2());
-            assert!((bounds.center().x - text_slot(&out, label).center().x).abs() <= 1.);
+fn desktop_tab_captions_center_ink_in_the_rounded_paragraph_box() {
+    use crate::typography::{FontWeight, TextStyles, set_platform_metrics};
+
+    for mode in [Mode::Pills, Mode::Segmented, Mode::Scroll] {
+        for rtl in [false, true] {
+            let mut tabs = Tabs::new(mode, rtl);
+            // The bundled face leaves the centered galley inspectable, even
+            // on Windows where MiSans normally paints a glyph mesh.
+            let mut fonts = egui::FontDefinitions::default();
+            let default = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(FontWeight::Normal.family(), default);
+            tabs.ctx.set_fonts(fonts);
+            set_platform_metrics(&tabs.ctx, true);
+            let mut widths = [0.; 3];
+            let labels = ["One", "Two", "Three"];
+            let _ = frame(&tabs.ctx, vec![], |ui| {
+                let styles = TextStyles::of(ui);
+                for (i, label) in labels.iter().enumerate() {
+                    let style = if i == 0 {
+                        styles.subtitle
+                    } else {
+                        styles.body2
+                    };
+                    widths[i] = style.single_line_width(ui, label).unwrap();
+                }
+            });
+            // Changing the total by three pixels switches the parity of
+            // every weighted slot. Scrollable slots keep their own width.
+            for width in [360., 357.] {
+                tabs.width = width;
+                let out = tabs.run(vec![]);
+                for (label, w) in labels.into_iter().zip(widths) {
+                    let run = text(&out, label);
+                    let slot = text_slot(&out, label);
+                    assert!(!run.galley.elided);
+                    assert_eq!(run.galley.job.halign, Align::Center);
+                    let x = slot.left() + ((slot.width() - w) * 0.5).ceil() + w * 0.5;
+                    assert!((run.pos.x - x).abs() < 0.001);
+                    let bounds = run.galley.rect.translate(run.pos.to_vec2());
+                    assert!((bounds.center().x - slot.center().x).abs() <= 1.);
+                }
+            }
+            if !matches!(mode, Mode::Scroll) {
+                tabs.width = 180.;
+                let out = tabs.run(vec![]);
+                let run = text(&out, "Three");
+                assert!(run.galley.elided);
+                assert_eq!(run.galley.job.halign, Align::Center);
+                assert!((run.pos.x - text_slot(&out, "Three").center().x).abs() < 0.001);
+            }
         }
     }
 }
@@ -585,6 +844,124 @@ fn settled_rows_stop_requesting_repaints() {
 }
 
 #[test]
+fn inserting_a_segment_retargets_the_indicator_without_finishing_the_glass_fade() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let texture = TextureId::User(109);
+        let draw = |count, ramp| {
+            let out = frame(&ctx, vec![], |ui| {
+                ui.style_mut().animation_time = 0.2;
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    ui.add(
+                        GlassTabRow::new(&mut 1, &["A", "B", "C"][..count])
+                            .segmented(true)
+                            .shadow(false)
+                            .stroke(false)
+                            .track_color(Color32::TRANSPARENT)
+                            .backdrop_texture(texture)
+                            .surface_alpha(ramp),
+                    );
+                });
+            });
+            let opacity = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id == texture => {
+                        mesh.vertices.iter().map(|v| v.color.a()).max()
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0);
+            (chip(&out).center().x, opacity)
+        };
+        draw(2, 0.);
+        draw(2, 1.);
+        let (before, partial) = draw(2, 1.);
+        let (moving, next) = draw(3, 1.);
+        assert!(0 < partial && partial < next && next < 255);
+        for _ in 0..90 {
+            draw(3, 1.);
+        }
+        let (end, full) = draw(3, 1.);
+        assert_eq!(full, 255);
+        assert!(moving > before.min(end) && moving < before.max(end));
+        assert!(!ctx.has_requested_repaint());
+    }
+}
+
+#[test]
+fn segment_tap_starts_idle_edges_at_zero_then_samples_press_before_release() {
+    // Same input cadence as controls.py. Use the row's own measured slots,
+    // independent of the demo's size, position and caption widths.
+    for dark in [false, true] {
+        let ctx = Context::default();
+        crate::Colors::fixed(dark).apply(&ctx);
+        let mut selected = 0;
+        let mut draw = |events| {
+            frame(&ctx, events, |ui| {
+                ui.style_mut().animation_time = 0.2;
+                ui.add(
+                    GlassTabRow::new(&mut selected, &["A", "B"])
+                        .segmented(true)
+                        .dynamic_color(false)
+                        .track_color(Color32::TRANSPARENT)
+                        .shadow(false),
+                );
+            })
+        };
+        let idle = draw(vec![]);
+        let initial = chip(&idle);
+        let tap = text_slot(&idle, "B").center();
+        let alpha = |frame: &FullOutput| fills(frame)[0].a();
+        let rest = alpha(&idle);
+        draw(vec![Event::PointerMoved(tap)]);
+        let down = draw(vec![button(tap, true)]);
+        assert_eq!(chip(&down), initial);
+        let pressed = draw(vec![]);
+        assert_eq!(alpha(&pressed), rest);
+        let release = draw(vec![button(tap, false)]);
+        let peak = if dark { 66. } else { 36. };
+        let t = std::f64::consts::TAU * 0.016 / 0.2;
+        let rise = 1. - (1. + t) * (-t).exp();
+        let expected = (f64::from(rest) + (peak - f64::from(rest)) * rise).round() as u8;
+        assert_eq!(alpha(&release), expected);
+        for _ in 0..3 {
+            assert_eq!(alpha(&draw(vec![])), expected);
+        }
+        for _ in 0..6 {
+            draw(vec![]);
+        }
+        assert_eq!(alpha(&draw(vec![])), rest);
+        for _ in 0..90 {
+            draw(vec![]);
+        }
+        let end = chip(&draw(vec![]));
+        assert!(end.contains(tap));
+        let delta = end.left() - initial.left();
+        let position = |z: f64, period: f64| {
+            let theta = std::f64::consts::TAU * 0.016 / period;
+            let b = (1. - z * z).sqrt();
+            let response =
+                1. - (-theta * z).exp() * ((theta * b).cos() + z / b * (theta * b).sin());
+            (f64::from(delta) * response).round() as f32
+        };
+        let first = chip(&pressed);
+        assert_eq!(
+            first.left().round(),
+            initial.left().round() + position(0.75, 0.5)
+        );
+        assert_eq!(
+            first.right().round(),
+            initial.right().round() + position(0.7, 0.4)
+        );
+        assert_eq!(first.height(), initial.height());
+        assert!(!ctx.has_requested_repaint());
+    }
+}
+
+#[test]
 fn animated_indicator_reverses_and_settles_in_mirrored_positions() {
     let mut left = Tabs::new(Mode::Segmented, false);
     let mut right = Tabs::new(Mode::Segmented, true);
@@ -671,6 +1048,127 @@ fn crossing_and_reversing_in_one_frame_uses_each_delta_and_the_real_release() {
 }
 
 #[test]
+fn segmented_selection_counts_pointer_motion_across_moving_layers() {
+    for rtl in [false, true] {
+        for shift in [-90., 90.] {
+            for follows in [false, true] {
+                let ctx = Context::default();
+                let mut selected = 1;
+                let mut activations = Vec::new();
+                let mut draw = |translation, events| {
+                    frame(&ctx, events, |ui| {
+                        ctx.set_transform_layer(
+                            ui.layer_id(),
+                            egui::emath::TSTransform::from_translation(vec2(translation, 0.)),
+                        );
+                        let align = if rtl { Align::Max } else { Align::Min };
+                        ui.with_layout(Layout::top_down(align), |ui| {
+                            ui.add(
+                                GlassTabRow::new(&mut selected, &["A", "B", "C"])
+                                    .segmented(true)
+                                    .on_select(|index| activations.push(index)),
+                            );
+                        });
+                    })
+                };
+                let origin = chip(&draw(0., vec![])).center();
+                draw(0., vec![Event::PointerMoved(origin), button(origin, true)]);
+                let finger = if follows { shift } else { 0. };
+                draw(
+                    shift * 0.5,
+                    vec![Event::PointerMoved(origin + vec2(finger * 0.5, 0.))],
+                );
+                draw(shift, vec![button(origin + vec2(finger, 0.), false)]);
+                let expected = if !follows {
+                    1
+                } else if (shift > 0.) != rtl {
+                    2
+                } else {
+                    0
+                };
+                assert_eq!(
+                    activations,
+                    [expected],
+                    "rtl={rtl}, shift={shift}, follows={follows}"
+                );
+                assert_eq!(selected, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn density_change_drops_the_held_segment_and_accepts_the_next_gesture() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |density, events| {
+            let mut fired = Vec::new();
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 120.))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(density);
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let align = if rtl { Align::Max } else { Align::Min };
+                    ui.with_layout(Layout::top_down(align), |ui| {
+                        ui.add(
+                            GlassTabRow::new(&mut selected, &["A", "B", "C"])
+                                .segmented(true)
+                                .on_select(|i| fired.push(i)),
+                        );
+                    });
+                });
+            });
+            (selected, fired)
+        };
+        let pos = pos2(if rtl { 60. } else { 300. }, 20.);
+        draw(1., vec![]);
+        draw(1., vec![Event::PointerMoved(pos), button(pos, true)]);
+        draw(1.75, vec![]);
+        assert_eq!(draw(1.75, vec![button(pos, false)]), (0, vec![]));
+        draw(1.75, vec![button(pos, true)]);
+        assert_eq!(draw(1.75, vec![button(pos, false)]), (2, vec![2]));
+    }
+}
+
+#[test]
+fn an_empty_glass_row_reserves_no_space_and_keeps_the_following_id() {
+    for mode in [Mode::Segmented, Mode::Pills, Mode::Scroll] {
+        let ctx = Context::default();
+        let mut selected = 1;
+        let mut next = None;
+        for count in [2, 0, 1, 0, 2] {
+            frame(&ctx, vec![], |ui| {
+                ui.spacing_mut().item_spacing.y = 7.;
+                let before = ui.next_widget_position();
+                let labels = ["One", "Two"];
+                let mut tabs = GlassTabRow::new(&mut selected, &labels[..count])
+                    .scrollable(matches!(mode, Mode::Scroll));
+                if matches!(mode, Mode::Segmented) {
+                    tabs = tabs.segmented(true);
+                }
+                let row = ui.add(tabs);
+                if count == 0 {
+                    assert_eq!(ui.next_widget_position(), before);
+                    assert_eq!(row.rect.size(), egui::Vec2::ZERO);
+                }
+                let after = ui.next_auto_id();
+                assert_eq!(*next.get_or_insert(after), after);
+                assert!(!row.changed());
+            });
+            assert_eq!(selected, 1);
+        }
+    }
+}
+
+#[test]
 fn resizing_changes_the_dragged_width_but_preserves_the_down_time_hit_map() {
     for rtl in [false, true] {
         let pos = |x| pos2(if rtl { 360. - x } else { x }, 20.);
@@ -680,6 +1178,10 @@ fn resizing_changes_the_dragged_width_but_preserves_the_down_time_hit_map() {
         tabs.width = 204.;
         let held = chip(&tabs.run(vec![Event::PointerMoved(pos(155.))]));
         assert!((held.width() - 57.6).abs() < 1., "{held:?}");
+        // Width at down is 354. With a 198-point resized track, RTL
+        // logicalX is 354 - (205 - 159), so the preview reaches its end.
+        let expected = if rtl { 189.5 } else { 132.5 };
+        assert!((held.center().x - expected).abs() < 0.51, "{held:?}");
         assert!(!tabs.changed && tabs.selections.is_empty());
         let released = chip(&tabs.up(pos(155.)));
         assert_eq!(tabs.selections, [1]);
@@ -689,6 +1191,34 @@ fn resizing_changes_the_dragged_width_but_preserves_the_down_time_hit_map() {
         let rejected = chip(&tabs.run(vec![]));
         assert!((rejected.center().x - pos(33.5).x).abs() < 0.51);
         assert!(!tabs.changed && !tabs.clicked && tabs.selections.is_empty());
+    }
+}
+
+#[test]
+fn native_segments_wait_for_other_fingers_on_the_track_to_lift() {
+    use egui::TouchPhase::{Cancel, End, Move, Start};
+    for rtl in [false, true] {
+        let touch = |id, phase, x| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos: pos2(if rtl { 360. - x } else { x }, 20.),
+            force: None,
+        };
+        let mut tabs = Tabs::new(Mode::Segmented, rtl);
+        tabs.run(vec![]);
+        tabs.run(vec![touch(1, Start, 60.), touch(2, Start, 180.)]);
+        tabs.run(vec![touch(1, Move, 180.)]);
+        tabs.run(vec![touch(1, End, 300.)]);
+        assert_eq!(tabs.selections, [2]);
+        tabs.run(vec![touch(3, Start, 60.), touch(3, End, 60.)]);
+        assert!(tabs.selections.is_empty() && !tabs.clicked);
+        tabs.run(vec![touch(2, End, 60.)]);
+        assert!(tabs.selections.is_empty());
+        tabs.run(vec![touch(4, Start, 60.), touch(4, Cancel, 60.)]);
+        assert!(tabs.selections.is_empty() && !tabs.clicked);
+        tabs.run(vec![touch(5, Start, 60.), touch(5, End, 180.)]);
+        assert_eq!(tabs.selections, [1]);
     }
 }
 

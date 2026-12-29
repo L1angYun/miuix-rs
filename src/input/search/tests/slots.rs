@@ -60,7 +60,7 @@ fn replacing_actions_keeps_the_editor_and_ime_and_restores_default_clear() {
             let field = SearchBar::new(&mut query).expanded(true);
             match mode {
                 0 => field
-                    .leading_icon(Symbol::Close1)
+                    .leading_icon(Symbol::Close)
                     .trailing_icon(Symbol::Search),
                 1 => field
                     .leading_content(|ui| {
@@ -84,7 +84,7 @@ fn replacing_actions_keeps_the_editor_and_ime_and_restores_default_clear() {
     assert!(committed.clear.is_none());
     let (ready, _) = show(0.3, vec![], 2);
     let (cleared, _) = show(0.4, click(ready.clear.unwrap().rect.center()), 2);
-    assert!(cleared.response.changed() && cleared.response.has_focus());
+    assert!(cleared.response.changed() && !cleared.response.has_focus());
     assert!(query.is_empty());
 }
 

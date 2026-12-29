@@ -43,10 +43,25 @@ where
     V: Clone + Send + Sync + 'static,
     C: ComputerMut<K, V> + Default + Send + Sync + 'static,
 {
+    with_cache(
+        ctx,
+        |_| key,
+        |cache: &mut FrameCache<V, C>, key| cache.get(key),
+    )
+}
+
+/// Resolve the key and access this cache under one memory lock. Neither
+/// callback may re-enter the context (e.g. to load a texture).
+pub(crate) fn with_cache<C: CacheTrait + Default, K, V>(
+    ctx: &Context,
+    key: impl FnOnce(&egui::Memory) -> K,
+    access: impl FnOnce(&mut C, K) -> V,
+) -> V {
     let (value, install) = ctx.memory_mut(|memory| {
+        let key = key(memory);
         let state = memory.caches.cache::<Presented>();
         let install = !std::mem::replace(&mut state.installed, true);
-        (state.inner.cache::<FrameCache<V, C>>().get(key), install)
+        (access(state.inner.cache::<C>(), key), install)
     });
     if install {
         // Install outside the memory lock. Capture neither ctx nor a handle.

@@ -16,21 +16,27 @@ mod source;
 mod transition;
 mod velocity;
 pub use cross_activity::*;
+pub(crate) use display::{pending_discrete_back, take_discrete_back};
 pub use expand::*;
 pub use lifecycle::*;
 pub use outline::NavSourceShape;
 pub(crate) use renderer::mix as mix_oklab;
 pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
 pub use source::NavTransitionSource;
-pub use transition::{NavTransition, NavTransitionSpec};
+pub use transition::{
+    NavGraphicsTransition, NavTransform, NavTransition, NavTransitionScope, NavTransitionSpec,
+};
 pub(crate) use velocity::GestureVelocity;
 mod driver;
+mod motion;
+pub use motion::{NavMotion, NavSettleSpec};
 #[cfg(test)]
 mod gesture_tests;
 mod snapshot;
 pub use display::{
-    NavDisplay, NavExpansionHost, NavLayer, NavPredictiveBackSession, NavSwipeDirection,
-    WindowNavigationEventBridge, WindowNavigationEventScope,
+    NavCornerClipMode, NavDisplay, NavDisplayEffects, NavExpansionHost, NavLayer,
+    NavPredictiveBackSession, NavSwipeDirection, WindowNavigationEventBridge,
+    WindowNavigationEventScope,
 };
 pub use driver::{
     NavBackEvent, NavDriver, NavPhase, NavPredictiveBackStream, nav_back_commit_decision,
@@ -75,6 +81,19 @@ impl<K> NavController<K> {
 }
 
 const PAINT_ENABLED: &str = "miuix-nav-paint-enabled";
+
+/// Stack information for a page underneath a modal or navigation layer.
+/// When blocking input, call `disable` on the child and restore the parent
+/// opacity. This tag keeps Miuix labels in their normal palette without
+/// re-enabling interactions or overriding a disabled parent.
+pub fn page_stack_info(ui: &egui::Ui, interactive: bool) -> egui::UiStackInfo {
+    let info = egui::UiStackInfo::default();
+    if !interactive && paint_enabled(ui) {
+        info.with_tag(PAINT_ENABLED)
+    } else {
+        info
+    }
+}
 
 /// Input suppression by the navigator must not recolor a covered page.
 /// Used only by color selection, never to opt a control back into input.

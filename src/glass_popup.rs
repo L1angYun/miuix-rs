@@ -17,11 +17,11 @@
 
 use crate::{
     GlassSurface, Palette, VerticalScrollBar,
-    list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_state, viewport_key},
+    list_popup::{RecordedRows, fit_recording, replay_rows, store_popup_with_input, viewport_key},
     typography::TextStyles,
 };
 use egui::{
-    Align, Context, Event, Frame, Id, InnerResponse, LayerId, Margin, Order, PointerButton, Popup,
+    Align, Context, Event, Frame, Id, InnerResponse, LayerId, Margin, PointerButton, Popup,
     PopupCloseBehavior, Rect, Response, ScrollArea, Sense, TouchPhase, Ui,
     emath::{GuiRounding, RectAlign, TSTransform},
     pos2,
@@ -38,6 +38,7 @@ mod item;
 pub use item::GlassPopupItem;
 #[cfg(test)]
 mod lifecycle_tests;
+mod stacked;
 mod transform;
 pub use dropdown::GlassDropdownPopup;
 #[cfg(test)]
@@ -53,7 +54,7 @@ pub fn set_glass_popup_filter(ctx: &Context, filter: GlassPopupFilter) {
     ctx.data_mut(|data| data.insert_temp(Id::new("miuix.glass.popup.filter"), filter));
 }
 
-fn paint_layer(
+pub(crate) fn paint_layer(
     painter: &egui::Painter,
     filter: Option<GlassPopupFilter>,
     rect: Rect,
@@ -156,6 +157,7 @@ pub(crate) struct MenuOptions<'a> {
     pub back: f32,
     pub text_styles: Option<TextStyles>,
     pub sizing: Option<GlassPopupSizing>,
+    pub preference: bool,
 }
 
 // Keep the same controlled and automatic menu contract on all three builders.
@@ -225,6 +227,7 @@ struct Picture {
 #[derive(Clone, Default)]
 struct Reveal {
     picture: Option<Picture>,
+    content_version: Option<Id>,
     custom_probe: egui::Vec2,
     frame: Option<Rect>,
     outside: OutsidePress,
@@ -239,6 +242,7 @@ struct Reveal {
     sharpness: f32,
     from_sharpness: f32,
     changed: f64,
+    preference_clock: Option<transform::ButtonClock>,
     transform: Option<transform::TransformMotion>,
     open: bool,
     has_opened: bool,
@@ -273,6 +277,15 @@ impl Reveal {
             return;
         }
         if self.open != open {
+            // A mounted preference closes without recreating its Scaffold
+            // host. A running arc can reverse immediately with its velocity.
+            if let Some(clock) = &mut self.preference_clock
+                && !open
+                && self.speed == 0.
+                && self.travel == 0.
+            {
+                *clock = transform::ButtonClock::Composed;
+            }
             self.from = self.alpha;
             self.from_sharpness = self.sharpness;
             self.changed = now;
@@ -280,6 +293,7 @@ impl Reveal {
         }
         let goal = f32::from(open);
         if !animate {
+            self.preference_clock = None;
             self.progress = goal;
             self.position = goal;
             self.travel = 0.;
@@ -287,6 +301,9 @@ impl Reveal {
             self.sharpness = goal;
             self.speed = 0.;
             return;
+        }
+        if let Some(clock) = &mut self.preference_clock {
+            dt = clock.sample(now, dt, &mut self.changed);
         }
         let duration = if self.dropdown {
             let (size, center) = if open { (0.35, 0.22) } else { (0.22, 0.35) };
@@ -406,7 +423,13 @@ pub(crate) fn popup_rows<R>(
 ) -> (R, Id, egui::Vec2) {
     ui.set_max_height(height);
     ui.spacing_mut().item_spacing.y = 0.;
-    let mut scroll = ScrollArea::vertical()
+    let mut area = ScrollArea::vertical();
+    if let Some(offset) = stacked::recording_offset(ui) {
+        area = area
+            .scroll_source(egui::scroll_area::ScrollSource::NONE)
+            .scroll_offset(offset);
+    }
+    let mut scroll = area
         .id_salt(viewport_key(ui.ctx(), Id::new("miuix.glass.scroll")))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         // With animation enabled egui applies even a zero-duration target
@@ -534,7 +557,9 @@ pub(crate) fn clear_transform(ctx: &Context, layer: LayerId) {
 impl Picture {
     fn replay_area(&self, popup: &GlassPopup<'_>) -> Rect {
         let host = popup.host();
-        if self.rows.host == host || !host.is_positive() {
+        // A transform popup keeps its row recording during stacking and
+        // dismissal, but its button may move within an unchanged viewport.
+        if !host.is_positive() || (self.rows.host == host && popup.transform.is_none()) {
             return self.area;
         }
         let limits = popup
@@ -738,26 +763,33 @@ impl<'a> GlassPopup<'a> {
         self.sizing = options.sizing.unwrap_or(self.sizing);
         let ctx = &self.anchor.ctx;
         let id = Popup::default_response_id(self.anchor);
-        let layer = LayerId::new(Order::Foreground, id);
         let memory = reveal_key(ctx, id);
-        let mut state = ctx
-            .data_mut(|d| d.remove_temp::<Reveal>(memory))
-            .unwrap_or_default();
+        let (mut state, rebound) = ctx.data_mut(|d| {
+            let state = d.remove_temp::<Reveal>(memory).unwrap_or_default();
+            let rebound = self
+                .transform
+                .as_ref()
+                .and_then(|t| t.take_rebound(d, memory));
+            (state, rebound)
+        });
         let stacked = self.transform.as_ref().is_some_and(|t| t.stacked);
         let was_open = Popup::is_id_open(ctx, id);
         if !was_open && !state.has_opened && !options.open.unwrap_or_else(|| self.anchor.clicked())
         {
+            // Reopening cancels the rebound before the popup captures the button.
+            if let Some((anchor, rebound)) = rebound {
+                rebound.paint(anchor, memory);
+            }
             return None;
         }
         let host = self.host();
+        // Host scopes the Area to this viewport while preserving the public popup id.
+        let input_host = crate::menus::host::Host::new(ctx, id, host, self.bounds.is_none());
+        let layer = input_host.layer;
         let limits = self.sizing.constrained(host, ctx.pixels_per_point());
         let fits = host.is_positive() && limits.maximum().min_elem() > 0.;
         let interactive = options.open.unwrap_or(was_open) && !stacked;
-        let back = interactive
-            && ctx.input_mut(|i| {
-                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    || i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack)
-            });
+        let back = interactive && ctx.input_mut(crate::nav::take_discrete_back);
         let dismiss = back
             || (interactive
                 && was_open
@@ -774,12 +806,10 @@ impl<'a> GlassPopup<'a> {
             } else {
                 Popup::close_id(ctx, id);
             }
-        } else if stacked && was_open {
-            // Only the secondary layer owns dismissal and input targets.
-            Popup::open_id(ctx, id);
         } else if dismiss {
             Popup::close_id(ctx, id);
-        } else if self.anchor.clicked() && !was_open {
+        } else if was_open || self.anchor.clicked() {
+            // Keep the logical popup open even when the stacked primary is inert.
             Popup::open_id(ctx, id);
         }
         let open = Popup::is_id_open(ctx, id);
@@ -802,21 +832,31 @@ impl<'a> GlassPopup<'a> {
         } else if !animate {
             state.back.reset();
         }
+        let clicked = !state.has_opened && options.open.is_none() && self.anchor.clicked();
+        if clicked && options.preference && animate {
+            state.preference_clock = Some(transform::ButtonClock::Mount);
+        }
         if let Some(options) = &self.transform {
             state
                 .transform
                 .get_or_insert_default()
-                .set_stack(options, animate);
+                .set_stack(options, animate, clicked);
         } else {
             state.transform = None;
         }
         state.update(now, open, animate);
         let mut response = None;
-        if open && fits && (!stacked || state.picture.is_none()) {
+        let version = self.transform.as_ref().and_then(|t| t.content_version);
+        if open && fits && stacked {
+            if state.picture.is_none() || (version.is_some() && state.content_version != version) {
+                self.record_stacked(&mut state, layer, host, options.text_styles, content);
+                state.content_version = version;
+            }
+        } else if open && fits {
             let height = limits.max_height;
             let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
             let mut captured = None;
-            let mut panel = Popup::from_response(self.anchor);
+            let mut panel = Popup::from_response(self.anchor).id(layer.id);
             let mut expected = panel.get_expected_size().unwrap_or_default();
             if state.custom_probe != egui::Vec2::ZERO {
                 let intrinsic = state.custom_probe + self.padding.sum();
@@ -844,14 +884,9 @@ impl<'a> GlassPopup<'a> {
                 .align(RectAlign::BOTTOM_START)
                 .align_alternatives(&[])
                 .gap(0.);
-            panel = if options.open.is_some() {
-                // The response still reports ui.close(), but egui
-                // must not change the caller's chosen visibility.
-                panel.open(true)
-            } else {
-                panel.open_memory(None)
-            };
             response = panel
+                // Visibility belongs to the logical id, not this Area id.
+                .open(true)
                 .frame(Frame::NONE)
                 .width(width)
                 .close_behavior(PopupCloseBehavior::IgnoreClicks)
@@ -909,6 +944,9 @@ impl<'a> GlassPopup<'a> {
                     captured = Some((palette, mask, scroll, ui.is_sizing_pass()));
                     inner
                 });
+            // The full-host dismiss target handles presses, but egui scroll
+            // areas read wheel deltas separately. Let live rows go first.
+            input_host.consume_scroll(ctx);
             if let (Some(r), Some((palette, mask, scroll, sizing_pass))) = (&response, captured) {
                 // egui registers the expected Area before measuring the rows.
                 // Rebuild even when only its bottom or trailing edge moved,
@@ -934,6 +972,7 @@ impl<'a> GlassPopup<'a> {
                 // egui's first Area pass is invisible and disabled. Never
                 // replace the trigger with an empty panel on a single-pass host.
                 if !sizing_pass {
+                    state.content_version = version;
                     let previous = state.picture.take().map(|p| p.rows);
                     state.picture = Some(Picture {
                         area: r.response.rect,
@@ -946,7 +985,11 @@ impl<'a> GlassPopup<'a> {
                 }
             }
         }
-        let requested = dismiss || response.as_ref().is_some_and(|r| r.response.should_close());
+        let row_close = response.as_ref().is_some_and(|r| r.response.should_close());
+        if row_close && options.open.is_none() {
+            Popup::close_id(ctx, id);
+        }
+        let requested = dismiss || row_close;
         if requested
             && let Some(request) = options.request.take()
             && state.request_frame != Some(ctx.cumulative_frame_nr())
@@ -979,8 +1022,16 @@ impl<'a> GlassPopup<'a> {
         // Controlled dismissal may only become visible on the next pass.
         state.restore_focus = live && back;
         if !live && state.collapsed() {
+            if animate && let Some(transform) = &self.transform {
+                transform.start_rebound(memory, &state);
+            }
             if let Some(picture) = state.picture.take() {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
+            }
+            if open {
+                // A single-pass immediate dismissal can leave the hit map
+                // shifted offscreen. Watch it without retaining the drawing.
+                store_popup_with_input(ctx, memory, None::<Reveal>, [None; 2], Some(layer));
             }
             // State was removed before layout. Do not reinsert the latch,
             // even if the completion callback requests another layout pass.
@@ -994,7 +1045,7 @@ impl<'a> GlassPopup<'a> {
             }
             return response;
         }
-        // Stacked primaries stay visible without running their row callbacks.
+        // Stacked and exiting panels share the same visual replay path.
         if response.is_none()
             && let Some(picture) = &mut state.picture
         {
@@ -1021,7 +1072,8 @@ impl<'a> GlassPopup<'a> {
             ctx.request_repaint();
         }
         let scroll = state.picture.as_ref().map(|picture| picture.scroll);
-        store_popup_state(ctx, memory, state, [scroll, None]);
+        let input = ctx.layer_transform_to_global(layer).map(|_| layer);
+        store_popup_with_input(ctx, memory, Some(state), [scroll, None], input);
         response
     }
 }

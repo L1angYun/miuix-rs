@@ -76,6 +76,284 @@ impl Scene {
 }
 
 #[test]
+fn custom_body_shares_the_row_measurement_ink_and_scoped_corners() {
+    let colors = SnackbarColors {
+        container: Color32::from_rgb(102, 31, 41),
+        content: Color32::WHITE,
+        action_container: Color32::YELLOW,
+        action_content: Color32::BLACK,
+        dismiss_action_content: Color32::LIGHT_GREEN,
+    };
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(420., 220.));
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        ctx.memory_mut(|m| m.options.screen_reader = true);
+        let mut host = SnackbarHostState::new();
+        let cancel = host.enqueue(
+            Snackbar::new("Uploading")
+                .indefinite()
+                .colors(colors)
+                .corner_radius(7.)
+                .inside_margin(egui::Margin {
+                    left: 9,
+                    right: 23,
+                    top: 7,
+                    bottom: 13,
+                })
+                .custom_body(44.)
+                .action("Cancel")
+                .close_button(true),
+        );
+        let retry = host.enqueue(Snackbar::new("Failed").action("Retry"));
+        let mut draw = |progress, events| {
+            let mut calls = 0;
+            let mut body = Rect::NOTHING;
+            let mut results = Vec::new();
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(bounds),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let layout = if rtl {
+                                egui::Layout::right_to_left(egui::Align::Center)
+                            } else {
+                                egui::Layout::left_to_right(egui::Align::Center)
+                            };
+                            ui.with_layout(layout, |ui| {
+                                crate::Squircle::new(false).scope(ui, |ui| {
+                                    results.extend(host.show_in_ui_with(ui, bounds, |ui, data| {
+                                        calls += 1;
+                                        assert_eq!((data.id, data.message), (cancel, "Uploading"));
+                                        assert_eq!(data.action_label, Some("Cancel"));
+                                        assert!(
+                                            data.with_dismiss_action && data.duration.is_none()
+                                        );
+                                        assert_eq!(crate::text::content_color(ui), colors.content);
+                                        assert_eq!(ui.layout().prefer_right_to_left(), rtl);
+                                        assert!(!crate::Squircle::of(ui).enabled());
+                                        body = ui.max_rect();
+                                        ui.add(egui::ProgressBar::new(progress).show_percentage());
+                                        None
+                                    }));
+                                });
+                            });
+                        });
+                },
+            );
+            (output, body, calls, results)
+        };
+        let (first, body, calls, events) = draw(0.25, vec![]);
+        assert_eq!(calls, 1);
+        assert!(events.is_empty());
+        // events_description() includes only the last of the two live labels.
+        let announcements = |out: &FullOutput| {
+            out.platform_output
+                .events
+                .iter()
+                .filter(|event| event.widget_info().label.as_deref() == Some("Uploading"))
+                .count()
+        };
+        assert_eq!(announcements(&first), 1);
+        assert!(
+            !first
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Uploading"))
+        );
+        let hit = |id: Id, key: &str| ctx.read_response(id.with(key)).unwrap().rect;
+        let row = hit(cancel, "message");
+        let action = hit(cancel, "action");
+        let close = hit(cancel, "close");
+        assert_eq!(row.height(), 64.);
+        assert_eq!(body.top(), row.top() + 7.);
+        assert_eq!(body.height(), 44.);
+        assert_eq!(row.bottom() + 8., hit(retry, "message").top());
+        if rtl {
+            assert_eq!(body.right(), row.right() - 9.);
+            assert_eq!(close.left(), row.left() + 23.);
+            assert!((action.right() + 12. - body.left()).abs() < 1e-4);
+        } else {
+            assert_eq!(body.left(), row.left() + 9.);
+            assert_eq!(close.right(), row.right() - 23.);
+            assert!((body.right() + 12. - action.left()).abs() < 1e-4);
+        }
+        let expected = crate::Squircle::new(false).points(row, 7.);
+        assert!(first.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Path(p) if p.fill == colors.container && p.points == expected)));
+        assert!(first.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Path(p) if p.fill == colors.action_container)));
+        let text_color = |text: &str| {
+            first.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(text_color("Cancel"), Some(colors.action_content));
+        assert!(text_color("Failed").is_some());
+        let pos = action.center();
+        let (second, _, _, _) = draw(0.75, vec![Event::PointerMoved(pos), button(pos, true)]);
+        assert_eq!(announcements(&second), 0);
+        assert!(
+            second
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("75%")))
+        );
+        let (_, _, _, events) = draw(0.75, vec![button(pos, false)]);
+        assert_eq!(
+            events,
+            [SnackbarEvent {
+                id: cancel,
+                result: SnackbarResult::ActionPerformed
+            }]
+        );
+        assert_eq!(host.newest(), Some(retry));
+        assert!(host.rows.is_empty());
+        assert!(host.rows.capacity() >= 2);
+    }
+}
+
+#[test]
+fn live_rows_respect_visibility_disabled_scopes_repeated_passes_and_timeouts() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut host = SnackbarHostState::new();
+    let old = host.enqueue(
+        Snackbar::new("Old")
+            .custom_body(36.)
+            .duration(Duration::from_millis(50)),
+    );
+    let top = host.enqueue(Snackbar::new("New").custom_body(36.).indefinite());
+    let bounds = Rect::from_min_size(Pos2::ZERO, vec2(320., 80.));
+    let mut draw = |time: f64, enabled: bool, finish: bool| {
+        let mut calls = Vec::new();
+        let mut events = Vec::new();
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(bounds),
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        if !enabled {
+                            ui.disable();
+                        }
+                        events.extend(host.show_in_ui_with(ui, bounds, |ui, row| {
+                            calls.push(row.id);
+                            assert_eq!(ui.is_enabled(), enabled);
+                            if finish && row.id == top {
+                                if enabled {
+                                    ui.ctx().request_discard("repeat after completion");
+                                }
+                                Some(SnackbarResult::ActionPerformed)
+                            } else {
+                                None
+                            }
+                        }));
+                    });
+            },
+        );
+        (calls, events)
+    };
+    assert_eq!(draw(0., false, true), (vec![top], vec![]));
+    assert_eq!(draw(1., true, false), (vec![top], vec![]));
+    let (calls, events) = draw(1.1, true, true);
+    assert_eq!(calls, [top, old]);
+    assert_eq!(
+        events,
+        [SnackbarEvent {
+            id: top,
+            result: SnackbarResult::ActionPerformed
+        }]
+    );
+    assert_eq!(draw(1.14, true, false), (vec![old], vec![]));
+    assert_eq!(
+        draw(1.16, true, false),
+        (
+            vec![],
+            vec![SnackbarEvent {
+                id: old,
+                result: SnackbarResult::Dismissed
+            }]
+        )
+    );
+    assert!(host.is_empty());
+}
+
+#[test]
+fn custom_message_falls_back_to_text_and_keeps_its_swipe_behavior() {
+    let mut s = Scene::default();
+    let id = s
+        .host
+        .enqueue(Snackbar::new("Uploading").custom_body(60.).indefinite());
+    s.ready();
+    assert!(
+        s.output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()=="Uploading"))
+    );
+    assert_eq!(s.row(id).height(), 48.);
+    let mut frame = |time, events| {
+        let mut result = Vec::new();
+        let mut measured = None;
+        let _ = s.ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                result.extend(s.host.show_with(ctx, |ui, data| {
+                    assert_eq!(data.id, id);
+                    // read_response prefers this pass. egui swaps the current
+                    // and previous widget maps at the end of Context::run.
+                    let row = ctx.read_response(id.with("message")).unwrap().rect;
+                    measured = Some((row, ui.max_rect()));
+                    ui.label("Working");
+                    None
+                }));
+            },
+        );
+        (result, measured)
+    };
+    let (events, measured) = frame(0.5, vec![]);
+    assert!(events.is_empty());
+    let (row, body) = measured.expect("first live pass paints the custom body");
+    assert_eq!(row.height(), 84.);
+    assert_eq!(body, row.shrink(12.));
+    let start = row.center();
+    let end = start - vec2(row.width() * 0.8, 0.);
+    assert!(
+        frame(0.6, vec![Event::PointerMoved(start), button(start, true)])
+            .0
+            .is_empty()
+    );
+    assert!(frame(0.7, vec![Event::PointerMoved(end)]).0.is_empty());
+    assert!(frame(0.8, vec![button(end, false)]).0.is_empty());
+    assert_eq!(
+        frame(1.1, vec![]).0,
+        [SnackbarEvent {
+            id,
+            result: SnackbarResult::Dismissed
+        }]
+    );
+    assert!(frame(1.5, vec![]).0.is_empty());
+}
+
+#[test]
 #[should_panic(expected = "duration must be positive")]
 fn zero_custom_snackbar_duration_is_invalid() {
     let _ = Snackbar::new("Custom").duration(Duration::ZERO);

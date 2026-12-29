@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from NavExpansionPreset.kt and NavDisplay.kt (Apache-2.0).
 
-use super::{NavDisplay, NavDriver, NavLayer, NavTransition, NavTransitionSource, Window};
+use super::{NavDisplay, NavLayer, NavTransition, NavTransitionSource, Window};
 use crate::nav::{
     NavExpansion, NavFilter, NavLifecycle, NavPhase, nav_expansion_container_color,
     nav_is_returning,
@@ -98,21 +98,22 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
     pub(super) fn show<R>(
         &mut self,
         layer: &NavLayer<'_, K>,
-        driver: &NavDriver,
+        display: &NavDisplay<K>,
         ui: &mut Ui,
         bounds: Rect,
         background: Color32,
         content: impl FnOnce(&mut Ui) -> Option<R>,
     ) -> Option<R> {
+        let driver = display.driver();
         if driver.phase() == NavPhase::Idle {
             return layer.show(ui, bounds, background, content);
         }
         let (_, source) = self.anchors.get(&layer.id)?;
         let live = source.live(ui.ctx());
-        let frame = source.frame(
+        let frame = source.frame_for_surface(
             &mut self.lifecycle,
             layer.id,
-            bounds,
+            (bounds, display.effects.target_radius()),
             1. + driver.depth() - layer.index as f32,
             nav_is_returning(layer.removing, driver.phase(), false),
             live.as_ref(),
@@ -121,6 +122,17 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
             && let Some(active) = &live
         {
             active.hide(ui.ctx());
+        }
+        // Progress can snap to one before the programmatic clock settles.
+        // Preserve the morph's target outline in that tail, except during a grab.
+        if frame.progress >= 1.
+            && frame.corner_radius > 0.
+            && frame.clips_entry(true, driver.phase() == NavPhase::Gesture, false)
+        {
+            let path = crate::nav::NavSourceShape::Corners([frame.corner_radius; 4])
+                .outline(bounds, self.squircle);
+            let color = nav_expansion_container_color(Some(background), Some(source.color))?;
+            return layer.show_masked(ui, bounds, color, &path, Some(self.filter), content);
         }
         NavExpansion {
             source: live.as_ref().unwrap_or(source),
@@ -171,6 +183,71 @@ mod tests {
             );
             assert!(host.anchors.is_empty());
         });
+    }
+
+    #[test]
+    fn expansion_consumes_the_target_radius_without_an_extra_clip_on_either_page() {
+        use crate::nav::{NavCornerClipMode, NavExpandFrame};
+        use egui::Pos2;
+
+        let ctx = Context::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(400., 640.));
+        let rect = Rect::from_center_size(bounds.center(), vec2(80., 40.));
+        let shape = NavSourceShape::Corners([0.; 4]);
+        let mut display = NavDisplay::new("radius");
+        display.transition = Some(NavTransition::Expansion.into());
+        display.effects.corner_clip_mode = NavCornerClipMode::All;
+        display.effects.corner_clip_radius = 48.;
+        display.reconcile(&[0], 0.);
+        display.reconcile(&[0, 1], 0.);
+        let mut nav = NavController {
+            back_stack: vec![0, 1],
+        };
+        let mut host = NavExpansionHost::new(
+            |painter, _, path, _| {
+                // Ignore the rectangular alpha group inside the moving outline.
+                if path.len() > 4 {
+                    painter.ctx().data_mut(|d| {
+                        d.get_temp_mut_or_default::<Vec<Vec<Pos2>>>(Id::new("outlines"))
+                            .push(path.to_vec());
+                    });
+                }
+            },
+            true,
+        );
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(bounds),
+                time: Some(0.2),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::new("nav"),
+                    UiBuilder::new().max_rect(bounds),
+                );
+                let (_, source) =
+                    NavTransitionSource::capture(&mut ui, shape.clone(), Color32::RED, |ui| {
+                        ui.interact(rect, Id::new("trigger"), Sense::click())
+                    });
+                host.remember(&1, 2, source);
+                display.show_with_expansion(
+                    &mut ui,
+                    &mut nav,
+                    Color32::WHITE,
+                    &mut host,
+                    |_, _, _| None,
+                );
+            },
+        );
+        let progress = 1. + display.driver().depth() - 1.;
+        assert!(progress > 0.5 && progress < 1.);
+        let frame = NavExpandFrame::resolve(bounds, rect, rect, progress, 0., 48.).unwrap();
+        let clips = ctx
+            .data(|d| d.get_temp::<Vec<Vec<Pos2>>>(Id::new("outlines")))
+            .unwrap();
+        assert_eq!(clips, [shape.morph(&frame, true, ctx.pixels_per_point())]);
     }
 
     #[test]

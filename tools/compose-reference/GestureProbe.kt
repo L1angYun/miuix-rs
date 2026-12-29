@@ -49,7 +49,7 @@ private object ProbeMain : MainCoroutineDispatcher(), Delay {
     override fun invokeOnTimeout(timeMillis: Long, block: Runnable, context: CoroutineContext) =
         clock.invokeOnTimeout(timeMillis, block, context)
 }
-private fun newClock() = ReferenceClock().also { ProbeMain.clock = it }
+internal fun newClock() = ReferenceClock().also { ProbeMain.clock = it }
 
 private class Probe(
     val out: File, val width: Int, val height: Int, val scale: Float,
@@ -271,7 +271,7 @@ private fun choices(value: String, vararg all: String) = if (value == "all") all
 // independently of the virtual coroutine clock. Keep scene construction,
 // event injection, layout, drawing and disposal in the same EDT turn.
 // RootNodeOwner dispatches rect callbacks synchronously during layout/draw.
-private fun onSceneThread(block: () -> Unit) {
+internal fun onSceneThread(block: () -> Unit) {
     if (EventQueue.isDispatchThread()) {
         block()
     } else {
@@ -281,6 +281,11 @@ private fun onSceneThread(block: () -> Unit) {
 
 fun main(args: Array<String>) {
     val folder = File(args[0]).apply { mkdirs() }
+    if (args.getOrNull(1) == "controls") {
+        require(args.size == 2)
+        captureControls(folder)
+        return
+    }
     onSceneThread { checkTimer(folder) }
     if (args[6] == "timer") return
     folder.resolve("timeline.tsv").bufferedWriter().use { timeline ->

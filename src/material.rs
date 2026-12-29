@@ -25,7 +25,6 @@ mod regression;
 
 use crate::{
     Colors, EdgeStroke, GlassColorLayer, GlassShadow, GlassShape, Palette, PressFeedbackType,
-    geometry::squircle_points,
 };
 use egui::{
     Align2, Color32, CursorIcon, FontId, Frame, InnerResponse, Margin, Mesh, Painter, Pos2, Rect,
@@ -84,6 +83,8 @@ pub struct GlassSurface {
     fallback_shape: Option<FallbackShape>,
     layers: [Option<GlassColorLayer>; 3],
     alpha: f32,
+    // The transform popup crossfades the blur as well as its color layers.
+    blur_alpha: f32,
     rim: bool,
     shadow: bool,
     stroke_style: Option<EdgeStroke>,
@@ -108,6 +109,7 @@ impl GlassSurface {
             fallback_shape: None,
             layers: [None; 3],
             alpha: 1.,
+            blur_alpha: 1.,
             rim: true,
             shadow: true,
             stroke_style: None,
@@ -159,11 +161,20 @@ impl GlassSurface {
     }
 
     /// Up to three explicit color layers in draw order over the host texture.
-    /// Leave this empty for a texture that includes the material already.
+    /// [Self::surface_alpha] fades the layers over the intact input blur.
+    /// Leave this empty to fade a texture that includes the material already.
     pub fn material(mut self, layers: impl IntoIterator<Item = GlassColorLayer>) -> Self {
         let mut layers = layers.into_iter().fuse();
         self.layers = std::array::from_fn(|_| layers.next());
         self
+    }
+
+    fn base_alpha(&self) -> f32 {
+        if self.texture.is_some() && self.layers[0].is_some() {
+            self.blur_alpha
+        } else {
+            self.alpha
+        }
     }
 
     pub fn padding(self, points: i8) -> Self {
@@ -270,7 +281,7 @@ impl GlassSurface {
             result.response = result.response.on_hover_cursor(CursorIcon::PointingHand);
         }
         let rect = result.response.rect;
-        let (surface, path) = self.resolve(rect, reading_rtl(ui));
+        let (surface, path) = self.resolve_in(ui, rect);
         clip::children(
             ui,
             bg,
@@ -278,7 +289,7 @@ impl GlassSurface {
             &path,
             self.texture.is_none() && self.alpha == 0.0,
         );
-        if path.len() >= 3 && ui.is_rect_visible(rect) && self.alpha > 0.0 {
+        if path.len() >= 3 && ui.is_rect_visible(rect) && self.base_alpha() > 0.0 {
             let p = Palette::of(ui);
             let base = Self {
                 rim: false,
@@ -306,6 +317,15 @@ impl GlassSurface {
         result
     }
 
+    fn resolve_in(mut self, ui: &Ui, rect: Rect) -> (Self, Vec<Pos2>) {
+        // As in rememberSquircleShape, preserve custom radii and their
+        // direction. A supplied non-rounded outline still takes precedence.
+        if !crate::Squircle::of(ui).enabled() {
+            self.shape = self.shape.extension(1.);
+        }
+        self.resolve(rect, reading_rtl(ui))
+    }
+
     // Resolve geometry once for the fill, child clip and the stroke. A
     // rejected custom path must also lose its flat outline treatment.
     fn resolve(mut self, rect: Rect, rtl: bool) -> (Self, Vec<Pos2>) {
@@ -324,17 +344,56 @@ impl GlassSurface {
     }
 
     fn surface_shape(self, ui: &Ui, rect: Rect, kind: Kind, strength: f32) -> Shape {
-        if !rect.is_positive() || (self.alpha <= 0. && strength <= 0.) || !ui.is_rect_visible(rect)
+        if !rect.is_positive()
+            || (self.base_alpha() <= 0. && strength <= 0.)
+            || !ui.is_rect_visible(rect)
         {
             return Shape::Noop;
         }
-        let (surface, path) = self.resolve(rect, reading_rtl(ui));
+        let (surface, path) = self.resolve_in(ui, rect);
         surface.painted(ui.painter(), Palette::of(ui), rect, kind, strength, &path)
     }
 
     pub(crate) fn popup_face(self, painter: &Painter, colors: Palette, rect: Rect) -> Shape {
         let (surface, path) = self.resolve(rect, false);
         surface.painted(painter, colors, rect, Kind::Popup, 0., &path)
+    }
+
+    // GlassTransformPopup fades the menu background over a flat anchor.
+    // During that blend the regular shadow is visible through the face,
+    // so it needs its filled silhouette instead of the opaque-panel shortcut.
+    pub(crate) fn transform_popup_face(
+        self,
+        painter: &Painter,
+        colors: Palette,
+        rect: Rect,
+        material: f32,
+    ) -> Shape {
+        if material >= 1. || self.texture.is_none() {
+            return self.popup_face(painter, colors, rect);
+        }
+        let (mut surface, path) = self.resolve(rect, false);
+        surface.blur_alpha = material;
+        let mut face = surface
+            .shadow(false)
+            .surface_alpha(surface.alpha * material)
+            .painted(painter, colors, rect, Kind::Popup, 0., &path);
+        if surface.shadow
+            && surface.alpha > 0.
+            && let Some(shadow) = surface.overlay(
+                painter,
+                rect,
+                &path,
+                overlay::Layer::Shadow(surface.shadow_style.unwrap_or(GlassShadow::REGULAR)),
+            )
+        {
+            if let Shape::Vec(layers) = &mut face {
+                layers.insert(0, shadow);
+            } else {
+                return shadow;
+            }
+        }
+        face
     }
 
     // The rail already resolved this outline for its edge, shadow and clip.
@@ -381,11 +440,17 @@ impl GlassSurface {
             };
             flat(tint.gamma_multiply(strength))
         };
+        let base_alpha = self.base_alpha();
+        let texture = self
+            .texture
+            .filter(|_| base_alpha > 0.)
+            .and_then(|id| backdrop(painter, path, id, base_alpha));
         if self.alpha <= 0. {
-            return if strength > 0. {
-                indication()
-            } else {
-                Shape::Noop
+            return match (texture, strength > 0.) {
+                (Some(mesh), true) => Shape::Vec(vec![Shape::mesh(mesh), indication()]),
+                (Some(mesh), false) => Shape::mesh(mesh),
+                (None, true) => indication(),
+                (None, false) => Shape::Noop,
             };
         }
         let mut shapes = Vec::with_capacity(4);
@@ -396,9 +461,6 @@ impl GlassSurface {
             shapes.push(layer);
         }
         let fill = self.fill.unwrap_or_else(|| kind.fill(p));
-        let texture = self
-            .texture
-            .and_then(|id| backdrop(painter, path, id, self.alpha));
         if let Some(texture) = texture {
             shapes.push(Shape::mesh(texture));
             for layer in self.layers.into_iter().flatten() {
@@ -434,7 +496,7 @@ impl GlassSurface {
     }
 
     fn edge_shape(self, painter: &Painter, path: &[Pos2], rect: Rect, dark: bool) -> Option<Shape> {
-        if !self.rim {
+        if !self.rim || self.alpha <= 0. {
             return None;
         }
         let stroke = self.stroke_style.unwrap_or_else(|| EdgeStroke::small(dark));
@@ -502,13 +564,22 @@ fn reading_rtl(ui: &Ui) -> bool {
         .unwrap_or_else(|| ui.layout().prefer_right_to_left())
 }
 
+// Tessellation applies the layer transform to positions, never to UVs.
+// Express the screen in the same space as the contour before sampling it.
+pub(crate) fn backdrop_screen(painter: &Painter) -> Rect {
+    let ctx = painter.ctx();
+    let screen = ctx.screen_rect();
+    ctx.layer_transform_from_global(painter.layer_id())
+        .map_or(screen, |local| local.mul_rect(screen))
+}
+
 pub(crate) fn backdrop(
     painter: &Painter,
     contour: &[Pos2],
     texture: TextureId,
     opacity: f32,
 ) -> Option<Mesh> {
-    let screen = painter.ctx().screen_rect();
+    let screen = backdrop_screen(painter);
     if !screen.is_positive() {
         return None;
     }
@@ -546,6 +617,7 @@ fn light_background(color: Color32) -> bool {
 pub struct GlassCard {
     surface: GlassSurface,
     interaction: Interaction,
+    long_press: Option<bool>,
 }
 
 impl Default for GlassCard {
@@ -600,6 +672,7 @@ impl GlassCard {
                 .stroke(false)
                 .shadow(false),
             interaction: Interaction::default(),
+            long_press: None,
         }
     }
 
@@ -635,14 +708,24 @@ impl GlassCard {
         self
     }
 
-    /// Check `result.response.clicked()` or `result.response.long_touched()`.
+    /// Report short clicks, including keyboard activation. Clickable cards
+    /// also report `response.long_touched()` for a primary mouse or touch hold
+    /// unless disabled with [Self::long_press].
     pub fn clickable(mut self, enabled: bool) -> Self {
         self.interaction.clickable = enabled;
         self
     }
 
-    /// Sink or tilt on press. Like [crate::Card], a nontrivial effect enables
-    /// clicks on the response. The hit target retains its measured size.
+    /// Report a stationary primary press once at the host's long-press timeout.
+    /// Set `long_press(true)` alone for a hold-only card, or add `clickable(true)`
+    /// to accept short clicks as well. Releasing a hold does not click the card.
+    pub fn long_press(mut self, enabled: bool) -> Self {
+        self.long_press = Some(enabled);
+        self
+    }
+
+    /// Sink or tilt on press. For compatibility, an effect enables short
+    /// clicks unless only a long press was requested. The hit target keeps its size.
     pub fn press_feedback(mut self, feedback: PressFeedbackType) -> Self {
         self.interaction.feedback = feedback;
         self
@@ -664,45 +747,89 @@ impl GlassCard {
         self.surface
             .fill
             .get_or_insert_with(|| Self::default_color(ui));
-        self.surface
-            .container(ui, Kind::Card, self.interaction, content)
+        let hold_only = self.long_press == Some(true) && !self.interaction.clickable;
+        let recognize = self.long_press.unwrap_or(
+            self.interaction.clickable || self.interaction.feedback != PressFeedbackType::None,
+        );
+        self.interaction.clickable |= hold_only;
+        let mut result = self
+            .surface
+            .container(ui, Kind::Card, self.interaction, content);
+        if !recognize {
+            result
+                .response
+                .flags
+                .remove(egui::response::Flags::LONG_TOUCHED);
+        } else if hold_only
+            || ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
+        {
+            // egui emits long_touched only on touch screens. Reuse the card
+            // recognizer without reserving a drag from the enclosing scroll area.
+            crate::surfaces::recognize_hold(ui, &mut result.response, !hold_only);
+        }
+        result
     }
 }
 
 /// The shared native symbol or font glyph used by glass buttons.
 pub use crate::actions::ButtonIcon as GlassIcon;
+use crate::actions::{FaceContent, button_content_ui, icon_button_sense};
 
 /// A 44-point action-bar button. In a glass sheet header, omitted backdrop
 /// and opacity settings follow the header. Pressing it adds the theme's state overlay.
-pub type GlassIconButton<'a> = GlassButton<'a, false>;
+pub type GlassIconButton<'a, C = fn(&mut Ui)> = GlassButton<'a, false, C>;
 
 /// A 56-point primary-tinted action button that shrinks to 90% on press.
-pub type GlassFloatingActionButton<'a> = GlassButton<'a, true>;
+pub type GlassFloatingActionButton<'a, C = fn(&mut Ui)> = GlassButton<'a, true, C>;
 
 /// Shared widget behind [`GlassIconButton`] and [`GlassFloatingActionButton`].
 #[derive(Clone, Copy, Debug)]
 #[must_use = "Add with ui.add(...) or call show"]
-pub struct GlassButton<'a, const FLOATING: bool> {
+pub struct GlassButton<'a, const FLOATING: bool, C = fn(&mut Ui)> {
     surface: GlassSurface,
     inherit_alpha: bool,
-    icon: GlassIcon<'a>,
+    content: FaceContent<'a, C>,
     label: &'a str,
     size: f32,
     icon_size: f32,
-    focus_radius: f32,
+    clip_content: bool,
 }
 
 impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
     /// The second argument is the accessible name of the action.
     pub fn new(icon: impl Into<GlassIcon<'a>>, label: &'a str) -> Self {
+        Self::with_content(label, FaceContent::Icon(icon.into()))
+    }
+
+    /// Center live content in the button. The label names the outer button
+    /// for accessibility. Use decorative widgets or the supplied painter.
+    /// The closure runs once per visible layout pass at the resting size.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// use miuix::{GlassFloatingActionButton, GlassShape, InfiniteProgressIndicator};
+    /// let upload = GlassFloatingActionButton::custom("Uploading", |ui| {
+    ///     let ink = ui.visuals().text_color();
+    ///     ui.add(InfiniteProgressIndicator::new().color(ink));
+    /// }).shape(GlassShape::corners(20., 0., 20., 20.));
+    /// ui.add(upload);
+    /// # }
+    /// ```
+    pub fn custom<C: FnOnce(&mut Ui)>(label: &'a str, content: C) -> GlassButton<'a, FLOATING, C> {
+        GlassButton::with_content(label, FaceContent::Custom(content))
+    }
+}
+
+impl<'a, const FLOATING: bool, C: FnOnce(&mut Ui)> GlassButton<'a, FLOATING, C> {
+    fn with_content(label: &'a str, content: FaceContent<'a, C>) -> Self {
         Self {
-            surface: GlassSurface::new().corner_radius(f32::INFINITY),
+            surface: GlassSurface::new().shape(GlassShape::CAPSULE),
             inherit_alpha: true,
-            icon: icon.into(),
+            content,
             label,
             size: if FLOATING { 56. } else { 44. },
             icon_size: 24.,
-            focus_radius: f32::INFINITY,
+            clip_content: false,
         }
     }
 
@@ -718,6 +845,7 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
         self
     }
 
+    /// Size of a built-in symbol or glyph. Custom widgets choose their own size.
     pub fn icon_size(mut self, size: f32) -> Self {
         if size.is_finite() {
             self.icon_size = size.max(0.);
@@ -727,7 +855,20 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
 
     pub fn corner_radius(mut self, radius: f32) -> Self {
         self.surface = self.surface.corner_radius(radius);
-        self.focus_radius = radius.max(0.);
+        self
+    }
+
+    /// Logical or absolute corners for the material, shadow, press indication
+    /// and focus ring. The last call to this or [Self::corner_radius] wins.
+    pub fn shape(mut self, shape: GlassShape) -> Self {
+        self.surface = self.surface.shape(shape);
+        self
+    }
+
+    /// Also clip the foreground to the material contour. By default the
+    /// content sits above the rounded layers within the button's square bounds.
+    pub fn clip_content(mut self, clip: bool) -> Self {
+        self.clip_content = clip;
         self
     }
 
@@ -779,14 +920,20 @@ impl<'a, const FLOATING: bool> GlassButton<'a, FLOATING> {
     }
 }
 
-impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
+impl<const FLOATING: bool, C: FnOnce(&mut Ui)> Widget for GlassButton<'_, FLOATING, C> {
     fn ui(mut self, ui: &mut Ui) -> Response {
         let side = self.size.min(ui.available_width()).max(0.);
-        let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+        if side < 2. {
+            let response = ui.allocate_response(Vec2::splat(side), Sense::hover());
+            ui.skip_ahead_auto_ids(1);
+            return response;
+        }
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), icon_button_sense(ui));
         response.widget_info(|| {
             WidgetInfo::labeled(WidgetType::Button, response.enabled(), self.label)
         });
-        if side < 2. || !ui.is_rect_visible(rect) {
+        if !ui.is_rect_visible(rect) {
+            ui.skip_ahead_auto_ids(1);
             return response;
         }
         let p = Palette::of(ui);
@@ -801,7 +948,7 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
             }
             self.surface.texture = self.surface.texture.or(header.backdrop);
         }
-        if !response.enabled() {
+        if !crate::nav::paint_enabled(ui) {
             self.surface.alpha *= 0.45;
             ink = p.disabled_text;
         }
@@ -817,28 +964,73 @@ impl<const FLOATING: bool> Widget for GlassButton<'_, FLOATING> {
             1.
         };
         let face = Rect::from_center_size(rect.center(), rect.size() * scale);
-        ui.painter()
-            .add(self.surface.surface_shape(ui, face, kind, progress));
-        let icon_size = self.icon_size.min(side) * scale;
-        let icon = Rect::from_center_size(face.center(), Vec2::splat(icon_size));
-        let painter = ui.painter_at(face);
-        if icon_size > 0. {
-            match self.icon {
-                GlassIcon::Symbol(symbol) => symbol.paint(&painter, icon, ink),
-                GlassIcon::Glyph(text) => {
-                    painter.text(
-                        icon.center(),
-                        Align2::CENTER_CENTER,
-                        text,
-                        FontId::proportional(icon_size),
-                        ink,
+        if scale != 1. && self.surface.shape != GlassShape::CAPSULE {
+            // The floating button scales after layout. Keep the relative
+            // corner sizes and the overlay cache key in sync with the face.
+            let shape = self.surface.shape;
+            let [tl, tr, br, bl] = shape.radii(rect.size(), reading_rtl(ui)).map(|r| r * scale);
+            self.surface.shape = GlassShape::corners(tl, tr, br, bl)
+                .absolute()
+                .extension(shape.extension);
+        }
+        let focused = response.enabled() && response.has_focus();
+        let (surface, path) =
+            if self.surface.alpha > 0. || progress > 0. || self.clip_content || focused {
+                self.surface.resolve_in(ui, face)
+            } else {
+                (self.surface, Vec::new())
+            };
+        let bg = ui
+            .painter()
+            .add(surface.painted(ui.painter(), p, face, kind, progress, &path));
+        match self.content {
+            FaceContent::Custom(content) => {
+                // Lay out fixed-size children once, then transform only
+                // their paints. The button keeps its unscaled hit target.
+                content(&mut button_content_ui(ui, rect, ink));
+                if scale != 1. {
+                    crate::press_feedback::sink(
+                        ui,
+                        egui::layers::ShapeIdx(bg.0 + 1),
+                        rect.center(),
+                        scale,
                     );
                 }
             }
+            FaceContent::Icon(icon) => {
+                // Keep the next widget's ID when a symbol becomes live content.
+                ui.skip_ahead_auto_ids(1);
+                let size = self.icon_size.min(side) * scale;
+                if size > 0. {
+                    let bounds = Rect::from_center_size(face.center(), Vec2::splat(size));
+                    let painter = ui.painter_at(face);
+                    match icon {
+                        GlassIcon::Symbol(symbol) => symbol.paint_button(ui, &painter, bounds, ink),
+                        GlassIcon::Glyph(text) => {
+                            painter.text(
+                                bounds.center(),
+                                Align2::CENTER_CENTER,
+                                text,
+                                FontId::proportional(size),
+                                ink,
+                            );
+                        }
+                    }
+                }
+            }
         }
-        if response.has_focus() && response.enabled() {
-            let radius = self.focus_radius.min(face.width() * 0.5);
-            let points = squircle_points(face.expand(2.), radius + 2.);
+        if self.clip_content {
+            clip::surface(ui, bg, face, &path);
+        }
+        if focused {
+            let radii = surface
+                .shape
+                .radii(face.size(), surface.rtl.unwrap_or(false));
+            let points = crate::geometry::squircle_points_with_corners(
+                face.expand(2.),
+                radii.map(|r| r + 2.),
+                surface.shape.extension,
+            );
             ui.painter()
                 .add(Shape::closed_line(points, Stroke::new(1.5_f32, p.primary)));
         }

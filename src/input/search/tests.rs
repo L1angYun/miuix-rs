@@ -9,6 +9,7 @@ use egui::{
 mod back;
 mod hint;
 mod ime;
+mod input;
 mod slots;
 
 fn frame(
@@ -108,7 +109,10 @@ fn collapse_fades_after_the_delay_and_reexpansion_cancels_cleanup() {
     let mut query = String::from("Query");
     let mut show = |time, expanded| {
         frame(&ctx, time, vec![], |ui| {
-            SearchBar::new(&mut query).expanded(expanded).show(ui)
+            SearchBar::new(&mut query)
+                .hint("Find")
+                .expanded(expanded)
+                .show(ui)
         })
     };
     let (r, _) = show(0., true);
@@ -127,8 +131,9 @@ fn collapse_fades_after_the_delay_and_reexpansion_cancels_cleanup() {
     let (again, _) = show(1., true);
     assert!(again.clear.is_some());
     show(1.1, false);
-    let (done, _) = show(1.45, false);
+    let (done, out) = show(1.45, false);
     assert!(done.response.changed());
+    assert!(ink(&out, "Find").is_some());
     assert!(!done.response.has_focus());
     assert!(done.clear.is_none());
     let (next, _) = show(1.5, false);
@@ -226,13 +231,47 @@ fn the_first_keystroke_exposes_the_clear_action_without_a_stale_frame() {
         frame(&ctx, time, events, |ui| {
             SearchBar::new(&mut query).expanded(true).show(ui)
         })
-        .0
     };
     show(0., vec![]);
-    let typed = show(0.01, vec![Event::Text("x".into())]);
+    let (typed, _) = show(0.01, vec![Event::Text("x".into())]);
     let clear = typed.clear.unwrap().rect.center();
-    let cleared = show(0.02, click(clear));
+    let (cleared, _) = show(0.02, click(clear));
+    assert!(cleared.response.changed() && !cleared.response.has_focus());
+    assert!(cleared.expanded && cleared.expanded_change.is_none());
+    let (idle, out) = show(0.03, vec![]);
+    assert!(!idle.response.has_focus() && out.platform_output.ime.is_none());
+    let (refocused, _) = show(0.04, click(idle.field_rect.center()));
+    assert!(refocused.response.has_focus());
+    let (_, out) = show(0.05, vec![]);
+    assert!(out.platform_output.ime.is_some());
+    assert!(query.is_empty());
+}
+
+#[test]
+fn clearing_with_touch_keeps_the_keyboard_available() {
+    let ctx = Context::default();
+    let mut query = String::from("米");
+    let mut show = |time, events| {
+        frame(&ctx, time, events, |ui| {
+            SearchBar::new(&mut query).expanded(true).show(ui)
+        })
+    };
+    let (bar, _) = show(0., vec![]);
+    let pos = bar.clear.unwrap().rect.center();
+    let mut events = click(pos);
+    let touch = |phase| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    events.insert(0, touch(egui::TouchPhase::Start));
+    events.push(touch(egui::TouchPhase::End));
+    let (cleared, _) = show(0.1, events);
     assert!(cleared.response.changed() && cleared.response.has_focus());
+    let (_, out) = show(0.2, vec![]);
+    assert!(out.platform_output.ime.is_some());
     assert!(query.is_empty());
 }
 

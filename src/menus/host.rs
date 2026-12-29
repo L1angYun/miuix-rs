@@ -105,8 +105,9 @@ impl Host {
 
     pub(super) fn tap_on(self, ctx: &Context, input: Option<LayerId>) -> Option<Pos2> {
         let pos = ctx.input(|i| {
-            i.pointer
-                .any_click()
+            // The side button pops a submenu on press. Its release can
+            // arrive a frame later over the newly exposed parent scrim.
+            (i.pointer.any_click() && !i.pointer.button_clicked(egui::PointerButton::Extra1))
                 .then(|| i.pointer.interact_pos())
                 .flatten()
         })?;

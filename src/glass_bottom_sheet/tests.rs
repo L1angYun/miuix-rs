@@ -100,6 +100,62 @@ fn measured_width_and_padding_and_explicit_close_on_a_locked_sheet() {
 }
 
 #[test]
+fn closing_blocks_input_but_keeps_the_row_and_header_inks() {
+    for overlay in [false, true] {
+        let ctx = Context::default();
+        for frame in 0..=4 {
+            let closing = frame == 4;
+            ctx.style_mut(|style| style.animation_time = if closing { 0.2 } else { 0. });
+            let mut open = !closing;
+            let mut input = raw(vec![]);
+            input.time = Some(f64::from(frame) * 0.05);
+            let output = ctx.run(input, |ctx| {
+                GlassBottomSheet::new("exit-ink")
+                    .progressive_blur(overlay)
+                    .start_action(|ui| {
+                        let icon = crate::GlassIconButton::custom("Close", |ui| {
+                            ui.painter().circle_filled(
+                                ui.max_rect().center(),
+                                5.,
+                                ui.visuals().text_color(),
+                            );
+                        })
+                        .content_color(Color32::GREEN);
+                        let response = ui.add(icon);
+                        if frame >= 3 {
+                            assert_eq!(response.enabled(), !closing);
+                        }
+                    })
+                    .show(ctx, &mut open, |ui| {
+                        let row = crate::Preference::new("Setting")
+                            .title_color(crate::BasicComponentColors::new(
+                                Color32::RED,
+                                Color32::GRAY,
+                            ))
+                            .clickable()
+                            .show(ui, |_| {});
+                        if frame >= 3 {
+                            assert_eq!(row.response.enabled(), !closing);
+                        }
+                        ui.add_space(200.);
+                    });
+            });
+            if frame >= 3 {
+                let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+                for ink in [Color32::RED, Color32::GREEN] {
+                    assert!(
+                        jobs.iter().any(|job| matches!(&job.primitive,
+                            Primitive::Mesh(m) if m.vertices.iter().any(|v| v.color == ink)
+                        )),
+                        "overlay={overlay} closing={closing} missing {ink:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn outside_click_and_escape_dismiss_once() {
     for keyboard in [true, false] {
         let mut scene = Scene::new();
@@ -321,6 +377,65 @@ fn progressive_header_has_separate_linear_fades_and_sleeps_when_idle() {
 }
 
 #[test]
+fn desktop_sheet_measures_header_parts_on_the_pixel_grid_and_preserves_body_width() {
+    use egui::scroll_area::ScrollBarVisibility;
+
+    for density in [1., 1.25, 1.5, 1.75, 2.625] {
+        for progressive in [false, true] {
+            let ctx = crate::typography::test_metrics_context(true);
+            ctx.style_mut(|style| {
+                style.animation_time = 0.;
+                style.spacing.scroll = egui::style::ScrollStyle::solid();
+            });
+            let mut input = raw(vec![]);
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut open = true;
+            let mut tabs = 0.;
+            let mut bounds = Rect::NOTHING;
+            let mut body = Rect::NOTHING;
+            for _ in 0..3 {
+                let _ = ctx.run(input.clone(), |ctx| {
+                    let response = GlassBottomSheet::new("desktop-header")
+                        .inside_margin(Vec2::ZERO)
+                        .backdrop_texture(TextureId::User(207))
+                        .progressive_texture(TextureId::User(208))
+                        .progressive_blur(progressive)
+                        .body_scroll_id(0)
+                        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                        .title("Downloads")
+                        .start_action(|ui| {
+                            ui.add(crate::GlassIconButton::new(crate::Symbol::Close, "Close"));
+                        })
+                        .header_bottom_content(|ui| {
+                            assert!(crate::typography::uses_platform_metrics(ui));
+                            tabs = ui.cursor().top();
+                            ui.add_space(52.);
+                        })
+                        .show(ctx, &mut open, |ui| {
+                            ui.add_space(1600.);
+                            BottomSheet::body_viewport(ui).unwrap()
+                        });
+                    bounds = response.rect.unwrap();
+                    body = response.inner.unwrap();
+                });
+            }
+            let expected = [24., 6., GlassBottomSheetDefaults::BUTTON_SIZE, 12.]
+                .map(|height| (height * density).round())
+                .into_iter()
+                .sum::<f32>()
+                / density;
+            // Four independently placed boxes can each lose half an egui grid step.
+            assert!((tabs - bounds.top() - expected).abs() <= 2. * egui::emath::GUI_ROUNDING);
+            assert_eq!(body.width(), bounds.width());
+        }
+    }
+}
+
+#[test]
 fn stacked_header_has_resting_buttons_and_disposes_the_floating_transition() {
     use crate::{GlassIconButton, Symbol};
     const PANEL: TextureId = TextureId::User(207);
@@ -349,7 +464,7 @@ fn stacked_header_has_resting_buttons_and_disposes_the_floating_transition() {
                 .scroll_offset(1.)
                 .start_action(|ui| {
                     check(ui);
-                    action = ui.add(GlassIconButton::new(Symbol::Close1, "Close")).rect;
+                    action = ui.add(GlassIconButton::new(Symbol::Close, "Close")).rect;
                 })
                 .end_action(|ui| check(ui))
                 .header_bottom_content(|ui| {

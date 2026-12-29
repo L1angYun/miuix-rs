@@ -269,6 +269,88 @@ fn reversed_and_clipped_bands_preserve_the_original_ramp() {
 }
 
 #[test]
+fn only_transparent_handoff_outputs_can_be_scissored() {
+    for sigma in [4.5, 9., 12., 15.75, 32., 115.] {
+        for density in [1., 1.75, 4.] {
+            for reverse in [false, true] {
+                for axis in 0..2 {
+                    let mut p = Params::default();
+                    let mut screen = [719, 719];
+                    screen[axis] = 145;
+                    p[2] = sigma;
+                    p[4..8].copy_from_slice(&[0., 0., 1., 1.]);
+                    p[8] = f32::from(axis == 0);
+                    p[9] = if reverse { 145. } else { 0. };
+                    p[10] = if reverse { -1. / 145. } else { 1. / 145. };
+                    p[11] = 1.;
+                    p[13..15].fill(1.);
+                    let plan = Plan::new(p, screen, density);
+                    for stage in &plan.stages {
+                        let q = stage.params;
+                        let area = stage.output_scissor();
+                        let [w, h] = stage.size;
+                        if !matches!(q[3], 3. | 4.) || q[7] == 0. {
+                            assert_eq!(area, [0, 0, w, h]);
+                            continue;
+                        }
+                        assert_eq!(area[1 - axis], 0);
+                        assert_eq!(area[3 - axis], stage.size[1 - axis]);
+                        assert!(area[2 + axis] > 0);
+                        let kept = area[axis]..area[axis] + area[axis + 2];
+                        for i in 0..stage.size[axis] {
+                            if kept.contains(&i) {
+                                continue;
+                            }
+                            let center =
+                                f64::from(q[4 + axis]) + (f64::from(i) + 0.5) * f64::from(q[6]);
+                            let raw = if reverse {
+                                1. - center / 145.
+                            } else {
+                                center / 145.
+                            };
+                            let threshold = f64::from(q[7]);
+                            let phase = (smooth(raw) - threshold) / (1. - threshold);
+                            let slope = if q[3] == 4. {
+                                1.
+                            } else if q[6] == 2. {
+                                1. / 0.55
+                            } else {
+                                1. / 0.65
+                            };
+                            assert!(smooth(phase * slope) <= 0.004);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn top_bar_skips_transparent_rows_without_shrinking_the_kernel_inputs() {
+    let mut p = Params::default();
+    p[2] = 15.75;
+    p[4..8].copy_from_slice(&[0., 0., 1., 144. / 1563.]);
+    p[8..12].copy_from_slice(&[0., 0., 1. / 144., 1.]);
+    p[13..15].fill(1.);
+    let plan = Plan::new(p, [720, 1563], 1.75);
+    let mut full = 720 * 144;
+    let mut clipped = full;
+    for s in &plan.stages {
+        full += s.size[0] * s.size[1];
+        let [_, _, w, h] = s.output_scissor();
+        clipped += w * h;
+    }
+    assert_eq!(full, 232560);
+    assert_eq!(clipped, 224280);
+    p[11] = 0.5;
+    for stage in Plan::new(p, [720, 1563], 1.75).stages {
+        let [w, h] = stage.size;
+        assert_eq!(stage.output_scissor(), [0, 0, w, h]);
+    }
+}
+
+#[test]
 fn aligned_half_recordings_round_once_and_duplicate_the_odd_edge() {
     // The first 2x2 mean is exactly 127.5. On the last row and column the
     // out-of-bounds neighbors must repeat the final visible source texel.
@@ -309,6 +391,155 @@ fn aligned_half_recordings_round_once_and_duplicate_the_odd_edge() {
 }
 
 #[test]
+#[ignore = "requires a wgpu adapter"]
+fn transparent_handoffs_preserve_nonzero_origins_across_surface_formats() -> crate::gpu::Result<()>
+{
+    use wgpu::TextureFormat;
+
+    // An aligned row permits comparing both copies without any padding.
+    let [width, height] = [256u32, 193];
+    let row = 4 * width;
+    let bytes = u64::from(row * height);
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let rgba = match (x / 5 + y / 3) % 4 {
+                0 => [0, 0, 0, 0],
+                1 => [255; 4],
+                2 => [0, 0, 0, 255],
+                _ => [255, 0, 0, 119],
+            };
+            pixels.extend_from_slice(&rgba);
+        }
+    }
+    for format in [
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Rgba8UnormSrgb,
+        TextureFormat::Bgra8UnormSrgb,
+    ] {
+        gpu.blur = Some(Blur::new(&gpu.device));
+        gpu.renderer = egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Progressive output"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Full and scissored output"),
+            size: 2 * bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let ctx = egui::Context::default();
+        let source = ctx.load_texture(
+            "alpha stripes",
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels),
+            egui::TextureOptions::NEAREST,
+        );
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+        let mut cropped = false;
+        for (density, direction, radius, start, end) in [
+            (1.25, 0, 10., 0., 1.),
+            (1.75, 1, 35., 0.83, 0.12),
+            (1.75, 2, 35., 0., 1.),
+            (1.75, 2, 35., 1., 0.),
+            (1.75, 2, 35., 0.5, 0.5),
+            (2.5, 3, 75., 0.08, 0.81),
+            (3., 3, 100., 0., 1.),
+        ] {
+            let screen =
+                Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32) / density);
+            let card =
+                Rect::from_min_max(pos2(21.25, 19.5) / density, pos2(227.75, 160.75) / density);
+            for full in [true, false] {
+                gpu.blur.as_mut().unwrap().full_region = full;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(density);
+                let output = ctx.run(input, |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    p.rect_filled(screen, 0., Color32::BLUE);
+                    // A marked wallpaper is captured on transparent black.
+                    Preview {
+                        config: Config {
+                            direction,
+                            radius,
+                            start,
+                            end,
+                            noise: 0.02,
+                            ..Default::default()
+                        },
+                        blend: 0,
+                        dark: false,
+                        texture: PROGRESSIVE,
+                    }
+                    .begin(&p, card);
+                    p.image(source.id(), card, uv, Color32::WHITE);
+                    p.image(PROGRESSIVE, card, uv, Color32::WHITE);
+                });
+                gpu.paint(&target, [width, height], &ctx, output);
+                let targets = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+                let LayerFilters::Progressive(levels) = &targets.layers[0].passes else {
+                    panic!("missing progressive tier");
+                };
+                cropped |= levels.images.iter().any(|im| im.scissor[2..] != im.size);
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &read,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: if full { 0 } else { bytes },
+                            bytes_per_row: Some(row),
+                            rows_per_image: None,
+                        },
+                    },
+                    target.size(),
+                );
+                gpu.queue.submit([encoder.finish()]);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let slice = read.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            gpu.device.poll(wgpu::PollType::Wait)?;
+            rx.recv()??;
+            {
+                let values = slice.get_mapped_range();
+                let (full, clipped) = values.split_at(bytes as usize);
+                if let Some(i) = full.iter().zip(clipped).position(|(a, b)| a != b) {
+                    panic!(
+                        "{format:?} density={density} direction={direction} radius={radius} start={start} end={end} byte {i} full={} clipped={}",
+                        full[i], clipped[i]
+                    );
+                }
+            }
+            read.unmap();
+        }
+        assert!(cropped, "{format:?} must exercise a real scissor");
+    }
+    Ok(())
+}
+
+#[test]
 fn reduced_ramps_keep_only_full_resolution_grain_within_budget() {
     let mut params = Params::default();
     params[2] = 15.75;
@@ -330,6 +561,68 @@ fn reduced_ramps_keep_only_full_resolution_grain_within_budget() {
         }
         assert_eq!(plan.resolve[15], full);
     }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn inactive_progressive_kernel_preserves_wallpaper_alpha() -> crate::gpu::Result<()> {
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    let density = 1.25;
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(17., 9.) / density);
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+    let red = Color32::from_rgba_premultiplied(128, 0, 0, 128);
+    let handle = ctx.load_texture(
+        "half red",
+        egui::ColorImage::filled([1, 1], red),
+        egui::TextureOptions::NEAREST,
+    );
+    // At this density 1.25dp and 1.5dp straddle the 0.5px kernel cutoff.
+    // A ramp blend also recovers alpha, even with both axes disabled.
+    for (radius, blend, expected) in [
+        (0., 0, [128_u8, 0, 127, 255]),
+        (1.25, 0, [128, 0, 127, 255]),
+        (1.5, 0, [255, 0, 0, 255]),
+        (0., 1, [255, 15, 15, 255]),
+        (0., 0, [128, 0, 127, 255]),
+    ] {
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let output = ctx.run(input, |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            p.rect_filled(screen, 0., Color32::BLUE);
+            Preview {
+                config: Config {
+                    radius,
+                    direction: 2,
+                    start: 0.75,
+                    end: 1.,
+                    ..Default::default()
+                },
+                blend,
+                dark: false,
+                texture: PROGRESSIVE,
+            }
+            .begin(&p, screen);
+            p.image(handle.id(), screen, uv, Color32::WHITE);
+            p.image(PROGRESSIVE, screen, uv, Color32::WHITE);
+        });
+        let pixels = gpu.readback([17, 9], &ctx, output)?;
+        let center = 4 * (4 * 17 + 8);
+        let pixel = &pixels[center..center + 4];
+        assert!(
+            pixel.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 1),
+            "radius={radius} blend={blend} pixel={pixel:?} expected={expected:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -431,6 +724,73 @@ fn impulse_and_gradient_follow_level_changes_without_stale_uniforms() -> crate::
             mean < 0.5,
             "radius={radius} density={density} mean={mean}, RGB absolute errors={error:?}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn handoff_scissors_match_full_passes_when_reversing_a_live_ramp() -> crate::gpu::Result<()> {
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    let [w, h] = [259, 145];
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
+    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+    let mut draw = |full, direction, radius, start, end| {
+        gpu.blur
+            .get_or_insert_with(|| Blur::new(&gpu.device))
+            .full_region = full;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(screen, 0., Color32::BLUE);
+                for x in (0..w).step_by(7) {
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(x as f32, 0.), vec2(3., h as f32)),
+                        0.,
+                        Color32::RED,
+                    );
+                }
+                for y in (0..h).step_by(11) {
+                    p.rect_filled(
+                        Rect::from_min_size(pos2(0., y as f32), vec2(w as f32, 2.)),
+                        0.,
+                        Color32::GREEN,
+                    );
+                }
+                Preview {
+                    texture: PROGRESSIVE,
+                    config: Config {
+                        radius,
+                        direction,
+                        start,
+                        end,
+                        noise: 0.02,
+                        ..Default::default()
+                    },
+                    blend: 0,
+                    dark: false,
+                }
+                .begin(&p, screen);
+                p.image(PROGRESSIVE, screen, uv, Color32::WHITE);
+            },
+        );
+        gpu.readback([w, h], &ctx, output)
+    };
+    for (direction, radius, start, end) in [
+        (0, 35., 0., 1.),
+        (1, 35., 0., 1.),
+        (2, 35., 0., 1.),
+        (3, 35., 0., 1.),
+        (0, 10., 0.83, 0.12),
+        (1, 75., 0.08, 0.81),
+    ] {
+        let expected = draw(true, direction, radius, start, end)?;
+        assert!(expected == draw(false, direction, radius, start, end)?);
     }
     Ok(())
 }

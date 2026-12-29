@@ -4,22 +4,25 @@
 
 //! Bottom-aligned phone dialogs and centered desktop dialogs.
 
+pub(crate) mod host;
 mod motion;
 use crate::{
     Colors,
     geometry::squircle_shape,
     glass_dialog::{GlassDialogSurface, align_backdrop},
     nav::NavSourceShape,
-    typography::{TextStyles, paint_galley},
+    typography::{TextStyles, paint_centered_galley},
 };
 use egui::{
-    Align, Align2, Color32, Context, Frame, Id, Key, LayerId, Margin, Modal, ModalResponse,
-    Modifiers, Order, Popup, Rect, ScrollArea, Shape, Ui, Vec2,
+    Align, Align2, Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modal, ModalResponse,
+    Order, Popup, Rect, ScrollArea, Shape, Ui, Vec2,
     emath::{GuiRounding, TSTransform},
     epaint::ClippedShape,
     layers::ShapeIdx,
     vec2,
 };
+use host::OverlayArea;
+pub(crate) use host::has_local_dialog;
 use motion::Motion;
 use std::sync::Arc;
 
@@ -30,7 +33,9 @@ pub struct Dialog<'a> {
     summary: Option<&'a str>,
     id: Id,
     centered: Option<bool>,
+    rtl: bool,
     window: bool,
+    host: host::Host,
     inside: Vec2,
     outside: Vec2,
     vertical_insets: Vec2,
@@ -65,6 +70,7 @@ pub struct DialogResponse<R> {
 #[derive(Clone, Default)]
 struct State {
     motion: Motion,
+    launch_frame: Option<u64>,
     picture: Option<Picture>,
     scroll: Option<Id>,
     opener: Option<Opener>,
@@ -163,7 +169,12 @@ struct BackLayer {
     layer: LayerId,
     pass: u64,
     open: bool,
+    local: bool,
 }
+
+// egui clones temporary values on read. Share the registry so an active
+// sheet, dialog and navigation host can all check Back without copying it.
+type BackLayers = Arc<Vec<BackLayer>>;
 
 impl BackLayer {
     fn registry(ctx: &Context) -> Id {
@@ -173,12 +184,15 @@ impl BackLayer {
     fn register(self, ctx: &Context) {
         let key = Self::registry(ctx);
         ctx.data_mut(|data| {
-            let layers = data.get_temp_mut_or_default::<Vec<Self>>(key);
+            if !self.open && data.get_temp::<BackLayers>(key).is_none() {
+                return;
+            }
+            let layers = Arc::make_mut(data.get_temp_mut_or_default::<BackLayers>(key));
             layers.retain(|other| other.layer != self.layer && other.pass + 1 >= self.pass);
             if self.open || layers.iter().any(|other| other.open) {
                 layers.push(self);
             } else {
-                data.remove::<Vec<Self>>(key);
+                data.remove::<BackLayers>(key);
             }
         });
     }
@@ -186,7 +200,7 @@ impl BackLayer {
     fn live(ctx: &Context, layer: LayerId) -> bool {
         let key = Self::registry(ctx);
         ctx.data(|data| {
-            data.get_temp::<Vec<Self>>(key).is_some_and(|layers| {
+            data.get_temp::<BackLayers>(key).is_some_and(|layers| {
                 layers
                     .iter()
                     .any(|entry| entry.open && entry.layer == layer)
@@ -197,7 +211,7 @@ impl BackLayer {
     fn top(ctx: &Context, pass: Option<u64>) -> Option<LayerId> {
         let key = Self::registry(ctx);
         ctx.memory(|memory| {
-            let layers = memory.data.get_temp::<Vec<Self>>(key)?;
+            let layers = memory.data.get_temp::<BackLayers>(key)?;
             if pass.is_none()
                 && let Some(top) = memory.top_modal_layer()
                 && !layers.iter().any(|entry| entry.layer == top)
@@ -225,6 +239,7 @@ struct Picture {
     rect: Rect,
     radius: f32,
     screen: Rect,
+    pane: Option<Rect>,
     content: Arc<[ClippedShape]>,
     textures: crate::icon::RecordedTextures,
     text: crate::recorded_text::RecordedText,
@@ -235,15 +250,35 @@ struct Picture {
 
 #[derive(Clone, Copy)]
 struct Bounds {
+    pane: Option<Rect>,
     centered: bool,
     width: f32,
     height: f32,
     top: f32,
     bottom: f32,
     offset_x: f32,
-    margin: Margin,
+    margin: Vec2,
 }
 impl Bounds {
+    fn padded<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
+        let frame = Frame::NONE.inner_margin(self.margin);
+        if frame.inner_margin.left_top() == self.margin {
+            return frame.show(ui, content);
+        }
+        // Frame stores logical margins as i8. Preserve the actual constraint
+        // for high-density fractional padding and wide custom dialogs.
+        let mut rect = ui.available_rect_before_wrap().shrink2(self.margin);
+        rect.max = rect.max.max(rect.min);
+        let mut body = ui.new_child(
+            egui::UiBuilder::new()
+                .ui_stack_info(egui::UiStackInfo::new(egui::UiKind::Frame).with_frame(frame))
+                .max_rect(rect),
+        );
+        let inner = content(&mut body);
+        let response = ui.allocate_rect(body.min_rect().expand2(self.margin), egui::Sense::hover());
+        InnerResponse::new(inner, response)
+    }
+
     fn anchor(self, slide: f32) -> (Align2, Vec2) {
         if self.centered {
             (
@@ -258,8 +293,12 @@ impl Bounds {
         }
     }
 
-    fn new(d: &Dialog<'_>, screen: Vec2) -> Self {
-        let centered = d.centered.unwrap_or(screen.x >= 840. && screen.y >= 480.);
+    fn new(d: &Dialog<'_>, window: Vec2) -> Self {
+        // DialogContentLayout chooses the presentation and height limit from
+        // LocalWindowInfo, then measures against the actual host constraints.
+        let centered = d.centered.unwrap_or(window.x >= 840. && window.y >= 480.);
+        let pane = d.host.pane();
+        let screen = pane.map_or(window, |rect| rect.size());
         let sides = if d.inset_padding {
             d.horizontal_insets
         } else {
@@ -279,19 +318,20 @@ impl Bounds {
         let bottom = (d.outside.y + lower).min((screen.y - top - 1.).max(0.));
         let available = (screen.y - top - bottom).max(1.);
         let height = if centered {
-            available.min((screen.y * 2. / 3.).max(1.))
+            available.min((window.y * 2. / 3.).max(1.))
         } else {
             available
         };
         let inside = d.inside.min((vec2(width, height) - Vec2::splat(1.)) * 0.5);
         Self {
+            pane,
             centered,
             width,
             height,
             top,
             bottom,
             offset_x: (left - right) * 0.5,
-            margin: Margin::symmetric(inside.x as i8, inside.y as i8),
+            margin: inside,
         }
     }
 }
@@ -302,7 +342,9 @@ impl<'a> Dialog<'a> {
             summary: None,
             id: Id::new(("miuix_dialog", title)),
             centered: None,
+            rtl: false,
             window: false,
+            host: host::Host::Root,
             inside: Vec2::splat(24.),
             outside: Vec2::splat(12.),
             vertical_insets: Vec2::ZERO,
@@ -437,7 +479,31 @@ impl<'a> Dialog<'a> {
         if self.window {
             crate::menus::request_window(ctx);
         }
-        self.layout(ctx, bounds, 0., None, content)
+        let mut modal = self.layout(ctx, bounds, 0., None, content);
+        if modal.is_top_modal && !modal.any_popup_open && !Popup::is_any_open(ctx) {
+            let back = ctx.input_mut(|input| {
+                let back = crate::nav::take_discrete_back(input);
+                if !self.dismissible {
+                    // ModalResponse::should_close checks Escape again and
+                    // matches Shift/Alt too. A locked modal owns that press.
+                    input.consume_key(egui::Modifiers::NONE, Key::Escape);
+                }
+                back
+            });
+            if back && self.dismissible {
+                modal.response.set_close();
+            }
+        }
+        // ModalResponse::should_close also checks the backdrop directly.
+        // Keep its hit target blocking the page even when dismissal is locked.
+        if !self.dismissible {
+            use egui::response::Flags;
+            modal
+                .backdrop_response
+                .flags
+                .remove(Flags::CLICKED | Flags::FAKE_PRIMARY_CLICKED);
+        }
+        modal
     }
 
     fn layout<R>(
@@ -449,26 +515,31 @@ impl<'a> Dialog<'a> {
         content: impl FnOnce(&mut Ui) -> R,
     ) -> ModalResponse<R> {
         let (anchor, offset) = b.anchor(slide);
-        let area = Modal::default_area(self.id)
+        let mut realign = false;
+        let modal = Modal::default_area(self.id)
+            .layout(egui::Layout::top_down(if self.rtl {
+                Align::Max
+            } else {
+                Align::Min
+            }))
             .anchor(anchor, offset)
             .default_size(vec2(b.width, b.height))
             .constrain(false)
-            .fade_in(false);
-        Modal::new(self.id)
-            .area(area)
-            .frame(Frame::NONE)
-            .backdrop_color(Color32::TRANSPARENT)
-            .show(ctx, |ui| {
+            .fade_in(false)
+            .show_overlay(ctx, b.pane, Color32::TRANSPARENT, |ui| {
                 let c = Colors::of(ui);
                 let dim = if self.dim {
                     self.dim_color.unwrap_or(c.window_dimming)
                 } else {
                     Color32::TRANSPARENT
                 };
-                let screen = ctx.screen_rect();
+                let window = ctx.screen_rect();
+                let screen = b.pane.unwrap_or(window);
                 let layer = ui.layer_id();
                 ui.set_clip_rect(screen);
-                ui.set_width(b.width);
+                // widthIn(max) leaves a titleless, intrinsic body free to shrink.
+                // The Area must anchor the same width as the painted panel.
+                ui.set_max_width(b.width);
                 ui.set_max_height(b.height);
                 if record.is_none() {
                     ui.painter().rect_filled(screen, 0., dim);
@@ -489,8 +560,8 @@ impl<'a> Dialog<'a> {
                 let start = ui.painter().add(Shape::Noop);
                 let mut scroll = None;
                 let draw = |ui: &mut Ui| {
-                    Frame::NONE.inner_margin(b.margin).show(ui, |ui| {
-                        let max_h = (b.height - b.margin.sum().y).max(1.);
+                    b.padded(ui, |ui| {
+                        let max_h = (b.height - 2. * b.margin.y).max(1.);
                         ui.set_max_height(max_h);
                         let width = ui.available_width().max(1.);
                         let styles = TextStyles::of(ui);
@@ -532,9 +603,9 @@ impl<'a> Dialog<'a> {
                                 hit.widget_info(|| {
                                     egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
                                 });
-                                paint_galley(
+                                paint_centered_galley(
                                     ui.painter(),
-                                    rect.center() - galley.rect.center().to_vec2() + offset,
+                                    rect.center() + offset,
                                     galley,
                                     ink,
                                 );
@@ -552,7 +623,11 @@ impl<'a> Dialog<'a> {
                                 .max_height(max_h)
                                 .min_scrolled_height(0.)
                                 .auto_shrink([false, true])
-                                .show(ui, draw);
+                                .show(ui, |ui| {
+                                    let result = draw(ui);
+                                    reveal_new_focus(ui);
+                                    result
+                                });
                             scroll = Some(area.id);
                             area.inner
                         } else {
@@ -578,7 +653,7 @@ impl<'a> Dialog<'a> {
                             .is_none_or(|p| p.rect.size() != rect.size())
                     })
                 {
-                    ctx.request_repaint();
+                    realign = true;
                 }
                 let radius = self.radius.min(rect.size().min_elem() * 0.5);
                 if self.glass.is_none() {
@@ -623,7 +698,8 @@ impl<'a> Dialog<'a> {
                     state.picture = Some(Picture {
                         rect,
                         radius,
-                        screen,
+                        screen: window,
+                        pane: b.pane,
                         textures,
                         text: crate::recorded_text::RecordedText::capture(ctx),
                         content,
@@ -633,7 +709,22 @@ impl<'a> Dialog<'a> {
                     });
                 }
                 body.inner
-            })
+            });
+        if realign {
+            // The picture already uses the new size. Move the live hit targets
+            // with it before the next pointer event, preserving close signals.
+            if !modal.response.should_close()
+                && !modal.backdrop_response.clicked()
+                && ctx.input(crate::nav::pending_discrete_back).is_none()
+                && !ctx.will_discard()
+            {
+                ctx.request_discard("Align dialog input with measured content");
+            }
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
+        }
+        modal
     }
 
     /// Drive the modal with caller-owned visibility. No content callback
@@ -673,6 +764,7 @@ impl<'a> Dialog<'a> {
             && let Some(id) = ctx.memory(|m| m.focused())
             && let Some(response) = ctx.read_response(id)
             && response.layer_id != layer
+            && self.host.includes(ctx, &response)
         {
             state.opener = Some(Opener {
                 id,
@@ -686,6 +778,7 @@ impl<'a> Dialog<'a> {
             layer,
             pass: ctx.cumulative_pass_nr(),
             open: *open,
+            local: b.pane.is_some(),
         };
         if *open || state.motion.is_open() {
             handler.register(ctx);
@@ -700,8 +793,28 @@ impl<'a> Dialog<'a> {
         } else {
             0.
         };
-        let now = ctx.input(|i| i.time);
+        let changed = state.motion.is_open() != *open;
+        let (now, activated) = ctx.input(|i| {
+            (
+                i.time,
+                changed
+                    && (i.pointer.any_click()
+                        || i.key_pressed(Key::Enter)
+                        || i.key_pressed(Key::Space)),
+            )
+        });
         let animate = ctx.style().animation_time > 0.;
+        // DialogContentLayout launches animateTo after processing the action.
+        // Its first frame has zero play time. A visibility flag already set
+        // by the caller before input dispatch uses the current frame instead.
+        if changed {
+            state.launch_frame = (animate && activated).then(|| ctx.cumulative_frame_nr());
+        } else if let Some(frame) = state.launch_frame
+            && frame != ctx.cumulative_frame_nr()
+        {
+            state.launch_frame = None;
+            state.motion.start_clock(now);
+        }
         state
             .motion
             .update(now, *open, b.centered, back, distance, animate);
@@ -714,15 +827,13 @@ impl<'a> Dialog<'a> {
             let modal = self.layout(ctx, b, slide, Some(&mut state), content);
             // Give an inner popup first refusal even if it closed during layout.
             let back_pressed = !modal.any_popup_open
-                && ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::BrowserBack))
+                && ctx.input(crate::nav::pending_discrete_back).is_some()
                 && !Popup::is_any_open(ctx)
                 && handler.owns_back(ctx)
-                && ctx.input_mut(|i| {
-                    let escape = i.consume_key(Modifiers::NONE, Key::Escape);
-                    i.consume_key(Modifiers::NONE, Key::BrowserBack) || escape
-                });
+                && ctx.input_mut(crate::nav::take_discrete_back);
             let close = modal.response.should_close()
-                || (self.dismissible && (modal.backdrop_response.clicked() || back_pressed));
+                || (self.dismissible
+                    && (self.host.scrim_clicked(&modal.backdrop_response) || back_pressed));
             out.inner = Some(modal.inner);
             if close {
                 out.dismiss_requested = true;
@@ -733,6 +844,7 @@ impl<'a> Dialog<'a> {
                 }
                 .register(ctx);
                 release_focus(ctx, layer);
+                state.launch_frame = animate.then(|| ctx.cumulative_frame_nr());
                 state
                     .motion
                     .update(now, false, b.centered, back, distance, animate);
@@ -766,6 +878,21 @@ impl<'a> Dialog<'a> {
     }
 }
 
+// Clipping affects hit testing but not Tab order. Reveal a newly
+// focused action before the panel scroll area consumes its scroll target.
+// Leaving focus in place must still let the user scroll away manually.
+fn reveal_new_focus(ui: &Ui) {
+    let gained = ui.memory(|m| m.focused().filter(|&id| !m.had_focus_last_frame(id)));
+    if let Some(id) = gained
+        && let Some(hit) = ui.ctx().read_response(id)
+        && hit.layer_id == ui.layer_id()
+        && ui.min_rect().contains_rect(hit.rect)
+        && !ui.clip_rect().contains_rect(hit.rect)
+    {
+        hit.scroll_to_me(None);
+    }
+}
+
 fn release_focus(ctx: &Context, layer: LayerId) {
     if let Some(id) = ctx.memory(|m| m.focused())
         && ctx.read_response(id).is_some_and(|r| r.layer_id == layer)
@@ -776,7 +903,8 @@ fn release_focus(ctx: &Context, layer: LayerId) {
 
 impl Picture {
     fn paint(&self, ctx: &Context, id: Id, m: Motion, b: Bounds) -> Rect {
-        let screen = ctx.screen_rect();
+        let window = ctx.screen_rect();
+        let screen = b.pane.unwrap_or(window);
         let layer = LayerId::new(Order::Foreground, id);
         let mut painter = ctx.layer_painter(layer).with_clip_rect(screen);
         let (capture, panel) = self.content.split_at(self.before_scrim);
@@ -784,15 +912,15 @@ impl Picture {
             if matches!(entry.shape, Shape::Noop) {
                 continue;
             }
-            painter
-                .with_clip_rect(entry.clip_rect)
-                .add(entry.shape.clone());
+            // A screen-space capture may outlive the pane's old location.
+            let clip = if self.pane == Some(entry.clip_rect) {
+                screen
+            } else {
+                entry.clip_rect
+            };
+            painter.with_clip_rect(clip).add(entry.shape.clone());
         }
-        painter.rect_filled(
-            screen,
-            0.,
-            self.dim.gamma_multiply(m.dim * (1. - m.back_dim)),
-        );
+        let scrim = self.dim.gamma_multiply(m.dim * (1. - m.back_dim));
         let ppp = ctx.pixels_per_point();
         // Anchor the measured panel to the current client area. During exit
         // there is no live layout to reflow, so shrink the frozen drawing only
@@ -818,7 +946,20 @@ impl Picture {
             scale,
         );
         let visible = trans * self.rect;
-        if panel.is_empty() || alpha <= 0. || !visible.intersects(screen) {
+        let show = alpha > 0.
+            && visible.intersects(screen)
+            && panel
+                .iter()
+                .any(|entry| !matches!(entry.shape, Shape::Noop));
+        if show
+            && let Some(surface) = self.glass
+            && surface.active_backdrop().is_some()
+            && let Some(mark) = surface.capture
+        {
+            mark(&painter, scrim);
+        }
+        painter.rect_filled(screen, 0., scrim);
+        if !show {
             return visible;
         }
         // GlassSurface already clips child meshes to its own outline.
@@ -853,18 +994,27 @@ impl Picture {
                     shape.transform(trans);
                 }
             }
-            if (trans != TSTransform::IDENTITY || self.screen != screen)
+            if (trans != TSTransform::IDENTITY || self.screen != window)
                 && let Some(texture) = self.glass.and_then(GlassDialogSurface::active_backdrop)
-                && screen.is_positive()
+                && window.is_positive()
             {
-                align_backdrop(&mut shape, texture, screen);
+                align_backdrop(&mut shape, texture, window);
             }
             Some((clip, shape))
         });
         if alpha < 1. && filter.is_none() {
-            painter.set_opacity(alpha);
-            for (clip, shape) in draws {
-                painter.with_clip_rect(clip).add(shape);
+            let paint = |painter: &egui::Painter| {
+                for (clip, shape) in draws {
+                    painter.with_clip_rect(clip).add(shape);
+                }
+            };
+            if self.glass.is_some() {
+                // DialogContentLayout fades the composed layer. In particular
+                // the opaque backdrop must not show through fading glyphs.
+                crate::glass_popup::paint_layer(&painter, None, visible, alpha, 0., paint);
+            } else {
+                painter.set_opacity(alpha);
+                paint(&painter);
             }
         } else {
             // The layer painter has no tint. Submit the settled panel and

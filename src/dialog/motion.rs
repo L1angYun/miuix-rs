@@ -41,7 +41,7 @@ pub(super) struct Motion {
     pub back: f32,
     velocity: f32,
     start: f64,
-    prev: f64,
+    previous_ms: u64,
     from: f32,
     dim_from: f32,
     back_time: f64,
@@ -64,6 +64,11 @@ impl Motion {
         self.open
     }
 
+    pub fn start_clock(&mut self, now: f64) {
+        self.start = now;
+        self.previous_ms = 0;
+    }
+
     fn glass_exit(self) -> SpringSpec {
         folme_spring(
             0.97,
@@ -82,18 +87,12 @@ impl Motion {
         animate: bool,
     ) {
         let changed = self.open != open;
-        let dt = if changed {
-            0.
-        } else {
-            (now - self.prev).clamp(0., 1.) as f32
-        };
-        self.prev = now;
         if changed {
             self.centered_at_start = centered;
             self.open = open;
             self.from = self.position;
             self.dim_from = self.dim;
-            self.start = now;
+            self.start_clock(now);
             self.cancelling = false;
             if open {
                 self.back = 0.;
@@ -176,10 +175,10 @@ impl Motion {
             } else {
                 0.82
             };
-            self.advance_spring(folme_spring(damping, 0.30, Some(0.001)), 1., dt);
+            self.advance_spring(folme_spring(damping, 0.30, Some(0.001)), 1., now);
         } else {
             if self.glass && !self.centered_at_start {
-                self.advance_spring(self.glass_exit(), 0., dt);
+                self.advance_spring(self.glass_exit(), 0., now);
             } else {
                 self.position = self.from * (1. - eased(0.20));
             }
@@ -196,7 +195,21 @@ impl Motion {
             }
         }
     }
-    fn advance_spring(&mut self, spec: SpringSpec, target: f32, dt: f32) {
+    fn advance_spring(&mut self, spec: SpringSpec, target: f32, now: f64) {
+        if self.position == target && self.velocity == 0. {
+            return;
+        }
+        // Compose samples a spring at whole milliseconds of play time.
+        // Subtract cumulative ticks, never round each frame's interval.
+        // The independent tween retains its fractional elapsed time.
+        let ms = std::time::Duration::try_from_secs_f64(now - self.start)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if ms <= self.previous_ms {
+            return;
+        }
+        let dt = (ms - self.previous_ms).min(1000) as f32 / 1000.;
+        self.previous_ms = ms;
         let (x, v) = spring(spec, self.position - target, self.velocity, dt);
         self.position = target + x;
         self.velocity = v;

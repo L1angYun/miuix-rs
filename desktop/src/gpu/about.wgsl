@@ -1,7 +1,7 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // WGSL adaptation of the Apache-2.0 OS2BgFrag.kt / OS3BgFrag.kt.
-// Render into a transparent Rgba8Unorm texture of the local panel's physical size.
+// Render into an Rgba8Unorm texture at the panel's physical size.
 
 struct Params {
     // xy = uResolution, z = uAnimTime, w = uAlphaMulti (1).
@@ -14,6 +14,8 @@ struct Params {
     points: array<vec4f, 4>,
     // uColors, straight sRGB with independent alpha.
     colors: array<vec4f, 4>,
+    // Opaque page surface, or transparent when drawn as a separate layer.
+    surface: vec4f,
 }
 @group(0) @binding(0) var<uniform> params: Params;
 
@@ -63,7 +65,7 @@ fn about(@builtin(position) pos: vec4f) -> @location(0) vec4f {
         color = mix(color, vec4f(src.rgb * src.a, src.a), influence);
     }
     // Some half-height presets have no coverage below their last lobe.
-    if (color.a <= 0.0) { return vec4f(0.0); }
+    if (color.a <= 0.0) { return params.surface; }
     let rgb = color.rgb / color.a;
     // HSV desaturation at constant hue and value is a mix toward V.
     let value = max(rgb.r, max(rgb.g, rgb.b));
@@ -72,5 +74,9 @@ fn about(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     // Upstream adds the same noise to *all four* channels before premultiplying.
     let d = grain(pos.xy);
     let opacity = clamp(color.a, 0.0, 1.0) * params.frame.w + d;
-    return vec4f((adjusted + vec3f(d)) * opacity, opacity);
+    // BgEffectModifier draws the shader over Surface in the same pass.
+    // Grain can take opacity above one. Blend before the UNORM conversion
+    // so its clamp and independent alpha rounding do not brighten the field.
+    let source = vec4f((adjusted + vec3f(d)) * opacity, opacity);
+    return source + params.surface * (1.0 - opacity);
 }

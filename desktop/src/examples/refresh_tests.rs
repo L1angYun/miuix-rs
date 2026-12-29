@@ -11,6 +11,7 @@ struct Page {
     examples: Examples,
     top: bool,
     glass: bool,
+    height: f32,
     time: f64,
     back: bool,
     window: bool,
@@ -38,6 +39,7 @@ impl Page {
             examples: Examples::default(),
             top: true,
             glass: true,
+            height: 840.,
             time: 0.,
             back: false,
             window: false,
@@ -53,15 +55,16 @@ impl Page {
         self.output = self.ctx.run(
             RawInput {
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., self.height))),
                 events,
                 ..Default::default()
             },
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                    self.back = self
-                        .examples
-                        .show_refresh_styled(ui, self.top, self.glass, self.glass);
+                    self.back = self.examples.show_refresh_styled(
+                        ui,
+                        Header::unobstructed(self.top, self.glass, self.glass),
+                    );
                 });
             },
         );
@@ -142,6 +145,32 @@ fn toolbar_refresh_is_single_flight_and_back_and_visibility_work() {
     assert!(page.label("Pull Progress").y < top - 80.);
     page.click(refresh);
     assert!(!page.examples.refresh.refreshing);
+}
+
+#[test]
+fn a_short_refresh_list_can_scroll_the_title_and_return_without_pulling() {
+    for glass in [false, true] {
+        let mut page = Page::new(false);
+        page.height = 1400.;
+        page.glass = glass;
+        page.frame(0.016, vec![]);
+        let original = page.label("Pull Progress");
+        let start = page.label("WindowDropdownPref 6");
+        let mut drag = |from: Pos2, to: Pos2| {
+            page.press(from);
+            page.frame(0.016, vec![Event::PointerMoved(to)]);
+            page.frame(0.016, vec![button(to, false)]);
+            page.frame(0.016, vec![]);
+            assert!(!page.examples.refresh.refreshing);
+            page.label("0%");
+            page.label("Pull Progress")
+        };
+        // Elastic movement alone disappears on release. The collapsed
+        // title must keep the list higher until the reverse drag.
+        let collapsed = drag(start, pos2(start.x, original.y));
+        assert!(collapsed.y < original.y);
+        assert_eq!(drag(collapsed, original), original);
+    }
 }
 
 #[test]

@@ -19,7 +19,25 @@ pub(super) struct PageFeedback {
     pages: HashMap<(usize, usize), Page>,
 }
 
+impl super::Demo {
+    pub(crate) fn link_feedback(&mut self, message: &str) {
+        self.feedback
+            .push((self.page, self.settings.sub), message.to_owned());
+    }
+}
+
 impl PageFeedback {
+    fn push(&mut self, key: (usize, usize), message: String) -> &mut Page {
+        let slot = self.pages.entry(key).or_default();
+        // Repeated copies replace the newest message, including copies
+        // of the same name. The old entry retains its own exit motion.
+        if let Some(previous) = slot.host.newest() {
+            slot.host.dismiss(previous);
+        }
+        slot.host.enqueue(Snackbar::new(message));
+        slot
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -30,14 +48,7 @@ impl PageFeedback {
     ) {
         let key = (page, sub);
         let slot = if let Some(message) = message {
-            let slot = self.pages.entry(key).or_default();
-            // Repeated copies replace the newest message, including copies
-            // of the same name. The old entry retains its own exit motion.
-            if let Some(previous) = slot.host.newest() {
-                slot.host.dismiss(previous);
-            }
-            slot.host.enqueue(Snackbar::new(message));
-            slot
+            self.push(key, message)
         } else if let Some(slot) = self.pages.get_mut(&key) {
             slot
         } else {
@@ -167,6 +178,23 @@ mod tests {
         scene.frame(0.02, 74., &[(1, 0, 0., None)]);
         assert!(scene.feedback.pages.is_empty());
         assert!(scene.rows.is_empty());
+    }
+
+    #[test]
+    fn failed_copy_replaces_the_previous_frame_confirmation_on_the_license_page() {
+        let mut scene = Scene::default();
+        scene.ctx.style_mut(|s| s.animation_time = 0.);
+        let key = (4, 3);
+        scene.frame(0., 0., &[(4, 3, 0., Some("Copied link to crate"))]);
+        let success = scene.newest(key).unwrap();
+        let failure = "Could not copy the link.";
+        scene.feedback.push(key, failure.into());
+        assert_ne!(scene.newest(key), Some(success));
+        let next = scene.frame(0.02, 0., &[(4, 3, 0., None)]);
+        assert!(next.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text() == failure)));
+        scene.frame(0.02, 0., &[(4, 2, 0., None)]);
+        assert!(scene.feedback.pages.is_empty());
     }
 
     #[test]

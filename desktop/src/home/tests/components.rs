@@ -89,6 +89,38 @@ fn independent_plain_and_paged_tabs_keep_the_new_selection_in_view() {
 }
 
 #[test]
+fn paged_tab_does_not_flash_the_destination_before_the_page_changes() {
+    let mut scene = Scene::section("TabRow");
+    scene.ctx.style_mut(|style| style.animation_time = 0.1);
+    let ink = |scene: &Scene| {
+        scene
+            .output
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Tab 2" => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let resting = ink(&scene);
+    let second = click_position(&scene, "Tab 2", true);
+    scene.pointer(second, true);
+    scene.pointer(second, false);
+    assert_eq!(scene.home.page, 1);
+    assert!(scene.home.pager.position() < 0.5);
+    assert_eq!(ink(&scene), resting);
+    for _ in 0..24 {
+        scene.frame(vec![]);
+    }
+    assert_eq!(scene.home.pager.position(), 1.);
+    assert_ne!(ink(&scene), resting);
+}
+
+#[test]
 fn selection_animates_content_inside_the_card_before_settling() {
     let mut scene = Scene::section("TabRow");
     scene.ctx.style_mut(|style| style.animation_time = 0.1);

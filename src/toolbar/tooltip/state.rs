@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Apache-2.0 Tooltip.kt and ListPopupDefaults in ListPopup.kt.
 
-use crate::{easing::fast_out_slow_in, list_popup::store_popup_state};
+use crate::{
+    easing::fast_out_slow_in,
+    list_popup::{store_popup_state, store_popup_with_input},
+};
 use egui::{
     Context, Event, Id, Key, LayerId, Modifiers, Order, PointerButton, Rect, Response, TouchPhase,
     Ui, Vec2,
@@ -105,9 +108,22 @@ fn claim(ctx: &Context, id: Id, input: bool) -> bool {
             // The outgoing anchor may already have drawn in this pass.
             let layer = LayerId::new(Order::Tooltip, previous.id);
             ctx.graphics_mut(|g| *g.entry(layer) = Default::default());
-            ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+            // Removing the shapes does not unregister an interactive Area.
+            // Its old targets participate in the next pass's pointer hit test.
+            let replaced = previous.pass == pass;
+            let transform = if replaced {
+                ctx.request_repaint();
+                egui::emath::TSTransform::from_translation(Vec2::new(
+                    ctx.screen_rect().width() * 2.,
+                    0.,
+                ))
+            } else {
+                egui::emath::TSTransform::IDENTITY
+            };
+            ctx.set_transform_layer(layer, transform);
             if let Some(mut old) = ctx.data(|d| d.get_temp::<Runtime>(previous.id)) {
                 old.retire(ctx);
+                old.release_transform = replaced;
                 ctx.data_mut(|d| d.insert_temp(previous.id, old));
             }
         }
@@ -198,6 +214,7 @@ pub(super) struct Runtime {
     hover: bool,
     focus: bool,
     popup_focus: bool,
+    release_transform: bool,
     touch_started: Option<f64>,
     controlled: Option<bool>,
     deadline: Option<f64>,
@@ -291,7 +308,13 @@ impl Runtime {
             ctx.data_mut(|d| d.insert_temp(key, o));
         }
         // A page can unmount without ever calling the exit path.
-        store_popup_state(ctx, id, self, [self.scroll, None]);
+        store_popup_with_input(
+            ctx,
+            id,
+            Some(self),
+            [self.scroll, None],
+            active.map(|_| LayerId::new(Order::Tooltip, id)),
+        );
     }
 
     // egui only delivers long_touched to a widget with click sense. A
@@ -356,13 +379,20 @@ impl Runtime {
                 i.focused,
                 i.any_touches() || i.events.iter().any(|e| matches!(e, Event::Touch { .. })),
                 i.pointer.hover_pos().is_some(),
-                i.pointer
-                    .any_pressed()
+                // A consumed Back press must not also count as an
+                // outside pointer press over a persistent tooltip.
+                (i.pointer.any_pressed() && !i.pointer.button_pressed(PointerButton::Extra1))
                     .then(|| i.pointer.interact_pos())
                     .flatten(),
             )
         });
         self.pass = ctx.cumulative_pass_nr();
+        if std::mem::take(&mut self.release_transform) {
+            ctx.set_transform_layer(
+                LayerId::new(Order::Tooltip, id),
+                egui::emath::TSTransform::IDENTITY,
+            );
+        }
         let enabled = options.enabled && anchor.enabled() && ui.is_enabled();
         // egui hit-tests against interact_pos, which survives PointerGone
         // until the next pass for releases. Hover ends in the exit pass.
@@ -431,11 +461,7 @@ impl Runtime {
             let outside = press.is_some_and(|pos| {
                 !anchor.rect.contains(pos) && !self.bounds.is_some_and(|r| r.contains(pos))
             });
-            let back = ctx.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::Escape)
-                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                    || i.pointer.button_pressed(PointerButton::Extra1)
-            });
+            let back = ctx.input_mut(crate::nav::take_discrete_back);
             if dismiss
                 || outside
                 || back

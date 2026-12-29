@@ -164,15 +164,28 @@ impl PendingFrame {
         // Like epaint's TextureManager::set, a full image supersedes all
         // earlier writes to its ID. Otherwise each DPI change during a run
         // of surface timeouts can retain another complete font atlas.
-        if !textures.set.is_empty() && !out.textures_delta.set.is_empty() {
-            let replaced: std::collections::HashSet<_> = out
+        // Managed IDs are monotonic. A previous frame's freed masks can
+        // never appear in this one, even if no new texture is uploaded.
+        // Keep the frees for resources already on the GPU. The *current*
+        // frees only take effect after its shapes have been drawn.
+        if !textures.set.is_empty()
+            && (!textures.free.is_empty() || !out.textures_delta.set.is_empty())
+        {
+            let obsolete: std::collections::HashSet<_> = out
                 .textures_delta
                 .set
                 .iter()
                 .filter_map(|(id, delta)| delta.pos.is_none().then_some(*id))
+                .chain(
+                    textures
+                        .free
+                        .iter()
+                        .copied()
+                        .filter(|id| matches!(id, egui::TextureId::Managed(_))),
+                )
                 .collect();
-            if !replaced.is_empty() {
-                textures.set.retain(|(id, _)| !replaced.contains(id));
+            if !obsolete.is_empty() {
+                textures.set.retain(|(id, _)| !obsolete.contains(id));
             }
         }
         textures.append(out.textures_delta);
@@ -185,15 +198,33 @@ impl PendingFrame {
 struct Repaint {
     next: Option<Instant>,
     pending: Option<PendingFrame>,
+    retry_delay: Duration,
 }
 
 impl Repaint {
+    const RETRY: Duration = Duration::from_millis(33);
+    // Bound the wait for recovery even when there is no new OS event.
+    const MAX_RETRY: Duration = Duration::from_secs(1);
+
+    // New activity can shorten an extended backoff to the normal retry
+    // interval. Never push an earlier retry or a window check into the future.
+    fn activity(&mut self, now: Instant) {
+        if let Some(frame) = &mut self.pending {
+            if self.retry_delay > Self::RETRY {
+                frame.retry_at = frame.retry_at.min(now + Self::RETRY);
+                self.next = self.next.map(|next| next.min(frame.retry_at));
+            }
+            self.retry_delay = Duration::ZERO;
+        }
+    }
+
     fn expose(&mut self, now: Instant, from_dialog: bool, popup_shown: bool) {
         // Only the visible surface needs new pixels. Painting the covered
         // owner would redraw the popup again.
         if from_dialog != popup_shown {
             return;
         }
+        self.activity(now);
         // A pending presentation already satisfies an OS paint request.
         // A suspended surface has no deadline, so let exposure wake it.
         if self.pending.is_none() || self.next.is_none() {
@@ -202,6 +233,7 @@ impl Repaint {
     }
 
     fn request(&mut self, now: Instant, check_window: bool) {
+        self.activity(now);
         if let Some(frame) = &mut self.pending {
             // The pending output predates this input. Draw again after the
             // surface recovers, even if the saved egui output was idle.
@@ -229,7 +261,15 @@ impl Repaint {
         output: (egui::FullOutput, bool),
         after_present: Option<Instant>,
     ) {
-        let retry_at = now + Duration::from_millis(33);
+        // Lost or outdated surfaces can fail both acquisitions immediately.
+        // Back off only on an otherwise idle last frame. An animation timer
+        // or queued input still gets the normal retry interval.
+        self.retry_delay = if after_present.is_none() {
+            (self.retry_delay * 2).clamp(Self::RETRY, Self::MAX_RETRY)
+        } else {
+            Self::RETRY
+        };
+        let retry_at = now + self.retry_delay;
         self.pending = Some(PendingFrame {
             output,
             retry_at,
@@ -290,7 +330,6 @@ struct View {
     input: Input,
     #[cfg(windows)]
     ime: ime::Bridge,
-    cursor_known: bool,
     focus: dialog::Focus,
     visibility: Visibility,
     escape: bool,
@@ -309,7 +348,7 @@ impl View {
         slot: usize,
         window: Window,
         ctx: egui::Context,
-        ui: Gallery,
+        mut ui: Gallery,
         smoke: bool,
         custom_caption: bool,
     ) -> Result<Box<Self>> {
@@ -322,6 +361,12 @@ impl View {
         }
         let mut gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
         gpu.attach_dialog(dialog.window.clone())?;
+        let input = if let Some(demo) = &mut ui.demo {
+            demo.native_launch();
+            Input::for_window(window.theme().ok())
+        } else {
+            Input::default()
+        };
         let start = Instant::now();
         Ok(Box::new(Self {
             size: window.inner_size()?.into(),
@@ -332,10 +377,9 @@ impl View {
             ctx,
             ui,
             gpu,
-            input: Input::default(),
+            input,
             #[cfg(windows)]
             ime: ime::Bridge(slot),
-            cursor_known: false,
             focus: dialog::Focus::new(),
             visibility: Visibility::default(),
             escape: false,
@@ -343,7 +387,7 @@ impl View {
             start,
             repaint: Repaint {
                 next: Some(start),
-                pending: None,
+                ..Default::default()
             },
             close_requested: false,
             closing: false,
@@ -392,9 +436,6 @@ impl View {
 
     fn apply_focus(&mut self, event: &WindowEvent<'_>) {
         self.repaint.invalidate_layout();
-        if !self.focus.focused {
-            self.cursor_known = false;
-        }
         self.input.handle(event, self.scale);
     }
 
@@ -414,6 +455,11 @@ impl View {
             WindowEvent::Focused(focused) => {
                 if let Some(event) = self.focus.observe(*focused, dialog, active) {
                     self.apply_focus(&event);
+                } else if dialog && active && !*focused {
+                    // A release may arrive before render reconciles the two
+                    // native handles. A normal handoff hides the child only
+                    // after marking it inactive, so its releases still pass.
+                    self.input.cancel_pointer_capture();
                 }
                 self.visibility.checked = false;
                 self.redraw();
@@ -457,10 +503,8 @@ impl View {
                 self.redraw();
                 return;
             }
-            WindowEvent::CursorMoved { .. } => self.cursor_known = true,
-            WindowEvent::CursorLeft { .. } => self.cursor_known = false,
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
-                if !self.cursor_known =>
+                if self.input.needs_cursor() =>
             {
                 let window = self
                     .dialog
@@ -468,7 +512,7 @@ impl View {
                     .filter(|_| dialog)
                     .map_or(&self.window, |d| &d.window);
                 if let Some(moved) = dialog::recover_cursor(event, window) {
-                    self.cursor_known = self.input.handle(&moved, self.scale);
+                    self.input.handle(&moved, self.scale);
                 }
             }
             _ => {}
@@ -479,23 +523,37 @@ impl View {
     }
 
     fn output(&mut self, probe: bool) -> Result<(egui::FullOutput, bool)> {
-        let mut raw = self
-            .input
-            .take(self.size, self.scale, self.start.elapsed().as_secs_f64());
+        let zoom = self
+            .ui
+            .demo
+            .as_ref()
+            .map_or(1., crate::demo::Demo::density_scale);
+        let mut raw = self.input.take_zoomed(
+            &self.ctx,
+            self.size,
+            self.scale,
+            self.start.elapsed().as_secs_f64(),
+            zoom,
+        );
         if std::mem::take(&mut self.escape) {
             dialog::send_escape(&mut raw);
         }
         #[cfg(windows)]
-        let out = ime::dispatch(raw, |input| self.draw(input, probe))?;
+        let mut out = ime::dispatch(raw, |input| self.draw(input, probe))?;
         #[cfg(not(windows))]
-        let out = self.draw(raw, probe)?;
+        let mut out = self.draw(raw, probe)?;
         let popup = miuix::take_window_popup(&self.ctx);
         if self.smoke {
             // No clipboard writes or external links, including the owner-only
             // frames before and after the popup probe.
             smoke::check_output(&out.platform_output)?;
-        } else {
-            self.input.output(&out.platform_output);
+        } else if let Some(message) = self.input.output(&out.platform_output)
+            && let Some(demo) = &mut self.ui.demo
+        {
+            demo.link_feedback(message);
+            if let Some(root) = out.viewport_output.get_mut(&egui::ViewportId::ROOT) {
+                root.repaint_delay = Duration::ZERO;
+            }
         }
         Ok((out, popup))
     }
@@ -604,6 +662,8 @@ impl View {
             {
                 // Keep the frame and texture delta together. A retry checks
                 // geometry without resending the resize or advancing egui.
+                // Geometry probes retain their fixed cadence.
+                self.repaint.retry_delay = Duration::ZERO;
                 self.repaint
                     .timed_out(Instant::now(), (out, requested), after_present);
                 return Ok(());
@@ -617,6 +677,7 @@ impl View {
                 .timed_out(Instant::now(), (out, requested), after_present);
             return Ok(());
         };
+        self.repaint.retry_delay = Duration::ZERO;
         if smoke {
             let texture = frame.texture.size();
             let physical = self.ctx.screen_rect().size() * out.pixels_per_point;
@@ -647,7 +708,7 @@ impl View {
         }
         self.gpu.present(frame, self.size, &self.ctx, out);
         if popup != was_dialog {
-            self.cursor_known = false;
+            self.input.invalidate_cursor();
         }
         if let Some(d) = &mut self.dialog {
             d.presented(&self.window, popup, smoke)?;
@@ -713,22 +774,45 @@ fn native_cursor(cursor: egui::CursorIcon) -> tauri::CursorIcon {
     }
 }
 
+// One Tao pump per UI thread. Coalesce wakes for all its surfaces until
+// Wry actually drains the task. The acknowledgement captures no heap state.
+thread_local! {
+    static FRAME_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Default)]
 struct FrameWake {
     frame_poll: bool,
+    animating: bool,
 }
 
 impl FrameWake {
-    fn schedule(&mut self, next: Instant, now: Instant) -> ControlFlow {
-        // On Windows Tao 0.38 boxes every WaitUntil deadline and hands it
-        // to a timer thread, even for the next frame of a vsynced animation.
-        // Poll posts the same wake directly to the event thread.
-        self.frame_poll = cfg!(windows) && next <= now;
-        if self.frame_poll {
-            ControlFlow::Poll
-        } else {
-            ControlFlow::WaitUntil(next)
+    fn schedule(
+        &mut self,
+        next: Instant,
+        now: Instant,
+        post: impl FnOnce(Message<AppEvent>) -> bool,
+    ) -> ControlFlow {
+        let immediate = cfg!(windows) && next <= now;
+        let continuing = std::mem::replace(&mut self.animating, immediate);
+        self.frame_poll = false;
+        if !immediate {
+            return ControlFlow::WaitUntil(next);
         }
+        // Tao 0.38's Windows Poll handler sends CancelWaitUntil to the
+        // timer thread. Keep the first Poll to cancel any outstanding timer.
+        // For successive vsynced frames a user event already drives Tao
+        // through RedrawEventsCleared, without another timer-thread wake.
+        if continuing {
+            if FRAME_QUEUED.replace(true)
+                || post(Message::Task(Box::new(|| FRAME_QUEUED.set(false))))
+            {
+                return ControlFlow::Wait;
+            }
+            FRAME_QUEUED.set(false);
+        }
+        self.frame_poll = true;
+        ControlFlow::Poll
     }
 
     fn consume_poll(&mut self, cause: &StartCause, flow: &mut ControlFlow) -> bool {
@@ -880,12 +964,13 @@ impl Plugin<AppEvent> for Host {
         &mut self,
         event: &Event<Message<AppEvent>>,
         _: &EventLoopWindowTarget<Message<AppEvent>>,
-        _: &EventLoopProxy<Message<AppEvent>>,
+        proxy: &EventLoopProxy<Message<AppEvent>>,
         flow: &mut ControlFlow,
         iteration: EventLoopIterationContext<'_, AppEvent>,
         _: &WebContextStore,
     ) -> bool {
         if matches!(event, Event::LoopDestroyed) {
+            FRAME_QUEUED.set(false);
             for view in self.views.iter_mut().flatten() {
                 view.stop();
             }
@@ -904,8 +989,15 @@ impl Plugin<AppEvent> for Host {
             // Wry resets ControlFlow to Wait in its default handler. Let it
             // handle idle loops, and override the flow only for a wake or exit.
             match self.render_due() {
-                Ok(Some(next)) => *flow = self.wake.schedule(next, Instant::now()),
-                Ok(None) => return false,
+                Ok(Some(next)) => {
+                    *flow = self.wake.schedule(next, Instant::now(), |event| {
+                        proxy.send_event(event).is_ok()
+                    });
+                }
+                Ok(None) => {
+                    self.wake = FrameWake::default();
+                    return false;
+                }
                 Err(err) => {
                     eprintln!("Render failed: {err}");
                     *flow = ControlFlow::ExitWithCode(1);

@@ -13,6 +13,9 @@ use egui::{
 
 #[cfg(test)]
 mod tests;
+mod viewport;
+use viewport::Request;
+pub use viewport::TabRowState;
 
 const CONTOUR_PADDING: f32 = 5.;
 
@@ -44,6 +47,7 @@ impl TabRowColors {
 #[must_use = "add these tabs with ui.add(...)"]
 pub struct TabRow<'a> {
     selected: &'a mut usize,
+    list_state: Option<&'a mut TabRowState>,
     labels: &'a [&'a str],
     on_select: Option<Box<dyn FnMut(usize) + 'a>>,
     width: Option<f32>,
@@ -56,12 +60,14 @@ pub struct TabRow<'a> {
     colors: Option<TabRowColors>,
     contour: bool,
     indication: bool,
+    controlled: bool,
 }
 
 impl<'a> TabRow<'a> {
     pub fn new(selected: &'a mut usize, labels: &'a [&'a str]) -> Self {
         Self {
             selected,
+            list_state: None,
             labels,
             on_select: None,
             width: None,
@@ -74,6 +80,7 @@ impl<'a> TabRow<'a> {
             colors: None,
             contour: true,
             indication: false,
+            controlled: false,
         }
     }
 
@@ -127,6 +134,22 @@ impl<'a> TabRow<'a> {
     /// The response reports a change only when the selected index changes.
     pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
         self.on_select = Some(Box::new(select));
+        self
+    }
+
+    /// Forward activations to [Self::on_select] without writing the index.
+    /// For a paged view, supply its current page and let the callback start
+    /// paging. The row follows the visible page even on interrupted travel.
+    pub fn controlled(mut self, enabled: bool) -> Self {
+        self.controlled = enabled;
+        self
+    }
+
+    /// Read or move the scroll viewport without activating a tab. A pending
+    /// request overrides centering on this layout. Later selection and width
+    /// changes still center the selected tab.
+    pub fn list_state(mut self, state: &'a mut TabRowState) -> Self {
+        self.list_state = Some(state);
         self
     }
 
@@ -186,7 +209,9 @@ impl<'a> TabRow<'a> {
         };
         let total_gap = (count - 1) as f32 * if platform { spacing * scale } else { gap };
         let ideal = (available - total_gap) / count as f32;
-        let item = if ideal < minimum * scale {
+        // calculateTabWidth(0, ...) returns the minimum for the
+        // independently measured selection box, with no LazyRow items.
+        let item = if self.labels.is_empty() || ideal < minimum * scale {
             minimum.round_to_pixels(density)
         } else {
             // calculateTabWidth allows the ideal width above maxWidth
@@ -216,12 +241,12 @@ impl<'a> TabRow<'a> {
             platform,
             radius: self.radius.unwrap_or(radius),
             item,
-            rtl: ui.layout().prefer_right_to_left(),
+            rtl: crate::controls::reading_rtl(ui),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Metrics {
     count: usize,
     width: f32,
@@ -274,13 +299,19 @@ impl Metrics {
             spare * 0.5
         };
         let x = index.min(self.count - 1) as f32 * (self.item + self.gap);
-        let max_scroll = self.max_scroll();
-        let logical = (x - margin).clamp(0., max_scroll);
-        if self.rtl {
-            max_scroll - logical
-        } else {
-            logical
-        }
+        self.reflect(x - margin)
+    }
+
+    fn at_start(self, index: usize) -> f32 {
+        self.reflect(index.min(self.count - 1) as f32 * (self.item + self.gap))
+    }
+
+    // Convert either way between ScrollArea's physical offset and distance
+    // from the logical start edge. Clamp before drawing, even after a resize.
+    fn reflect(self, distance: f32) -> f32 {
+        let max = self.max_scroll();
+        let distance = distance.clamp(0., max);
+        if self.rtl { max - distance } else { distance }
     }
 
     fn visible(self, area: Rect, clip: Rect) -> std::ops::Range<usize> {
@@ -336,15 +367,26 @@ struct Travel {
 }
 
 #[derive(Clone, Copy)]
+struct ScrollTravel {
+    from: f32,
+    start: f64,
+    awaiting_tick: bool,
+    // The selection follows the viewport center. Explicit requests follow a tab's start.
+    item: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
 struct State {
     layout: Metrics,
     selected: usize,
+    settled: usize,
     offset: f32,
-    travel: Option<Travel>,
+    travel: Option<ScrollTravel>,
     indicator: f32,
     slide: Option<Travel>,
     focus: Option<usize>,
     scroll: Option<ScrollState>,
+    activation: Option<(u64, bool)>,
 }
 impl State {
     fn load(ctx: &egui::Context, id: Id) -> Option<Self> {
@@ -364,12 +406,14 @@ impl State {
         Self {
             layout,
             selected,
+            settled: selected,
             offset: layout.centered(selected),
             travel: None,
             indicator: selected as f32,
             slide: None,
             focus: None,
             scroll: None,
+            activation: None,
         }
     }
 
@@ -389,23 +433,51 @@ impl State {
         self.layout = layout;
     }
 
-    fn update(&mut self, ui: &Ui, selected: usize, now: f64) {
+    fn start_scroll(&mut self, now: f64, item: Option<usize>) {
+        self.scroll = None;
+        self.travel = Some(ScrollTravel {
+            from: self.offset,
+            start: now,
+            awaiting_tick: item.is_none() && self.layout.platform && self.layout.inset == 0.,
+            item,
+        });
+    }
+
+    fn update(&mut self, ui: &Ui, selected: usize, now: f64, request: Option<Request>) {
         if selected != self.selected {
-            if self.selected < self.layout.count && selected < self.layout.count {
-                self.slide = Some(Travel {
-                    from: self.indicator,
-                    start: now,
-                });
-            } else {
+            // TabRowConfig only updates lastSettledSelectedTabIndex after
+            // scrollToSelected finishes. Returning to that tab during an
+            // interrupted scroll snaps both the strip and the indicator.
+            if selected == self.settled {
                 self.indicator = selected as f32;
+                self.offset = self.layout.centered(selected);
                 self.slide = None;
+                self.travel = None;
+                self.scroll = None;
+            } else {
+                if self.selected < self.layout.count && selected < self.layout.count {
+                    self.slide = Some(Travel {
+                        from: self.indicator,
+                        start: now,
+                    });
+                } else {
+                    self.indicator = selected as f32;
+                    self.slide = None;
+                }
+                self.start_scroll(now, None);
             }
-            self.scroll = None;
-            self.travel = Some(Travel {
-                from: self.offset,
-                start: now,
-            });
             self.selected = selected;
+        }
+        if let Some(request) = request {
+            // Replace the old ScrollArea momentum as well as automatic
+            // centering. The contour indicator still tracks selection.
+            self.scroll = None;
+            self.travel = None;
+            match request {
+                Request::Offset(offset) => self.offset = self.layout.reflect(offset),
+                Request::Item(index) => self.offset = self.layout.at_start(index),
+                Request::Animate(index) => self.start_scroll(now, Some(index)),
+            }
         }
         let animate = ui.style().animation_time > 0.;
         if let Some(slide) = self.slide {
@@ -418,15 +490,34 @@ impl State {
                 ui.ctx().request_repaint();
             }
         }
-        if let Some(travel) = self.travel {
-            let target = self.layout.centered(selected);
+        if let Some(travel) = &mut self.travel {
+            // Plain TabRow changes the selected fill immediately. LaunchedEffect
+            // starts centering on the following frame-clock sample. Repeated
+            // layout passes at the same time are still the launch frame.
+            if travel.awaiting_tick && now > travel.start {
+                travel.awaiting_tick = false;
+                travel.start = now;
+            }
+            let target = match travel.item {
+                Some(index) => self.layout.at_start(index),
+                None => self.layout.centered(selected),
+            };
             let t = (now - travel.start).max(0.) as f32 * 1500_f32.sqrt();
             let remaining = (travel.from - target) * (1. + t) * (-t).exp();
             if !animate || remaining.abs() * ui.pixels_per_point() <= 0.5 {
                 self.offset = target;
+                if travel.item.is_none() {
+                    self.settled = selected;
+                }
                 self.travel = None;
             } else {
-                self.offset = (target + remaining).clamp(0., self.layout.max_scroll());
+                // LazyRow publishes an integer firstVisibleItemScrollOffset.
+                // Round the position, keeping the spring itself continuous.
+                let mut offset = target + remaining;
+                if travel.item.is_none() && self.layout.platform && self.layout.inset == 0. {
+                    offset = offset.round_to_pixels(self.layout.density);
+                }
+                self.offset = offset.clamp(0., self.layout.max_scroll());
                 ui.ctx().request_repaint();
             }
         }
@@ -507,19 +598,30 @@ fn aligned_label(
 
 impl Widget for TabRow<'_> {
     fn ui(mut self, ui: &mut Ui) -> Response {
-        if self.labels.is_empty() {
-            return ui.allocate_response(egui::Vec2::ZERO, Sense::hover());
-        }
         let layout = self.metrics(ui);
         let (rect, mut response) =
             ui.allocate_exact_size(vec2(layout.width, layout.height), Sense::hover());
         let id = response.id;
         let view = rect.shrink(layout.inset);
-        let old = State::load(ui.ctx(), id).filter(|s| s.layout.same_config(layout));
+        let empty = self.labels.is_empty();
+        let old = if empty {
+            if let Some(list) = self.list_state.as_deref_mut() {
+                list.clear();
+            }
+            response.rect = rect;
+            response.interact_rect = rect.intersect(ui.clip_rect());
+            None
+        } else {
+            let old = State::load(ui.ctx(), id).filter(|s| s.layout.same_config(layout));
+            if let Some(list) = &self.list_state {
+                list.restore(old, layout, *self.selected)
+            } else {
+                old
+            }
+        };
         if !ui.is_rect_visible(rect)
-            || !view.is_positive()
-            || layout.item <= 0.
-            || !layout.extent().is_finite()
+            || (!empty
+                && (!view.is_positive() || layout.item <= 0. || !layout.extent().is_finite()))
         {
             // Preserve a manually scrolled position while a parent list
             // clips the row, without running hidden animation or layout.
@@ -532,6 +634,9 @@ impl Widget for TabRow<'_> {
                     state = State::new(layout, *self.selected);
                 }
                 state.scroll = None;
+                if let Some(list) = self.list_state {
+                    list.record(&state);
+                }
                 state.store(ui.ctx(), id);
             }
             ui.skip_ahead_auto_ids(1);
@@ -540,12 +645,13 @@ impl Widget for TabRow<'_> {
         let platform = layout.platform;
         let density = layout.density;
         let surface = surface_bounds(rect, density, platform);
+        let corners = Squircle::of(ui);
         let paint = Colors::of(ui);
         let colors = self
             .colors
             .unwrap_or_else(|| TabRowColors::from_scheme(&paint));
         if self.contour {
-            fill_squircle(
+            corners.fill(
                 ui.painter(),
                 surface,
                 layout.radius + CONTOUR_PADDING,
@@ -555,10 +661,47 @@ impl Widget for TabRow<'_> {
             ui.painter()
                 .rect_filled(surface, 0., colors.background_color);
         }
+        let draw_indicator = |list: &Ui, area: Rect, strip: Rect, position: f32| {
+            let left = layout.indicator_left(area, view, position);
+            let indicator = Rect::from_min_size(
+                egui::pos2(left, strip.top()),
+                vec2(layout.item, strip.height()),
+            );
+            if indicator.intersects(list.clip_rect()) {
+                corners.fill(
+                    list.painter(),
+                    indicator,
+                    layout.radius,
+                    colors.selected_background_color,
+                );
+            }
+        };
+        if empty {
+            // Both TabRow variants place the track and indicator outside
+            // LazyRow. Reserve its ID without registering an empty tab.
+            ui.skip_ahead_auto_ids(1);
+            if layout.item > 0. && view.is_positive() {
+                let mut area = view;
+                if layout.rtl {
+                    area.min.x = view.right() - layout.item;
+                }
+                draw_indicator(
+                    ui,
+                    area,
+                    surface_bounds(view, density, platform),
+                    *self.selected as f32,
+                );
+            }
+            return response;
+        }
         let now = ui.input(|i| i.time);
         let mut state = old.unwrap_or_else(|| State::new(layout, *self.selected));
         state.resize(layout, *self.selected);
-        state.update(ui, *self.selected, now);
+        let request = self
+            .list_state
+            .as_deref_mut()
+            .and_then(|list| list.request.take());
+        state.update(ui, *self.selected, now, request);
         let mut row = ui.new_child(
             UiBuilder::new()
                 .id_salt(id)
@@ -568,6 +711,15 @@ impl Widget for TabRow<'_> {
         row.shrink_clip_rect(view);
         row.style_mut().always_scroll_the_only_direction = false;
         let previous = *self.selected;
+        // Repeating a layout pass may replay a click. Keep its response
+        // without repeating on_select or overriding a controlled selection.
+        state.activation = state
+            .activation
+            .filter(|(frame, _)| *frame == ui.ctx().cumulative_frame_nr());
+        let replay = state.activation;
+        if matches!(replay, Some((_, true))) {
+            response.mark_changed();
+        }
         let offset = state.offset;
         let scroll = state.scroll.take();
         let scrollable = layout.max_scroll() > 0.;
@@ -627,11 +779,17 @@ impl Widget for TabRow<'_> {
                 if !in_view && focused != Some(id.with(index)) {
                     continue;
                 }
-                let tab = list.interact(bounds, id.with(index), Sense::click());
+                let mut tab = list.interact(bounds, id.with(index), Sense::click());
+                // A disabled pass can keep egui's click candidate alive.
+                // As with other selectable rows, require a continuous press
+                // and suppress the synthetic release after Touch::Cancel.
+                crate::controls::cancel_press(list, &mut tab);
                 if tab.has_focus() {
                     state.focus = Some(index);
                 }
-                let activation = if tab.clicked() {
+                let activation = if replay.is_some() {
+                    None
+                } else if tab.clicked() {
                     Some(index)
                 } else {
                     let next = tab_key(list, &tab, index, layout);
@@ -642,7 +800,11 @@ impl Widget for TabRow<'_> {
                     next
                 };
                 if let Some(next) = activation {
-                    *self.selected = next;
+                    if !self.controlled {
+                        *self.selected = next;
+                    }
+                    state.activation =
+                        Some((list.ctx().cumulative_frame_nr(), *self.selected != previous));
                     if let Some(select) = &mut self.on_select {
                         select(next);
                     }
@@ -660,23 +822,11 @@ impl Widget for TabRow<'_> {
             }
             if *self.selected != previous {
                 response.mark_changed();
-                state.update(list, *self.selected, now);
+                state.update(list, *self.selected, now, None);
                 list.ctx().request_repaint();
             }
             if *self.selected < layout.count {
-                let left = layout.indicator_left(area, view, state.indicator);
-                let indicator = Rect::from_min_size(
-                    egui::pos2(left, strip.top()),
-                    vec2(layout.item, strip.height()),
-                );
-                if indicator.intersects(clip) {
-                    fill_squircle(
-                        list.painter(),
-                        indicator,
-                        layout.radius,
-                        colors.selected_background_color,
-                    );
-                }
+                draw_indicator(list, area, strip, state.indicator);
             }
             let styles = TextStyles::of(list);
             let size = if self.contour {
@@ -750,10 +900,17 @@ impl Widget for TabRow<'_> {
         if let Some(scroll_id) = scroll_id {
             // ScrollArea normally learns its overflow after the first paint.
             // Register the surface in time for an immediate first-frame drag.
-            if let Some(scroll) = scroll {
+            if let Some(scroll) = scroll.filter(|_| row.is_enabled()) {
                 scroll.store(ui.ctx(), scroll_id);
             } else {
-                row.interact(view, scroll_id.with("area"), Sense::drag());
+                // egui retains a drag even when its widget disappears.
+                // A fresh strip must not resume the old drag or a fling
+                // paused while its parent was disabled.
+                let area = scroll_id.with("area");
+                if row.ctx().is_being_dragged(area) {
+                    row.ctx().stop_dragging();
+                }
+                row.interact(view, area, Sense::drag());
             }
             let out = ScrollArea::horizontal()
                 .id_salt("strip")
@@ -774,6 +931,9 @@ impl Widget for TabRow<'_> {
             }
         } else {
             draw(&mut row);
+        }
+        if let Some(list) = self.list_state {
+            list.record(&state);
         }
         state.store(ui.ctx(), id);
         response.rect = rect;

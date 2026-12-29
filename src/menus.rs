@@ -1,8 +1,8 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from Dropdown.kt, OverlayDropdownMenu.kt, OverlaySpinnerPreference.kt,
-// DropdownEntriesContent.kt, ListPopupLayout.kt and PopupPointerInput.kt
-// in compose-miuix-ui/miuix.
+// DropdownEntriesContent.kt, OverlayDropdownPopup.kt, WindowDropdownPopup.kt,
+// ListPopupLayout.kt and PopupPointerInput.kt in compose-miuix-ui/miuix.
 
 //! Dropdown actions and spinner preferences with caller-owned selections.
 //!
@@ -15,13 +15,18 @@
 //! ```
 
 mod cascade;
+mod dropdown_popup;
 pub(crate) mod host;
 mod placement;
 #[path = "preferences/dropdown.rs"]
 mod preference;
+mod row_icons;
+pub use row_icons::{DropdownIcon, DropdownIconPainter};
+pub(crate) use row_icons::{RowContent, row_icons as row_icon_options};
 mod rows;
 pub(crate) use cascade::popup_filter;
 pub use cascade::{CascadingListPopup, OverlayCascadingListPopup, set_popup_filter};
+pub use dropdown_popup::{DropdownPopup, OverlayDropdownPopup};
 mod icon;
 mod morph;
 use crate::{Button, Colors, Dialog, ListPopup, ListPopupAlign, Preference, Symbol};
@@ -135,18 +140,25 @@ struct Options<'a> {
     items: Items<'a>,
     selected: Option<usize>,
     colors: Option<DropdownColors>,
+    icons: &'a [DropdownIcon<'a>],
 }
 
 impl<'a> Options<'a> {
     fn rows(self) -> Vec<Row<'a>> {
-        self.items.rows(self.selected).collect()
+        self.items
+            .rows(self.selected)
+            .map(|mut row| {
+                row.item = row.item.at(self.icons, row.index, None);
+                row
+            })
+            .collect()
     }
 }
 
 #[derive(Clone, Copy)]
 struct Row<'a> {
     index: (usize, usize),
-    item: DropdownItem<'a>,
+    item: RowContent<'a>,
 }
 
 impl<'a> Items<'a> {
@@ -201,7 +213,7 @@ impl<'a> Items<'a> {
                 }
                 Row {
                     index: (group, i),
-                    item,
+                    item: item.into(),
                 }
             })
         })
@@ -215,6 +227,7 @@ pub struct DropdownMenu<'a> {
     selected: Option<&'a mut usize>,
     items: Items<'a>,
     colors: Option<DropdownColors>,
+    icons: &'a [DropdownIcon<'a>],
     show_value: bool,
     collapse: bool,
     height: f32,
@@ -250,6 +263,7 @@ impl<'a> DropdownMenu<'a> {
             selected,
             items,
             colors: None,
+            icons: &[],
             show_value: false,
             collapse: !matches!(items, Items::Groups(entries) if entries.len() > 1),
             height: f32::INFINITY,
@@ -260,6 +274,8 @@ impl<'a> DropdownMenu<'a> {
             back: 0.,
         }
     }
+
+    row_icon_options!(icons);
 
     /// Override the option colors without changing the preference title or arrow.
     pub fn colors(mut self, colors: DropdownColors) -> Self {
@@ -356,13 +372,20 @@ impl<'a> DropdownMenu<'a> {
             items: self.items,
             selected: index,
             colors: self.colors,
+            icons: self.icons,
         };
         let mut activated = None;
         let expanded;
         if let Some(cancel) = self.dialog {
             let owner: &Ui = ui;
             let dialog_id = id.with("dialog");
-            let was_open = ctx.data(|d| d.get_temp::<bool>(dialog_id)).unwrap_or(false);
+            const GAP: f32 = 12.;
+            const MIN_BUTTON: f32 = 50.;
+            let (was_open, mut button_height) = ctx
+                .data(|d| d.get_temp::<(bool, f32)>(dialog_id))
+                .unwrap_or((false, MIN_BUTTON));
+            let footer = GAP + button_height;
+            let min_list = self.height.min(48.);
             if let Some(previous) = previous {
                 *previous = was_open;
             }
@@ -373,11 +396,12 @@ impl<'a> DropdownMenu<'a> {
             let result = Dialog::new(self.dialog_title.unwrap_or(title))
                 .id(dialog_id)
                 .window(self.window)
+                .render_in_root_scaffold(self.root_scaffold)
                 .back_progress(self.back)
                 .inside_margin(vec2(0., 24.))
                 .scrollable(false)
-                .min_body_height(62. + 48.)
-                .show_open(ctx, &mut live, |ui| {
+                .min_body_height(footer + min_list)
+                .show_in_ui(owner, &mut live, |ui| {
                     let rows = options.rows();
                     ui.spacing_mut().item_spacing.y = 0.;
                     if !ui.is_sizing_pass()
@@ -387,14 +411,18 @@ impl<'a> DropdownMenu<'a> {
                     {
                         focus_start(ctx, id, &rows);
                     }
-                    // In a very short window the parent scrolls the entire panel.
-                    // Keep one row reachable above the 12 + 50 point footer.
-                    let limit = self.height.min((ui.available_height() - 62.).max(48.));
+                    // OverlayDropdownDialog and WindowDropdownDialog reserve the
+                    // measured dismiss button before assigning the list its height.
+                    // If even the header overflows, the parent scrolls the panel.
+                    let limit = self
+                        .height
+                        .min((ui.available_height() - footer).max(min_list));
                     let list = ScrollArea::vertical()
+                        .animated(ui.style().animation_time > 0.)
                         .id_salt(dialog_id.with("choices"))
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .max_height(limit)
-                        .min_scrolled_height(0.)
+                        .min_scrolled_height(min_list)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             draw_options(owner, ui, id, &mut RowList::dialog(&rows), options.colors)
@@ -406,26 +434,37 @@ impl<'a> DropdownMenu<'a> {
                         menu_rtl(owner),
                     );
                     activated = list.inner;
-                    ui.add_space(12.);
-                    let pressed = egui::Frame::NONE
+                    ui.add_space(GAP);
+                    let dismiss = egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(24, 0))
                         .show(ui, |ui| {
-                            ui.add(
-                                Button::new(cancel)
-                                    .width(ui.available_width())
-                                    .min_height(50.),
-                            )
-                            .clicked()
+                            with_owner_text_styles(owner, ui, |ui| {
+                                ui.add(
+                                    Button::new(cancel)
+                                        .width(ui.available_width())
+                                        .min_height(MIN_BUTTON),
+                                )
+                            })
                         })
                         .inner;
-                    if pressed || (self.collapse && activated.is_some()) {
+                    // Keep rows first in keyboard traversal. Reuse the actual
+                    // allocation instead of measuring the same label twice.
+                    let measured = dismiss.rect.height();
+                    if measured != button_height {
+                        button_height = measured;
+                        ctx.request_discard("Reserve the measured dialog action");
+                        if !ctx.will_discard() {
+                            ctx.request_repaint();
+                        }
+                    }
+                    if dismiss.clicked() || (self.collapse && activated.is_some()) {
                         ui.close();
                     }
                 });
             if result.dismiss_requested {
                 response.request_focus();
             }
-            ctx.data_mut(|d| d.insert_temp(dialog_id, live));
+            ctx.data_mut(|d| d.insert_temp(dialog_id, (live, button_height)));
             expanded = live;
         } else {
             // OverlayDropdownPopup is a child of BasicComponent's end-action
@@ -440,7 +479,7 @@ impl<'a> DropdownMenu<'a> {
                 &anchor,
                 options,
                 self.collapse,
-                ListPopup::new(&anchor)
+                ListPopup::new_in(ui, &anchor)
                     .max_height(self.height)
                     .window(self.window)
                     .back_progress(self.back),
@@ -514,7 +553,7 @@ fn filter_confirmation(ui: &Ui, hit: &mut Response) {
     }
 }
 
-fn consume_confirmation(input: &mut egui::InputState) {
+pub(crate) fn consume_confirmation(input: &mut egui::InputState) {
     // Match egui's key_pressed, including modified presses.
     input.events.retain(|event| {
         !matches!(
@@ -573,6 +612,8 @@ impl<'a> SpinnerPreference<'a> {
         Self(DropdownMenu::from_entries(title, entries)).show_value(true)
     }
 
+    row_icon_options!(0.icons);
+
     /// Overrides the popup or dialog row colors.
     pub fn colors(mut self, colors: DropdownColors) -> Self {
         self.0 = self.0.colors(colors);
@@ -604,7 +645,8 @@ impl<'a> SpinnerPreference<'a> {
         self
     }
 
-    /// Confine a dropdown to the nearest scaffold instead of the host window.
+    /// False confines the list or dialog overlay to the nearest Scaffold.
+    /// A separate window always uses the viewport.
     pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
         self.0.root_scaffold = root;
         self
@@ -635,7 +677,7 @@ impl<'a> SpinnerPreference<'a> {
         self
     }
 
-    /// Present the options in a centered Miuix dialog with a dismiss button.
+    /// Present the options in a Miuix dialog with a dismiss button.
     pub fn dialog(mut self, dismiss_label: &'a str) -> Self {
         self.0.dialog = Some(dismiss_label);
         self
@@ -670,6 +712,13 @@ fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
         if rows[next].item.enabled {
             let target = id.with(rows[next].index);
             ui.memory_mut(|m| m.request_focus(target));
+            // A preceding row was already drawn without focus. By the next
+            // pass gained_focus() can be false, so scroll it into view now.
+            if next < current
+                && let Some(row) = ui.ctx().read_response(target)
+            {
+                row.scroll_to_me(None);
+            }
             // egui applies its own directional focus search at the end of
             // this pass. Resolve the logical row before the next key event.
             let pass = ui.ctx().cumulative_pass_nr();
@@ -681,17 +730,25 @@ fn navigate(ui: &Ui, id: Id, rows: &[Row<'_>], current: usize) {
     }
 }
 
-/// A desktop host calls this immediately after Context::run. A window-backed
-/// popup must request its surface again on each pass.
+/// Take the root viewport's native popup request immediately after rendering.
+/// Use [take_window_popup_for] for additional viewports.
 pub fn take_window_popup(ctx: &egui::Context) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.remove_temp::<u64>(Id::new("miuix.window.popup")))
+    take_window_popup_for(ctx, egui::ViewportId::ROOT)
+}
+
+/// Take one viewport's request after its final pass. An egui Context shares
+/// temporary data across viewports, but each one has an independent pass count.
+pub fn take_window_popup_for(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
+    let pass = ctx.cumulative_pass_nr_for(viewport);
+    let key = Id::new(("miuix.window.popup", viewport));
+    ctx.data_mut(|d| d.remove_temp::<u64>(key))
         .is_some_and(|recorded| recorded.wrapping_add(1) == pass)
 }
 
 pub(crate) fn request_window(ctx: &egui::Context) {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|d| d.insert_temp(Id::new("miuix.window.popup"), pass));
+    let key = Id::new(("miuix.window.popup", ctx.viewport_id()));
+    // A viewport can disappear before its host takes the pending request.
+    crate::list_popup::store_popup_state(ctx, key, ctx.cumulative_pass_nr(), [None; 2]);
 }
 
 fn focus_start(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) {
@@ -760,6 +817,21 @@ fn draw_options(
     })
 }
 
+// Escape clears egui focus before the owner gets a chance to decline
+// dismissal. Keep the same live row, without taking focus from another
+// control or restoring a selection that disappeared during the update.
+fn retain_popup_focus(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) {
+    ctx.memory_mut(|m| {
+        if m.focused().is_none()
+            && let Some(row) = rows
+                .iter()
+                .find(|r| r.item.enabled && m.had_focus_last_frame(id.with(r.index)))
+        {
+            m.request_focus(id.with(row.index));
+        }
+    });
+}
+
 fn show_options(
     ui: &Ui,
     response: &Response,
@@ -785,14 +857,23 @@ fn show_options(
     }
     let mut activated = None;
     let pending = id.with("miuix.focus");
-    if response.clicked() && !open {
-        ctx.data_mut(|d| d.insert_temp(pending, true));
-    }
-    let rows = if open || response.clicked() {
+    let controlled = popup.visibility.controlled();
+    let clicked = !controlled && response.clicked();
+    let requested = popup.visibility.requested().unwrap_or(open);
+    let rows = if (clicked || requested) && response.enabled() {
         options.rows()
     } else {
         Vec::new()
     };
+    if rows.is_empty() {
+        // Removing all actions must not leave an invisible blocking backdrop.
+        if let crate::list_popup::Visibility::Bound(open) = &mut popup.visibility {
+            **open = false;
+        }
+        popup = popup.visible(false);
+    } else if !open {
+        ctx.data_mut(|d| d.insert_temp(pending, true));
+    }
     let mut list = (!rows.is_empty()).then(|| RowList::popup(ui, &rows, visible.width().max(0.)));
     if let Some(list) = &list {
         popup = popup.measured_size(list.size);
@@ -809,9 +890,12 @@ fn show_options(
     }) && let Some(index) = out.inner
     {
         activated = Some(index);
-        if collapse {
+        if collapse && !host.is_open(ctx) {
             response.request_focus();
         }
+    }
+    if controlled && host.takes_back(ctx) {
+        retain_popup_focus(ctx, id, &rows);
     }
     (host.is_open(ctx), activated)
 }
@@ -974,6 +1058,142 @@ mod tests {
             assert_eq!(feedback[0].kind, crate::HapticFeedbackType::Confirm);
             assert_eq!(feedback[0].source, id.with((0usize, 2usize)));
             assert_eq!(index, 2);
+        }
+    }
+
+    #[test]
+    fn spinner_dialog_confines_only_a_local_overlay_to_its_scaffold() {
+        for (root, window) in [(false, false), (true, false), (false, true)] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 640.));
+            let pane = Rect::from_min_max(screen.center_top(), screen.max);
+            let mut index = 0;
+            let mut render = |events| {
+                let mut sample = None;
+                let input = RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let sibling = ui.button("Other pane");
+                            let mut owner = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                            let menu = crate::Scaffold::new().show(&mut owner, |ui| {
+                                SpinnerPreference::new("Theme", &mut index, &["Light", "Dark"])
+                                    .render_in_root_scaffold(root)
+                                    .window(window)
+                                    .dialog("Done")
+                                    .show(ui)
+                            });
+                            sample = Some((menu.inner, sibling));
+                        });
+                });
+                sample.unwrap()
+            };
+            let tap = |pos| {
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                vec![Event::PointerMoved(pos), button(true), button(false)]
+            };
+            let (menu, sibling) = render(vec![]);
+            let id = Popup::default_response_id(&menu.response);
+            assert!(render(tap(menu.response.rect.center())).0.expanded);
+            let _ = render(vec![]);
+            assert!(render(vec![]).0.expanded);
+            assert_eq!(crate::take_window_popup(&ctx), window);
+            let row = ctx.read_response(id.with((0usize, 1usize))).unwrap();
+            assert!(row.interact_rect.is_positive());
+            assert_eq!(pane.contains_rect(row.interact_rect), !root && !window);
+            if !root && !window {
+                let (menu, left) = render(tap(sibling.rect.center()));
+                assert!(left.clicked() && menu.expanded);
+                let (menu, _) = render(tap(row.interact_rect.center()));
+                assert_eq!(menu.activated, Some((0, 1)));
+                assert!(!menu.expanded);
+                assert_eq!(index, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_list_reserves_the_actual_dismiss_height_across_reflows() {
+        for window in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(320., 360.));
+            let mut selected = 0;
+            let mut frame = |label: &str, events| {
+                let mut response = None;
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            response = Some(
+                                SpinnerPreference::new("Theme", &mut selected, &["Item"; 20])
+                                    .window(window)
+                                    .dialog(label)
+                                    .show(ui),
+                            );
+                        });
+                    },
+                );
+                response.unwrap()
+            };
+            let trigger = frame("Done", vec![]).response;
+            let id = Popup::default_response_id(&trigger);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            let at = trigger.rect.center();
+            frame("Done", vec![Event::PointerMoved(at), button(at, true)]);
+            assert!(frame("Done", vec![button(at, false)]).expanded);
+            let mut measure = |label: &str| {
+                for _ in 0..4 {
+                    assert!(frame(label, vec![]).expanded);
+                }
+                assert_eq!(crate::take_window_popup(&ctx), window);
+                let panel = ctx.memory(|m| m.area_rect(id.with("dialog"))).unwrap();
+                assert!(screen.contains_rect(panel), "dialog overflowed: {panel:?}");
+                let visible: f32 = (0..20usize)
+                    .map(|i| {
+                        ctx.read_response(id.with((0usize, i)))
+                            .unwrap()
+                            .interact_rect
+                            .height()
+                            .max(0.)
+                    })
+                    .sum();
+                (panel, visible)
+            };
+            let (panel, full) = measure("Done");
+            let tall = "Cancel\nwithout\nsaving\nchanges";
+            let (resized, reduced) = measure(tall);
+            assert_eq!(resized, panel);
+            assert!(reduced > 0. && reduced < full);
+            assert_eq!(measure("Done"), (panel, full));
+
+            let cancel = pos2(panel.center().x, panel.bottom() - 24. - 50. / 2.);
+            frame(
+                "Done",
+                vec![Event::PointerMoved(cancel), button(cancel, true)],
+            );
+            let closed = frame("Done", vec![button(cancel, false)]);
+            assert!(!closed.expanded && closed.activated.is_none());
         }
     }
 

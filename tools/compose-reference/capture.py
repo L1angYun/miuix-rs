@@ -11,8 +11,8 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = ROOT / "target"
-REVISION = "abf5e6d526352382cd71c78c518ef249dbc3d51e"
-HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "runtime.gradle.kts")
+REVISION = "45e8c6bcea4263327036d525492ff8d17d427ece"
+HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt", "runtime.gradle.kts")
 FINGERPRINT = hashlib.sha256(b"\0".join((HERE / path).read_bytes() for path in HARNESS))
 BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])
 
@@ -21,6 +21,8 @@ CASES = ("-glass", "-original", "-docked", "1", "2", "3", "4", "5", "6")
 RAILS = ("glass", "original")
 # The ordinary rail replaces all three bottom bars. Capture Home just once.
 RAIL_CASES = ("-home", *(key for key in CASES if not key.startswith("-")))
+# The About and navigation detail pages require a parent stack of their own.
+DETAILS = {"-ExpansionDetail": "--route=Expansion detail", "-License": "--page=7"}
 ROUTES = {
     "-PullToRefresh": "PullToRefresh",
     "-Dialog": "Dialog",
@@ -59,30 +61,35 @@ def validate_rail(rail, size):
                          "(width >= 840 dp, or >= 600 dp with height/width < 1.2)")
 
 
-def capture_keys(routes, rail):
+def capture_keys(routes, rail, details=False):
+    if details:
+        if routes:
+            raise ValueError("Select either routes or details, not both")
+        return DETAILS
     if routes:
         return ROUTES
     return RAIL_CASES if rail == "original" else CASES
 
 
-def capture_folder(routes, rail):
-    return ("routes" if routes else "comparison") + ("-original" if rail == "original" else "")
+def capture_folder(routes, rail, details=False):
+    folder = "details" if details else "routes" if routes else "comparison"
+    return folder + ("-original" if rail == "original" else "")
 
 
-def record(dest, size, frame, engine, revision, draw, routes=False, rail="glass"):
+def record(dest, size, frame, engine, revision, draw, routes=False, rail="glass", details=False):
     """Write the manifest only after every expected image has been produced."""
     validate_rail(rail, size)
     dest.mkdir(parents=True, exist_ok=True)
     manifest = dest / "manifest.json"
     manifest.unlink(missing_ok=True)
-    cases = capture_keys(routes, rail)
+    cases = capture_keys(routes, rail, details)
     names = [mode + key + ".png" for mode in ("light", "dark") for key in cases]
     with TemporaryDirectory(dir=dest) as tmp:
         fresh = Path(tmp)
         draw(fresh)
         hashes = {n: digest(fresh / n) for n in names}
         info = dict(engine=engine, revision=revision, width=size[0], height=size[1],
-                    density=size[2], frame=frame, routes=routes, rail=rail, sha256=hashes)
+                    density=size[2], frame=frame, routes=routes, details=details, rail=rail, sha256=hashes)
         for n in names:
             (fresh / n).replace(dest / n)
         result = fresh / manifest.name
@@ -132,6 +139,8 @@ def overlays(build):
          "null -> when (referenceInitialPage) { "
          "5 -> arrayOf(Route.Main, Route.ThemeSettings); "
          "6 -> arrayOf(Route.Main, Route.About); else -> arrayOf(Route.Main) }; "
+         "Route.License -> arrayOf(Route.Main, Route.About, Route.License); "
+         'is Route.ExpansionDetail -> arrayOf(Route.Main, Route.Navigation("1"), destination); '
          "else -> arrayOf(Route.Main, destination) })"),
     ]:
         if code.count(before) != 1:
@@ -142,7 +151,7 @@ def overlays(build):
         "build.gradle.kts": original("build.gradle.kts") + "\n" +
             (HERE / "runtime.gradle.kts").read_text(encoding="utf-8-sig"),
         **{"src/desktopMain/kotlin/" + name: (HERE / name).read_text(encoding="utf-8-sig")
-           for name in ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt")},
+           for name in ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt")},
     }
 
 
@@ -170,20 +179,35 @@ def compile_reference(build, gradle, offline):
         ":example:shared:referenceRuntime", cwd=build, env=env)
 
 
-def capture_reference(build, dest, size, frame, routes=False, rail="glass"):
+def capture_reference(build, dest, size, frame, routes=False, rail="glass", details=False):
     app = build / "example/shared"
     java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe" if "JAVA_HOME" in os.environ else "java"
     dest.mkdir(parents=True, exist_ok=True)
-    keys = [name[1:] for name in ROUTES] if routes else []
+    cases = capture_keys(routes, rail, details)
+    keys = [name[1:] for name in cases] if routes or details else []
     run(java, "@reference.args", dest.resolve(), *size, frame, f"--rail={rail}", *keys, cwd=app)
+    if details:
+        # Verify the classpath resource against the desktop source, independently
+        # of the Kotlin parser. record() keeps the two probe files temporary.
+        source = build / "example/desktop/src/desktopMain/resources/aboutlibraries.json"
+        inventory = json.loads(source.read_text(encoding="utf-8"))["libraries"]
+        expected = [lib["uniqueId"] for lib in inventory]
+        if not expected or any(not key.strip() for key in expected) or len(set(expected)) != len(expected):
+            raise ValueError("Expected a nonempty desktop license inventory with distinct keys")
+        for mode in ("light", "dark"):
+            proof = dest / f"{mode}-License.keys"
+            if not proof.is_file() or proof.read_text(encoding="utf-8").splitlines() != expected:
+                raise ValueError(f"Missing or mismatched desktop license keys for {mode} at frame {frame}")
 
 
-def capture_rust(binary, dest, size, frame, routes=False, rail="glass"):
+def capture_rust(binary, dest, size, frame, routes=False, rail="glass", details=False):
     dest.mkdir(parents=True, exist_ok=True)
     viewport = f"--viewport={size[0]}x{size[1]}@{size[2]}"
     for mode in ("light", "dark"):
-        for suffix in capture_keys(routes, rail):
-            if routes:
+        for suffix in capture_keys(routes, rail, details):
+            if details:
+                case = DETAILS[suffix]
+            elif routes:
                 case = "--route=" + ROUTES[suffix]
             elif suffix == "-home":
                 case = "--page=0"
@@ -201,7 +225,9 @@ def main(argv=None):
     parser.add_argument("--offline", action="store_true", help="use cached Gradle dependencies")
     parser.add_argument("--reuse", action="store_true", help="reuse the prepared Kotlin clone")
     parser.add_argument("--rust", type=Path, help="path to the Rust desktop executable")
-    parser.add_argument("--routes", action="store_true", help="compare all 17 Home destinations")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--routes", action="store_true", help="compare all 17 Home destinations")
+    group.add_argument("--details", action="store_true", help="compare component expansion and licenses")
     parser.add_argument("--rail", choices=RAILS, default="glass",
                         help="navigation rail style for medium and wide layouts (default: glass)")
     parser.add_argument("--frame", type=int, default=5, help="60 Hz frame number, starting at zero")
@@ -209,7 +235,7 @@ def main(argv=None):
                         default=["720", "1563", "1.75"])
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
-    args.output = args.output or TARGET / capture_folder(args.routes, args.rail)
+    args.output = args.output or TARGET / capture_folder(args.routes, args.rail, args.details)
     if not args.source and not args.reuse and not args.rust:
         parser.error("Specify --source, --reuse or --rust.")
     width, height, density = int(args.size[0]), int(args.size[1]), float(args.size[2])
@@ -234,14 +260,14 @@ def main(argv=None):
             compile_reference(BUILD, args.gradle.resolve() if args.gradle else None, args.offline)
         dest = args.output / "compose"
         record(dest, size, args.frame, "compose", REVISION,
-               lambda tmp: capture_reference(BUILD, tmp, size, args.frame, args.routes, args.rail),
-               args.routes, args.rail)
+               lambda tmp: capture_reference(BUILD, tmp, size, args.frame, args.routes, args.rail, args.details),
+               args.routes, args.rail, args.details)
     if args.rust:
         dest = args.output / "rust"
         binary = args.rust.resolve()
         record(dest, size, args.frame, "rust", digest(binary),
-               lambda tmp: capture_rust(binary, tmp, size, args.frame, args.routes, args.rail),
-               args.routes, args.rail)
+               lambda tmp: capture_rust(binary, tmp, size, args.frame, args.routes, args.rail, args.details),
+               args.routes, args.rail, args.details)
 
 
 if __name__ == "__main__":

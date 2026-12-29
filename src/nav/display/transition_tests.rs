@@ -261,3 +261,171 @@ fn expansion_owns_both_sides_only_when_bound_to_the_right_instance() {
         l.opacity
     ) == (0., 0., 1.)));
 }
+
+#[test]
+fn custom_route_owns_both_sides_the_covered_scrim_and_its_exit_clock() {
+    use crate::nav::{NavGraphicsTransition, NavMotion, NavSettleSpec, NavTransform};
+    use std::time::Duration;
+
+    static SLIDE: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            programmatic: NavSettleSpec::linear(Duration::from_millis(250)),
+            ..NavMotion::DEFAULT
+        },
+        opaque_depth: 3,
+        scrim: Some(|covered| {
+            assert_eq!(covered.index, 2);
+            covered.relative_depth.powi(2)
+        }),
+        ..NavGraphicsTransition::new(|s| {
+            assert_eq!(s.bounds, screen());
+            NavTransform {
+                translation: -s.relative_depth.max(0.) * 0.5,
+                translation_y: if s.pop {
+                    s.relative_depth
+                } else {
+                    -s.relative_depth
+                },
+                opacity: 1. + s.relative_depth.min(0.),
+            }
+        })
+    };
+    let ctx = Context::default();
+    let mut display = NavDisplay::new("custom-route");
+    display.entry_transition =
+        Some(|key| (*key == 3).then_some(NavTransition::Custom(&SLIDE).into()));
+    let mut nav = NavController {
+        back_stack: vec![0, 1, 2],
+    };
+    let frame = |display: &mut NavDisplay<u8>, nav: &mut NavController<u8>, time| {
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                display.update(ctx, nav, screen(), true);
+            },
+        );
+    };
+    frame(&mut display, &mut nav, 0.);
+    nav.push(3);
+    for (t, pop) in [(1., false), (2., true)] {
+        if pop {
+            assert!(nav.pop());
+            display.entry_transition = None;
+        }
+        frame(&mut display, &mut nav, t);
+        frame(&mut display, &mut nav, t + 0.125);
+        assert_eq!(display.driver().depth(), 2.5);
+        let layers: Vec<_> = display.layers().collect();
+        assert_eq!(layers.len(), 4);
+        assert_eq!(layers[2].translation, -0.25);
+        assert_eq!(layers[3].translation_y, if pop { -0.5 } else { 0.5 });
+        assert_eq!((layers[3].opacity, layers[3].scrim), (0.5, 0.125));
+        assert_eq!(layers[3].removing, pop);
+        frame(&mut display, &mut nav, t + 0.25);
+        assert_eq!(display.driver().phase(), NavPhase::Idle);
+        if !pop {
+            assert_eq!(display.layers().count(), 4);
+        }
+    }
+}
+
+#[test]
+fn directional_motion_takes_full_steps_from_pop_and_freezes_predictive_release() {
+    use crate::nav::{NavGraphicsTransition, NavMotion, NavSettleSpec, NavTransform};
+    use std::time::Duration;
+    static POP: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            programmatic: NavSettleSpec::linear(Duration::from_millis(250)),
+            ..NavMotion::DEFAULT
+        },
+        ..NavGraphicsTransition::new(|_| NavTransform::default())
+    };
+    static BACK: NavGraphicsTransition = NavGraphicsTransition {
+        motion: NavMotion {
+            commit: NavSettleSpec::linear(Duration::from_millis(100)),
+            cancel: NavSettleSpec::linear(Duration::from_millis(200)),
+            ..NavMotion::DEFAULT
+        },
+        ..NavGraphicsTransition::new(|s| {
+            assert!(s.pop);
+            NavTransform {
+                translation: s.gesture.unwrap().progress,
+                translation_y: s.release_velocity,
+                opacity: s.elapsed_seconds,
+            }
+        })
+    };
+    for commit in [true, false] {
+        let mut d = NavDisplay::new("directional");
+        d.transition = Some(NavTransitionSpec::directional(
+            NavTransition::None,
+            NavTransition::Custom(&POP),
+            NavTransition::Custom(&BACK),
+        ));
+        d.reconcile(&[0], 0.);
+        d.reconcile(&[0, 1], 1.);
+        d.driver.advance(1.125);
+        assert_eq!(d.driver.depth(), 0.5);
+        assert_eq!(d.layers().last().unwrap().translation, 0.);
+        assert!(d.driver.begin_back(1.25));
+        d.driver.predict_back(0.25);
+        d.driver.release_back(2., commit, 0.5);
+        let elapsed = if commit { 0.05 } else { 0.1 };
+        d.driver.advance(2. + elapsed);
+        let layer = d.layers().last().unwrap();
+        assert_eq!((layer.translation, layer.translation_y), (0.25, 0.5));
+        assert_eq!(layer.opacity, elapsed as f32);
+        assert_eq!(d.driver.depth(), if commit { 0.375 } else { 0.875 });
+    }
+}
+
+#[test]
+fn back_on_the_unload_frame_uses_the_new_tops_motion() {
+    use crate::nav::{NavGraphicsTransition, NavMotion, NavSettleSpec, NavTransform};
+    use std::time::Duration;
+
+    const fn slide(millis: u64) -> NavGraphicsTransition {
+        NavGraphicsTransition {
+            motion: NavMotion {
+                programmatic: NavSettleSpec::linear(Duration::from_millis(millis)),
+                ..NavMotion::DEFAULT
+            },
+            ..NavGraphicsTransition::new(|s| NavTransform {
+                translation: -s.relative_depth.min(0.),
+                ..Default::default()
+            })
+        }
+    }
+    static FAST: NavGraphicsTransition = slide(250);
+    static SLOW: NavGraphicsTransition = slide(500);
+    let ctx = Context::default();
+    let mut d = NavDisplay::new("consecutive-pops");
+    d.entry_transition = Some(|key| match key {
+        2 => Some(NavTransition::Custom(&FAST).into()),
+        1 => Some(NavTransition::Custom(&SLOW).into()),
+        _ => None,
+    });
+    let mut nav = NavController {
+        back_stack: vec![0_u8, 1, 2],
+    };
+    for (time, expected) in [(0., 2.), (1., 2.), (1.25, 1.), (1.5, 0.5), (1.75, 0.)] {
+        if time == 1. || time == 1.25 {
+            assert!(nav.pop());
+        }
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                d.update(ctx, &mut nav, screen(), true);
+            },
+        );
+        assert_eq!(d.driver().depth(), expected);
+    }
+    assert_eq!(d.driver().phase(), NavPhase::Idle);
+    assert_eq!(nav.back_stack, [0]);
+}

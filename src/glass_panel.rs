@@ -8,6 +8,7 @@ use crate::{
     Palette,
     glass_effect::{
         EdgeStroke, GlassEffect, GlassMaterial, GlassMaterialRequest, GlassShadow, GlassShape,
+        GlassTarget,
     },
 };
 use egui::{Color32, Frame, InnerResponse, Shape, TextureId, Ui};
@@ -113,6 +114,12 @@ impl<'a> GlassPanel<'a> {
         self
     }
 
+    /// Choose additive or source-over compositing for the illuminated edge.
+    pub fn stroke_blend_mode(mut self, mode: crate::EdgeBlendMode) -> Self {
+        self.effect = self.effect.stroke_blend_mode(mode);
+        self
+    }
+
     pub fn stroke_with(mut self, read: impl FnOnce() -> Option<EdgeStroke> + 'a) -> Self {
         self.effect = self.effect.stroke_with(read);
         self
@@ -146,8 +153,12 @@ impl<'a> GlassPanel<'a> {
             ui.multiply_opacity(self.effect.fallback_opacity());
             content(ui)
         });
-        self.effect
-            .decorate(ui, result.response.rect, slot, self.shadow);
+        self.effect.decorate(
+            ui,
+            result.response.rect,
+            slot,
+            GlassTarget::Panel(self.shadow),
+        );
         result
     }
 }

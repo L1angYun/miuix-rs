@@ -96,6 +96,92 @@ fn restoring_a_hidden_pager_discards_stale_contacts_wheel_and_child_bounds() {
 }
 
 #[test]
+fn batched_cross_axis_starts_at_a_boundary_survive_discard_without_replay() {
+    for (gesture, count, read_pass, expected) in [
+        (PagerGesture::CrossAxis, 1, 0, 1),
+        (PagerGesture::CrossAxis, 2, 1, 2),
+        (PagerGesture::Horizontal, 1, 0, 0),
+    ] {
+        let mut s = Scene::new();
+        s.pager = PagerState::new(0);
+        s.ctx.style_mut(|style| style.animation_time = 0.);
+        let events = (0..count)
+            .flat_map(|id| {
+                [
+                    touch(id, TouchPhase::Start, 150., 100.),
+                    touch(id, TouchPhase::Move, 250., 100.),
+                    touch(id, TouchPhase::End, 250., 100.),
+                ]
+            })
+            .collect();
+        let mut delivered = 0;
+        let mut child = PagerState::new(1);
+        let output = s.ctx.run(
+            RawInput {
+                screen_rect: Some(s.viewport),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let mode = Some(gesture);
+                assert_eq!(
+                    s.pager.update_selection(ctx, 0, 3, s.viewport, mode, false),
+                    0
+                );
+                assert_eq!(s.pager.position(), 0.);
+                assert!(!s.pager.is_dragging());
+                child.update(ctx, 1, 3, s.viewport, Some(PagerGesture::CrossAxis), false);
+                assert_eq!(child.take_cross_axis_starts(), 0);
+                if ctx.current_pass_index() >= read_pass {
+                    delivered += s.pager.take_cross_axis_starts();
+                    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+                }
+                if ctx.current_pass_index() == 0 {
+                    ctx.request_discard("Repeat pager layout");
+                }
+            },
+        );
+        assert_eq!(output.platform_output.num_completed_passes, 2);
+        assert_eq!(delivered, expected);
+    }
+}
+
+#[test]
+fn cross_axis_start_belongs_to_the_gesture_not_each_finger_or_frame() {
+    let mut s = Scene::new();
+    s.ctx.options_mut(|o| o.input_options.max_click_dist = 8.);
+    s.frame(0., finger(TouchPhase::Start, 300.));
+    s.frame(0.01, finger(TouchPhase::Move, 292.));
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+    s.frame(0.02, finger(TouchPhase::Move, 270.));
+    assert_eq!(s.pager.take_cross_axis_starts(), 1);
+    s.frame(0.03, vec![touch(2, TouchPhase::Start, 160., 100.)]);
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+    s.frame(0.04, finger(TouchPhase::End, 270.));
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+    s.frame(0.05, vec![touch(2, TouchPhase::Move, 110., 100.)]);
+    assert!(s.pager.is_dragging());
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+    s.frame(0.06, vec![touch(2, TouchPhase::Cancel, 110., 100.)]);
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+    s.frame(
+        0.07,
+        vec![
+            touch(3, TouchPhase::Start, 200., 100.),
+            touch(3, TouchPhase::Move, 190., 180.),
+            touch(3, TouchPhase::End, 100., 180.),
+        ],
+    );
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+    // Unread events are not replayed into a later update.
+    s.frame(0.08, finger(TouchPhase::Start, 200.));
+    s.frame(0.09, finger(TouchPhase::Move, 120.));
+    assert!(s.pager.is_dragging());
+    s.frame(0.10, finger(TouchPhase::End, 120.));
+    assert_eq!(s.pager.take_cross_axis_starts(), 0);
+}
+
+#[test]
 fn takeover_waits_for_horizontal_slop_and_keeps_only_the_excess() {
     let mut s = Scene::new();
     s.ctx.options_mut(|o| o.input_options.max_click_dist = 8.);
@@ -146,6 +232,96 @@ fn smooth_wheel_applies_six_points_then_animates_the_remainder() {
 }
 
 #[test]
+fn pager_wheel_tail_cannot_scroll_a_child_under_the_pointer() {
+    for (delta, unit, modifiers) in [
+        (vec2(-120., 0.), MouseWheelUnit::Point, Modifiers::NONE),
+        (vec2(0., -3.), MouseWheelUnit::Line, Modifiers::SHIFT),
+    ] {
+        let mut s = Scene::new();
+        s.frame(0., vec![]);
+        let mut passes = 0;
+        let _ = s.ctx.run(
+            RawInput {
+                screen_rect: Some(s.viewport),
+                time: Some(0.01),
+                events: wheel(delta, unit, modifiers),
+                ..Default::default()
+            },
+            |ctx| {
+                s.pager
+                    .update(ctx, 1, 5, s.viewport, Some(PagerGesture::CrossAxis), false);
+                assert_eq!(ctx.input(|i| i.smooth_scroll_delta.x), 0.);
+                if passes == 0 {
+                    ctx.request_discard("pager child moved");
+                }
+                passes += 1;
+            },
+        );
+        assert_eq!(passes, 2);
+        assert!(s.pager.is_dragging());
+        let child = Rect::from_min_max(pos2(0., 40.), pos2(400., 180.));
+        // egui's decay outlives the pager timeout. A newly visible tab row
+        // must not receive an impulse already used to turn the page.
+        for frame in 2..=24 {
+            s.pager.register_horizontal_child(child);
+            let events = if frame == 3 {
+                wheel(vec2(0., -2.), MouseWheelUnit::Point, Modifiers::NONE)
+            } else {
+                vec![]
+            };
+            s.frame(f64::from(frame) / 100., events);
+            assert_eq!(s.ctx.input(|i| i.smooth_scroll_delta.x), 0.);
+            if frame == 3 {
+                assert_eq!(s.ctx.input(|i| i.smooth_scroll_delta.y), -2.);
+            }
+        }
+        assert!(!s.pager.is_dragging());
+    }
+}
+
+#[test]
+fn a_new_horizontal_wheel_in_a_child_keeps_its_own_tail() {
+    let mut s = Scene::new();
+    s.frame(0., vec![]);
+    let mut previous = 0.;
+    for frame in 1..=4 {
+        // The row first appears under the pointer after the pager has
+        // consumed the initial wheel. Only the later event belongs to it.
+        let events = match frame {
+            1 => wheel(vec2(-40., 0.), MouseWheelUnit::Point, Modifiers::NONE),
+            3 => wheel(vec2(-80., 0.), MouseWheelUnit::Point, Modifiers::NONE),
+            _ => vec![],
+        };
+        let mut offset = 0.;
+        let _ = s.ctx.run(
+            RawInput {
+                screen_rect: Some(s.viewport),
+                time: Some(f64::from(frame) / 100.),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                s.pager
+                    .update(ctx, 1, 5, s.viewport, Some(PagerGesture::CrossAxis), false);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row = egui::ScrollArea::horizontal()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ui.allocate_space(vec2(1200., 160.)));
+                    s.pager.register_horizontal_child(row.inner_rect);
+                    offset = row.state.offset.x;
+                });
+            },
+        );
+        if frame <= 2 {
+            assert_eq!(offset, 0.);
+        } else {
+            assert!(offset > previous);
+        }
+        previous = offset;
+    }
+}
+
+#[test]
 fn losing_window_focus_delivers_the_same_zero_velocity_cancellation() {
     let mut s = Scene::new();
     s.frame(0., finger(TouchPhase::Start, 310.));
@@ -169,6 +345,86 @@ fn losing_window_focus_delivers_the_same_zero_velocity_cancellation() {
         },
     );
     assert!(!s.pager.is_dragging());
+}
+
+#[test]
+fn a_coalesced_focus_loss_cancels_only_the_previous_finger() {
+    for restart in [false, true] {
+        let mut s = Scene::new();
+        s.frame(0., finger(TouchPhase::Start, 320.));
+        s.frame(0.025, finger(TouchPhase::Move, 60.));
+        assert!(s.pager.position() > 1.5);
+        let mut events = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+        if restart {
+            events.push(touch(2, TouchPhase::Start, 40., 100.));
+        }
+        // A synthetic up from the old stream must not reverse the page.
+        events.extend(finger(TouchPhase::End, 350.));
+        assert_eq!(s.frame(0.03, events), 2);
+        if restart {
+            s.frame(0.05, vec![touch(2, TouchPhase::Move, 240., 100.)]);
+            assert!(s.pager.is_dragging());
+            assert_eq!(
+                s.frame(0.06, vec![touch(2, TouchPhase::End, 240., 100.)]),
+                1
+            );
+        } else {
+            assert!(!s.pager.is_dragging());
+            assert_eq!(s.frame(0.2, vec![]), 2);
+        }
+    }
+}
+
+#[test]
+fn tapping_during_the_trackpad_timeout_settles_without_replaying_the_fling() {
+    for (travel, expected) in [(120., 1), (270., 2)] {
+        let mut s = Scene::new();
+        s.frame(
+            0.,
+            wheel(vec2(-travel, 0.), MouseWheelUnit::Point, Modifiers::NONE),
+        );
+        assert!(s.pager.is_dragging());
+        assert_eq!(s.frame(0.02, finger(TouchPhase::Start, 160.)), expected);
+        assert_eq!(s.frame(0.03, finger(TouchPhase::End, 160.)), expected);
+        assert_eq!(s.frame(0.1, vec![]), expected);
+        assert!(!s.pager.is_dragging());
+    }
+}
+
+#[test]
+fn losing_input_ownership_settles_touch_and_trackpad_at_the_nearest_page() {
+    for touch in [false, true] {
+        for across in [false, true] {
+            let mut s = Scene::new();
+            let travel = if across { 270. } else { 130. };
+            if touch {
+                s.frame(0., finger(TouchPhase::Start, 320.));
+                s.frame(0.02, finger(TouchPhase::Move, 320. - travel));
+            } else {
+                s.frame(
+                    0.02,
+                    wheel(vec2(-travel, 0.), MouseWheelUnit::Point, Modifiers::NONE),
+                );
+            }
+            assert!(s.pager.is_dragging());
+            let expected = if across { 2 } else { 1 };
+            let _ = s.ctx.run(
+                RawInput {
+                    time: Some(0.03),
+                    screen_rect: Some(s.viewport),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(s.pager.update(ctx, 1, 5, s.viewport, None, false), expected);
+                },
+            );
+            assert!(!s.pager.is_dragging());
+            for tick in 1..=60 {
+                assert_eq!(s.frame(0.03 + f64::from(tick) / 60., vec![]), expected);
+            }
+            assert_eq!(s.pager.position(), expected as f32);
+        }
+    }
 }
 
 #[test]
@@ -228,6 +484,65 @@ fn two_nested_pagers_cannot_drag_the_same_finger() {
         frame(0.05, touch(1, TouchPhase::End, 60., 106.));
         assert_eq!((outer.pager.target, inner.target), (2, 1));
     }
+}
+
+#[test]
+fn an_incoming_pager_keeps_its_contact_as_the_parent_slides_into_place() {
+    for reversed in [false, true] {
+        let ctx = Context::default();
+        let mut pager = PagerState::new(1);
+        pager.set_layout_direction(reversed, false);
+        let mut frame = |time, origin, events| {
+            let viewport = Rect::from_min_size(pos2(origin, 40.), vec2(400., 300.));
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 800.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    pager.update(
+                        ctx,
+                        pager.target,
+                        5,
+                        viewport,
+                        Some(PagerGesture::CrossAxis),
+                        false,
+                    );
+                },
+            );
+            (pager.is_dragging(), pager.position(), pager.target)
+        };
+        frame(0., 120., finger(TouchPhase::Start, 350.));
+        let (held, first, _) = frame(0.016, 80., finger(TouchPhase::Move, 300.));
+        assert!(held);
+        let (held, still, _) = frame(0.032, 40., vec![]);
+        assert!(held);
+        assert_eq!(first, still);
+        let (held, moved, _) = frame(0.048, 0., finger(TouchPhase::Move, 60.));
+        assert!(held);
+        assert!(((moved - first).abs() - 240. / 400.).abs() < 1e-6);
+        let (held, _, target) = frame(0.064, 0., finger(TouchPhase::Cancel, 60.));
+        assert!(!held);
+        assert_eq!(target, if reversed { 0 } else { 2 });
+    }
+}
+
+#[test]
+fn translating_a_parent_preserves_pending_trackpad_release() {
+    let mut s = Scene::new();
+    s.frame(
+        0.,
+        wheel(vec2(-260., 0.), MouseWheelUnit::Point, Modifiers::NONE),
+    );
+    let position = s.pager.position();
+    s.viewport = s.viewport.translate(vec2(20., 10.));
+    s.frame(0.02, vec![]);
+    assert!(s.pager.is_dragging());
+    assert_eq!(s.pager.position(), position);
+    assert_eq!(s.frame(0.08, vec![]), 2);
+    assert!(!s.pager.is_dragging());
 }
 
 #[test]
@@ -338,6 +653,7 @@ fn layout_direction_and_reverse_layout_apply_to_touch_wheel_offsets_and_actions(
             s.pager.set_layout_direction(rtl, reverse);
             s.frame(0., finger(TouchPhase::Start, 320.));
             s.frame(0.04, finger(TouchPhase::Move, 90.));
+            assert_eq!(s.pager.take_cross_axis_starts(), 1);
             let visible: Vec<_> = s.pager.visible_pages(5).collect();
             assert_eq!(visible.len(), 2);
             assert!(visible.iter().any(|&(p, x)| p == 1 && x < -0.5));
@@ -348,6 +664,7 @@ fn layout_direction_and_reverse_layout_apply_to_touch_wheel_offsets_and_actions(
                 0.,
                 wheel(vec2(-240., 0.), MouseWheelUnit::Point, Modifiers::NONE),
             );
+            assert_eq!(s.pager.take_cross_axis_starts(), 0);
             assert_eq!(s.frame(0.08, vec![]), expected);
             let mut s = Scene::new();
             s.ctx.style_mut(|style| style.animation_time = 0.);

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from ListPopup.kt and ListPopupLayout.kt (Apache-2.0).
 
-use egui::{Pos2, Rect, Vec2, pos2, vec2};
+use egui::{Pos2, Rect, Vec2, epaint::MarginF32, pos2};
 
 /// Start and End prefer below, then above, then centered on the anchor.
 /// Top corners place the menu below the anchor, bottom corners above it.
@@ -18,10 +18,10 @@ pub enum ListPopupAlign {
 }
 
 impl ListPopupAlign {
-    pub(crate) fn margins(self) -> Vec2 {
+    pub(crate) fn margins(self) -> MarginF32 {
         match self {
-            Self::Start | Self::End => vec2(0., 8.),
-            _ => Vec2::ZERO,
+            Self::Start | Self::End => MarginF32::symmetric(0., 8.),
+            _ => MarginF32::ZERO,
         }
     }
 
@@ -30,35 +30,106 @@ impl ListPopupAlign {
         anchor: Rect,
         bounds: Rect,
         size: Vec2,
-        margin: Vec2,
+        margins: MarginF32,
         rtl: bool,
     ) -> Pos2 {
-        let end = matches!(self, Self::End | Self::TopEnd | Self::BottomEnd) ^ rtl;
+        PopupPosition {
+            anchor,
+            bounds,
+            size,
+            margins,
+            align: self,
+            rtl,
+        }
+        .default_position()
+    }
+}
+
+/// Inputs to a primary menu's position provider, in logical window points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupPosition {
+    /// Clipped interaction rectangle after the anchor's layer transform.
+    pub anchor: Rect,
+    /// Safe window intersected with the containing scaffold or host.
+    pub bounds: Rect,
+    /// Measured viewport, before the reveal transform.
+    pub size: Vec2,
+    /// Physical left, right, top and bottom clearances after resolving direction.
+    pub margins: MarginF32,
+    pub align: ListPopupAlign,
+    pub rtl: bool,
+}
+
+/// Returns the top-left corner of the primary menu in logical window points.
+/// The function is borrowed for the current pass and never retained on dismissal.
+pub type PopupPositionProvider<'a> = dyn Fn(PopupPosition) -> Pos2 + 'a;
+
+impl PopupPosition {
+    /// The built-in placement, useful when customizing just one axis.
+    pub fn default_position(self) -> Pos2 {
+        use ListPopupAlign::*;
+        let Self {
+            anchor,
+            bounds,
+            size,
+            margins,
+            align,
+            rtl,
+        } = self;
+        let end = matches!(align, End | TopEnd | BottomEnd) ^ rtl;
         let x = if end {
-            anchor.right() - margin.x - size.x
+            anchor.right() - margins.right - size.x
         } else {
-            anchor.left() + margin.x
+            anchor.left() + margins.left
         };
-        let below = anchor.bottom() + margin.y;
-        let above = anchor.top() - margin.y - size.y;
-        let y = match self {
-            Self::TopStart | Self::TopEnd => below,
-            Self::BottomStart | Self::BottomEnd => above,
+        let below = anchor.bottom() + margins.bottom;
+        let above = anchor.top() - margins.top - size.y;
+        let y = match align {
+            TopStart | TopEnd => anchor.bottom() + margins.top,
+            BottomStart | BottomEnd => anchor.top() - margins.bottom - size.y,
             _ if below + size.y <= bounds.bottom() => below,
             _ if above >= bounds.top() => above,
             _ => anchor.center().y - size.y / 2.,
         };
-        // On compact hosts release a margin before clipping the panel itself.
-        let clamp = |x: f32, start: f32, end: f32, size: f32, margin: f32| {
-            let room = end - start - size;
-            let inset = if room >= 2. * margin { margin } else { 0. };
-            x.clamp(start + inset, (end - inset - size).max(start + inset))
-        };
-        pos2(
-            clamp(x, bounds.left(), bounds.right(), size.x, margin.x),
-            clamp(y, bounds.top(), bounds.bottom(), size.y, margin.y),
-        )
+        self.clamp(pos2(x, y))
     }
+
+    pub(crate) fn provided_origin(self, provider: &PopupPositionProvider<'_>) -> Pos2 {
+        if self.size.x > 0. && self.size.y > 0. {
+            let origin = provider(self);
+            if origin.is_finite() {
+                return self.clamp(origin);
+            }
+        }
+        self.default_position()
+    }
+
+    pub(crate) fn clamp(self, origin: Pos2) -> Pos2 {
+        let safe = safe_bounds(self.bounds, self.size, self.margins);
+        origin.clamp(safe.min, (safe.max - self.size).max(safe.min))
+    }
+}
+
+pub(crate) fn valid_margins(margins: MarginF32) -> Option<MarginF32> {
+    margins.sum().is_finite().then(|| MarginF32 {
+        left: margins.left.max(0.),
+        right: margins.right.max(0.),
+        top: margins.top.max(0.),
+        bottom: margins.bottom.max(0.),
+    })
+}
+
+// Release margins independently on each axis before clipping a compact panel.
+pub(crate) fn safe_bounds(bounds: Rect, size: Vec2, margins: MarginF32) -> Rect {
+    let available = bounds.size() - margins.sum();
+    let mut safe = bounds - margins;
+    for axis in 0..2 {
+        if size[axis] > available[axis] {
+            safe.min[axis] = bounds.min[axis];
+            safe.max[axis] = bounds.max[axis];
+        }
+    }
+    safe
 }
 
 /// Use the actually placed edges after clamping. A panel straddling the anchor

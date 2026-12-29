@@ -395,3 +395,37 @@ fn window_lifecycle_caps_a_live_entry_and_never_revives_an_unloaded_one() {
     display.update(&ctx, &mut nav, ctx.screen_rect(), true);
     assert_eq!(scope.lifecycle(&display, top), None);
 }
+
+#[test]
+fn batched_focus_loss_invalidates_both_local_and_forwarded_predictions() {
+    let source = Context::default();
+    let target = Context::default();
+    frame(&source, 0., true);
+    let (mut local, mut local_nav) = stack();
+    let local_session = local
+        .begin_predictive_back_session(&source, &local_nav)
+        .unwrap();
+    local.predict_back(&source, 0.6);
+    let (mut remote, mut remote_nav) = stack();
+    let mut bridge = WindowNavigationEventScope::new(&target)
+        .bridge_from(&source)
+        .unwrap();
+    let forwarded = bridge
+        .begin(&mut remote, &remote_nav, event(0.6, 0., 0))
+        .unwrap();
+
+    let _ = source.run(
+        RawInput {
+            time: Some(0.1),
+            events: vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+            ..Default::default()
+        },
+        |_| {},
+    );
+    assert!(!local_session.finish(&mut local, &source, &mut local_nav, true, 2.));
+    assert!(!bridge.finish(forwarded, &mut remote, &mut remote_nav, true));
+    for (d, nav) in [(local, local_nav), (remote, remote_nav)] {
+        assert_eq!(d.driver().phase(), NavPhase::Cancel);
+        assert_eq!(nav.back_stack, [0, 1]);
+    }
+}

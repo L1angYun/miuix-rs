@@ -9,7 +9,6 @@ use egui::{
 };
 use miuix::{
     Card, GlassDialog, GlassDialogButton, Palette, Slider, SmallTitle, Symbol,
-    geometry::{fill_squircle, squircle_points},
     symbols::SymbolWeights,
 };
 
@@ -278,6 +277,7 @@ impl Pages {
                             bounds,
                             icon.default_color().unwrap_or(p.on_background),
                             self.weight,
+                            native,
                         );
                         let name = icon.name();
                         let (label, offset) = captions.get(ui, *icon, width);
@@ -411,14 +411,15 @@ impl IconGrid {
     }
 }
 
-fn paint_grid_symbol(ui: &Ui, icon: Symbol, bounds: Rect, tint: C, weight: f32) {
+fn paint_grid_symbol(ui: &Ui, icon: Symbol, bounds: Rect, tint: C, weight: f32, native: bool) {
     use egui::emath::{GuiRounding, TSTransform};
 
-    if !ui.is_rect_visible(bounds) {
+    if native {
+        // Symbol painting already tests the same painter visibility and clip.
+        icon.paint_weighted(ui.painter(), bounds, tint, weight);
         return;
     }
-    if miuix::typography::uses_platform_metrics(ui) {
-        icon.paint_weighted(ui.painter(), bounds, tint, weight);
+    if !ui.is_rect_visible(bounds) {
         return;
     }
     let density = ui.pixels_per_point();
@@ -485,7 +486,7 @@ impl IconPreview {
         if blur {
             dialog = dialog
                 .backdrop_texture(crate::gpu::OVERLAY_GLASS)
-                .before_scrim(crate::gpu::dialog_capture);
+                .capture_backdrop(crate::gpu::dialog_backdrop);
         }
         let response = dialog.show(ctx, &mut self.open, |ui| {
             if keyboard_back(ui) {
@@ -800,6 +801,9 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
     } else {
         12.
     };
+    // Like LocalSquircleEnabled, this follows the live setting even while
+    // ColorPage's original palette remains composed in the pager.
+    let corners = miuix::Squircle::of(ui);
     let grid = SwatchGrid::measure(ui);
     let height = grid.height(COUNT);
     let style = TextStyles::of(ui).main;
@@ -838,9 +842,9 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
         } else {
             scheme.surface_container
         };
-        fill_squircle(ui.painter(), card, 16.0, fill);
+        corners.fill(ui.painter(), card, 16., fill);
         let roles = scheme.swatches();
-        let mut contours = color_blocks::Contours::default();
+        let mut contours = color_blocks::Contours::new(corners.extension(), density);
         for index in color_blocks::visible(grid, card, ui.clip_rect(), COUNT) {
             let (label, value, partner) = roles[index];
             let rect = grid.cell(card, index);
@@ -986,6 +990,37 @@ mod icon_tests {
     }
 
     #[test]
+    fn native_grid_skips_clipped_icons_and_reuses_visible_masks() {
+        let ctx = Context::default();
+        let draw = |visible| {
+            ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let origin = if visible {
+                        ui.clip_rect().min
+                    } else {
+                        ui.clip_rect().max + Vec2::splat(1.)
+                    };
+                    let bounds = Rect::from_min_size(origin, Vec2::splat(28.));
+                    paint_grid_symbol(ui, Symbol::Search, bounds, C::BLACK, 330., true);
+                });
+            })
+        };
+        let first = draw(true);
+        let id = first
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh.texture_id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(draw(true).textures_delta.set.is_empty());
+        let hidden = draw(false);
+        assert!(hidden.textures_delta.free.contains(&id));
+        assert!(hidden.shapes.iter().all(|s| s.shape.texture_id() != id));
+    }
+
+    #[test]
     fn odd_and_even_masks_keep_the_requested_size_and_clip() {
         let ctx = Context::default();
         let _ = ctx.run(Default::default(), |ctx| {
@@ -996,7 +1031,7 @@ mod icon_tests {
                 for size in [27., 28.] {
                     let bounds = Rect::from_center_size(center, Vec2::splat(size));
                     let index = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-                    paint_grid_symbol(ui, Symbol::Search, bounds, C::BLACK, 330.);
+                    paint_grid_symbol(ui, Symbol::Search, bounds, C::BLACK, 330., false);
                     ctx.graphics(|g| {
                         let item = g.get(layer).unwrap().all_entries().nth(index.0).unwrap();
                         assert_eq!(item.clip_rect, clip);

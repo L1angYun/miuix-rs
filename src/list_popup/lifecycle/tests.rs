@@ -144,6 +144,49 @@ fn identical_list_anchors_keep_independent_hit_transforms_in_each_viewport() {
 }
 
 #[test]
+fn window_and_overlay_switches_are_local_to_the_rendered_viewport() {
+    use crate::{take_window_popup, take_window_popup_for};
+
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let child = ViewportId::from_hash_of("second");
+    let draw = |viewport_id, window| {
+        let mut input = RawInput {
+            viewport_id,
+            ..Default::default()
+        };
+        input.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let anchor = ui.button("Menu");
+                let mut open = true;
+                ListPopup::new(&anchor)
+                    .window(window)
+                    .open(&mut open)
+                    .show(|ui| ui.label("Row"))
+                    .unwrap();
+                assert!(open);
+            });
+        });
+    };
+    draw(ViewportId::ROOT, true);
+    draw(child, true);
+    assert!(take_window_popup_for(&ctx, child));
+    assert!(take_window_popup(&ctx));
+    assert!(!take_window_popup_for(&ctx, child));
+
+    draw(ViewportId::ROOT, false);
+    draw(child, true);
+    assert!(!take_window_popup(&ctx));
+    assert!(take_window_popup_for(&ctx, child));
+
+    draw(child, false);
+    draw(ViewportId::ROOT, true);
+    assert!(!take_window_popup_for(&ctx, child));
+    assert!(take_window_popup(&ctx));
+}
+
+#[test]
 fn removing_a_viewport_releases_only_its_own_recording_and_scroll_state() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.animation_time = 0.);

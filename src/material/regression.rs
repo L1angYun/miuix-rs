@@ -6,6 +6,253 @@ use egui::{Context, Event, Modifiers, PointerButton, RawInput, TouchPhase, pos2,
 use std::sync::Arc;
 
 #[test]
+fn glass_button_content_is_live_inherits_ink_and_keeps_the_next_id() {
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    let mut ids = None;
+    for (builtin, visible, enabled, side) in [
+        (true, true, true, 44.),
+        (false, true, true, 44.),
+        (false, false, true, 44.),
+        (false, true, true, 1.),
+        (false, true, false, 44.),
+        (false, true, true, 44.),
+    ] {
+        frame(&ctx, 0., vec![], |ui| {
+            let clip = ui.clip_rect();
+            let outer = ui.visuals().override_text_color;
+            if !visible {
+                ui.set_clip_rect(Rect::from_min_size(pos2(90., 90.), Vec2::splat(60.)));
+            }
+            let mut calls = 0;
+            let mut painted = None;
+            let first = if builtin {
+                let original: GlassIconButton<'_> =
+                    GlassIconButton::new(crate::Symbol::Add, "Upload");
+                let _copy = original;
+                ui.add(original)
+            } else {
+                ui.add_enabled(
+                    enabled,
+                    GlassIconButton::custom("Upload", |ui| {
+                        calls += 1;
+                        assert_eq!(ui.is_enabled(), enabled);
+                        ui.add(crate::Icon::from_painter(None, |_, rect, tint| {
+                            painted = Some((rect, tint));
+                        }));
+                    })
+                    .size(side)
+                    .icon_size(0.)
+                    .content_color(Color32::GREEN)
+                    .surface_alpha(0.),
+                )
+            };
+            assert_eq!(first.rect.size(), Vec2::splat(side));
+            assert_eq!(first.enabled(), enabled);
+            assert_eq!(calls, usize::from(!builtin && visible && side > 1.));
+            if calls > 0 {
+                let ink = if enabled {
+                    Color32::GREEN
+                } else {
+                    Palette::LIGHT.disabled_text
+                };
+                let icon = Rect::from_center_size(first.rect.center(), Vec2::splat(24.));
+                assert_eq!(painted, Some((icon, Some(ink))));
+            }
+            assert_eq!(ui.visuals().override_text_color, outer);
+            ui.set_clip_rect(clip);
+            let next = ui.add(GlassIconButton::new("+", "Add"));
+            let current = (first.id, next.id);
+            assert_eq!(*ids.get_or_insert(current), current);
+        });
+    }
+}
+
+#[test]
+fn four_corner_buttons_resolve_direction_scope_and_focus_together() {
+    let custom = GlassShape::corners(18., 0., 7., 11.).extension(1.5);
+    assert_eq!(
+        GlassIconButton::new("", "Open")
+            .shape(custom)
+            .corner_radius(6.)
+            .surface
+            .shape,
+        GlassShape::new(6.)
+    );
+    for (rtl, absolute, smooth) in [
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let ctx = Context::default();
+        let shape = if absolute { custom.absolute() } else { custom };
+        let mut bounds = Rect::NOTHING;
+        let mut draw = |focus: bool| {
+            frame(&ctx, 0., vec![], |ui| {
+                let layout = if rtl {
+                    egui::Layout::right_to_left(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Min)
+                };
+                ui.with_layout(layout, |ui| {
+                    crate::Squircle::new(smooth).scope(ui, |ui| {
+                        let response = ui.add(
+                            GlassIconButton::new("", "Open")
+                                .corner_radius(2.)
+                                .shape(shape)
+                                .fill(Color32::RED)
+                                .stroke(false)
+                                .shadow(false),
+                        );
+                        bounds = response.rect;
+                        if focus {
+                            response.request_focus();
+                        }
+                    });
+                });
+            })
+        };
+        draw(true);
+        let shapes = draw(false);
+        let shape = if smooth { shape } else { shape.extension(1.) };
+        let path = shape.contour(bounds, rtl);
+        let focus = crate::geometry::squircle_points_with_corners(
+            bounds.expand(2.),
+            shape.radii(bounds.size(), rtl).map(|r| r + 2.),
+            shape.extension,
+        );
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Path(p)
+            if p.fill == Color32::RED && p.points == path)));
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Path(p)
+            if p.stroke.width == 1.5 && p.points == focus)));
+    }
+}
+
+#[test]
+fn floating_action_scales_custom_texture_and_optional_corner_clip_without_relayout() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let texture = TextureId::User(92);
+    let shape = GlassShape::corners(18., 0., 8., 12.);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(56.));
+    let pos = rect.center();
+    let draw =
+        |time, events, clip, scale: f32| {
+            let face = Rect::from_center_size(pos, rect.size() * scale);
+            let shapes = frame(&ctx, time, events, |ui| {
+                let mut calls = 0;
+                let button = GlassFloatingActionButton::custom("Upload", |ui| {
+                    calls += 1;
+                    assert_eq!(ui.max_rect(), rect);
+                    ui.painter().image(
+                        texture,
+                        rect,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                })
+                .fill(Color32::RED)
+                .shape(shape)
+                .clip_content(clip)
+                .stroke(false)
+                .shadow(false);
+                assert_eq!(ui.add(button).rect, rect);
+                assert_eq!(calls, 1);
+            });
+            let outline =
+                GlassShape::corners(18. * scale, 0., 8. * scale, 12. * scale).contour(face, false);
+            assert!(shapes.iter().any(
+                |s| matches!(s, Shape::Path(p) if p.fill == Color32::RED && p.points == outline)
+            ));
+            let mesh = shapes
+                .iter()
+                .find_map(|s| match s {
+                    Shape::Mesh(m) if m.texture_id == texture => Some(m),
+                    _ => None,
+                })
+                .expect("live child mesh");
+            assert!(mesh.is_valid() && !mesh.indices.is_empty());
+            assert_eq!(
+                mesh.vertices
+                    .iter()
+                    .any(|v| v.pos.distance(face.left_top()) < 0.001),
+                !clip
+            );
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .any(|v| v.pos.distance(face.right_top()) < 0.001)
+            );
+            for v in &mesh.vertices {
+                let source = face.min + v.uv.to_vec2() * face.width();
+                assert!(source.distance(v.pos) < 0.001);
+                if clip {
+                    for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+                        assert!((v.pos - a).dot((b - a).rot90()) < 0.001);
+                    }
+                }
+            }
+        };
+    draw(0., vec![], false, 1.);
+    draw(
+        0.1,
+        vec![Event::PointerMoved(pos), button(pos, true)],
+        true,
+        0.9,
+    );
+    draw(0.2, vec![], false, 0.9);
+    draw(0.3, vec![button(pos, false)], true, 1.);
+}
+
+#[test]
+fn custom_glass_button_reports_one_named_click_and_preserves_the_full_hit_area() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let pos = pos2(1., 28.);
+    let draw = |events, enabled| {
+        let mut clicked = false;
+        let output = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let hit = ui.add_enabled(
+                            enabled,
+                            GlassFloatingActionButton::custom("Upload", |ui| {
+                                let ink = ui.visuals().text_color();
+                                ui.add(crate::InfiniteProgressIndicator::new().color(ink));
+                            }),
+                        );
+                        assert!(hit.rect.contains(pos));
+                        clicked |= hit.clicked();
+                    });
+            },
+        );
+        let mut clicks = 0;
+        for event in output.platform_output.events {
+            if let egui::output::OutputEvent::Clicked(info) = event {
+                clicks += 1;
+                assert_eq!(info.typ, WidgetType::Button);
+                assert_eq!(info.label.as_deref(), Some("Upload"));
+                assert!(info.enabled);
+            }
+        }
+        assert_eq!(clicks, usize::from(clicked));
+        clicked
+    };
+    let down = || vec![Event::PointerMoved(pos), button(pos, true)];
+    assert!(!draw(vec![], true));
+    assert!(!draw(down(), true));
+    assert!(draw(vec![button(pos, false)], true));
+    assert!(!draw(down(), false));
+    assert!(!draw(vec![button(pos, false)], false));
+}
+
+#[test]
 fn trailing_action_uses_the_selected_stroke_and_float_shadow_independently() {
     let ctx = Context::default();
     let texture = TextureId::User(71);
@@ -163,6 +410,64 @@ fn overlays_reuse_full_strength_meshes_across_fades_and_evict_idle_styles() {
 }
 
 #[test]
+fn partial_overlay_opacity_reuses_buffers_without_recoloring_previous_frames() {
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(10., 14.), Vec2::splat(54.));
+    let surface = GlassSurface::new()
+        .shape(GlassShape::CAPSULE)
+        .shadow_style(GlassShadow::FLOAT)
+        .edge_stroke(EdgeStroke::middle(false));
+    let render = |alpha| {
+        frame(&ctx, 0., vec![], |ui| {
+            surface.surface_alpha(alpha).paint(ui, rect)
+        })
+        .into_iter()
+        .filter_map(|shape| match shape {
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+    };
+    let base = render(1.);
+    assert_eq!(base.len(), 2);
+    let held = render(0.25);
+    for (a, b) in held.iter().zip(render(0.25)) {
+        assert!(Arc::ptr_eq(a, &b));
+    }
+
+    let check = |meshes: &[Arc<Mesh>], alpha| {
+        assert_eq!(meshes.len(), base.len());
+        for (original, actual) in base.iter().zip(meshes) {
+            assert_eq!(original.indices, actual.indices);
+            assert_eq!(original.vertices.len(), actual.vertices.len());
+            for (a, b) in original.vertices.iter().zip(&actual.vertices) {
+                assert_eq!(a.pos, b.pos);
+                assert_eq!(a.color.gamma_multiply(alpha), b.color);
+            }
+        }
+    };
+    let current = render(0.75);
+    check(&held, 0.25);
+    check(&current, 0.75);
+    let buffers = current
+        .iter()
+        .map(|m| (m.vertices.as_ptr(), m.indices.as_ptr()))
+        .collect::<Vec<_>>();
+    drop(current);
+    let next = render(0.5);
+    check(&next, 0.5);
+    for (mesh, pointers) in next.iter().zip(buffers) {
+        assert_eq!((mesh.vertices.as_ptr(), mesh.indices.as_ptr()), pointers);
+    }
+    let faded = Arc::downgrade(&next[0]);
+    drop(next);
+    for (a, b) in base.iter().zip(render(1.)) {
+        assert!(Arc::ptr_eq(a, &b));
+    }
+    assert!(faded.upgrade().is_none());
+}
+
+#[test]
 fn overbright_strokes_fade_before_saturation() {
     let ctx = Context::default();
     let rect = Rect::from_min_size(pos2(12., 20.), vec2(151., 77.));
@@ -283,6 +588,96 @@ fn click_long_touch_and_nested_button_do_not_compete() {
 }
 
 #[test]
+fn glass_card_mouse_and_touch_holds_are_once_and_short_keyboard_actions_are_independent() {
+    for (card, short, hold) in [
+        (GlassCard::new().clickable(true), true, true),
+        (
+            GlassCard::new()
+                .long_press(true)
+                .press_feedback(PressFeedbackType::Sink),
+            false,
+            true,
+        ),
+        (
+            GlassCard::new().clickable(true).long_press(false),
+            true,
+            false,
+        ),
+    ] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.input_options.max_click_duration = 0.6);
+        let draw = |time, events| {
+            let mut result = None;
+            frame(&ctx, time, events, |ui| {
+                result = Some(card.show(ui, |ui| ui.set_min_height(72.)).response);
+            });
+            result.unwrap()
+        };
+        let first = draw(0., vec![]);
+        let p = first.rect.center();
+        first.request_focus();
+        let enter = Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(draw(0.05, vec![enter]).clicked(), short);
+        let press = || vec![Event::PointerMoved(p), button(p, true)];
+        draw(0.1, press());
+        assert_eq!(draw(0.15, vec![button(p, false)]).clicked(), short);
+        draw(0.2, press());
+        assert!(!draw(0.7, vec![]).long_touched());
+        let held = draw(0.9, vec![]);
+        assert_eq!(held.long_touched(), hold);
+        assert!(!held.clicked());
+        assert!(!draw(1., vec![]).long_touched());
+        let released = draw(1.1, vec![button(p, false)]);
+        assert!(!released.clicked() && !released.long_touched());
+
+        let mut touch_down = press();
+        touch_down.push(touch(p, TouchPhase::Start));
+        draw(1.3, touch_down);
+        assert_eq!(draw(2., vec![]).long_touched(), hold);
+        let up = draw(2.1, vec![button(p, false), touch(p, TouchPhase::End)]);
+        assert!(!up.clicked() && !up.long_touched());
+    }
+}
+
+#[test]
+fn glass_card_yields_to_scroll_and_cancels_a_hold_even_after_returning() {
+    let ctx = Context::default();
+    let draw = |time, events| {
+        let mut result = None;
+        frame(&ctx, time, events, |ui| {
+            let scroll = egui::ScrollArea::vertical()
+                .max_height(120.)
+                .show(ui, |ui| {
+                    let card = GlassCard::new()
+                        .clickable(true)
+                        .long_press(true)
+                        .show(ui, |ui| ui.set_min_height(96.));
+                    ui.allocate_space(vec2(1., 480.));
+                    card.response
+                });
+            result = Some((scroll.inner, scroll.state.offset.y));
+        });
+        result.unwrap()
+    };
+    // Let the scroll area register the measured content as a drag target.
+    draw(0., vec![]);
+    let p = draw(0.05, vec![]).0.rect.center();
+    draw(0.1, vec![Event::PointerMoved(p), button(p, true)]);
+    let (_, offset) = draw(0.15, vec![Event::PointerMoved(p - vec2(0., 32.))]);
+    assert!(offset > 0.);
+    draw(0.2, vec![Event::PointerMoved(p)]);
+    assert!(!draw(1., vec![]).0.long_touched());
+    let (release, _) = draw(1.1, vec![button(p, false)]);
+    assert!(!release.clicked() && !release.long_touched());
+}
+
+#[test]
 fn feedback_and_indication_are_separate_and_keep_the_hit_rect() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
@@ -395,6 +790,69 @@ fn shape_resolves_logical_corners_and_absolute_corners_in_host_direction() {
         assert_eq!(paths[1], shape.contour(rect, false));
         assert_eq!(paths[0] != paths[1], rtl);
     }
+}
+
+#[test]
+fn only_finished_textures_fade_with_the_material() {
+    let ctx = Context::default();
+    let texture = TextureId::User(38);
+    let rect = Rect::from_min_size(pos2(12., 14.), vec2(128., 48.));
+    let layers = [GlassColorLayer::SrcOver(Color32::RED)];
+    let finished = GlassSurface::new()
+        .backdrop_texture(texture)
+        .surface_alpha(0.5)
+        .stroke(false)
+        .shadow(false);
+    let layered = finished.material(layers);
+    let draw = |surface: GlassSurface, transition| {
+        frame(&ctx, 0., vec![], |ui| {
+            if transition {
+                ui.painter().add(surface.transform_popup_face(
+                    ui.painter(),
+                    Palette::of(ui),
+                    rect,
+                    0.5,
+                ));
+            } else {
+                surface.paint(ui, rect);
+            }
+        })
+    };
+    let check = |shapes: &[Shape], base, color: Option<f32>| {
+        let [Shape::Mesh(blur), rest @ ..] = shapes else {
+            panic!("missing input texture");
+        };
+        assert_eq!(blur.texture_id, texture);
+        assert_eq!(
+            blur.vertices.iter().map(|v| v.color.a()).max(),
+            Some(Color32::WHITE.gamma_multiply(base).a())
+        );
+        if let Some(alpha) = color {
+            assert!(
+                matches!(rest, [Shape::Path(layer)] if layer.fill == Color32::RED.gamma_multiply(alpha))
+            );
+        } else {
+            assert!(rest.is_empty());
+        }
+    };
+    check(&draw(finished, false), 0.5, None);
+    check(&draw(layered, false), 1., Some(0.5));
+    check(&draw(layered.material([]), false), 0.5, None);
+    check(&draw(finished, true), 0.25, None);
+    check(&draw(layered, true), 0.5, Some(0.25));
+    check(&draw(layered.surface_alpha(0.), false), 1., None);
+    assert!(draw(finished.surface_alpha(0.), false).is_empty());
+
+    // The measured toolbar also skips its shadow and edge at zero alpha.
+    let toolbar = frame(&ctx, 0., vec![], |ui| {
+        crate::GlassFloatingToolbar::new()
+            .material(layers)
+            .surface_alpha(0.)
+            .backdrop_texture(texture)
+            .shadow_style(GlassShadow::HIGH)
+            .show(ui, |ui| ui.set_min_size(rect.size()));
+    });
+    check(&toolbar, 1., None);
 }
 
 #[test]

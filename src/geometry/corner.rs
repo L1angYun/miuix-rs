@@ -103,6 +103,58 @@ fn samples(cache: &mut Vec<Corner>, profile: Profile) -> &[Vec2] {
     &cache[0].points
 }
 
+/// Hit-test one quadrant using the same cached chords as the painted contour.
+/// For a uniform capsule, a pointer down needs neither a new polygon nor a
+/// retained set of clipping planes for all four corners.
+pub(crate) fn contains_uniform(rect: Rect, point: Pos2, radius: f32, extension: f32) -> bool {
+    if !rect.contains(point) || !rect.is_positive() || !rect.is_finite() || !rect.size().is_finite()
+    {
+        return false;
+    }
+    let half = rect.size() * 0.5;
+    let radius = radius.max(0.).min(half.min_elem());
+    let extension = super::sanitize_extension(extension);
+    let span = corner_span(radius, half, extension);
+    let start = point - rect.min;
+    let end = rect.max - point;
+    let edge = start.min(end);
+    if edge.x >= span.x || edge.y >= span.y {
+        return true;
+    }
+    CORNERS.with_borrow_mut(|cache| {
+        let profile = Profile::new(half, radius, extension);
+        // Round each sample in screen coordinates just like assemble().
+        // Subtracting the origin from a painted vertex cannot recover the
+        // original f32 inset. Keep the side tests in f64 as in PreparedClip.
+        let mut upper: Option<(f64, f64)> = None;
+        for q in samples(cache, profile) {
+            let x = if start.x <= end.x {
+                f64::from(rect.left() + q.x) - f64::from(point.x)
+            } else {
+                f64::from(point.x) - f64::from(rect.right() - q.x)
+            };
+            let y = if start.y <= end.y {
+                f64::from(rect.top() + q.y) - f64::from(point.y)
+            } else {
+                f64::from(point.y) - f64::from(rect.bottom() - q.y)
+            };
+            if x <= 0. && y <= 0. {
+                return true;
+            }
+            // The arc runs from the top tangent to the side tangent.
+            // Screen rounding can put samples inside the convex hull.
+            // Keep its steepest ray above the point. A ray below it
+            // completes a containing chord iff the cross product is <= 0.
+            if x > 0. && y < 0. && upper.is_none_or(|(u, v)| u * y < v * x) {
+                upper = Some((x, y));
+            } else if x < 0. && y > 0. && upper.is_some_and(|(u, v)| u * y <= v * x) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 pub(super) fn contour(rect: Rect, half: Vec2, radii: [f32; 4], extension: f32) -> Vec<Pos2> {
     CORNERS.with_borrow_mut(|cache| {
         if radii == [radii[0]; 4] {
@@ -202,6 +254,39 @@ mod tests {
         path.rotate_left(start);
         trim_rounded_vertices(&mut path);
         path
+    }
+
+    #[test]
+    fn hit_testing_uses_the_translated_hull_even_at_subpixel_sizes() {
+        use crate::material::clip::PreparedClip;
+        for rect in [
+            Rect::from_min_size(pos2(32., 28.), vec2(252., 54.)),
+            Rect::from_min_size(pos2(-223.2, 68000.5), vec2(48., 26.)),
+            Rect::from_min_size(pos2(-223., 68000.5), vec2(0.5, 2.)),
+            Rect::from_min_size(Pos2::ZERO, Vec2::splat(1e-24)),
+        ] {
+            for radius in [0.01, rect.size().min_elem() * 0.5] {
+                for extension in [1., 1.1, 2.] {
+                    let path = squircle_points_with_extension(rect, radius, extension);
+                    let clip = PreparedClip::new(&path);
+                    let check = |p| {
+                        assert_eq!(
+                            contains_uniform(rect, p, radius, extension),
+                            clip.contains(p),
+                            "{rect:?}, radius={radius}, extension={extension}, p={p:?}"
+                        )
+                    };
+                    for p in path {
+                        check(p);
+                    }
+                    for i in 0..=8 {
+                        for j in 0..=8 {
+                            check(rect.min + rect.size() * vec2(i as f32 / 8., j as f32 / 8.));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

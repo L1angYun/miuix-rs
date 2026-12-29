@@ -3,14 +3,17 @@
 //! Keep visible masks in the presented frame cache. On a scroll reversal
 //! reuse recently hidden textures without decoding or uploading them again.
 
-use super::{Symbol, clamp_weight};
-use egui::{Context, Rect, TextureHandle, TextureId, TextureOptions, Vec2, cache::ComputerMut};
+use super::{Coverage, Symbol, clamp_weight};
+use egui::{
+    Color32, Context, Id, IdMap, Mesh, Rect, Shape, TextureHandle, TextureId, TextureOptions, Vec2,
+    cache::CacheTrait,
+};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
 };
 
-type Style = ([usize; 2], [u32; 2], u32, usize);
+type Style = ([usize; 2], [u32; 2], u32, usize, Coverage);
 type Key = (Symbol, Style);
 type Mask = (TextureHandle, Rect);
 
@@ -32,16 +35,23 @@ impl Recent {
         self.hidden.remove(index).map(|(_, mask)| mask)
     }
 
-    fn release(&mut self, key: Key, mask: Option<Mask>) {
-        let count = self.visible.get_mut(&key.1).expect("acquired mask");
+    fn retire(&mut self, style: Style) {
+        let count = self.visible.get_mut(&style).expect("acquired mask");
         *count -= 1;
-        // Allow one viewport either side of the current one. Retire a
-        // whole style as soon as its last visible cell goes away, e.g.
-        // on a weight slider change, DPI change or leaving the page.
-        let mut remaining = *count * 2;
-        if remaining == 0 {
-            self.visible.remove(&key.1);
-        } else if let Some(mask) = mask {
+        if *count == 0 {
+            self.visible.remove(&style);
+            self.hidden.retain(|((_, other), _)| *other != style);
+        }
+    }
+
+    fn release(&mut self, slot: &mut Slot) {
+        let key = slot.key;
+        let Some(&count) = self.visible.get(&key.1) else {
+            return;
+        };
+        // Allow one viewport either side of the remaining visible cells.
+        let mut remaining = count * 2;
+        if let Some(mask) = Arc::get_mut(&mut slot.mask).and_then(OnceLock::take) {
             self.hidden.push_front((key, mask));
         }
 
@@ -65,54 +75,137 @@ impl Recent {
     }
 }
 
-struct Slot {
-    key: Key,
-    mask: OnceLock<Mask>,
-    recent: Arc<Mutex<Recent>>,
-}
+// Only visible masks need a quad. Rebuild its four vertices on each draw:
+// tint, position and mirroring can all change without changing the texture.
+#[derive(Default)]
+pub(super) struct Quad(Option<Arc<Mesh>>);
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
-        recent.release(self.key, self.mask.take());
+impl Quad {
+    pub(super) fn image(&mut self, id: TextureId, rect: Rect, uv: Rect, tint: Color32) -> Shape {
+        let mesh = self
+            .0
+            .get_or_insert_with(|| Arc::new(Mesh::with_texture(id)));
+        // A second draw in the same pass or a retained transition snapshot
+        // still owns these vertices. Never change a previously submitted draw.
+        let Some(buffer) = Arc::get_mut(mesh) else {
+            return Shape::image(id, rect, uv, tint);
+        };
+        // Mesh::clear in epaint 0.32 also drops the vertex allocation.
+        buffer.indices.clear();
+        buffer.vertices.clear();
+        buffer.add_rect_with_uv(rect, uv, tint);
+        Shape::Mesh(mesh.clone())
     }
 }
 
-#[derive(Default)]
-struct Slots(Arc<Mutex<Recent>>);
+struct Slot {
+    key: Key,
+    mask: Arc<OnceLock<Mask>>,
+    quad: Quad,
+    frame: bool,
+}
 
-impl ComputerMut<Key, Arc<Slot>> for Slots {
-    fn compute(&mut self, key: Key) -> Arc<Slot> {
-        // Only frame-cache misses and evictions need the secondary lock.
-        let mut recent = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::new(Slot {
-            key,
-            mask: recent.acquire(key).map(OnceLock::from).unwrap_or_default(),
-            recent: self.0.clone(),
-        })
+// Keep the same lifetime as a FrameCache, but allow mutable access to
+// visible quads and the offscreen list under the existing context lock.
+#[derive(Default)]
+struct Slots {
+    active: IdMap<Slot>,
+    recent: Recent,
+    frame: bool,
+}
+
+impl CacheTrait for Slots {
+    fn update(&mut self) {
+        // Count survivors before letting newly hidden masks compete for space.
+        // Otherwise a retiring weight or DPI can evict other styles just before
+        // all its masks are freed. Only scan twice when something disappeared.
+        let frame = self.frame;
+        self.frame = !frame;
+        let mut changed = false;
+        for slot in self.active.values().filter(|slot| slot.frame != frame) {
+            self.recent.retire(slot.key.1);
+            changed = true;
+        }
+        if changed {
+            self.active.retain(|_, slot| {
+                if slot.frame == frame {
+                    return true;
+                }
+                self.recent.release(slot);
+                false
+            });
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
 impl Symbol {
-    pub(super) fn mask(
+    pub(super) fn with_mask<R>(
         self,
         ctx: &Context,
-        dims: [usize; 2],
-        extent: Vec2,
+        (dims, extent): ([usize; 2], Vec2),
         weight: f32,
         max: usize,
-    ) -> (TextureId, Rect) {
+        mut coverage: Coverage,
+        render: impl Fn(TextureId, Rect, &mut Quad) -> R,
+    ) -> R {
         let weight = clamp_weight(weight);
-        let style = (
-            dims,
-            [extent.x.to_bits(), extent.y.to_bits()],
-            weight.to_bits(),
-            max,
+        let lookup = crate::presented::with_cache(
+            ctx,
+            |memory| {
+                if coverage == Coverage::Area
+                    && memory
+                        .data
+                        .get_temp::<bool>(super::desktop_coverage_key())
+                        .unwrap_or(false)
+                {
+                    coverage = Coverage::Vector;
+                }
+                let style = (
+                    dims,
+                    [extent.x.to_bits(), extent.y.to_bits()],
+                    weight.to_bits(),
+                    max,
+                    coverage,
+                );
+                (self, style)
+            },
+            |slots: &mut Slots, key| {
+                let slot = slots.active.entry(Id::new(key)).or_insert_with(|| Slot {
+                    key,
+                    mask: Arc::new(
+                        slots
+                            .recent
+                            .acquire(key)
+                            .map(OnceLock::from)
+                            .unwrap_or_default(),
+                    ),
+                    quad: Quad::default(),
+                    frame: slots.frame,
+                });
+                slot.frame = slots.frame;
+                match slot.mask.get() {
+                    Some((texture, footprint)) => {
+                        Ok(render(texture.id(), *footprint, &mut slot.quad))
+                    }
+                    None => Err(slot.mask.clone()),
+                }
+            },
         );
-        let slot = crate::presented::get::<Arc<Slot>, Slots, _>(ctx, (self, style));
+        let pending = match lookup {
+            Ok(output) => return output,
+            Err(pending) => pending,
+        };
         // Rasterization and load_texture must run outside the context lock.
-        let (texture, footprint) = slot.mask.get_or_init(|| {
-            let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max);
+        let (texture, footprint) = pending.get_or_init(|| {
+            let (image, footprint) = self.rasterize_bounds(dims, extent, weight, max, coverage);
             let texture = ctx.load_texture(
                 format!("miuix::{self:?}@{dims:?}/{weight}"),
                 image,
@@ -120,7 +213,28 @@ impl Symbol {
             );
             (texture, footprint)
         });
-        (texture.id(), *footprint)
+        // The first draw does not need a second lock to store its quad.
+        render(texture.id(), *footprint, &mut Quad::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn mask(
+        self,
+        ctx: &Context,
+        dims: [usize; 2],
+        extent: Vec2,
+        weight: f32,
+        max: usize,
+        coverage: Coverage,
+    ) -> (TextureId, Rect) {
+        self.with_mask(
+            ctx,
+            (dims, extent),
+            weight,
+            max,
+            coverage,
+            |id, footprint, _| (id, footprint),
+        )
     }
 }
 
@@ -140,12 +254,79 @@ mod tests {
             ids.clear();
             for &icon in icons {
                 ids.push(
-                    icon.mask(ctx, [side; 2], Vec2::splat(side as f32), weight, 4096)
-                        .0,
+                    icon.mask(
+                        ctx,
+                        [side; 2],
+                        Vec2::splat(side as f32),
+                        weight,
+                        4096,
+                        Coverage::Area,
+                    )
+                    .0,
                 );
             }
         });
         (out, ids)
+    }
+
+    #[test]
+    fn moving_symbols_reuse_both_buffers_and_leave_held_draws_intact() {
+        let ctx = Context::default();
+        let draw = |y, tint, mirrored| {
+            let rect = Rect::from_min_size(egui::pos2(8., y), Vec2::splat(28.));
+            let out = ctx.run(Default::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let placement = if mirrored {
+                    super::super::Placement::Mirror
+                } else {
+                    super::super::Placement::Frame
+                };
+                Symbol::Back.paint_with_coverage(
+                    &painter,
+                    rect,
+                    tint,
+                    REGULAR,
+                    placement,
+                    Coverage::Area,
+                );
+            });
+            let mesh = out
+                .shapes
+                .into_iter()
+                .find_map(|item| match item.shape {
+                    Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(mesh.calc_bounds(), rect);
+            assert!(mesh.vertices.iter().all(|v| v.color == tint));
+            assert_eq!(mesh.vertices[0].uv.x, f32::from(mirrored));
+            mesh
+        };
+        let cold = draw(4., Color32::RED, false);
+        let id = cold.texture_id;
+        drop(cold);
+        let warm = draw(12., Color32::RED, false);
+        assert!(Arc::strong_count(&warm) > 1);
+        let buffers = |mesh: &Arc<Mesh>| {
+            (
+                Arc::as_ptr(mesh),
+                mesh.indices.as_ptr(),
+                mesh.vertices.as_ptr(),
+            )
+        };
+        let retained = buffers(&warm);
+        drop(warm);
+        let moving = draw(20., Color32::BLUE, true);
+        assert_eq!(buffers(&moving), retained);
+        let snapshot = (*moving).clone();
+        let next = draw(28., Color32::GREEN, false);
+        assert_eq!(next.texture_id, id);
+        assert_ne!(buffers(&next), retained);
+        assert_eq!(*moving, snapshot);
+        drop((moving, next));
+        let hidden = ctx.run(Default::default(), |_| {});
+        assert!(hidden.textures_delta.free.contains(&id));
     }
 
     #[test]
@@ -169,6 +350,84 @@ mod tests {
         assert_eq!(changed.textures_delta.set.len(), new.len());
         let hidden = ctx.run(Default::default(), |_| {});
         assert!(new.iter().all(|id| hidden.textures_delta.free.contains(id)));
+    }
+
+    #[test]
+    fn desktop_opt_in_selects_vector_masks_for_regular_and_continuous_weights() {
+        use crate::symbols::set_desktop_coverage;
+
+        let ctx = Context::default();
+        let sample = |ctx: &Context| {
+            let (out, ids) = draw(ctx, &[Symbol::Add], 49, REGULAR);
+            let (_, delta) = out
+                .textures_delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == ids[0])
+                .unwrap();
+            let egui::epaint::ImageData::Color(image) = &delta.image;
+            [image[(10, 22)].a(), image[(10, 26)].a()]
+        };
+        // The Add crossbar spans y=22.8421..26.1947 at 49px. In vector
+        // mode both boundary rows cover a quarter of a pixel.
+        assert_eq!(sample(&ctx), [40, 50]);
+        set_desktop_coverage(&ctx, true);
+        assert_eq!(sample(&ctx), [64, 64]);
+        assert_eq!(sample(&Context::default()), [40, 50]);
+        let weight = 417.25;
+        let (_, ids) = draw(&ctx, &[Symbol::Add], 49, weight);
+        let vector = Symbol::Add.mask(
+            &ctx,
+            [49; 2],
+            Vec2::splat(49.),
+            weight,
+            4096,
+            Coverage::Vector,
+        );
+        assert_eq!(ids[0], vector.0);
+        let (same, _) = draw(&ctx, &[Symbol::Add], 49, weight);
+        assert!(same.textures_delta.set.is_empty());
+        set_desktop_coverage(&ctx, false);
+        assert_eq!(sample(&ctx), [40, 50]);
+    }
+
+    #[test]
+    fn retiring_a_whole_style_does_not_evict_another_styles_hidden_mask() {
+        let ctx = Context::default();
+        // One mask fits offscreen, two exceed the shared pixel budget.
+        let frame = |show_second: bool, show_other_weight: bool| {
+            let mut id = None;
+            let output = ctx.run(Default::default(), |ctx| {
+                let mask = |icon: Symbol, weight| {
+                    icon.mask(
+                        ctx,
+                        [384; 2],
+                        Vec2::splat(384.),
+                        weight,
+                        384,
+                        Coverage::Area,
+                    )
+                    .0
+                };
+                mask(Symbol::Back, REGULAR);
+                if show_second {
+                    id = Some(mask(Symbol::Add, REGULAR));
+                }
+                if show_other_weight {
+                    mask(Symbol::Back, REGULAR + 1.);
+                    mask(Symbol::Add, REGULAR + 1.);
+                }
+            });
+            (output, id)
+        };
+        let (_, original) = frame(true, true);
+        let (hidden, _) = frame(false, true);
+        assert!(!hidden.textures_delta.free.contains(&original.unwrap()));
+        let (retired, _) = frame(false, false);
+        assert!(!retired.textures_delta.free.contains(&original.unwrap()));
+        let (back, restored) = frame(true, false);
+        assert_eq!(restored, original);
+        assert!(back.textures_delta.set.is_empty());
     }
 
     #[test]

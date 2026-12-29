@@ -76,3 +76,65 @@ fn swatches_use_the_local_main_style_and_overlay_an_inside_border() {
     assert_eq!(label.sections[0].format.font_id.size, 19.);
     assert_eq!(label.sections[0].format.color, scheme.on_primary);
 }
+
+#[test]
+fn live_corner_setting_changes_both_swatch_edges_and_the_retained_card() {
+    let ctx = Context::default();
+    let mut pages = super::super::Pages::default();
+    let scheme = miuix::Colors::fixed(false);
+    scheme.apply(&ctx);
+    let density = 1.25;
+    let mut draw = |smooth| {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(460., 170.))),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let output = ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                miuix::Squircle::new(smooth).scope(ui, |ui| pages.show(ui, 2));
+            });
+        });
+        let mut paths = output
+            .shapes
+            .into_iter()
+            .filter_map(|entry| match entry.shape {
+                Shape::Path(path) => Some(path),
+                _ => None,
+            });
+        let card = paths.next().unwrap();
+        let block = paths.next().unwrap();
+        let border = paths.next().unwrap();
+        let extension = if smooth {
+            miuix::geometry::DEFAULT_EXTENSION
+        } else {
+            1.
+        };
+        let bounds = Rect::from_points(&card.points);
+        assert_eq!(
+            card.points,
+            squircle_points_with_extension(bounds, 16., extension)
+        );
+        let rect = Rect::from_points(&block.points);
+        let mut expected = squircle_points_with_extension(
+            Rect::from_min_size(Pos2::ZERO, rect.size()),
+            12.,
+            extension,
+        );
+        for point in &mut expected {
+            *point += rect.min.to_vec2();
+        }
+        assert_eq!(block.fill, scheme.primary);
+        assert_eq!(block.points, expected);
+        assert_eq!(border.points, expected);
+        assert_eq!(border.stroke.kind, StrokeKind::Inside);
+        assert_eq!(border.stroke.width, if smooth { 1. } else { 2. / density });
+        (bounds, rect)
+    };
+    let smooth = draw(true);
+    assert_eq!(draw(false), smooth);
+    assert_eq!(draw(true), smooth);
+}

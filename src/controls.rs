@@ -12,7 +12,7 @@ use egui::{
 };
 
 use crate::{
-    geometry::fill_squircle,
+    Squircle,
     motion::{snap, spring},
     theme::{Colors, Palette},
 };
@@ -178,6 +178,7 @@ impl<'a> Checkbox<'a> {
 impl Widget for Checkbox<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let (mut checked, target) = self.checked.split();
+        let initial = (checked, self.mixed);
         let mut response = selection::hit(
             ui,
             Vec2::splat(crate::typography::platform_dp(ui, 26.)),
@@ -208,6 +209,32 @@ impl Widget for Checkbox<'_> {
             }
             info
         });
+        // onClick commits immediately. updateTransition receives that value on
+        // the next composition, just like Checkbox::controlled. Preserve the
+        // first pass's input if egui repeats layout in this frame.
+        let (checked, mixed) = if ui.style().animation_time > 0.
+            && (response.changed() || ui.ctx().current_pass_index() > 0)
+        {
+            type Clicks = egui::cache::FramePublisher<Id, (u64, (bool, bool))>;
+            let frame = ui.ctx().cumulative_frame_nr();
+            if response.changed() {
+                ui.ctx().request_repaint();
+            }
+            ui.memory_mut(|m| {
+                let cache = m.caches.cache::<Clicks>();
+                if let Some(&(at, value)) = cache.get(&response.id)
+                    && at == frame
+                {
+                    return value;
+                }
+                if response.changed() {
+                    cache.set(response.id, (frame, initial));
+                }
+                initial
+            })
+        } else {
+            (checked, mixed)
+        };
         paint_check(
             ui,
             &response,
@@ -286,13 +313,28 @@ enum Mark {
     Checkbox(Option<CheckboxColors>),
 }
 
+// A drag-only scroll owner claims egui hover as soon as the mouse goes
+// down. The child can still own a click inside its bounds.
+pub(crate) fn hovered_or_captured(hit: &Response) -> bool {
+    hit.hovered() || (hit.is_pointer_button_down_on() && hit.contains_pointer())
+}
+
+fn toggle_hover(hit: &Response) -> bool {
+    // egui retains the last hit for one frame after PointerGone.
+    hovered_or_captured(hit)
+        && hit
+            .ctx
+            .input(|i| i.pointer.has_pointer() && !i.any_touches() && !pointer_cancelled(i))
+}
+
 fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, mark: Mark) {
     if !ui.is_rect_visible(response.rect) {
         return;
     }
     let id = response.id;
     let center = response.rect.center();
-    let size = selection::sink_size(ui, response);
+    let toggle = matches!(mark, Mark::Checkbox(_)) && response.sense.senses_click();
+    let size = selection::sink_size(ui, response, toggle);
     let opacity = selection::opacity(ui, id, on);
     let (points, stroke, start, end) = match mark {
         Mark::Radio(colors) => {
@@ -347,6 +389,23 @@ fn paint_check(ui: &Ui, response: &Response, on: bool, mixed: bool, mark: Mark) 
             vec![first, b, last]
         };
         rounded_line(ui.painter(), line, stroke);
+    }
+    // triStateToggleable is inside both the sink transform and the circle
+    // clip, after drawWithCache. Tint the mark and its background together.
+    if toggle {
+        let overlay = crate::actions::Indication::sample(
+            ui,
+            response,
+            Palette::of(ui),
+            crate::actions::IndicationSource::Toggle {
+                hovered: toggle_hover(response),
+                dragging: false,
+            },
+        )
+        .0;
+        if overlay.a() != 0 {
+            ui.painter().circle_filled(center, size / 2., overlay);
+        }
     }
 }
 
@@ -630,6 +689,32 @@ impl SliderPointer {
 }
 
 impl SliderGesture {
+    // Keep keyboard routing on the selected thumb without drawing an extra
+    // outline for a pointer press, drag or tap. Only one ID per viewport can
+    // have focus. Read raw events since key_edit consumes navigation keys.
+    pub fn focus_visible(&self, ui: &Ui, response: &Response) -> bool {
+        if !response.has_focus() {
+            return false;
+        }
+        let key = Id::new(("miuix.slider.pointer-focus", ui.ctx().viewport_id()));
+        if self.edit.is_some() || self.pending.is_some() {
+            ui.data_mut(|data| data.insert_temp(key, response.id));
+            return false;
+        }
+        if response.gained_focus()
+            || ui.input(|i| {
+                i.raw
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+            })
+        {
+            ui.data_mut(|data| data.remove::<Id>(key));
+            return true;
+        }
+        ui.data(|data| data.get_temp::<Id>(key) != Some(response.id))
+    }
+
     pub fn clear_values<T: Send + Sync + 'static>(&self, ui: &Ui, id: Id) {
         if self.finished || self.cancelled {
             ui.data_mut(|d| {
@@ -660,7 +745,94 @@ pub struct SliderResponse {
     pub finished: bool,
 }
 
+// The full Miuix scheme animates the track, progress and knob on a common
+// frame clock. Preserve the immediate palette-only feedback path.
+#[derive(Clone, Copy)]
+pub(crate) struct SliderMotion(bool);
+
+impl SliderMotion {
+    pub fn fraction(self, ui: &Ui, id: Id, target: f32, dragging: bool) -> f32 {
+        if !self.0 {
+            return slider_fraction(ui, id, target, dragging);
+        }
+        let (damping, stiffness) = if dragging { (0.9, 1755.) } else { (0.96, 322.) };
+        unit(crate::motion::target_spring(ui, id, target * 10., damping, stiffness) / 10.)
+    }
+
+    pub fn scale(self, ui: &Ui, id: Id, expanded: bool) -> f32 {
+        let target = if expanded { 1.127 } else { 1. };
+        if self.0 {
+            crate::motion::target_spring(ui, id, target, 0.6, 987.)
+        } else {
+            thumb_scale(ui, id, expanded)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SliderOverlay {
+    from: f32,
+    to: f32,
+    frame: u64,
+    start: Option<f64>,
+}
+
+// Both tracks use animateFloatAsState(tween(150)). A release in the
+// middle of the fade reverses from the sampled opacity.
+fn slider_overlay(ui: &Ui, id: Id, dragging: bool) -> u8 {
+    let target = if dragging { 1. } else { 0. };
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let reduced = ui.style().animation_time <= 0.;
+    let (value, moving) = ui.data_mut(|data| {
+        let rest = SliderOverlay {
+            from: target,
+            to: target,
+            frame,
+            start: None,
+        };
+        let state = data.get_temp_mut_or(id, rest);
+        if reduced || frame.wrapping_sub(state.frame) > 1 {
+            *state = rest;
+        }
+        let value = if state.from == state.to {
+            state.to
+        } else if state.frame == frame && state.start.is_none() {
+            state.from
+        } else {
+            let start = *state.start.get_or_insert(now);
+            let t = ((now - start) / 0.15).clamp(0., 1.) as f32;
+            if t == 1. {
+                state.from = state.to;
+            }
+            egui::lerp(state.from..=state.to, crate::fast_out_slow_in(t))
+        };
+        if state.to != target {
+            *state = SliderOverlay {
+                from: value,
+                ..rest
+            };
+        }
+        state.frame = frame;
+        (value, state.from != state.to)
+    });
+    if moving {
+        ui.ctx().request_repaint();
+    }
+    (value * 0.044 * 255.).round() as u8
+}
+
 pub(crate) fn slider_fraction(ui: &Ui, id: egui::Id, target: f32, dragging: bool) -> f32 {
+    // animateFloatAsState chooses its spec when the target changes. Releasing
+    // at the last drag value keeps that spring, including its velocity. Moving
+    // the same velocity onto the softer spring can overshoot several ticks.
+    let dragging = ui.data_mut(|data| {
+        let spec = data.get_temp_mut_or(id, (target, dragging));
+        if spec.0 != target {
+            *spec = (target, dragging);
+        }
+        spec.1
+    });
     // Slider.kt uses a 0.0001 visibility threshold. Our common oscillator
     // uses 0.001, so express the same motion in tenths of the full travel.
     let (damping, stiffness) = if dragging { (0.9, 1755.) } else { (0.96, 322.) };
@@ -673,11 +845,37 @@ pub(crate) fn thumb_scale(ui: &Ui, id: egui::Id, expanded: bool) -> f32 {
 
 // Slider.kt resets mouse hover on release and ignores touch locations.
 // egui retains a hover position after release, even on an idle frame.
-pub(crate) fn slider_hover(ui: &Ui, id: Id, pos: Option<Pos2>, cancelled: bool) -> Option<Pos2> {
+pub(crate) fn slider_hover(
+    ui: &Ui,
+    id: Id,
+    pos: Option<Pos2>,
+    cancelled: bool,
+    entering: impl FnOnce(Pos2) -> bool,
+) -> Option<Pos2> {
     let pos = pos?;
     let key = id.with("slider-release");
     if cancelled || ui.input(|i| i.pointer.any_released() || pointer_cancelled(i)) {
-        ui.data_mut(|d| d.insert_temp(key, pos));
+        // Release itself clears hover. If the knob is still outside the
+        // mouse hit area, its spring can bring it under the stationary
+        // pointer later. A touch or cancellation never causes that entry.
+        let reenter = !cancelled
+            && entering(pos)
+            && ui.input(|i| {
+                i.pointer.primary_released()
+                    && !pointer_cancelled(i)
+                    && !i.any_touches()
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Touch { .. }))
+            });
+        ui.data_mut(|d| {
+            if reenter {
+                d.remove::<Pos2>(key);
+            } else {
+                d.insert_temp(key, pos);
+            }
+        });
         return None;
     }
     if ui.input(|i| i.any_touches()) {
@@ -1210,21 +1408,28 @@ impl Slider<'_> {
         if !ui.is_rect_visible(rect) {
             return SliderResponse { response, finished };
         }
+        let corners = Squircle::of(ui);
+        let ([fill, thumb, selected, unselected], motion) =
+            paint_slider_track(ui, &response, rect, enabled, dragging, self.colors, corners);
         let id = response.id.with("slider_fraction");
         let target = if valid { self.fraction() } else { 0.0 };
-        let fraction = slider_fraction(ui, id, target, dragging);
+        let fraction = motion.fraction(ui, id, target, dragging);
         let center = track.point(fraction);
-        let over_thumb = slider_hover(ui, response.id, response.hover_pos(), gesture.cancelled)
-            .is_some_and(|pos| track.near(pos, fraction));
-        let scale = thumb_scale(
+        let over_thumb = slider_hover(
+            ui,
+            response.id,
+            response.hover_pos(),
+            gesture.cancelled,
+            |p| gesture.finished && track.near(p, target) && !track.near(p, fraction),
+        )
+        .is_some_and(|pos| track.near(pos, fraction));
+        let scale = motion.scale(
             ui,
             response.id.with("thumb_scale"),
             enabled && (pressing || dragging || over_thumb),
         );
-        let (fill, thumb, selected, unselected) =
-            paint_slider_track(ui, &response, rect, enabled, dragging, self.colors);
         let painter = ui.painter();
-        fill_squircle(
+        corners.fill(
             painter,
             Rect::from_two_pos(track.start, center).expand(track.radius),
             track.radius,
@@ -1243,7 +1448,9 @@ impl Slider<'_> {
             );
         }
         painter.circle_filled(center, track.radius * 0.72 * scale, thumb);
-        focus(ui, &response, fill);
+        if gesture.focus_visible(ui, &response) {
+            focus(ui, &response, fill);
+        }
         let response = if enabled {
             response.on_hover_cursor(CursorIcon::PointingHand)
         } else {
@@ -1260,7 +1467,8 @@ pub(crate) fn paint_slider_track(
     enabled: bool,
     dragging: bool,
     colors: Option<SliderColors>,
-) -> (Color32, Color32, Color32, Color32) {
+    corners: Squircle,
+) -> ([Color32; 4], SliderMotion) {
     let scheme = Colors::installed(ui);
     let colors = colors.unwrap_or_else(|| SliderColors::for_scheme(ui, scheme.as_ref()));
     let radius = rect.size().min_elem() * 0.5;
@@ -1274,25 +1482,28 @@ pub(crate) fn paint_slider_track(
         )
     };
     let painter = ui.painter();
-    fill_squircle(painter, rect, radius, background);
     // Miuix adds a 4.4% black overlay behind the selection while dragging.
-    let drag_alpha = if scheme.is_some() && ui.style().animation_time > 0. {
-        let progress =
-            ui.ctx()
-                .animate_bool_with_time(response.id.with("slider_track_alpha"), dragging, 0.15);
-        (progress * 0.044 * 255.).round() as u8
+    let drag_alpha = if scheme.is_some() {
+        slider_overlay(ui, response.id.with("slider_track_alpha"), dragging)
     } else {
         11 * u8::from(dragging)
     };
-    if drag_alpha > 0 {
-        fill_squircle(painter, rect, radius, Color32::from_black_alpha(drag_alpha));
-    }
+    corners.fill_with_overlay(
+        painter,
+        rect,
+        radius,
+        background,
+        Color32::from_black_alpha(drag_alpha),
+    );
     let (selected, unselected) = if !enabled {
         (thumb.gamma_multiply(0.6), thumb.gamma_multiply(0.3))
     } else {
         (colors.key_point_foreground, colors.key_point)
     };
-    (fill, thumb, selected, unselected)
+    (
+        [fill, thumb, selected, unselected],
+        SliderMotion(scheme.is_some()),
+    )
 }
 
 mod progress;

@@ -10,7 +10,7 @@
 //! fn choose(ui: &mut egui::Ui, selected: &mut usize) {
 //!     let anchor = ui.button("Theme");
 //!     let names = ["System", "Light", "Dark"];
-//!     miuix::list_popup::OverlayListPopup::new(&anchor)
+//!     miuix::list_popup::OverlayListPopup::new_in(ui, &anchor)
 //!         .show_rows(names.len(), |ui, i| {
 //!             if ui.selectable_label(*selected == i, names[i]).clicked() {
 //!                 *selected = i;
@@ -27,21 +27,21 @@ mod recording;
 #[cfg(test)]
 mod tests;
 
-pub use layout::ListPopupAlign;
-pub(crate) use layout::pivot;
+pub use layout::{ListPopupAlign, PopupPosition, PopupPositionProvider};
+pub(crate) use layout::{pivot, safe_bounds, valid_margins};
 pub(crate) use lifecycle::{store_popup_state, store_popup_with_input, viewport_key};
 pub(crate) use motion::{Motion, fade};
 pub(crate) use recording::{RecordedRows, fit_recording, replay_rows};
 
 use crate::{
-    Colors, Palette,
-    geometry::fill_squircle,
+    Colors, Palette, Squircle,
     menus::{MenuLayout, MenuPlacement, host::Host},
 };
 use egui::{
-    Color32, Context, Frame, Id, InnerResponse, Key, LayerId, Modifiers, Popup, PopupCloseBehavior,
-    Rect, Response, ScrollArea, Shape, Ui, Vec2,
-    emath::{RectAlign, TSTransform},
+    Color32, Context, Frame, Id, InnerResponse, LayerId, Popup, PopupCloseBehavior, Rect, Response,
+    ScrollArea, Shape, Ui, Vec2,
+    emath::{GuiRounding, RectAlign, TSTransform},
+    epaint::MarginF32,
     pos2,
     scroll_area::ScrollBarVisibility,
     vec2,
@@ -58,14 +58,36 @@ pub(crate) fn present(anchor: &Response) -> bool {
 /// The overlay host uses the same implementation as [`ListPopup`].
 pub type OverlayListPopup<'a> = ListPopup<'a>;
 
+pub(crate) enum Visibility<'a> {
+    Automatic,
+    Bound(&'a mut bool),
+    Controlled(bool),
+}
+
+impl Visibility<'_> {
+    pub(crate) fn requested(&self) -> Option<bool> {
+        match self {
+            Self::Automatic => None,
+            Self::Bound(open) => Some(**open),
+            Self::Controlled(open) => Some(*open),
+        }
+    }
+
+    pub(crate) fn controlled(&self) -> bool {
+        matches!(self, Self::Controlled(_))
+    }
+}
+
 /// A scrollable menu with an optional dimmed backdrop and a directional reveal.
 #[must_use = "Call show or show_rows every frame"]
 pub struct ListPopup<'a> {
     anchor: &'a Response,
-    open: Option<&'a mut bool>,
+    corners: Squircle,
+    pub(crate) visibility: Visibility<'a>,
     align: ListPopupAlign,
     rtl: bool,
-    margin: Option<Vec2>,
+    margin: Option<MarginF32>,
+    provider: Option<&'a PopupPositionProvider<'a>>,
     bounds: Rect,
     dim: bool,
     window: bool,
@@ -79,13 +101,24 @@ pub struct ListPopup<'a> {
 }
 
 impl<'a> ListPopup<'a> {
+    /// Carry the owner's corner preference across the popup's detached UI.
+    pub fn new_in(ui: &Ui, anchor: &'a Response) -> Self {
+        Self {
+            corners: Squircle::of(ui),
+            ..Self::new(anchor)
+        }
+    }
+
+    /// An anchor alone has no UI stack. Use [Self::new_in] for local themes.
     pub fn new(anchor: &'a Response) -> Self {
         Self {
             anchor,
-            open: None,
+            corners: Squircle::default(),
+            visibility: Visibility::Automatic,
             align: ListPopupAlign::Start,
             rtl: false,
             margin: None,
+            provider: None,
             bounds: anchor.ctx.screen_rect(),
             dim: true,
             window: false,
@@ -97,6 +130,12 @@ impl<'a> ListPopup<'a> {
             dismiss: None,
             finished: None,
         }
+    }
+
+    /// Override both the reveal outline and the default for detached rows.
+    pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.corners = Squircle::new(enabled);
+        self
     }
 
     /// Route the current pass to the native dialog surface of a supporting host.
@@ -113,7 +152,14 @@ impl<'a> ListPopup<'a> {
 
     /// Optionally bind visibility to application state. Anchor clicks still toggle it.
     pub fn open(mut self, open: &'a mut bool) -> Self {
-        self.open = Some(open);
+        self.visibility = Visibility::Bound(open);
+        self
+    }
+
+    /// Let the caller handle the trigger, for example a secondary click.
+    /// Dismissal is a request only. Keep passing true to decline the request.
+    pub fn visible(mut self, visible: bool) -> Self {
+        self.visibility = Visibility::Controlled(visible);
         self
     }
 
@@ -122,17 +168,44 @@ impl<'a> ListPopup<'a> {
         self
     }
 
-    /// Mirror the horizontal alignment and the scrollbar.
+    /// Mirror the horizontal alignment, scrollbar and Miuix row direction.
     pub fn rtl(mut self, rtl: bool) -> Self {
         self.rtl = rtl;
         self
     }
 
     /// Extra clearance from the anchor and host edges, in points.
-    pub fn margins(mut self, margins: Vec2) -> Self {
-        if margins.is_finite() {
-            self.margin = Some(margins.max(Vec2::ZERO));
+    pub fn margins(self, margins: Vec2) -> Self {
+        self.margin_sides(margins.into())
+    }
+
+    /// Set independent physical left, right, top and bottom clearances.
+    pub fn margin_sides(mut self, margins: MarginF32) -> Self {
+        if let Some(valid) = valid_margins(margins) {
+            self.margin = Some(valid);
         }
+        self
+    }
+
+    /// Choose the primary menu's top-left corner after measuring its viewport.
+    /// The result stays inside the host, respecting margins when they fit.
+    /// Non-finite coordinates fall back to the built-in placement.
+    /// Supply a pure function, called once per live, nonempty layout pass.
+    ///
+    /// Center the menu under its button while keeping a right toolbar clear.
+    /// ```
+    /// fn show(anchor: &egui::Response, toolbar: egui::Rect) {
+    ///     miuix::ListPopup::new(anchor)
+    ///         .position_provider(&|p| {
+    ///             let mut pos = p.default_position();
+    ///             pos.x = (p.anchor.center().x - p.size.x / 2.).min(toolbar.left() - p.size.x);
+    ///             pos
+    ///         })
+    ///         .show(|ui| { ui.label("Actions"); });
+    /// }
+    /// ```
+    pub fn position_provider(mut self, provider: &'a PopupPositionProvider<'a>) -> Self {
+        self.provider = Some(provider);
         self
     }
 
@@ -205,14 +278,18 @@ impl<'a> ListPopup<'a> {
                     ui.set_max_width(size.x);
                     if *measured != Some(size) {
                         *measured = Some(size);
-                        ui.ctx().request_repaint();
+                        ui.ctx()
+                            .request_discard("Fit the first eight list popup rows");
+                        if !ui.ctx().will_discard() {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
         })
     }
 
-    /// Toggle on the anchor, dismiss on outside tap, Escape, back, or `ui.close()`.
+    /// By default, toggle on the anchor and dismiss on outside tap, Escape, back, or `ui.close()`.
     /// During the exit only the retained drawing is painted, so this returns `None`.
     pub fn show<R>(self, content: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<R>> {
         self.show_inner(false, |ui, _| content(ui))
@@ -230,11 +307,10 @@ impl<'a> ListPopup<'a> {
         let layer = host.layer;
         let stored = ctx.data_mut(|d| d.remove_temp::<State>(key));
         let was_open = host.is_open(ctx);
-        if stored.is_none()
-            && !was_open
-            && !self.anchor.clicked()
-            && self.open.as_deref() != Some(&true)
-        {
+        let controlled = self.visibility.controlled();
+        let clicked = !controlled && self.anchor.clicked();
+        let requested = self.visibility.requested();
+        if stored.is_none() && !was_open && !clicked && requested != Some(true) {
             // A custom row may have closed without animation and left its
             // hit layer offscreen for exactly one input pass.
             if ctx.layer_transform_to_global(layer).is_some() {
@@ -247,19 +323,16 @@ impl<'a> ListPopup<'a> {
         let animate = ctx.style().animation_time > 0.;
         let was_visible = state.motion.open;
         let allowed = self.anchor.enabled() && self.bounds.is_positive();
-        let external_close = self.open.as_deref() == Some(&false) && !self.anchor.clicked();
-        if !allowed || external_close || (was_open && self.anchor.clicked()) {
+        let external_close = requested == Some(false) && !clicked;
+        let mut dismiss_requested = false;
+        if !allowed || external_close || (was_open && clicked) {
             if was_open || state.motion.open {
                 host.close(ctx);
             }
-        } else if self.anchor.clicked() {
+        } else if clicked {
             Popup::open_id(ctx, id);
         } else if was_open {
-            let back = host.takes_back(ctx)
-                && ctx.input_mut(|i| {
-                    i.consume_key(Modifiers::NONE, Key::Escape)
-                        || i.consume_key(Modifiers::NONE, Key::BrowserBack)
-                });
+            let back = host.takes_back(ctx) && ctx.input_mut(crate::nav::take_discrete_back);
             // The previous frame's reveal owns the current pointer event. A
             // click in another scaffold never reached this popup's backdrop.
             let outside = host.tap(ctx).is_some_and(|p| {
@@ -268,12 +341,21 @@ impl<'a> ListPopup<'a> {
                 })
             });
             if back || outside {
-                host.close(ctx);
-                if back {
-                    self.anchor.request_focus();
+                if controlled {
+                    // A controlled popup still lays out its rows this pass.
+                    // Back must not also activate the focused item.
+                    if back {
+                        ctx.input_mut(crate::menus::consume_confirmation);
+                    }
+                    dismiss_requested = true;
+                } else {
+                    host.close(ctx);
+                    if back {
+                        self.anchor.request_focus();
+                    }
                 }
             }
-        } else if self.open.as_deref() == Some(&true) && !state.motion.open {
+        } else if requested == Some(true) && !state.motion.open {
             Popup::open_id(ctx, id);
         } else if state.motion.open {
             host.close(ctx);
@@ -284,14 +366,17 @@ impl<'a> ListPopup<'a> {
             host.keep_open(ctx);
             state.motion.update(now, true, self.back, animate);
             let mut measured = state.first_eight.take().filter(|_| limit_rows);
-            if let Some(size) = measured {
-                self.max_height = Some(
-                    self.max_height
-                        .unwrap_or(f32::INFINITY)
-                        .min(size.y.max(50.)),
-                );
+            if let Some((out, close)) =
+                self.layout(id, layer, &mut state, measured.map(|size| size.y), |ui| {
+                    content(ui, &mut measured)
+                })
+            {
+                response = Some(out);
+                dismiss_requested |= close;
             }
-            response = self.layout(id, layer, &mut state, |ui| content(ui, &mut measured));
+            if dismiss_requested && !controlled {
+                host.close(ctx);
+            }
             state.first_eight = measured;
             host.consume_scroll(ctx);
         }
@@ -301,8 +386,15 @@ impl<'a> ListPopup<'a> {
         {
             changed(live);
         }
-        if let Some(open) = self.open.as_deref_mut() {
-            *open = live;
+        if let Visibility::Bound(open) = &mut self.visibility {
+            **open = live;
+        }
+        if live
+            && dismiss_requested
+            && let Some(dismiss) = self.dismiss.take()
+        {
+            dismiss();
+            ctx.request_repaint();
         }
         if !live {
             if response.is_some() {
@@ -318,7 +410,14 @@ impl<'a> ListPopup<'a> {
                 ctx.set_transform_layer(layer, TSTransform::IDENTITY);
             }
             state.picture.as_ref()?;
-            if let Some(focused) = ctx.memory(|m| m.focused())
+            if controlled
+                && was_visible
+                && allowed
+                && self.anchor.sense.is_focusable()
+                && !Popup::is_any_open(ctx)
+            {
+                self.anchor.request_focus();
+            } else if let Some(focused) = ctx.memory(|m| m.focused())
                 && ctx
                     .read_response(focused)
                     .is_some_and(|r| r.layer_id == layer)
@@ -373,28 +472,45 @@ impl<'a> ListPopup<'a> {
         id: Id,
         layer: LayerId,
         state: &mut State,
+        row_height_limit: Option<f32>,
         content: impl FnOnce(&mut Ui) -> R,
-    ) -> Option<InnerResponse<R>> {
+    ) -> Option<(InnerResponse<R>, bool)> {
         let ctx = &self.anchor.ctx;
         let popup = Popup::from_response(self.anchor).id(layer.id);
         let anchor = popup.get_anchor_rect()?;
         let placement = MenuPlacement::new(anchor, self.bounds)
             .align(self.align)
             .rtl(self.rtl)
-            .margin(self.margin.unwrap_or_else(|| self.align.margins()))
+            .margin_sides(self.margin.unwrap_or_else(|| self.align.margins()))
             .min_width(self.min_width)
             .max_height(self.max_height.unwrap_or(f32::INFINITY))
             .constrain_height_to_viewport(self.window);
         let constraints = placement.constraints();
-        let expected = self
+        // ListPopupLayout resolves the host and its margins before
+        // ListPopupColumn applies its intrinsic eight-child viewport.
+        // Only an explicit overlay max_height may release those margins.
+        let mut max = self
+            .measured_size
+            .map_or(constraints.max, |size| constraints.fit(size));
+        let mut expected = self
             .measured_size
             .or_else(|| popup.get_expected_size())
             .unwrap_or(constraints.min);
-        let layout = placement.primary(expected);
-        let max = if self.measured_size.is_some() {
-            layout.rect.size()
-        } else {
-            constraints.max
+        if let Some(height) = row_height_limit {
+            max.y = height.clamp(constraints.min.y, max.y);
+            expected.y = max.y;
+        }
+        // Only the previous measured position is provisional. Never run a
+        // caller's provider with egui's estimated width or its sizing fallback.
+        let layout = match (self.provider, state.custom_origin) {
+            (Some(_), Some(previous)) => {
+                let input = placement.primary_position(expected);
+                MenuLayout::resolve(
+                    anchor,
+                    Rect::from_min_size(input.clamp(previous), input.size),
+                )
+            }
+            _ => placement.primary(expected),
         };
         let progress = state.motion.values().0;
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx().0);
@@ -429,13 +545,20 @@ impl<'a> ListPopup<'a> {
                     |c| c.window_dimming,
                 );
                 let scroll = ScrollArea::vertical()
+                    // Commit keyboard scrolls before the next pass measures hit targets.
+                    .animated(ui.style().animation_time > 0.)
                     .id_salt(viewport_key(ctx, Id::new("miuix.list.scroll")))
                     .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                     .max_height(max.y)
                     .min_scrolled_height(0.)
                     .show(ui, |ui| {
                         ui.set_min_width(constraints.min.x);
-                        content(ui)
+                        let mut builder = egui::UiBuilder::new();
+                        if self.rtl {
+                            builder = builder.ui_stack_info(crate::menus::direction_info(true));
+                        }
+                        ui.scope_builder(self.corners.attach(builder), content)
+                            .inner
                     });
                 paint_thumb(ui, &scroll, palette.on_surface, self.rtl);
                 (
@@ -447,23 +570,40 @@ impl<'a> ListPopup<'a> {
                 )
             })?;
         let (inner, scroll, surface, dim, close) = output.inner;
-        if close {
-            self.host().close(ctx);
-        }
         let area = output.response.rect;
-        if layout
-            .rect
-            .min
-            .distance(area.min)
-            .max(layout.rect.max.distance(area.max))
-            * ctx.pixels_per_point()
-            > 1.
-            && state
-                .picture
-                .as_ref()
-                .is_none_or(|previous| previous.layout.rect != area)
+        let requested = self.provider.map(|provider| {
+            placement
+                .primary_position(area.size())
+                .provided_origin(provider)
+                .round_ui()
+        });
+        // egui registers row hits and the backdrop during layout. If the new
+        // position moved, realign both in the same discard pass as resizing.
+        // A single-pass host uses the next repaint instead.
+        let moved =
+            requested.is_some_and(|pos| pos != area.min) && state.custom_origin != requested;
+        state.custom_origin = requested;
+        if moved
+            || (layout
+                .rect
+                .min
+                .distance(area.min)
+                .max(layout.rect.max.distance(area.max))
+                * ctx.pixels_per_point()
+                > 1.
+                && state
+                    .picture
+                    .as_ref()
+                    .is_none_or(|previous| previous.layout.rect != area))
         {
-            ctx.request_repaint();
+            // The first pass used the previous Area size to pick a side and
+            // clip the rows. A resized open menu can now fit on the other side.
+            if !close && (moved || (self.measured_size.is_none() && state.picture.is_some())) {
+                ctx.request_discard("Realign resized list popup to its anchor");
+            }
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
         }
         let previous = state.picture.take().map(|p| p.rows);
         state.picture = Some(Picture {
@@ -473,10 +613,13 @@ impl<'a> ListPopup<'a> {
             dim,
             rows: RecordedRows::capture(ctx, layer, start, self.bounds, previous),
         });
-        Some(InnerResponse {
-            inner,
-            response: output.response,
-        })
+        Some((
+            InnerResponse {
+                inner,
+                response: output.response,
+            },
+            close,
+        ))
     }
 }
 
@@ -485,6 +628,7 @@ struct State {
     motion: Motion,
     picture: Option<Picture>,
     first_eight: Option<Vec2>,
+    custom_origin: Option<egui::Pos2>,
 }
 
 #[derive(Clone)]
@@ -509,13 +653,24 @@ impl Picture {
         let area = self.layout.rect;
         let fit = fit_recording(area.size(), popup.bounds.size());
         let size = area.size() * fit;
-        let min = popup.align.position(
-            anchor,
-            popup.bounds,
-            size,
-            popup.margin.unwrap_or_else(|| popup.align.margins()),
-            popup.rtl,
-        );
+        let margins = popup.margin.unwrap_or_else(|| popup.align.margins());
+        let min = if popup.provider.is_some() {
+            // Keep the custom origin while fitting an inert recording. A
+            // dismissing popup never invokes the application provider again.
+            PopupPosition {
+                anchor,
+                bounds: popup.bounds,
+                size,
+                margins,
+                align: popup.align,
+                rtl: popup.rtl,
+            }
+            .clamp(area.min)
+        } else {
+            popup
+                .align
+                .position(anchor, popup.bounds, size, margins, popup.rtl)
+        };
         let place = TSTransform::new(min.to_vec2() - area.min.to_vec2() * fit, fit);
         let layout = MenuLayout::resolve(anchor, Rect::from_min_size(min, size));
         let (reveal, visible) = layout.reveal(progress);
@@ -542,13 +697,20 @@ impl Picture {
         if filter.is_none() {
             painter.set_opacity(alpha);
         }
-        fill_squircle(&painter, visible, 16. * scale, self.surface);
+        // The compositor clips to the same path used by the surface.
+        let path = popup.corners.points(visible, 16. * scale);
+        if path.len() < 3 {
+            return;
+        }
+        let clip = filter.as_ref().map(|_| path.clone());
+        painter.add(Shape::convex_polygon(
+            path,
+            self.surface,
+            egui::Stroke::NONE,
+        ));
         replay_rows(&painter, &self.rows.shapes, visible, transform);
-        if let Some(filter) = filter {
-            let path = crate::nav::NavSourceShape::Corners([16. * scale; 4]).outline(visible, true);
-            if path.len() >= 3 {
-                filter(&painter, start, &path, alpha);
-            }
+        if let (Some(filter), Some(clip)) = (filter, clip) {
+            filter(&painter, start, &clip, alpha);
         }
     }
 }

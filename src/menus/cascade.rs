@@ -7,10 +7,10 @@ use super::{
     host::Host, morph::Morph, popup_activation, request_window, rows::*,
 };
 use crate::{
-    Colors, ListPopupAlign,
+    Colors, ListPopupAlign, PopupPositionProvider,
     list_popup::{
-        Motion, RecordedRows, fit_recording, paint_thumb, replay_rows, store_popup_with_input,
-        viewport_key,
+        Motion, RecordedRows, Visibility, fit_recording, paint_thumb, replay_rows,
+        store_popup_with_input, viewport_key,
     },
     nav::{NavFilter, NavSourceShape},
 };
@@ -23,12 +23,6 @@ use egui::{
 type Index = (usize, usize);
 type Activation = (usize, usize, Option<usize>);
 pub(super) type Surface<'a> = dyn Fn(&egui::Painter, Rect, &[egui::Pos2]) + 'a;
-
-enum Visibility<'a> {
-    Automatic,
-    Bound(&'a mut bool),
-    Controlled(bool),
-}
 
 mod popup;
 
@@ -58,7 +52,8 @@ pub struct CascadingListPopup<'a> {
     bounds: Rect,
     align: ListPopupAlign,
     rtl: Option<bool>,
-    margin: Option<Vec2>,
+    margin: Option<egui::epaint::MarginF32>,
+    provider: Option<&'a PopupPositionProvider<'a>>,
     dim: bool,
     min_width: f32,
     max_height: f32,
@@ -103,6 +98,7 @@ struct Panel {
     layout: MenuLayout,
     rect: Rect,
     radius: [f32; 4],
+    corners: crate::Squircle,
     fill: Color32,
     rows: RecordedRows,
 }
@@ -134,6 +130,7 @@ impl Panel {
             layout,
             rect,
             radius,
+            corners: crate::Squircle::of(ui),
             fill,
             rows: RecordedRows::capture(
                 ui.ctx(),
@@ -168,7 +165,7 @@ impl Panel {
             return;
         }
         let radii = self.radius.map(|v| v * transform.scaling);
-        let path = NavSourceShape::Corners(radii).outline(rect, true);
+        let path = NavSourceShape::Corners(radii).outline(rect, self.corners.enabled());
         if path.len() < 3 {
             return;
         }
@@ -244,6 +241,7 @@ fn panel<R>(
     }
     panel.spacing_mut().item_spacing = Vec2::ZERO;
     let scroll = ScrollArea::vertical()
+        .animated(panel.style().animation_time > 0.)
         .id_salt(viewport_key(root.ctx(), id))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .scroll_source(if active {
@@ -317,17 +315,20 @@ impl State {
         ui: &mut Ui,
         anchor: &Response,
         placement: MenuPlacement,
-        rtl: bool,
+        provider: Option<&PopupPositionProvider<'_>>,
         rows: &[Row<'_>],
-        colors: Option<DropdownColors>,
+        options: Options<'_>,
     ) -> Option<Activation> {
+        let colors = options.colors;
         let id = Popup::default_response_id(anchor);
         let fill = Colors::of(ui).surface_container;
-        let (t, arrow) = self.morph.values();
+        let (t, _) = self.morph.values();
         let constraints = placement.constraints();
         let width = menu_width(ui, rows).clamp(constraints.min.x, constraints.max.x);
         let mut primary = RowList::primary(ui, rows, width);
-        let layout = placement.primary(primary.size);
+        let position = placement.primary_position(primary.size);
+        let rtl = position.rtl;
+        let layout = position.resolve(provider);
         let rect = layout.rect;
         let primary_clip = if self.open.is_none() {
             self.input_clip(ui, layout, rect, 1. - 0.05 * t)
@@ -390,8 +391,21 @@ impl State {
             && let Some(anchor) = ui.ctx().read_response(id.with(pos)).map(|r| r.rect)
         {
             let row = rows[i];
-            let children: Vec<_> = Items::Single(row.item.children).rows(None).collect();
+            let children: Vec<_> = Items::Single(row.item.children)
+                .rows(None)
+                .map(|mut child| {
+                    child.item = child.item.at(options.icons, pos, Some(child.index.1));
+                    child
+                })
+                .collect();
             if was_collapsed && self.open.is_some() {
+                // The trigger opened during primary layout. Without animation
+                // the child's initial focus must see its expanded viewport,
+                // not a clip only as tall as the trigger. ScrollArea commits
+                // scroll_to_me immediately in this mode.
+                if ui.style().animation_time <= 0. {
+                    self.morph.update(ui.input(|i| i.time), true, 0., false);
+                }
                 if children.iter().any(|child| child.item.enabled) {
                     focus_start(ui.ctx(), sub, &children);
                 } else {
@@ -408,6 +422,7 @@ impl State {
             let first = i == 0;
             let last = i + 1 == rows.len();
             self.child_geometry = Some((data, first, last));
+            let (t, arrow) = self.morph.values();
             let frame = data.morph(t, first, last);
             let union = MenuLayout {
                 rect: data.union,
@@ -482,12 +497,8 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     let items = popup.items;
     let collapse = popup.collapse;
     let back = popup.back;
-    let controlled = matches!(popup.visibility, Visibility::Controlled(_));
-    let requested = match &popup.visibility {
-        Visibility::Automatic => None,
-        Visibility::Bound(open) => Some(**open),
-        Visibility::Controlled(open) => Some(*open),
-    };
+    let controlled = popup.visibility.controlled();
+    let requested = popup.visibility.requested();
     let ctx = ui.ctx();
     let id = host.id;
     let layer = host.layer;
@@ -520,6 +531,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     let animate = ctx.style().animation_time > 0.;
     let mut activated = None;
     let mut dismiss_requested = false;
+    let mut side_button_parent = None;
     let child_back = if back > 0. {
         *state.back_on_child.get_or_insert(state.open.is_some())
     } else {
@@ -541,9 +553,8 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         let reverse = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
         let dismiss = host.takes_back(ctx)
             && ctx.input_mut(|i| {
-                back_requested
-                    || i.consume_key(Modifiers::NONE, Key::Escape)
-                    || i.consume_key(Modifiers::NONE, Key::BrowserBack)
+                crate::nav::take_discrete_back(i)
+                    || back_requested
                     || (has_child && i.consume_key(Modifiers::NONE, reverse))
             });
         // A release belongs to the previous frame's visible hit map.
@@ -551,14 +562,19 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             .tap_on(ctx, Some(input))
             .is_some_and(|p| state.input_bounds.is_some_and(|bounds| !bounds.contains(p)));
         if dismiss || outside {
-            if has_child {
-                // Back restores focus before drawing the parent. A simultaneous
-                // confirmation belonged to the child and must not reopen it.
+            if has_child || controlled {
+                // Both a restored parent and a controlled menu still draw live
+                // rows. Do not activate a row while requesting dismissal.
                 ctx.input_mut(|input| {
                     super::consume_confirmation(input);
                     let forward = if rtl { Key::ArrowLeft } else { Key::ArrowRight };
                     input.consume_key(Modifiers::NONE, forward);
+                    if input.pointer.button_pressed(egui::PointerButton::Extra1) {
+                        side_button_parent = state.open;
+                    }
                 });
+            }
+            if has_child {
                 state.collapse(ctx, id);
             } else {
                 dismiss_requested = true;
@@ -627,7 +643,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             .rtl(rtl)
             .constrain_height_to_viewport(host.window);
         if let Some(margin) = popup.margin {
-            placement = placement.margin(margin);
+            placement = placement.margin_sides(margin);
         }
         let before = state.open;
         let selected = Area::new(layer.id)
@@ -642,12 +658,30 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
                 area.set_min_size(screen.size());
                 area.set_clip_rect(screen);
                 super::block_popup_background(area, id, screen);
-                let mut content = area.new_child(UiBuilder::new().layer_id(input).max_rect(screen));
+                let mut content = area.new_child(
+                    crate::Squircle::of(ui)
+                        .attach(UiBuilder::new().layer_id(input).max_rect(screen)),
+                );
                 super::with_owner_text_styles(ui, &mut content, |panel| {
-                    state.layout(panel, &response, placement, rtl, rows, items.colors)
+                    state.layout(panel, &response, placement, popup.provider, rows, items)
                 })
             })
             .inner;
+        // egui clears focus while registering a row if the pointer was
+        // pressed elsewhere, even after Back consumed the side-button event.
+        if let Some(index) = side_button_parent
+            && state.open.is_none()
+            && rows.iter().any(|r| r.index == index && r.item.enabled)
+        {
+            ctx.memory_mut(|m| {
+                if m.focused().is_none() && m.allows_interaction(input) {
+                    m.request_focus(id.with(index));
+                }
+            });
+        }
+        if controlled && state.open.is_none() && host.takes_back(ctx) {
+            super::retain_popup_focus(ctx, id, rows);
+        }
         host.consume_scroll(ctx);
         if before != state.open {
             state

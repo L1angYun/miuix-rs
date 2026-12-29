@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。对照基准是 [Miuix abf5e6d](https://github.com/compose-miuix-ui/miuix/tree/abf5e6d526352382cd71c78c518ef249dbc3d51e)。[后续提交 fd21be9](https://github.com/compose-miuix-ui/miuix/commit/fd21be92e00c385788c02f24e6f3eb75209f5a6f) 只调整 Maven 发布流程，组件和示例代码相同。已比较 134 对桌面截图，并回放 3,000 帧底栏手势。仍有像素和滚动时序差异，详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[组件清单](docs/COVERAGE.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 466 对交互帧和 3,000 帧底栏轨迹。仍有像素与帧时序差异。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -22,7 +22,7 @@ cargo run --release --locked -p miuix-desktop
 
 默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏，窗口宽度达到 1200 个逻辑像素时默认展开。
 
-主题设置支持动态配色，可选择种子色和调色板风格。首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先使用本机 MiSans，未安装时使用系统字体。环境变量 `MIUIX_FONT` 可指定 TTF 或 TTC 文件。仓库不分发字体。[MiSans 对照实验](docs/FONTS.md)分别测量控件、底栏标签和图标区域。
+主题设置支持动态配色，可选择种子色和调色板风格。首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先读取 `MIUIX_FONT` 指定的 TTF 或 TTC 文件。未指定或读取失败时，Windows 先尝试 `MiSans-Medium.ttf`，再尝试微软雅黑和黑体。macOS 和 Linux 从预设路径查找中文字体。若均无法读取，保留 egui 默认字体，中文可能缺字。仓库不分发字体。[MiSans 对照实验](docs/FONTS.md)分别测量控件、底栏标签和图标区域。
 
 | 示例参数 | 用途 |
 | --- | --- |
@@ -68,16 +68,18 @@ cargo run --release --locked -p miuix-desktop
 miuix = { git = "https://github.com/L1angYun/miuix-rs.git" }
 ```
 
+首帧前，参照[离屏示例](examples/host_theme.rs)将中文字体加入 `egui::FontFamily::Proportional` 字体栈并调用 `ctx.set_fonts(...)`。每帧在 `ctx.run(...)` 回调中调用 `settings`，让主题在创建面板前生效。昵称和开关状态由应用保存。
+
 ```rust
-use miuix::{egui, Card, Palette, SwitchPreference};
+use miuix::{Card, Palette, SwitchPreference, TextFieldPreference, egui};
 
-fn setup(ctx: &egui::Context) {
+fn settings(ctx: &egui::Context, enabled: &mut bool, name: &mut String) {
     Palette::LIGHT.apply(ctx);
-}
-
-fn settings(ui: &mut egui::Ui, enabled: &mut bool) {
-    Card::new().show(ui, |ui| {
-        ui.add(SwitchPreference::new("通知", enabled).summary("接收应用消息"));
+    egui::CentralPanel::default().show(ctx, |ui| {
+        Card::new().show(ui, |ui| {
+            ui.add(TextFieldPreference::new("昵称", name).placeholder("请输入昵称"));
+            ui.add(SwitchPreference::new("通知", enabled).summary("接收应用消息"));
+        });
     });
 }
 ```

@@ -6,7 +6,7 @@ use super::{LABELS, Options, Pages};
 use crate::routes::header::{
     TitleMotion, bar_dimensions, glass_material, glass_scroll, header_visible,
 };
-use egui::{Rect, Response, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
+use egui::{Rect, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use miuix::{
     Colors, GlassTopAppBar, IconButton, OverscrollArea, OverscrollAreaOutput, Symbol, TopAppBar,
 };
@@ -36,6 +36,7 @@ pub(super) struct PrimaryHeader {
 struct Layout {
     fixed: f32,
     travel: f32,
+    height_change: f32,
 }
 
 enum PrimaryList {
@@ -45,7 +46,7 @@ enum PrimaryList {
 
 impl Layout {
     fn height(self, offset: f32) -> f32 {
-        self.fixed + (self.travel - offset).max(0.)
+        self.fixed + (self.height_change - offset).max(0.)
     }
 }
 
@@ -91,15 +92,17 @@ impl PrimaryHeader {
             return Layout {
                 fixed: crate::settings::Settings::about_bar_height(ui, self.inset),
                 travel: 0.,
+                height_change: 0.,
             };
         }
         if !self.enabled {
             return Layout {
                 fixed: self.inset,
                 travel: 0.,
+                height_change: 0.,
             };
         }
-        let (fixed, travel) = bar_dimensions(
+        let (fixed, height_change) = bar_dimensions(
             ui,
             self.title(),
             self.subtitle(),
@@ -107,7 +110,23 @@ impl PrimaryHeader {
             self.glass,
             self.wide,
         );
-        Layout { fixed, travel }
+        // With larger type the compact Settings subtitle can extend below
+        // the icon row. This limits the height change, but TopAppBar.kt
+        // still sets heightOffsetLimit from the whole large title column.
+        let travel = if self.wide || self.subtitle().is_empty() {
+            height_change
+        } else if self.glass {
+            self.glass_bar().title_travel(ui)
+        } else {
+            TopAppBar::new(self.title())
+                .subtitle(self.subtitle())
+                .title_travel(ui)
+        };
+        Layout {
+            fixed,
+            travel,
+            height_change,
+        }
     }
 
     pub(super) fn show(
@@ -123,7 +142,10 @@ impl PrimaryHeader {
         let mut motion = ui
             .data(|d| d.get_temp::<TitleMotion>(key))
             .unwrap_or_default();
-        let offset = motion.offset(ui, layout.travel, self.glass);
+        let home = self.page == 0 && self.sub == 0;
+        // Home measures the header before its OverscrollArea. Apply this
+        // tick's padding to the rows as well, including on a glass surface.
+        let offset = motion.offset(ui, layout.travel, self.glass && !home);
         let icons = self.page == 1 && self.sub == 0;
         if icons {
             catalog.icon_viewport(
@@ -132,11 +154,13 @@ impl PrimaryHeader {
                 if self.enabled { layout.height(0.) } else { 0. },
             );
         }
-        let home = self.page == 0 && self.sub == 0;
         let mut item_sizes = Vec::new();
         let draw = |list: &mut Ui| {
             list.set_width(view.width());
             if self.sub != 2 {
+                // egui interprets set_min_height from the cursor, so reserve
+                // the viewport before laying out rows, never after them.
+                list.set_min_height(view.height() + layout.travel);
                 list.add_space(layout.height(0.));
             }
             content(list, catalog);
@@ -144,11 +168,12 @@ impl PrimaryHeader {
                 if home {
                     item_sizes = crate::home::item_sizes(list);
                 }
-                // The complete Home catalog measures its own final spacer.
-                list.add_space(self.bottom + if item_sizes.is_empty() { 12. } else { 0. });
-                list.set_min_height(view.height() + layout.travel);
+                // Home measures its last spacer. LicensePage already ends
+                // with the 12dp gap after its final dependency card.
+                let needs_spacer = item_sizes.is_empty() && self.sub != 3;
+                list.add_space(self.bottom + if needs_spacer { 12. } else { 0. });
             }
-            list.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+            TitleMotion::wheel_pending(list)
         };
         let salt = ("content", self.page, self.sub);
         let mut out = if home {
@@ -240,9 +265,26 @@ impl PrimaryHeader {
         let back = if self.sub == 2 {
             // About paints the band and title from its measured logo spacer.
             // BackNavigationIcon stays above that layer, in the 52 dp row.
+            let (padding, side) = if self.glass {
+                (
+                    GlassTopAppBar::HORIZONTAL_PADDING,
+                    GlassTopAppBar::BUTTON_SIZE,
+                )
+            } else {
+                (16., 40.)
+            };
+            let inset = padding + side * 0.5;
             let center = pos2(
-                view.left() + if self.glass { 34. } else { 36. },
+                if chrome.layout().prefer_right_to_left() {
+                    view.right() - inset
+                } else {
+                    view.left() + inset
+                },
                 view.top() + self.inset + 26.,
+            );
+            // Ui::put uses a centered layout that loses the reading direction.
+            let mut nav = chrome.new_child(
+                UiBuilder::new().max_rect(Rect::from_center_size(center, Vec2::splat(side))),
             );
             if self.glass {
                 let alpha = chrome.ctx().animate_bool_with_time(
@@ -261,15 +303,11 @@ impl PrimaryHeader {
                 if self.blur {
                     button = button.backdrop_texture(egui::TextureId::User(u64::MAX - 1));
                 }
-                chrome
-                    .put(Rect::from_center_size(center, Vec2::splat(44.)), button)
-                    .clicked()
+                nav.add(button).clicked()
             } else {
                 let button = IconButton::symbol(Symbol::Back, "Back")
                     .content_color(Colors::of(&chrome).on_background);
-                chrome
-                    .put(Rect::from_center_size(center, Vec2::splat(40.)), button)
-                    .clicked()
+                nav.add(button).clicked()
             }
         } else if self.glass {
             let threshold = if self.page < 2 {
@@ -299,9 +337,7 @@ impl PrimaryHeader {
                 },
                 |slot| {
                     if self.sub == 0 && self.page == 0 {
-                        // Both trailing slots allocate from the right edge inward.
-                        menu(options, true, slot.icon_button(Symbol::More, "More"));
-                        menu(options, false, slot.icon_button(Symbol::Tune, "Tune"));
+                        let _ = options.glass(slot, self.blur);
                     } else if icons && slot.icon_button(Symbol::Search, "Search icons").clicked() {
                         catalog.toggle_search();
                         slot.ctx().request_repaint();
@@ -356,17 +392,7 @@ impl PrimaryHeader {
                 },
                 |actions| {
                     if self.page == 0 && self.sub == 0 {
-                        actions.spacing_mut().item_spacing.x = 8.;
-                        menu(
-                            options,
-                            true,
-                            actions.add(IconButton::symbol(Symbol::More, "More")),
-                        );
-                        menu(
-                            options,
-                            false,
-                            actions.add(IconButton::symbol(Symbol::Tune, "Tune")),
-                        );
+                        let _ = options.classic(actions);
                     }
                 },
             );
@@ -376,13 +402,5 @@ impl PrimaryHeader {
             catalog.icon_search_bar(&mut chrome, offset);
         }
         back
-    }
-}
-
-fn menu(options: &mut Options, more: bool, hit: Response) {
-    let hit = hit.on_hover_text(if more { "More" } else { "Options" });
-    if hit.clicked() {
-        options.toggle(more, hit.rect);
-        hit.ctx.request_repaint();
     }
 }

@@ -260,7 +260,7 @@ impl Button<'_> {
                 ui,
                 slot,
                 surface,
-                &squircle_points(surface, self.radius),
+                &Squircle::of(ui).points(surface, self.radius),
             );
         }
         InnerResponse { response, inner }
@@ -322,12 +322,13 @@ impl Button<'_> {
         });
         let surface = surface_bounds(rect, ui.pixels_per_point(), platform);
         if ui.is_rect_visible(surface) {
-            fill_squircle(ui.painter(), surface, self.radius, bg);
+            let corners = Squircle::of(ui);
+            corners.fill(ui.painter(), surface, self.radius, bg);
             if self.indication {
                 let held = response.enabled() && crate::list_popup::present(&response);
                 let overlay = Indication::overlay(ui, &response, held, palette);
                 if overlay.a() > 0 {
-                    fill_squircle(ui.painter(), surface, self.radius, overlay);
+                    corners.fill(ui.painter(), surface, self.radius, overlay);
                 }
             }
             focus_ring(ui, &response, surface, self.radius);

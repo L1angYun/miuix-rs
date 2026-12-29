@@ -5,15 +5,15 @@
 use std::ops::RangeInclusive;
 
 use crate::{
+    Squircle,
     controls::{
         SliderColors, SliderFeedback, SliderGesture, SliderHapticEffect, SliderPoints,
-        SliderResponse, SliderScale as Scale, paint_slider_track, reading_rtl, slider_fraction,
-        slider_hover, slider_pointer, thumb_scale,
+        SliderResponse, SliderScale as Scale, paint_slider_track, reading_rtl, slider_hover,
+        slider_pointer,
     },
     egui::{
         EventFilter, Id, Key, Rect, Response, Sense, Stroke, Ui, Widget, WidgetInfo, pos2, vec2,
     },
-    geometry::fill_squircle,
 };
 
 const HEIGHT: f32 = 28.0;
@@ -215,16 +215,20 @@ impl Grab {
         let last = ui
             .data(|d| d.get_temp::<usize>(id.with("last-thumb")))
             .unwrap_or_default();
-        // Signed screen coordinates keep the offset and direction stable
-        // when an RTL track resizes during a drag.
-        let start = logical_start(down, direction);
+        // Slider.kt computes the grab in the local, physical track first.
+        // Sign the resulting coordinates once to keep handoff direction logical.
+        let radius = down.height() * 0.5;
         let travel = down.width() - down.height();
-        let centers = values.map(|v| start + scale.fraction(v) as f32 * travel);
+        let centers = values.map(|v| {
+            let t = scale.fraction(v) as f32;
+            let visual = if direction < 0. { 1. - t } else { t };
+            direction * (radius + visual * travel)
+        });
         Some(Self::new(
             centers,
-            direction * origin.x,
+            direction * (origin.x - down.left()),
             last,
-            down.height() * 0.61,
+            radius * 0.72 + radius * 0.5,
         ))
     }
 
@@ -242,13 +246,17 @@ impl Grab {
     }
 }
 
-fn logical_start(rect: Rect, direction: f32) -> f32 {
-    let edge = if direction < 0. {
-        -rect.right()
-    } else {
-        rect.left()
-    };
-    edge + rect.height() * 0.5
+fn lock_arrows(ui: &Ui, id: Id) {
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            id,
+            EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
 }
 
 fn keyboard_edit(
@@ -262,16 +270,7 @@ fn keyboard_edit(
     if !response.has_focus() {
         return None;
     }
-    ui.memory_mut(|memory| {
-        memory.set_focus_lock_filter(
-            response.id,
-            EventFilter {
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                ..Default::default()
-            },
-        );
-    });
+    lock_arrows(ui, response.id);
 
     let limits = if thumb == 0 {
         [scale.min, values[1]]
@@ -358,26 +357,29 @@ impl RangeSlider<'_> {
                 if gesture.pending.is_some() && grab.offset.is_some() {
                     pressing = Some(grab.thumb);
                 }
-                let start = logical_start(Rect::from_min_size(down.min, rect.size()), direction);
+                let mut last_dragged = grab.thumb;
                 for pointer in gesture.samples().filter(|p| p.moved && travel > 0.) {
+                    // Slider.kt records the thumb receiving each delta before
+                    // handoff. Focus and the active grab may change immediately.
+                    last_dragged = grab.thumb;
                     let pos = if pointer.tap {
                         pointer.origin
                     } else {
                         pointer.pos
                     };
-                    let x = direction * pos.x;
+                    let x = direction * (pos.x - down.left());
                     let mut target = if pointer.tap
+                        && scale.steps == 0
                         && grab.offset.is_some()
                         && down.size() == rect.size()
                     {
-                        let value = grabbed[grab.thumb];
-                        if scale.steps == 0 {
-                            value
-                        } else {
-                            scale.pointer_value(scale.fraction(value) as f32)
-                        }
+                        grabbed[grab.thumb]
                     } else {
-                        scale.pointer_value((x - grab.offset.unwrap_or_default() - start) / travel)
+                        // Divide before mirroring, as in horizontalVisualFraction.
+                        // Mirroring the numerator can change a Float step tie.
+                        let offset = direction * (x - grab.offset.unwrap_or_default());
+                        let visual = ((offset - radius) / travel).clamp(0., 1.);
+                        scale.pointer_value(if rtl { 1. - visual } else { visual })
                     };
                     if scale.steps == 0 {
                         target = self.points.snap(target, scale.min, scale.max);
@@ -415,12 +417,18 @@ impl RangeSlider<'_> {
                     active = (!pointer.released).then_some(grab.thumb);
                     if pointer.moved {
                         ui.data_mut(|d| {
-                            d.insert_temp(layout.id.with("last-thumb"), grab.thumb);
+                            d.insert_temp(layout.id.with("last-thumb"), last_dragged);
                             if !pointer.released {
                                 d.insert_temp(layout.id.with("range-grab"), grab);
                             }
                         });
                         thumbs[grab.thumb].request_focus();
+                    }
+                    // egui decides arrow navigation before the next frame's
+                    // widgets run. Lock the final thumb on release, including
+                    // when pointer capture still belongs to the other region.
+                    if pointer.released {
+                        lock_arrows(ui, thumbs[grab.thumb].id);
                     }
                 }
             }
@@ -455,10 +463,20 @@ impl RangeSlider<'_> {
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
+            let corners = Squircle::of(ui);
+            let ([fill, knob, foreground, background], motion) = paint_slider_track(
+                ui,
+                &layout,
+                rect,
+                enabled,
+                active.is_some(),
+                self.colors,
+                corners,
+            );
             // The drag owns logical values, while both the fill and circles
             // use the same independently animated pair of display fractions.
             let physical = [0, 1].map(|i| {
-                let t = slider_fraction(
+                let t = motion.fraction(
                     ui,
                     thumbs[i].id.with("range_fraction"),
                     scale.fraction(values[i]) as f32,
@@ -469,18 +487,18 @@ impl RangeSlider<'_> {
             let left = physical[usize::from(rtl)];
             let right = physical[usize::from(!rtl)];
             let y = rect.center().y;
-            let (fill, knob, foreground, background) =
-                paint_slider_track(ui, &layout, rect, enabled, active.is_some(), self.colors);
+            // Independent springs can cross before both thumbs settle.
+            // Slider.kt orders the painted centers for the capsule only.
             let selected = Rect::from_min_max(
-                pos2(left - radius, rect.top()),
-                pos2(right + radius, rect.bottom()),
+                pos2(left.min(right) - radius, rect.top()),
+                pos2(left.max(right) + radius, rect.bottom()),
             );
-            fill_squircle(painter, selected, radius, fill);
+            corners.fill(painter, selected, radius, fill);
 
             if self.show_key_points && travel > 0.0 {
                 // RangeSliderTrack uses fixed-radius marks inside clipCapsule.
                 // Only a thin track needs to clip the dots at its sides and caps.
-                let clip = (radius < POINT_RADIUS * crate::geometry::DEFAULT_EXTENSION)
+                let clip = (radius < POINT_RADIUS * corners.extension())
                     .then(|| painter.add(egui::Shape::Noop));
                 self.points.ticks(
                     scale.min,
@@ -498,7 +516,7 @@ impl RangeSlider<'_> {
                     },
                 );
                 if let Some(first) = clip {
-                    let contour = crate::geometry::squircle_points(rect, radius);
+                    let contour = corners.points(rect, radius);
                     crate::material::clip::children(ui, first, rect, &contour, false);
                 }
             }
@@ -510,16 +528,24 @@ impl RangeSlider<'_> {
                 layout.id,
                 thumbs.iter().find_map(Response::hover_pos),
                 gesture.cancelled,
+                |p| {
+                    gesture.finished
+                        && (0..2).any(|i| {
+                            let hit = radius * 1.22;
+                            (p.x - mirror(locate(values[i]))).abs() <= hit
+                                && (p.x - physical[i]).abs() > hit
+                        })
+                },
             );
             for i in [1 - top, top] {
                 let response = &thumbs[i];
                 let center = pos2(physical[i], y);
                 let hovered = mouse.is_some_and(|p| (p.x - center.x).abs() <= radius * 1.22);
                 let expanded = enabled && (active == Some(i) || pressing == Some(i) || hovered);
-                let radius = radius * 0.72 * thumb_scale(ui, response.id.with("scale"), expanded);
+                let radius = radius * 0.72 * motion.scale(ui, response.id.with("scale"), expanded);
 
                 painter.circle_filled(center, radius, knob);
-                if enabled && response.has_focus() {
+                if enabled && gesture.focus_visible(ui, response) {
                     painter.circle_stroke(center, radius + 1.5, Stroke::new(1.0_f32, knob));
                 }
             }

@@ -3,10 +3,9 @@
 // Adapted from Dropdown.kt, DropdownEntriesContent.kt, CascadingMorphContent.kt
 // MorphHeaderRow.kt and ListPopupColumn in ListPopup.kt (Apache-2.0).
 
-use super::{DropdownItem, Row, navigate};
+use super::{DropdownItem, Row, RowContent, navigate};
 use crate::{
-    Colors, Symbol,
-    geometry::fill_squircle,
+    Colors, Squircle, Symbol,
     typography::{TextStyle, TextStyles},
 };
 use egui::{
@@ -46,15 +45,19 @@ impl Mode {
     }
 }
 
-fn leading(item: DropdownItem<'_>, ppp: f32) -> f32 {
-    let size = if item.swatch.is_some() {
-        24.0_f32
-    } else if item.icon.is_some() {
-        26.0_f32
+fn icon_side(item: RowContent<'_>) -> f32 {
+    if item.swatch_color().is_some() {
+        24.
     } else {
+        26.
+    }
+}
+
+fn leading(item: RowContent<'_>, ppp: f32) -> f32 {
+    if !item.has_icon() {
         return 0.;
-    };
-    size.round_to_pixels(ppp) + 12.0_f32.round_to_pixels(ppp)
+    }
+    icon_side(item).round_to_pixels(ppp) + 12.0_f32.round_to_pixels(ppp)
 }
 
 fn trailing(ppp: f32) -> f32 {
@@ -75,9 +78,23 @@ pub(super) fn secondary_width<'a>(ui: &Ui, header: Row<'a>, children: &[Row<'a>]
     intrinsic_width(ui, std::iter::once(header.item).chain(children))
 }
 
-fn intrinsic_width<'a>(ui: &Ui, items: impl Iterator<Item = DropdownItem<'a>>) -> f32 {
-    let ppp = ui.pixels_per_point();
+// Dropdown.kt and MorphHeaderRow.kt override Text's size and the title's
+// weight. Keep the rest of main for both intrinsic width and wrapped layout.
+fn row_styles(ui: &Ui) -> (TextStyle, TextStyle) {
     let styles = TextStyles::of(ui);
+    let at_size = |font_size| TextStyle {
+        font_size,
+        ..styles.main
+    };
+    (
+        at_size(styles.body1.font_size).medium(),
+        at_size(styles.body2.font_size),
+    )
+}
+
+fn intrinsic_width<'a>(ui: &Ui, items: impl Iterator<Item = RowContent<'a>>) -> f32 {
+    let ppp = ui.pixels_per_point();
+    let (title_style, summary_style) = row_styles(ui);
     let intrinsic = |style: TextStyle, text: &str| {
         let galley = style.layout_galley(ui, text, Color32::PLACEHOLDER, f32::INFINITY);
         (galley.size().x * ppp).ceil() / ppp
@@ -85,10 +102,10 @@ fn intrinsic_width<'a>(ui: &Ui, items: impl Iterator<Item = DropdownItem<'a>>) -
     let edges = 2. * 20.0_f32.round_to_pixels(ppp) + trailing(ppp);
     items
         .map(|item| {
-            let title = intrinsic(styles.body1.medium(), item.text);
+            let title = intrinsic(title_style, item.text);
             let summary = item
                 .summary
-                .map_or(0., |text| intrinsic(styles.body2, text));
+                .map_or(0., |text| intrinsic(summary_style, text));
             let inner = title.max(summary) + leading(item, ppp);
             edges + inner.min(216.0_f32.round_to_pixels(ppp))
         })
@@ -134,7 +151,7 @@ impl Layout {
 
     fn measure(
         ui: &Ui,
-        item: DropdownItem<'_>,
+        item: RowContent<'_>,
         width: f32,
         mode: Mode,
         first: bool,
@@ -149,17 +166,15 @@ impl Layout {
             inner = inner.min(dp(216.));
         }
         let text_width = (inner - leading(item, ppp)).max(1. / ppp);
-        let styles = TextStyles::of(ui);
-        let title_style = styles.body1.medium();
-        let summary_style = styles.body2;
+        let (title_style, summary_style) = row_styles(ui);
         let title = title_style.layout_galley(ui, item.text, Color32::PLACEHOLDER, text_width);
         let summary = item
             .summary
             .map(|text| summary_style.layout_galley(ui, text, Color32::PLACEHOLDER, text_width));
         let text_height = dp(title.size().y) + summary.as_ref().map_or(0., |g| dp(g.size().y));
         // An unselected leaf reserves the same space as a checked leaf.
-        let mut body = text_height.max(dp(if mode.chevron(item) { 32. } else { 16. }));
-        if item.icon.is_some() || item.swatch.is_some() {
+        let mut body = text_height.max(dp(if mode.chevron(item.data) { 32. } else { 16. }));
+        if item.has_icon() {
             body = body.max(dp(26.));
         }
         let mut top = dp(if first && !mode.dialog() && mode != Mode::Children {
@@ -366,7 +381,7 @@ fn chevron(painter: &Painter, rect: Rect, tint: Color32, rtl: bool, arrow: f32) 
 }
 
 impl Layout {
-    fn paint(self, ui: &Ui, rect: Rect, item: DropdownItem<'_>, mode: Mode, ink: Ink, arrow: f32) {
+    fn paint(self, ui: &Ui, rect: Rect, item: RowContent<'_>, mode: Mode, ink: Ink, arrow: f32) {
         let painter = ui.painter_at(rect);
         let ppp = ui.pixels_per_point();
         let dp = |size: f32| size.round_to_pixels(ppp);
@@ -385,10 +400,10 @@ impl Layout {
                 Vec2::splat(side),
             )
         };
-        if let Some(color) = item.swatch {
-            fill_squircle(&painter, leading_box(dp(24.)), 6., color);
-        } else if let Some(icon) = item.icon {
-            icon.paint(&painter, leading_box(dp(26.)), ink.title);
+        if let Some(color) = item.swatch_color() {
+            Squircle::of(ui).fill(&painter, leading_box(dp(24.)), 6., color);
+        } else if item.has_icon() {
+            item.paint_icon(ui, &painter, leading_box(dp(icon_side(item))), ink.title);
         }
         let x = from_start(self.pad + leading(item, ppp));
         let start_y = y - self.text_height * 0.5;
@@ -413,7 +428,7 @@ impl Layout {
         }
         let size = dp(16.);
         let center = pos2(from_start(rect.width() - self.pad - size * 0.5), y);
-        if mode.chevron(item) {
+        if mode.chevron(item.data) {
             let bounds = Rect::from_center_size(center, vec2(size, dp(32.)));
             chevron(&painter, bounds, ink.indicator, rtl, arrow);
         } else if item.selected {
@@ -433,7 +448,7 @@ fn keyboard_focus(ui: &Ui) -> bool {
 fn show_row(
     ui: &mut Ui,
     id: Id,
-    item: DropdownItem<'_>,
+    item: RowContent<'_>,
     mode: Mode,
     layout: Layout,
     arrow: f32,
@@ -458,7 +473,7 @@ fn show_row(
     if matches!(mode, Mode::Standalone { .. }) && response.has_focus() {
         update_modality(ui);
     }
-    if !header && mode.chevron(item) && response.enabled() && response.has_focus() {
+    if !header && mode.chevron(item.data) && response.enabled() && response.has_focus() {
         if matches!(mode, Mode::Standalone { .. }) {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -483,7 +498,7 @@ fn show_row(
     }
     super::filter_activation(ui, &mut response);
     response.widget_info(|| {
-        let role = if mode.chevron(item) {
+        let role = if mode.chevron(item.data) {
             WidgetType::Button
         } else {
             WidgetType::RadioButton
@@ -496,7 +511,7 @@ fn show_row(
         info
     });
     if ui.is_rect_visible(rect) {
-        let ink = Ink::new(colors, item, mode, item.enabled || header);
+        let ink = Ink::new(colors, item.data, mode, item.enabled || header);
         if ink.background != Color32::TRANSPARENT {
             ui.painter().rect_filled(rect, 0., ink.background);
         }
@@ -515,7 +530,7 @@ fn show_row(
             } else {
                 Color32::from_black_alpha(alpha)
             };
-            fill_squircle(ui.painter(), rect.shrink2(vec2(4., 0.)), 12., color);
+            Squircle::of(ui).fill(ui.painter(), rect.shrink2(vec2(4., 0.)), 12., color);
         }
         layout.paint(ui, rect, item, mode, ink, arrow);
     }

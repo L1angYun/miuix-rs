@@ -185,3 +185,31 @@ fn a_partial_ancestor_clip_reaches_page_content_in_local_coordinates() {
         assert!(painted.max.distance(clip.max) < 0.001);
     });
 }
+
+#[test]
+fn a_clipped_display_accepts_only_visible_starts_but_uses_full_page_travel() {
+    for (x, progress) in [(100., 0.), (180., 0.25)] {
+        let ctx = Context::default();
+        let mut display = NavDisplay::new("partial");
+        let mut nav = NavController {
+            back_stack: vec![0, 1],
+        };
+        let down = Event::PointerButton {
+            pos: pos2(x, 100.),
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        };
+        // Only the right 240 points are exposed. Moving 108 points past
+        // DOWN consumes 8 points of slop and a quarter of the full width.
+        for (time, event) in [(0., down), (0.1, Event::PointerMoved(pos2(x + 108., 100.)))] {
+            run(&ctx, time, vec![event], |ui| {
+                let mut clip = viewport();
+                clip.min.x = 160.;
+                ui.set_clip_rect(clip);
+                display.show(ui, &mut nav, Color32::WHITE, |_, _, _| {});
+            });
+        }
+        assert_eq!(display.driver().progress(), progress);
+    }
+}

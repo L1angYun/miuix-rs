@@ -15,12 +15,7 @@
 //! }
 //! ```
 
-use crate::{
-    Palette,
-    geometry::{squircle_points, squircle_shape},
-    motion,
-    press_feedback::PressFeedbackType,
-};
+use crate::{Palette, Squircle, motion, press_feedback::PressFeedbackType};
 use egui::{
     Align2, Area, Color32, Context, CursorIcon, Frame, Id, InnerResponse, Margin, Order, Rect,
     Sense, Shape, Stroke, Ui, UiBuilder, Vec2, vec2,
@@ -52,9 +47,10 @@ pub struct Surface {
     color: Option<Color32>,
     content_color: Option<Color32>,
     radius: f32,
+    corners: Option<Squircle>,
     border: Option<Stroke>,
     blur: f32,
-    padding: Vec2,
+    padding: Margin,
     clickable: bool,
     indication: bool,
     feedback: PressFeedbackType,
@@ -74,9 +70,10 @@ impl Surface {
             color: None,
             content_color: None,
             radius: 0.,
+            corners: None,
             border: None,
             blur: 0.,
-            padding: Vec2::ZERO,
+            padding: Margin::ZERO,
             clickable: false,
             indication: true,
             feedback: PressFeedbackType::None,
@@ -100,6 +97,12 @@ impl Surface {
         self
     }
 
+    /// Use the same corner geometry for the fill, clip, indication and border.
+    pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.corners = Some(Squircle::new(enabled));
+        self
+    }
+
     /// A width of zero requests one physical pixel.
     pub fn border(mut self, border: impl Into<Stroke>) -> Self {
         self.border = Some(border.into());
@@ -111,7 +114,11 @@ impl Surface {
         self
     }
 
-    pub fn padding(mut self, padding: Vec2) -> Self {
+    pub fn padding(self, padding: Vec2) -> Self {
+        self.inside_margin(margin(padding))
+    }
+
+    pub(crate) fn inside_margin(mut self, padding: Margin) -> Self {
         self.padding = padding;
         self
     }
@@ -181,12 +188,13 @@ impl Surface {
                 ui.style_mut().interaction.selectable_labels = false;
             }
             Frame::NONE
-                .inner_margin(margin(self.padding))
+                .inner_margin(self.padding)
                 .show(ui, content)
                 .inner
         });
         let rect = out.response.rect;
-        let path = squircle_points(rect, self.radius);
+        let corners = self.corners.unwrap_or_else(|| Squircle::of(ui));
+        let path = corners.points(rect, self.radius);
         crate::material::clip::surface(ui, base, rect, &path);
         if !rect.is_positive() || !ui.is_rect_visible(rect) {
             return out;
@@ -220,10 +228,10 @@ impl Surface {
                 } else {
                     Color32::BLACK
                 };
-                layers.push(squircle_shape(
-                    rect,
-                    self.radius,
+                layers.push(Shape::convex_polygon(
+                    corners.points(rect, self.radius),
                     tint.gamma_multiply(alpha),
+                    Stroke::NONE,
                 ));
             }
         }
@@ -235,11 +243,14 @@ impl Surface {
             let density = ui.pixels_per_point();
             stroke.width = (stroke.width * density).ceil().max(1.) / density;
             if stroke.width * 2. >= rect.width().min(rect.height()) {
-                ui.painter()
-                    .add(squircle_shape(rect, self.radius, stroke.color));
+                ui.painter().add(Shape::convex_polygon(
+                    corners.points(rect, self.radius),
+                    stroke.color,
+                    Stroke::NONE,
+                ));
             } else {
                 let half = stroke.width * 0.5;
-                let path = squircle_points(rect.shrink(half), (self.radius - half).max(0.));
+                let path = corners.points(rect.shrink(half), (self.radius - half).max(0.));
                 if path.len() >= 3 {
                     ui.painter().add(Shape::closed_line(path, stroke));
                 }
@@ -354,8 +365,10 @@ impl FloatingToolbar {
                 let result = body(&mut inner);
                 let outer = result.response.rect.expand(inset);
                 ui.advance_cursor_after_rect(outer);
-                ui.painter()
-                    .set(base, squircle_shape(outer, self.surface.radius, p.divider));
+                ui.painter().set(
+                    base,
+                    Squircle::of(ui).shape(outer, self.surface.radius, p.divider),
+                );
                 result.inner
             })
     }

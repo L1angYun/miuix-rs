@@ -18,8 +18,13 @@ use crate::{
 use egui::{
     Align, Color32, CursorIcon, EventFilter, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
     ScrollArea, Sense, Stroke, TextureId, TouchPhase, Ui, UiBuilder, Vec2, Widget, WidgetInfo,
-    WidgetType, cache::FramePublisher, emath::GuiRounding, pos2, response::Flags,
-    scroll_area::ScrollBarVisibility, vec2,
+    WidgetType,
+    cache::FramePublisher,
+    emath::GuiRounding,
+    pos2,
+    response::Flags,
+    scroll_area::{ScrollBarVisibility, State as ScrollState},
+    vec2,
 };
 use std::sync::{Arc, Weak};
 use surface::{Edge, Face};
@@ -34,6 +39,26 @@ enum LayoutMode {
     Segmented,
 }
 
+/// Per-role overrides for glass tabs. Missing roles follow the current theme
+/// and [GlassTabRow::neutral] setting, including when the theme changes.
+/// The segmented layout shares the two label colors and has separate
+/// [GlassTabRow::track_color] and [GlassTabRow::indicator_color] fills.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlassTabColors {
+    pub selected_container_color: Option<Color32>,
+    pub selected_content_color: Option<Color32>,
+    /// The unselected pill under the material, also used without a backdrop.
+    pub resting_container_color: Option<Color32>,
+    /// The unselected pill over the material at full surface alpha.
+    pub container_color: Option<Color32>,
+    pub content_color: Option<Color32>,
+    /// Fixed pills use this hue for hover and focus as well. Scrollable
+    /// pills use MiuixIndication's default overlay, like GlassScrollableTabRow.
+    pub pressed_overlay_color: Option<Color32>,
+    /// Strength of the unselected rim at rest, from zero to one.
+    pub resting_stroke_alpha: Option<f32>,
+}
+
 /// Equal-width, individually tinted glass capsules. Use [`Self::scrollable`]
 /// for label-sized pills or [`Self::segmented`] for a single draggable track.
 /// Pointer selection commits on release. Escape cancels a preview.
@@ -42,6 +67,9 @@ pub struct GlassTabRow<'a> {
     selected: &'a mut usize,
     labels: &'a [&'a str],
     on_select: Option<Box<dyn FnMut(usize) + 'a>>,
+    controlled: bool,
+    colors: GlassTabColors,
+    indicator_color: Option<Color32>,
     mode: LayoutMode,
     neutral: bool,
     drag_to_select: bool,
@@ -68,6 +96,9 @@ impl<'a> GlassTabRow<'a> {
             selected,
             labels,
             on_select: None,
+            controlled: false,
+            colors: GlassTabColors::default(),
+            indicator_color: None,
             mode: LayoutMode::Pills,
             neutral: false,
             drag_to_select: false,
@@ -96,6 +127,27 @@ impl<'a> GlassTabRow<'a> {
     /// Only a change to the selected index marks the response as changed.
     pub fn on_select(mut self, select: impl FnMut(usize) + 'a) -> Self {
         self.on_select = Some(Box::new(select));
+        self
+    }
+
+    /// Report each activation through [Self::on_select] without writing the
+    /// index or marking the response changed. On release the indicator
+    /// returns to the supplied selection until the host accepts the request.
+    pub fn controlled(mut self, enabled: bool) -> Self {
+        self.controlled = enabled;
+        self
+    }
+
+    /// Override individual pill or label colors while preserving theme defaults.
+    pub fn colors(mut self, colors: GlassTabColors) -> Self {
+        self.colors = colors;
+        self
+    }
+
+    /// Resting indicator of a segmented row. Pressing a custom indicator
+    /// multiplies its opacity by 1.8, capped at 45 percent.
+    pub fn indicator_color(mut self, color: Color32) -> Self {
+        self.indicator_color = Some(color);
         self
     }
 
@@ -210,7 +262,7 @@ impl<'a> GlassTabRow<'a> {
         self
     }
 
-    fn colors(&self, p: &crate::Colors) -> Colors {
+    fn resolved_colors(&self, p: &crate::Colors) -> Colors {
         let dynamic = self.dynamic.unwrap_or_else(|| p.is_dynamic());
         let tone = if dynamic {
             p.on_surface.to_opaque()
@@ -228,7 +280,7 @@ impl<'a> GlassTabRow<'a> {
         } else {
             Color32::WHITE
         };
-        if segmented {
+        let mut colors = if segmented {
             Colors {
                 rest: self.track_color.unwrap_or(rest),
                 selected: if dynamic { p.primary.to_opaque() } else { tone },
@@ -263,7 +315,46 @@ impl<'a> GlassTabRow<'a> {
                     p.on_primary
                 },
             }
+        };
+        let custom = self.colors;
+        if !segmented {
+            colors.rest = custom.resting_container_color.unwrap_or(colors.rest);
+            colors.selected = custom.selected_container_color.unwrap_or(colors.selected);
         }
+        colors.ink = custom.content_color.unwrap_or(colors.ink);
+        colors.selected_ink = custom.selected_content_color.unwrap_or(colors.selected_ink);
+        colors
+    }
+
+    fn indicator_fills(&self, tone: Color32, dark: bool) -> [Color32; 2] {
+        let default = tone.gamma_multiply(if dark { 0.133 } else { 0.06 });
+        let rest = self.indicator_color.unwrap_or(default);
+        let pressed = if rest == default {
+            tone.gamma_multiply(if dark { 0.26 } else { 0.14 })
+        } else {
+            let factor = (0.45 * 255. / f32::from(rest.a().max(1))).min(1.8);
+            rest.gamma_multiply(factor)
+        };
+        [rest, pressed]
+    }
+
+    fn pill_overlay(&self, dark: bool) -> Color32 {
+        if self.mode == LayoutMode::Scroll {
+            // GlassScrollableTabRow uses the no-argument MiuixIndication.
+            Color32::from_black_alpha(20)
+        } else {
+            self.colors
+                .pressed_overlay_color
+                .unwrap_or_else(|| default_overlay(dark))
+        }
+    }
+}
+
+fn default_overlay(dark: bool) -> Color32 {
+    if dark {
+        Color32::WHITE.gamma_multiply(0.16)
+    } else {
+        Color32::BLACK.gamma_multiply(0.05)
     }
 }
 
@@ -283,22 +374,22 @@ fn custom_track_is_only_the_segmented_rows_resting_fill() {
         let titles = ["A", "B"];
         let default = GlassTabRow::new(&mut selected, &titles)
             .segmented(true)
-            .colors(&scheme);
+            .resolved_colors(&scheme);
         let custom = GlassTabRow::new(&mut selected, &titles)
             .track_color(track)
             .segmented(true)
-            .colors(&scheme);
+            .resolved_colors(&scheme);
         assert_eq!(custom.rest, track);
         assert_eq!(track.a(), 15);
         assert_eq!(custom.selected, default.selected);
         assert_eq!(custom.ink, default.ink);
         let pills = GlassTabRow::new(&mut selected, &titles)
             .track_color(track)
-            .colors(&scheme);
+            .resolved_colors(&scheme);
         assert_eq!(
             pills.rest,
             GlassTabRow::new(&mut selected, &titles)
-                .colors(&scheme)
+                .resolved_colors(&scheme)
                 .rest
         );
     }
@@ -446,11 +537,9 @@ fn keyboard(
 fn label(ui: &Ui, text: &str, style: TextStyle, width: f32) -> Arc<egui::Galley> {
     let mut job = style.layout_job(ui, text, Color32::PLACEHOLDER, width);
     job.break_on_newline = false;
-    // The desktop glyph atlas expects a left-origin run. Center its line
-    // box in the tab below, without changing hit or ellipsis bounds.
-    if !uses_platform_metrics(ui) {
-        job.halign = Align::Center;
-    }
+    // GlassTabRow uses TextAlign.Center inside an independently centered
+    // text box. The atlas preserves the unrounded advance around this anchor.
+    job.halign = Align::Center;
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     ui.painter().layout_job(job)
 }
@@ -592,7 +681,18 @@ impl Widget for GlassTabRow<'_> {
     fn ui(mut self, ui: &mut Ui) -> Response {
         let n = self.labels.len();
         let width = available_width(ui, self.width);
-        if n == 0 || width <= 0. {
+        if n == 0 {
+            // All three GlassTabRow variants return before layout. Preserve
+            // the following widget's ID without consuming item_spacing.
+            let id = ui.next_auto_id();
+            ui.skip_ahead_auto_ids(1 + usize::from(self.mode == LayoutMode::Scroll));
+            return ui.interact(
+                Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
+                id,
+                Sense::hover(),
+            );
+        }
+        if width <= 0. {
             return ui.allocate_response(Vec2::ZERO, Sense::hover());
         }
         let segmented = self.mode == LayoutMode::Segmented;
@@ -676,6 +776,17 @@ impl Widget for GlassTabRow<'_> {
                 .unwrap_or(0.)
                 .clamp(0., max_scroll);
             let offset = if rtl { max_scroll - distance } else { distance };
+            // The row already knows its overflow. Register the drag area
+            // on the first pass and give ScrollArea its private inertia
+            // only while the same row remains mounted.
+            let strip = child.make_persistent_id(Id::new(scroll_id));
+            if max_scroll > 0. {
+                if let Some(state) = previous_frame::<ScrollState>(ui, id) {
+                    state.store(ui.ctx(), strip);
+                } else {
+                    child.interact(rect, strip.with("area"), Sense::drag());
+                }
+            }
             let scroll = ScrollArea::horizontal()
                 .id_salt(scroll_id)
                 .horizontal_scroll_offset(offset)
@@ -693,6 +804,10 @@ impl Widget for GlassTabRow<'_> {
                 ui.allocate_space(vec2(total.max(width), height));
                 self.draw(ui, id, rect, &rows, rtl, &mut response);
             });
+            ui.data_mut(|d| d.remove::<ScrollState>(out.id));
+            if max_scroll > 0. {
+                publish(ui, id, out.state);
+            }
             // When the content overflows, egui inserts its own focusable
             // drag area before the tabs. Forward Tab into the real controls.
             if ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Tab) && !i.modifiers.shift) {
@@ -736,9 +851,12 @@ impl Widget for GlassTabRow<'_> {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct Gesture {
     drag: Option<Drag>,
+    // Only simultaneous contacts on this track delay the next gesture.
+    // Single-pointer rows allocate no contact list.
+    others: Option<Arc<Vec<Contact>>>,
     cancelled: bool,
     armed: Option<(usize, Key)>,
     feedback: Option<(usize, bool)>,
@@ -755,11 +873,23 @@ impl Gesture {
         track: Track,
         activations: &mut Vec<(usize, usize)>,
     ) {
-        let release = ui.input(|i| i.pointer.primary_released());
+        let (release, held, any_touches, native) = ui.input(|i| {
+            let release = i.pointer.primary_released();
+            let held = i.pointer.primary_down();
+            let touches = i.any_touches();
+            // Some hosts report only Touch events, including the last up
+            // when any_touches() is already false.
+            let native = !held
+                && !release
+                && (touches
+                    || i.events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Touch { .. })));
+            (release, held, touches, native)
+        });
         let captured = hits.iter().any(|h| h.is_pointer_button_down_on())
-            || self.drag.is_some_and(|d| d.long_touch)
-                && ui.input(|i| i.pointer.primary_down() && i.any_touches());
-        if !captured && !release {
+            || self.drag.is_some_and(|d| d.long_touch) && held && any_touches;
+        if !captured && !release && !native && self.others.is_none() {
             self.cancelled |= self.drag.take().is_some();
             return;
         }
@@ -776,10 +906,40 @@ impl Gesture {
         // actual events, including the final change carried by Up.
         for (order, (global, phase, contact)) in ui.input(navigation_events) {
             let pos = to_local * global;
+            if let Some(touch) = contact
+                && matches!(phase, TouchPhase::End | TouchPhase::Cancel)
+                && let Some(others) = &mut self.others
+                && others.contains(&touch)
+            {
+                if others.len() == 1 {
+                    self.others = None;
+                } else {
+                    Arc::make_mut(others).retain(|&other| other != touch);
+                }
+                continue;
+            }
             if phase == TouchPhase::Start {
-                // egui doesn't assign a drag owner to a complete swipe in
-                // one frame. Recheck the original down against our layer.
-                let coalesced = release
+                if !track.rect.intersect(ui.clip_rect()).contains(pos)
+                    || (!segmented && !hits.iter().any(|h| h.interact_rect.contains(pos)))
+                {
+                    continue;
+                }
+                // awaitEachGesture waits for the remaining contacts to lift
+                // even after the initial up has committed the selection.
+                if let Some(touch) = contact
+                    && (self.drag.is_some() || self.others.is_some())
+                {
+                    if self.drag.is_none_or(|drag| drag.contact != contact) {
+                        let others = self.others.get_or_insert_default();
+                        if !others.contains(&touch) {
+                            Arc::make_mut(others).push(touch);
+                        }
+                    }
+                    continue;
+                }
+                // A native touch or complete swipe in one frame has no
+                // egui drag owner. Recheck the down against our layer.
+                let coalesced = (release || native && contact.is_some())
                     && ui.ctx().layer_id_at(global).is_some_and(|layer| {
                         layer == ui.layer_id()
                             || ui.memory(|m| m.areas().parent_layer(ui.layer_id()) == Some(layer))
@@ -787,13 +947,9 @@ impl Gesture {
                     && ui.ctx().interaction_snapshot(|s| {
                         s.clicked.is_none_or(|id| hits.iter().any(|h| h.id == id))
                     });
-                if self.drag.is_none()
-                    && (captured || coalesced)
-                    && track.rect.intersect(ui.clip_rect()).contains(pos)
-                    && (segmented || hits.iter().any(|h| h.interact_rect.contains(pos)))
-                {
+                if self.drag.is_none() && self.others.is_none() && (captured || coalesced) {
                     self.cancelled = false;
-                    self.drag = Some(Drag::new(pos, contact, rows, track, slop));
+                    self.drag = Some(Drag::new(pos, global, contact, rows, track, slop));
                 }
                 continue;
             }
@@ -808,20 +964,27 @@ impl Gesture {
             if drag.contact != contact {
                 continue;
             }
-            let delta = pos - drag.start;
-            if !segmented && delta.y.abs() > 8. && delta.y.abs() > delta.x.abs() {
+            // Compose maps both samples into the current layer. A moving
+            // parent changes the local chip position, not finger travel.
+            let previous = to_local * std::mem::replace(&mut drag.previous_global, global);
+            let delta = pos - previous;
+            drag.motion += delta;
+            if !segmented && drag.motion.y.abs() > 8. && drag.motion.y.abs() > drag.motion.x.abs() {
                 self.drag = None;
                 self.cancelled = true;
                 continue;
             }
-            drag.update(pos, rows, track, ui.pixels_per_point());
+            drag.update(pos, delta.x, rows, track, ui.pixels_per_point());
             if phase == TouchPhase::End {
                 activations.push((order, drag.preview));
                 self.drag = None;
             }
         }
-        if release && !ui.input(|i| i.pointer.primary_down()) {
+        if release && !held {
             self.drag = None;
+        }
+        if !any_touches {
+            self.others = None;
         }
     }
 }
@@ -832,9 +995,10 @@ type Contact = (egui::TouchDeviceId, egui::TouchId);
 struct Drag {
     contact: Option<Contact>,
     long_touch: bool,
-    start: Pos2,
-    last_x: f32,
+    previous_global: Pos2,
+    motion: Vec2,
     down_x: f32,
+    down_width: f32,
     stride: f32,
     grab: f32,
     current: usize,
@@ -879,7 +1043,14 @@ fn button_bounds(ui: &Ui) -> Rect {
 }
 
 impl Drag {
-    fn new(start: Pos2, contact: Option<Contact>, rows: &[Rect], track: Track, slop: f32) -> Self {
+    fn new(
+        start: Pos2,
+        global: Pos2,
+        contact: Option<Contact>,
+        rows: &[Rect],
+        track: Track,
+        slop: f32,
+    ) -> Self {
         let down_x = track.x(start.x);
         let stride = rows
             .get(1)
@@ -889,9 +1060,10 @@ impl Drag {
         Self {
             contact,
             long_touch: false,
-            start,
-            last_x: start.x,
+            previous_global: global,
+            motion: Vec2::ZERO,
             down_x,
+            down_width: track.rect.width(),
             stride,
             grab: down_x - edges[0],
             current,
@@ -904,16 +1076,23 @@ impl Drag {
         }
     }
 
-    fn update(&mut self, pos: Pos2, rows: &[Rect], track: Track, density: f32) {
+    fn update(&mut self, pos: Pos2, pointer_delta: f32, rows: &[Rect], track: Track, density: f32) {
         // Selection uses the down-time geometry, including the last motion
         // reported with Up. Only the moving chip follows a resized track.
-        let dx = track.delta(pos.x - self.start.x);
+        let dx = track.delta(self.motion.x);
         let next = (((self.down_x + dx) / self.stride) as usize).min(rows.len() - 1);
-        let delta = track.delta(pos.x - self.last_x);
+        let delta = track.delta(pointer_delta);
         self.past_slop |= dx.abs() >= self.slop;
         if self.past_slop {
             let width = rows[next].width();
-            let left = (track.x(pos.x) - self.grab).clamp(0., (track.rect.width() - width).max(0.));
+            // GlassSegmentedTabRow.logicalX captures the width at down.
+            // A resize changes the live slot and clamp, not that RTL origin.
+            let x = if track.rtl {
+                self.down_width - (pos.x - track.rect.left())
+            } else {
+                track.x(pos.x)
+            };
+            let left = (x - self.grab).clamp(0., (track.rect.width() - width).max(0.));
             let right = left + width;
             self.following = next == self.current;
             self.current = next;
@@ -937,7 +1116,6 @@ impl Drag {
             ];
         }
         self.preview = next;
-        self.last_x = pos.x;
     }
 }
 
@@ -963,9 +1141,17 @@ impl GlassTabRow<'_> {
         // destination. Only a real activation can replace that value.
         let mut activations = Vec::new();
         let frame = ui.ctx().cumulative_frame_nr();
-        let gesture_id = id.with((draggable, self.gap.map(f32::to_bits)));
+        // The segmented pointerInput key includes the gap in physical
+        // pixels. A density change cancels the old press, a resize does not.
+        let gap_key = if segmented {
+            Some((self.gap.unwrap_or(8.) * ui.pixels_per_point()).to_bits())
+        } else {
+            self.gap.map(f32::to_bits)
+        };
+        let gesture_id = id.with((draggable, gap_key));
         let previous = previous_frame::<Gesture>(ui, gesture_id);
-        let fresh = previous.is_none_or(|g| g.frame != frame);
+        let mounted = previous.is_some();
+        let fresh = previous.as_ref().is_none_or(|g| g.frame != frame);
         let mut gesture = previous.unwrap_or_default();
         let (press, release, cancel, key_down) = ui.input(|input| {
             (
@@ -992,7 +1178,7 @@ impl GlassTabRow<'_> {
             cancel || !ui.is_enabled() || !ui.memory(|m| m.allows_interaction(ui.layer_id()));
         if press && fresh {
             gesture.cancelled = false;
-        } else if previous.is_none() {
+        } else if !mounted {
             // A pill returning from outside the viewport cannot claim the
             // release of a press from its previous appearance.
             gesture.cancelled = true;
@@ -1063,6 +1249,7 @@ impl GlassTabRow<'_> {
         if cancel {
             gesture.cancelled = true;
             gesture.drag = None;
+            gesture.others = None;
             gesture.armed = None;
         } else if fresh {
             if let Some(next) = keyboard(ui, &hits, rtl, &mut gesture.armed, &mut activations) {
@@ -1099,7 +1286,7 @@ impl GlassTabRow<'_> {
         if fresh {
             activations.sort_unstable_by_key(|&(order, _)| order);
             for &(_, index) in &activations {
-                if *self.selected != index {
+                if !self.controlled && *self.selected != index {
                     *self.selected = index;
                     response.mark_changed();
                     ui.ctx().request_repaint();
@@ -1118,11 +1305,10 @@ impl GlassTabRow<'_> {
             }
         }
         gesture.frame = frame;
-        publish(ui, gesture_id, gesture);
         let selected = (*self.selected).min(count - 1);
 
         let p = crate::Colors::of(ui);
-        let colors = self.colors(&p);
+        let colors = self.resolved_colors(&p);
         let enabled = crate::nav::paint_enabled(ui);
         let outset = if self.shadow { SHADOW_PADDING } else { 0. };
         let visible = ui.is_rect_visible(rect.expand(outset));
@@ -1133,7 +1319,11 @@ impl GlassTabRow<'_> {
         } else {
             0.
         };
-        let ramp = tween(ui, id.with("material"), target, now, 0.45, |a, b, t| {
+        // The row remembers these animations independently of the hit
+        // regions. Changing the tab count retargets a live pair of springs
+        // and must not complete a simultaneous material fade.
+        let motion = response.id.with(("glass_tabs.motion", self.mode));
+        let ramp = tween(ui, motion, target, now, 0.45, |a, b, t| {
             egui::lerp(a..=b, t)
         });
         let ramp = if self.texture.is_some() && ramp > 0.001 {
@@ -1143,7 +1333,8 @@ impl GlassTabRow<'_> {
         };
         if segmented && visible {
             let _ = Face {
-                rest: colors.rest,
+                rest: Some(colors.rest),
+                unselected: Color32::TRANSPARENT,
                 fill: Color32::TRANSPARENT,
                 overlay: Color32::TRANSPARENT,
                 ramp,
@@ -1151,35 +1342,37 @@ impl GlassTabRow<'_> {
                 dark: p.dark,
             }
             .paint(self, ui, id, rect);
-            let aim = gesture
-                .drag
-                .map_or(edges(rows[selected], track.rect), |d| d.edges);
-            let mut indicator =
-                previous_frame::<Indicator>(ui, id).unwrap_or_else(|| Indicator::new(aim));
+            let [rest, pressed] = self.indicator_fills(colors.selected, p.dark);
+            let mut indicator = previous_frame::<Indicator>(ui, motion)
+                .unwrap_or_else(|| Indicator::new(edges(rows[selected], track.rect)));
             let (chip, press) = indicator.update(
                 ui,
                 track.rect,
-                aim,
                 rows[selected],
                 gesture.drag,
                 now.is_some(),
+                f32::from(rest.a().abs_diff(pressed.a())) / 255.,
             );
             if now.is_some() {
-                publish(ui, id, indicator);
+                publish(ui, motion, indicator);
             }
-            let alpha = if p.dark {
-                egui::lerp(0.133..=0.26, press)
-            } else {
-                egui::lerp(0.06..=0.14, press)
-            };
             fill_squircle(
                 ui.painter(),
                 track.place(chip),
                 chip.height() / 2.,
-                colors.selected.gamma_multiply(alpha),
+                rest.lerp_to_gamma(pressed, press),
             );
         }
+        let unselected = self.colors.container_color.unwrap_or(Color32::TRANSPARENT);
+        let resting_rim = self
+            .colors
+            .resting_stroke_alpha
+            .filter(|value| value.is_finite())
+            .unwrap_or(f32::from(!self.neutral))
+            .clamp(0., 1.);
+        let overlay_color = self.pill_overlay(p.dark);
         let styles = TextStyles::of(ui);
+        let platform = uses_platform_metrics(ui);
         let text_padding = vec2(
             platform_dp(ui, SIDE),
             if segmented { 0. } else { platform_dp(ui, 6.) },
@@ -1220,24 +1413,24 @@ impl GlassTabRow<'_> {
                     || (!draggable && hit.is_pointer_button_down_on()));
             let mut edge = None;
             if !segmented {
-                let rest = if active {
-                    Color32::TRANSPARENT
-                } else {
-                    colors.rest
-                };
-                let rim = if self.neutral || matches!(self.edge, Edge::Off) {
+                let rim = if matches!(self.edge, Edge::Off)
+                    || self.neutral && self.colors.resting_stroke_alpha.is_none()
+                {
                     0.
                 } else {
-                    animate(ui, motion_id.with("rim"), !active, now)
+                    tween(
+                        ui,
+                        motion_id.with("rim"),
+                        if active { 0. } else { resting_rim },
+                        now,
+                        0.15,
+                        |a, b, t| egui::lerp(a..=b, nav_content(t)),
+                    )
                 };
                 let fill = tint(
                     ui,
                     motion_id.with("fill"),
-                    if active {
-                        colors.selected
-                    } else {
-                        Color32::TRANSPARENT
-                    },
+                    if active { colors.selected } else { unselected },
                     now,
                 );
                 let overlay = Indication::overlay(
@@ -1249,11 +1442,12 @@ impl GlassTabRow<'_> {
                         hit.hovered() && gesture.drag.is_none(),
                         hit.has_focus(),
                     ],
-                    p.dark,
+                    overlay_color,
                     now,
                 );
                 edge = Face {
-                    rest,
+                    rest: (!active).then_some(colors.rest),
+                    unselected,
                     fill,
                     overlay,
                     ramp,
@@ -1296,11 +1490,22 @@ impl GlassTabRow<'_> {
                 };
                 let text = label(ui, self.labels[i], style, inner.width());
                 let h = style.line_height_for(ui);
-                let pos = if text.job.halign == Align::Min {
+                let pos = if platform {
                     let ppp = ui.pixels_per_point();
+                    // Compose measures the paragraph in whole pixels and
+                    // rounds its placement before centering the ink. An
+                    // ellipsized line already fills its constrained box.
+                    let width = if text.elided {
+                        inner.width()
+                    } else {
+                        style
+                            .single_line_width(ui, self.labels[i])
+                            .unwrap_or_else(|| text.size().x)
+                            .min(inner.width())
+                    };
                     row.min
                         + vec2(
-                            centered(row.width() - text.size().x, ppp),
+                            centered(row.width() - width, ppp) + width * 0.5,
                             centered(row.height() - h, ppp),
                         )
                 } else {
@@ -1313,6 +1518,7 @@ impl GlassTabRow<'_> {
             }
             *response |= hit;
         }
+        publish(ui, gesture_id, gesture);
     }
 }
 
@@ -1333,7 +1539,11 @@ impl Spring {
         }
     }
 
-    fn advance(&mut self, end: f32, (damping, period): (f64, f64), dt: f32) -> bool {
+    fn advance(&mut self, end: f32, spec: (f64, f64), dt: f32) -> bool {
+        self.step(end, spec, dt, 0.001)
+    }
+
+    fn step(&mut self, end: f32, (damping, period): (f64, f64), dt: f32, threshold: f64) -> bool {
         let target = f64::from(end);
         let x = self.value - target;
         let v = self.velocity;
@@ -1349,7 +1559,15 @@ impl Spring {
         let s = if freq == 0. { dt } else { sin / freq };
         self.value = target + envelope * (x * cos + (v + decay * x) * s);
         self.velocity = envelope * (v * cos - (omega * omega * x + decay * v) * s);
-        if (self.value - target).abs() < 0.001 && self.velocity.abs() < omega * 0.001 {
+        let offset = self.value - target;
+        let settled = if freq == 0. {
+            offset.abs() <= threshold && self.velocity.abs() <= omega * threshold
+        } else {
+            // A spring passing its target at speed still has visible travel.
+            let y = (self.velocity + decay * offset) / freq;
+            offset * offset + y * y <= threshold * threshold
+        };
+        if settled {
             *self = Self::at(end);
             return false;
         }
@@ -1374,18 +1592,20 @@ impl Indication {
         id: Id,
         hit: &Response,
         mut active: [bool; 3],
-        dark: bool,
+        overlay: Color32,
         now: Option<f64>,
     ) -> Color32 {
         if !hit.enabled() {
             return Color32::TRANSPARENT;
         }
         let target = |[press, hover, focus]: [bool; 3]| {
-            f32::from(press) * if dark { 0.16 } else { 0.05 }
+            (f32::from(press) * (f32::from(overlay.a()) / 255.)
                 + f32::from(hover) * 0.08
-                + f32::from(focus) * 0.08
+                + f32::from(focus) * 0.08)
+                .min(1.)
         };
-        let color = if dark { Color32::WHITE } else { Color32::BLACK };
+        let [r, g, b, _] = overlay.to_srgba_unmultiplied();
+        let color = Color32::from_rgb(r, g, b);
         let Some(now) = now else {
             return color.gamma_multiply(target(active));
         };
@@ -1440,7 +1660,7 @@ fn pill_feedback_combines_focus_and_hover_and_holds_a_short_press() {
                 if clicked {
                     hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
                 }
-                result = Indication::overlay(ui, hit.id, &hit, active, dark, time);
+                result = Indication::overlay(ui, hit.id, &hit, active, default_overlay(dark), time);
             });
         });
         result
@@ -1471,6 +1691,37 @@ fn pill_feedback_combines_focus_and_hover_and_holds_a_short_press() {
 }
 
 #[test]
+fn fixed_pills_use_the_overlay_hue_but_scrollable_pills_use_miuix_indication() {
+    let red = Color32::from_rgba_premultiplied(90, 0, 0, 90);
+    for scroll in [false, true] {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let overlay = GlassTabRow::new(&mut 0, &["A"])
+                    .scrollable(scroll)
+                    .colors(GlassTabColors {
+                        pressed_overlay_color: Some(red),
+                        ..Default::default()
+                    })
+                    .pill_overlay(true);
+                let hit = ui.allocate_response(vec2(80., 40.), Sense::click());
+                let draw = |state| Indication::overlay(ui, hit.id, &hit, state, overlay, None);
+                if scroll {
+                    assert_eq!(draw([true, false, false]), Color32::from_black_alpha(20));
+                    assert_eq!(draw([false, true, false]), Color32::from_black_alpha(20));
+                } else {
+                    assert_eq!(draw([true, false, false]), red);
+                    assert_eq!(
+                        draw([false, true, false]),
+                        Color32::from_rgba_premultiplied(20, 0, 0, 20)
+                    );
+                }
+            });
+        });
+    }
+}
+
+#[test]
 fn wide_indicator_reaches_exact_rest_at_high_refresh_rates() {
     for hz in [60, 120, 144, 240] {
         let dt = 1. / hz as f32;
@@ -1488,6 +1739,19 @@ fn wide_indicator_reaches_exact_rest_at_high_refresh_rates() {
     }
 }
 
+// FloatSpringSpec truncates cumulative play time to whole milliseconds.
+// Edge Animatables and the two animate*AsState properties start separately.
+#[derive(Clone, Copy, Default)]
+struct PlayTime(u32);
+
+impl PlayTime {
+    fn step(&mut self, dt: f32) -> f32 {
+        let ns = (f64::from(dt.clamp(0., 4.)) * 1e9).round() as u32 + self.0;
+        self.0 = ns % 1_000_000;
+        (ns / 1_000_000) as f32 * 0.001
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Indicator {
     sides: [Spring; 2],
@@ -1496,6 +1760,11 @@ struct Indicator {
     following: bool,
     amount: Spring,
     inset: Spring,
+    running: [bool; 2],
+    edge_time: [PlayTime; 2],
+    held: bool,
+    pending: bool,
+    press_time: PlayTime,
     frame: u64,
 }
 
@@ -1508,23 +1777,67 @@ impl Indicator {
             following: false,
             amount: Spring::default(),
             inset: Spring::default(),
+            running: [false; 2],
+            edge_time: [PlayTime::default(); 2],
+            held: false,
+            pending: false,
+            press_time: PlayTime::default(),
             frame: u64::MAX,
         }
+    }
+
+    fn step_press(&mut self, pressed: bool, dt: f32, fill_span: f32, inset_span: f32) -> bool {
+        // animate*AsState samples the previous animation on the release frame,
+        // then starts the replacement at the displayed value with zero velocity.
+        let mut moving = std::mem::take(&mut self.pending);
+        if !moving {
+            let dt = self.press_time.step(dt);
+            let previous = f32::from(self.held);
+            // The visibility threshold applies to the actual color/scale,
+            // not the normalized progress shared by light and dark tracks.
+            let threshold = |span: f32| 0.01 / f64::from(span.max(0.01));
+            moving = self.amount.step(
+                previous,
+                if self.held { (1., 0.2) } else { (0.95, 0.35) },
+                dt,
+                threshold(fill_span),
+            );
+            moving |= self.inset.step(
+                previous,
+                if self.held { (0.99, 0.15) } else { (0.99, 0.3) },
+                dt,
+                threshold(inset_span),
+            );
+        }
+        if pressed != self.held {
+            self.held = pressed;
+            self.press_time = PlayTime::default();
+            self.amount.velocity = 0.;
+            self.inset.velocity = 0.;
+            let target = if pressed { 1. } else { 0. };
+            moving = self.amount.value != target || self.inset.value != target;
+            self.pending = moving;
+        }
+        moving
     }
 
     fn update(
         &mut self,
         ui: &Ui,
         track: Rect,
-        target: [f32; 2],
         selected: Rect,
         drag: Option<Drag>,
         animated: bool,
+        fill_span: f32,
     ) -> (Rect, f32) {
         let frame = ui.ctx().cumulative_frame_nr();
         let pressed = drag.is_some();
-        let amount = f32::from(pressed);
-        if self.target != target {
+        let target = drag.map_or(edges(selected, track), |d| d.edges);
+        let density = ui.pixels_per_point();
+        let inset_span = 1. - crate::glass_press_scale(track.height(), 1.);
+        let changed = self.target != target;
+        if changed {
+            self.edge_time = [PlayTime::default(); 2];
             let forward = drag
                 .filter(|d| d.past_slop)
                 .map_or(f64::from(target[0]) > self.sides[0].value, |d| d.forward);
@@ -1534,8 +1847,8 @@ impl Indicator {
         }
         if !animated {
             self.sides = target.map(Spring::at);
-            self.inset = Spring::at(amount);
-            self.amount = Spring::at(amount);
+            self.inset = Spring::at(f32::from(pressed));
+            self.amount = self.inset;
         } else if self.frame != frame {
             let dt = ui.input(|input| input.stable_dt);
             let mut moving = false;
@@ -1547,17 +1860,23 @@ impl Indicator {
                 } else {
                     (0.75, 0.5)
                 };
-                moving |= side.advance(target[i], spec, dt);
+                // A pointer starts an idle Animatable at play time zero.
+                // An interrupted edge keeps its velocity and samples this tick.
+                let step = if pressed && changed && !self.running[i] {
+                    0.
+                } else {
+                    self.edge_time[i].step(dt)
+                };
+                self.running[i] = side.step(target[i], spec, step, 0.01 / f64::from(density));
+                moving |= self.running[i];
             }
-            moving |=
-                self.amount
-                    .advance(amount, if pressed { (1., 0.2) } else { (0.95, 0.35) }, dt);
-            moving |=
-                self.inset
-                    .advance(amount, if pressed { (0.99, 0.15) } else { (0.99, 0.3) }, dt);
+            moving |= self.step_press(pressed, dt, fill_span, inset_span);
             if moving {
                 ui.ctx().request_repaint();
             }
+        } else if changed {
+            // A host may accept a controlled request during a second layout.
+            ui.ctx().request_repaint();
         }
         self.frame = frame;
         let [left, right] = if self.sides[0].value < self.sides[1].value {
@@ -1567,7 +1886,6 @@ impl Indicator {
         };
         // Round both physical edges before applying the press transform,
         // as navigationIndicatorBounds + placeRelative do in Compose.
-        let density = ui.pixels_per_point();
         let pixel = |x: f32| (x * density).round() / density;
         let left = pixel(left.clamp(0., track.width()));
         let right = pixel(right.clamp(0., track.width())).max(left);
@@ -1575,10 +1893,7 @@ impl Indicator {
             track.min + vec2(left, 0.),
             vec2(right - left, track.height()),
         );
-        let inset = (1. - crate::glass_press_scale(track.height(), 1.))
-            * track.height()
-            * self.inset.value as f32
-            * 0.5;
+        let inset = inset_span * track.height() * self.inset.value as f32 * 0.5;
         // Only scaleX is constrained by a narrow chip. ScaleY is always
         // the press scale of the full track height.
         let chip = chip.shrink2(vec2(inset.clamp(0., chip.width() * 0.5), inset));

@@ -241,6 +241,79 @@ fn text_buttons_wrap_without_reducing_the_legacy_single_line_hit_bounds() {
 }
 
 #[test]
+fn card_overrides_are_local_and_the_insets_stay_inside_the_hit_target() {
+    let colors = Colors::fixed(false);
+    let fill = Color32::from_black_alpha(64);
+    for clickable in [false, true] {
+        let ctx = Context::default();
+        colors.apply(&ctx);
+        let draw = |time, events| {
+            render(&ctx, 320., time, events, |ui| {
+                let body = |ui: &mut Ui| {
+                    let text = Text::new("Body").layout(ui, Vec2::INFINITY);
+                    let ink = text.galley.job.sections[0].format.color;
+                    let rect = ui.allocate_space(vec2(ui.available_width(), 44.)).1;
+                    (rect, ink)
+                };
+                let margin = Margin {
+                    left: 13,
+                    right: 19,
+                    top: 7,
+                    bottom: -2,
+                };
+                let custom = Card::new()
+                    .padding(4)
+                    .inside_margin(margin)
+                    .corner_radius(9.)
+                    .squircle_enabled(false)
+                    .color(fill)
+                    .content_color(Color32::BLUE)
+                    .clickable(clickable)
+                    .long_press(clickable)
+                    .show(ui, body);
+                let sibling = Card::new().inside_margin(margin).padding(3).show(ui, body);
+                assert_eq!(crate::text::content_color(ui), colors.on_background);
+                (custom, sibling)
+            })
+        };
+        let ((custom, sibling), output) = draw(0., vec![]);
+        let a = custom.response.rect;
+        let b = sibling.response.rect;
+        assert_eq!(a.size(), vec2(320., 51.));
+        assert_eq!(
+            custom.inner,
+            (
+                Rect::from_min_max(a.min + vec2(13., 7.), a.max - vec2(19., 0.)),
+                Color32::BLUE
+            )
+        );
+        assert_eq!(sibling.inner, (b.shrink(3.), colors.on_surface_container));
+        let mut paths = output.shapes.iter().filter_map(|entry| {
+            let shape = match &entry.shape {
+                Shape::Vec(layers) => layers.first()?,
+                shape => shape,
+            };
+            match shape {
+                Shape::Path(path) => Some((path.fill, path.points.clone())),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            paths.next(),
+            Some((fill, Squircle::new(false).points(a, 9.)))
+        );
+        assert_eq!(
+            paths.next(),
+            Some((colors.surface_container, Squircle::default().points(b, 16.)))
+        );
+        let in_margin = a.left_center() + vec2(5., 0.);
+        let ((custom, sibling), _) = draw(0.1, click(in_margin));
+        assert_eq!(custom.response.clicked(), clickable);
+        assert!(!sibling.response.clicked());
+    }
+}
+
+#[test]
 fn card_clicks_are_independent_of_feedback_and_child_activation() {
     for feedback in [
         PressFeedbackType::None,

@@ -365,6 +365,8 @@ impl<'a> TopAppBar<'a> {
         let rtl = ui.layout().prefer_right_to_left();
         let builder = UiBuilder::new()
             .id_salt(("top_app_bar", ui.next_auto_id()))
+            // Trailing controls pack inward, opposite the reading direction.
+            .ui_stack_info(crate::menus::direction_info(rtl))
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
             .sense(Sense::click());
         let response = ui
@@ -386,25 +388,13 @@ impl<'a> TopAppBar<'a> {
             self.subtitle_color
                 .unwrap_or(colors.on_surface_variant_summary),
         ];
-        let frame = ui.ctx().cumulative_frame_nr();
-        let now = ui.input(|i| i.time);
-        let animate = ui.style().animation_time > 0.;
-        let enabled = [
-            animate,
-            animate && self.expandable && !self.small,
-            animate && !self.subtitle.is_empty(),
-        ];
-        let key = ui.id().with("title-colors");
-        let ([title, large, subtitle], active) = ui.data_mut(|data| {
-            let state = data
-                .get_temp_mut_or_insert_with(key, || targets.map(|c| TitleTint::still(c, frame)));
-            let values =
-                std::array::from_fn(|i| state[i].sample(targets[i], frame, now, enabled[i]));
-            (values, state.iter().any(|tint| tint.from != tint.to))
-        });
-        if active {
-            ui.ctx().request_repaint();
-        }
+        let [title, large, subtitle] = title_colors(
+            ui,
+            ui.id(),
+            targets,
+            self.expandable && !self.small,
+            !self.subtitle.is_empty(),
+        );
         self.title_color = Some(title);
         self.large_title_color = Some(large);
         self.subtitle_color = Some(subtitle);
@@ -574,6 +564,32 @@ fn controls(ui: &mut Ui, rect: Rect, rtl: bool, add: impl FnOnce(&mut Ui)) -> f3
     slot.min_size().x.min(rect.width())
 }
 
+// Ordinary and transparent headers both delegate their three text roles to
+// TopAppBarLayout. Keep the same animation clock for both implementations.
+pub(crate) fn title_colors(
+    ui: &Ui,
+    id: egui::Id,
+    targets: [Color32; 3],
+    large: bool,
+    subtitle: bool,
+) -> [Color32; 3] {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let animate = ui.style().animation_time > 0.;
+    let enabled = [animate, animate && large, animate && subtitle];
+    let key = id.with("title-colors");
+    let (values, active) = ui.data_mut(|data| {
+        let state =
+            data.get_temp_mut_or_insert_with(key, || targets.map(|c| TitleTint::still(c, frame)));
+        let values = std::array::from_fn(|i| state[i].sample(targets[i], frame, now, enabled[i]));
+        (values, state.iter().any(|tint| tint.from != tint.to))
+    });
+    if active {
+        ui.ctx().request_repaint();
+    }
+    values
+}
+
 /// Both variants share TopAppBarLayout's independent title and subtitle metrics.
 #[derive(Clone)]
 pub(crate) struct Titles {
@@ -588,6 +604,7 @@ pub(crate) struct TitleLine {
     style: TextStyle,
     width: f32,
     height: f32,
+    overflow: bool,
 }
 
 // Reuse the shaped title and the host's measured advances while the header
@@ -635,7 +652,7 @@ impl Titles {
         Self::colored(ui, title, subtitle, width, large, None, None)
     }
 
-    fn colored(
+    pub(crate) fn colored(
         ui: &Ui,
         title: &str,
         subtitle: &str,
@@ -698,17 +715,37 @@ impl Titles {
         }
         let measure_width = pixel_snap && (!large || rtl);
         let line = |text: &str, style: TextStyle, color, wrap| {
-            let galley = crate::typography::app_bar_line(ui, text, style, color, width, wrap);
-            let measured = if measure_width && !galley.elided && galley.rows.len() == 1 {
+            let mut galley = crate::typography::app_bar_line(ui, text, style, color, width, wrap);
+            let mut measured = if measure_width && !galley.elided && galley.rows.len() == 1 {
                 style.single_line_width(ui, text)
             } else {
                 None
             };
+            // The complete title can pass egui's half-point tolerance even
+            // when it exceeds the available physical pixels. In that case
+            // we need both the marker and the overflow flag for alignment.
+            if !wrap
+                && !galley.elided
+                && measured.map_or_else(
+                    || {
+                        // Without a shaped width, egui can still leave one
+                        // oversized glyph on the first and only row.
+                        galley.size().x > width
+                            && matches!(galley.rows.as_slice(), [row] if row.glyphs.len() == 1)
+                    },
+                    |w| (w * scale).round() > (width * scale).round(),
+                )
+                && let Some(truncated) = crate::typography::fit_title_ellipsis(ui, &galley, width)
+            {
+                galley = truncated;
+                measured = None;
+            }
             // The two Text placeables have independent integer heights. Restore
             // them before interpolation so egui's logical grid cannot move the
             // collapse boundary or the subtitle by one physical pixel.
             let height = galley.size().y;
             TitleLine {
+                overflow: galley.size().x > width,
                 width: measured.unwrap_or_else(|| galley.size().x).min(width),
                 height: if pixel_snap {
                     (height * scale).round() / scale
@@ -819,6 +856,19 @@ impl Titles {
 impl TitleLine {
     pub(crate) fn paint(&self, ui: &Ui, painter: &egui::Painter, top: egui::Pos2) {
         let line = &self.galley;
+        // BasicText clips overflow to its own measured width inside the
+        // bar viewport. egui keeps at least one glyph (or the ellipsis)
+        // even when that glyph alone exceeds the space between controls.
+        let clipped;
+        let painter = if self.overflow {
+            clipped = painter.with_clip_rect(Rect::from_x_y_ranges(
+                top.x..=top.x + self.width,
+                painter.clip_rect().y_range(),
+            ));
+            &clipped
+        } else {
+            painter
+        };
         let origin = top
             + vec2(
                 -line.rect.left(),
@@ -1291,6 +1341,163 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn short_overflow_keeps_a_single_cached_marker_and_the_source_title() {
+        for platform in [false, true] {
+            let ctx = egui::Context::default();
+            if platform {
+                let mut defs = egui::FontDefinitions::default();
+                defs.families
+                    .insert(FontWeight::Normal.family(), vec!["Hack".into()]);
+                ctx.set_fonts(defs);
+                crate::typography::set_platform_metrics(&ctx, true);
+            }
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for align in [Align::Min, Align::Max] {
+                        ui.with_layout(Layout::top_down(align), |ui| {
+                            for title in ["W", "Б", "WWWW"] {
+                                let narrow = Titles::layout(ui, title, "", 1., false);
+                                let line = &narrow.title.galley;
+                                assert!(narrow.elided() && narrow.title.overflow);
+                                assert_eq!(line.text(), title);
+                                assert_eq!(line.rows[0].text(), "…");
+                                let again = Titles::layout(ui, title, "", 1., false);
+                                assert!(Arc::ptr_eq(line, &again.title.galley));
+                                assert!(!Titles::layout(ui, title, "", 400., false).elided());
+                            }
+                        });
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn compact_title_elides_when_the_whole_run_exceeds_the_slot_by_one_pixel() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        defs.families
+            .insert(FontWeight::Normal.family(), vec!["Hack".into()]);
+        ctx.set_fonts(defs);
+        crate::typography::set_platform_metrics(&ctx, true);
+        for scale in [1., 1.25, 2.25] {
+            let mut raw = egui::RawInput::default();
+            raw.viewports
+                .get_mut(&raw.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let style = TextStyle::new(20.).medium();
+                    let title = "MMMMMM";
+                    let fit = style.single_line_width(ui, title).unwrap();
+                    assert!(!Titles::layout(ui, title, "", fit, false).elided());
+                    let width = fit - 1. / scale;
+                    let group = Titles::layout(ui, title, "", width, false);
+                    assert!(group.elided());
+                    assert_eq!(group.title.galley.text(), title);
+                    assert_eq!(group.title.galley.job.wrap.max_width, width);
+                    let visible = group.title.galley.rows[0].text();
+                    assert_eq!(visible, "MMMM…");
+                    assert!(style.single_line_width(ui, &visible).unwrap() <= width);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn oversize_ellipsis_and_subtitle_glyphs_stay_between_both_control_slots() {
+        let title = "Wide heading · 标题 · عنوان";
+        let subtitle = "W字";
+        for rtl in [false, true] {
+            for variant in 0..3 {
+                let ctx = egui::Context::default();
+                ctx.style_mut(|s| s.animation_time = 0.);
+                // Exactly one point remains between the back button,
+                // two actions and their title gaps in each bar.
+                let width = if variant == 2 { 189. } else { 177. };
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 300.))),
+                    ..Default::default()
+                };
+                let (mut back, mut inner) = (Rect::NOTHING, Rect::NOTHING);
+                let out = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            ui.with_layout(
+                                Layout::top_down(if rtl { Align::Max } else { Align::Min }),
+                                |ui| {
+                                    if variant == 2 {
+                                        crate::GlassTopAppBar::new(title)
+                                            .subtitle(subtitle)
+                                            .expandable(false)
+                                            .show(
+                                                ui,
+                                                |slot| {
+                                                    back = slot
+                                                        .icon_button(
+                                                            crate::Symbol::ChevronBackward,
+                                                            "Back",
+                                                        )
+                                                        .rect
+                                                },
+                                                |slot| {
+                                                    slot.icon_button(crate::Symbol::More, "More");
+                                                    inner = slot
+                                                        .icon_button(
+                                                            crate::Symbol::Search,
+                                                            "Search",
+                                                        )
+                                                        .rect;
+                                                },
+                                            );
+                                    } else {
+                                        let bar = TopAppBar::new(title)
+                                            .subtitle(subtitle)
+                                            .expandable(false);
+                                        let bar = if variant == 1 { bar.small() } else { bar };
+                                        bar.show(
+                                            ui,
+                                            |slot| {
+                                                back = slot
+                                                    .add(crate::IconButton::new("<", "Back"))
+                                                    .rect
+                                            },
+                                            |slot| {
+                                                slot.add(crate::IconButton::new("+", "More"));
+                                                inner = slot
+                                                    .add(crate::IconButton::new("*", "Search"))
+                                                    .rect;
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                });
+                let (left, right) = if rtl { (inner, back) } else { (back, inner) };
+                let start = left.right() + CONTROL_GAP;
+                let end = right.left() - CONTROL_GAP;
+                assert_eq!(end - start, 1.);
+                let mut count = 0;
+                for item in out.shapes {
+                    if let egui::Shape::Text(t) = item.shape
+                        && [title, subtitle].contains(&t.galley.text())
+                    {
+                        assert!(t.galley.size().x > end - start);
+                        assert_eq!(t.galley.elided, t.galley.text() == title);
+                        assert_eq!(item.clip_rect.left(), start);
+                        assert_eq!(item.clip_rect.right(), end);
+                        count += 1;
+                    }
+                }
+                assert_eq!(count, 2);
+            }
+        }
     }
 
     #[test]

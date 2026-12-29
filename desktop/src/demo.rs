@@ -12,15 +12,17 @@ mod header;
 #[cfg(test)]
 mod nav_tests;
 mod rail;
+mod reveal;
+pub(crate) use reveal::Reveal;
 #[cfg(test)]
 mod settings_navigation_tests;
 const LABELS: [&str; 5] = ["Home", "Icon", "Color", "TextStyle", "Settings"];
 const ICONS: [Symbol; 5] = [
-    Symbol::HomeScreen,
+    Symbol::HomeFill,
     Symbol::Photos,
     Symbol::DecorationMaintenance,
     Symbol::Book,
-    Symbol::AppSettings,
+    Symbol::SettingsFill,
 ];
 pub(crate) const BACKDROP: egui::TextureId = egui::TextureId::User(u64::MAX - 1);
 pub struct Demo {
@@ -29,6 +31,7 @@ pub struct Demo {
     home: Home,
     catalog: Pages,
     settings: Settings,
+    dark_start: bool,
     settings_nav: crate::settings::SettingsNavigation,
     options: Options,
     pub routes: crate::routes::Routes,
@@ -50,6 +53,7 @@ impl Demo {
             home: Home::default(),
             catalog: Pages::default(),
             settings,
+            dark_start: false,
             settings_nav: Default::default(),
             options: Options::default(),
             routes: Default::default(),
@@ -64,6 +68,14 @@ impl Demo {
     }
     pub(crate) fn transition_style(&mut self, style: usize) {
         self.settings.transition_style = style;
+    }
+    pub(crate) fn density_scale(&self) -> f32 {
+        self.settings.applied_scale / 100.
+    }
+    // --dark overrides the launch appearance only. Keep the real OS
+    // preference available if the user re-enables Follow System.
+    pub(crate) fn native_launch(&mut self) {
+        self.dark_start = self.settings.follow_system && self.settings.dark;
     }
     pub fn fixed_theme(&mut self) {
         self.settings.follow_system = false;
@@ -90,7 +102,15 @@ impl Demo {
 
     pub fn show(&mut self, ctx: &Context) {
         miuix::typography::set_platform_metrics(ctx, !self.readme);
-        self.settings.sync_system(ctx);
+        miuix::symbols::set_desktop_coverage(ctx, !self.readme);
+        if self.dark_start
+            && (!self.settings.follow_system || ctx.system_theme() != Some(egui::Theme::Light))
+        {
+            self.dark_start = false;
+        }
+        if !self.dark_start {
+            self.settings.sync_system(ctx);
+        }
         miuix::set_scroll_end_haptic(ctx, self.settings.scroll_end_haptic);
         let s = &mut self.settings;
         let controller = s.controller(s.dark);
@@ -101,6 +121,7 @@ impl Demo {
         let mut routes = std::mem::take(&mut self.routes);
         routes.start_inset = layout.start;
         routes.title_obstruction = layout.obstruction;
+        routes.bar_top = layout.bar_top();
         routes.search_insets = [layout.safe_top, layout.search_top()];
         routes.show_top_app_bar = s.top;
         routes.glass_top = s.glass_top;
@@ -114,19 +135,9 @@ impl Demo {
         // A pointer side button is still readable after the outer display
         // has popped. Take the owner before dispatch, not during repaint.
         let home_owns_back = routes.home_active();
-        let covered = routes.present(ctx, p, |routes| {
+        routes.present(ctx, p, |routes| {
             self.shell(ctx, routes, colors, p, home_owns_back, layout)
         });
-        if covered && layout.start > 0. {
-            // Pushed pages still share the surface under the glass overlay.
-            let mut gutter = layout.screen;
-            gutter.max.x = gutter.min.x + layout.start;
-            egui::Painter::new(ctx.clone(), egui::LayerId::background(), gutter).rect_filled(
-                gutter,
-                0.,
-                p.page_surface,
-            );
-        }
         self.glass_sidebar(ctx, layout, &mut routes);
         self.fps.show(ctx, self.settings.fps, layout.safe_top);
         self.routes = routes;
@@ -178,7 +189,7 @@ impl Demo {
             obstruction,
             start,
         } = layout;
-        let before = (self.page, s.sub, controller);
+        let before = (self.page, s.sub);
         egui::CentralPanel::default()
             .frame(Frame::NONE.fill(p.page_surface))
             .show(ctx, |ui| {
@@ -186,11 +197,7 @@ impl Demo {
                 let mut bounds = ui.max_rect();
                 bounds.min.x += start;
                 let top = s.top || s.sub == 2;
-                let inset = if top && (!wide || glass_rail) {
-                    safe_top.max(miuix::GlassTopAppBar::MIN_TOP_INSET)
-                } else {
-                    safe_top
-                };
+                let inset = if top { layout.bar_top() } else { safe_top };
                 s.set_about_inset(inset);
                 s.set_about_background(glass_rail.then_some(screen));
                 s.set_about_chrome(obstruction);
@@ -222,10 +229,13 @@ impl Demo {
                     .icon_search_insets(safe_top, layout.search_top(), height);
                 self.catalog
                     .retain_pager_resources(self.pager.position(), colors);
+                self.home.retain_search(self.pager.position());
                 // Keep the navigation controls' auto IDs independent of how
                 // many pages are visible during a spring or drag.
-                let mut pages =
-                    ui.new_child(egui::UiBuilder::new().id_salt("pages").max_rect(bounds));
+                let mut pages = ui.new_child(
+                    miuix::Squircle::new(s.squircle)
+                        .attach(egui::UiBuilder::new().id_salt("pages").max_rect(bounds)),
+                );
                 let moving = self.pager.is_dragging() || self.pager.position() != self.page as f32;
                 for (page, offset) in self.pager.visible_pages(LABELS.len()) {
                     let viewport = bounds;
@@ -308,11 +318,16 @@ impl Demo {
                         .show(ui, safe, bottom, s.blur.then_some(BACKDROP));
                 }
             });
-        if before != (self.page, s.sub, s.controller(s.dark)) {
+        if controller != s.controller(s.dark) {
+            // Theme Settings chooses the new preview during input, after
+            // this pass installed its palette. Redraw both in the same frame.
+            ctx.request_discard("Apply the selected color scheme");
+            if !ctx.will_discard() {
+                ctx.request_repaint();
+            }
+        } else if before != (self.page, s.sub) {
             ctx.request_repaint();
         }
-        self.options.opaque = !s.blur || !s.glass_top;
-        self.options.show(ctx);
     }
 }
 fn destinations<const V: bool, const F: bool>(
@@ -391,8 +406,8 @@ mod tests {
         for key in [Key::Escape, Key::BrowserBack] {
             let ctx = Context::default();
             ctx.style_mut(|s| s.animation_time = 0.);
-            let mut app = Demo::new(6, false, false);
-            app.settings.sub = 3;
+            let mut app = Demo::new(7, false, false);
+            assert_eq!(app.settings.sub, 3);
             frame(&ctx, &mut app, vec![]);
             for target in [2, 0] {
                 for pressed in [true, false] {

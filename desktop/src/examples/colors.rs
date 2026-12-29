@@ -403,3 +403,65 @@ mod tests {
         assert_eq!(demo.selected.unwrap().color(), Color32::from_rgb(0, 187, 0));
     }
 }
+
+#[cfg(test)]
+mod palette_corners {
+    use egui::{CentralPanel, Context, Frame, Pos2, Rect, Shape, vec2};
+
+    #[test]
+    fn palette_route_forwards_live_corners_to_cards_and_grid() {
+        let ctx = Context::default();
+        let mut examples = crate::examples::Examples::default();
+        let mut render = |smooth| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(386., 940.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        miuix::Squircle::new(smooth)
+                            .scope(ui, |ui| examples.show_content(ui, "ColorPalette"));
+                    });
+                },
+            );
+            let card = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Vec(layers) => match layers.first()? {
+                        Shape::Path(path) => Some(path),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap();
+            let rect = Rect::from_points(&card.points);
+            let extension = if smooth {
+                miuix::geometry::DEFAULT_EXTENSION
+            } else {
+                1.
+            };
+            assert_eq!(
+                card.points,
+                miuix::geometry::squircle_points_with_extension(rect, 16., extension)
+            );
+            let grid = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                        Some(mesh)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let tangent = (grid.vertices[0].pos.x + grid.vertices[1].pos.x) * 0.5;
+            assert!((tangent - (rect.left() + 16. + 16. * extension)).abs() < 1e-4);
+            (rect, grid.texture_id)
+        };
+        let original = render(true);
+        assert_eq!(render(false), original);
+        assert_eq!(render(true), original);
+    }
+}

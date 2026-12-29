@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
-use egui::{CentralPanel, Color32, PointerButton, Pos2, RawInput, Shape, TouchPhase};
+use egui::{
+    CentralPanel, Color32, Key, Modifiers, PointerButton, Pos2, RawInput, Shape, TouchPhase,
+};
 
 fn host() -> Rect {
     Rect::from_min_size(Pos2::ZERO, vec2(400., 600.))

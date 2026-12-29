@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use ab_glyph::{Font, FontRef};
 
 #[test]
 fn host_adjusted_faces_require_eguis_glyph_placement() {
@@ -84,6 +85,44 @@ fn clipping_uses_signed_mesh_bounds_and_preserves_fractional_edges() {
     assert!(rect.right() > 21_f32 / 1.25);
     let touching = Rect::from_min_size(rect.right_center(), vec2(1., 1.));
     assert!(rect.intersects(touching));
+}
+
+#[test]
+fn cold_tiles_preserve_outline_bounds_and_coverage_at_all_phases() {
+    let ctx = Context::default();
+    let defs = egui::FontDefinitions::default();
+    let face = &defs.font_data["Hack"];
+    let font = FontRef::try_from_slice_and_index(&face.font, face.index).unwrap();
+    for em in [17., 19.25, 29.75, 34.] {
+        let mut cache = Atlas::default();
+        let mut request = Request::new(&ctx, face, em, 1);
+        let scale = font.height_unscaled() * em / font.units_per_em().unwrap();
+        for ch in ['j', 'A', 'g'] {
+            let id = font.glyph_id(ch);
+            for phase in 0..4 {
+                let pos = point(f32::from(phase) * 0.25, 0.);
+                let original = font
+                    .outline_glyph(id.with_scale_and_position(scale, pos))
+                    .unwrap();
+                let bb = original.px_bounds();
+                let bounds = Rect::from_min_max(pos2(bb.min.x, bb.min.y), pos2(bb.max.x, bb.max.y));
+                let (reference, _) = desktop::rasterize(face, &[original], bounds, em, 1).unwrap();
+                let at = Placement {
+                    pen: Pos2::ZERO,
+                    density: 1.,
+                    clip: Rect::EVERYTHING,
+                };
+                let Some(Lookup::Ready { rect, .. }) = cache.tile(&mut request, id.0, phase, at)
+                else {
+                    panic!("missing {ch} at {em} px phase {phase}");
+                };
+                assert_eq!(rect, bounds);
+                let bitmap = &cache.pages.last().unwrap().pending.last().unwrap().bitmap;
+                assert_eq!(bitmap.pixels, reference.pixels);
+                assert!(request.font.is_none() && request.rasterizer.is_some());
+            }
+        }
+    }
 }
 
 #[test]
@@ -421,4 +460,41 @@ fn centered_and_trailing_alignment_keep_the_fractional_start() {
         let (whole, phase) = quarter(x - x.round() - width * align.to_factor());
         assert_eq!((x.round() + whole, phase), expected);
     }
+}
+
+#[test]
+fn sequential_ink_counts_blanks_and_preserves_aligned_or_partial_runs() {
+    let ctx = Context::default();
+    let defs = egui::FontDefinitions::default();
+    let face = &defs.font_data["Hack"];
+    let _ = ctx.run(Default::default(), |ctx| {
+        let layout = |text: &str| {
+            ctx.fonts(|f| {
+                f.layout_no_wrap(text.into(), egui::FontId::monospace(17.), Color32::WHITE)
+            })
+        };
+        let mut line = layout("A A");
+        let run = advances::cached(ctx, face, line.text()).unwrap();
+        let mut pen = ink_pen(&line, &run, 25.).unwrap();
+        let positions: Vec<_> = run.positions.iter().map(|p| pen.place(p)).collect();
+        assert_eq!(positions.len(), 3);
+        assert_eq!(positions[0], 0.);
+        assert!(positions[1] > 0.);
+        assert_eq!(positions[2], 2. * positions[1]);
+
+        let line = Arc::make_mut(&mut line);
+        for align in [egui::Align::Center, egui::Align::Max] {
+            Arc::make_mut(&mut line.job).halign = align;
+            assert!(ink_pen(line, &run, 25.).is_none());
+        }
+        Arc::make_mut(&mut line.job).halign = egui::Align::Min;
+        line.elided = true;
+        assert!(ink_pen(line, &run, 25.).is_none());
+
+        for text in ["A\nA".to_owned(), "A".repeat(MAX_LINE_GLYPHS + 1)] {
+            let line = layout(&text);
+            let run = advances::cached(ctx, face, &text).unwrap();
+            assert!(ink_pen(&line, &run, 25.).is_none());
+        }
+    });
 }

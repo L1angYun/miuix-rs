@@ -47,6 +47,19 @@ impl Run {
     pub(super) fn advance_pixels(&self, em: f32) -> f32 {
         (self.advance as f64 * f64::from(em) / f64::from(self.units)) as f32
     }
+
+    /// The horizontal paint pen is independent of layout and cursor stops.
+    /// An offset, a hard break or an unrepresentable step keeps the entire
+    /// line on its original absolute positions.
+    pub(super) fn ink_pen(&self, em: f32) -> Option<InkPen> {
+        if self.positions.iter().any(|p| p.step == 0) {
+            return None;
+        }
+        Some(InkPen {
+            fixed_per_unit: f64::from(em) * 65536. / f64::from(self.units),
+            x: 0.,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +67,26 @@ pub(super) struct Placed {
     pub em: f32,
     /// Zero marks a newline or a run needing the normal fallback painter.
     pub id: u16,
+    // Positive, unshifted shaped advance in font units. Fits the two
+    // otherwise unused bytes next to the glyph ID.
+    step: u16,
+}
+
+pub(super) struct InkPen {
+    fixed_per_unit: f64,
+    x: f32,
+}
+
+impl InkPen {
+    // SkShaper_harfbuzz.cpp uses 16.16 positions and advances an SkVector
+    // one glyph at a time. rustybuzz gives us the already kerned step in
+    // font units. Quantize each step before accumulating the pen.
+    pub(super) fn place(&mut self, glyph: &Placed) -> f32 {
+        let x = self.x;
+        let fixed = (f64::from(glyph.step) * self.fixed_per_unit).round();
+        self.x += fixed as f32 / 65536.;
+        x
+    }
 }
 
 impl ComputerMut<Key<'_>, Layout> for Shaper {
@@ -76,6 +109,7 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
             positions.push(Placed {
                 em: advance as f32 / units as f32,
                 id: 0,
+                step: 0,
             });
         }
         if part.is_empty() {
@@ -96,6 +130,11 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
             }
             positions.push(Placed {
                 em: (x + i64::from(pos.x_offset)) as f32 / units as f32,
+                step: if pos.x_offset == 0 && pos.y_offset == 0 && pos.y_advance == 0 {
+                    u16::try_from(pos.x_advance).unwrap_or_default()
+                } else {
+                    0
+                },
                 id: if pos.y_offset == 0 {
                     u16::try_from(glyph.glyph_id).ok()?
                 } else {
@@ -167,6 +206,27 @@ impl Run {
             units: self.units,
         })
     }
+}
+
+// Use the source's shaped advances, including pair positioning with the
+// first omitted glyph. SkParagraph shapes the ellipsis separately.
+pub(super) fn title_prefix(ui: &Ui, font: &egui::FontId, text: &str, width: f32) -> Option<usize> {
+    let source = shaped(ui, font, text)?;
+    let dots = shaped(ui, font, "…")?;
+    let scale = ui.pixels_per_point();
+    let em = f64::from(font.size) * f64::from(scale);
+    let budget = f64::from((width * scale).round()) * f64::from(source.units);
+    let mut advance = dots.advance;
+    for (i, glyph) in source.positions.iter().enumerate() {
+        if glyph.step == 0 {
+            return None;
+        }
+        advance += i64::from(glyph.step);
+        if advance as f64 * em > budget {
+            return Some(i);
+        }
+    }
+    None
 }
 
 pub(super) fn single_line_width(ui: &Ui, font: &egui::FontId, text: &str) -> Option<f32> {
@@ -259,19 +319,80 @@ pub(super) fn append(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJ
 mod tests {
     use super::*;
 
+    fn steps(widths: &[u16]) -> Run {
+        let mut advance = 0;
+        let mut glyphs = Vec::new();
+        for &step in widths {
+            glyphs.push(Placed {
+                em: advance as f32 / 1000.,
+                id: 1,
+                step,
+            });
+            advance += i64::from(step);
+        }
+        Run {
+            positions: glyphs.into(),
+            advance,
+            units: 1000,
+        }
+    }
+
+    #[test]
+    fn equal_measured_widths_can_land_on_opposite_sides_of_a_subpixel_tie() {
+        // Both prefixes are 1505 units. Only the order of quantization
+        // distinguishes their final ink positions. Measurement stays exact.
+        for (prefix, direction) in [([501, 501, 503], -1.), ([492, 499, 514], 1.)] {
+            let run = steps(&prefix);
+            let mut pen = run.ink_pen(25.).unwrap();
+            for glyph in run.positions.iter() {
+                pen.place(glyph);
+            }
+            assert_eq!(run.advance_pixels(25.), 37.625);
+            assert_eq!(pen.x, 37.625 + direction / 65536.);
+        }
+    }
+
+    #[test]
+    fn full_em_steps_preserve_exact_grid_positions_at_multiple_sizes() {
+        let run = steps(&[1000; 256]);
+        for em in [19.25, 25., 29.75, 56.] {
+            let mut pen = run.ink_pen(em).unwrap();
+            for (i, glyph) in run.positions.iter().enumerate() {
+                assert_eq!(pen.place(glyph), i as f32 * em);
+            }
+        }
+        assert!(steps(&[500, 0, 500]).ink_pen(25.).is_none());
+    }
+
     #[test]
     fn elision_keeps_the_source_pair_advance_and_a_separate_ellipsis_run() {
         let run = Run {
             positions: Arc::from([
-                Placed { id: 13, em: 0. },
-                Placed { id: 16, em: 0.476 },
-                Placed { id: 11, em: 0.976 },
+                Placed {
+                    id: 13,
+                    em: 0.,
+                    step: 476,
+                },
+                Placed {
+                    id: 16,
+                    em: 0.476,
+                    step: 500,
+                },
+                Placed {
+                    id: 11,
+                    em: 0.976,
+                    step: 524,
+                },
             ]),
             advance: 1500,
             units: 1000,
         };
         let mark = Run {
-            positions: Arc::from([Placed { id: 40, em: 0. }]),
+            positions: Arc::from([Placed {
+                id: 40,
+                em: 0.,
+                step: 1000,
+            }]),
             advance: 1000,
             units: 1000,
         };

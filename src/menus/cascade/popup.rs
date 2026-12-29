@@ -6,7 +6,12 @@ use super::{
     CascadingDropdownResponse, CascadingListPopup, DropdownColors, Host, Items, ListPopupAlign,
     Options, State, Visibility, viewport_key,
 };
-use crate::menus::{DropdownEntry, filter_activation, scaffold_bounds};
+use crate::{
+    PopupPositionProvider,
+    list_popup::valid_margins,
+    menus::{DropdownEntry, filter_activation, scaffold_bounds},
+};
+use egui::epaint::MarginF32;
 use egui::{Popup, Rect, Response, Ui, Vec2};
 
 impl<'a> CascadingListPopup<'a> {
@@ -19,6 +24,7 @@ impl<'a> CascadingListPopup<'a> {
                 items: Items::Groups(entries),
                 selected: None,
                 colors: None,
+                icons: &[],
             },
         )
     }
@@ -34,6 +40,7 @@ impl<'a> CascadingListPopup<'a> {
             align: ListPopupAlign::End,
             rtl: None,
             margin: None,
+            provider: None,
             dim: true,
             min_width: 200.,
             max_height: f32::INFINITY,
@@ -46,6 +53,8 @@ impl<'a> CascadingListPopup<'a> {
             finished: None,
         }
     }
+
+    crate::menus::row_icon_options!(items.icons);
 
     /// Bind visibility to caller state. The anchor still toggles the popup.
     pub fn open(mut self, open: &'a mut bool) -> Self {
@@ -91,8 +100,24 @@ impl<'a> CascadingListPopup<'a> {
     }
 
     /// Clearance from the anchor and host edges in logical points.
-    pub fn margins(mut self, margins: Vec2) -> Self {
-        self.margin = Some(margins);
+    pub fn margins(self, margins: Vec2) -> Self {
+        self.margin_sides(margins.into())
+    }
+
+    /// Set independent physical left, right, top and bottom clearances.
+    pub fn margin_sides(mut self, margins: MarginF32) -> Self {
+        if let Some(valid) = valid_margins(margins) {
+            self.margin = Some(valid);
+        }
+        self
+    }
+
+    /// Choose the primary menu's top-left corner after measuring its viewport.
+    /// The result stays inside the host, respecting margins when they fit.
+    /// Non-finite coordinates fall back to the built-in placement.
+    /// Supply a pure function, called once per live, nonempty layout pass.
+    pub fn position_provider(mut self, provider: &'a PopupPositionProvider<'a>) -> Self {
+        self.provider = Some(provider);
         self
     }
 

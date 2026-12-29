@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from GlassOverlays.kt and EdgeStrokeDrawing.kt (Apache-2.0).
 
-//! One immutable mesh per visible shadow and edge. Keep the live backdrop,
-//! fill, child content and press feedback out of these slots.
+//! Cache the immutable shadow and edge rings and at most one faded copy.
+//! Keep the live backdrop, fill, content and feedback out of these slots.
 
 use super::{EdgeStroke, GlassShadow, GlassShape, GlassSurface};
 use egui::{Mesh, Painter, Pos2, Rect, Shape, cache::ComputerMut};
@@ -52,7 +52,37 @@ struct Style {
 struct Overlays;
 
 type Bounds = ([u32; 5], bool);
-type Slot = Arc<Mutex<Option<(Style, Arc<Mesh>)>>>;
+type Slot = Arc<Mutex<Option<CachedLayer>>>;
+
+struct CachedLayer {
+    style: Style,
+    base: Arc<Mesh>,
+    faded: Option<(f32, Arc<Mesh>)>,
+}
+
+impl CachedLayer {
+    fn at_alpha(&mut self, alpha: f32) -> Arc<Mesh> {
+        if self.style.alpha == alpha {
+            self.faded = None;
+            return Arc::clone(&self.base);
+        }
+        // Skiko modulates the immutable shader with Paint.alpha. In egui
+        // keep just the latest modulated mesh, reusing its positions and
+        // indices unless an earlier frame still holds it. Always multiply
+        // the original colors so repeated fades cannot accumulate rounding.
+        let (previous, output) = self
+            .faded
+            .get_or_insert_with(|| (self.style.alpha, Arc::clone(&self.base)));
+        if *previous != alpha {
+            let vertices = &mut Arc::make_mut(output).vertices;
+            for (v, original) in vertices.iter_mut().zip(&self.base.vertices) {
+                v.color = original.color.gamma_multiply(alpha);
+            }
+            *previous = alpha;
+        }
+        Arc::clone(output)
+    }
+}
 
 impl ComputerMut<Bounds, Slot> for Overlays {
     fn compute(&mut self, _: Bounds) -> Slot {
@@ -73,9 +103,15 @@ impl GlassSurface {
         let density = painter.pixels_per_point();
         let alpha = if layer.can_fade() { 1. } else { self.alpha };
         let build = || layer.build(path, rect, density, alpha);
-        let mut mesh = if self.fallback_shape.is_some() {
+        let mesh = if self.fallback_shape.is_some() {
             // A host callback can change its path without changing identity.
-            Arc::new(build())
+            let mut mesh = build();
+            if self.alpha != alpha {
+                for v in &mut mesh.vertices {
+                    v.color = v.color.gamma_multiply(self.alpha);
+                }
+            }
+            Arc::new(mesh)
         } else {
             let bounds = [
                 rect.left(),
@@ -93,22 +129,19 @@ impl GlassSurface {
             };
             let slot = crate::presented::get::<Slot, Overlays, _>(painter.ctx(), key);
             let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
-            match &*entry {
-                Some((cached, mesh)) if *cached == style => Arc::clone(mesh),
-                _ => {
-                    let mesh = Arc::new(build());
-                    *entry = Some((style, Arc::clone(&mesh)));
-                    mesh
-                }
+            if entry.as_ref().is_some_and(|cached| cached.style != style) {
+                *entry = None;
             }
+            entry
+                .get_or_insert_with(|| CachedLayer {
+                    style,
+                    base: Arc::new(build()),
+                    faded: None,
+                })
+                .at_alpha(self.alpha)
         };
         if mesh.vertices.is_empty() {
             return None;
-        }
-        if self.alpha != alpha {
-            for v in &mut Arc::make_mut(&mut mesh).vertices {
-                v.color = v.color.gamma_multiply(self.alpha);
-            }
         }
         Some(Shape::Mesh(mesh))
     }

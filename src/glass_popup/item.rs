@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 #[must_use = "Add the row to a Ui"]
 pub struct GlassPopupItem<'a> {
     item: DropdownItem<'a>,
+    custom: Option<crate::DropdownIconPainter<'a>>,
     arrow: bool,
     rotation: f32,
     rtl: Option<bool>,
@@ -42,6 +43,7 @@ impl<'a> GlassPopupItem<'a> {
     /// Children do not open automatically from a custom row.
     pub fn from_item(item: DropdownItem<'a>) -> Self {
         Self {
+            custom: None,
             item,
             arrow: false,
             rotation: 0.,
@@ -65,6 +67,12 @@ impl<'a> GlassPopupItem<'a> {
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.item.enabled = enabled;
+        self
+    }
+
+    /// Draw the leading icon in the existing row, preserving its input and semantics.
+    pub fn icon_content(mut self, paint: crate::DropdownIconPainter<'a>) -> Self {
+        self.custom = Some(paint);
         self
     }
 
@@ -132,7 +140,11 @@ impl Widget for GlassPopupItem<'_> {
             .then_some(self.rotation / if rtl { 90. } else { -90. });
         let rows = MenuRows::new(ui, &palette, rtl);
         ui.add_enabled(self.item.enabled, |ui: &mut Ui| {
-            rows.draw(ui, None, self.item, arrow, self.pressed)
+            let item = crate::menus::RowContent {
+                data: self.item,
+                custom: self.custom,
+            };
+            rows.draw(ui, None, item, arrow, self.pressed)
         })
     }
 }

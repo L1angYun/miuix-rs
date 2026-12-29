@@ -354,17 +354,25 @@ fn switching_examples_during_exit_finishes_the_previous_host_first() {
         assert!(!scene.examples.dialog.open);
         scene.frame(vec![]);
         scene.click_at(target);
-        // 150 ms into the 200 ms centered exit, its panel is still painted.
+        assert!(scene.examples.dialog.pending == Some((Kind::Standard, !window)));
+        // The first frame after Cancel sets play time to zero. The two
+        // pointer events took 100 ms. At 150 ms the old host is still mounted.
+        scene.frame(vec![]);
         assert!(scene.examples.dialog.active == Some((Kind::Centered, window)));
         assert_eq!(scene.window, window);
+        // At 200 ms the queued dialog must replace it without a blank frame.
         for _ in 0..20 {
             scene.frame(vec![]);
-            assert_eq!(scene.window, scene.examples.dialog.active.unwrap().1);
+            assert!(scene.examples.dialog.active == Some((Kind::Standard, !window)));
+            assert_eq!(scene.window, !window);
         }
-        assert!(scene.examples.dialog.active == Some((Kind::Standard, !window)));
         assert!(scene.examples.dialog.open);
-        assert_eq!(scene.window, !window);
         scene.click("Confirm", 0);
+        assert!(!scene.examples.dialog.open);
+        // Start the second exit clock before checking its 200 ms bound.
+        scene.frame(vec![]);
+        assert!(scene.examples.dialog.active == Some((Kind::Standard, !window)));
+        assert_eq!(scene.window, !window);
         scene.assert_closed();
     }
 }
@@ -425,4 +433,46 @@ fn nested_window_escape_keeps_the_host_until_both_dialogs_have_finished() {
     assert_eq!(frame(1.6, escape()), (false, false, true));
     assert_eq!(frame(1.7, vec![]), (false, false, true));
     assert_eq!(frame(2., vec![]), (false, false, false));
+}
+
+#[test]
+fn dialog_action_pair_reserves_spacing_before_distributing_the_spare_pixel() {
+    for glass in [false, true] {
+        for (width, scale) in [(594., 1.75), (595., 1.75), (480., 1.25)] {
+            let ctx = Context::default();
+            miuix::Palette::LIGHT.apply(&ctx);
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width / scale, 140.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let frame = ctx.run(input, |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| action_pair(ui, glass));
+            });
+            let panels: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| {
+                    let Shape::Path(path) = &s.shape else {
+                        return None;
+                    };
+                    let rect = Rect::from_points(&path.points);
+                    Some([rect.left(), rect.right()].map(|x| (x * scale * 2.).round() / 2.))
+                })
+                .collect();
+            let gap = (if glass { 12. } else { 20. }) * scale;
+            let first = ((width - gap) / 2.).floor();
+            assert_eq!(
+                panels,
+                [[0., first], [first + gap, width]],
+                "glass={glass}, scale={scale}"
+            );
+        }
+    }
 }

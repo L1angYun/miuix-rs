@@ -129,6 +129,34 @@ impl Scene {
 }
 
 #[test]
+fn leaving_the_pager_cache_drops_search_without_resetting_other_components() {
+    for (position, retained) in [(1., true), (1.5, true), (2., false), (4., false)] {
+        let mut scene = Scene::section("Basic Component");
+        scene.home.clicks[0] = 2;
+        scene.click(scene.label("Search"));
+        scene.frame(vec![Event::Text("volume".into())]);
+        scene.home.retain_search(position);
+        // While Home is off-screen the pager draws other pages, so the
+        // editor is not registered on the previous pass when Home returns.
+        let _ = scene.ctx.run(Default::default(), |_| {});
+        scene.home.retain_search(0.);
+        scene.settle();
+        assert_eq!(scene.home.search.expanded, retained);
+        assert_eq!(
+            scene.home.search.query,
+            if retained { "volume" } else { "" }
+        );
+        assert_eq!(scene.labels("Suggestion 0").len(), usize::from(retained));
+        assert_eq!(scene.home.clicks[0], 2);
+        if !retained {
+            scene.label("Search");
+            scene.frame(vec![Event::Text("orphan".into())]);
+            assert!(scene.home.search.query.is_empty());
+        }
+    }
+}
+
+#[test]
 fn button_clicks_only_update_their_own_labels() {
     let mut scene = Scene::section("Button");
     scene.click(scene.label("Cancel"));
@@ -314,6 +342,95 @@ fn search_shows_four_suggestions_and_leaves_the_component_list_in_place() {
     scene.pointer(hit, false);
     assert_eq!(scene.home.search.query, "Suggestion 2");
     assert!(!scene.home.search.expanded);
+}
+
+#[test]
+fn search_suggestions_are_clickable_to_both_page_edges() {
+    for (index, edge) in [(0, 1.), (3, -1.)] {
+        let mut scene = Scene::section("Basic Component");
+        scene.click(scene.label("Search"));
+        let item = format!("Suggestion {index}");
+        let mut target = scene.label(&item);
+        let screen = scene.ctx.screen_rect();
+        target.x = if edge > 0. {
+            screen.left()
+        } else {
+            screen.right()
+        } + edge;
+        scene.pointer(target, true);
+        scene.pointer(target, false);
+        assert!(!scene.home.search.expanded);
+        assert_eq!(scene.home.search.query, item);
+    }
+}
+
+fn search_key(key: egui::Key) -> Vec<Event> {
+    [true, false]
+        .map(|pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        })
+        .to_vec()
+}
+
+#[test]
+fn keyboard_selection_uses_the_full_suggestion_and_keeps_the_selected_value() {
+    let mut scene = Scene::section("Basic Component");
+    scene.click(scene.label("Search"));
+    scene.frame(search_key(egui::Key::Tab)); // Cancel
+    for index in 0..=2 {
+        scene.frame(search_key(egui::Key::Tab));
+        let focus = scene.ctx.memory(|m| m.focused()).unwrap();
+        let target = scene.ctx.read_response(focus).unwrap().interact_rect;
+        assert!(target.contains(scene.label(&format!("Suggestion {index}"))));
+        assert_eq!(target.x_range(), scene.ctx.screen_rect().x_range());
+    }
+    scene.frame(search_key(egui::Key::Enter));
+    scene.settle();
+    assert!(!scene.home.search.expanded);
+    assert_eq!(scene.home.search.query, "Suggestion 2");
+    assert!(scene.labels("Suggestion 0").is_empty());
+    scene.label("Basic Component");
+}
+
+#[test]
+fn home_system_back_after_focus_leaves_the_search_defers_to_an_open_menu() {
+    let ctx = Context::default();
+    let mut home = Home::default();
+    home.search.expanded = true;
+    let menu = egui::Id::new("home.menu");
+    let mut draw = |events, covered| {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                if covered {
+                    egui::Popup::open_id(ctx, menu);
+                } else {
+                    egui::Popup::close_id(ctx, menu);
+                }
+                CentralPanel::default().show(ctx, |ui| {
+                    home.search.show(ui);
+                    ui.button("Next component").request_focus();
+                });
+            },
+        );
+        (
+            home.search.expanded,
+            ctx.input(|i| i.key_pressed(egui::Key::BrowserBack)),
+        )
+    };
+    draw(vec![], false);
+    assert_eq!(draw(search_key(egui::Key::BrowserBack), true), (true, true));
+    assert_eq!(
+        draw(search_key(egui::Key::BrowserBack), false),
+        (false, false)
+    );
 }
 
 #[test]

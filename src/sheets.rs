@@ -2,17 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Rust adaptation of the Apache-2.0 OverlayBottomSheet.kt, WindowBottomSheet.kt,
-// BottomSheetContentLayout.kt and SheetMotion.kt.
+// BottomSheetContentLayout.kt, WindowComponentHost.kt and SheetMotion.kt.
 
 //! Bottom-anchored modal sheets with a pinned header and a scrollable body.
 
 use crate::{
     Colors, TextStyles,
+    dialog::host::{Host, OverlayArea},
     geometry::{fill_squircle, squircle_shape},
+    nav::GestureVelocity,
 };
 use egui::{
-    Align, Align2, Color32, Context, CursorIcon, Frame, Id, LayerId, Layout, Modal, Order, Popup,
-    Rect, ScrollArea, Sense, Shape, Ui, UiBuilder, Vec2, vec2,
+    Align, Align2, Color32, Context, CursorIcon, Id, LayerId, Layout, Modal, Order, Popup, Rect,
+    ScrollArea, Sense, Shape, Ui, UiBuilder, Vec2, vec2,
 };
 use std::hash::Hash;
 
@@ -111,7 +113,10 @@ pub(crate) fn sheet_background(colors: Colors) -> Color32 {
 pub struct BottomSheet<'a> {
     id: Id,
     window: bool,
+    host: Host,
+    bounds: Rect,
     body_scroll_id: Option<Id>,
+    scroll_bar_visibility: egui::scroll_area::ScrollBarVisibility,
     title: Option<&'a str>,
     start: Option<Action<'a>>,
     end: Option<Action<'a>>,
@@ -140,7 +145,10 @@ impl<'a> BottomSheet<'a> {
         Self {
             id: Id::new(("miuix_sheet", id)),
             window: false,
+            host: Host::Root,
+            bounds: Rect::EVERYTHING,
             body_scroll_id: None,
+            scroll_bar_visibility: Default::default(),
             title: None,
             start: None,
             end: None,
@@ -174,10 +182,61 @@ impl<'a> BottomSheet<'a> {
         self
     }
 
+    /// Limit the sheet and its dim layer to the host's client area, in screen
+    /// coordinates. A separate window still accepts dismissal taps in its
+    /// frame padding. Defaults to the entire viewport.
+    pub fn window_bounds(mut self, bounds: Rect) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// Use the viewport (default) or the nearest scaffold for [Self::show_in_ui].
+    /// Context-only calls and native windows keep their viewport input barrier.
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.host = if root { Host::Root } else { Host::Nearest };
+        self
+    }
+
+    pub(crate) fn in_owner(mut self, ui: &Ui) -> Self {
+        if !self.window
+            && let Some(pane) = self.host.resolve(ui, &mut self.id)
+        {
+            self.bounds = self.bounds.intersect(pane);
+            self.host = Host::Pane(self.bounds);
+            // Only the part of the keyboard that overlaps this pane consumes
+            // body height. The top constraint still uses the full window.
+            let below = ui.ctx().screen_rect().bottom() - self.bounds.bottom();
+            self.insets.y = (self.insets.y - below).max(0.);
+        }
+        self
+    }
+
+    /// Like [Self::show], optionally scoped to a nested scaffold. Keep the
+    /// owner stable through exit. Explicit [Self::window_bounds] further
+    /// restrict the pane. Without a scaffold this falls back to [Self::show].
+    pub fn show_in_ui<R>(
+        self,
+        ui: &Ui,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> BottomSheetResponse<R> {
+        self.in_owner(ui).show(ui.ctx(), open, content)
+    }
+
     /// Keep a separate vertical scroll position for each page in one sheet.
     /// Changing the page key leaves the sheet's presentation and header intact.
     pub fn body_scroll_id(mut self, id: impl Hash) -> Self {
         self.body_scroll_id = Some(Id::new(id));
+        self
+    }
+
+    /// Control the body's scroll bar without disabling wheel or drag scrolling.
+    /// By default it appears only when the content overflows.
+    pub fn scroll_bar_visibility(
+        mut self,
+        visibility: egui::scroll_area::ScrollBarVisibility,
+    ) -> Self {
+        self.scroll_bar_visibility = visibility;
         self
     }
 
@@ -311,10 +370,15 @@ impl<'a> BottomSheet<'a> {
             dismiss_requested: false,
             finished: false,
         };
+        // Viewports share widget storage. A hidden copy of this sheet in
+        // another window must not finish the active session or its drag.
+        // Host::resolve already scoped the id for a local scaffold.
+        if self.host.pane().is_none() {
+            self.id = crate::list_popup::viewport_key(ctx, self.id);
+        }
         let key = self.id.with("motion");
         let layer = LayerId::new(Order::Foreground, self.id);
-        // Hidden sheets only need a single context read. Don't create a
-        // state entry until the caller actually opens one.
+        // Do not create a state entry until the caller opens the sheet.
         let (previous, pending_focus) = ctx.data(|d| match d.get_temp::<State>(key) {
             Some(state) => (Some(state), None),
             None => (None, d.get_temp::<(u64, Id)>(key.with("focus"))),
@@ -332,19 +396,47 @@ impl<'a> BottomSheet<'a> {
                 return result;
             }
         }
-        let screen = ctx.screen_rect();
+        let window = ctx.screen_rect();
+        let screen = window.intersect(self.bounds);
+        let pane = self.host.pane();
+        if !screen.is_positive() {
+            if pane.is_some()
+                && *open
+                && let Some(mut state) = previous
+            {
+                self.host.release_sheet(ctx, layer, None);
+                if state.drag.take().is_some() {
+                    ctx.data_mut(|data| {
+                        data.remove::<GestureVelocity>(self.id.with("handle"));
+                        data.insert_temp(key, state);
+                    });
+                }
+            }
+            if !*open && let Some(state) = previous {
+                if let Some(target) = self.clear_session(ctx, key, &state) {
+                    restore_focus(ctx, layer, target);
+                }
+                result.finished = true;
+            }
+            return result;
+        }
+        if pane.is_some() {
+            Host::register_sheet(ctx, layer, true);
+        }
         let keyboard = if self.ime_padding {
             self.insets.y.min((screen.height() - 1.).max(0.))
         } else {
             0.
         };
         let window_h = (screen.height() - keyboard).max(1.);
-        let viewport = screen.height().max(1.);
-        let max_h = window_h.min(screen.height() - self.insets.x).max(1.);
+        // The host supplies the layout constraints. The slide distance and
+        // system top inset still refer to the full window.
+        let viewport = window.height().max(1.);
+        let max_h = window_h.min(viewport - self.insets.x).max(1.);
         let animate = ctx.style().animation_time > 0.;
         let mut state = previous.unwrap_or_else(|| {
             let mut state = State::new(viewport);
-            state.previous_focus = ctx.memory(|m| m.focused());
+            state.previous_focus = self.host.sheet_opener(ctx, layer);
             state
         });
         if *open && state.phase == Phase::Closing {
@@ -373,11 +465,24 @@ impl<'a> BottomSheet<'a> {
             state.frame = frame;
             state.body_offset = None;
             let blocked = ctx.memory(|m| m.top_modal_layer().is_some_and(|top| top != layer))
-                || Popup::is_any_open(ctx);
-            if blocked {
-                state.drag = None;
+                || Popup::is_any_open(ctx)
+                || (state.drag.is_some() && self.host.sheet_covered(ctx, layer));
+            if blocked && let Some(drag) = state.drag.take() {
+                if drag.body {
+                    state.body_offset = Some(state.scroll_y);
+                }
+                if ctx.dragged_id().is_some_and(|id| {
+                    id == handle_id || id == body_id || Some(id) == state.scroll_drag()
+                }) {
+                    ctx.stop_dragging();
+                }
             }
-            if *open && !blocked && state.phase != Phase::Fling && self.back > 0. {
+            if *open
+                && !blocked
+                && state.phase != Phase::Fling
+                && self.back > 0.
+                && (pane.is_none() || Host::owns_back(ctx, layer))
+            {
                 if state.phase != Phase::Back {
                     state.begin(Phase::Back);
                 }
@@ -388,23 +493,21 @@ impl<'a> BottomSheet<'a> {
                 state.begin(Phase::BackCancel);
             } else if *open
                 && !blocked
-                && state.phase != Phase::Fling
                 && state.gesture(ctx, handle_id, body_id, self.dismissible, self.nested)
             {
                 state.begin(Phase::Fling);
             }
-            let dt = ctx.input(|i| i.stable_dt);
+            let dt = ctx.input(|i| state.frame_delta(i, previous.map(|s| s.phase)));
             // Travel to the full viewport, even when IME padding temporarily
             // makes the visible body shorter than its natural height.
             state.advance(dt, viewport, self.motion, animate);
         }
-        if state.phase.closing() && (!animate || state.y >= state.exit_limit(screen.height())) {
+        if state.phase.closing() && (!animate || state.y >= state.exit_limit(viewport)) {
             if state.phase == Phase::Fling {
                 result.dismiss_requested = true;
                 *open = false;
             }
-            self.clear_session(ctx, key, &state);
-            if let Some(target) = state.previous_focus {
+            if let Some(target) = self.clear_session(ctx, key, &state) {
                 restore_focus(ctx, layer, target);
             }
             result.finished = true;
@@ -413,21 +516,9 @@ impl<'a> BottomSheet<'a> {
         if self.window {
             crate::menus::request_window(ctx);
         }
-        let width = (screen.width().min(self.max_width) - 2. * self.outside.x).max(1.);
+        let outer_width = screen.width().min(self.max_width);
+        let width = (outer_width - 2. * self.outside.x).max(1.);
         let offset = state.y.max(predicted - window_h);
-        // A bottom anchor uses the previous Area height, which leaves a gap
-        // above the keyboard when it opens and clips the sheet when it closes.
-        let area = Modal::default_area(self.id)
-            .anchor(
-                Align2::LEFT_TOP,
-                vec2(
-                    (screen.width() - width) * 0.5,
-                    window_h - predicted + offset,
-                ),
-            )
-            .constrain(false)
-            .fade_in(false)
-            .default_size(vec2(width, max_h));
         let dim = if self.dim_enabled {
             self.dim
                 .unwrap_or_else(|| {
@@ -440,11 +531,36 @@ impl<'a> BottomSheet<'a> {
             Color32::TRANSPARENT
         };
         let mut header_resized = false;
-        let modal = Modal::new(self.id)
-            .area(area)
-            .backdrop_color(dim)
-            .frame(Frame::NONE)
-            .show(ctx, |ui| {
+        // Only a framed viewport modal keeps a wider input barrier than
+        // its visible scrim. Local overlays anchor and hit-test in the pane.
+        let framed = pane.is_none() && screen != window;
+        let backdrop = if framed { Color32::TRANSPARENT } else { dim };
+        // A nested pane may unregister on Back during the content callback.
+        // Its scrim still covered this release, even if we now own Back.
+        let covered_click = pane.is_some()
+            && ctx.input(|i| i.pointer.any_click())
+            && self.host.sheet_covered(ctx, layer);
+        // A bottom anchor uses the previous Area height, which leaves a gap
+        // above the keyboard when it opens and clips the sheet when it closes.
+        let modal = Modal::default_area(self.id)
+            .anchor(
+                Align2::LEFT_TOP,
+                (screen.min - pane.unwrap_or(window).min)
+                    + vec2(
+                        (screen.width() - width) * 0.5,
+                        window_h - predicted + offset,
+                    ),
+            )
+            .constrain(false)
+            .fade_in(false)
+            .default_size(vec2(width, max_h))
+            .show_overlay(ctx, pane, backdrop, |ui| {
+                if framed {
+                    ui.shrink_clip_rect(screen);
+                    if dim.a() > 0 {
+                        ui.painter().rect_filled(screen, 0., dim);
+                    }
+                }
                 let mut clip = ui.clip_rect();
                 clip.max.y = clip.bottom().min(screen.bottom() - keyboard);
                 ui.set_clip_rect(clip);
@@ -454,7 +570,13 @@ impl<'a> BottomSheet<'a> {
                 if state.drag.is_none() && ui.max_rect().top() >= clip.bottom() {
                     ui.set_invisible();
                 }
-                if state.phase.closing() {
+                // A released sheet can still be caught until it clears the viewport.
+                // Only a committed close should disable handle and nested input.
+                let closing = state.phase == Phase::Closing;
+                // A slide out does not switch the content to disabled colors.
+                // Both header layouts share this paint scope with the body.
+                let paint = crate::nav::page_stack_info(ui, !closing);
+                if closing {
                     ui.visuals_mut().disabled_alpha = 1.;
                     ui.disable();
                 }
@@ -466,7 +588,8 @@ impl<'a> BottomSheet<'a> {
                 let x = self.inside.x.min((width - 1.) * 0.5);
                 let bottom = self.inside.y.min((max_h - 24.).max(0.));
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
-                let mut column = ui.new_child(UiBuilder::new().max_rect(bounds));
+                let mut column =
+                    ui.new_child(UiBuilder::new().max_rect(bounds).ui_stack_info(paint));
                 column.set_width(bounds.width());
                 let has_slots = self.start.is_some() || self.end.is_some() || self.below.is_some();
                 let header_builder = |alpha| {
@@ -481,7 +604,7 @@ impl<'a> BottomSheet<'a> {
                     if decoration.is_some() && has_slots {
                         // Scope the resting material to all three header slots.
                         // The body must remain a sibling with its normal ink.
-                        let mut header = ui.new_child(header_builder(0.));
+                        let mut header = column.new_child(header_builder(0.));
                         self.header(&mut header, handle_id, p, &mut state.header, true);
                         column.add_space(header.min_rect().height());
                     } else {
@@ -500,6 +623,7 @@ impl<'a> BottomSheet<'a> {
                     column.interact(available, body_id, Sense::drag());
                 }
                 let area = ScrollArea::vertical()
+                    .scroll_bar_visibility(self.scroll_bar_visibility)
                     .max_height(height)
                     .min_scrolled_height(1.)
                     .auto_shrink([false, true]);
@@ -551,7 +675,7 @@ impl<'a> BottomSheet<'a> {
                     let slots = (mask > 0.001 && ui.is_visible())
                         .then(|| std::array::from_fn(|_| ui.painter().add(Shape::Noop)));
                     let mut header =
-                        ui.new_child(header_builder(alpha).sense(Sense::click_and_drag()));
+                        column.new_child(header_builder(alpha).sense(Sense::click_and_drag()));
                     self.header(&mut header, handle_id, p, &mut state.header, true);
                     let measured = header.min_rect().height().min(max_h);
                     if (measured - state.header_h).abs() > 0.1 {
@@ -620,18 +744,31 @@ impl<'a> BottomSheet<'a> {
         }
         // Own Back while locked or exiting as well. An inner popup gets
         // first refusal, including the click that closes it.
-        let top = modal.is_top_modal && !modal.any_popup_open;
-        let back = top
-            && ctx.current_pass_index() == 0
-            && ctx.input_mut(|i| {
-                let escape = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
-                let back = i.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack);
-                escape || back || i.pointer.button_pressed(egui::PointerButton::Extra1)
-            });
+        let unobstructed = !modal.any_popup_open && !Popup::is_any_open(ctx);
+        let top = modal.is_top_modal && unobstructed;
+        let back =
+            top && ctx.current_pass_index() == 0 && ctx.input_mut(crate::nav::take_discrete_back);
+        let outside = modal.backdrop_response.clicked()
+            && modal
+                .backdrop_response
+                .interact_pointer_pos()
+                .is_none_or(|pos| {
+                    if !screen.contains(pos) {
+                        return self.window;
+                    }
+                    // The Compose tap consumer wraps both outsideMargin and
+                    // imePadding. Their transparent strips belong to the sheet.
+                    pos.y < rect.top() || (pos.x - rect.center().x).abs() > outer_width * 0.5
+                });
+        // A sibling pane may own Back. A nested overlay covering this
+        // pointer, however, invalidates a press on the parent scrim.
+        let dismiss_tap = outside
+            && !covered_click
+            && unobstructed
+            && (top || (pane.is_some() && !self.host.sheet_covered(ctx, layer)));
         if *open
             && !state.phase.closing()
-            && (modal.response.should_close()
-                || (self.dismissible && top && (modal.backdrop_response.clicked() || back)))
+            && (modal.response.should_close() || (self.dismissible && (dismiss_tap || back)))
         {
             *open = false;
             result.dismiss_requested = true;
@@ -641,8 +778,7 @@ impl<'a> BottomSheet<'a> {
         result.inner = Some(modal.inner);
         if !*open && !animate {
             result.finished = true;
-            self.clear_session(ctx, key, &state);
-            if let Some(target) = state.previous_focus {
+            if let Some(target) = self.clear_session(ctx, key, &state) {
                 let pass = ctx.cumulative_pass_nr().wrapping_add(1);
                 ctx.data_mut(|d| d.insert_temp(key.with("focus"), (pass, target)));
             }
@@ -662,14 +798,21 @@ impl<'a> BottomSheet<'a> {
                 ctx.request_repaint();
             }
             // Overwrite the existing box while animating or dragging.
-            ctx.data_mut(|d| *d.get_temp_mut_or(key, state) = state);
+            ctx.data_mut(|d| {
+                if state.drag.is_none() && previous.as_ref().is_some_and(|s| s.drag.is_some()) {
+                    d.remove::<GestureVelocity>(handle_id);
+                }
+                *d.get_temp_mut_or(key, state) = state;
+            });
         }
         result
     }
 
-    fn clear_session(&self, ctx: &Context, key: Id, state: &State) {
+    // Only viewport modals must wait for egui's focus barrier to clear.
+    fn clear_session(&self, ctx: &Context, key: Id, state: &State) -> Option<Id> {
         ctx.data_mut(|d| {
             d.remove::<State>(key);
+            d.remove::<GestureVelocity>(self.id.with("handle"));
             // The default body belongs to the dismissed content. Explicit
             // pager keys keep their caller-owned scroll positions on reopen.
             if self.body_scroll_id.is_none()
@@ -678,6 +821,13 @@ impl<'a> BottomSheet<'a> {
                 d.remove::<egui::scroll_area::State>(id);
             }
         });
+        if self.host.pane().is_some() {
+            let layer = LayerId::new(Order::Foreground, self.id);
+            self.host.release_sheet(ctx, layer, state.previous_focus);
+            None
+        } else {
+            state.previous_focus
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, id: Id, p: Colors, motion: &mut HeaderMotion, glass: bool) {
@@ -698,22 +848,36 @@ impl<'a> BottomSheet<'a> {
         motion: &mut HeaderMotion,
         glass: bool,
     ) {
-        let (_, strip) = ui.allocate_space(vec2(ui.available_width(), 24.));
+        use crate::navigation::centered;
+
+        // Compose measures each strip, action and padding separately. A fractional
+        // title inset also changes the first baseline below the pinned header.
+        let native = crate::typography::uses_platform_metrics(ui);
+        let density = ui.pixels_per_point();
+        let pixels = |dp: f32| (dp * density).round() / density;
+        let dp = |value| if native { pixels(value) } else { value };
+        let align = |rect: Rect, size: Vec2| {
+            if native {
+                let spare = rect.size() - size;
+                rect.min + vec2(centered(spare.x, density), centered(spare.y, density))
+            } else {
+                Align2::CENTER_CENTER.align_size_within_rect(size, rect).min
+            }
+        };
+        let (_, strip) = ui.allocate_space(vec2(ui.available_width(), dp(24.)));
         let handle = ui
             .interact(strip, id, Sense::drag())
             .on_hover_cursor(CursorIcon::PointingHand);
         let held = handle.is_pointer_button_down_on();
         let t = motion.press(ui, held);
-        let density = ui.pixels_per_point();
-        let pixels = |dp: f32| (dp * density).round() / density;
-        let size = vec2(
-            pixels(45. + 10. * t).min(strip.width()),
-            pixels(4.) * (1. + 0.15 * t),
-        );
+        let size = vec2(pixels(45. + 10. * t).min(strip.width()), pixels(4.));
+        // The press scale applies to the already placed handle.
+        let center = align(strip, size) + size * 0.5;
+        let size = vec2(size.x, size.y * (1. + 0.15 * t));
         let color = self.handle.unwrap_or(p.on_surface_variant_summary);
         fill_squircle(
             ui.painter(),
-            Rect::from_center_size(strip.center(), size),
+            Rect::from_center_size(center, size),
             2.,
             color
                 .to_opaque()
@@ -722,13 +886,13 @@ impl<'a> BottomSheet<'a> {
         if self.title.is_none() && self.start.is_none() && self.end.is_none() {
             return;
         }
-        ui.add_space(6.);
+        ui.add_space(dp(6.));
         let height = if self.start.is_some() || self.end.is_some() {
-            if glass {
+            dp(if glass {
                 crate::GlassBottomSheetDefaults::BUTTON_SIZE
             } else {
                 40.
-            }
+            })
         } else {
             pixels(TextStyles::of(ui).title4.medium().line_height_for(ui))
         };
@@ -744,7 +908,7 @@ impl<'a> BottomSheet<'a> {
                 let mut slot =
                     ui.new_child(UiBuilder::new().id_salt(right).max_rect(row).layout(layout));
                 action(&mut slot);
-                inset = inset.max(slot.min_size().x + 6.);
+                inset = inset.max(slot.min_size().x + dp(6.));
             }
         }
         if let Some(title) = self.title {
@@ -754,14 +918,11 @@ impl<'a> BottomSheet<'a> {
                 let mut job = style.layout_job(ui, title, p.on_surface, text_rect.width());
                 job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
                 let text = ui.painter().layout_job(job);
-                let at = Align2::CENTER_CENTER
-                    .align_size_within_rect(text.size(), text_rect)
-                    .min
-                    + style.galley_offset(ui, &text);
+                let at = align(text_rect, text.size()) + style.galley_offset(ui, &text);
                 crate::typography::paint_galley(&ui.painter_at(text_rect), at, text, p.on_surface);
             }
         }
-        ui.add_space(12.);
+        ui.add_space(dp(12.));
     }
 }
 
@@ -849,6 +1010,7 @@ struct State {
     dim_start: f32,
     dim: f32,
     elapsed: f32,
+    animation_start: Option<f64>,
 }
 
 impl State {
@@ -874,6 +1036,7 @@ impl State {
             dim_start: 0.,
             dim: 0.,
             elapsed: 0.,
+            animation_start: None,
         }
     }
 
@@ -929,8 +1092,47 @@ impl State {
     fn begin(&mut self, phase: Phase) {
         self.dim_start = self.dim;
         self.elapsed = 0.;
+        self.animation_start = None;
         self.phase = phase;
         self.drag = None;
+    }
+
+    fn frame_delta(&mut self, input: &egui::InputState, previous: Option<Phase>) -> f32 {
+        if !self.moving() {
+            return input.stable_dt;
+        }
+        let start = match self.phase {
+            Phase::Settling | Phase::Fling if self.drag.is_none_or(|d| d.pending) => {
+                // onDragStopped starts animateTo on UP. A held drag may
+                // already have advanced the dim, but never the spring.
+                if self.animation_start.is_none() {
+                    self.dim_start = self.dim;
+                    self.elapsed = 0.;
+                }
+                *self.animation_start.get_or_insert(input.time)
+            }
+            Phase::Opening | Phase::Closing => {
+                // A new sheet schedules its slide after the triggering pass.
+                // A modal dismissal was already scheduled after layout.
+                let Some(previous) = previous else {
+                    return 0.;
+                };
+                *self.animation_start.get_or_insert_with(|| {
+                    if previous == self.phase {
+                        input.time
+                    } else {
+                        // A caller toggled an existing sheet between frames.
+                        input.time - f64::from(input.stable_dt)
+                    }
+                })
+            }
+            _ => return input.stable_dt,
+        };
+        // Compose samples whole play-time milliseconds. Quantize the
+        // absolute clock, never each frame's delta (which would drift).
+        let nanos = ((input.time - start) * 1e9).round() as u64;
+        let play_time = (nanos / 1_000_000) as f32 / 1000.;
+        (play_time - self.elapsed).max(0.)
     }
 
     fn opacity(&self, dismissible: bool) -> f32 {
@@ -955,35 +1157,49 @@ impl State {
     }
 
     fn gesture(&mut self, ctx: &Context, handle: Id, body: Id, allow: bool, nested: bool) -> bool {
-        let started = ctx.drag_started_id();
+        let (started, active, stopped) = ctx
+            .interaction_snapshot(|input| (input.drag_started, input.dragged, input.drag_stopped));
         if self.drag.is_none() && started.is_none() {
             return false;
         }
-        let (origin, position, down, released, velocity, cancelled) = ctx.input(|i| {
+        let (origin, position, down, released, now, pressed_at, cancelled) = ctx.input(|i| {
+            // A second contact or focus loss can begin and end inside one
+            // input batch. A normal touch UP is followed by PointerGone.
+            let mut lifted = false;
+            let interrupted = i.events.iter().any(|event| match event {
+                egui::Event::WindowFocused(false)
+                | egui::Event::Touch {
+                    phase: egui::TouchPhase::Cancel,
+                    ..
+                } => true,
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    lifted = true;
+                    false
+                }
+                egui::Event::PointerGone
+                | egui::Event::Touch {
+                    phase: egui::TouchPhase::Start,
+                    ..
+                } => self.drag.is_some() && !lifted,
+                _ => false,
+            });
             (
                 i.pointer.press_origin(),
                 i.pointer.interact_pos(),
                 i.pointer.primary_down(),
                 i.pointer.primary_released(),
-                i.pointer.velocity().y,
+                i.time,
+                i.pointer.press_start_time(),
                 !i.focused
                     || i.multi_touch().is_some()
                     || (i.pointer.primary_down() && !i.pointer.has_pointer())
-                    || i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::Touch {
-                                phase: egui::TouchPhase::Cancel,
-                                ..
-                            }
-                        )
-                    }),
+                    || interrupted,
             )
         });
-        if cancelled {
-            self.drag = None;
-            return false;
-        }
         if let (Some(id), Some(start)) = (started, origin)
             && down
         {
@@ -992,7 +1208,9 @@ impl State {
                 self.drag = Some(Drag {
                     last: start.y,
                     body: from_body,
-                    pending: from_body,
+                    // Sense::drag reports a press immediately. A stationary
+                    // finger must not freeze or restart the running spring.
+                    pending: true,
                     can_pull: None,
                 });
             }
@@ -1000,18 +1218,36 @@ impl State {
         let Some(mut drag) = self.drag.take() else {
             return false;
         };
-        if drag.body {
-            if !nested || (down && ctx.dragged_id().is_none()) {
-                return false;
+        // A pager or another drag target can take over while the pointer
+        // is still down. On UP egui only reports the previous owner.
+        let owner = active.or(stopped.filter(|_| released));
+        let ours = owner.is_some_and(|id| {
+            if drag.body {
+                id == body || Some(id) == self.scroll_drag()
+            } else {
+                id == handle
             }
-            if !allow {
-                // A locked panel can still be returning from a damped handle
-                // pull. Pre-scroll restores it, but post-scroll cannot pull it.
-                drag.can_pull = Some(false);
+        });
+        if cancelled || !ours || (drag.body && !nested) {
+            if drag.body {
+                // Do not hand the cancelled release velocity to ScrollArea.
+                self.body_offset = Some(self.scroll_y);
             }
+            if ours && active.is_some() {
+                ctx.stop_dragging();
+            }
+            return false;
         }
+        if drag.body && !allow {
+            // A locked panel can still be returning from a damped handle
+            // pull. Pre-scroll restores it, but post-scroll cannot pull it.
+            drag.can_pull = Some(false);
+        }
+        let first = drag.pending;
+        let moved = position.is_some_and(|pos| pos.y != drag.last);
         if let Some(pos) = position {
-            if drag.pending
+            if drag.body
+                && drag.pending
                 && let Some(start) = origin
             {
                 let movement = (pos - start).abs();
@@ -1034,9 +1270,17 @@ impl State {
             }
             let mut delta = pos.y - drag.last;
             drag.last = pos.y;
+            // onPreScroll cancels a running settle before the list consumes
+            // its delta. Keep tracking the gesture for reversal and pre-fling
+            // even when this first move goes entirely to the scrolled body.
+            let catch_settle = drag.body
+                && drag.pending
+                && delta != 0.
+                && self.y > 0.
+                && matches!(self.phase, Phase::Settling | Phase::Fling);
             if drag.body && delta != 0. {
                 let sheet = drag.nested_delta(delta, self.y, self.scroll_y, ctx.pixels_per_point());
-                if sheet != 0. {
+                if sheet != 0. || catch_settle {
                     self.body_offset = Some((self.scroll_y - (delta - sheet)).max(0.));
                 } else if drag.pending {
                     // A drag that started by scrolling the list stays there
@@ -1045,8 +1289,10 @@ impl State {
                 }
                 delta = sheet;
             }
-            if delta != 0. {
-                if self.phase != Phase::Settling {
+            if delta != 0. || catch_settle {
+                // Catching a rebound restarts its clock even though the
+                // phase stays Settling. A stationary press keeps it running.
+                if drag.pending {
                     self.begin(Phase::Settling);
                 }
                 drag.pending = false;
@@ -1061,6 +1307,30 @@ impl State {
                     }
                 }
             }
+        }
+        // Use the final direction of the user's movement for both the
+        // dismissal decision and the spring. The pointer's 100 ms average
+        // can still point down after the user has reversed to keep the sheet.
+        // Store the history separately so copying State never clones samples.
+        let mut velocity = 0.;
+        if !drag.pending && (moved || released) {
+            ctx.data_mut(|d| {
+                let history = d.get_temp_mut_or_default::<GestureVelocity>(handle);
+                // PointerInputChange timestamps use whole milliseconds.
+                // Round the absolute clock to nanoseconds first so a frame
+                // on an exact millisecond cannot fall into the previous one.
+                let stamp = |time: f64| ((time * 1e9).round() / 1e6).floor() / 1000.;
+                if first {
+                    *history = GestureVelocity::default();
+                    if let Some((time, start)) = pressed_at.zip(origin) {
+                        history.add(stamp(time), start.y);
+                    }
+                }
+                history.add(stamp(now), drag.last);
+                if released {
+                    velocity = history.draggable_velocity().unwrap_or_default();
+                }
+            });
         }
         if down {
             self.drag = Some(drag);
@@ -1130,7 +1400,7 @@ impl State {
             self.velocity = 0.;
             return;
         }
-        if self.y == target && self.velocity == 0. {
+        if dt == 0. || (self.y == target && self.velocity == 0.) {
             return;
         }
         let spring = match self.phase {
@@ -1161,10 +1431,16 @@ fn should_dismiss(offset: f32, velocity: f32, allow: bool) -> bool {
 mod interaction_tests;
 
 #[cfg(test)]
+mod velocity_tests;
+
+#[cfg(test)]
 mod exit_tests;
 
 #[cfg(test)]
 mod host_tests;
+
+#[cfg(test)]
+mod pane_tests;
 
 #[cfg(test)]
 mod measurement_tests;

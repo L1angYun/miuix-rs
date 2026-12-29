@@ -280,6 +280,11 @@ fn full_sheet_pins_tabs_and_restores_each_pages_scroll_before_done() {
     let mut s = Scene::new();
     s.click("GlassBottomSheet");
     assert!(s.demo.full && !s.demo.half && !s.window);
+    // This sheet fills the viewport. A tap on the selected tab belongs to
+    // the header, even near the top of the screen where a short sheet has a scrim.
+    s.click("Featured");
+    assert!(s.demo.full);
+    assert_eq!(s.demo.glass.tab, 0);
     let header = s.label("Shortcuts");
     let item = s.label("Sheet item 2");
     assert!(sheet_blur(&s).is_none());
@@ -386,4 +391,53 @@ fn animated_pager_keeps_shortcuts_and_its_offset_on_reopening() {
     assert!(s.demo.full);
     assert_eq!(s.demo.glass.tab, 1);
     assert!((s.demo.glass.offsets[1] - offset).abs() < 1.);
+}
+
+#[test]
+fn classic_sheet_scrims_stop_at_the_live_desktop_caption() {
+    for window in [false, true] {
+        let ctx = Context::default();
+        let colors = Colors::fixed(false);
+        colors.apply(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut sheet = Classic {
+            open: true,
+            ..Classic::default()
+        };
+        let mut settings = SharedSettings::default();
+        let dim = if window {
+            colors.window_dimming
+        } else {
+            colors.window_dimming.to_opaque().gamma_multiply(0.2)
+        };
+        for (step, caption) in [0., miuix::MIUIX_CAPTION_BAR_HEIGHT, 0.]
+            .into_iter()
+            .enumerate()
+        {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 720.));
+            let raw = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                if caption > 0. {
+                    egui::TopBottomPanel::top("title-space")
+                        .frame(Frame::NONE)
+                        .exact_height(caption)
+                        .show(ctx, |_| {});
+                }
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    sheet.show(ui, window, &mut settings);
+                });
+            });
+            if step == 0 {
+                continue; // Initial modal measurement can be invisible.
+            }
+            let mut client = screen;
+            client.min.y += caption;
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Rect(r) if r.fill == dim && r.rect.intersect(s.clip_rect) == client
+            )));
+        }
+    }
 }

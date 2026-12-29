@@ -17,10 +17,7 @@ mod sliders;
 
 pub use sliders::{ColorSlider, ColorSpace, HsvChannel, OkLabChannel, OkLchChannel};
 
-use crate::{
-    color_space::Hsv, controls::SliderHapticEffect, geometry::fill_squircle, motion::spring,
-    theme::Palette,
-};
+use crate::{color_space::Hsv, controls::SliderHapticEffect, motion::spring, theme::Palette};
 use egui::{
     Color32, CursorIcon, EventFilter, Key, Mesh, PointerButton, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2, Widget, WidgetInfo, WidgetType, pos2, vec2,
@@ -33,6 +30,7 @@ pub struct ColorPalette<'a> {
     selected: &'a mut Color32,
     colors: &'a [Color32],
     grid: Option<grid::Grid>,
+    corners: Option<crate::Squircle>,
     width: Option<f32>,
     preview: bool,
     alpha: bool,
@@ -44,6 +42,7 @@ impl<'a> ColorPalette<'a> {
             selected,
             colors,
             grid: None,
+            corners: None,
             width: None,
             preview: false,
             alpha: false,
@@ -57,6 +56,7 @@ impl<'a> ColorPalette<'a> {
             selected,
             colors: &[],
             grid: Some(grid::Grid::default()),
+            corners: None,
             width: None,
             preview: true,
             alpha: true,
@@ -90,6 +90,13 @@ impl<'a> ColorPalette<'a> {
         self
     }
 
+    /// Use continuous corners on the generated grid, preview and alpha
+    /// track (default). Disabling them preserves the radius and swatches.
+    pub fn squircle_enabled(mut self, enabled: bool) -> Self {
+        self.corners = Some(crate::Squircle::new(enabled));
+        self
+    }
+
     pub fn show_preview(mut self, enabled: bool) -> Self {
         self.preview = enabled;
         self
@@ -108,8 +115,19 @@ fn with_alpha(color: Color32, alpha: u8) -> Color32 {
 
 impl Widget for ColorPalette<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        let extension = self
+            .corners
+            .unwrap_or_else(|| crate::Squircle::of(ui))
+            .extension();
         if let Some(grid) = self.grid {
-            return grid.show(ui, self.selected, self.width, self.preview, self.alpha);
+            return grid.show(
+                ui,
+                self.selected,
+                self.width,
+                self.preview,
+                self.alpha,
+                extension,
+            );
         }
         if self.colors.is_empty() {
             return ui.allocate_response(Vec2::ZERO, Sense::hover());
@@ -196,10 +214,11 @@ impl Widget for ColorPalette<'_> {
                 base,
                 self.selected,
                 SliderHapticEffect::default(),
+                extension,
             );
         }
         if self.preview {
-            sliders::preview(ui, rect, *self.selected);
+            sliders::preview(ui, rect, *self.selected, extension);
         }
         if old != *self.selected {
             response.mark_changed();
@@ -382,7 +401,7 @@ fn field(ui: &Ui, rect: Rect, hue: f32) {
 }
 
 fn strip(ui: &Ui, rect: Rect) {
-    fill_squircle(ui.painter(), rect, 13.0, Color32::RED);
+    crate::Squircle::of(ui).fill(ui.painter(), rect, 13.0, Color32::RED);
     let mut mesh = Mesh::default();
     for i in 0..=6 {
         let t = i as f32 / 6.0;

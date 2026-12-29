@@ -9,7 +9,7 @@ use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlassShape {
     corners: [f32; 4],
-    pub(super) extension: f32,
+    pub(crate) extension: f32,
     absolute: bool,
 }
 
@@ -51,7 +51,7 @@ impl GlassShape {
         self
     }
 
-    pub(super) fn radii(self, size: Vec2, rtl: bool) -> [f32; 4] {
+    pub(crate) fn radii(self, size: Vec2, rtl: bool) -> [f32; 4] {
         let span = size.min_elem();
         let half = span * 0.5;
         // CornerBasedShape scales vertical pairs before GlassShape caps
@@ -202,7 +202,7 @@ pub fn glass_shadow(
     if !ui.is_rect_visible(bounds) {
         return;
     }
-    let points = shape.contour(rect, ui.layout().prefer_right_to_left());
+    let points = shape.contour(rect, crate::controls::reading_rtl(ui));
     let mesh = shadow.mesh(&points, ui.pixels_per_point(), alpha.min(1.0));
     if !mesh.vertices.is_empty() {
         ui.painter().add(mesh);

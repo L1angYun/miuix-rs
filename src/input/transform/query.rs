@@ -1,11 +1,15 @@
+// Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-//! Both search surfaces expose only committed text to their result lists.
+// Adapted from Apache-2.0 SearchBar.kt and GlassSearchOverlay.kt.
+//! Single-line query editing for custom search layouts. Search results
+//! receive committed text while the editor paints the current IME candidate.
 
 use super::{Buffer, Mark, Rules, editor_event, filter, preview_with_mode, remember_offset};
 use egui::{Context, Event, FontId, Id, Key, Margin, Modifiers, Response, TextEdit, Ui};
 
-/// The same ID may be reused by an unrelated query after a dismissal.
-pub(crate) fn reset_query(ctx: &Context, id: Id) {
+/// Forget the cursor, history and composition on clear or dismissal.
+/// The caller owns the query string and focus.
+pub fn reset_query(ctx: &Context, id: Id) {
     ctx.data_mut(|data| {
         data.remove::<Mark>(id.with("marked-input"));
         data.remove::<f32>(id.with("editor-offset"));
@@ -13,23 +17,64 @@ pub(crate) fn reset_query(ctx: &Context, id: Id) {
     });
 }
 
-/// Escape cancels an active composition first. Do this before the overlay
-/// pairs the press with a release for dismissal, including when the IME
-/// itself reports the empty preedit in the same batch.
-pub(crate) fn cancel_query_escape(ctx: &Context, id: Id) {
-    if ctx.input(|i| i.key_pressed(Key::Escape))
-        && ctx.memory(|m| m.has_focus(id))
+// TextEdit lays out the line before applying the input batch. An empty
+// editor may already need room for Clear, including on redo.
+pub(crate) fn may_insert(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|event| match event {
+            Event::Text(s) | Event::Paste(s) | Event::Ime(egui::ImeEvent::Commit(s)) => {
+                !s.is_empty()
+            }
+            Event::Key {
+                key: Key::Z | Key::Y,
+                pressed: true,
+                modifiers,
+                ..
+            } => modifiers.command,
+            _ => false,
+        })
+    })
+}
+
+/// Call on the active search before [crate::SearchEscape::released]. Escape
+/// cancels a candidate first, even when the IME reports an empty preedit
+/// in the same batch.
+pub fn prepare_query_escape(ctx: &Context, id: Id) {
+    if !ctx.input(|i| i.focused && i.key_pressed(Key::Escape)) {
+        return;
+    }
+    // The first Escape after focus can precede egui's focus lock.
+    if ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(id)) {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    if ctx.memory(|m| m.has_focus(id))
         && ctx.data_mut(|data| data.remove_temp::<Mark>(id.with("marked-input")).is_some())
     {
         ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     }
 }
 
-/// Ordinary typing and pastes go straight to egui. It already converts
-/// pasted line breaks, but Text and IME events need single-line handling.
-/// Reuse the field transaction for composing, and for non-ASCII arrows
-/// so the selection moves by the same units as Backspace and Delete.
-pub(crate) fn edit_query(
+/// Opacity of the ordinary InputField's editable text, in seconds since
+/// collapse. The decorator and clear icon have independent visibility.
+/// The 100 ms delay also applies with motion disabled.
+pub fn exit_alpha(elapsed: f64, animate: bool) -> f32 {
+    if elapsed < 0.1 {
+        return 1.;
+    }
+    if !animate {
+        return 0.;
+    }
+    // Animatable<Float>.animateTo uses the default critically damped spring.
+    let t = (elapsed as f32 - 0.1) * 1500_f32.sqrt();
+    let alpha = (1. + t) * (-t).exp();
+    if alpha < 0.01 { 0. } else { alpha }
+}
+
+/// Draw a single-line editor with the supplied stable identity and style.
+/// Returns its response, whether Search was submitted, and whether an IME
+/// candidate is being shown. Configure the appearance without changing
+/// the editor ID, margins or input handling.
+pub fn edit_query(
     ui: &mut Ui,
     id: Id,
     query: &mut String,

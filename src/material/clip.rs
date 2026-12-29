@@ -86,22 +86,48 @@ fn edges(path: &[Pos2]) -> Vec<Edge> {
 }
 
 pub(crate) fn children(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden: bool) {
-    clip_range(ui, bg, rect, path, hidden, false);
+    clip_range(ui, ShapeIdx(bg.0 + 1), rect, &edges(path), hidden, false);
 }
 
 /// A plain surface can move during a press. Preserve the stationary viewport
 /// of interior commands so the press transform can reuse it directly.
 pub(crate) fn surface(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2]) {
-    clip_range(ui, bg, rect, path, false, true);
+    clip_range(ui, ShapeIdx(bg.0 + 1), rect, &edges(path), false, true);
 }
 
-fn clip_range(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden: bool, keep_interior: bool) {
-    let edges = edges(path);
+/// Reusable half planes for a stationary convex surface.
+pub(crate) struct PreparedClip {
+    edges: Vec<Edge>,
+}
+
+impl PreparedClip {
+    pub(crate) fn new(path: &[Pos2]) -> Self {
+        Self { edges: edges(path) }
+    }
+
+    pub(crate) fn contains(&self, point: Pos2) -> bool {
+        self.edges.len() >= 3 && self.edges.iter().all(|edge| edge.inside(point))
+    }
+
+    /// Clip commands starting with `first`, leaving earlier shadow and face draws intact.
+    pub(crate) fn children(&self, ui: &Ui, first: ShapeIdx, rect: Rect) {
+        clip_range(ui, first, rect, &self.edges, false, false);
+    }
+}
+
+fn clip_range(
+    ui: &Ui,
+    first: ShapeIdx,
+    rect: Rect,
+    edges: &[Edge],
+    hidden: bool,
+    keep_interior: bool,
+) {
     let layer = ui.layer_id();
     let mut overflow = Vec::new();
     ui.ctx().graphics_mut(|g| {
         let list = g.entry(layer);
-        for i in bg.0 + 1..list.next_idx().0 {
+        for i in first.0..list.next_idx().0 {
             list.mutate_shape(ShapeIdx(i), |entry| {
                 if keep_interior && edges.len() >= 3 {
                     let bounds = entry.shape.visual_bounding_rect().intersect(entry.clip_rect);
@@ -144,7 +170,7 @@ fn clip_range(ui: &Ui, bg: ShapeIdx, rect: Rect, path: &[Pos2], hidden: bool, ke
                 .filter_map(|job| match job.primitive {
                     Primitive::Callback(callback) => Some(Shape::Callback(callback)),
                     Primitive::Mesh(mesh) => {
-                        let mesh = clip_mesh(&mesh, &edges);
+                        let mesh = clip_mesh(&mesh, edges);
                         (!mesh.indices.is_empty()).then(|| Shape::mesh(mesh))
                     }
                 })

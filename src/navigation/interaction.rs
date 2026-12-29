@@ -123,9 +123,18 @@ impl Input {
                 .filter(|(_, (_, phase, _))| *phase == TouchPhase::Start)
                 .nth(1)
                 .is_some()
-            && hits
-                .clone()
-                .any(|hit| hit.clicked_by(PointerButton::Primary));
+            && ui.input(|i| i.pointer.button_clicked(PointerButton::Primary))
+            && ui.ctx().interaction_snapshot(|snapshot| {
+                // The final tap can land on a gap or disabled destination.
+                // Its shield belongs to this row. Still require each original
+                // down and up to hit the same enabled destination below.
+                snapshot.clicked.is_some_and(|owner| {
+                    owner == group.with("surface")
+                        || hits
+                            .clone()
+                            .any(|hit| owner == hit.id || owner == hit.id.with("surface"))
+                })
+            });
         for (order, (pos, phase, contact)) in events {
             match phase {
                 TouchPhase::Start => {
@@ -217,6 +226,11 @@ impl Input {
                 .remove(Flags::FAKE_PRIMARY_CLICKED | Flags::CLICKED);
             ui.data_mut(|d| d.remove::<(u64, [bool; 2])>(id));
             return false;
+        }
+        // A selectable tab owns its finger until release or cancellation.
+        // Do not report egui's synthetic context click during that hold.
+        if self.held == Some(hit.id) {
+            hit.flags.remove(Flags::LONG_TOUCHED);
         }
         let frame = self.frame;
         let previous = ui.data(|d| d.get_temp::<(u64, [bool; 2])>(id));

@@ -81,6 +81,7 @@ impl<'a> DropdownPreference<'a> {
     }
 
     label_options!(menu.row);
+    super::row_icon_options!(menu.icons);
 
     /// Notify once when the panel opens or closes, including an outside dismissal.
     pub fn on_expanded_change(mut self, notify: impl FnOnce(bool) + 'a) -> Self {

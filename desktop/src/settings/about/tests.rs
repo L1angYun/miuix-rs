@@ -87,6 +87,42 @@ fn desktop_and_mobile_measure_the_same_spacer_as_their_rendered_labels() {
 }
 
 #[test]
+fn launcher_centers_before_scaling_and_respects_the_page_corner_setting() {
+    let ctx = context(true);
+    let mut settings = Settings::new(false);
+    settings.sub = 2;
+    let mut draw = |width, smooth| {
+        let mut raw = input();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1563.) / 1.75));
+        let output = ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                miuix::Squircle::new(smooth).scope(ui, |ui| settings.show(ui));
+            });
+        });
+        let logo = ctx
+            .data(|d| d.get_temp::<egui::TextureHandle>(egui::Id::new("about.launcher")))
+            .unwrap()
+            .id();
+        output
+            .shapes
+            .into_iter()
+            .find_map(|s| match s.shape {
+                Shape::Mesh(mesh) if mesh.texture_id == logo => Some(mesh),
+                _ => None,
+            })
+            .expect("about launcher")
+    };
+    let even = draw(720., true);
+    let odd = draw(721., true);
+    let rounded = draw(721., false);
+    for (tile, center) in [(&even, 360.), (&odd, 361.), (&rounded, 361.)] {
+        assert!((tile.calc_bounds().center().x * 1.75 - center).abs() < 0.001);
+    }
+    assert_eq!(odd.texture_id, rounded.texture_id);
+    assert_ne!(odd.vertices, rounded.vertices);
+}
+
+#[test]
 fn narrow_about_links_wrap_the_full_value_in_the_scoped_body_size() {
     for desktop in [false, true] {
         let ctx = context(desktop);

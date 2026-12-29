@@ -40,6 +40,67 @@ fn painted(output: &FullOutput, value: &str) -> Option<Pos2> {
 }
 
 #[test]
+fn desktop_caret_tracks_the_row_without_expanding_the_painted_line() {
+    const INK: Color32 = Color32::from_rgb(31, 62, 99);
+    for scale in [1., 1.75, 2.5] {
+        let ctx = crate::typography::test_metrics_context(true);
+        ctx.set_pixels_per_point(scale);
+        ctx.style_mut(|s| s.visuals.text_cursor.blink = false);
+        let id = Id::new("desktop-caret");
+        let mut value = String::new();
+        let mut draw = |events| {
+            let mut layout = None;
+            let output = frame(&ctx, events, |ui| {
+                ui.add(
+                    GlassTextField::new(&mut value)
+                        .id(id)
+                        .label("Name")
+                        .cursor_color(INK)
+                        .on_text_layout(|l| layout = Some(l)),
+                );
+            });
+            let line = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::LineSegment { points, stroke } if stroke.color == INK => {
+                    Some((*points, stroke.width))
+                }
+                _ => None,
+            });
+            let layout = layout.unwrap();
+            assert_eq!(
+                layout.cursor_rect,
+                output.platform_output.ime.map(|ime| ime.cursor_rect)
+            );
+            (layout, line)
+        };
+        assert!(draw(vec![]).1.is_none());
+        ctx.memory_mut(|m| m.request_focus(id));
+        for events in [
+            vec![],
+            vec![Event::Text("Mi".into())],
+            vec![],
+            vec![key(Key::Backspace)],
+        ] {
+            let (layout, line) = draw(events);
+            let ([top, bottom], width) = line.unwrap();
+            let row = layout
+                .galley
+                .pos_from_cursor(layout.cursor_range.unwrap().primary)
+                .translate(layout.galley_pos.to_vec2());
+            assert!((width * scale - scale.floor().max(1.)).abs() < 0.001);
+            assert!((top.x - width * 0.5 - row.left()).abs() < 0.001);
+            assert!((top.y - row.top()).abs() < 0.001);
+            assert!((bottom.y - row.bottom()).abs() < 0.001);
+        }
+        let mut state = TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(1))));
+        TextEdit::store_state(&ctx, id, state);
+        assert!(draw(vec![]).1.is_none());
+    }
+}
+
+#[test]
 fn clipped_decorations_leave_the_editor_and_its_layout_intact() {
     let ctx = Context::default();
     let id = Id::new("clipped-field");
@@ -74,16 +135,48 @@ fn clipped_decorations_leave_the_editor_and_its_layout_intact() {
 }
 
 #[test]
+fn desktop_multiline_hint_uses_the_label_line_height_and_starts_at_the_top() {
+    let ctx = crate::typography::test_metrics_context(true);
+    let draw = |hint: &str, rows| {
+        let mut value = String::new();
+        let mut line_height = 0.;
+        let output = frame(&ctx, vec![], |ui| {
+            line_height = TextStyle::new(FONT).medium().line_height_for(ui);
+            ui.add(GlassTextField::new(&mut value).min_lines(rows).hint(hint));
+        });
+        let text = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == hint => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let job = &text.galley.job;
+        assert_eq!(job.sections[0].format.line_height, Some(line_height));
+        assert!(job.wrap.max_width.is_finite());
+        (text.pos, text.galley.rows.len())
+    };
+    let (start, rows) = draw("Text field", 1);
+    assert_eq!(rows, 1);
+    assert_eq!(draw("Text field\nSecond line", 4), (start, 2));
+}
+
+#[test]
 fn desktop_hint_disappears_on_the_input_frame_and_returns_on_deletion() {
-    let ctx = Context::default();
-    crate::typography::set_platform_metrics(&ctx, true);
+    check_desktop_hint_editing(true);
+    check_desktop_hint_editing(false);
+}
+
+fn check_desktop_hint_editing(single: bool) {
+    let ctx = crate::typography::test_metrics_context(true);
     let id = Id::new("desktop-hint");
     let mut value = String::new();
     let mut draw = |events| {
         frame(&ctx, events, |ui| {
             ui.add(
                 GlassTextField::new(&mut value)
-                    .single_line(true)
+                    .single_line(single)
                     .id(id)
                     .font(FontId::proportional(40.))
                     .hint("Hint"),
@@ -253,7 +346,7 @@ fn narrow_fields_retain_both_icons_then_keep_the_trailing_action() {
                 GlassTextField::new(&mut value)
                     .width(width)
                     .leading_icon(Symbol::Search)
-                    .trailing_icon(Symbol::Close1),
+                    .trailing_icon(Symbol::Close),
             );
         });
         let pos = painted(&output, "X").unwrap();
@@ -411,6 +504,44 @@ fn enter_submits_once_and_never_while_confirming_ime() {
     draw(vec![release]);
     assert_eq!(draw(vec![key(Key::Enter)]), ("米".into(), 1));
     assert!(ctx.memory(|m| m.has_focus(id)));
+}
+
+#[test]
+fn multiline_uses_the_same_breaks_as_the_paragraph_even_before_a_fallback_line() {
+    let ctx = crate::typography::test_metrics_context(true);
+    let _ = frame(&ctx, vec![], |ui| {
+        let style = TextStyle::new(17.);
+        // Ubuntu Light's m has a fractional advance. Per-glyph rounding
+        // loses a character at this width, unlike the shaped paragraph.
+        let prefix = "mmmmmmmmmm";
+        let width = style.single_line_width(ui, prefix).unwrap() + 1.;
+        let mut value = format!("{prefix}\n😀A");
+        let expected = style.layout_galley(ui, &value, Color32::WHITE, width);
+        assert_eq!(expected.rows.len(), 2);
+        let mut layout = None;
+        let response = ui.add(
+            GlassTextField::new(&mut value)
+                .width(width)
+                .inside_margin(0, 0)
+                .text_style(style)
+                .on_text_layout(|out| layout = Some(out)),
+        );
+        assert!(!response.changed());
+        let actual = layout.unwrap();
+        assert_eq!(actual.galley.text(), value);
+        assert_eq!(actual.galley.rows.len(), expected.rows.len());
+        for (row, reference) in actual.galley.rows.iter().zip(&expected.rows) {
+            assert_eq!(row.text(), reference.text());
+            assert_eq!(row.ends_with_newline, reference.ends_with_newline);
+            for (g, r) in row.glyphs.iter().zip(&reference.glyphs) {
+                assert_eq!(g.pos.x, r.pos.x);
+            }
+        }
+        for i in 0..=value.chars().count() {
+            assert_eq!(actual.original_to_display(i), i);
+            assert_eq!(actual.display_to_original(i), i);
+        }
+    });
 }
 
 #[test]

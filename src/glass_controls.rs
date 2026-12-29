@@ -20,7 +20,7 @@ use egui::{Painter, Rect, Shape, Stroke, Ui};
 mod field;
 mod tabs;
 pub use field::GlassTextField;
-pub use tabs::GlassTabRow;
+pub use tabs::{GlassTabColors, GlassTabRow};
 
 #[cfg(test)]
 mod tests;

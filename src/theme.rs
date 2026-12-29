@@ -7,9 +7,11 @@
 use egui::{Color32, Context, Id, Ui, Visuals};
 mod scheme;
 mod scope;
+mod squircle;
 pub use crate::typography::TextStyles;
 pub use scheme::*;
 use scope::Scheme;
+pub use squircle::Squircle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
@@ -132,7 +134,9 @@ impl Palette {
         self
     }
 
-    /// Install once on startup and again when the theme changes.
+    /// Apply at the start of each [Context::run] pass, before creating panels.
+    /// egui selects its active style from the incoming system appearance.
+    /// To follow the system theme, use [ThemeController::apply].
     pub fn apply(self, ctx: &Context) {
         self.install(ctx, None);
     }

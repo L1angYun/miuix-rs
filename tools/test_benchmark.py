@@ -15,7 +15,7 @@ class MeasurementTest(unittest.TestCase):
         self.file = Path(folder.name) / "frame.csv"
 
     def write(self, pair=True, sequence=(0, 1, 2, 3), order=(1, 0, 0, 1),
-              repaints=None, work=False, scenes=False):
+              repaints=None, work=False, scenes=False, deltas=None):
         with self.file.open("w", encoding="utf-8", newline="") as out:
             out.write(f"# test, compare_blur={str(pair).lower()}\n")
             writer = csv.writer(out)
@@ -35,6 +35,8 @@ class MeasurementTest(unittest.TestCase):
                 first = int(pair and first)
                 primary = (2 + first) * 1_000_000
                 second = (3 - first) * 1_000_000 if pair else 0
+                if deltas is not None:
+                    second = primary - (2 * first - 1) * deltas[i]
                 delay = i if repaints is None else repaints[i]
                 row = [i, 900, 100, primary - 100, primary + 900, 3, 1, 256, 0, delay,
                        1 + int(i == 0), 256 + i, first, second]
@@ -74,6 +76,26 @@ class MeasurementTest(unittest.TestCase):
         self.assertNotIn("blur_work", data)
         self.assertEqual(data["paired_delta_by_first_ms"]["full"]["median"], 1)
         self.assertEqual(data["paired_delta_by_first_ms"]["clipped"]["median"], 1)
+
+    def test_paired_blocks_preserve_chronology_and_both_warmup_phases(self):
+        for quartet in ((1, 0, 0, 1), (0, 1, 1, 0)):
+            self.write(order=quartet * 3, sequence=range(12), deltas=[0, 0, 0, 2_000_000] * 3)
+            data = summarize(self.file, 12, True)
+            self.assertEqual(data["paired_delta_ms"]["median"], 0)
+            self.assertEqual(data["paired_block_mean_delta_ms"], {"median": 0.5, "p95": 0.5})
+
+        self.write(order=(0, 1), sequence=range(2))
+        partial = summarize(self.file, 2, True)
+        self.assertIsNone(partial["paired_block_mean_delta_ms"])
+        self.assertEqual(partial["paired_delta_ms"]["median"], 1)
+
+    def test_balanced_orders_can_still_bias_every_sixth_scroll_frame(self):
+        for order in ((1, 0) * 6, (1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1)):
+            self.write(order=order, sequence=range(12))
+            self.assertEqual(sum(order), 6)
+            self.assertEqual(order[0], order[6])
+            with self.assertRaisesRegex(ValueError, "ABBA"):
+                summarize(self.file, 12, True)
 
     def test_normal_latency_includes_layout_and_wait(self):
         self.write(False)

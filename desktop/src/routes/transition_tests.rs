@@ -283,6 +283,18 @@ fn groups(out: &FullOutput) -> usize {
 }
 
 #[test]
+fn expansion_detail_deep_link_keeps_the_navigation_parent_and_depth() {
+    let mut screen = Screen::at("Expansion detail", vec2(420., 840.));
+    assert_eq!(underneath(&screen.layout, "Navigate Test 2"), 1);
+    assert_eq!(screen.routes.nav.current(), Some(&"Expansion detail"));
+    assert!(screen.routes.anchors.is_empty());
+    screen.escape();
+    assert_eq!(underneath(&screen.wait(0.6), "Navigate Test 1"), 1);
+    screen.escape();
+    assert_eq!(screen.routes.nav.current(), Some(&"Home"));
+}
+
+#[test]
 fn expansion_hands_off_each_shape_and_restores_the_original_on_return() {
     let mut s = Screen::new();
     let first = s.current();
@@ -751,7 +763,19 @@ fn settings_apply_aosp_and_input_options_to_the_next_navigation() {
             .unwrap_or_else(|| panic!("missing setting {label}"));
         frame(&mut app, 0.016, Some((pos, true)));
         frame(&mut app, 0.016, Some((pos, false)));
-        frame(&mut app, 0.6, None);
+        let mut remaining = 0.6;
+        if matches!(label, "Transition Style" | "AOSP") {
+            assert_eq!(egui::Popup::is_any_open(&ctx), label == "Transition Style");
+            // A glass preference mounts, publishes its target and samples
+            // animation time zero on separate frames. Keep the same 600 ms
+            // budget, but service those repaints before skipping ahead.
+            for _ in 0..3 {
+                assert!(ctx.has_requested_repaint(), "stalled menu after {label}");
+                frame(&mut app, 0.016, None);
+                remaining -= 0.016;
+            }
+        }
+        frame(&mut app, remaining, None);
         out = frame(&mut app, 0.016, None);
     }
     assert_eq!(app.routes.style, 1);

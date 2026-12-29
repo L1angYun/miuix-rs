@@ -172,7 +172,7 @@ fn a_scoped_text_scale_is_preserved_when_the_panel_uses_another_ui() {
     let item = DropdownItem::new("Title").summary("Summary");
     let rows = [Row {
         index: (0, 0),
-        item,
+        item: item.into(),
     }];
     let styles = TextStyles {
         body1: TextStyle::new(26.),

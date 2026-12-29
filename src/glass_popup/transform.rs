@@ -11,12 +11,15 @@ use egui::{
 };
 use std::ops::Range;
 
+mod rebound;
+
 /// A button and the drawing commands painted by that button in the current frame.
 /// Capture only the anchor, so adjacent content stays visible while it expands.
 pub struct GlassPopupAnchor {
     pub response: Response,
     layer: LayerId,
     shapes: Range<usize>,
+    flat_backdrop: bool,
 }
 
 impl GlassPopupAnchor {
@@ -29,11 +32,14 @@ impl GlassPopupAnchor {
             response,
             layer,
             shapes: start..end,
+            flat_backdrop: crate::sheets::header_material(ui)
+                .is_some_and(|h| h.alpha == 0. && h.backdrop.is_some()),
         }
     }
 }
 
-/// A glass menu that expands from its trigger. Call every frame through exit.
+/// A glass menu that expands from its trigger. Call every frame, including
+/// after dismissal so the captured button can finish its closing rebound.
 ///
 /// ```
 /// fn menu(ui: &mut egui::Ui) {
@@ -51,12 +57,15 @@ pub struct GlassTransformPopup<'a> {
 
 pub(super) struct Options<'a> {
     anchor: Option<&'a GlassPopupAnchor>,
+    button_event: bool,
+    simplified: bool,
     radius: f32,
     floating: bool,
     alpha: f32,
     back: f32,
     secondary_back: f32,
     pub(super) stacked: bool,
+    pub(super) content_version: Option<egui::Id>,
     pub(super) gap: f32,
     filter: Option<GlassPopupFilter>,
 }
@@ -68,12 +77,15 @@ impl<'a> GlassTransformPopup<'a> {
             menu: GlassPopup::new(anchor),
             options: Options {
                 anchor: None,
+                button_event: false,
+                simplified: false,
                 radius: anchor.rect.width().min(anchor.rect.height()) * 0.5,
                 floating: false,
                 alpha: 1.,
                 back: 0.,
                 secondary_back: 0.,
                 stacked: false,
+                content_version: None,
                 gap: 0.,
                 filter: None,
             },
@@ -84,6 +96,17 @@ impl<'a> GlassTransformPopup<'a> {
         let mut popup = Self::new(&anchor.response);
         popup.options.anchor = Some(anchor);
         popup
+    }
+    /// Omit the copy of the captured anchor while opening. Predictive back
+    /// and dismissal still show the copy as the panel returns to the button.
+    /// Defaults to false. Only applies to an [anchored](Self::anchored) popup.
+    pub fn simplified(mut self, simplified: bool) -> Self {
+        self.options.simplified = simplified;
+        self
+    }
+    pub(crate) fn button_event(mut self, enabled: bool) -> Self {
+        self.options.button_event = enabled;
+        self
     }
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.menu = self.menu.surface(surface);
@@ -135,6 +158,18 @@ impl<'a> GlassTransformPopup<'a> {
         self.options.alpha = alpha.clamp(0., 1.);
         self
     }
+    /// Track dynamic row content while a submenu covers this panel.
+    ///
+    /// Pass the same revision on live and stacked frames. A changed revision
+    /// records the closure once in a disabled UI at the retained size and
+    /// scroll position. The recording returns no response. Use the closure
+    /// for drawing and handle actions through enabled widget responses.
+    /// Without a revision the panel reuses its last drawing until uncovered.
+    pub fn content_version(mut self, version: impl std::hash::Hash) -> Self {
+        self.options.content_version = Some(egui::Id::new(version));
+        self
+    }
+
     pub fn stacked(mut self, stacked: bool) -> Self {
         self.options.stacked = stacked;
         self
@@ -182,13 +217,46 @@ impl<'a> GlassTransformPopup<'a> {
     }
 }
 
+// A direct transform already receives its target on the input frame.
+// GlassIconDropdownMenu publishes it through LaunchedEffect, and opening
+// a preference first installs the Scaffold's PopupLayout. The transition's
+// first distinct frame-clock sample sets play time zero in every case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ButtonClock {
+    Mount,
+    Input,
+    Composed,
+    Running,
+}
+
+impl ButtonClock {
+    pub(super) fn sample(&mut self, now: f64, dt: f32, start: &mut f64) -> f32 {
+        if *self == Self::Running {
+            return dt;
+        }
+        *start = now;
+        // Discarded sizing passes carry the same input timestamp.
+        if dt > 0. {
+            *self = match self {
+                Self::Mount => Self::Input,
+                Self::Input => Self::Composed,
+                Self::Composed | Self::Running => Self::Running,
+            };
+        }
+        0.
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct TransformMotion {
+    clock: Option<ButtonClock>,
+    direct: bool,
     pub(super) stacked: bool,
     size: f32,
     velocity: f32,
     center: f32,
     travel: f32,
+    close_velocity: egui::Vec2,
     push: f32,
     push_speed: f32,
     push_target: bool,
@@ -199,10 +267,17 @@ pub(super) struct TransformMotion {
     content: f32,
     start: (f32, f32),
     changed: f64,
+    bounds_ms: u64,
 }
 
 impl TransformMotion {
-    pub(super) fn set_stack(&mut self, options: &Options<'_>, animate: bool) {
+    pub(super) fn set_stack(&mut self, options: &Options<'_>, animate: bool, clicked: bool) {
+        self.direct |= clicked && options.anchor.is_some() && !options.button_event;
+        if animate && (options.button_event || self.direct) {
+            self.clock.get_or_insert(ButtonClock::Running);
+        } else {
+            self.clock = None;
+        }
         self.stacked = options.stacked;
         self.secondary.sync(self.stacked, true, self.stacked, false);
         if self.stacked && options.secondary_back > 0. {
@@ -221,6 +296,7 @@ impl TransformMotion {
         let stack_changed = self.push_target != self.stacked;
         self.push_target = self.stacked;
         if changed {
+            self.close_velocity = egui::Vec2::ZERO;
             self.start = (self.icon, self.content);
             self.changed = now;
         }
@@ -237,9 +313,50 @@ impl TransformMotion {
             self.push_speed = 0.;
             return;
         }
+        let mut visibility_dt = dt;
+        if let Some(clock) = &mut self.clock {
+            // A moving transition already has a frame clock. Retarget it
+            // with its current velocity without pausing on reversal.
+            if changed && self.velocity == 0. && self.travel == 0. {
+                *clock = if self.direct {
+                    ButtonClock::Composed
+                } else {
+                    ButtonClock::Input
+                };
+            }
+            visibility_dt = clock.sample(now, dt, &mut self.changed);
+        }
+        let previous = egui::vec2(self.size, self.center);
         let (size, position) = if open { (0.4, 0.25) } else { (0.28, 0.4) };
-        spring(&mut self.size, &mut self.velocity, dt, goal, 0.8, size);
-        spring(&mut self.center, &mut self.travel, dt, goal, 0.8, position);
+        // FloatSpringSpec samples the total play time in whole milliseconds.
+        // Keep frame time for velocity tracking and the independent fades.
+        let elapsed_ms = ((now - self.changed).max(0.) * 1e9).round() as u64 / 1_000_000;
+        let spring_dt = if visibility_dt > 0. {
+            elapsed_ms.saturating_sub(self.bounds_ms).min(1000) as f32 * 0.001
+        } else {
+            0.
+        };
+        self.bounds_ms = elapsed_ms;
+        spring(
+            &mut self.size,
+            &mut self.velocity,
+            spring_dt,
+            goal,
+            0.8,
+            size,
+        );
+        spring(
+            &mut self.center,
+            &mut self.travel,
+            spring_dt,
+            goal,
+            0.8,
+            position,
+        );
+        // CloseVelocityTracker uses the last two distinct frame samples.
+        if !open && visibility_dt > 0. {
+            self.close_velocity = (egui::vec2(self.size, self.center) - previous) / visibility_dt;
+        }
         self.secondary.advance(dt);
         let stack_dt = if stack_changed { 0. } else { dt };
         spring(
@@ -357,17 +474,6 @@ pub(super) fn place(
 pub type GlassPopupFilter = fn(&egui::Painter, ShapeIdx, Rect, f32, f32);
 
 impl Options<'_> {
-    fn draw_layer(
-        &self,
-        painter: &egui::Painter,
-        rect: Rect,
-        alpha: f32,
-        draw: impl FnOnce(&egui::Painter),
-    ) {
-        let radius_px = 50. * (1. - alpha);
-        super::paint_layer(painter, self.filter, rect, alpha, radius_px, draw);
-    }
-
     pub(super) fn paint(
         &self,
         picture: &Picture,
@@ -400,7 +506,16 @@ impl Options<'_> {
         if panel > 0. {
             let face = popup.surface.corner_radius(radius);
             painter.set_opacity(panel);
-            painter.add(face.popup_face(&painter, picture.palette, rect));
+            // A flat header contributes no button material under the menu.
+            // Its replacement fades with the bounds, independently of the
+            // icon and the opacity of the entire panel.
+            let material = if !self.floating && self.anchor.is_some_and(|a| a.flat_backdrop) {
+                size.clamp(0., 1.)
+            } else {
+                1.
+            };
+            let bounds = panel_bounds(rect, popup.host().min, painter.pixels_per_point());
+            painter.add(face.transform_popup_face(&painter, picture.palette, bounds, material));
         }
         let at_center = |from: Rect| {
             let scale = rect.width() / from.width();
@@ -410,35 +525,53 @@ impl Options<'_> {
             )
         };
         if let Some(anchor) = self.anchor {
+            // Always hide the source while the panel owns its anchor.
+            let copy = icon < 0.999
+                && !(self.simplified
+                    && preview == 0.
+                    && egui::Popup::is_id_open(
+                        ctx,
+                        egui::Popup::default_response_id(popup.anchor),
+                    ));
             let commands: Vec<_> = ctx.graphics_mut(|graphics| {
                 let list = graphics.entry(anchor.layer);
                 let mut shapes = Vec::new();
                 for i in anchor.shapes.start..anchor.shapes.end.min(list.next_idx().0) {
                     list.mutate_shape(ShapeIdx(i), |item| {
                         let shape = std::mem::replace(&mut item.shape, egui::Shape::Noop);
-                        if icon < 1. && !matches!(shape, egui::Shape::Noop) {
+                        if copy && !matches!(shape, egui::Shape::Noop) {
                             shapes.push(shape);
                         }
                     });
                 }
                 shapes
             });
-            self.draw_layer(&painter, rect, 1. - icon, |painter| {
-                let transform = at_center(anchor.response.rect);
-                for mut shape in commands {
-                    shape.transform(transform);
-                    painter.with_clip_rect(rect).add(shape);
-                }
-            });
+            if !commands.is_empty() {
+                // GlassTransformPopup blurs the icon before growing its layer.
+                // The host sees commands already scaled to the panel width.
+                let growth = rect.width() / start.width();
+                let blur = 50. * icon;
+                let radius = if blur > 0.5 { blur * growth } else { 0. };
+                super::paint_layer(&painter, self.filter, rect, 1. - icon, radius, |painter| {
+                    let transform = at_center(anchor.response.rect);
+                    for mut shape in commands {
+                        shape.transform(transform);
+                        painter.with_clip_rect(rect).add(shape);
+                    }
+                });
+            }
         }
-        self.draw_layer(
+        let content = motion.content * progress;
+        let transform = super::row_transform(picture.area, rect);
+        // Compose blurs the rows before scaling their layer. The host
+        // filter receives already transformed shapes in physical pixels.
+        super::paint_layer(
             &painter,
+            self.filter,
             rect,
-            motion.content * progress * panel,
-            |painter| {
-                let transform = super::row_transform(picture.area, rect);
-                super::replay_rows(painter, &picture.rows.shapes, rect, transform);
-            },
+            content * panel,
+            50. * (1. - content) * transform.scaling,
+            |painter| super::replay_rows(painter, &picture.rows.shapes, rect, transform),
         );
         if panel > 0. && push > 1. / 256. {
             painter.set_opacity(push * 0.4 * panel);
@@ -448,10 +581,31 @@ impl Options<'_> {
     }
 }
 
+// GlassPopupSurface measures the background at an integer size and then
+// places it at an integer host offset. Foreground translation retains the
+// fractional part, so keep the unrounded frame for rows and input.
+fn panel_bounds(rect: Rect, origin: egui::Pos2, ppp: f32) -> Rect {
+    use egui::emath::GuiRounding;
+    Rect::from_min_size(
+        origin + (rect.min - origin).round_to_pixels(ppp),
+        rect.size().round_to_pixels(ppp),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{CentralPanel, Color32, Popup, RawInput, pos2, vec2};
+
+    #[test]
+    fn background_snaps_size_separately_from_the_host_offset() {
+        let ppp = 1.75;
+        let host = pos2(4., 8.);
+        let rect = Rect::from_min_size(host + vec2(10.5, 14.4) / ppp, vec2(31.75, 25.25) / ppp);
+        let snapped = panel_bounds(rect, host, ppp);
+        assert!(((snapped.min - host) * ppp - vec2(11., 14.)).length() < 1e-4);
+        assert!((snapped.size() * ppp - vec2(32., 25.)).length() < 1e-4);
+    }
 
     #[test]
     fn placement_shares_the_anchor_edge_and_respects_safe_bounds() {
@@ -511,6 +665,137 @@ mod tests {
     }
 
     #[test]
+    fn icon_button_visibility_waits_for_composition_and_a_distinct_clock_sample() {
+        for open in [true, false] {
+            let mut m = TransformMotion {
+                clock: Some(ButtonClock::Running),
+                ..Default::default()
+            };
+            m.advance(0., 0., true, !open, false);
+            let rest = (m.size, m.center, m.icon, m.content);
+            m.advance(0.1, 0., true, open, true);
+            for (now, dt) in [(0.1, 0.), (0.12, 0.02), (0.12, 0.), (0.15, 0.03)] {
+                m.advance(now, dt, false, open, true);
+                assert_eq!((m.size, m.center, m.icon, m.content), rest);
+            }
+            m.advance(0.19, 0.04, false, open, true);
+            assert_ne!(m.size, rest.0);
+            assert_ne!(m.center, rest.1);
+            assert_eq!(
+                (m.icon, m.content),
+                if open { (0.5, 0.) } else { (1., 0.5) }
+            );
+            let before = m.size;
+            m.advance(0.19, 0., true, !open, true);
+            m.advance(0.21, 0.02, false, !open, true);
+            assert_ne!(m.size, before);
+        }
+    }
+
+    #[test]
+    fn flat_header_material_and_scaled_row_blur_follow_separate_tracks() {
+        use egui::{Id, Order, TextureId, UiBuilder, epaint::Primitive};
+        let texture = TextureId::User(17);
+        let ctx = Context::default();
+        let sample = Id::new("transformed rows");
+        let end = Rect::from_min_size(pos2(100., 90.), vec2(200., 160.));
+        for flat in [true, false] {
+            let mut width = 0.;
+            let mut anchor_width = 0.;
+            let output = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let mut bar = ui.new_child(UiBuilder::new().ui_stack_info(
+                        crate::sheets::material_info(f32::from(!flat), Some(TextureId::User(18))),
+                    ));
+                    let anchor = GlassPopupAnchor::show(&mut bar, |ui| {
+                        ui.add(crate::GlassIconButton::new(crate::Symbol::Tune, "Options"))
+                    });
+                    anchor_width = anchor.response.rect.width();
+                    let layer = LayerId::new(Order::Foreground, sample);
+                    let picture = Picture {
+                        area: end,
+                        replay: end,
+                        palette: crate::Palette::of(ui),
+                        mask: Color32::TRANSPARENT,
+                        scroll: Id::NULL,
+                        rows: crate::list_popup::RecordedRows::capture(
+                            ctx,
+                            layer,
+                            0,
+                            ctx.screen_rect(),
+                            None,
+                        ),
+                    };
+                    let popup = GlassTransformPopup::anchored(&anchor)
+                        .surface(GlassSurface::new().backdrop_texture(texture))
+                        .foreground_filter(|p, _, _, alpha, radius| {
+                            p.ctx().data_mut(|d| {
+                                d.get_temp_mut_or_default::<Vec<(f32, f32)>>(Id::new(
+                                    "transformed rows",
+                                ))
+                                .push((alpha, radius));
+                            });
+                        });
+                    let motion = TransformMotion {
+                        size: 0.5,
+                        center: 0.8,
+                        icon: 0.75,
+                        content: 0.4,
+                        ..Default::default()
+                    };
+                    width = popup
+                        .options
+                        .paint(&picture, ctx, layer, &popup.menu, &motion, 0.)
+                        .width();
+                });
+            });
+            let layers = ctx
+                .data_mut(|d| d.remove_temp::<Vec<(f32, f32)>>(sample))
+                .unwrap();
+            assert_eq!(layers.len(), 2);
+            let (icon_alpha, icon_radius) = layers[0];
+            assert_eq!(icon_alpha, 0.25);
+            assert!((icon_radius - 50. * 0.75 * width / anchor_width).abs() < 1e-4);
+            let (alpha, radius) = layers[1];
+            assert!((alpha - 0.4 * 0.75).abs() < 1e-6);
+            assert!((radius - 50. * 0.6 * width / end.width()).abs() < 1e-4);
+            let peak = ctx
+                .tessellate(output.shapes, output.pixels_per_point)
+                .into_iter()
+                .find_map(|job| match job.primitive {
+                    Primitive::Mesh(mesh) if mesh.texture_id == texture => {
+                        mesh.vertices.iter().map(|v| v.color.a()).max()
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let expected = if flat { 0.5 * 0.75 } else { 0.75 };
+            assert!(peak.abs_diff((expected * 255_f32).round() as u8) <= 1);
+        }
+    }
+
+    #[test]
+    fn bounds_sample_cumulative_milliseconds_without_rounding_the_fade() {
+        let mut m = TransformMotion::default();
+        m.advance(0., 0., true, true, false);
+        m.advance(1., 0., true, false, true);
+        for (frame, ms) in [16., 33., 50., 66., 83.].into_iter().enumerate() {
+            let elapsed = (frame + 1) as f64 / 60.;
+            m.advance(1. + elapsed, 1. / 60., false, false, true);
+            m.advance(1. + elapsed, 0., false, false, true);
+            let expected = |response| {
+                let (mut x, mut v) = (1., 0.);
+                spring(&mut x, &mut v, ms * 0.001, 0., 0.8, response);
+                x
+            };
+            assert!((m.size - expected(0.28)).abs() < 1e-5);
+            assert!((m.center - expected(0.4)).abs() < 1e-5);
+            let alpha = (1. - elapsed as f32 / 0.08).max(0.);
+            assert!((m.content - alpha).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn material_delay_reverses_without_an_opacity_jump() {
         let mut m = TransformMotion::default();
         m.advance(0., 0., true, true, true);
@@ -526,6 +811,50 @@ mod tests {
         assert!(m.content < before.1 && m.icon == 1.);
         m.advance(0.2, 0.07, false, false, false);
         assert!(m.collapsed());
+    }
+
+    #[test]
+    fn simplified_anchor_skips_only_the_opening_copy() {
+        for simplified in [false, true] {
+            let ctx = Context::default();
+            let frame = |time, open, preview| {
+                let output = ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| {
+                            let anchor = GlassPopupAnchor::show(ui, |ui| ui.button("Trigger"));
+                            let id = Popup::default_response_id(&anchor.response);
+                            if open {
+                                Popup::open_id(ctx, id);
+                            } else {
+                                Popup::close_id(ctx, id);
+                            }
+                            GlassTransformPopup::anchored(&anchor)
+                                .simplified(simplified)
+                                .back_progress(preview)
+                                .show(|ui| {
+                                    ui.label("Menu row");
+                                });
+                        });
+                    },
+                );
+                output.shapes.iter().filter(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Trigger")
+                }).count()
+            };
+            assert_eq!(frame(0., false, 0.), 1);
+            frame(0.1, true, 0.);
+            assert_eq!(frame(0.14, true, 0.), usize::from(!simplified));
+            assert_eq!(frame(0.9, true, 0.), 0);
+            assert_eq!(frame(1., true, 0.5), 1);
+            assert_eq!(frame(2., true, 0.), 0);
+            frame(2.1, false, 0.);
+            assert_eq!(frame(2.2, false, 0.), 1);
+            assert_eq!(frame(3., false, 0.), 1);
+        }
     }
 
     #[test]

@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use egui::{Align2, Area, Context, Id, Order, Rect, Sense, Ui, UiBuilder, vec2};
+use egui::{
+    Align2, Area, Color32, Context, Id, Order, Rect, Sense, Ui, UiBuilder, epaint::MarginF32, vec2,
+};
 
 mod paint;
 use paint::{Layout, Swipe};
@@ -41,12 +43,52 @@ pub struct SnackbarEvent {
     pub result: SnackbarResult,
 }
 
+/// The five color roles used by a snackbar and its optional controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnackbarColors {
+    pub container: Color32,
+    pub content: Color32,
+    pub action_container: Color32,
+    pub action_content: Color32,
+    pub dismiss_action_content: Color32,
+}
+
+impl SnackbarColors {
+    pub fn of(ui: &Ui) -> Self {
+        let p = crate::Colors::of(ui);
+        Self {
+            container: p.on_secondary_variant,
+            content: p.secondary_variant,
+            action_container: p.primary,
+            action_content: p.on_primary,
+            dismiss_action_content: p.on_surface_container_variant,
+        }
+    }
+}
+
+/// Borrowed description of a queued row passed to a custom body renderer.
+#[derive(Clone, Copy, Debug)]
+pub struct SnackbarData<'a> {
+    pub id: Id,
+    pub message: &'a str,
+    pub action_label: Option<&'a str>,
+    pub with_dismiss_action: bool,
+    /// Lifetime after applying the host's accessibility policy.
+    pub duration: Option<Duration>,
+}
+
+type BodyRenderer<'a> = dyn FnMut(&mut Ui, SnackbarData<'_>) -> Option<SnackbarResult> + 'a;
+
 /// A temporary message. Store it and call [`Self::show`] until
 /// [`SnackbarResponse::finished`], or pass it to [`SnackbarHostState::enqueue`].
 pub struct Snackbar {
     message: String,
     action: Option<String>,
     close_button: bool,
+    colors: Option<SnackbarColors>,
+    corner_radius: f32,
+    margin: Option<MarginF32>,
+    body_height: Option<f32>,
     duration: Option<Duration>,
     pub(super) id: Id,
     // A row can participate in stack layout before it is in the viewport.
@@ -110,6 +152,10 @@ impl Snackbar {
             message: message.into(),
             action: None,
             close_button: false,
+            colors: None,
+            corner_radius: 16.,
+            margin: None,
+            body_height: None,
             duration: Some(Duration::from_secs(4)),
             id: Id::new("miuix_snackbar"),
             entered: None,
@@ -120,6 +166,44 @@ impl Snackbar {
             can_swipe: true,
             swipe: Swipe::default(),
         }
+    }
+
+    /// Override this row's colors. Without an override the row follows its current UI theme.
+    pub fn colors(mut self, colors: SnackbarColors) -> Self {
+        self.colors = Some(colors);
+        self
+    }
+
+    pub fn corner_radius(mut self, radius: f32) -> Self {
+        if radius.is_finite() {
+            self.corner_radius = radius.max(0.);
+        }
+        self
+    }
+
+    /// Inner padding in points. Left and right mean start and end in reading order.
+    pub fn inside_margin(mut self, margin: impl Into<MarginF32>) -> Self {
+        let m = margin.into();
+        if m.sum().is_finite() {
+            self.margin = Some(MarginF32 {
+                left: m.left.max(0.),
+                right: m.right.max(0.),
+                top: m.top.max(0.),
+                bottom: m.bottom.max(0.),
+            });
+        }
+        self
+    }
+
+    /// Reserve a body of this height in points for [SnackbarHostState::show_with].
+    /// The message remains the accessible label and the fallback for simple hosts.
+    /// An empty action label declares custom controls to the timeout policy
+    /// without drawing a second action button.
+    pub fn custom_body(mut self, height: f32) -> Self {
+        if height.is_finite() && height > 0. {
+            self.body_height = Some(height);
+        }
+        self
     }
 
     pub fn action(mut self, label: impl Into<String>) -> Self {
@@ -171,9 +255,13 @@ impl Snackbar {
             ctx,
             None,
             screen,
-            self.id,
-            std::slice::from_mut(self),
-            &mut 0.,
+            Stack {
+                id: self.id,
+                entries: std::slice::from_mut(self),
+                scroll: &mut 0.,
+                rows: &mut VecDeque::new(),
+            },
+            None,
             |_, response| {
                 result = response;
             },
@@ -236,6 +324,8 @@ impl Snackbar {
 pub struct SnackbarHostState {
     id: Id,
     entries: Vec<Snackbar>,
+    // Reuse the visible window's storage, never the previous pass's galleys.
+    rows: VecDeque<Row>,
     serial: u64,
     scroll: f32,
     can_swipe: bool,
@@ -248,6 +338,7 @@ impl Default for SnackbarHostState {
         Self {
             id: Id::new(("miuix_snackbar_host", NEXT.fetch_add(1, Ordering::Relaxed))),
             entries: Vec::new(),
+            rows: VecDeque::new(),
             serial: 0,
             scroll: 0.,
             can_swipe: true,
@@ -329,7 +420,7 @@ impl SnackbarHostState {
     /// Place the stack inside a scaffold's available region, in screen points.
     /// Supply the full region even when it is partially outside the window.
     pub fn show_in(&mut self, ctx: &Context, bounds: Rect) -> Vec<SnackbarEvent> {
-        self.show_in_region(ctx, None, bounds)
+        self.show_in_region(ctx, None, bounds, None)
     }
 
     /// Draw above an individual page's contents on its own layer. The stack
@@ -337,7 +428,57 @@ impl SnackbarHostState {
     /// so it can slide underneath adjacent pages, rails and modal overlays.
     /// Call after laying out the page. No additional space is allocated.
     pub fn show_in_ui(&mut self, ui: &mut Ui, bounds: Rect) -> Vec<SnackbarEvent> {
-        self.show_in_region(&ui.ctx().clone(), Some(ui), bounds)
+        self.show_in_region(&ui.ctx().clone(), Some(ui), bounds, None)
+    }
+
+    /// Render visible [custom bodies](Snackbar::custom_body) from borrowed application
+    /// state, once per visible UI pass and never during measurement. Plain messages
+    /// keep their standard labels. The action and close buttons remain independent.
+    /// Return a result to finish the row. Exiting rows paint disabled and cannot
+    /// complete twice. Use the returned events for one-time application effects.
+    ///
+    /// ```
+    /// # fn example(ctx: &egui::Context, progress: f32) {
+    /// use miuix::{Snackbar, SnackbarHostState, SnackbarResult};
+    /// let mut host = SnackbarHostState::new();
+    /// let upload = host.enqueue(Snackbar::new("Uploading").custom_body(28.).indefinite());
+    /// host.enqueue(Snackbar::new("Upload failed").action("Retry"));
+    /// // Keep the host and upload ID between frames.
+    /// let events = host.show_with(ctx, |ui, row| {
+    ///     if row.id == upload {
+    ///         ui.add(egui::ProgressBar::new(progress).show_percentage());
+    ///         if progress >= 1. { return Some(SnackbarResult::Dismissed); }
+    ///     }
+    ///     None
+    /// });
+    /// # }
+    /// ```
+    pub fn show_with(
+        &mut self,
+        ctx: &Context,
+        render: impl FnMut(&mut Ui, SnackbarData<'_>) -> Option<SnackbarResult>,
+    ) -> Vec<SnackbarEvent> {
+        self.show_in_with(ctx, ctx.screen_rect(), render)
+    }
+
+    /// Like [Self::show_with], restricted to the supplied scaffold bounds.
+    pub fn show_in_with(
+        &mut self,
+        ctx: &Context,
+        bounds: Rect,
+        mut render: impl FnMut(&mut Ui, SnackbarData<'_>) -> Option<SnackbarResult>,
+    ) -> Vec<SnackbarEvent> {
+        self.show_in_region(ctx, None, bounds, Some(&mut render))
+    }
+
+    /// Like [Self::show_with], inheriting the page's clipping, layout and theme.
+    pub fn show_in_ui_with(
+        &mut self,
+        ui: &mut Ui,
+        bounds: Rect,
+        mut render: impl FnMut(&mut Ui, SnackbarData<'_>) -> Option<SnackbarResult>,
+    ) -> Vec<SnackbarEvent> {
+        self.show_in_region(&ui.ctx().clone(), Some(ui), bounds, Some(&mut render))
     }
 
     fn show_in_region(
@@ -345,6 +486,7 @@ impl SnackbarHostState {
         ctx: &Context,
         parent: Option<&mut Ui>,
         bounds: Rect,
+        render: Option<&mut BodyRenderer<'_>>,
     ) -> Vec<SnackbarEvent> {
         let mut events = Vec::new();
         if self.entries.is_empty() {
@@ -354,9 +496,13 @@ impl SnackbarHostState {
             ctx,
             parent,
             bounds,
-            self.id,
-            &mut self.entries,
-            &mut self.scroll,
+            Stack {
+                id: self.id,
+                entries: &mut self.entries,
+                scroll: &mut self.scroll,
+                rows: &mut self.rows,
+            },
+            render,
             |event, _| {
                 events.push(event);
             },
@@ -370,6 +516,9 @@ impl SnackbarHostState {
         if self.entries.capacity() > 4 && self.entries.len() <= self.entries.capacity() / 4 {
             self.entries.shrink_to((self.entries.len() * 2).max(4));
         }
+        if self.rows.capacity() > 4 && self.entries.len() <= self.rows.capacity() / 4 {
+            self.rows.shrink_to((self.entries.len() * 2).max(4));
+        }
         events
     }
 }
@@ -382,15 +531,27 @@ struct Row {
     target: f32,
 }
 
+struct Stack<'a> {
+    id: Id,
+    entries: &'a mut [Snackbar],
+    scroll: &'a mut f32,
+    rows: &'a mut VecDeque<Row>,
+}
+
 fn draw(
     ctx: &Context,
     parent: Option<&mut Ui>,
     bounds: Rect,
-    id: Id,
-    entries: &mut [Snackbar],
-    scroll: &mut f32,
+    stack: Stack<'_>,
+    mut render: Option<&mut BodyRenderer<'_>>,
     mut emit: impl FnMut(SnackbarEvent, SnackbarResponse),
 ) -> Frame {
+    let Stack {
+        id,
+        entries,
+        scroll,
+        rows,
+    } = stack;
     let (now, predicted_dt) = ctx.input(|i| (i.time, i.predicted_dt));
     let animate = ctx.style().animation_time > 0.;
     let frame = Frame {
@@ -475,7 +636,7 @@ fn draw(
         let limit = viewport + requested;
         let mut total = 0.;
         let mut target = 0.;
-        let mut rows = VecDeque::<Row>::new();
+        rows.clear();
         let mut more = false;
         let mut moving = false;
         for (index, bar) in entries.iter().enumerate().rev() {
@@ -494,7 +655,7 @@ fn draw(
                 more = true;
                 continue;
             }
-            let layout = Layout::measure(ui, bar, width);
+            let layout = Layout::measure(ui, bar, width, render.is_some());
             let fraction = bar.height(now, animate);
             moving |= fraction < 1. || bar.exit.is_some();
             total += (layout.height + 8.) * fraction;
@@ -541,7 +702,7 @@ fn draw(
             fraction,
             offset,
             target,
-        } in rows.into_iter().rev()
+        } in rows.drain(..).rev()
         {
             let bar = &mut entries[index];
             if bar.exit.is_some_and(|e| e.swiped) {
@@ -584,7 +745,7 @@ fn draw(
                     .filter(|_| !slide)
                     .map_or(1., |e| remaining(now - e.start, 1500.));
                 let moved = rect.translate(vec2(bar.horizontal_offset(bounds.width()), 0.));
-                result = layout.paint(ui, bar, moved, opacity);
+                result = layout.paint(ui, bar, moved, opacity, &mut render);
             }
             if swiped || result.action_clicked || result.close_clicked {
                 let outcome = if result.action_clicked {

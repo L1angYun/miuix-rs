@@ -161,3 +161,74 @@ fn ordinary_text_and_paste_do_not_follow_an_expansion_focus_transfer() {
     assert_eq!(first, "查找");
     assert_eq!(second, "other");
 }
+
+#[test]
+fn clearing_and_returning_through_the_lens_accepts_the_release_batch() {
+    let value = "Long search query ".repeat(6);
+    for event in [
+        Event::Text(value.clone()),
+        Event::Paste(value.clone()),
+        Event::Ime(ImeEvent::Commit(value.clone())),
+    ] {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.25);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut query = String::from("old");
+        let mut draw = |time, events| {
+            frame(&ctx, time, events, |ui| {
+                SearchBar::new(&mut query)
+                    .width(244.)
+                    .expanded(true)
+                    .show(ui)
+            })
+        };
+        let (initial, _) = draw(0., vec![]);
+        let (empty, cleared) = draw(0.1, click(initial.clear.unwrap().rect.center()));
+        assert!(empty.response.changed() && !empty.response.has_focus());
+        assert!(ink(&cleared, "old").is_none());
+        let mut press = click(empty.field_rect.left_center() + vec2(26., 0.));
+        let release = press.pop().unwrap();
+        draw(0.2, press);
+        let (typed, out) = draw(0.3, vec![release, event]);
+        assert!(typed.response.has_focus() && typed.response.changed());
+        let button = typed.clear.unwrap().rect;
+        let clip = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == value => Some(s.clip_rect),
+                _ => None,
+            })
+            .unwrap();
+        let ime = out.platform_output.ime.unwrap();
+        assert!(!clip.intersects(button) && !ime.rect.intersects(button));
+        let (_, settled) = draw(0.4, vec![]);
+        assert_eq!(
+            settled.platform_output.ime.unwrap().cursor_rect,
+            ime.cursor_rect
+        );
+        assert_eq!(query, value);
+    }
+}
+
+#[test]
+fn window_focus_hides_and_restores_the_search_cursor() {
+    let ctx = Context::default();
+    let mut query = String::from("keep");
+    let id = show(&ctx, &mut query, 0., vec![]).0.response.id;
+    for focused in [false, true] {
+        let input = RawInput {
+            focused,
+            events: vec![Event::WindowFocused(focused)],
+            ..Default::default()
+        };
+        let out = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                SearchBar::new(&mut query).expanded(true).show(ui);
+            });
+        });
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(out.platform_output.ime.is_some(), focused);
+        assert_eq!(query, "keep");
+    }
+}

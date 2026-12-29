@@ -41,6 +41,9 @@ impl Spring {
 /// A second egui layout pass at the same time must not advance either phase.
 #[derive(Clone, Copy)]
 enum Clock {
+    // The rail can publish its obstruction during a discarded initial pass.
+    // Resolve the resulting width on the next composition, before launching.
+    InitialLayout(u64),
     Measured(u64),
     Launched(u64),
     Playing(f64),
@@ -172,13 +175,13 @@ pub(crate) struct Obstruction {
 }
 
 impl Obstruction {
-    fn new(limit: f32, frame: u64) -> Self {
+    fn new(limit: f32, clock: Clock) -> Self {
         Self {
             limit,
             last_visible: limit,
             content_width: 0.,
             elided: false,
-            clock: Clock::Measured(frame),
+            clock,
             alpha: Spring::at(f32::from(limit > 0.)),
             blur: Spring::at(0.),
             response: 0.35,
@@ -187,15 +190,21 @@ impl Obstruction {
 
     pub fn measure(ui: &Ui, normal_width: f32, limit: f32) -> Self {
         let frame = ui.ctx().cumulative_frame_nr();
-        if ui.style().animation_time <= 0. {
-            return Self::new(limit, frame);
-        }
         let now = ui.input(|i| i.time);
+        if ui.style().animation_time <= 0. {
+            return Self::new(limit, Clock::Playing(now));
+        }
         let id = ui.id().with("title-obstruction");
-        let mut this = ui
+        let Some(mut this) = ui
             .data(|data| data.get_temp::<Self>(id))
-            .unwrap_or_else(|| Self::new(limit, frame));
-        if limit != this.limit {
+            .filter(|s| !matches!(s.clock, Clock::InitialLayout(start) if start == frame))
+        else {
+            return Self::new(limit, Clock::InitialLayout(frame));
+        };
+        // Like TopAppBar.kt, use hasVisualOverflow from the first committed
+        // layout. An unconstrained probe before the rail measured is obsolete.
+        let initial = matches!(this.clock, Clock::InitialLayout(_));
+        if limit != this.limit || (initial && this.initial_overflow()) {
             this.clock = Clock::Measured(frame);
             if limit == 0. {
                 // Keep painting the previous layout until the hide finishes.
@@ -215,6 +224,8 @@ impl Obstruction {
             if limit > 0. {
                 this.last_visible = limit;
             }
+        } else if initial {
+            this.clock = Clock::Playing(now);
         }
         // There is no previous layout to fade when the title is hidden on
         // the first measure. Don't schedule a blur for an empty layer.
@@ -243,9 +254,16 @@ impl Obstruction {
         unit(self.blur.value)
     }
 
+    fn initial_overflow(self) -> bool {
+        self.limit.is_finite() && self.limit > 0. && self.elided
+    }
+
     pub fn remember(mut self, ui: &Ui, width: f32, elided: bool) {
         self.content_width = width;
         self.elided = elided;
+        if matches!(self.clock, Clock::InitialLayout(_)) && self.initial_overflow() {
+            ui.ctx().request_repaint();
+        }
         let id = ui.id().with("title-obstruction");
         ui.data_mut(|data| *data.get_temp_mut_or_insert_with(id, || self) = self);
     }

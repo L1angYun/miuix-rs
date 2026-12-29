@@ -187,6 +187,7 @@ impl Grid {
         width: Option<f32>,
         preview: bool,
         alpha: bool,
+        extension: f32,
     ) -> Response {
         let cols = self.columns();
         let ratio = cols as f32 / self.rows as f32;
@@ -314,7 +315,7 @@ impl Grid {
                     .load_texture("Miuix palette", image, TextureOptions::NEAREST)
             });
             let bias = vec2(sample_bias(cols), sample_bias(self.rows));
-            sliders::texture(ui, area, self.radius, texture, |p| {
+            sliders::texture(ui, area, self.radius, extension, texture, |p| {
                 let uv = ((p - area.min) * density + bias) / vec2(pixels[0], pixels[1]);
                 pos2(if rtl { 1. - uv.x } else { uv.x }, uv.y)
             });
@@ -344,10 +345,11 @@ impl Grid {
                 base,
                 color,
                 crate::controls::SliderHapticEffect::default(),
+                extension,
             );
         }
         if preview {
-            sliders::preview(ui, rect, *color);
+            sliders::preview(ui, rect, *color, extension);
         }
         state.last = *color;
         ui.data_mut(|d| d.insert_temp(id, state));
@@ -395,6 +397,68 @@ mod tests {
                 });
             },
         )
+    }
+
+    #[test]
+    fn switching_corners_only_updates_the_contours_not_the_textures_or_selection() {
+        let ctx = Context::default();
+        let mut color = Color32::BLUE;
+        let mut render = |enabled| {
+            let output = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let response = ui.add(
+                        ColorPalette::grid(&mut color)
+                            .width(260.)
+                            .corner_radius(19.)
+                            .squircle_enabled(enabled),
+                    );
+                    assert!(!response.changed());
+                });
+            });
+            assert_eq!(color, Color32::BLUE);
+            let extension = if enabled {
+                crate::geometry::DEFAULT_EXTENSION
+            } else {
+                1.
+            };
+            let preview = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Path(path) if path.fill == Color32::BLUE => Some(path),
+                    _ => None,
+                })
+                .unwrap();
+            let rect = Rect::from_points(&preview.points);
+            assert_eq!(
+                preview.points,
+                crate::geometry::squircle_points_with_extension(
+                    rect,
+                    rect.height() * 0.5,
+                    extension
+                )
+            );
+            let meshes = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+                        Some(mesh)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(meshes.len(), 2);
+            for (mesh, radius) in meshes.iter().zip([19., 13.]) {
+                // The midpoint of each feather pair lies on the clip path.
+                let tangent = (mesh.vertices[0].pos.x + mesh.vertices[1].pos.x) * 0.5;
+                assert!((tangent - rect.left() - radius * extension).abs() < 1e-4);
+            }
+            [meshes[0].texture_id, meshes[1].texture_id]
+        };
+        let original = render(true);
+        assert_eq!(render(false), original);
+        assert_eq!(render(true), original);
     }
 
     #[test]

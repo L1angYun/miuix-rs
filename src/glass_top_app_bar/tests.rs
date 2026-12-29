@@ -63,6 +63,54 @@ fn pinned_frame(
 }
 
 #[test]
+fn glass_title_and_summary_retarget_with_the_regular_header_color_clock() {
+    for collapsed in [false, true] {
+        let ctx = Context::default();
+        let draw = |time, [title, summary]: [Color32; 2]| {
+            let mut colors = crate::Colors::fixed(false);
+            colors.on_surface = title;
+            colors.on_surface_variant_summary = summary;
+            colors.apply(&ctx);
+            let out = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        GlassTopAppBar::new("Compact")
+                            .large_title("Large")
+                            .subtitle("Info")
+                            .collapsed_fraction(f32::from(collapsed))
+                            .show(ui, |_| {}, |_| {});
+                    });
+                },
+            );
+            let mut lines = out.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(line) => Some(line.galley.job.sections[0].format.color),
+                _ => None,
+            });
+            let pair = [lines.next().unwrap(), lines.next().unwrap()];
+            assert!(lines.next().is_none());
+            pair
+        };
+        let old = [Color32::RED, Color32::BLUE];
+        let new = [Color32::BLUE, Color32::RED];
+        assert_eq!(draw(0., old), old);
+        assert_eq!(draw(0.1, new), old);
+        assert_eq!(draw(0.2, new), old);
+        let mid = draw(0.225, new);
+        for i in 0..2 {
+            assert_ne!(mid[i], old[i]);
+            assert_ne!(mid[i], new[i]);
+        }
+        assert_eq!(draw(0.26, new), new);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        assert_eq!(draw(0.27, old), old);
+    }
+}
+
+#[test]
 fn compact_visibility_reverses_from_the_drawn_value_after_an_interrupted_drag() {
     let ctx = Context::default();
     let sample = |time, visible| {
@@ -133,6 +181,85 @@ fn pinned_measurement_effect_and_frame_clock_follow_the_center_spring() {
             let progress = 1. - (1. + t) * (-t).exp();
             let left = egui::lerp(start..=centered, progress).round();
             assert_eq!(sample(frame).left(), left);
+        }
+    }
+}
+
+#[test]
+fn pinned_obstruction_restores_the_first_elided_layout_after_a_rail_retry() {
+    let title = "A page heading longer than the available space";
+    for (retry, reduced, text) in [
+        (false, false, title),
+        (true, false, title),
+        (true, false, "Hi"),
+        (true, true, title),
+    ] {
+        let ctx = Context::default();
+        if reduced {
+            ctx.style_mut(|style| style.animation_time = 0.);
+        }
+        let marker = Id::new("obstruction blur");
+        let sample = |frame: u32| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 480.))),
+                time: Some(frame as f64 / 60.),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                ctx.data_mut(|d| d.insert_temp(marker, 1_f32));
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut bar = GlassTopAppBar::new(text)
+                        .expandable(false)
+                        .foreground_filter(|ui, _, _, opacity| {
+                            ui.data_mut(|d| d.insert_temp(Id::new("obstruction blur"), opacity));
+                        });
+                    let probe = retry && frame == 0 && ctx.current_pass_index() == 0;
+                    if !probe {
+                        bar = bar.center_obstruction_start(168.);
+                    }
+                    bar.show(
+                        ui,
+                        |nav| {
+                            nav.icon_button(Symbol::ChevronBackward, "Back");
+                        },
+                        |_| {},
+                    );
+                    if probe {
+                        ctx.request_discard("rail measured after title");
+                    }
+                });
+            });
+            let layout = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == text => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(layout.galley.elided, text == title);
+            let opacity = ctx.data(|d| d.get_temp::<f32>(marker)).unwrap();
+            let alpha = layout.fallback_color.a() as f32 / 255. * opacity;
+            ((1. - opacity) * 18., alpha)
+        };
+        assert_eq!(sample(0), (0., 1.));
+        for tick in [1, 2, 3, 4, 5, 60] {
+            let elapsed = (tick as f32 - 3.).max(0.) / 60.;
+            let time = std::f32::consts::TAU * elapsed / 0.35;
+            let blur = if reduced || text != title {
+                0.
+            } else {
+                (1. + time) * (-time).exp()
+            };
+            let (radius, alpha) = sample(tick);
+            assert!(
+                (radius - 0.5 * 8. * blur).abs() < 1e-5,
+                "tick={tick}, radius={radius}"
+            );
+            assert!(
+                (alpha - (1. - 0.75 * blur)).abs() <= 1. / 255.,
+                "tick={tick}, alpha={alpha}"
+            );
         }
     }
 }
@@ -538,6 +665,57 @@ fn reduced_motion_keeps_the_pinned_title_at_its_measured_destination() {
 }
 
 #[test]
+fn back_glyphs_mirror_with_the_header_instead_of_the_slot_packing_order() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let draw = |rtl| {
+        let out = frame(&ctx, vec![], |ui| {
+            ui.with_layout(
+                Layout::top_down(if rtl { Align::Max } else { Align::Min }),
+                |ui| {
+                    let back = |ui: &mut Ui| {
+                        ui.add(crate::IconButton::symbol(Symbol::Back, "Back"));
+                    };
+                    // Both slots must share one reading direction even though
+                    // each lays out icons from its own edge.
+                    crate::TopAppBar::new("").show(ui, back, back);
+                    GlassTopAppBar::new("").show(
+                        ui,
+                        |nav| {
+                            nav.icon_button(Symbol::ChevronBackward, "Back");
+                        },
+                        |actions| {
+                            actions.icon_button(Symbol::Search, "Search");
+                        },
+                    );
+                },
+            );
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|entry| match entry.shape {
+                Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+                    let reversed = mesh.vertices[0].uv.x > mesh.vertices[1].uv.x;
+                    Some((mesh.texture_id, reversed, mesh.calc_bounds()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let left = draw(false);
+    let right = draw(true);
+    assert_eq!((left.len(), right.len()), (4, 4));
+    for (index, ((a, normal, first), (b, mirrored, second))) in
+        left.into_iter().zip(right).enumerate()
+    {
+        assert_eq!(a, b);
+        assert!(!normal);
+        assert_eq!(mirrored, index != 3);
+        assert_eq!(first.left() + second.right(), 400.);
+    }
+}
+
+#[test]
 fn rtl_mirrors_control_hits_and_reserves_the_logical_start_for_titles() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.animation_time = 0.);
@@ -598,6 +776,161 @@ fn rtl_mirrors_control_hits_and_reserves_the_logical_start_for_titles() {
             draw(vec![button(false)]),
             std::array::from_fn::<_, 3, _>(|i| i == index)
         );
+    }
+}
+
+#[test]
+fn collapsed_glass_actions_never_steal_a_back_press_or_keyboard_focus() {
+    for rtl in [false, true] {
+        for nested in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let draw = |width, events| {
+                let mut responses = [None, None, None];
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 240.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            ui.with_layout(
+                                Layout::top_down(if rtl { Align::Max } else { Align::Min }),
+                                |ui| {
+                                    let [back, more, search] = &mut responses;
+                                    let button =
+                                        |slot: &mut GlassTopAppBarSlot,
+                                         icon: Symbol,
+                                         label: &str| {
+                                            if nested {
+                                                slot.add(crate::material::GlassIconButton::new(
+                                                    icon, label,
+                                                ))
+                                            } else {
+                                                slot.icon_button(icon, label)
+                                            }
+                                        };
+                                    GlassTopAppBar::new("Title").expandable(false).show(
+                                        ui,
+                                        |nav| {
+                                            *back =
+                                                Some(button(nav, Symbol::ChevronBackward, "Back"))
+                                        },
+                                        |actions| {
+                                            *more = Some(button(actions, Symbol::More, "More"));
+                                            *search =
+                                                Some(button(actions, Symbol::Search, "Search"));
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    },
+                );
+                responses.map(Option::unwrap)
+            };
+            let click = |width, pos| {
+                let event = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(width, vec![Event::PointerMoved(pos), event(true)]);
+                draw(width, vec![event(false)]).map(|hit| hit.clicked())
+            };
+            // The second action starts inside Back once the inter-button
+            // spacing exhausts the remainder of the row.
+            let [back, more, hidden] = draw(116., vec![]);
+            let at = hidden.rect.center();
+            assert!(back.rect.contains(at));
+            assert_eq!(click(116., at), [true, false, false]);
+            assert_eq!(click(116., more.rect.center()), [false, true, false]);
+            // A single point remains, too small to paint the icon.
+            let [_, _, visible] = draw(240., vec![]);
+            visible.request_focus();
+            let [_, _, tiny] = draw(
+                121.,
+                vec![Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(tiny.rect.width(), 1.);
+            assert!(!tiny.has_focus() && !tiny.clicked());
+            assert!(!tiny.sense.is_focusable() && !tiny.sense.senses_click());
+            let [_, _, restored] = draw(240., vec![]);
+            assert_eq!(tiny.id, restored.id);
+            assert_eq!(click(240., restored.rect.center()), [false, false, true]);
+        }
+    }
+}
+
+#[test]
+fn arrows_skip_a_disabled_inner_action_even_after_it_was_focusable() {
+    let key = |key| {
+        vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]
+    };
+    for rtl in [false, true] {
+        for variant in 0..3 {
+            let ctx = Context::default();
+            let draw = |enabled: bool, events| {
+                let mut responses = [None, None, None];
+                let _ = frame(&ctx, events, |ui| {
+                    let mut header = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(180., 180.)))
+                            .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min })),
+                    );
+                    let [back, more, search] = &mut responses;
+                    GlassTopAppBar::new("Title").expandable(false).show(
+                        &mut header,
+                        |nav| *back = Some(nav.icon_button(Symbol::ChevronBackward, "Back")),
+                        |actions| {
+                            *more = Some(actions.icon_button(Symbol::More, "More"));
+                            if !enabled {
+                                actions.disable();
+                            }
+                            *search = Some(match variant {
+                                0 => actions.icon_button(Symbol::Search, "Search"),
+                                1 => actions.add(crate::material::GlassIconButton::custom(
+                                    "Search",
+                                    |_| {},
+                                )),
+                                _ => actions.add(crate::IconButton::new("?", "Search")),
+                            });
+                        },
+                    );
+                });
+                responses.map(Option::unwrap)
+            };
+            // Search is between Back and More. Seed the directional cache,
+            // then disable Search for just the frame that moves focus.
+            let [back, _, search] = draw(true, vec![]);
+            assert!(search.sense.is_focusable());
+            back.request_focus();
+            let arrow = if rtl {
+                egui::Key::ArrowLeft
+            } else {
+                egui::Key::ArrowRight
+            };
+            let [_, more, disabled] = draw(false, key(arrow));
+            assert_eq!(search.id, disabled.id);
+            assert!(!disabled.enabled() && !disabled.has_focus());
+            assert!(more.has_focus());
+            let restored = draw(true, key(egui::Key::Enter));
+            assert_eq!(restored.map(|r| r.clicked()), [false, true, false]);
+        }
     }
 }
 
@@ -790,7 +1123,7 @@ fn replacing_and_restoring_a_held_button_cancels_its_click_only() {
                     .expandable(false)
                     .show_alternate_buttons(alternate)
                     .alternate_navigation_icon(|slot| {
-                        close = slot.icon_button(Symbol::Close1, "Close").clicked();
+                        close = slot.icon_button(Symbol::Close, "Close").clicked();
                     })
                     .show(
                         ui,

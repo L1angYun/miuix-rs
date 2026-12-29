@@ -97,7 +97,7 @@ let view="pair",bar=false,generation=0,active;
 const set=(id,on)=>$(id).setAttribute("aria-pressed",String(on));
 function button(id,fn){$(id).onclick=()=>{fn();refresh()}}
 const gesture=payload.gesture;
-const routes=payload.routes===true;
+const routes=payload.routes===true||payload.details===true;
 const originalRail=payload.wide&&payload.rail==="original";
 const railLabel=payload.wide?(originalRail?"普通侧栏":"玻璃侧栏")+(payload.railExpanded?" · 展开":" · 收起"):"";
 let stage,inspectFrame;
@@ -145,6 +145,10 @@ const pages=payload.items.filter(e=>e.mode==="light"&&(!gesture||e.stage===stage
 if(routes){
   $("heading").textContent="Miuix 二级页面对照";
   $("method").textContent="两端以相同主题和窗口尺寸直接打开所选二级页面，使用本机 MiSans 字体，比较整幅原图。";
+  if(payload.details){
+    $("heading").textContent="Miuix 详情页对照";
+    $("method").textContent="两端保留返回路径，直接打开详情页。第三方许可各自列出实际依赖，整页差异含依赖名称和版本，请重点核对标题栏、边距和卡片。";
+  }
   $("cases").hidden=true;
   $("routes").hidden=false;
   for(const entry of pages)$("route").add(new Option(entry.label,entry.key));

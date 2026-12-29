@@ -105,12 +105,30 @@ fn foreground_face(ui: &Ui) -> ForegroundFace {
 // overlap. Reuse it as the field animates, leaving the shared fonts untouched.
 struct BlackMask {
     source: Arc<egui::Galley>,
+    ink: Color32,
+    phase_x: f32,
     texture: TextureHandle,
     offset: egui::Vec2,
 }
 
 impl BlackMask {
-    fn new(ui: &Ui, source: Arc<egui::Galley>) -> Option<Self> {
+    fn new(ui: &Ui, source: Arc<egui::Galley>, ink: Color32, phase_x: f32) -> Option<Self> {
+        let (pixels, offset) =
+            miuix::typography::synthetic_bold_mask_with_phase(ui.ctx(), &source, ink, phase_x)
+                .or_else(|| Self::atlas_mask(ui, &source))?;
+        let texture =
+            ui.ctx()
+                .load_texture("Foreground Black", pixels, egui::TextureOptions::LINEAR);
+        Some(Self {
+            source,
+            ink,
+            phase_x,
+            texture,
+            offset,
+        })
+    }
+
+    fn atlas_mask(ui: &Ui, source: &egui::Galley) -> Option<(egui::ColorImage, Vec2)> {
         let scale = source.pixels_per_point;
         // Approximate the large-type synthetic stroke (1/32 em wide)
         // by spreading the outline half that distance on either side.
@@ -159,15 +177,7 @@ impl BlackMask {
                 }
             }
         }
-        let pixels = expand_coverage(&ink, [w, h], radius);
-        let texture =
-            ui.ctx()
-                .load_texture("Foreground Black", pixels, egui::TextureOptions::LINEAR);
-        Some(Self {
-            source,
-            texture,
-            offset: min,
-        })
+        Some((expand_coverage(&ink, [w, h], radius), min))
     }
 }
 
@@ -395,6 +405,10 @@ impl PreviewText {
 
 impl Effects {
     pub fn background(&mut self, ui: &Ui, rect: Rect) {
+        Self::draw_wallpaper(ui, rect, None);
+    }
+
+    fn draw_wallpaper(ui: &Ui, rect: Rect, recording: Option<Preview>) {
         if !rect.is_positive() || !rect.is_finite() {
             return;
         }
@@ -412,9 +426,17 @@ impl Effects {
         }
         let tex = slot.get_or_init(|| wallpaper(ui.ctx()));
         let uv = crop_uv(rect.size() * ui.pixels_per_point(), tex.size_vec2());
+        let mut mesh = egui::Mesh::with_texture(tex.id());
+        if let Some(preview) = recording {
+            // BlurSection records a rectangular layerBackdrop. Only the
+            // resulting progressive overlay is clipped by the outer Card.
+            preview.begin(ui.painter(), rect);
+            mesh.add_rect_with_uv(rect, uv, Color32::WHITE);
+            ui.painter().add(mesh);
+            return;
+        }
         let mut path = egui::epaint::tessellator::Path::default();
         path.add_line_loop(&squircle_points(rect, 16.));
-        let mut mesh = egui::Mesh::with_texture(tex.id());
         path.fill_with_uv(
             1. / ui.pixels_per_point(),
             Color32::WHITE,
@@ -447,23 +469,26 @@ impl Effects {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let center = rect.center();
         let styles = TextStyles::of(ui);
-        if i != 2 {
+        if i == 0 {
             self.background(ui, rect);
-        } else {
+        } else if i == 2 {
             // shouldShowSplitPane uses the whole window, not the width of
             // the card remaining beside the rail.
-            let window = ui.ctx().screen_rect().size();
-            let wide = window.x >= 840. || (window.x >= 600. && window.y < 1.2 * window.x);
+            let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
             let colors = miuix::Colors::of(ui);
             let os3 = self.variant == 1;
             let show = visible(ui, rect);
             let phase = self.clock.sample(ui, self.dynamic, show, os3);
             if show {
-                Field::new(os3, wide, colors.dark, true, rect.size(), phase).paint_card(
-                    ui,
-                    rect,
-                    colors.surface,
-                );
+                Field::new(
+                    os3,
+                    wide,
+                    colors.dark,
+                    true,
+                    (rect.size() * ui.pixels_per_point()).round(),
+                    phase,
+                )
+                .paint_card(ui, rect, colors.surface);
             }
         }
         let config = &mut self.settings[i];
@@ -483,10 +508,10 @@ impl Effects {
             // Compose's DstIn uses the glyphs only as coverage. The
             // background, without text, is the input to the Gaussian.
             const MESSAGE: &str = "Foreground Blur\nMiuix Demo";
-            // Card supplies onSurfaceContainer as LocalContentColor. Only
-            // its alpha participates in DstIn (0xe6 in the dark palette).
-            let coverage =
-                Color32::from_white_alpha(miuix::Colors::of(ui).on_surface_container.a());
+            // Card supplies onSurfaceContainer as LocalContentColor. Its ink
+            // selects the mask gamma, while DstIn receives only its alpha.
+            let ink = miuix::Colors::of(ui).on_surface_container;
+            let coverage = Color32::from_white_alpha(ink.a());
             let face = foreground_face(ui);
             let mut job = if face == ForegroundFace::Registered {
                 let font = egui::FontId::new(styles.title1.font_size, foreground_family());
@@ -505,13 +530,23 @@ impl Effects {
             let mut pos = center - galley.rect.center().to_vec2();
             if face == ForegroundFace::SyntheticBlack {
                 pos += styles.title1.bold().galley_offset(ui, &galley);
+                // BlurSection.kt centers the run in the full pixel width,
+                // independent of the rounded bounds of egui's longest row.
+                // Bake the fractional center into the glyphs so the texture
+                // lands on whole pixels even for an odd-width card.
+                let center_px =
+                    ((rect.left() * density).round() + (rect.right() * density).round()) * 0.5;
+                let phase_x = center_px - center_px.floor();
+                pos.x = center_px.floor() / density;
                 let reusable = self.black.as_ref().is_some_and(|mask| {
-                    Arc::ptr_eq(&mask.source, &galley)
-                        || (mask.source.pixels_per_point == galley.pixels_per_point
-                            && mask.source.rows == galley.rows)
+                    mask.phase_x == phase_x
+                        && mask.ink == ink
+                        && (Arc::ptr_eq(&mask.source, &galley)
+                            || (mask.source.pixels_per_point == galley.pixels_per_point
+                                && mask.source.rows == galley.rows))
                 });
                 if !reusable {
-                    self.black = BlackMask::new(ui, galley.clone());
+                    self.black = BlackMask::new(ui, galley.clone(), ink, phase_x);
                 }
             } else {
                 self.black = None;
@@ -526,14 +561,18 @@ impl Effects {
         // A scrolled-out text mask must not leave a marker that can claim
         // the next page's foreground during a transition.
         let show = visible(ui, area);
+        let preview = Preview {
+            config: *config,
+            blend,
+            dark,
+            texture,
+        };
+        if i == 1 {
+            Self::draw_wallpaper(ui, rect, Some(preview));
+        } else if show {
+            preview.begin(ui.painter(), rect);
+        }
         if show {
-            Preview {
-                config: *config,
-                blend,
-                dark,
-                texture,
-            }
-            .begin(ui.painter(), rect);
             if let Some((pos, galley, coverage)) = mask {
                 let painter = ui.painter_at(rect);
                 if let Some(mask) = &self.black {

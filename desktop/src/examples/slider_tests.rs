@@ -105,6 +105,76 @@ fn slider_values_use_body2_and_nonnegative_half_percentages_round_up() {
 }
 
 #[test]
+fn drag_captions_show_the_new_logical_value_before_the_thumb_settles() {
+    for range in [false, true] {
+        let ctx = Context::default();
+        miuix::Colors::fixed(false).apply(&ctx);
+        let mut sliders = Sliders::default();
+        let mut render = |events| {
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 1200.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                        sliders.show(ui);
+                    });
+                },
+            );
+            let expected = if range {
+                let [a, b] = sliders.range.map(|v| (100. * v) as i32);
+                format!("{a}% - {b}%")
+            } else {
+                percent(sliders.value)
+            };
+            (out, expected)
+        };
+        let (initial, old) = render(vec![]);
+        let track = initial
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) => {
+                    let r = Rect::from_points(&path.points);
+                    (r.width() > 340. && (r.height() - 28.).abs() < 0.01).then_some(r)
+                }
+                _ => None,
+            })
+            .nth(if range { 3 } else { 0 })
+            .unwrap();
+        let travel = track.width() - 28.;
+        let start = track.left_center() + vec2(14. + travel * if range { 0.2 } else { 0.3 }, 0.);
+        render(vec![
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let (out, current) = render(vec![Event::PointerMoved(start + vec2(0.25 * travel, 0.))]);
+        assert_ne!(old, current);
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            labels.contains(&current.as_str()),
+            "{current} absent from {labels:?}"
+        );
+        assert!(!labels.contains(&old.as_str()));
+    }
+}
+
+#[test]
 fn slider_examples_keep_disabled_labels_and_vertical_geometry_in_sync() {
     let ctx = Context::default();
     let mut sliders = Sliders::default();

@@ -8,7 +8,9 @@ tasks.register("referenceRuntime") {
     dependsOn(captureJar, captureClasspath)
     doLast {
         val appJar = captureJar.get().outputs.files.singleFile
-        val cp = (files(appJar) + captureClasspath.get()).asPath
+        // Use the desktop example's aboutlibraries.json via its real classpath loader.
+        val resources = file("../desktop/src/desktopMain/resources")
+        val cp = (files(appJar, resources) + captureClasspath.get()).asPath
         file("reference.args").writeText(
             "-Djava.awt.headless=true\n--enable-native-access=ALL-UNNAMED\n-cp\n\"" +
                 cp.replace('\\', '/') + "\"\nDesktopReferenceKt\n",

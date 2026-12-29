@@ -239,10 +239,24 @@ fn a_consumed_mouse_back_press_cannot_also_close_search() {
     };
     scene.with_input(raw(vec![button]), |ctx| {
         if ctx.current_pass_index() == 0 {
-            assert!(consume_system_back(ctx));
+            assert!(SearchEscape::consume_system_back(ctx));
         }
     });
     assert!(scene.open);
+}
+
+#[test]
+fn temporarily_covering_submitted_search_keeps_the_keyboard_hidden() {
+    let mut scene = Scene::new();
+    scene.frame(vec![Event::Text("Alarm".into())]);
+    assert!(scene.frame(vec![key(Key::Enter)]).unwrap().submitted);
+    let popup = Id::new("menu");
+    scene.with_input(raw(vec![]), |ctx| Popup::open_id(ctx, popup));
+    Popup::close_id(&scene.ctx, popup);
+    assert!(scene.frame(vec![]).unwrap().field.has_focus());
+    assert!(!scene.ime);
+    scene.frame(vec![Event::Text("s".into())]);
+    assert!(scene.ime && scene.query == "Alarms");
 }
 
 #[test]
@@ -398,6 +412,52 @@ fn tapping_the_trailing_padding_reopens_the_keyboard_without_clearing() {
     let field = scene.frame(vec![]).unwrap().field;
     assert_eq!(scene.query, "keep");
     assert!(field.has_focus() && scene.ime);
+}
+
+#[test]
+fn returning_from_cancel_through_the_lens_accepts_text_on_release() {
+    let mut scene = Scene::new();
+    let result = scene.frame(vec![]).unwrap();
+    result.cancel.request_focus();
+    let pos = result.field.rect.left_center() + vec2(24., 0.);
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    scene.frame(vec![Event::PointerMoved(pos), pointer(true)]);
+    let result = scene
+        .frame(vec![pointer(false), Event::Text("s".into())])
+        .unwrap();
+    assert!(result.field.has_focus() && result.field.changed() && scene.ime);
+    assert_eq!(result.inner, "s");
+    assert!(result.clear.is_some() && scene.open);
+    scene.frame(vec![]);
+    assert_eq!(scene.query, "s");
+}
+
+#[test]
+fn window_focus_preserves_the_keyboard_state_without_publishing_an_inactive_cursor() {
+    for submitted in [false, true] {
+        let mut scene = Scene::new();
+        scene.frame(vec![Event::Text("keep".into())]);
+        if submitted {
+            assert!(scene.frame(vec![key(Key::Enter)]).unwrap().submitted);
+        }
+        let focus = |focused| RawInput {
+            focused,
+            ..raw(vec![Event::WindowFocused(focused)])
+        };
+        scene.with_input(focus(false), |_| {});
+        assert!(!scene.ime);
+        let result = scene.with_input(focus(true), |_| {}).unwrap();
+        assert!(result.field.has_focus());
+        assert_eq!(scene.ime, !submitted);
+        assert_eq!(result.inner, "keep");
+        scene.click(result.cancel.rect.center());
+        assert!(!scene.open && scene.query.is_empty() && !scene.ime);
+    }
 }
 
 #[test]
@@ -648,6 +708,53 @@ fn closing_keeps_the_modal_shield_until_the_fade_finishes() {
     assert!(frame(0.63, false));
     assert!(ctx.memory(|m| m.top_modal_layer().is_some()));
     assert!(!frame(1., false));
+}
+
+#[test]
+fn page_input_mounts_search_immediately_and_starts_all_tracks_on_the_next_frame() {
+    let ctx = Context::default();
+    let mut query = String::new();
+    let mut draw = |time, mut open, triggered| {
+        let mut page = (0., 0., 0.);
+        let mut progress = None;
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..raw(vec![])
+            },
+            |ctx| {
+                let search = GlassSearchOverlay::new("page-input");
+                page = search.page_transition(ctx);
+                let initial_pass = triggered && ctx.current_pass_index() == 0;
+                progress = search
+                    .defer_entry(initial_pass)
+                    .show(ctx, &mut open, &mut query, |_, _| ())
+                    .map(|r| r.progress);
+                if initial_pass {
+                    ctx.request_discard("relayout after handling the page click");
+                }
+            },
+        );
+        (progress, page)
+    };
+    let closed = (1., 1., 0.);
+    assert_eq!(draw(0., false, false), (None, closed));
+    assert_eq!(draw(0.1, true, true), (Some(0.), closed));
+    assert!(ctx.has_requested_repaint());
+    // A slow frame must not eat into the transition or desynchronize the
+    // page, which is sampled before the overlay is drawn.
+    assert_eq!(draw(0.17, true, false), (Some(0.), closed));
+    let (progress, (alpha, scale, blur)) = draw(0.21, true, false);
+    let expected = geometry(0.04 / Transition::DURATION);
+    assert!((progress.unwrap() - expected).abs() < 1e-5);
+    assert!((scale - (1. - 0.1 * expected)).abs() < 1e-5);
+    assert!((alpha - (1. - page_easing(0.04 / 0.15, true))).abs() < 1e-5);
+    assert!((blur - 0.04 / 0.15).abs() < 1e-5);
+    assert_eq!(draw(0.6, true, false), (Some(1.), (0., 0.9, 1.)));
+
+    ctx.style_mut(|style| style.animation_time = 0.);
+    draw(0.7, false, false);
+    assert_eq!(draw(0.8, true, true).0, Some(1.));
 }
 
 #[test]

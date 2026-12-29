@@ -165,6 +165,44 @@ fn custom_selected_title_summary_indicator_and_background_are_independent() {
 }
 
 #[test]
+fn dropdown_rows_inherit_main_leading_and_summary_weight_with_either_indicator() {
+    let ctx = Context::default();
+    frame(&ctx, vec![], |ui| {
+        let styles = TextStyles {
+            main: TextStyle::new(18.).bold().line_height(1.5),
+            body1: TextStyle::new(16.).line_height(2.),
+            body2: TextStyle::new(14.).line_height(2.),
+            ..Default::default()
+        };
+        styles.scope(ui, |ui| {
+            let item = DropdownItem::new("Audio")
+                .summary("Stereo")
+                .icon(Symbol::Settings);
+            let layout = Layout::measure(ui, item.into(), 200., Mode::Header, false, false);
+            assert_eq!(
+                layout.title_style,
+                TextStyle::new(16.).medium().line_height(1.5)
+            );
+            assert_eq!(
+                layout.summary_style,
+                TextStyle::new(14.).bold().line_height(1.5)
+            );
+            for submenu in [false, true] {
+                let row = ui.add(
+                    DropdownRow::new(item)
+                        .edges(false, false)
+                        .selected(true)
+                        .has_submenu(submenu)
+                        .enabled(false),
+                );
+                assert!(!row.enabled());
+                assert_eq!(row.rect.height(), 12. + 24. + 21. + 12.);
+            }
+        });
+    });
+}
+
+#[test]
 fn dropdown_arrow_reserves_the_small_slot_and_keeps_its_unbounded_image() {
     let ctx = Context::default();
     let output = frame(&ctx, vec![], |ui| {
@@ -297,7 +335,7 @@ fn only_primary_and_cloned_header_use_the_submenu_chevron() {
         .children(&children);
     let row = Row {
         index: (2, 3),
-        item,
+        item: item.into(),
     };
     let id = Id::new("header");
     for (progress, expected) in [(0., 56.), (0.4, 59.), (1., 64.)] {

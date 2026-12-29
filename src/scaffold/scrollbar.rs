@@ -12,7 +12,7 @@ use egui::{
 };
 
 use super::scroll_area;
-use crate::{Palette, geometry::fill_squircle};
+use crate::{Palette, Squircle};
 
 mod lazy_list;
 pub use lazy_list::LazyListScrollAdapter;
@@ -311,6 +311,67 @@ impl Track {
     }
 }
 
+impl ScrollBar<false> {
+    /// Like [Self::show], with title motion on thumb drags and track jumps.
+    /// The viewport holds the **body only**. Call [crate::TopAppBarState::advance]
+    /// before painting the title, and pass other gestures through its nested
+    /// scroll methods. Do not feed the combined title + body position back
+    /// into this adapter. Pinned titles are ignored.
+    ///
+    /// ```
+    /// # fn page(ui: &mut egui::Ui, title: &mut miuix::TopAppBarState) {
+    /// let bar = miuix::TopAppBar::new("Account");
+    /// title.set_travel(bar.title_travel(ui));
+    /// title.advance(ui);
+    /// bar.scroll_state(title).show(ui, |_| {}, |_| {});
+    /// miuix::VerticalScrollBar::new().show_with_top_app_bar(ui, title, |list| {
+    ///     for i in 0..100 { list.label(format!("Item {i}")); }
+    /// });
+    /// # }
+    /// ```
+    pub fn show_with_top_app_bar<R>(
+        self,
+        ui: &mut Ui,
+        title: &mut crate::TopAppBarState,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> ScrollAreaOutput<R> {
+        self.show_impl(ui, Some(title), content)
+    }
+
+    /// Like [Self::attach], coordinating an independent title as in [Self::show_with_top_app_bar].
+    pub fn attach_with_top_app_bar<R>(
+        self,
+        ui: &mut Ui,
+        out: &mut ScrollAreaOutput<R>,
+        title: &mut crate::TopAppBarState,
+    ) -> Option<Response> {
+        self.attach_impl(ui, out, Some(title))
+    }
+
+    /// Standalone adapter strip with the title behavior of [Self::show_with_top_app_bar].
+    pub fn show_adapter_with_top_app_bar(
+        self,
+        ui: &mut Ui,
+        adapter: &mut dyn ScrollBarAdapter,
+        title: &mut crate::TopAppBarState,
+    ) -> Option<Response> {
+        self.show_adapter_impl(ui, adapter, Some(title))
+    }
+
+    /// Overlay a custom viewport. The title follows the adapter's actual
+    /// visual position after each seek, including lazy or reversed layouts.
+    pub fn attach_adapter_with_top_app_bar(
+        self,
+        ui: &mut Ui,
+        id: Id,
+        view: Rect,
+        adapter: &mut dyn ScrollBarAdapter,
+        title: &mut crate::TopAppBarState,
+    ) -> Option<Response> {
+        self.attach_adapter_impl(ui, id, view, adapter, Some(title))
+    }
+}
+
 impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
     pub fn new() -> Self {
         Self::default()
@@ -414,6 +475,15 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
 
     /// Create a native scroll area with wheel, touch and kinetic scrolling.
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> ScrollAreaOutput<R> {
+        self.show_impl(ui, None, content)
+    }
+
+    fn show_impl<R>(
+        self,
+        ui: &mut Ui,
+        title: Option<&mut crate::TopAppBarState>,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> ScrollAreaOutput<R> {
         let name = if HORIZONTAL {
             "miuix-horizontal-scroll"
         } else {
@@ -421,12 +491,21 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         };
         let salt = self.salt.unwrap_or_else(|| ui.auto_id_with(name));
         let mut out = scroll_area(salt, HORIZONTAL).show(ui, content);
-        self.attach(ui, &mut out);
+        self.attach_impl(ui, &mut out, title);
         out
     }
 
     /// Overlay an existing scroll area configured with `AlwaysHidden`.
     pub fn attach<R>(self, ui: &mut Ui, out: &mut ScrollAreaOutput<R>) -> Option<Response> {
+        self.attach_impl(ui, out, None)
+    }
+
+    fn attach_impl<R>(
+        self,
+        ui: &mut Ui,
+        out: &mut ScrollAreaOutput<R>,
+        title: Option<&mut crate::TopAppBarState>,
+    ) -> Option<Response> {
         let view = out.inner_rect;
         let mut adapter = ScrollOffsetAdapter::new(
             &mut out.state.offset[Self::AXIS],
@@ -434,7 +513,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             view.size()[Self::AXIS],
         )
         .reverse_layout(self.reverse);
-        let response = self.attach_adapter(ui, out.id, view, &mut adapter)?;
+        let response = self.attach_adapter_impl(ui, out.id, view, &mut adapter, title)?;
         if response.changed() {
             out.state.store(ui.ctx(), out.id);
         }
@@ -443,6 +522,15 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
 
     /// Allocate a standalone strip for a custom scrollable component.
     pub fn show_adapter(self, ui: &mut Ui, adapter: &mut dyn ScrollBarAdapter) -> Option<Response> {
+        self.show_adapter_impl(ui, adapter, None)
+    }
+
+    fn show_adapter_impl(
+        self,
+        ui: &mut Ui,
+        adapter: &mut dyn ScrollBarAdapter,
+        title: Option<&mut crate::TopAppBarState>,
+    ) -> Option<Response> {
         let available = ui.available_size();
         let thickness = self
             .strip_width()
@@ -462,7 +550,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         let id = self
             .salt
             .map_or(response.id, |salt| ui.make_persistent_id(salt));
-        self.attach_adapter(ui, id, view, adapter)
+        self.attach_adapter_impl(ui, id, view, adapter, title)
     }
 
     /// Overlay a custom viewport. The adapter supplies visual scroll offsets.
@@ -472,6 +560,17 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         id: Id,
         view: Rect,
         adapter: &mut dyn ScrollBarAdapter,
+    ) -> Option<Response> {
+        self.attach_adapter_impl(ui, id, view, adapter, None)
+    }
+
+    fn attach_adapter_impl(
+        self,
+        ui: &mut Ui,
+        id: Id,
+        view: Rect,
+        adapter: &mut dyn ScrollBarAdapter,
+        mut title: Option<&mut crate::TopAppBarState>,
     ) -> Option<Response> {
         let id = id.with(if HORIZONTAL {
             "miuix-horizontal-thumb"
@@ -603,6 +702,8 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                     && ui.ctx().drag_stopped_id().is_none()
                     && ui.ctx().dragged_id().is_none());
             let mut next = offset;
+            let mut scrubbed = false;
+            let mut finished = false;
             if held || dragging || released {
                 let transform = ui.ctx().layer_transform_from_global(response.layer_id);
                 let local = |p: egui::Pos2| transform.map_or(p, |t| t * p);
@@ -617,6 +718,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                                 pressed,
                                 ..
                             } => {
+                                finished = !pressed && state.drag.is_some();
                                 state.drag = None;
                                 let at = local(pos);
                                 if pressed
@@ -624,13 +726,18 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                                     && let Some((drag, initial)) =
                                         track.grab(at[Self::AXIS], next, touch)
                                 {
+                                    if let Some(title) = title.as_deref_mut() {
+                                        title.scrollbar_pressed();
+                                    }
                                     state.drag = Some(drag);
                                     next = initial;
                                 }
                             }
                             egui::Event::PointerMoved(pos) => {
                                 if let Some(drag) = &mut state.drag {
-                                    next = drag.target(local(pos)[Self::AXIS], track, next);
+                                    let position = local(pos)[Self::AXIS];
+                                    scrubbed |= position != drag.previous;
+                                    next = drag.target(position, track, next);
                                 }
                             }
                             _ => {}
@@ -671,7 +778,8 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                     })
                     .clamp(0., max);
             }
-            if next != offset {
+            let sought = next != offset;
+            if sought {
                 adapter.scroll_to(next);
                 // A lazy list can expose a different set of rows on this
                 // very move. Its new offset belongs to the new range.
@@ -681,11 +789,21 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                     offset = actual;
                     response.mark_changed();
                     ui.ctx().request_repaint();
-                    if !track.max.is_finite() || track.max <= 0. {
-                        ui.data_mut(|d| d.remove::<BarState>(id));
-                        return Some(response);
-                    }
                 }
+            }
+            if let Some(title) = title {
+                // One update per input batch, after the adapter has clamped
+                // or quantized the requested position.
+                if sought || scrubbed {
+                    title.scrollbar_moved(ui, offset);
+                }
+                if finished {
+                    title.scrollbar_released(ui, offset);
+                }
+            }
+            if !track.max.is_finite() || track.max <= 0. {
+                ui.data_mut(|d| d.remove::<BarState>(id));
+                return Some(response);
             }
             response = response.on_hover_cursor(if state.drag.is_some() {
                 CursorIcon::Grabbing
@@ -746,9 +864,10 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                 edge - self.end_padding - width
             };
             let painter = ui.painter().with_clip_rect(view);
+            let corners = Squircle::of(ui);
             if let Some(color) = self.track {
                 let rect = Self::bounds(start, cross, span, width);
-                fill_squircle(&painter, rect, radius, color.gamma_multiply(opacity));
+                corners.fill(&painter, rect, radius, color.gamma_multiply(opacity));
             }
             let thumb = Self::bounds(track.thumb_start(offset), cross, length, width);
             let color = self.color.unwrap_or_else(|| {
@@ -757,7 +876,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                     .to_opaque()
                     .gamma_multiply(0.1 + 0.2 * highlight)
             });
-            fill_squircle(
+            corners.fill(
                 &painter,
                 thumb,
                 radius.min(length / 2.),

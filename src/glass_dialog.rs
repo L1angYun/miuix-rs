@@ -22,14 +22,15 @@
 //! ```
 
 use crate::{
-    Colors, Dialog, GlassSurface, Palette,
+    Colors, Dialog, EdgeStroke, GlassSurface, Palette,
     geometry::{fill_squircle, squircle_points},
     motion::spring,
     typography::{TextStyles, paint_galley},
 };
 use egui::{
     Color32, Context, CursorIcon, Id, InnerResponse, Rect, Response, Sense, Shape, Stroke,
-    TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType, text::TextWrapping, vec2,
+    TextureId, Ui, Vec2, Widget, WidgetInfo, WidgetType, emath::GuiRounding, text::TextWrapping,
+    vec2,
 };
 
 /// Visual treatment for an action on a shared glass background.
@@ -204,24 +205,32 @@ impl Widget for GlassDialogButton<'_> {
         } else {
             (colors.disabled_color, colors.disabled_content_color)
         };
+        // Compose rounds each defaultMinSize and padding constraint before
+        // stacking actions. Two half-pixel heights must not share a rounding.
+        let (minimum, margin) = if crate::typography::uses_platform_metrics(ui) {
+            let scale = ui.pixels_per_point();
+            (
+                self.minimum.round_to_pixels(scale),
+                self.margin.round_to_pixels(scale),
+            )
+        } else {
+            (self.minimum, self.margin)
+        };
         let text = TextStyles::of(ui).button;
         let mut job = text.layout_job(ui, self.label, ink, f32::INFINITY);
         let limit = self
             .width
             .unwrap_or(f32::INFINITY)
-            .max(self.minimum.x)
+            .max(minimum.x)
             .min(ui.available_width())
             .max(1.);
-        let pad = self.margin.x.min((limit * 0.25).max(0.));
+        let pad = margin.x.min((limit * 0.25).max(0.));
         job.wrap = TextWrapping::truncate_at_width((limit - 2. * pad).max(1.));
         let label = ui.painter().layout_job(job);
-        let natural = label.size() + self.margin * 2.;
+        let natural = label.size() + margin * 2.;
         let size = vec2(
-            self.width
-                .unwrap_or(natural.x)
-                .max(self.minimum.x)
-                .min(limit),
-            natural.y.max(self.minimum.y),
+            self.width.unwrap_or(natural.x).max(minimum.x).min(limit),
+            natural.y.max(minimum.y),
         );
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         response.widget_info(|| {
@@ -270,6 +279,8 @@ impl GlassDialogDefaults {
     pub const CORNER_RADIUS: f32 = 32.;
     pub const OUTSIDE_MARGIN: Vec2 = Vec2::splat(12.);
     pub const INSIDE_MARGIN: Vec2 = Vec2::splat(24.);
+    /// Alpha of the dynamic theme's third tint layer, already applied by
+    /// the backdrop renderer. The finished dialog surface is opaque.
     pub const MATERIAL_ALPHA: f32 = 0.72;
 
     pub fn is_large_screen(size: Vec2) -> bool {
@@ -278,6 +289,11 @@ impl GlassDialogDefaults {
 
     pub fn container_color(p: Palette) -> Color32 {
         Colors::from(p).background
+    }
+
+    /// Small edge lights follow the actual background luminance.
+    pub fn stroke(colors: &Colors) -> EdgeStroke {
+        EdgeStroke::small(GlassDialogButtonDefaults::dark(colors))
     }
 }
 
@@ -290,6 +306,8 @@ pub struct GlassDialogSurface {
     radius: f32,
     alpha: f32,
     stroke: bool,
+    stroke_style: Option<EdgeStroke>,
+    pub(crate) capture: Option<fn(&egui::Painter, Color32)>,
 }
 
 impl Default for GlassDialogSurface {
@@ -304,8 +322,10 @@ impl GlassDialogSurface {
             backdrop: None,
             color: None,
             radius: GlassDialogDefaults::CORNER_RADIUS,
-            alpha: GlassDialogDefaults::MATERIAL_ALPHA,
+            alpha: 1.,
             stroke: true,
+            stroke_style: None,
+            capture: None,
         }
     }
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
@@ -320,8 +340,15 @@ impl GlassDialogSurface {
         self.radius = points.max(0.);
         self
     }
+    /// Toggle illumination without forgetting a custom style.
     pub fn stroke(mut self, enabled: bool) -> Self {
         self.stroke = enabled;
+        self
+    }
+    /// Replace the theme's small edge lights or pass `None` to omit them.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.stroke_style = stroke.into();
+        self.stroke = self.stroke_style.is_some();
         self
     }
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
@@ -335,10 +362,15 @@ impl GlassDialogSurface {
     }
     fn material(self, ui: &Ui) -> GlassSurface {
         let p = Colors::of(ui);
+        // GlassPanel also paints the requested stroke on the opaque fallback.
+        let stroke = self.stroke.then(|| {
+            self.stroke_style
+                .unwrap_or_else(|| GlassDialogDefaults::stroke(&p))
+        });
         let surface = GlassSurface::new()
             .corner_radius(self.radius)
             .shadow(false)
-            .stroke(self.stroke && self.backdrop.is_some())
+            .edge_stroke(stroke)
             .content_color(p.on_background);
         if let Some(texture) = self.backdrop {
             surface.backdrop_texture(texture).surface_alpha(self.alpha)
@@ -411,7 +443,10 @@ impl<'a> GlassDialog<'a> {
         self
     }
     pub fn surface(mut self, surface: GlassDialogSurface) -> Self {
-        self.surface = surface;
+        self.surface = GlassDialogSurface {
+            capture: self.surface.capture,
+            ..surface
+        };
         self
     }
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
@@ -428,6 +463,11 @@ impl<'a> GlassDialog<'a> {
     }
     pub fn stroke(mut self, enabled: bool) -> Self {
         self.surface = self.surface.stroke(enabled);
+        self
+    }
+    /// Override the dialog's edge lights or disable them with `None`.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<EdgeStroke>>) -> Self {
+        self.surface = self.surface.edge_stroke(stroke);
         self
     }
     pub fn surface_alpha(mut self, alpha: f32) -> Self {
@@ -490,6 +530,15 @@ impl<'a> GlassDialog<'a> {
     /// draw list. A precomputed backdrop already excludes this dialog's scrim.
     pub fn before_scrim(mut self, capture: fn(&Ui)) -> Self {
         self.before_scrim = Some(capture);
+        self.surface.capture = None;
+        self
+    }
+    /// Capture the page and apply this frame's premultiplied scrim to the
+    /// blur input with SrcAtop. Also called during an animated exit. Replaces
+    /// the static marker supplied by [Self::before_scrim].
+    pub fn capture_backdrop(mut self, capture: fn(&egui::Painter, Color32)) -> Self {
+        self.before_scrim = None;
+        self.surface.capture = Some(capture);
         self
     }
     /// Outside taps, Escape and Back are ignored when disabled. Content can still use `ui.close()`.
@@ -502,6 +551,24 @@ impl<'a> GlassDialog<'a> {
     pub fn back_progress(mut self, fraction: f32) -> Self {
         self.host = self.host.back_progress(fraction);
         self
+    }
+
+    /// Select the root viewport (default) or the nearest scaffold for [Self::show_in_ui].
+    pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
+        self.host = self.host.render_in_root_scaffold(root);
+        self
+    }
+
+    /// Like [Self::show], with access to the caller's scaffold for local dialogs.
+    pub fn show_in_ui<R>(
+        self,
+        ui: &Ui,
+        open: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> GlassDialogResponse<R> {
+        self.host
+            .glass_surface(self.surface, self.before_scrim)
+            .show_in_ui(ui, open, content)
     }
 
     /// Supply the current visibility flag every frame. The dialog retains
@@ -621,6 +688,91 @@ mod tests {
         assert!(frame(0.1, click(r.center()), true).1);
         let (_, clicked, enabled) = frame(0.2, click(r.center()), false);
         assert!(!clicked && !enabled);
+    }
+
+    #[test]
+    fn action_rows_round_independently_before_the_dialog_is_measured() {
+        for (scale, platform) in [(1.75_f32, true), (1.25, true), (1.75, false)] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            let mut raw = input(vec2(420., 600.), 0., vec![]);
+            raw.viewports
+                .entry(raw.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(crate::typography::uses_platform_metrics(ui), platform);
+                    ui.spacing_mut().item_spacing.y = 12.;
+                    let first = ui.add(GlassDialogButton::new("Open")).rect;
+                    let last = ui.add(GlassDialogButton::new("Confirm").primary()).rect;
+                    let row = GlassDialogButtonDefaults::MIN_HEIGHT * scale;
+                    let expected = if platform { 2. * row.round() } else { 2. * row };
+                    assert_eq!(
+                        ((last.bottom() - first.top() - 12.) * scale).round(),
+                        expected
+                    );
+                    for action in [first, last] {
+                        assert_eq!((2. * action.height() * scale).round(), expected);
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn dialog_edge_follows_background_and_preserves_explicit_styles_across_toggles() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(egui::pos2(12., 24.), vec2(200., 120.));
+        let path = crate::GlassShape::new(32.).contour(rect, false);
+        let reference =
+            |stroke| crate::glass_effect::lighting(&path, rect, 1., 1., Some(stroke), None);
+        let edge = |surface: GlassDialogSurface| {
+            let out = ctx.run(input(vec2(320., 240.), 0., vec![]), |ctx| {
+                CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        surface.paint(ui, rect);
+                    });
+            });
+            out.shapes.into_iter().find_map(|entry| {
+                let Shape::Vec(parts) = entry.shape else {
+                    return None;
+                };
+                parts.into_iter().find_map(|s| match s {
+                    Shape::Mesh(m) if m.texture_id == TextureId::default() => Some(m),
+                    _ => None,
+                })
+            })
+        };
+        for (gray, dark) in [(187, true), (188, false)] {
+            let mut colors = Colors::fixed(!dark);
+            colors.background = Color32::from_gray(gray);
+            colors.apply(&ctx);
+            let small = reference(EdgeStroke::small(dark));
+            let custom = EdgeStroke {
+                color: Color32::RED,
+                ..EdgeStroke::big(dark)
+            };
+            let expected = reference(custom);
+            for texture in [None, Some(TextureId::User(91))] {
+                let base = glass_dialog_surface(texture);
+                assert_eq!(edge(base).as_deref(), Some(&small));
+                let dialog = Dialog::glass("").surface(base).edge_stroke(Some(custom));
+                assert_eq!(edge(dialog.surface).as_deref(), Some(&expected));
+                let hidden = dialog.stroke(false);
+                assert!(edge(hidden.surface).is_none());
+                assert_eq!(
+                    edge(hidden.stroke(true).surface).as_deref(),
+                    Some(&expected)
+                );
+                assert!(edge(base.edge_stroke(None)).is_none());
+                let zero = EdgeStroke {
+                    width: 0.,
+                    ..custom
+                };
+                assert!(edge(base.edge_stroke(zero)).is_none());
+            }
+        }
     }
 
     #[test]

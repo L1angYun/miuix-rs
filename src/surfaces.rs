@@ -12,7 +12,8 @@ use egui::{
 };
 
 use crate::{
-    geometry::{fill_squircle, squircle_points, squircle_shape},
+    Squircle,
+    geometry::squircle_shape,
     motion::spring,
     press_feedback::PressFeedbackType,
     theme::{Colors, Palette},
@@ -72,21 +73,16 @@ fn measured_label(ui: &Ui, rect: Rect, label: &str, style: TextStyle, color: Col
 
 // Press, hover and focus are cumulative, as in MiuixIndication.
 fn feedback(ui: &Ui, response: &Response) -> Color32 {
-    feedback_with_hold(ui, response, false)
-}
-
-fn feedback_with_hold(ui: &Ui, response: &Response, held: bool) -> Color32 {
     let dark = ui.visuals().dark_mode;
     let mut target = 0.0;
     if response.enabled() {
-        if response.hovered() && (!held || response.sense.senses_click()) {
+        if response.hovered() {
             target += if dark { 0.06 } else { 0.08 };
         }
         if response.has_focus() {
             target += if dark { 0.12 } else { 0.08 };
         }
-        if held
-            || response.is_pointer_button_down_on()
+        if response.is_pointer_button_down_on()
             || response.clicked()
             || crate::list_popup::present(response)
         {
@@ -105,12 +101,12 @@ fn feedback_with_hold(ui: &Ui, response: &Response, held: bool) -> Color32 {
 fn paint_feedback(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
     let tint = feedback(ui, response);
     if tint.a() > 0 {
-        fill_squircle(ui.painter(), rect, radius, tint);
+        Squircle::of(ui).fill(ui.painter(), rect, radius, tint);
     }
 }
 
 fn outline(ui: &Ui, rect: Rect, radius: f32, stroke: Stroke) {
-    let points = squircle_points(rect, radius);
+    let points = Squircle::of(ui).points(rect, radius);
     if points.len() >= 3 {
         ui.painter().add(Shape::closed_line(points, stroke));
     }
@@ -132,6 +128,7 @@ pub use button::{Button, ButtonColors};
 
 mod card;
 pub use card::Card;
+pub(crate) use card::recognize_hold;
 
 mod divider;
 pub use divider::{Divider, HorizontalDivider, VerticalDivider};
@@ -418,10 +415,18 @@ impl<'a> Preference<'a> {
         crate::controls::cancel_press(ui, &mut result.response);
         let response = &result.response;
         if let Some(bg) = bg {
-            let tint = feedback_with_hold(ui, response, self.held);
+            let tint = crate::actions::Indication::overlay_with_hover(
+                ui,
+                response,
+                self.held || crate::list_popup::present(response),
+                Palette::of(ui),
+                self.clickable && preference_hover(response),
+            );
+            // MiuixIndication draws a rectangle. The containing card owns
+            // the outside corners, including the first and last rows.
             if tint.a() > 0 {
                 ui.painter()
-                    .set(bg, squircle_shape(response.rect, 16.0, tint));
+                    .set(bg, squircle_shape(response.rect, 0., tint));
             }
         }
         if self.clickable {
@@ -435,8 +440,57 @@ impl<'a> Preference<'a> {
     }
 }
 
+// BasicComponent shares hover with its slots. egui's contains_pointer also
+// includes rows behind unrelated controls on the same layer, e.g. a glass bar.
+fn preference_hover(row: &Response) -> bool {
+    if !row.enabled() || !row.contains_pointer() {
+        return false;
+    }
+    let mut check_capture = None;
+    let hovered = row.ctx.viewport(|vp| {
+        if !vp.input.focused || vp.input.any_touches() || !vp.input.pointer.has_pointer() {
+            return false;
+        }
+        if crate::controls::hovered_or_captured(row) {
+            return true;
+        }
+        // The child Ui registers the row before laying out its slots. At
+        // this point only its descendants can follow it on this layer.
+        // Consult the current pass so a later overlapping sibling is absent.
+        let owner = vp
+            .interact_widgets
+            .dragged
+            // ScrollArea's drag-only background claims a press immediately,
+            // even while the click-only switch track can still be activated.
+            // A confirmed scroll must continue to suppress underlying rows.
+            .filter(|_| !vp.input.pointer.could_any_button_be_click())
+            .or(vp.interact_widgets.clicked)
+            .or_else(|| vp.hits.click.or(vp.hits.drag).map(|hit| hit.id));
+        // A small mouse move can change the hit before exceeding the click
+        // threshold. Only the child that actually owns the press may lend
+        // its hover to the row. Read its response outside the viewport lock.
+        if vp
+            .interact_widgets
+            .dragged
+            .is_some_and(|id| Some(id) != owner)
+            && !vp.input.pointer.any_pressed()
+        {
+            check_capture = owner;
+        }
+        let widgets = &vp.this_pass.widgets;
+        matches!((widgets.order(row.id), owner.and_then(|id| widgets.order(id))),
+            (Some((layer, first)), Some((target, index))) if layer == target && index > first)
+    });
+    hovered
+        && check_capture.is_none_or(|id| {
+            row.ctx
+                .read_response(id)
+                .is_some_and(|hit| hit.is_pointer_button_down_on())
+        })
+}
+
 mod tabs;
-pub use tabs::{TabRow, TabRowColors};
+pub use tabs::{TabRow, TabRowColors, TabRowState};
 
 pub use crate::dialog::Dialog;
 

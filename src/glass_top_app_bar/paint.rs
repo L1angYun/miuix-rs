@@ -77,12 +77,28 @@ struct TitleLayer {
 }
 
 impl GlassTopAppBar<'_> {
+    fn title_group(&self, ui: &Ui, width: f32, large: bool) -> Titles {
+        let text = if large { self.large_title } else { self.title };
+        let title = self
+            .title_colors
+            .map(|[compact, expanded, _]| if large { expanded } else { compact });
+        Titles::colored(
+            ui,
+            text,
+            self.subtitle,
+            width,
+            large,
+            title,
+            self.title_colors.map(|c| c[2]),
+        )
+    }
+
     pub(super) fn large(&self, ui: &Ui, width: f32) -> Option<Titles> {
         if !self.expandable {
             return None;
         }
         let width = width - 2. * platform_dp(ui, TITLE_INSET);
-        (width > 0.).then(|| Titles::layout(ui, self.large_title, self.subtitle, width, true))
+        (width > 0.).then(|| self.title_group(ui, width, true))
     }
 
     pub(super) fn titles(
@@ -107,7 +123,7 @@ impl GlassTopAppBar<'_> {
         // TopAppBarLayout measures and aligns the compact title even at
         // zero opacity. A later scroll reveals the transition already in flight.
         if width > 0. {
-            let mut group = Titles::layout(ui, self.title, self.subtitle, width, false);
+            let mut group = self.title_group(ui, width, false);
             // Pinned titles also snap against the measured window obstruction.
             group.pixel_snap |= !self.expandable;
             obstruction.remember(ui, group.width(), group.elided());

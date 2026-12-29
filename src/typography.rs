@@ -25,6 +25,7 @@ mod advances;
 mod labels;
 pub(crate) mod mask;
 pub use labels::MeshLabels;
+pub use mask::{synthetic_bold_mask, synthetic_bold_mask_with_phase};
 
 /// Paint a Miuix paragraph without changing its layout or hit-test data.
 /// Compatible desktop faces share subpixel-positioned glyph masks.
@@ -41,6 +42,23 @@ pub fn paint_galley(
     }
 }
 
+/// Paint a center-aligned paragraph around its layout box's center.
+pub(crate) fn paint_centered_galley(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    galley: Arc<Galley>,
+    fallback: Color32,
+) {
+    debug_assert_eq!(galley.job.halign, egui::Align::Center);
+    // The atlas centers each row using its shaped, fractional advance.
+    // Only egui's fallback needs the bounds of the pixel-rounded rows.
+    let local = galley.rect.center();
+    let origin = egui::pos2(center.x, center.y - local.y);
+    if mask::atlas::paint(painter, origin, &galley, fallback).is_none() {
+        painter.galley(center - local.to_vec2(), galley, fallback);
+    }
+}
+
 #[cfg(test)]
 mod theme_tests;
 
@@ -49,6 +67,18 @@ mod theme_tests;
 /// Explicit line heights (for example, badge labels) keep their own metrics.
 pub fn set_platform_metrics(ctx: &egui::Context, enabled: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("miuix::platform_font_metrics"), enabled));
+}
+
+// Exercise desktop rounding without depending on fonts installed on the host.
+#[cfg(test)]
+pub(crate) fn test_metrics_context(platform: bool) -> egui::Context {
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let stack = fonts.families[&FontFamily::Proportional].clone();
+    fonts.families.insert(FontWeight::Normal.family(), stack);
+    ctx.set_fonts(fonts);
+    set_platform_metrics(&ctx, platform);
+    ctx
 }
 
 /// Whether this host uses the font's original vertical metrics.
@@ -312,6 +342,19 @@ impl TextStyle {
         {
             return vec2(0., self.top_offset(ui));
         }
+        // epaint vertically centers fallback faces within the primary line.
+        // Applying that glyph's own correction to the whole galley would
+        // move every later line when an emoji is inserted at the start.
+        let primary_y = if first.font_impl_ascent == first.font_ascent
+            && first.font_impl_height == first.font_height
+        {
+            first.pos.y
+        } else {
+            let scale = galley.pixels_per_point;
+            let valign = galley.job.sections[0].format.valign.to_factor();
+            let extra = valign * (row.height() - first.line_height);
+            ((first.font_ascent + extra) * scale).round() / scale
+        };
         if uses_platform_metrics(ui)
             && let Some(info) = face_metrics(ui.ctx(), &font)
         {
@@ -320,7 +363,7 @@ impl TextStyle {
                 .line_height_em
                 .map_or(0., |v| (v - info.height) * self.font_size);
             let baseline = ((info.ascent * self.font_size + leading * 0.5) * scale).round() / scale;
-            return vec2(0., baseline - first.pos.y);
+            return vec2(0., baseline - primary_y);
         }
         // Use a common baseline for the whole run, including mixed scripts.
         // Full-width glyphs have an optical center above the Latin cap center.
@@ -340,7 +383,7 @@ impl TextStyle {
         // A wrapped row can already reach the right edge of the allocated
         // box. Its available overhang bounds the translation of all rows.
         let slack = (galley.job.wrap.max_width - galley.rect.right()).max(0.);
-        vec2(inset.min(slack), baseline - first.pos.y)
+        vec2(inset.min(slack), baseline - primary_y)
     }
 
     /// Lay out text for painting with [Self::galley_offset]. On soft wraps,
@@ -414,10 +457,9 @@ pub(crate) fn layout_paragraph(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
     if original.rows.len() < 2
         || original.elided
         || job.justify
-        || job.halign != egui::Align::Min
         || job.wrap.break_anywhere
         || !job.wrap.max_width.is_finite()
-        || !uses_platform_metrics(ui)
+        || (job.halign != egui::Align::Center && !uses_platform_metrics(ui))
     {
         return original;
     }
@@ -466,7 +508,11 @@ pub(crate) fn layout_paragraph(ui: &Ui, job: LayoutJob) -> Arc<Galley> {
     }
     let adjusted = Arc::make_mut(&mut candidate);
     adjusted.job = job.clone();
-    adjusted.rect.max.x = adjusted.rect.max.x.min(job.wrap.max_width);
+    // Centered captions and right-aligned titles already exclude trailing
+    // spaces. Both keep glyph positions local to the aligned row origin.
+    if job.halign == egui::Align::Min {
+        adjusted.rect.max.x = adjusted.rect.max.x.min(job.wrap.max_width);
+    }
     candidate
 }
 
@@ -480,6 +526,25 @@ pub(crate) fn app_bar_line(
     color: Color32,
     width: f32,
     wrap: bool,
+) -> Arc<Galley> {
+    let align = if wrap && ui.layout().prefer_right_to_left() {
+        egui::Align::Max
+    } else {
+        egui::Align::Min
+    };
+    aligned_label(ui, text, style, color, width, wrap, align)
+}
+
+/// Keep the horizontal anchor until rasterization. Subtracting a rounded
+/// galley width before drawing discards fractional trailing advances.
+pub(crate) fn aligned_label(
+    ui: &Ui,
+    text: &str,
+    style: TextStyle,
+    color: Color32,
+    width: f32,
+    wrap: bool,
+    align: egui::Align,
 ) -> Arc<Galley> {
     let font = style.font_id(ui);
     let mut job = if (font.family != FontFamily::Proportional || style.line_height_em.is_some())
@@ -497,17 +562,89 @@ pub(crate) fn app_bar_line(
     } else {
         LayoutJob::simple_singleline(text.to_owned(), font, color)
     };
+    job.halign = align;
     if wrap {
-        if ui.layout().prefer_right_to_left() {
-            job.halign = egui::Align::Max;
-        }
-    } else {
-        job.wrap.max_rows = 1;
-        job.wrap.max_width = width;
-        job.wrap.break_anywhere = true;
-        job.break_on_newline = false;
+        // The large title and both subtitles use normal paragraph wrapping.
+        // A trailing blank must not add a row to the collapse distance.
+        return layout_paragraph(ui, job);
     }
-    ui.painter().layout_job(job)
+    job.wrap.max_rows = 1;
+    job.wrap.max_width = width;
+    job.wrap.break_anywhere = true;
+    job.break_on_newline = false;
+    let mut line = ui.painter().layout_job(job);
+    if line.elided && uses_platform_metrics(ui) {
+        // GalleyCache rounds finite wrap widths to whole points. Restore the
+        // bar's pixel-aligned constraint without changing the shared galley.
+        if line.job.wrap.max_width != width {
+            let job = &mut Arc::make_mut(&mut line).job;
+            Arc::make_mut(job).wrap.max_width = width;
+        }
+        if let Some(tighter) = fit_title_ellipsis(ui, &line, width) {
+            return tighter;
+        }
+    }
+    line
+}
+
+// egui's rounded glyph positions and half-point wrap tolerance can fit
+// another character even when the shaped title exceeds its pixel limit.
+// Reflow only those compact titles. Retain the original string and width.
+pub(crate) fn fit_title_ellipsis(ui: &Ui, line: &Galley, width: f32) -> Option<Arc<Galley>> {
+    let [row] = line.rows.as_slice() else {
+        return None;
+    };
+    let job = &line.job;
+    let format = &job.sections.first()?.format;
+    let font = &format.font_id;
+    let (shown, marker_width) = if line.elided {
+        let (dots, shown) = row.glyphs.split_last()?;
+        if dots.chr != '…' || shown.is_empty() {
+            return None;
+        }
+        (shown, Some(dots.advance_width))
+    } else {
+        (row.glyphs.as_slice(), None)
+    };
+    let count = if !line.elided && shown.len() == 1 {
+        // The caller already established that the only glyph is too wide.
+        0
+    } else {
+        if font.family == FontFamily::Proportional {
+            return None;
+        }
+        advances::title_prefix(ui, font, line.text(), width)?
+    };
+    if count >= shown.len() {
+        return None;
+    }
+    let mut candidate = if count == 0 {
+        // egui cannot break before the first glyph. Retrying the source
+        // at the marker's width can also fit an entire short word.
+        let mut marker = LayoutJob {
+            halign: job.halign,
+            ..Default::default()
+        };
+        marker.append("…", 0., format.clone());
+        ui.painter().layout_job(marker)
+    } else {
+        // Place the marker in the first omitted glyph's slot on egui's grid.
+        let marker_width = marker_width.unwrap_or_else(|| ui.fonts(|f| f.glyph_width(font, '…')));
+        let mut trial = (**job).clone();
+        trial.wrap.max_width = shown[count].pos.x - shown[0].pos.x + marker_width;
+        let candidate = ui.painter().layout_job(trial);
+        if !candidate.elided || candidate.rows.first()?.glyphs.len() != count + 1 {
+            return None;
+        }
+        candidate
+    };
+    let adjusted = Arc::make_mut(&mut candidate);
+    adjusted.elided = true;
+    adjusted.job = job.clone();
+    if adjusted.job.wrap.max_width != width {
+        Arc::make_mut(&mut adjusted.job).wrap.max_width = width;
+    }
+    Some(candidate)
 }
 
 /// Offset only the ink. The measured line box drives the collapse distance.
@@ -906,6 +1043,70 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_header_keeps_the_last_fitting_word_at_larger_font_sizes() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        defs.families
+            .insert(FontWeight::Normal.family(), vec!["Hack".into()]);
+        ctx.set_fonts(defs);
+        set_platform_metrics(&ctx, true);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for size in [20., 30.] {
+                    let style = TextStyle::new(size);
+                    let width = style.single_line_width(ui, "A B").unwrap();
+                    for align in [egui::Align::Min, egui::Align::Max] {
+                        ui.with_layout(egui::Layout::top_down(align), |ui| {
+                            let line =
+                                app_bar_line(ui, "A B C D", style, Color32::WHITE, width, true);
+                            assert_eq!(line.job.halign, align);
+                            assert_eq!(line.rows.len(), 2);
+                            assert_eq!(line.rows[0].text().trim_end(), "A B");
+                            assert_eq!(line.rows[1].text(), "C D");
+                            assert_eq!(line.size().y, 2. * style.line_height_for(ui));
+                            assert!(line.size().x <= width);
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn compact_title_ellipsis_checks_unrounded_advances_at_the_pixel_boundary() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        defs.families
+            .insert(FontWeight::Normal.family(), vec!["Hack".into()]);
+        ctx.set_fonts(defs);
+        set_platform_metrics(&ctx, true);
+        // At 2.25x, both adjacent pixel widths map to one egui cache key.
+        for scale in [1., 1.25, 2.25] {
+            let mut raw = egui::RawInput::default();
+            raw.viewports
+                .get_mut(&raw.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let style = TextStyle::new(20.).medium();
+                    let text = "MMMMMMMMMMMM";
+                    let fit = style.single_line_width(ui, "MMMMM…").unwrap();
+                    for (width, expected) in [(fit, "MMMMM…"), (fit - 1. / scale, "MMMM…")] {
+                        let line = app_bar_line(ui, text, style, Color32::WHITE, width, false);
+                        assert!(line.elided);
+                        assert_eq!(line.text(), text);
+                        assert_eq!(line.job.wrap.max_width, width);
+                        let visible: String = line.rows[0].glyphs.iter().map(|g| g.chr).collect();
+                        assert_eq!(visible, expected);
+                        assert!(style.single_line_width(ui, &visible).unwrap() <= width);
+                    }
+                });
+            });
+        }
+    }
+
+    #[test]
     fn control_family_is_optional_and_preserves_explicit_weights() {
         for install_control in [false, true] {
             let ctx = egui::Context::default();
@@ -1027,6 +1228,62 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn leading_fallback_keeps_the_primary_baseline_after_a_font_reload() {
+        let ctx = egui::Context::default();
+        let mut previous = None;
+        for face in ["Ubuntu-Light", "Hack"] {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.families.insert(
+                FontWeight::Normal.family(),
+                vec![
+                    face.into(),
+                    "NotoEmoji-Regular".into(),
+                    "emoji-icon-font".into(),
+                ],
+            );
+            ctx.set_fonts(fonts);
+            let mut raw = egui::RawInput::default();
+            raw.viewports
+                .get_mut(&raw.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(1.75);
+            let mut ascent = None;
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for platform in [true, false] {
+                        set_platform_metrics(ctx, platform);
+                        let ordinary = TextStyle::new(17.);
+                        for style in [ordinary, ordinary.line_height(1.2)] {
+                            let layout = |s| style.layout_galley(ui, s, Color32::WHITE, 120.);
+                            let plain = layout("A");
+                            let primary = &plain.rows[0].glyphs[0];
+                            if platform {
+                                ascent =
+                                    Some(face_metrics(ctx, &style.font_id(ui)).unwrap().ascent);
+                            }
+                            let target = primary.pos.y + style.galley_offset(ui, &plain).y;
+                            for s in ["⌘A\nA", "😀A\nA", "⌘\nA"] {
+                                let mixed = layout(s);
+                                assert_eq!(mixed.rows.len(), 2);
+                                let first = &mixed.rows[0].glyphs[0];
+                                assert_ne!(first.font_impl_ascent, first.font_ascent);
+                                let dy = style.galley_offset(ui, &mixed).y;
+                                for g in mixed.rows.iter().flat_map(|row| &row.glyphs) {
+                                    if g.chr == 'A' {
+                                        assert_eq!(g.pos.y + dy, target, "{face} {platform} {s}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            assert_ne!(ascent, previous);
+            previous = ascent;
+        }
     }
 
     #[test]

@@ -171,9 +171,8 @@ impl Plan {
     }
 }
 
-// Skiko's preserveInputBounds keeps the full padded recording available to
-// every reduction and the Gaussian. Only the vertical result is a crop.
-// The upsampler clamps to the centers of these output texels.
+// The upsampler clamps to the centers of the vertical result. Work backwards
+// from that output, keeping the full padded recording for every reduction.
 fn glass_crop(
     last: &Step,
     params: &Params,
@@ -209,12 +208,26 @@ fn glass_crop(
     (crop, centers)
 }
 
+// The vertical shader never offsets X. Keep one neighbour on either side
+// for normalized-coordinate rounding. Pair k samples between Y offsets
+// 2k-1 and 2k, so 2 * pairs includes both endpoints of every bilinear read.
+// Preserve the texture size and origin: only fragment invocation is culled.
+fn horizontal_scissor([x, y, width, height]: [u32; 4], [w, h]: [u32; 2], pairs: u32) -> [u32; 4] {
+    let reach = 2 * pairs;
+    let left = x.saturating_sub(1);
+    let top = y.saturating_sub(reach);
+    let right = (x + width + 1).min(w);
+    let bottom = (y + height + reach).min(h);
+    [left, top, right - left, bottom - top]
+}
+
 pub(super) struct Foreground {
     plan: Option<Plan>,
     weights: wgpu::Buffer,
     images: Vec<(TextureView, [u32; 2])>,
     passes: Vec<FilterPass>,
-    output_crop: Option<[u32; 4]>,
+    // Store the vertical bounds once. Derive horizontal reach from the active kernel.
+    output_crop: Option<([u32; 4], bool)>,
 }
 
 impl Foreground {
@@ -281,7 +294,7 @@ impl Foreground {
         self.plan = Some(plan);
     }
 
-    pub fn prepare(&mut self, rec: Recording<'_>, mut params: Params) {
+    pub fn prepare(&mut self, rec: Recording<'_>, mut params: Params, full_region: bool) {
         let screen = rec.screen.map(|n| n as f32);
         // The texture preview has no coverage mask, but its marker still
         // supplies the only valid sampling bounds (demo.w = 1).
@@ -349,9 +362,14 @@ impl Foreground {
                 resolve[10 + axis] = screen[axis] / (last.size[axis] as f32 * last.scale);
             }
             resolve[2] = 0.;
-            resolve[3] = if clipped_material {
+            // The inset texture and glass both upscale a clipped consumer.
+            // Keep the halo for convolution, then sample only its output texels.
+            let inset = params[3] == 2. && params[19] == 1.;
+            resolve[3] = if clipped_material || inset {
                 let (crop, centers) = glass_crop(last, &params, screen, origin);
-                self.output_crop = Some(crop);
+                if clipped_material {
+                    self.output_crop = Some((crop, full_region));
+                }
                 resolve[20..24].copy_from_slice(&centers);
                 6.
             } else {
@@ -401,10 +419,14 @@ impl Foreground {
         recorder: &mut impl super::work::Recorder,
     ) {
         for (n, (pass, (view, [w, h]))) in self.passes.iter().zip(&self.images).enumerate() {
-            let area = self
-                .output_crop
-                .filter(|_| n + 1 == self.images.len())
-                .unwrap_or([0, 0, *w, *h]);
+            let area = match (self.output_crop, self.images.len() - n) {
+                (Some((crop, false)), 2) => {
+                    let plan = self.plan.as_ref().expect("glass blur plan");
+                    horizontal_scissor(crop, [*w, *h], plan.weights[15] as u32)
+                }
+                (Some((crop, _)), 1) => crop,
+                _ => [0, 0, *w, *h],
+            };
             Blur::draw_pass(
                 pipeline,
                 encoder,

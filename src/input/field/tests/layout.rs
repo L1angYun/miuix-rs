@@ -297,3 +297,259 @@ fn submitted_layout_drops_the_caret_and_ime_on_release_or_focus_transfer() {
         assert!(layout.cursor_range.is_none() && layout.cursor_rect.is_none());
     }
 }
+
+#[test]
+fn focusing_a_bounded_multiline_field_reveals_the_native_caret_before_ime_output() {
+    let ctx = Context::default();
+    let mut value = "one\ntwo\nthree\nfour\nfive".to_owned();
+    let mut run = || {
+        let mut layout = None;
+        let (response, output) = frame(&ctx, vec![], |ui| {
+            ui.add(
+                TextField::new(&mut value)
+                    .label("Notes")
+                    .max_lines(2)
+                    .text_style(TextStyle::new(18.).line_height(2.))
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        (response, layout.unwrap(), output.platform_output.ime)
+    };
+    let (field, initial, _) = run();
+    assert_eq!(initial.galley_pos.y, initial.text_clip_rect.top());
+    field.request_focus();
+    let (field, focused, ime) = run();
+    assert!(field.has_focus() && !field.changed());
+    assert_eq!(
+        focused.galley_pos.y + focused.galley.size().y,
+        focused.text_clip_rect.bottom()
+    );
+    let caret = ime.unwrap().cursor_rect;
+    assert_eq!(focused.cursor_rect, Some(caret));
+    assert!(focused.text_clip_rect.y_range().contains(caret.center().y));
+    assert_eq!(run().1.galley_pos, focused.galley_pos);
+}
+
+#[test]
+fn programmatic_selection_reveals_its_active_end_without_pinning_manual_scroll() {
+    let ctx = Context::default();
+    let mut value = "a\nb\nc\nd\ne\nf".to_owned();
+    let start = CCursor::new(0);
+    let end = CCursor::new(value.chars().count());
+    let mut state = TextEditState::default();
+    let mut offset = 0.;
+    let mut run = |selection, scroll: Option<f32>| {
+        if let Some(selection) = selection {
+            state.cursor.set_char_range(Some(selection));
+        }
+        if let Some(y) = scroll {
+            offset = y;
+        }
+        let mut layout = None;
+        let (response, _) = frame(&ctx, vec![], |ui| {
+            ui.add(
+                TextField::new(&mut value)
+                    .state(&mut state)
+                    .max_lines(2)
+                    .scroll_offset(&mut offset)
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        assert!(!response.changed());
+        (response, offset, layout.unwrap())
+    };
+    run(Some(CCursorRange::one(start)), None).0.request_focus();
+    assert_eq!(run(None, None).1, 0.);
+    let forward = CCursorRange::two(start, end);
+    let (_, bottom, layout) = run(Some(forward), None);
+    assert!(bottom > 0.);
+    assert_eq!(layout.cursor_range, Some(forward));
+    assert!(
+        layout
+            .text_clip_rect
+            .y_range()
+            .contains(layout.cursor_rect.unwrap().center().y)
+    );
+    assert_eq!(run(None, Some(0.)).1, 0.);
+    assert_eq!(run(None, None).1, 0.);
+    assert_eq!(run(None, Some(bottom)).1, bottom);
+    let reverse = CCursorRange::two(end, start);
+    let (_, top, layout) = run(Some(reverse), None);
+    assert_eq!(top, 0.);
+    assert_eq!(layout.cursor_range, Some(reverse));
+    assert!(
+        layout
+            .text_clip_rect
+            .y_range()
+            .contains(layout.cursor_rect.unwrap().center().y)
+    );
+}
+
+#[test]
+fn a_soft_wrap_has_two_caret_rows_at_the_same_character_index() {
+    let ctx = Context::default();
+    let mut value = "word ".repeat(20);
+    let mut state = TextEditState::default();
+    let mut run = |cursor| {
+        state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
+        let mut layout = None;
+        let (response, _) = frame(&ctx, vec![], |ui| {
+            ui.add(
+                TextField::new(&mut value)
+                    .state(&mut state)
+                    .width(112.)
+                    .max_lines(1)
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        (response, layout.unwrap())
+    };
+    let (field, initial) = run(CCursor::new(0));
+    field.request_focus();
+    let mut cursor = CCursor::new(initial.galley.rows[0].glyphs.len());
+    let (_, before) = run(cursor);
+    cursor.prefer_next_row = true;
+    let (_, after) = run(cursor);
+    assert!(after.galley_pos.y < before.galley_pos.y);
+    assert_eq!(
+        before.cursor_rect.unwrap().center().y,
+        after.cursor_rect.unwrap().center().y
+    );
+    assert_eq!(after.cursor_range.unwrap().primary.index, cursor.index);
+}
+
+// Default 60 Hz RawInput. Compose starts the clock on the next frame and
+// samples the critically damped spring at whole milliseconds.
+fn decoration_fraction(frame: u32) -> f32 {
+    let ms = frame.saturating_sub(1) * 1000 / 60;
+    let t = 1500_f32.sqrt() * ms as f32 / 1000.;
+    1. - (1. + t) * (-t).exp()
+}
+
+#[test]
+fn the_first_tap_reveals_the_caret_and_starts_the_border_on_release() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.visuals.text_cursor.blink = false);
+    let mut value = String::new();
+    let mut draw = |events| {
+        let (response, output) = frame(&ctx, events, |ui| {
+            ui.add(TextField::new(&mut value).label("Name"))
+        });
+        let mut width = 0.;
+        let mut caret = false;
+        for entry in output.shapes {
+            match entry.shape {
+                Shape::Path(path) if path.closed && path.stroke.width > 0. => {
+                    width = path.stroke.width;
+                }
+                Shape::LineSegment { stroke, .. } if stroke.color != Color32::TRANSPARENT => {
+                    caret = true;
+                }
+                _ => {}
+            }
+        }
+        (response, width, caret)
+    };
+    let pos = draw(vec![]).0.rect.center();
+    let tap = |pressed| {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    for events in [tap(true), vec![]] {
+        let (field, border, caret) = draw(events);
+        assert!(
+            field.has_focus(),
+            "the native editor still accepts input on press"
+        );
+        assert_eq!((border, caret), (0., false));
+    }
+    for step in 0..=9 {
+        let (_, border, caret) = draw(if step == 0 { tap(false) } else { vec![] });
+        assert!(caret);
+        assert!((border - 2. * decoration_fraction(step)).abs() < 1e-4);
+    }
+    let (_, border, caret) = draw(tap(true));
+    assert!(
+        caret && border > 1.9,
+        "a second tap keeps the active decoration"
+    );
+}
+
+#[test]
+fn a_wrapping_label_keeps_its_normal_layout_while_floating_and_clearing() {
+    let ctx = Context::default();
+    let mut value = String::new();
+    let label = "State-based (max 20)";
+    let mut draw = |events| {
+        let (response, output) = frame(&ctx, events, |ui| {
+            ui.add(
+                TextField::new(&mut value)
+                    .label(label)
+                    .width(136.)
+                    .single_line(true),
+            )
+        });
+        let title = output
+            .shapes
+            .iter()
+            .find_map(|entry| match &entry.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(title.galley.job.sections[0].format.font_id.size, 17.);
+        assert!(!title.galley.elided);
+        let rows: Vec<_> = title
+            .galley
+            .rows
+            .iter()
+            .map(|row| row.glyphs.len())
+            .collect();
+        let rect = Rect::from_min_size(title.pos, title.galley.size());
+        (response, rows, rect)
+    };
+    let (field, lines, normal) = draw(vec![]);
+    assert!(lines.len() > 1);
+    assert_eq!(field.rect.height(), normal.height() + 32.);
+    field.request_focus();
+    let mut previous = normal;
+    for ascending in [true, false] {
+        let mut events = if ascending {
+            vec![Event::Text("X".into())]
+        } else {
+            key(Key::Backspace, Modifiers::NONE)
+        };
+        for step in 0..40 {
+            let (hit, rows, title) = draw(std::mem::take(&mut events));
+            assert_eq!(rows, lines);
+            assert_eq!(hit.rect, field.rect);
+            let scale = title.width() / normal.width();
+            assert!((scale - title.height() / normal.height()).abs() < 1e-5);
+            if matches!(step, 0 | 1 | 3 | 9) {
+                let progress = decoration_fraction(step);
+                let up = if ascending { progress } else { 1. - progress };
+                assert!((scale - (1. - up * 7. / 17.)).abs() < 1e-5);
+                assert_eq!(title.top(), normal.top() - (8. * up).round());
+            }
+            if ascending {
+                assert!(title.width() <= previous.width());
+                assert!(title.top() <= previous.top());
+            } else {
+                assert!(title.width() >= previous.width());
+                assert!(title.top() >= previous.top());
+            }
+            previous = title;
+        }
+        let expected = if ascending { 10. / 17. } else { 1. };
+        assert!((previous.width() / normal.width() - expected).abs() < 1e-5);
+    }
+    assert_eq!(previous, normal);
+    assert!(value.is_empty());
+}

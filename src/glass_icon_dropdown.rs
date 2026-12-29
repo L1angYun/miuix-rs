@@ -20,8 +20,8 @@
 //! ```
 
 use crate::{
-    Colors, DropdownEntry, DropdownItem, DropdownResponse, GlassIcon, GlassIconButton,
-    GlassPopupAnchor, GlassSecondaryPopup, GlassSurface, GlassTransformPopup,
+    Colors, DropdownEntry, DropdownResponse, GlassIcon, GlassIconButton, GlassPopupAnchor,
+    GlassSecondaryPopup, GlassSurface, GlassTransformPopup,
     glass_popup::{MenuOptions, MenuRows, divider, measure_rows},
     list_popup::{store_popup_state, viewport_key},
     typography::TextStyles,
@@ -46,7 +46,7 @@ enum Kind {
 #[derive(Clone, Copy)]
 struct Row<'a> {
     index: Index,
-    item: DropdownItem<'a>,
+    item: crate::menus::RowContent<'a>,
     kind: Kind,
 }
 
@@ -62,7 +62,7 @@ struct Cascade {
 /// while closed, so [`GlassTransformPopup`] can finish its dismissal animation.
 ///
 /// Activations retain the original `(group, item)` indices. By default,
-/// selection comes from each [`DropdownItem`]'s `selected` flag.
+/// selection comes from each [`crate::DropdownItem`]'s `selected` flag.
 #[must_use = "Call show or add the menu to a Ui"]
 pub struct GlassIconDropdownMenu<'a> {
     button: GlassIconButton<'a>,
@@ -72,11 +72,13 @@ pub struct GlassIconDropdownMenu<'a> {
     collapse: Option<bool>,
     surface: GlassSurface,
     secondary: Option<GlassSurface>,
+    content_version: Option<Id>,
     align: RectAlign,
     width: Option<f32>,
     rtl: Option<bool>,
     bounds: Option<Rect>,
     options: MenuOptions<'a>,
+    icons: &'a [crate::DropdownIcon<'a>],
     child_click: Option<ChildClick<'a>>,
 }
 
@@ -109,16 +111,19 @@ impl<'a> GlassIconDropdownMenu<'a> {
             collapse: None,
             surface: GlassSurface::new(),
             secondary: None,
+            content_version: None,
             align: RectAlign::BOTTOM_END,
             width: None,
             rtl: None,
             bounds: None,
             options: MenuOptions::default(),
+            icons: &[],
             child_click: None,
         }
     }
 
     crate::glass_popup::menu_options!();
+    crate::menus::row_icon_options!(icons);
 
     /// Handle an inline `DropdownItem::children` leaf as (group, parent, child).
     /// Its selection comes from the child flags. The two-index `activated`
@@ -167,6 +172,14 @@ impl<'a> GlassIconDropdownMenu<'a> {
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
         self.button = self.button.backdrop_texture(texture);
         self.surface = self.surface.backdrop_texture(texture);
+        self
+    }
+
+    /// Refresh changed primary rows behind an open submenu. Pass the same
+    /// revision each frame until labels, selection or other row data change.
+    /// The visible submenu always uses the current entries.
+    pub fn content_version(mut self, version: impl std::hash::Hash) -> Self {
+        self.content_version = Some(Id::new(version));
         self
     }
 
@@ -235,7 +248,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
             }
             Row {
                 index: (g, i),
-                item,
+                item: crate::menus::RowContent::from(item).at(self.icons, (g, i), None),
                 kind: Kind::Back,
             }
         });
@@ -244,12 +257,14 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let inline = header.filter(|_| nested.is_none());
         let children = inline.into_iter().flat_map(move |row| {
             row.item
+                .data
                 .children
                 .iter()
                 .enumerate()
                 .map(move |(i, item)| Row {
                     index: row.index,
-                    item: item.enabled(inherited && item.enabled),
+                    item: crate::menus::RowContent::from(item.enabled(inherited && item.enabled))
+                        .at(self.icons, row.index, Some(i)),
                     kind: Kind::Child(i),
                 })
         });
@@ -277,7 +292,11 @@ impl<'a> GlassIconDropdownMenu<'a> {
                     } else {
                         Kind::Item
                     };
-                    Row { index, item, kind }
+                    Row {
+                        index,
+                        item: crate::menus::RowContent::from(item).at(self.icons, index, None),
+                        kind,
+                    }
                 })
             });
         header.into_iter().chain(children).chain(rows)
@@ -296,7 +315,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
 
     /// Transfer the captured button drawing to the icon-to-menu transition.
     pub fn show_anchored(self, anchor: &GlassPopupAnchor) -> DropdownResponse {
-        self.render(&anchor.response, GlassTransformPopup::anchored(anchor))
+        self.render(&anchor.response, Some(anchor))
     }
 
     /// Return to the parent menu and restore focus to the originating row.
@@ -324,15 +343,18 @@ impl<'a> GlassIconDropdownMenu<'a> {
             [None; 2],
         );
         ctx.request_discard("Return focus to the parent menu");
+        if !ctx.will_discard() {
+            ctx.request_repaint();
+        }
         true
     }
 
     /// Use an already drawn icon button. Call every frame to finish dismissal.
     pub fn show_at(self, trigger: &Response) -> DropdownResponse {
-        self.render(trigger, GlassTransformPopup::new(trigger))
+        self.render(trigger, None)
     }
 
-    fn render(mut self, trigger: &Response, menu: GlassTransformPopup<'_>) -> DropdownResponse {
+    fn render(mut self, trigger: &Response, anchor: Option<&GlassPopupAnchor>) -> DropdownResponse {
         let mut response = trigger.clone();
         let ctx = &trigger.ctx;
         let id = Popup::default_response_id(trigger);
@@ -351,6 +373,12 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let restore = ctx.data_mut(|data| data.remove_temp::<Index>(restore_id));
         let rtl = self.rtl.unwrap_or(false);
         let controlled = options.open.is_some();
+        let button_event = !controlled && anchor.is_some();
+        // Escape and item activation return keyboard focus to the trigger.
+        // A later pointer click on that same button does not clear it in egui.
+        if button_event && !was_open && trigger.clicked_by(egui::PointerButton::Primary) {
+            trigger.surrender_focus();
+        }
         let styles = options.text_styles;
         let sizing = options.sizing.unwrap_or_default();
         let preview = if cascade.is_some() {
@@ -368,7 +396,12 @@ impl<'a> GlassIconDropdownMenu<'a> {
         let collapse = self.collapses();
         let host = self.bounds.unwrap_or_else(|| ctx.screen_rect());
 
-        let mut menu = menu
+        let mut menu = anchor
+            .map_or_else(
+                || GlassTransformPopup::new(trigger),
+                GlassTransformPopup::anchored,
+            )
+            .button_event(button_event)
             .surface(self.surface)
             .align(self.align)
             .window_bounds(host)
@@ -378,12 +411,17 @@ impl<'a> GlassIconDropdownMenu<'a> {
         if let Some(width) = self.width {
             menu = menu.width(width);
         }
+        if let Some(version) = self.content_version {
+            menu = menu.content_version(version);
+        }
         let primary = menu
             .show_with(
                 options,
                 |ui, width| menu_size(ui, width, self.rows(None)),
                 |ui| {
-                    let hit = panel(ui, id, self.rows(None), restore, rtl, 0.);
+                    // A pointer opening an icon menu can already hover the first row.
+                    let focus_primary = !button_event || restore.is_some() || trigger.has_focus();
+                    let hit = panel(ui, id, self.rows(None), restore, rtl, 0., focus_primary);
                     if let Some((row, _)) = hit
                         && row.kind == Kind::Item
                     {
@@ -403,12 +441,8 @@ impl<'a> GlassIconDropdownMenu<'a> {
         // scroll offset and hit map never replace the frozen primary's.
         let source = cascade.map_or(Rect::ZERO, |s| s.source);
         let mut child_open = cascade.is_some() && Popup::is_id_open(ctx, id);
-        let back_key = if rtl { Key::ArrowRight } else { Key::ArrowLeft };
-        if child_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, back_key)) {
-            child_open = false;
-        }
         let (visibility, turn, source) = GlassTransformPopup::secondary_visuals(trigger, source);
-        let child = GlassSecondaryPopup::new(path_id, source)
+        let (child, child_present) = GlassSecondaryPopup::new(path_id, source)
             .window_bounds(host)
             .primary(id, crate::glass_popup::origin(trigger), visibility)
             .surface(self.secondary.unwrap_or(self.surface))
@@ -423,7 +457,7 @@ impl<'a> GlassIconDropdownMenu<'a> {
                 Some(|ui: &Ui, width| menu_size(ui, width, self.rows(cascade.map(|s| s.parent)))),
                 |ui| {
                     let rows = self.rows(cascade.map(|s| s.parent));
-                    let hit = panel(ui, path_id, rows, None, rtl, turn);
+                    let hit = panel(ui, path_id, rows, None, rtl, turn, true);
                     if let Some((row, _)) = hit {
                         match row.kind {
                             Kind::Child(index) => {
@@ -444,9 +478,8 @@ impl<'a> GlassIconDropdownMenu<'a> {
                     }
                     hit
                 },
-            )
-            .and_then(|result| result.inner);
-        let hit = child.or(primary);
+            );
+        let hit = child.and_then(|result| result.inner).or(primary);
         let activated = hit
             .filter(|(row, _)| row.kind == Kind::Item)
             .map(|(row, _)| row.index);
@@ -472,6 +505,9 @@ impl<'a> GlassIconDropdownMenu<'a> {
             }
         } else if let Some((row, source)) = primary
             && row.kind == Kind::Submenu
+            // As in GlassIconDropdownMenu, only opening another submenu
+            // must wait for the previous one to finish collapsing.
+            && !child_present
         {
             let state = Cascade {
                 parent: row.index,
@@ -548,10 +584,13 @@ fn panel<'a>(
     restore: Option<Index>,
     rtl: bool,
     turn: f32,
+    focus_on_open: bool,
 ) -> Option<(Row<'a>, Rect)> {
     let p = Colors::of(ui);
     let layout = MenuRows::new(ui, &p, rtl);
-    let mut focus = crate::glass_popup::MenuFocus::new(ui);
+    let mut focus = ui
+        .is_enabled()
+        .then(|| crate::glass_popup::MenuFocus::new(ui));
     let mut previous = None;
     let mut result = None;
     let mut forward = None;
@@ -566,6 +605,9 @@ fn panel<'a>(
         let item = row.item;
         let arrow = row.has_arrow().then_some(turn);
         let hit = layout.show(ui, (id, row.index, row.kind), item, arrow);
+        let Some(focus) = &mut focus else {
+            continue;
+        };
         if row.has_arrow() {
             hit.widget_info(|| {
                 let name = if row.kind == Kind::Back {
@@ -589,7 +631,7 @@ fn panel<'a>(
             result = Some((row, hit.rect));
         }
     }
-    if !focus.finish(ui, true)
+    if !focus?.finish(ui, focus_on_open)
         && result.is_none()
         && forward.is_some()
         && ui.input_mut(|input| {
@@ -607,6 +649,7 @@ fn panel<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DropdownItem;
     use egui::vec2;
 
     #[test]

@@ -2,10 +2,95 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from NavTransitions.kt and NavDirectionalTransition.kt (Apache-2.0).
 
-use super::{NavPhase, NavSwipeDirection};
+use super::{CrossActivityGesture, NavMotion, NavPhase, NavSwipeDirection};
+
+/// One rendered entry. The same scope is used for its covered treatment,
+/// including the dim curve requested by the entry directly above it.
+#[derive(Clone, Copy, Debug)]
+pub struct NavTransitionScope {
+    pub id: egui::Id,
+    pub index: usize,
+    /// Animated top minus this index. Negative on entry, positive when covered.
+    pub relative_depth: f32,
+    pub removing: bool,
+    pub pop: bool,
+    pub phase: NavPhase,
+    pub bounds: egui::Rect,
+    pub pixels_per_point: f32,
+    /// Live while dragging and frozen throughout commit and cancellation.
+    pub gesture: Option<CrossActivityGesture>,
+    /// Signed depth velocity in pages per second.
+    pub velocity: f32,
+    /// Finger velocity toward back at release, including tween commits.
+    pub release_velocity: f32,
+    /// Time on the current settle clock, zero during drag and at rest.
+    pub elapsed_seconds: f32,
+}
+
+/// Fractions of the viewport dimensions. The horizontal offset follows
+/// layout direction. Layout, paint, clipping and pointer hits move together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavTransform {
+    pub translation: f32,
+    pub translation_y: f32,
+    pub opacity: f32,
+}
+
+impl Default for NavTransform {
+    fn default() -> Self {
+        Self {
+            translation: 0.,
+            translation_y: 0.,
+            opacity: 1.,
+        }
+    }
+}
+
+/// Shared, statically registered callbacks. The entry's route selects its
+/// descriptor during reconciliation. Only visible layers are sampled.
+///
+/// ```
+/// use miuix::nav::{NavDisplay, NavGraphicsTransition, NavMotion,
+///     NavSettleSpec, NavTransform, NavTransition};
+/// use std::time::Duration;
+///
+/// static FADE: NavGraphicsTransition = NavGraphicsTransition {
+///     motion: NavMotion {
+///         programmatic: NavSettleSpec::linear(Duration::from_millis(160)),
+///         ..NavMotion::DEFAULT
+///     },
+///     scrim: Some(|s| s.relative_depth.clamp(0., 1.).powi(2)),
+///     ..NavGraphicsTransition::new(|s| NavTransform {
+///         opacity: 1. + s.relative_depth.min(0.),
+///         ..Default::default()
+///     })
+/// };
+/// let mut display = NavDisplay::<u32>::new("demo");
+/// display.entry_transition = Some(|key| (*key == 2).then(|| NavTransition::Custom(&FADE).into()));
+/// ```
+#[derive(Debug)]
+pub struct NavGraphicsTransition {
+    pub transform: fn(NavTransitionScope) -> NavTransform,
+    /// The covered layer's scope yields a multiplier for the host dim amount.
+    pub scrim: Option<fn(NavTransitionScope) -> f32>,
+    pub motion: NavMotion,
+    /// Maximum covered depth kept in the presentation window, at least one.
+    pub opaque_depth: usize,
+}
+
+impl NavGraphicsTransition {
+    pub const fn new(transform: fn(NavTransitionScope) -> NavTransform) -> Self {
+        Self {
+            transform,
+            scrim: None,
+            motion: NavMotion::DEFAULT,
+            opaque_depth: 1,
+        }
+    }
+}
 
 /// Visual treatment of a destination and of the page it covers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum NavTransition {
     /// Slide from the trailing edge. The covered page parallaxes and fades.
     #[default]
@@ -17,12 +102,26 @@ pub enum NavTransition {
     Expansion,
     /// Identity transform. The depth driver still owns presentation lifetime.
     None,
+    /// Compare policies by descriptor identity, never by callback address.
+    Custom(&'static NavGraphicsTransition),
 }
+
+impl PartialEq for NavTransition {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Custom(a), Self::Custom(b)) => std::ptr::eq(*a, *b),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+impl Eq for NavTransition {}
 
 impl NavTransition {
     pub const fn opaque_depth(self) -> usize {
         match self {
             Self::Modal => 2,
+            Self::Custom(spec) if spec.opaque_depth > 1 => spec.opaque_depth,
             _ => 1,
         }
     }
@@ -34,7 +133,11 @@ impl NavTransition {
 
     // (width fraction, height fraction, opacity). Only the horizontal
     // entering offset is mirrored and pixel-snapped at layout time.
-    pub(super) fn transform(self, depth: f32) -> (f32, f32, f32) {
+    pub(super) fn transform(
+        self,
+        depth: f32,
+        scope: impl FnOnce() -> NavTransitionScope,
+    ) -> (f32, f32, f32) {
         let entering = (-depth).clamp(0., 1.);
         let covered = depth.clamp(0., 1.);
         match self {
@@ -42,6 +145,19 @@ impl NavTransition {
             Self::MiuixDefault => (-0.25 * covered, 0., 1. - 0.1 * covered),
             Self::Modal => (0., entering, 1.),
             Self::Expansion | Self::None => (0., 0., 1.),
+            Self::Custom(spec) => {
+                let transform = (spec.transform)(scope());
+                let offset = |v: f32| if v.is_finite() { v } else { 0. };
+                (
+                    offset(transform.translation),
+                    offset(transform.translation_y),
+                    if transform.opacity.is_finite() {
+                        transform.opacity.clamp(0., 1.)
+                    } else {
+                        1.
+                    },
+                )
+            }
         }
     }
 }
@@ -110,6 +226,25 @@ impl NavTransitionSpec {
 
     pub fn needs_source(self) -> bool {
         [self.push, self.pop, self.predictive_pop].contains(&NavTransition::Expansion)
+    }
+
+    // NavDirectionalTransition takes its full-step motion from pop, even
+    // for a push. Both release curves come from the predictive branch.
+    pub(super) fn custom_motion(self, cross_activity: bool) -> Option<NavMotion> {
+        let motion = |branch| match branch {
+            NavTransition::Custom(spec) => Some(spec.motion),
+            _ => None,
+        };
+        let programmatic = motion(self.pop);
+        let predictive = motion(self.predictive_pop);
+        if programmatic.is_none() && predictive.is_none() {
+            return None;
+        }
+        let fallback = NavMotion::preset(cross_activity);
+        Some(NavMotion {
+            programmatic: programmatic.unwrap_or(fallback).programmatic,
+            ..predictive.unwrap_or(fallback)
+        })
     }
 
     pub(super) fn resolve(self, phase: NavPhase, popping: bool) -> NavTransition {

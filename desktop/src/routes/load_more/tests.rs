@@ -51,7 +51,10 @@ impl Scene {
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
-                    back = self.page.show(ui, self.show_top, self.glass, self.blur);
+                    back = self.page.show(
+                        ui,
+                        Header::unobstructed(self.show_top, self.glass, self.blur),
+                    );
                 });
         });
         back

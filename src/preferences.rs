@@ -525,7 +525,7 @@ impl<'a> ArrowPreference<'a> {
         self.row.show(ui, |ui| {
             end_actions::preference(ui, true, self.value, self.action_colors, None, |ui| {
                 if let Some(end) = self.end {
-                    end(ui);
+                    end_actions::custom(ui, true, end);
                 }
                 actions(ui)
             })

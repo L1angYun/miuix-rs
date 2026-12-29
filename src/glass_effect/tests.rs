@@ -96,6 +96,58 @@ fn changing_a_light_moves_the_highlight_without_moving_the_geometry() {
 }
 
 #[test]
+fn a_source_over_stroke_keeps_its_rgb_and_precedes_the_additive_rim() {
+    let mut stroke = EdgeStroke::middle(false);
+    stroke.color = Color32::from_rgb(32, 184, 87);
+    stroke.primary.color = Color32::BLUE;
+    stroke.secondary.color = Color32::RED;
+    let draw = |mode: Option<EdgeBlendMode>, shaded| {
+        let output = Context::default().run(Default::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut style = GlassDefaults::STYLE;
+                style.background.un_shade = 0.;
+                let mut effect = GlassEffect::new()
+                    .style(style)
+                    .alpha(0.5)
+                    .backdrop_texture(TextureId::User(51))
+                    .shading(shaded);
+                if let Some(mode) = mode {
+                    effect = effect.stroke_blend_mode(mode).stroke_with(|| Some(stroke));
+                } else {
+                    effect = effect.stroke(stroke);
+                }
+                effect.paint(ui, bounds());
+            });
+        });
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|entry| match entry.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let plus = draw(None, false);
+    let over = draw(Some(EdgeBlendMode::SrcOver), false);
+    assert_eq!(plus.len(), 1);
+    assert_eq!(over.len(), 1);
+    assert_eq!(plus[0].indices, over[0].indices);
+    assert!(over[0].vertices.iter().any(|v| v.color.a() > 0));
+    for (a, b) in plus[0].vertices.iter().zip(&over[0].vertices) {
+        assert_eq!(a.pos, b.pos);
+        let [r, g, b0, alpha] = a.color.to_array();
+        assert_eq!(alpha, 0);
+        assert_eq!(b.color.to_array(), [r, g, b0, r.max(g).max(b0)]);
+    }
+    let shaded = draw(Some(EdgeBlendMode::SrcOver), true);
+    assert_eq!(shaded.len(), 2);
+    assert_eq!(shaded[0].vertices, over[0].vertices);
+    assert!(shaded[1].vertices.iter().all(|v| v.color.a() == 0));
+    assert_eq!(draw(Some(EdgeBlendMode::Plus), true).len(), 1);
+}
+
+#[test]
 fn shaded_body_uses_screen_uvs_and_composites_color_layers_in_order() {
     let ctx = Context::default();
     let screen = Rect::from_min_size(pos2(12.0, 24.0), vec2(320.0, 240.0));
@@ -169,6 +221,61 @@ fn tilt_shifts_the_uv_light_in_radians_without_changing_its_energy() {
     assert_eq!(light.with_tilt_sensitivity(tilt, 0.), light);
     let custom = light.with_tilt_sensitivity(tilt, 0.2);
     assert!((custom.x - 0.15).abs() < 1e-6 && (custom.y - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn scoped_corners_and_direction_reach_the_renderer_shadow_and_flat_fallback() {
+    let shape = GlassShape::corners(0., 23., 13., 4.).extension(1.7);
+    let ctx = Context::default();
+    for enabled in [false, true] {
+        for rtl in [false, true] {
+            let expected = if enabled { shape } else { shape.extension(1.) };
+            let mut request = None;
+            let output = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let packing = if rtl {
+                        egui::Layout::left_to_right(egui::Align::Min)
+                    } else {
+                        egui::Layout::right_to_left(egui::Align::Min)
+                    };
+                    let host = ui.new_child(
+                        crate::Squircle::new(enabled).attach(
+                            egui::UiBuilder::new()
+                                .layout(packing)
+                                .ui_stack_info(crate::menus::direction_info(rtl)),
+                        ),
+                    );
+                    glass_shadow(&host, bounds(), expected, GlassShadow::REGULAR, 1.);
+                    GlassEffect::new()
+                        .shape(shape)
+                        .fill(Color32::YELLOW)
+                        .styled_material_with(None, |_, panel| {
+                            request = Some((panel.request.shape, panel.request.right_to_left));
+                            None
+                        })
+                        .paint(&host, bounds());
+                });
+            });
+            assert_eq!(request, Some((expected, rtl)));
+            let points = expected.contour(bounds(), rtl);
+            let mut body = false;
+            let mut shadow = false;
+            for entry in output.shapes {
+                match entry.shape {
+                    Shape::Vec(parts) if matches!(parts.first(), Some(Shape::Path(p)) if p.fill == Color32::YELLOW && p.points == points) => {
+                        body = true
+                    }
+                    Shape::Mesh(mesh)
+                        if mesh.vertices == GlassShadow::REGULAR.mesh(&points, 1., 1.).vertices =>
+                    {
+                        shadow = true
+                    }
+                    _ => {}
+                }
+            }
+            assert!(body && shadow);
+        }
+    }
 }
 
 #[test]
@@ -283,6 +390,47 @@ fn hidden_effects_skip_deferred_strokes_and_do_not_swallow_content() {
             assert_eq!(ui.cursor(), start);
         });
     });
+}
+
+#[test]
+fn unshaded_zero_alpha_retains_the_backdrop_and_full_strength_underlay() {
+    let base = || {
+        GlassEffect::new()
+            .shading(false)
+            .alpha(0.)
+            .noise_coefficient(0.)
+            .stroke_with(|| panic!("a zero-opacity edge is invisible"))
+    };
+    let material = |argb| {
+        GlassMaterial::new(
+            0.,
+            GlassMaterialLayer::from_argb(argb, GlassColorBlendMode::SrcOver),
+        )
+    };
+    let out = Context::default().run(Default::default(), |ctx| {
+        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+            base()
+                .backdrop_texture(TextureId::User(1))
+                .material([GlassColorLayer::SrcOver(Color32::RED)])
+                .paint(ui, bounds());
+            base()
+                .underlay_material(material(0x800000ff))
+                .material_with(material(0xffff0000), |_, request| {
+                    assert_eq!(request.alpha, 0.);
+                    let mut image = egui::ColorImage::filled([1, 1], Color32::GREEN);
+                    request.apply_to_blurred(&mut image);
+                    assert_eq!(image[(0, 0)].to_array(), [0, 127, 128, 255]);
+                    Some(TextureId::User(2))
+                })
+                .paint(ui, bounds());
+        });
+    });
+    for id in [TextureId::User(1), TextureId::User(2)] {
+        assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+            Shape::Vec(parts) if matches!(parts.as_slice(), [Shape::Mesh(mesh)]
+                if mesh.texture_id == id && mesh.vertices.iter().any(|v| v.color == Color32::WHITE))
+        )));
+    }
 }
 
 #[test]
@@ -478,7 +626,8 @@ fn noise_is_deterministic_and_preserves_premultiplied_coverage() {
 fn measured_panel_accepts_or_declines_the_host_after_layout() {
     use crate::GlassPanel;
     let main = GlassMaterial::pured_thin_glass(false);
-    let out = Context::default().run(Default::default(), |ctx| {
+    let ctx = Context::default();
+    let out = ctx.run(Default::default(), |ctx| {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             for supported in [true, false] {
                 let mut requested = None;
@@ -509,18 +658,114 @@ fn measured_panel_accepts_or_declines_the_host_after_layout() {
             never().material([]).paint(ui, bounds());
         });
     });
+    // A rectangle crossing the panel corners becomes a clipped mesh.
+    // Check the opaque interior of each child independently of batching.
     let content: Vec<_> = out
         .shapes
         .iter()
-        .filter_map(|entry| match &entry.shape {
-            Shape::Rect(r) if r.fill.r() > 0 && r.fill.g() == 0 && r.fill.b() == 0 => Some(r.fill),
-            _ => None,
+        .filter_map(|entry| {
+            ctx.tessellate(vec![entry.clone()], out.pixels_per_point)
+                .into_iter()
+                .flat_map(|job| match job.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) => mesh.vertices,
+                    egui::epaint::Primitive::Callback(_) => Vec::new(),
+                })
+                .map(|v| v.color)
+                .filter(|c| c.r() > 0 && c.g() == 0 && c.b() == 0)
+                .max_by_key(|c| c.a())
         })
         .collect();
     assert_eq!(content, [Color32::RED, Color32::RED.gamma_multiply(0.5)]);
     assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
         Shape::Vec(parts) if matches!(parts.as_slice(), [Shape::Path(path)] if path.fill == Color32::BLUE.gamma_multiply(0.5))
     )));
+}
+
+#[test]
+fn nested_content_keeps_its_uvs_and_only_enabled_glass_clips_the_corners() {
+    use egui::epaint::Primitive;
+    let ctx = Context::default();
+    let rect = bounds();
+    let child = TextureId::User(57);
+    let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+    let shape = GlassShape::corners(24., 0., 0., 0.).absolute();
+    for enabled in [false, true] {
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                GlassEffect::new()
+                    .shape(shape)
+                    .backdrop_texture(TextureId::User(13))
+                    .shading(false)
+                    .enabled(enabled)
+                    .paint_with(ui, rect, |_| {
+                        GlassEffect::new()
+                            .shape(GlassShape::RECTANGLE)
+                            .paint_with(ui, rect, |p| p.image(child, rect, uv, Color32::WHITE));
+                    });
+            });
+        });
+        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mesh = jobs
+            .iter()
+            .find_map(|job| match &job.primitive {
+                Primitive::Mesh(mesh) if mesh.texture_id == child => Some(mesh),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mesh.is_valid() && !mesh.indices.is_empty());
+        let has_corner = |point| mesh.vertices.iter().any(|v| v.pos == point);
+        assert_eq!(has_corner(rect.left_top()), !enabled);
+        assert!(has_corner(rect.right_top()));
+        for v in &mesh.vertices {
+            assert!(v.pos.distance(rect.min + v.uv.to_vec2() * rect.size()) < 0.001);
+        }
+    }
+}
+
+#[test]
+fn measured_panel_clips_before_blending_and_preserves_the_clip_on_fallback() {
+    use crate::{GlassPanel, backdrop::BackdropEffects};
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(96., 48.));
+    let mut called = false;
+    let _ = Context::default().run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let source = LayerBackdrop::new(ui.id()).background(Color32::GREEN);
+                source.record(ui, screen, |ui| {
+                    let effect = GlassEffect::new()
+                        .shape(GlassShape::CAPSULE)
+                        .fill(Color32::BLUE)
+                        .styled_material_with(None, |_, _| None)
+                        .content_blend_with(|layers| {
+                            let child = layers.content.image().unwrap();
+                            assert_eq!(child[(2, 2)], Color32::TRANSPARENT);
+                            assert_eq!(child[(48, 24)], Color32::RED);
+                            called = true;
+                            None
+                        });
+                    GlassPanel::new()
+                        .effect(effect)
+                        .shadow(None)
+                        .show(ui, |ui| {
+                            let rect = ui
+                                .allocate_exact_size(screen.size(), egui::Sense::hover())
+                                .0;
+                            ui.painter().rect_filled(rect, 0, Color32::RED);
+                        });
+                });
+                let result = source
+                    .sample(ui, screen, &BackdropEffects::new(), |s| s.image())
+                    .unwrap();
+                assert_eq!(result[(2, 2)], Color32::GREEN);
+                assert_eq!(result[(48, 24)], Color32::RED);
+            });
+        },
+    );
+    assert!(called);
 }
 
 #[test]

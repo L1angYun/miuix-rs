@@ -24,6 +24,18 @@ impl NavTransitionSource {
         returning: bool,
         live: Option<&Self>,
     ) -> Option<NavExpandFrame> {
+        self.frame_for_surface(lifecycle, entry, (host, 0.), progress, returning, live)
+    }
+
+    pub(super) fn frame_for_surface(
+        &self,
+        lifecycle: &mut NavLifecycle,
+        entry: egui::Id,
+        (host, target_radius): (Rect, f32),
+        progress: f32,
+        returning: bool,
+        live: Option<&Self>,
+    ) -> Option<NavExpandFrame> {
         let landing =
             lifecycle.return_bounds(entry, self.anchor, returning, live.map(|s| s.bounds));
         let bounds = if returning {
@@ -34,7 +46,10 @@ impl NavTransitionSource {
                     .with_live_visibility(live.is_some_and(|s| s.bounds.is_live_visible)),
             )
         };
-        let mut options = NavExpandOptions::default();
+        let mut options = NavExpandOptions {
+            target_radius,
+            ..Default::default()
+        };
         if let NavSourceShape::Corners(corners) = self.shape {
             options.source_corners = Some(corners);
             options.source_radius = corners.into_iter().fold(0., f32::max);
@@ -108,13 +123,7 @@ impl NavExpansion<'_> {
             return None;
         }
         let painter = ui.painter().with_clip_rect(viewport);
-        if layer.scrim > 0. {
-            painter.rect_filled(
-                viewport,
-                0.,
-                Color32::from_black_alpha((layer.scrim * 255.).round() as u8),
-            );
-        }
+        layer.paint_scrim(&painter, viewport);
         let mut page = NavLayer {
             scrim: 0.,
             translation: 0.,

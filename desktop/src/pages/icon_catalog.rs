@@ -52,6 +52,24 @@ pub(super) fn search(query: &str) -> Vec<Symbol> {
     if query.is_empty() {
         return Vec::new();
     }
+    // Kotlin's ignoreCase compares single characters. These are the four
+    // non-ASCII characters whose JVM upper-then-lower case matches ASCII.
+    // Fold once per edit and keep the common ASCII path allocation-free.
+    let mut folded = String::new();
+    let query = if query.is_ascii() {
+        query
+    } else {
+        for c in query.chars() {
+            folded.push(match c {
+                '\u{0130}' | '\u{0131}' => 'i',
+                '\u{017f}' => 's',
+                '\u{212a}' => 'k',
+                c if c.is_ascii() => c,
+                _ => return Vec::new(),
+            });
+        }
+        folded.as_str()
+    };
     // Search uses the generated source order, independent of the grid sections.
     let mut buckets = [const { Vec::new() }; 4];
     for &symbol in Symbol::ALL {
@@ -88,6 +106,28 @@ mod tests {
         assert_eq!(rank("AaAa", "aa"), Some(1));
         assert_eq!(rank("baAa", "aa"), Some(2));
         assert_eq!(rank("Settings", "search"), None);
+    }
+
+    #[test]
+    fn search_uses_canonical_names_after_renames() {
+        assert_eq!(search(" Whatsapp "), [Symbol::WhatsApp]);
+        assert_eq!(search("WiFiAnomaly"), [Symbol::WifiAnomaly]);
+        assert_eq!(search("Recent"), [Symbol::RecentTasks]);
+        for query in ["Close1", "HomeScreen", "hard disk"] {
+            assert!(search(query).is_empty());
+        }
+    }
+
+    #[test]
+    fn search_matches_kotlin_case_without_expanding_characters() {
+        let wifi = search("wifi");
+        assert!(wifi.contains(&Symbol::WifiAnomaly));
+        assert_eq!(search("W\u{0130}F\u{0130}"), wifi);
+        assert_eq!(search("w\u{0131}f\u{0131}"), wifi);
+        assert_eq!(search("\u{017f}ettings"), search("settings"));
+        assert_eq!(search("\u{212a}ey"), search("key"));
+        assert!(search("\u{00df}").is_empty());
+        assert!(search("\u{fb01}").is_empty());
     }
 
     #[test]

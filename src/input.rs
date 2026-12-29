@@ -15,9 +15,15 @@ use crate::theme::{Colors, Palette};
 mod field;
 pub(crate) use field::Offsets;
 pub use field::{TextField, TextFieldColors, TextFieldLayout, TextFieldOutput};
+mod preference;
+pub use preference::{
+    PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType, TextFieldPreference,
+    TextFieldPreferenceColors,
+};
 mod search;
-pub use search::{SearchBar, SearchBarResponse};
+pub use search::{SearchBar, SearchBarResponse, SearchInput};
 pub(crate) mod transform;
+pub use transform::query;
 
 const SEARCH_HEIGHT: f32 = 45.0;
 const CLEAR_DIAMETER: f32 = 20.0;
@@ -371,11 +377,11 @@ mod tests {
 
         assert_eq!(query.is_empty(), clears);
         assert_eq!(changed, clears);
-        assert!(focused);
+        assert_eq!(focused, !clears);
     }
 
     #[test]
-    fn clear_click_empties_query_and_restores_focus() {
+    fn clear_click_empties_query_without_focusing_the_collapsed_editor() {
         click_search(CLEAR_END + CLEAR_DIAMETER * 0.5, true);
     }
 

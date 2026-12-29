@@ -4,6 +4,7 @@
 // and GlassMotion.kt in compose-miuix-ui/miuix.
 
 use super::{GlassPopup, MenuOptions};
+use crate::menus::RowContent;
 use crate::{
     Colors, DropdownEntry, DropdownItem, GlassSurface, Symbol,
     typography::{TextStyle, TextStyles, paint_galley},
@@ -35,6 +36,7 @@ pub struct GlassDropdownPopup<'a> {
     menu: GlassPopup<'a>,
     collapse: Option<bool>,
     pub(crate) options: MenuOptions<'a>,
+    icons: &'a [crate::DropdownIcon<'a>],
 }
 
 impl<'a> GlassDropdownPopup<'a> {
@@ -42,7 +44,13 @@ impl<'a> GlassDropdownPopup<'a> {
     pub(crate) fn anchor_progress(ctx: &egui::Context, id: egui::Id) -> Option<f32> {
         let key = super::reveal_key(ctx, id);
         ctx.data(|d| d.get_temp::<super::Reveal>(key))
-            .filter(|s| s.picture.is_some())
+            // The trailing label starts its fade when the host has mounted.
+            .filter(|s| {
+                s.picture.is_some()
+                    && (!s.open
+                        || s.preference_clock
+                            .is_none_or(|clock| clock == super::transform::ButtonClock::Running))
+            })
             .map(|s| s.back.progress().clamp(0., 1.))
     }
 
@@ -53,9 +61,11 @@ impl<'a> GlassDropdownPopup<'a> {
             menu,
             collapse: None,
             options: MenuOptions::default(),
+            icons: &[],
         }
     }
     super::menu_options!();
+    crate::menus::row_icon_options!(icons);
 
     pub fn surface(mut self, surface: GlassSurface) -> Self {
         self.menu = self.menu.surface(surface);
@@ -143,6 +153,13 @@ impl<'a> GlassDropdownPopup<'a> {
         let mut item_click = self.options.item.take();
         let rtl = self.menu.rtl;
         let keyboard = self.menu.anchor.has_focus();
+        let items = items.map(|(group, i, item)| {
+            (
+                group,
+                i,
+                RowContent::from(item).at(self.icons, (group, i), None),
+            )
+        });
         let probe = items.clone();
         self.menu.show_with(
             self.options,
@@ -285,7 +302,9 @@ impl MenuFocus {
                 // key was consumed. Restore the logical target on the next pass.
                 let pass = ui.ctx().cumulative_pass_nr();
                 let key = Self::key(ui);
-                ui.data_mut(|data| data.insert_temp(key, Some((pass, id))));
+                // On a single-pass host the menu or its viewport can disappear
+                // before new() gets a chance to consume this correction.
+                crate::list_popup::store_popup_state(ui.ctx(), key, Some((pass, id)), [None; 2]);
                 ui.ctx().request_discard("Apply glass menu keyboard focus");
                 if !ui.ctx().will_discard() {
                     ui.ctx().request_repaint();
@@ -326,10 +345,10 @@ pub(crate) fn divider(ui: &mut Ui, palette: &Colors) {
 // All rows are still laid out by the scroll area, even those outside the probe.
 pub(super) const PROBE_COUNT: usize = 8;
 
-pub(crate) fn measure_rows<'a>(
+pub(crate) fn measure_rows<'a, T: Into<RowContent<'a>>>(
     ui: &Ui,
     measure_width: bool,
-    rows: impl Iterator<Item = (usize, DropdownItem<'a>, bool)>,
+    rows: impl Iterator<Item = (usize, T, bool)>,
 ) -> Vec2 {
     let mut size = Vec2::ZERO;
     let mut previous = None;
@@ -339,6 +358,7 @@ pub(crate) fn measure_rows<'a>(
     let summary = styles.body2.line_height_for(ui);
     let ppp = ui.pixels_per_point();
     for (group, item, arrow) in rows {
+        let item = item.into();
         if previous.replace(group).is_some_and(|last| last != group) {
             size.y += divider_size(ppp).0;
             remaining -= 1;
@@ -348,7 +368,7 @@ pub(crate) fn measure_rows<'a>(
         }
         if measure_width {
             let slots = Slots::new(ppp, item, arrow);
-            size.x = size.x.max(intrinsic(ui, item, styles, &slots));
+            size.x = size.x.max(intrinsic(ui, item.data, styles, &slots));
         }
         let text = title + if item.summary.is_some() { summary } else { 0. };
         size.y += row_height(ppp, item, arrow, text);
@@ -360,11 +380,11 @@ pub(crate) fn measure_rows<'a>(
     size
 }
 
-fn row_height(ppp: f32, item: DropdownItem<'_>, arrow: bool, text: f32) -> f32 {
+fn row_height(ppp: f32, item: RowContent<'_>, arrow: bool, text: f32) -> f32 {
     let dp = |size: f32| size.round_to_pixels(ppp);
     let adjacent = if arrow {
         dp(32.)
-    } else if item.icon.is_some() || item.swatch.is_some() {
+    } else if item.has_icon() {
         dp(24.)
     } else {
         dp(16.)
@@ -384,19 +404,15 @@ struct Slots {
 }
 
 impl Slots {
-    fn new(ppp: f32, item: DropdownItem<'_>, arrow: bool) -> Self {
+    fn new<'a>(ppp: f32, item: impl Into<RowContent<'a>>, arrow: bool) -> Self {
+        let item = item.into();
         let dp = |n: f32| n.round_to_pixels(ppp);
         let press = dp(7.);
         let inset = press + dp(13.);
         let icon = dp(24.);
         let gap = dp(8.);
         let tick = dp(16.);
-        let leading = inset
-            + if item.icon.is_some() || item.swatch.is_some() {
-                icon + gap
-            } else {
-                0.
-            };
+        let leading = inset + if item.has_icon() { icon + gap } else { 0. };
         let trailing = inset + (tick + gap) * if arrow { 2. } else { 1. };
         Self {
             inset,
@@ -453,7 +469,7 @@ pub(crate) fn row(
     arrow: Option<f32>,
     rtl: bool,
 ) -> Response {
-    MenuRows::new(ui, p, rtl).draw(ui, None, item, arrow, None)
+    MenuRows::new(ui, p, rtl).draw(ui, None, item.into(), arrow, None)
 }
 
 // A typed menu shares its font metrics and palette across all rows. Keep
@@ -484,7 +500,7 @@ impl<'a> MenuRows<'a> {
         &self,
         ui: &mut Ui,
         key: impl std::hash::Hash,
-        item: DropdownItem<'_>,
+        item: RowContent<'_>,
         arrow: Option<f32>,
     ) -> Response {
         let id = ui.make_persistent_id(key);
@@ -497,7 +513,7 @@ impl<'a> MenuRows<'a> {
         &self,
         ui: &mut Ui,
         id: Option<Id>,
-        item: DropdownItem<'_>,
+        item: RowContent<'_>,
         arrow: Option<f32>,
         pressed: Option<Color32>,
     ) -> Response {
@@ -521,21 +537,30 @@ impl<'a> MenuRows<'a> {
         {
             probe.observe(r.bottom(), || {
                 let slots = Slots::new(ppp, item, arrow.is_some());
-                intrinsic(ui, item, styles, &slots)
+                intrinsic(ui, item.data, styles, &slots)
             });
         }
         let press = r.shrink2(vec2(dp(7.), 0.));
-        let mut hit = ui.interact(press, id.unwrap_or(auto_id), Sense::click());
-        crate::menus::filter_activation(ui, &mut hit);
+        // A background recording paints the original colors without
+        // publishing focus targets or duplicate menu semantics.
+        let recording = super::stacked::recording_offset(ui).is_some();
+        let mut hit = if recording {
+            ui.interact(Rect::NOTHING, id.unwrap_or(auto_id), Sense::hover())
+        } else {
+            ui.interact(press, id.unwrap_or(auto_id), Sense::click())
+        };
         hit.rect = r;
-        hit.widget_info(|| {
-            WidgetInfo::selected(
-                WidgetType::RadioButton,
-                hit.enabled(),
-                item.selected,
-                item.text,
-            )
-        });
+        if !recording {
+            crate::menus::filter_activation(ui, &mut hit);
+            hit.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::RadioButton,
+                    hit.enabled(),
+                    item.selected,
+                    item.text,
+                )
+            });
+        }
         if !ui.clip_rect().intersect(r).is_positive() || !ui.is_visible() {
             return hit;
         }
@@ -546,17 +571,35 @@ impl<'a> MenuRows<'a> {
             crate::geometry::fill_squircle(&painter, press, 15., color);
         }
         let slots = Slots::new(ppp, item, arrow.is_some());
-        let tint = title_ink(p, hit.enabled(), item.selected);
+        let tint = title_ink(
+            p,
+            if recording {
+                item.enabled
+            } else {
+                hit.enabled()
+            },
+            item.selected,
+        );
         let from_start = |dx| if rtl { r.right() - dx } else { r.left() + dx };
-        let center = r.center().y;
+        // Row rounds each child's free vertical space in physical pixels.
+        // egui's 1/32-point layout grid can put a half-pixel tie just below
+        // the midpoint after a divider, shifting labels and checkmarks up.
+        let slot_top = |slot: f32| {
+            let spare = (r.height() * ppp).round() - (slot * ppp).round();
+            ((r.top() * ppp).round() + (spare * 0.5).round()) / ppp
+        };
+        let center = |slot| slot_top(slot) + slot * 0.5;
         let leading_box = Rect::from_center_size(
-            pos2(from_start(slots.inset + slots.icon * 0.5), center),
+            pos2(
+                from_start(slots.inset + slots.icon * 0.5),
+                center(slots.icon),
+            ),
             Vec2::splat(slots.icon),
         );
-        if let Some(color) = item.swatch {
+        if let Some(color) = item.swatch_color() {
             crate::geometry::fill_squircle(&painter, leading_box, 6., color);
-        } else if let Some(icon) = item.icon {
-            icon.paint(&painter, leading_box, tint);
+        } else {
+            item.paint_icon(ui, &painter, leading_box, tint);
         }
         let width = (r.width() - slots.leading - slots.trailing).max(0.);
         let start = from_start(slots.leading);
@@ -574,7 +617,7 @@ impl<'a> MenuRows<'a> {
             let origin = pos2(x, top) + style.galley_offset(ui, &galley);
             paint_galley(&text_painter, origin, galley, color);
         };
-        let top = center - text_height * 0.5;
+        let top = slot_top(text_height);
         if width > 0. {
             label(title, item.text, tint, top);
             if let Some(summary) = item.summary {
@@ -592,7 +635,7 @@ impl<'a> MenuRows<'a> {
                 Rect::from_center_size(
                     pos2(
                         from_start(r.width() - slots.trailing + slots.gap + slots.tick * 0.5),
-                        center,
+                        center(slots.tick),
                     ),
                     Vec2::splat(slots.tick),
                 ),
@@ -604,7 +647,7 @@ impl<'a> MenuRows<'a> {
             let rect = Rect::from_center_size(
                 pos2(
                     from_start(r.width() - slots.inset - slots.tick * 0.5),
-                    center,
+                    center(dp(32.)),
                 ),
                 vec2(slots.tick, dp(32.)),
             );
@@ -761,6 +804,42 @@ mod tests {
             assert!((inset - 20.).abs() < 0.01);
             assert!((swatch.width() - 24.).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn odd_line_box_stays_centered_after_a_fractional_density_divider() {
+        let ctx = Context::default();
+        let mut input = RawInput::default();
+        let ppp = 1.75;
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(ppp);
+        let mut offset = 0.;
+        let output = ctx.run(input, |ctx| {
+            CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    let colors = Colors::of(ui);
+                    let mut rows = MenuRows::new(ui, &colors, false);
+                    // Use an odd integral line height without depending on a host font.
+                    rows.title_height = 37. / ppp;
+                    let style = rows.styles.body1.medium();
+                    let job = style.layout_job(ui, "Sort", Color32::WHITE, ui.available_width());
+                    let galley = ui.painter().layout_job(job);
+                    offset = style.galley_offset(ui, &galley).y;
+                    divider(ui, &colors);
+                    rows.show(ui, 0, DropdownItem::new("Sort").into(), Some(0.));
+                });
+        });
+        let origin = output.shapes.iter().find_map(|item| match &item.shape {
+            Shape::Text(t) if t.galley.text() == "Sort" => Some(t.pos.y),
+            _ => None,
+        });
+        // 29 px divider, 92 px arrow row, 37 px label. The extra pixel is above it.
+        assert!(((origin.unwrap() - offset) * ppp - (29. + 28.)).abs() < 1e-3);
     }
 
     #[test]

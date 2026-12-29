@@ -42,18 +42,14 @@ impl GlassNavigationBar<'_> {
         self
     }
 
-    pub(super) fn side_padding(&self, ui: &Ui) -> (f32, f32) {
+    pub(super) fn side_padding(&self, ui: &Ui, rtl: bool) -> (f32, f32) {
         if self.insets.disabled {
             return (0., 0.);
         }
         let ppp = ui.pixels_per_point();
         let start = self.insets.start.round_to_pixels(ppp);
         let end = self.insets.end.round_to_pixels(ppp);
-        if ui.layout().prefer_right_to_left() {
-            (end, start)
-        } else {
-            (start, end)
-        }
+        if rtl { (end, start) } else { (start, end) }
     }
 
     pub(super) fn bottom_padding(&self, ui: &Ui) -> f32 {

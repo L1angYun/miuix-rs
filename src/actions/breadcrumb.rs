@@ -77,8 +77,11 @@ impl BreadcrumbBarColors {
 impl From<Colors> for BreadcrumbBarColors {
     fn from(c: Colors) -> Self {
         let dynamic = c.is_dynamic();
+        // BreadcrumbBar.kt's copy(alpha = ...) replaces the existing opacity.
+        // The fixed dark onBackground is white with alpha 0xe6.
+        let foreground = c.on_background.to_opaque();
         Self {
-            color: c.on_background.gamma_multiply(0.55),
+            color: foreground.gamma_multiply(0.55),
             highlight_color: if dynamic {
                 c.on_primary_container
             } else {
@@ -86,11 +89,11 @@ impl From<Colors> for BreadcrumbBarColors {
             },
             disabled_color: c.disabled_on_secondary_variant,
             separator_color: c.on_surface_variant_actions,
-            background_color: c.on_background.gamma_multiply(0.1),
+            background_color: foreground.gamma_multiply(0.1),
             highlight_background_color: if dynamic {
                 c.primary_container
             } else {
-                c.primary.gamma_multiply(0.2)
+                c.primary.to_opaque().gamma_multiply(0.2)
             },
             disabled_background_color: c.disabled_secondary_variant,
         }

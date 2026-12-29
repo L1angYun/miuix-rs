@@ -192,6 +192,45 @@ struct Stage {
     params: Params,
 }
 
+impl Stage {
+    // The 2x and 1x bands include a margin for their horizontal pass. The
+    // final vertical/mask shader returns transparent before the handoff.
+    // Keep the margin in the input and skip only those zero output pixels:
+    // draw_pass clears the attachment to transparent on every invocation.
+    fn output_scissor(&self) -> [u32; 4] {
+        let p = &self.params;
+        let [w, h] = self.size;
+        let mut area = [0, 0, w, h];
+        // Only mirror the identity exponent. Leave the GPU's pow/sqrt paths
+        // untouched, and never crop a primary tier or an intermediate image.
+        if !matches!(p[3], 3. | 4.) || p[7] <= 0. || p[11] != 1. {
+            return area;
+        }
+        let axis = usize::from(p[8] == 0.);
+        let reverse = p[10] < 0.;
+        let len = self.size[axis];
+        let mut skip = 0;
+        // The band already starts within one kernel margin of the handoff.
+        // Stop at zero phase, well before the shader's opacity <= 0.004
+        // cutoff, so tiny CPU/GPU rounding differences remain transparent.
+        while skip + 1 < len {
+            let i = if reverse { len - 1 - skip } else { skip };
+            let xy = p[4 + axis] + (i as f32 + 0.5) * p[6];
+            let raw = ((xy - p[9]) * p[10]).clamp(0., 1.);
+            let phase = raw * raw * (3. - 2. * raw);
+            if !phase.is_finite() || phase > p[7] {
+                break;
+            }
+            skip += 1;
+        }
+        if !reverse {
+            area[axis] = skip;
+        }
+        area[axis + 2] = len - skip;
+        area
+    }
+}
+
 struct Plan {
     stages: Vec<Stage>,
     layers: [usize; 3],
@@ -363,6 +402,7 @@ struct Image {
     input: Option<usize>,
     size: [u32; 2],
     output: TextureView,
+    scissor: [u32; 4],
     pass: FilterPass,
 }
 
@@ -393,6 +433,7 @@ impl Progressive {
         };
         self.images.truncate(plan.stages.len());
         for (i, stage) in plan.stages.into_iter().enumerate() {
+            let scissor = stage.output_scissor();
             if self
                 .images
                 .get(i)
@@ -407,8 +448,12 @@ impl Progressive {
                     input: stage.input,
                     size: stage.size,
                     output,
+                    scissor,
                     pass,
                 });
+            } else {
+                // A reversed ramp can reuse the same resources and dimensions.
+                self.images[i].scissor = scissor;
             }
             self.images[i].pass.update(rec.queue, stage.params);
         }
@@ -440,6 +485,7 @@ impl Progressive {
         pipeline: &wgpu::RenderPipeline,
         encoder: &mut wgpu::CommandEncoder,
         layer: &Layer,
+        full_region: bool,
         recorder: &mut impl super::work::Recorder,
     ) {
         for image in &self.images {
@@ -449,7 +495,11 @@ impl Progressive {
                 encoder,
                 &image.pass.bind,
                 &image.output,
-                [[0, 0, w, h]],
+                [if full_region {
+                    [0, 0, w, h]
+                } else {
+                    image.scissor
+                }],
                 super::work::Filter::Progressive,
                 recorder,
             );

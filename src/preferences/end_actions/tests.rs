@@ -471,6 +471,49 @@ fn choice_actions_use_their_measured_height_and_both_logical_gaps() {
 }
 
 #[test]
+fn custom_actions_follow_the_chevron_across_height_width_and_enabled_changes() {
+    for rtl in [false, true] {
+        for slider in [false, true] {
+            let ctx = Context::default();
+            set_platform_metrics(&ctx, true);
+            for (width, enabled, height) in [(120., false, 8.), (400., true, 32.), (120., true, 8.)]
+            {
+                let mut action = Rect::NOTHING;
+                let output = ctx.run(RawInput::default(), |ctx| {
+                    let align = if rtl { Align::Max } else { Align::Min };
+                    let mut ui = Ui::new(
+                        ctx.clone(),
+                        egui::Id::new("action"),
+                        UiBuilder::new()
+                            .max_rect(Rect::from_min_size(Pos2::ZERO, vec2(width, 300.)))
+                            .layout(Layout::top_down(align)),
+                    );
+                    let end = |ui: &mut Ui| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(12., height), Sense::click());
+                        assert_eq!(response.enabled(), enabled);
+                        action = rect;
+                    };
+                    if slider {
+                        ui.add_enabled(
+                            enabled,
+                            SliderPreference::new("Gain", &mut 0.5, 0.0..=1.)
+                                .clickable()
+                                .end_actions(end),
+                        );
+                    } else {
+                        ui.add_enabled(enabled, ArrowPreference::new("Gain").end_actions(end));
+                    }
+                });
+                let icon = image(&output).calc_bounds();
+                assert!((icon.center().y - action.center().y).abs() <= 1.);
+                assert_eq!(icon.center().x < action.center().x, rtl);
+            }
+        }
+    }
+}
+
+#[test]
 fn custom_scale_value_centers_the_chevron_and_preserves_the_response() {
     for rtl in [false, true] {
         let mut value = Rect::NOTHING;

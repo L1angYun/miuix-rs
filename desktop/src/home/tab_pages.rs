@@ -15,14 +15,15 @@ impl Home {
         Card::new().padding(16).show(ui, |ui| {
             let count = TABS.len();
             let mut selected = self.pager.position().round() as usize;
-            let row = TabRow::new(&mut selected, &TABS);
+            // TabRowSection binds to pagerState.currentPage, not the
+            // requested destination. Do not flash the target on click.
+            let row = TabRow::new(&mut selected, &TABS)
+                .controlled(true)
+                .on_select(|target| self.pager.request_page(target));
             let scrolls = row.is_scrollable(ui);
             let hit = ui.add(row);
             if scrolls && hit.interact_rect.is_positive() {
                 self.horizontal_children.push(hit.interact_rect);
-            }
-            if hit.changed() || hit.clicked() {
-                self.pager.request_page(selected);
             }
             ui.add_space(GAP);
             let style = miuix::typography::TextStyles::default().main;

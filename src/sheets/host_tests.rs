@@ -105,6 +105,55 @@ fn cancelled_drag_does_not_dismiss_the_window_or_leave_the_sheet_offset() {
 }
 
 #[test]
+fn a_popup_opened_during_layout_gets_back_before_its_sheet() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    for mount in [false, false, true] {
+        let raw = input(480., mount.then_some(Key::BrowserBack));
+        let _ = ctx.run(raw, |ctx| {
+            BottomSheet::new("container").show(ctx, &mut open, |ui| {
+                ui.add_space(180.);
+                if mount {
+                    Popup::open_id(ctx, Id::new("nested"));
+                }
+            });
+            if mount && ctx.current_pass_index() == 0 {
+                assert!(ctx.input_mut(crate::nav::take_discrete_back));
+            }
+        });
+        assert!(open);
+    }
+}
+
+#[test]
+fn a_back_press_consumed_by_sheet_content_cannot_close_the_sheet() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut open = true;
+    let mut consumed = false;
+    for pressed in [None, None, Some(true), Some(false)] {
+        let mut raw = input(480., None);
+        if let Some(pressed) = pressed {
+            raw.events.push(Event::PointerButton {
+                pos: pos2(120., 300.),
+                button: egui::PointerButton::Extra1,
+                modifiers: Modifiers::NONE,
+                pressed,
+            });
+        }
+        let _ = ctx.run(raw, |ctx| {
+            BottomSheet::new("outer").show(ctx, &mut open, |ui| {
+                consumed |= crate::SearchEscape::consume_system_back(ui.ctx());
+                ui.add_space(320.);
+            });
+        });
+        assert!(open);
+    }
+    assert!(consumed);
+}
+
+#[test]
 fn locked_top_sheet_owns_back_and_keeps_the_lower_window_open() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);
@@ -267,5 +316,145 @@ fn the_window_paints_the_installed_scrim_handle_and_sheet_colors() {
         assert!(primitives.iter().any(|p| matches!(&p.primitive,
             egui::epaint::Primitive::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == color)
         )), "missing color {color:?}");
+    }
+}
+
+#[test]
+fn framed_sheets_follow_rotation_keyboard_and_asymmetric_client_insets() {
+    let dim = Color32::from_black_alpha(87);
+    for window in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        for (step, (size, caption, ime)) in [
+            (vec2(420., 800.), 32., 0.),
+            (vec2(420., 800.), 32., 0.),
+            (vec2(420., 800.), 32., 260.),
+            (vec2(800., 420.), 32., 140.),
+            (vec2(800., 420.), 0., 0.),
+            (vec2(420., 800.), 52., 0.),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let screen = Rect::from_min_size(pos2(6., 9.), size);
+            let frame =
+                Rect::from_min_max(screen.min + vec2(8., caption), screen.max - vec2(16., 12.));
+            let mut panel = None;
+            let mut raw = input(size.x, None);
+            raw.screen_rect = Some(screen);
+            let out = ctx.run(raw, |ctx| {
+                panel = BottomSheet::new("client")
+                    .window(window)
+                    .window_bounds(frame)
+                    .window_insets(40., ime)
+                    .outside_margin(vec2(12., 0.))
+                    .dim_color(dim)
+                    .show(ctx, &mut open, |ui| ui.add_space(1200.))
+                    .rect;
+            });
+            let panel = panel.unwrap();
+            assert_eq!(panel.center().x, frame.center().x);
+            assert_eq!(panel.width(), frame.width().min(640.) - 24.);
+            assert_eq!(panel.height(), (frame.height() - ime).min(size.y - 40.));
+            assert_eq!(panel.bottom(), frame.bottom() - ime);
+            assert_eq!(take_window_popup(&ctx), window);
+            if step > 0 {
+                assert_eq!(out.platform_output.num_completed_passes, 1);
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Rect(r) if r.fill == dim && r.rect.intersect(s.clip_rect) == frame
+                )));
+            }
+        }
+    }
+}
+
+#[test]
+fn sheet_padding_consumes_taps_but_only_window_frame_taps_request_dismissal() {
+    for window in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        let mut pass = |events| {
+            let mut raw = input(960., None);
+            raw.events = events;
+            let mut frame = raw.screen_rect.unwrap();
+            frame.min.y += 40.;
+            let mut response = None;
+            let _ = ctx.run(raw, |ctx| {
+                response = Some(
+                    BottomSheet::new("frame-taps")
+                        .window(window)
+                        .window_bounds(frame)
+                        .outside_margin(vec2(24., 0.))
+                        .window_insets(0., 120.)
+                        .show(ctx, &mut open, |ui| ui.add_space(200.)),
+                );
+            });
+            response.unwrap()
+        };
+        pass(vec![]);
+        let panel = pass(vec![]).rect.unwrap();
+        let mut click = |pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            pass(vec![Event::PointerMoved(pos), button(true)]);
+            pass(vec![button(false)]).dismiss_requested
+        };
+        assert!(!click(panel.left_center() - vec2(12., 0.)));
+        assert!(!click(panel.center_bottom() + vec2(0., 60.)));
+        assert_eq!(click(pos2(panel.center().x, 25.)), window);
+        if !window {
+            assert!(click(panel.left_center() - vec2(36., 0.)));
+        }
+    }
+}
+
+#[test]
+fn a_hidden_or_closed_copy_in_another_viewport_cannot_finish_a_live_sheet() {
+    use egui::ViewportId;
+
+    for (glass, window) in [(false, false), (false, true), (true, false)] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let child = ViewportId::from_hash_of("second window");
+        let draw = |viewport_id, mut open| {
+            let mut raw = input(420., None);
+            raw.viewport_id = viewport_id;
+            raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+            let mut response = None;
+            let _ = ctx.run(raw, |ctx| {
+                let content = |ui: &mut Ui| {
+                    ui.add_space(1200.);
+                    ui.layer_id()
+                };
+                response = Some(if glass {
+                    GlassBottomSheet::new("same").show(ctx, &mut open, content)
+                } else {
+                    BottomSheet::new("same")
+                        .window(window)
+                        .show(ctx, &mut open, content)
+                });
+            });
+            response.unwrap()
+        };
+        let root_layer = draw(ViewportId::ROOT, true).inner.unwrap();
+        let hidden = draw(child, false);
+        assert!(!hidden.finished && hidden.inner.is_none());
+        let child_layer = draw(child, true).inner.unwrap();
+        assert_ne!(root_layer, child_layer);
+        let session = |layer: LayerId| ctx.data(|d| d.get_temp::<State>(layer.id.with("motion")));
+        let root_scroll = session(root_layer).unwrap().scroll_area.unwrap();
+        let sibling_scroll = session(child_layer).unwrap().scroll_area.unwrap();
+        assert_ne!(root_scroll, sibling_scroll);
+        assert!(draw(child, false).finished);
+        assert!(session(child_layer).is_none());
+        assert_eq!(session(root_layer).unwrap().scroll_area, Some(root_scroll));
+        assert!(egui::scroll_area::State::load(&ctx, root_scroll).is_some());
+        assert!(draw(ViewportId::ROOT, false).finished);
     }
 }

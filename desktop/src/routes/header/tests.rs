@@ -28,6 +28,8 @@ struct Page {
     back: bool,
     dragged: bool,
     thumb: Option<Rect>,
+    jump: Option<f32>,
+    motion: TitleMotion,
 }
 
 impl Page {
@@ -42,6 +44,8 @@ impl Page {
             back: false,
             dragged: false,
             thumb: None,
+            jump: None,
+            motion: TitleMotion::default(),
         };
         page.wait(0.);
         page.wait(0.02);
@@ -67,18 +71,28 @@ impl Page {
                 );
                 let route = "Texture Blur";
                 let scroll = child.make_persistent_id(Id::new(route));
-                self.back = Header {
-                    obstruction: None,
-                    enabled: true,
-                    glass: self.glass,
-                    blur: true,
-                }
-                .show(&mut child, route, self.title, |list| {
-                    self.origin = list.next_widget_position().y;
-                    let (_, hit) =
-                        list.allocate_exact_size(vec2(self.width, 1900.), Sense::click_and_drag());
-                    self.dragged |= hit.dragged();
-                });
+                self.back = Header::unobstructed(true, self.glass, true).show(
+                    &mut child,
+                    route,
+                    self.title,
+                    |list| {
+                        self.origin = list.next_widget_position().y;
+                        let (_, hit) = list
+                            .allocate_exact_size(vec2(self.width, 1900.), Sense::click_and_drag());
+                        self.dragged |= hit.dragged();
+                        if let Some(y) = self.jump.take() {
+                            let mut target = list.min_rect();
+                            target.min.y += y;
+                            list.scroll_to_rect_animation(
+                                target,
+                                Some(egui::Align::Min),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                    },
+                );
+                let key = child.make_persistent_id(("title-motion", route));
+                self.motion = ctx.data(|d| d.get_temp(key)).unwrap();
                 self.thumb = ctx
                     .read_response(scroll.with("miuix-thumb"))
                     .map(|r| r.rect);
@@ -102,6 +116,37 @@ impl Page {
                 },
             ],
         );
+    }
+}
+
+#[test]
+fn jumping_to_an_item_only_moves_the_list_until_a_real_scroll_collapses_the_header() {
+    for glass in [false, true] {
+        let mut page = Page::new(glass);
+        let initial = page.origin;
+        let travel = page.motion.state.travel();
+        assert!(travel > 10.);
+        page.jump = Some(440.);
+        page.wait(0.02);
+        page.wait(0.02);
+        page.wait(0.4);
+        let section = page.origin;
+        assert!((initial - section - 440.).abs() < 1.);
+        assert_eq!(page.motion.state.collapsed_fraction(), 0.);
+        assert!((page.motion.list_only - 440.).abs() < 1.);
+        // Scrolling toward the start consumes body travel first.
+        page.wheel(INSIDE, 9.);
+        page.wait(0.02);
+        assert!(page.origin > section);
+        assert_eq!(page.motion.state.collapsed_fraction(), 0.);
+        // The other direction consumes the expanded title first.
+        for _ in 0..12 {
+            page.wheel(INSIDE, -10.);
+            page.wait(0.02);
+        }
+        assert_eq!(page.motion.state.collapsed_fraction(), 1.);
+        assert_eq!(page.motion.list_only, 0.);
+        assert!(initial - page.origin > 440. + travel);
     }
 }
 
@@ -277,16 +322,15 @@ fn clipped_header_keeps_list_geometry_without_painting_titles_or_material() {
                     let mut clip = ui.max_rect();
                     clip.min.y = clip_top;
                     ui.shrink_clip_rect(clip);
-                    Header {
-                        obstruction: None,
-                        enabled: true,
-                        glass,
-                        blur: true,
-                    }
-                    .show(ui, "Text", "Detail title", |list| {
-                        origin = list.next_widget_position().y;
-                        list.add_space(1800.);
-                    });
+                    Header::unobstructed(true, glass, true).show(
+                        ui,
+                        "Text",
+                        "Detail title",
+                        |list| {
+                            origin = list.next_widget_position().y;
+                            list.add_space(1800.);
+                        },
+                    );
                 });
             });
             let title = out.shapes.iter().any(

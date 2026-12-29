@@ -18,6 +18,16 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    // AppContent and AdaptiveTopAppBar reserve the minimum top inset only
+    // in compact windows and alongside the floating glass sidebar.
+    pub(super) fn bar_top(self) -> f32 {
+        if self.wide && !self.glass {
+            self.safe_top
+        } else {
+            self.safe_top.max(miuix::GlassTopAppBar::MIN_TOP_INSET)
+        }
+    }
+
     /// Extra search clearance above the page's own safe inset (AppContent.kt).
     pub(super) fn search_top(self) -> f32 {
         if !self.glass {
@@ -41,10 +51,30 @@ impl Demo {
         size.x >= 840. || (size.x >= 600. && size.y / size.x < 1.2)
     }
 
+    // AdaptiveUtils.kt uses LocalPlatformDensity and the whole window.
+    // Recover the integer client size before dividing by the platform DPI
+    // so zoom cannot move an exact 600, 840 or 1200 dp boundary.
+    fn platform_window(ctx: &Context) -> Vec2 {
+        ctx.input(|i| {
+            let size = i.screen_rect.size();
+            let native = i.viewport().native_pixels_per_point.unwrap_or(1.);
+            if native == i.pixels_per_point {
+                size
+            } else {
+                (size * i.pixels_per_point).round() / native
+            }
+        })
+    }
+
+    pub(crate) fn is_wide_screen(ctx: &Context) -> bool {
+        Self::is_wide(Self::platform_window(ctx))
+    }
+
     pub(super) fn rail_layout(&mut self, ctx: &Context) -> Layout {
         let screen = ctx.available_rect();
-        let wide = Self::is_wide(screen.size());
-        let default = screen.width() >= 1200.;
+        let window = Self::platform_window(ctx);
+        let wide = Self::is_wide(window);
+        let default = window.x >= 1200.;
         if self.expand_by_default != Some(default) {
             self.expanded = default;
             self.original_rail_expanded = None;
@@ -246,6 +276,56 @@ mod tests {
     }
 
     #[test]
+    fn pushed_pages_apply_the_host_top_inset_once_as_rail_style_changes() {
+        // The rail keeps its own top margin. The page only needs the
+        // minimum clearance if the glass sidebar floats above it.
+        for (route, title) in [
+            ("Navigation test", "Navigate Test 1"),
+            ("PullToRefresh", "PullToRefresh"),
+            ("Overscroll + Load More Test", "Overscroll + Load More"),
+            ("MultiScaffold Test", "Multi-Scaffold Test"),
+            ("Glass Component", "Glass Component"),
+        ] {
+            for glass in [false, true] {
+                let ctx = Context::default();
+                ctx.style_mut(|s| s.animation_time = 0.);
+                let mut demo = Demo::new(0, false, false);
+                demo.settings.glass_top = glass;
+                demo.routes.open(route).unwrap();
+                let mut sample = |sidebar, nav| {
+                    demo.settings.nav = nav;
+                    demo.rail_style(sidebar).unwrap();
+                    let size = vec2(1280., 800.);
+                    frame(&ctx, &mut demo, size, vec![]);
+                    let out = frame(&ctx, &mut demo, size, vec![]);
+                    out.shapes
+                        .iter()
+                        .find_map(|item| {
+                            let egui::Shape::Text(t) = &item.shape else {
+                                return None;
+                            };
+                            let r = t.galley.rect.translate(t.pos.to_vec2());
+                            (t.galley.text() == title
+                                && r.center().x > 260.
+                                && item.clip_rect.contains(r.center()))
+                            .then_some(r.top())
+                        })
+                        .unwrap_or_else(|| panic!("missing {title}, glass={glass}, {sidebar}"))
+                };
+                let plain = sample("original", true);
+                let padded = sample("glass", true);
+                assert_eq!(
+                    padded - plain,
+                    miuix::GlassTopAppBar::MIN_TOP_INSET,
+                    "{route} {glass}"
+                );
+                assert_eq!(sample("glass", false), plain);
+                assert_eq!(sample("original", true), plain);
+            }
+        }
+    }
+
+    #[test]
     fn secondary_routes_and_root_share_one_persistent_sidebar() {
         let ctx = Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
@@ -303,6 +383,37 @@ mod tests {
                 assert_eq!(layout.wide, wide, "{size:?}");
                 assert_eq!(layout.glass, wide, "{size:?}");
             });
+        }
+    }
+
+    #[test]
+    fn global_scale_does_not_move_the_platform_window_breakpoints() {
+        let ctx = Context::default();
+        let mut demo = Demo::new(0, false, false);
+        let mut input = crate::events::Input::default();
+        for percent in [80., 110., 100.] {
+            demo.settings.applied_scale = percent;
+            for (size, wide, expanded) in [
+                ([1049, 1199], false, false),
+                ([1050, 1199], true, false),
+                ([1155, 1386], false, false),
+                ([1470, 1880], true, false),
+                ([2099, 1400], true, false),
+                ([2100, 1400], true, true),
+            ] {
+                let raw = input.take_zoomed(
+                    &ctx,
+                    size,
+                    1.75,
+                    ctx.cumulative_frame_nr() as f64 / 60.,
+                    demo.density_scale(),
+                );
+                let _ = ctx.run(raw, |ctx| {
+                    assert_eq!(Demo::is_wide_screen(ctx), wide);
+                    assert_eq!(demo.rail_layout(ctx).wide, wide);
+                    assert_eq!(demo.expanded, expanded);
+                });
+            }
         }
     }
 

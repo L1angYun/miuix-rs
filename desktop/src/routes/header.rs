@@ -25,6 +25,9 @@ pub(crate) struct TitleMotion {
     wheel: wheel::Wheel,
     boundary: ScrollEndHaptic,
     corrected_velocity: f32,
+    // scrollToItem moves just the list. Keep its displacement out of the
+    // combined title range until the next gesture finishes collapsing it.
+    list_only: f32,
 }
 
 // Match egui's 100 ms velocity window, but keep the owned release
@@ -45,26 +48,58 @@ impl Default for DragSamples {
 }
 
 impl TitleMotion {
+    // Read after nested controls. A smoothed point event can still move
+    // the title after its raw packet is gone. finish() checks that this
+    // viewport actually spent the remaining delta before arming a snap.
+    pub(crate) fn wheel_pending(ui: &Ui) -> bool {
+        ui.input(|i| i.smooth_scroll_delta.y != 0.)
+    }
+
     // MiuixScrollBehavior settles a partial collapse after 180 ms of wheel
-    // inactivity or immediately after a drag or fling. Glass content
-    // padding reflects the last completed top-bar measurement.
-    pub(crate) fn offset(&mut self, ui: &Ui, travel: f32, glass: bool) -> f32 {
+    // inactivity or immediately after a drag or fling. A host measuring
+    // the list first supplies the last completed title padding.
+    pub(crate) fn offset(&mut self, ui: &Ui, travel: f32, defer_padding: bool) -> f32 {
         self.state.set_travel(travel);
-        let previous = self.state.scroll_offset();
-        let next = self.wheel.before(ui, previous, travel, glass);
+        let previous = self.state.scroll_offset() + self.list_only;
+        let travel = travel + self.list_only;
+        let next = self.wheel.before(ui, previous, travel, defer_padding);
         // Include the last line-wheel tick, even while glass padding waits
         // for the next measure. The clock itself belongs to the library.
         let logical = self.wheel.pending_offset().unwrap_or(next);
         if self.wheel.padding_pending() || previous.min(travel) != logical.min(travel) {
             // An extra layout may still see the old, fully expanded padding.
             // Only the logical partial title can arm its idle timer.
-            self.state.record(ui, logical, TopAppBarScroll::Wheel);
+            self.record_position(ui, logical, TopAppBarScroll::Wheel);
             return next;
         }
         if previous != next {
-            self.state.record(ui, next, TopAppBarScroll::Idle);
+            self.record_position(ui, next, TopAppBarScroll::Idle);
         }
-        self.state.advance(ui)
+        self.state.advance(ui) + self.list_only
+    }
+
+    fn record_position(&mut self, ui: &Ui, offset: f32, input: TopAppBarScroll) {
+        if self.list_only > 0. {
+            // Downward motion returns the body to its start first. Upward
+            // motion consumes the title before advancing the list again.
+            let title = self.state.scroll_offset();
+            self.list_only = self.list_only.min((offset - title).max(0.));
+            if offset - self.list_only >= self.state.travel() {
+                self.list_only = 0.;
+            }
+        }
+        self.state.record(ui, self.title_at(offset), input);
+    }
+
+    fn position_list(&mut self, target: f32) {
+        let title = -self.state.height_offset();
+        if title < self.state.travel() {
+            self.list_only = (target - title).max(0.);
+        }
+    }
+
+    fn title_at(&self, offset: f32) -> f32 {
+        (offset - self.list_only).max(0.)
     }
 
     fn record(&mut self, ui: &Ui, offset: f32, wheel: bool, scrolling: bool) {
@@ -75,7 +110,7 @@ impl TitleMotion {
         } else {
             TopAppBarScroll::Idle
         };
-        self.state.record(ui, offset, input);
+        self.record_position(ui, offset, input);
     }
 
     // ScrollArea integrates velocity after laying out its children. Keep
@@ -212,7 +247,14 @@ impl TitleMotion {
         let extent = out.inner_rect.height();
         out.state.offset.y = self
             .wheel
-            .after(ui, wheel, offset, before, self.state.travel(), extent)
+            .after(
+                ui,
+                wheel,
+                offset,
+                before,
+                self.state.travel() + self.list_only,
+                extent,
+            )
             .min((out.content_size.y - extent).max(0.));
         // A wrapped title can exceed Margin's signed-byte range. Inset
         // only the track while retaining the list's full viewport metrics.
@@ -300,6 +342,7 @@ impl TitleMotion {
         let wheel = out.inner
             && out.state.offset.y != offset
             && ui.input(|i| i.smooth_scroll_delta.y == 0.);
+        let painted_title = self.title_at(offset);
         let list_drag = ui.ctx().is_being_dragged(out.id.with("area"));
         let first_pass = self.boundary.begin_frame(ui.ctx());
         let velocity = if first_pass {
@@ -338,12 +381,15 @@ impl TitleMotion {
         // Wait for actual vertical displacement before taking over a snap.
         let scrolling = velocity != 0.
             || (dragging && (self.state.is_scrolling() || out.state.offset.y != offset));
+        if thumb_drag {
+            self.list_only = 0.;
+        }
         self.record(ui, out.state.offset.y, wheel, scrolling);
         ui.data_mut(|d| *d.get_temp_mut_or_default::<Self>(key) = self);
         if title_changed {
-            out.state.offset.y
+            self.title_at(out.state.offset.y)
         } else {
-            offset
+            painted_title
         }
     }
 }
@@ -436,21 +482,65 @@ pub(crate) fn glass_material(bar: GlassTopAppBar<'_>, blur: bool) -> GlassTopApp
         .foreground_filter(crate::gpu::bar_filter)
 }
 
-pub(super) struct Header {
+#[derive(Clone, Copy)]
+pub(crate) struct Header {
+    pub(crate) bar_top: f32,
     obstruction: Option<f32>,
-    enabled: bool,
-    glass: bool,
+    pub(crate) enabled: bool,
+    pub(crate) glass: bool,
     blur: bool,
 }
 
 impl Header {
     pub(super) fn new(page: &Destination) -> Self {
         Self {
+            bar_top: page.bar_top,
             obstruction: page.title_obstruction,
             enabled: page.show_top_app_bar,
             glass: page.glass_top,
             blur: page.blur,
         }
+    }
+
+    pub(crate) fn unobstructed(enabled: bool, glass: bool, blur: bool) -> Self {
+        Self {
+            bar_top: GlassTopAppBar::MIN_TOP_INSET,
+            obstruction: None,
+            enabled,
+            glass,
+            blur,
+        }
+    }
+
+    // Pages with their own scroll state still use the same AdaptiveTopAppBar
+    // as ComponentPage, including the collapsed sidebar's title clearance.
+    pub(crate) fn dimensions(&self, ui: &Ui, title: &str, wide: bool) -> (f32, f32) {
+        if self.enabled {
+            bar_dimensions(ui, title, "", self.bar_top, self.glass, wide)
+        } else {
+            (0., 0.)
+        }
+    }
+
+    pub(crate) fn glass_bar<'a>(&self, title: &'a str, wide: bool) -> GlassTopAppBar<'a> {
+        let mut bar = GlassTopAppBar::new(title)
+            .top_inset(self.bar_top)
+            .expandable(!wide);
+        if let Some(x) = self.obstruction {
+            bar = bar.center_obstruction_start(x);
+        }
+        glass_material(bar, self.blur)
+    }
+
+    pub(crate) fn classic_bar<'a>(&self, title: &'a str, wide: bool) -> TopAppBar<'a> {
+        let mut bar = TopAppBar::new(title).expandable(!wide);
+        if let Some(x) = self.obstruction {
+            bar = bar.center_obstruction_start(x);
+        }
+        if self.blur {
+            bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
+        }
+        bar
     }
 
     /// The title consumes the first part of the list's scroll range. Place
@@ -463,20 +553,8 @@ impl Header {
         content: impl FnOnce(&mut Ui),
     ) -> bool {
         let view = ui.available_rect_before_wrap();
-        let size = ui.ctx().screen_rect().size();
-        let wide = crate::demo::Demo::is_wide(size);
-        let (fixed, travel) = if self.enabled {
-            bar_dimensions(
-                ui,
-                title,
-                "",
-                GlassTopAppBar::MIN_TOP_INSET,
-                self.glass,
-                wide,
-            )
-        } else {
-            (0., 0.)
-        };
+        let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
+        let (fixed, travel) = self.dimensions(ui, title, wide);
         let navigation = matches!(route, NESTED_ROUTE | "Navigation test" | "Expansion detail");
         // These sections supply their own 12-point leading margin. The
         // scrollbar must respect it too, without adding it to the list twice.
@@ -492,12 +570,13 @@ impl Header {
             .data(|d| d.get_temp::<TitleMotion>(motion_key))
             .unwrap_or_default();
         let offset = motion.offset(ui, travel, self.glass);
+        let title_offset = motion.title_at(offset);
         let height = |offset: f32| fixed + (travel - offset).max(0.);
         let bounds = |offset| Rect::from_min_size(view.min, vec2(view.width(), height(offset)));
         let focus_key = ui.make_persistent_id(("component-back", self.glass, wide));
         if self.enabled
             && ui.is_enabled()
-            && header_visible(ui, bounds(offset), self.glass, self.blur)
+            && header_visible(ui, bounds(title_offset), self.glass, self.blur)
             && let Some(id) = ui.data(|d| d.get_temp::<Id>(focus_key))
         {
             // The header paints last, but Back remains first in Tab order.
@@ -511,21 +590,35 @@ impl Header {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                // Reserve a minimum extent at the origin. Setting it at the
+                // end would append another screenful to a long list.
+                ui.set_min_height(view.height() + travel);
                 ui.add_space(fixed + travel);
                 content(ui);
-                // A short list can collapse the title without scrolling the
-                // content past the compact header.
-                ui.set_min_height(view.height() + travel);
                 // Nested widgets have already seen this event. ScrollArea
                 // consumes the remaining wheel delta after this closure.
-                ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+                TitleMotion::wheel_pending(ui)
             });
+        // A programmatic jump, unlike a wheel tick or fling, bypasses
+        // nested scroll. It preserves the current amount of title collapse.
+        if out.state.offset.y > offset
+            && !out.inner
+            && !motion.wheel.padding_pending()
+            && out.state.velocity().y == 0.
+            && !ui.ctx().is_being_dragged(out.id.with("area"))
+            && !ui.input(|i| i.pointer.any_released())
+        {
+            motion.position_list(out.state.offset.y);
+        }
         let offset = motion.finish(
             ui,
             motion_key,
             &mut out,
             offset,
-            [height(offset) + extra, if navigation { 12. } else { 0. }],
+            [
+                height(title_offset) + extra,
+                if navigation { 12. } else { 0. },
+            ],
             &[],
         );
         if !self.enabled || !header_visible(ui, bounds(offset), self.glass, self.blur) {
@@ -546,11 +639,7 @@ impl Header {
         );
         let mut back = None;
         if self.glass {
-            let mut bar = GlassTopAppBar::new(title).expandable(!wide);
-            if let Some(x) = self.obstruction {
-                bar = bar.center_obstruction_start(x);
-            }
-            let bar = glass_material(bar, self.blur);
+            let bar = self.glass_bar(title, wide);
             // ComponentPage uses canScrollBackward; Navigation uses the
             // scroll behavior's one-physical-pixel overlap threshold.
             let threshold = if navigation {
@@ -558,26 +647,19 @@ impl Header {
             } else {
                 0.
             };
-            glass_scroll(bar, offset, travel, offset > travel + threshold).show(
+            let overlap = out.state.offset.y > offset.min(travel) + threshold;
+            glass_scroll(bar, offset, travel, overlap).show(
                 &mut header,
                 |nav| back = Some(nav.icon_button(Symbol::ChevronBackward, "Back")),
                 |_| {},
             );
         } else {
             let colors = Colors::of(&header);
-            let mut classic = TopAppBar::new(title)
-                .expandable(!wide)
+            let classic = self
+                .classic_bar(title, wide)
                 .scroll_state(&TopAppBarState::from_scroll_offset(travel, offset));
-            if let Some(x) = self.obstruction {
-                classic = classic.center_obstruction_start(x);
-            }
-            if self.blur {
-                classic = classic.backdrop_texture(crate::gpu::NAV_BLUR);
-            }
-            let (inset, _) = header.allocate_exact_size(
-                vec2(view.width(), GlassTopAppBar::MIN_TOP_INSET),
-                Sense::hover(),
-            );
+            let (inset, _) =
+                header.allocate_exact_size(vec2(view.width(), self.bar_top), Sense::hover());
             header.painter().rect_filled(inset, 0., colors.surface);
             classic.show(
                 &mut header,

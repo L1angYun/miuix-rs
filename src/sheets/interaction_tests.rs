@@ -164,6 +164,91 @@ fn fling_notifies_once_after_leaving_the_screen() {
 }
 
 #[test]
+fn a_new_vertical_drag_can_catch_a_released_sheet_before_it_clears_the_screen() {
+    for body in [false, true] {
+        let mut s = Scene::new(1200.);
+        let panel = s.frame(vec![]).rect.unwrap();
+        let start = panel.center_top() + vec2(0., 12.);
+        let end = start + vec2(0., 160.);
+        s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        s.frame(vec![Event::PointerMoved(end)]);
+        for _ in 0..12 {
+            s.frame(vec![]);
+        }
+        s.ctx.style_mut(|style| style.animation_time = 0.2);
+        let flight = s.frame(vec![button(end, false)]).rect.unwrap();
+        assert_eq!(s.state().phase, Phase::Fling);
+        let before = s.state().y;
+        let grab = flight.center_top() + vec2(0., if body { 120. } else { 12. });
+        s.frame(vec![Event::PointerMoved(grab), button(grab, true)]);
+        // A press alone does not interrupt the animation.
+        assert!(s.state().y > before);
+        let lift = grab - vec2(0., s.state().y - 40.);
+        let caught = s.frame(vec![Event::PointerMoved(lift)]);
+        assert!(!caught.dismiss_requested && !caught.finished && s.open);
+        assert_eq!(s.state().phase, Phase::Settling);
+        assert!((s.state().y - 40.).abs() < 0.01);
+        assert_eq!(s.state().scroll_y, 0.);
+        for _ in 0..12 {
+            s.frame(vec![]);
+        }
+        let released = s.frame(vec![button(lift, false)]);
+        assert!(!released.dismiss_requested && !released.finished && s.open);
+        for _ in 0..60 {
+            let result = s.frame(vec![]);
+            assert!(!result.dismiss_requested && !result.finished && s.open);
+        }
+        assert_eq!(s.frame(vec![]).rect, Some(panel));
+    }
+}
+
+#[test]
+fn scrolled_body_catches_a_released_sheet_before_consuming_the_first_delta() {
+    for (distance, phase) in [(96., Phase::Settling), (160., Phase::Fling)] {
+        let mut s = Scene::new(1200.);
+        let id = s.state().scroll_area.unwrap();
+        let mut list = egui::scroll_area::State::load(&s.ctx, id).unwrap();
+        list.offset.y = 96.;
+        list.store(&s.ctx, id);
+        let panel = s.frame(vec![]).rect.unwrap();
+        let start = panel.center_top() + vec2(0., 12.);
+        let end = start + vec2(0., distance);
+        s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        s.frame(vec![Event::PointerMoved(end)]);
+        for _ in 0..12 {
+            s.frame(vec![]);
+        }
+        s.ctx.style_mut(|style| style.animation_time = 0.2);
+        let flight = s.frame(vec![button(end, false)]).rect.unwrap();
+        assert_eq!(s.state().phase, phase);
+        let grab = flight.center_top() + vec2(0., 120.);
+        s.frame(vec![Event::PointerMoved(grab), button(grab, true)]);
+        let held = s.state().y;
+        assert!(held > 40. && held != distance);
+        assert_eq!(s.state().scroll_y, 96.);
+
+        // The list consumes the whole downward move. The panel stays put.
+        let pull = grab + vec2(0., 24.);
+        s.frame(vec![Event::PointerMoved(pull)]);
+        s.frame(vec![]);
+        assert_eq!(s.state().y, held);
+        assert_eq!(s.state().scroll_y, 72.);
+
+        // Reversing in this same gesture restores the panel first.
+        let lift = pull - vec2(0., held - 40.);
+        s.frame(vec![Event::PointerMoved(lift)]);
+        assert!((s.state().y - 40.).abs() < 0.01);
+        assert_eq!(s.state().scroll_y, 72.);
+        for _ in 0..12 {
+            s.frame(vec![]);
+        }
+        s.frame(vec![button(lift, false)]);
+        assert_eq!(s.state().phase, Phase::Settling);
+        assert!(s.open);
+    }
+}
+
+#[test]
 fn a_scrim_click_requests_dismissal_before_the_exit_animation() {
     let mut s = Scene::new(216.);
     s.ctx.style_mut(|style| style.animation_time = 0.2);

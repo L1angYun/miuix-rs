@@ -95,6 +95,24 @@ fn source_tap_revives_once_without_jumping_or_losing_state() {
 }
 
 #[test]
+fn opt_in_blocking_swallows_reentry_until_the_pop_settles() {
+    let mut h = Host::new(&[1, 2]);
+    h.display.effects.block_input_during_transition = true;
+    h.nav.pop();
+    h.frame(0.1, vec![]);
+    h.frame(0.18, vec![]);
+    assert!(h.display.blocks_input());
+    assert!(h.display.layers().all(|layer| !layer.interactive));
+    assert!(h.frame(0.19, vec![button(240.0, true)]).is_empty());
+    assert!(h.frame(0.20, vec![button(240.0, false)]).is_empty());
+    assert_eq!(h.nav.back_stack, [1]);
+    h.frame(1.0, vec![]);
+    assert!(!h.display.blocks_input());
+    assert!(h.frame(1.01, vec![button(240.0, true)]).is_empty());
+    assert_eq!(h.frame(1.02, vec![button(240.0, false)]), [1]);
+}
+
+#[test]
 fn moving_off_the_source_does_not_reopen_it() {
     let mut h = Host::new(&[1, 2]);
     h.nav.pop();

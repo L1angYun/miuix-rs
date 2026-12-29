@@ -7,7 +7,7 @@ use egui::{
     Color32, ColorImage, Context, Id, Mesh, Painter, Pos2, Rect, TextureHandle, TextureOptions,
     Vec2,
 };
-use miuix::geometry::squircle_points;
+use miuix::Squircle;
 
 fn decode() -> ColorImage {
     let mut reader = png::Decoder::new(&include_bytes!("../../assets/logo.png")[..])
@@ -33,7 +33,7 @@ fn texture(ctx: &Context) -> TextureHandle {
     handle
 }
 
-pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
+pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32, corners: Squircle) {
     // Compose sizes the tile and the image in physical pixels before the
     // scroll animation scales their common graphics layer.
     let ppp = painter.pixels_per_point();
@@ -43,7 +43,7 @@ pub(super) fn paint(painter: &Painter, center: Pos2, scale: f32) {
     if !painter.is_visible() || painter.opacity() <= 0. || !painter.clip_rect().intersects(tile) {
         return;
     }
-    let contour = squircle_points(tile, 24. * scale);
+    let contour = corners.points(tile, 24. * scale);
     if contour.len() < 3 {
         return;
     }
@@ -107,7 +107,12 @@ mod tests {
                     .or_default()
                     .native_pixels_per_point = Some(density);
                 let frame = ctx.run(input, |ctx| {
-                    paint(&ctx.layer_painter(LayerId::background()), center, scale);
+                    paint(
+                        &ctx.layer_painter(LayerId::background()),
+                        center,
+                        scale,
+                        Squircle::default(),
+                    );
                 });
                 assert_eq!(frame.pixels_per_point, density);
                 let Shape::Mesh(mesh) = &frame.shapes[0].shape else {
@@ -136,7 +141,7 @@ mod tests {
             let frame = ctx.run(Default::default(), |ctx| {
                 let mut painter = ctx.layer_painter(LayerId::background());
                 painter.multiply_opacity(opacity);
-                paint(&painter, center, scale);
+                paint(&painter, center, scale, Squircle::default());
             });
             if opacity == 0. {
                 assert!(frame.shapes.is_empty());

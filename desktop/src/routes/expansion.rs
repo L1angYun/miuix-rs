@@ -73,7 +73,7 @@ pub(super) fn section(ui: &mut Ui, squircle: bool) -> Option<NavTransitionSource
                             WidgetInfo::labeled(WidgetType::Button, response.enabled(), "Title")
                         });
                         if ui.is_rect_visible(rect) {
-                            paint_card(ui, &response, &outline, concave);
+                            paint_card(ui, &response, &outline, concave, &colors);
                         }
                         response
                     });
@@ -142,36 +142,28 @@ fn centered_title(rect: Rect, size: Vec2, density: f32) -> Pos2 {
     rect.min + ((spare + Vec2::splat(1.)) * 0.5).floor() / density
 }
 
-fn paint_card(ui: &Ui, response: &Response, outline: &[Pos2], concave: bool) {
+fn paint_card(ui: &Ui, response: &Response, outline: &[Pos2], concave: bool, colors: &Colors) {
     let rect = response.rect;
-    let colors = Colors::of(ui);
     let ink = colors.on_surface_container;
     let hover = response.hover_pos().is_some_and(|p| contains(outline, p));
     if hover {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let target = if hover && response.is_pointer_button_down_on() {
-        0.14
-    } else if hover || response.has_focus() {
-        0.08
-    } else {
-        0.
-    };
-    let tint = if ui.visuals().dark_mode {
-        Color32::WHITE
-    } else {
-        Color32::BLACK
-    };
-    let alpha = miuix::motion::spring(ui, response.id.with("surface"), target);
-    let fill = colors
-        .surface_container
-        .lerp_to_gamma(tint, alpha.clamp(0., 1.));
+    // NavigationExpansionSection uses Card(onClick) with showIndication
+    // disabled. Keep its recorded surface the same color as the expansion.
+    let fill = colors.surface_container;
     if concave {
         ui.painter()
             .add(star_mesh(rect, outline, fill, ui.pixels_per_point()));
     } else {
         ui.painter()
             .add(Shape::convex_polygon(outline.to_vec(), fill, Stroke::NONE));
+    }
+    if response.has_focus() {
+        ui.painter().add(Shape::closed_line(
+            outline.to_vec(),
+            ui.visuals().selection.stroke,
+        ));
     }
     let clip = if concave {
         Rect::from_center_size(rect.center(), rect.size() * vec2(0.42, 0.25))
@@ -282,6 +274,66 @@ mod tests {
         }
         let pos = pos2(296., 173.);
         assert!(anchors.contains(&click(&ctx, pos, pos).0.unwrap().anchor));
+    }
+
+    #[test]
+    fn shape_cards_keep_their_source_color_through_press_and_keyboard_activation() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let idle = frame(&ctx, vec![]).1;
+        let cards: Vec<_> = idle
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Title" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 3);
+        for pos in cards {
+            let fill = |output: &FullOutput| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| {
+                        if !s.shape.visual_bounding_rect().contains(pos) {
+                            return None;
+                        }
+                        match &s.shape {
+                            Shape::Path(path) => Some(path.fill),
+                            Shape::Mesh(mesh) => Some(mesh.vertices[0].color),
+                            _ => None,
+                        }
+                    })
+                    .expect("missing card")
+            };
+            let hover = frame(&ctx, vec![Event::PointerMoved(pos)]).1;
+            let pointer = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let down = frame(&ctx, vec![pointer(true)]).1;
+            let (source, up) = frame(&ctx, vec![pointer(false)]);
+            let source = source.unwrap();
+            for output in [&idle, &hover, &down, &up] {
+                assert_eq!(fill(output), source.color);
+            }
+            ctx.memory_mut(|m| m.request_focus(source.anchor));
+            let enter = |pressed| Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let (focused, keyboard) = frame(&ctx, vec![enter(true), enter(false)]);
+            assert_eq!(focused.unwrap().anchor, source.anchor);
+            assert_eq!(fill(&keyboard), source.color);
+        }
     }
 
     #[test]

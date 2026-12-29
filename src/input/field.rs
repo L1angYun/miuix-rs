@@ -116,6 +116,8 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Supply and receive the native editing state. Password fields share
+    /// the selection but keep undo history private to the focused editor.
     pub fn state(mut self, state: &'a mut TextEditState) -> Self {
         self.editor = self.editor.state(state);
         self
@@ -204,6 +206,16 @@ impl<'a> TextField<'a> {
         self
     }
 
+    /// Enable password editing and independently choose whether to show
+    /// the characters. Both states stay single-line and suppress Copy and
+    /// Cut. The layout callback sees exactly what the user sees.
+    /// Use this for a visibility toggle. Passing false to [Self::password]
+    /// switches back to a regular editor instead.
+    pub fn password_with_visibility(mut self, visible: bool) -> Self {
+        self.editor = self.editor.password_with_visibility(visible);
+        self
+    }
+
     /// Prevent line breaks and scroll horizontally. Enter finishes editing.
     pub fn single_line(mut self, enabled: bool) -> Self {
         self.editor = self.editor.single_line(enabled);
@@ -223,6 +235,8 @@ impl<'a> TextField<'a> {
     }
 
     /// Read and write the bounded multiline editor's vertical offset in points.
+    /// Focus and caret changes bring the active end into view. An unchanged
+    /// selection allows manual scrolling away from the caret.
     pub fn scroll_offset(mut self, offset: &'a mut f32) -> Self {
         self.editor = self.editor.scroll_offset(offset);
         self

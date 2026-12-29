@@ -2,14 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from example/shared/MultiScaffoldTestPage.kt (Apache-2.0).
 
-use super::header::{TitleMotion, bar_dimensions, glass_material};
+use super::header::{Header, TitleMotion};
 use egui::{
     Align, Frame, Layout, Margin, Rect, ScrollArea, Sense, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use miuix::{
-    Card, Colors, GlassTopAppBar, IconButton, Scaffold, SmallTitle, SpinnerPreference, Symbol,
-    TopAppBar,
-};
+use miuix::{Card, Colors, IconButton, Scaffold, SmallTitle, SpinnerPreference, Symbol};
 
 const TITLE: &str = "Multi-Scaffold Test";
 const LABELS: [&str; 4] = ["Top Left", "Top Right", "Bottom Left", "Bottom Right"];
@@ -20,28 +17,19 @@ pub(super) struct MultiScaffold {
 }
 
 impl MultiScaffold {
-    pub(super) fn show(&mut self, ui: &mut Ui, top: bool, glass: bool, blur: bool) -> bool {
-        // LocalIsWideScreen describes the window, even inside a narrow detail pane.
-        let size = ui.ctx().screen_rect().size();
-        let wide = size.x >= 840. || (size.x >= 600. && size.y < 1.2 * size.x);
-        let (_, travel) = if top {
-            bar_dimensions(ui, TITLE, "", GlassTopAppBar::MIN_TOP_INSET, glass, wide)
-        } else {
-            (0., 0.)
-        };
+    pub(super) fn show(&mut self, ui: &mut Ui, chrome: Header) -> bool {
+        let wide = crate::demo::Demo::is_wide_screen(ui.ctx());
+        let (_, travel) = chrome.dimensions(ui, TITLE, wide);
         let key = ui.make_persistent_id("multi.title");
         let mut motion = ui
             .data(|d| d.get_temp::<TitleMotion>(key))
             .unwrap_or_default();
-        let offset = motion.offset(ui, travel, glass);
+        let offset = motion.offset(ui, travel, chrome.glass);
         let mut back = false;
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        if top {
-            if glass {
-                let bar = GlassTopAppBar::new(TITLE)
-                    .expandable(!wide)
-                    .scroll_offset(offset);
-                glass_material(bar, blur).show(
+        if chrome.enabled {
+            if chrome.glass {
+                chrome.glass_bar(TITLE, wide).scroll_offset(offset).show(
                     ui,
                     |nav| {
                         back = nav.icon_button(Symbol::ChevronBackward, "Back").clicked();
@@ -50,15 +38,11 @@ impl MultiScaffold {
                 );
             } else {
                 let colors = Colors::of(ui);
-                let mut bar = TopAppBar::new(TITLE).collapsed_fraction(offset / travel.max(1.));
-                if wide {
-                    bar = bar.small();
-                }
-                if blur {
-                    bar = bar.backdrop_texture(crate::gpu::NAV_BLUR);
-                }
+                let bar = chrome
+                    .classic_bar(TITLE, wide)
+                    .collapsed_fraction(offset / travel.max(1.));
                 let (inset, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), GlassTopAppBar::MIN_TOP_INSET),
+                    vec2(ui.available_width(), chrome.bar_top),
                     Sense::hover(),
                 );
                 ui.painter().rect_filled(inset, 0., colors.surface);
@@ -123,7 +107,7 @@ impl MultiScaffold {
                         });
                 }
                 ui.add_space(12. + (travel - offset).max(0.));
-                ui.input(|i| i.raw_scroll_delta.y != 0. && i.smooth_scroll_delta.y != 0.)
+                TitleMotion::wheel_pending(ui)
             });
         motion.finish(ui, key, &mut out, offset, [0., 12.], &[height]);
         back
@@ -131,9 +115,10 @@ impl MultiScaffold {
 }
 
 fn pane(grid: Rect, index: usize, density: f32) -> Rect {
-    // Weight rounding gives the leftover pixel to the first child.
-    let half = grid.size() * (0.5 * density);
-    let mid = grid.min + vec2(half.x.round(), half.y.round()) / density;
+    // Compose rounds both equal weights up on an odd physical span,
+    // then removes the excess pixel from the first child on each axis.
+    let pixels = (grid.size() * density).round();
+    let mid = grid.min + (pixels * 0.5).floor() / density;
     let (left, right) = if index.is_multiple_of(2) {
         (grid.left(), mid.x)
     } else {
@@ -191,7 +176,10 @@ mod tests {
                     let mut view = ui.available_rect_before_wrap();
                     view.min.x += start;
                     let mut detail = ui.new_child(UiBuilder::new().max_rect(view));
-                    self.page.show(&mut detail, self.top, self.glass, true);
+                    self.page.show(
+                        &mut detail,
+                        Header::unobstructed(self.top, self.glass, true),
+                    );
                 });
             })
         }
@@ -396,6 +384,22 @@ mod tests {
     }
 
     #[test]
+    fn dropdown_rows_follow_the_weighted_split_after_page_padding() {
+        // Exclude the leading rail and the page's 12 dp bottom padding.
+        // Changing each usable extent by one pixel crosses the odd/even tie.
+        for (height, start, expected) in
+            [(663., 81., vec2(259., 325.)), (664., 80., vec2(260., 326.))]
+        {
+            let mut r = Rig::new(vec2(600., height));
+            let output = r.render_inset(vec![], start);
+            let captions = labels(&output, "Dropdown");
+            assert_eq!(captions.len(), 4);
+            let span = Rect::from_points(&captions).size();
+            assert_eq!(span.round(), expected);
+        }
+    }
+
+    #[test]
     fn odd_screen_pixels_are_shared_without_overlaps_or_gaps() {
         let grid = Rect::from_min_size(pos2(4., 8.), vec2(721. / 1.75, 1301. / 1.75));
         let [a, b, c, d] = [0, 1, 2, 3].map(|i| pane(grid, i, 1.75));
@@ -403,6 +407,7 @@ mod tests {
         assert_eq!(a.bottom(), c.top());
         assert_eq!(a.max, d.min);
         assert_eq!(a.union(b).union(c).union(d), grid);
-        assert_eq!((a.width() * 1.75).round(), 361.);
+        assert_eq!((a.size() * 1.75).round(), vec2(360., 650.));
+        assert_eq!((d.size() * 1.75).round(), vec2(361., 651.));
     }
 }

@@ -2,13 +2,18 @@
 
 //! Miuix controls for egui, implemented in native Rust.
 //!
+//! Import [egui] from this crate when using Miuix as your only dependency.
+//! The host supplies fonts. For Chinese text, add a font with the required
+//! glyphs to [egui::FontFamily::Proportional] in [egui::FontDefinitions]
+//! and call [egui::Context::set_fonts] before the first frame.
+//!
 //! ```
-//! use miuix::{Card, Palette, Preference, Switch};
+//! use miuix::{Card, Palette, Preference, Switch, egui};
 //!
 //! let ctx = egui::Context::default();
-//! Palette::LIGHT.apply(&ctx);
 //! let mut enabled = true;
 //! let _ = ctx.run(Default::default(), |ctx| {
+//!     Palette::LIGHT.apply(ctx);
 //!     egui::CentralPanel::default().show(ctx, |ui| {
 //!         Card::new().show(ui, |ui| {
 //!             Preference::new("Notifications").show(ui, |ui| {
@@ -100,6 +105,7 @@ pub use glass_press::{
 pub use glass_rail::GlassNavigationRail;
 pub use glass_search::*;
 pub use icon::Icon;
+pub use surfaces::TabRowState;
 pub use symbols::Symbol;
 pub use text::*;
 
@@ -121,8 +127,9 @@ pub use egui;
 pub use glass_actions::*;
 pub use glass_dialog::*;
 pub use input::{
-    SearchBar, SearchBarResponse, SearchClearButton, TextField, TextFieldColors, TextFieldLayout,
-    TextFieldOutput,
+    PreferenceImeAction, PreferenceKeyboardOptions, PreferenceKeyboardType, SearchBar,
+    SearchBarResponse, SearchClearButton, SearchInput, TextField, TextFieldColors, TextFieldLayout,
+    TextFieldOutput, TextFieldPreference, TextFieldPreferenceColors,
 };
 pub use list_popup::{ListPopup, ListPopupAlign, OverlayListPopup};
 pub use material::*;
@@ -141,8 +148,8 @@ pub use scaffold::*;
 pub use sheets::*;
 pub use surfaces::{
     Badge, BasicComponentColors, Button, ButtonColors, Card, Dialog, Divider, HorizontalDivider,
-    Preference, SmallTitle, Snackbar, SnackbarEvent, SnackbarHostState, SnackbarResponse,
-    SnackbarResult, TabRow, TabRowColors, VerticalDivider,
+    Preference, SmallTitle, Snackbar, SnackbarColors, SnackbarData, SnackbarEvent,
+    SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow, TabRowColors, VerticalDivider,
 };
 pub use theme::*;
 pub use toolbar::*;

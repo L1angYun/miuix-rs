@@ -153,11 +153,11 @@ impl<'a> Badge<'a> {
     }
 
     pub(crate) fn prepare(self, ui: &Ui) -> PreparedBadge {
-        self.measure(ui, 1., true)
+        self.measure(ui, 1., crate::Squircle::of(ui).enabled())
     }
 
     pub fn paint_on(self, ui: &Ui, anchor: Rect) -> Rect {
-        self.overlay(ui, anchor, 1., 1., true, None)
+        self.overlay(ui, anchor, 1., 1., crate::Squircle::of(ui).enabled(), None)
     }
 
     pub(crate) fn overlay(
@@ -235,7 +235,9 @@ impl<'a> Badge<'a> {
             ui.painter(),
             rect,
             fill,
-            self.style.squircle.unwrap_or(true),
+            self.style
+                .squircle
+                .unwrap_or_else(|| crate::Squircle::of(ui).enabled()),
         );
         let layout = if ui.layout().prefer_right_to_left() {
             Layout::right_to_left(Align::Center)

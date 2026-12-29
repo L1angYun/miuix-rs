@@ -17,6 +17,7 @@ mod tests;
 mod tooltip;
 
 const GAP: f32 = 12.0;
+const CATALOG_INSET: i8 = 12;
 const TABS: [&str; 6] = ["Tab 1", "Tab 2", "Tab 3", "Tab 4", "Tab 5", "Tab 6"];
 const PATH: [BreadcrumbItem<'static>; 5] = [
     BreadcrumbItem::new("/storage/emulated/0").text("Internal storage"),
@@ -67,6 +68,14 @@ impl Default for Home {
 }
 
 impl Home {
+    /// AppPager keeps one neighbor beyond the visible pages. The search
+    /// item uses remember, so its query and expansion leave with MainPage.
+    pub(crate) fn retain_search(&mut self, pager_position: f32) {
+        if pager_position >= 2. {
+            self.search = Default::default();
+        }
+    }
+
     pub(crate) fn horizontal_children(&self) -> &[egui::Rect] {
         &self.horizontal_children
     }
@@ -82,7 +91,7 @@ impl Home {
         section: Option<&str>,
     ) -> Option<String> {
         let items = Frame::NONE
-            .inner_margin(Margin::symmetric(12, 0))
+            .inner_margin(Margin::symmetric(CATALOG_INSET, 0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
                 let mut items =
@@ -236,7 +245,7 @@ impl Home {
             .id(ui.id().with("card-long-press"))
             .summary("Triggered by long pressing the card.")
             .backdrop_texture(crate::gpu::OVERLAY_GLASS)
-            .before_scrim(crate::gpu::dialog_capture)
+            .capture_backdrop(crate::gpu::dialog_backdrop)
             .show(ui.ctx(), &mut self.long_dialog, |ui| {
                 let [first, second] = button_columns(ui);
                 ui.horizontal(|ui| {

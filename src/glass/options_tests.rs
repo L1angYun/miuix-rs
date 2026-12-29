@@ -188,7 +188,7 @@ fn one_indicator_override_preserves_the_other_dynamic_theme_endpoint() {
             let output = ui.add(
                 GlassNavigationBar::new(&mut active, &["A", "B"]).indicator_pressed_color(target),
             );
-            let id = output.id.with(("glass", 2usize, false, false));
+            let id = output.id.with("glass_motion");
             amount.set(session::Session::motion(ui.ctx(), id).unwrap().fill.value);
         })
     };
@@ -233,5 +233,37 @@ fn circular_setting_applies_to_panel_indicator_and_badge_together() {
             squircle_points_with_extension(rect, rect.height() * 0.5, 1.)
         );
         assert_ne!(points, path(&smooth, fill));
+    }
+}
+
+#[test]
+fn nested_squircle_scope_applies_until_the_bar_overrides_it() {
+    let ctx = Context::default();
+    let theme = crate::Colors::fixed(false);
+    let p = theme.apply(&ctx);
+    let draw = |scope: bool, enabled: Option<bool>| {
+        frame(&ctx, 1., vec![], |ui| {
+            crate::Squircle::new(scope).scope(ui, |ui| {
+                let mut active = 0;
+                let mut bar = GlassNavigationBar::new(&mut active, &["", ""])
+                    .icons(&["A", "B"])
+                    .badge(0, Badge::new("1234"))
+                    .indicator_color(Color32::RED)
+                    .corner_extension(1.5);
+                if let Some(enabled) = enabled {
+                    bar = bar.squircle_enabled(enabled);
+                }
+                ui.add(bar);
+            });
+        })
+    };
+    let off = draw(false, None);
+    let on = draw(true, None);
+    let forced_off = draw(true, Some(false));
+    let forced_on = draw(false, Some(true));
+    for fill in [p.surface_container, Color32::RED, theme.error] {
+        assert_eq!(path(&off, fill), path(&forced_off, fill));
+        assert_eq!(path(&on, fill), path(&forced_on, fill));
+        assert_ne!(path(&off, fill), path(&on, fill));
     }
 }

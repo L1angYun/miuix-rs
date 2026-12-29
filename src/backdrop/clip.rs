@@ -86,7 +86,7 @@ impl BackdropClip {
             let origin = ((region.rect.min - view.min) * density).round();
             let key = Key {
                 shape: self.shape,
-                rtl: ui.layout().prefer_right_to_left(),
+                rtl: crate::controls::reading_rtl(ui),
                 points: rect.size(),
                 density: density * consumer.scaling,
                 offset: (sample.rect.min - view.min) * density - origin,

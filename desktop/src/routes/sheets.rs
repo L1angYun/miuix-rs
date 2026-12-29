@@ -139,10 +139,11 @@ impl Classic {
         let colors = Colors::of(ui);
         let mut panel = BottomSheet::new(ui.id().with(("demo-sheet", window)))
             .window(window)
+            .window_bounds(ui.ctx().available_rect())
             .allow_dismiss(self.allow)
             .enable_nested_scroll(self.nested)
             .title("BottomSheet")
-            .start_action(|ui| action(ui, Symbol::Close1, "Cancel", colors.on_background))
+            .start_action(|ui| action(ui, Symbol::Close, "Cancel", colors.on_background))
             .end_action(|ui| action(ui, Symbol::Ok, "Confirm", colors.on_background));
         if !window {
             panel = panel.dim_color(colors.window_dimming.to_opaque().gamma_multiply(0.2));
@@ -206,6 +207,7 @@ impl Default for GlassSheets {
 
 fn panel(ui: &Ui, half: bool, stroke: Option<EdgeStroke>) -> GlassBottomSheet<'static> {
     GlassBottomSheet::new(ui.id().with(("glass-sheet", half)))
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
         .backdrop_texture(OVERLAY_GLASS)
         .stroke(stroke)
 }
@@ -239,7 +241,7 @@ impl GlassSheets {
         self.full_sheet(ui, full, stroke);
         panel(ui, true, stroke)
             .title("Half BottomSheet")
-            .start_action(|ui| glass_action(ui, Symbol::Close1, "Close", 0.))
+            .start_action(|ui| glass_action(ui, Symbol::Close, "Close", 0.))
             .end_action(|ui| glass_action(ui, Symbol::Ok, "Confirm", 0.))
             .show(ui.ctx(), half, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.;
@@ -276,7 +278,7 @@ impl GlassSheets {
             .progressive_texture(TextureId::User(u64::MAX - 3))
             .progressive_capture(header_capture)
             .body_scroll_id(page)
-            .start_action(|ui| glass_action(ui, Symbol::Close1, "Close", 12.))
+            .start_action(|ui| glass_action(ui, Symbol::Close, "Close", 12.))
             .end_action(|ui| glass_action(ui, Symbol::Ok, "Confirm", 12.))
             .header_bottom_content(|ui| {
                 Frame::NONE

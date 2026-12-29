@@ -9,9 +9,9 @@
 //! Use a Miuix vector symbol, a font glyph, or a custom content slot.
 
 use crate::{
-    Symbol,
+    Squircle, Symbol,
     easing::folme_spring,
-    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
+    geometry::squircle_points_with_extension,
     press_feedback::{Motion, PressInput},
     theme::Palette,
 };
@@ -45,7 +45,8 @@ pub type IconButton<'a, C = fn(&mut Ui)> = GlyphButton<'a, false, C>;
 /// A circular primary action button with a default diameter of 60 points.
 pub type FloatingActionButton<'a, C = fn(&mut Ui)> = GlyphButton<'a, true, C>;
 
-enum FaceContent<'a, C> {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FaceContent<'a, C> {
     Icon(ButtonIcon<'a>),
     Custom(C),
 }
@@ -195,12 +196,65 @@ pub(crate) struct Indication {
     spring: (f32, f32),
 }
 
+pub(crate) enum IndicationSource {
+    Button { held: bool },
+    Preference { held: bool, hovered: bool },
+    Toggle { hovered: bool, dragging: bool },
+}
+
 impl Indication {
     pub(crate) fn overlay(ui: &Ui, response: &Response, held: bool, p: Palette) -> Color32 {
+        Self::sample(ui, response, p, IndicationSource::Button { held }).0
+    }
+
+    pub(crate) fn overlay_with_hover(
+        ui: &Ui,
+        response: &Response,
+        held: bool,
+        p: Palette,
+        hovered: bool,
+    ) -> Color32 {
+        Self::sample(
+            ui,
+            response,
+            p,
+            IndicationSource::Preference { held, hovered },
+        )
+        .0
+    }
+
+    // Keep the physical press separate from the 200 ms release hold:
+    // the track remains tinted while the thumb can already shrink.
+    pub(crate) fn sample(
+        ui: &Ui,
+        response: &Response,
+        p: Palette,
+        source: IndicationSource,
+    ) -> (Color32, bool) {
+        let (held, hovered, dragging) = match source {
+            IndicationSource::Button { held } => (held, response.hovered(), false),
+            IndicationSource::Preference { held, hovered } => (held, hovered, false),
+            IndicationSource::Toggle { hovered, dragging } => (false, hovered, dragging),
+        };
         let id = response.id.with("icon.indication");
         if !response.enabled() {
             ui.data_mut(|d| d.remove::<Self>(id));
-            return Color32::TRANSPARENT;
+            return (Color32::TRANSPARENT, false);
+        }
+        // PointerGone clears latest_pos but retains interact_pos for hit
+        // testing this frame. End hover without cancelling a completed press.
+        let hovered = hovered && ui.input(|i| i.pointer.has_pointer());
+        // Most controls in a scrolling settings list have no active indication.
+        // Leave those rows out of the press recognizer and animation store.
+        let previous = ui.data(|d| d.get_temp::<Self>(id));
+        if previous.is_none()
+            && !hovered
+            && !held
+            && !response.has_focus()
+            && !response.is_pointer_button_down_on()
+            && !response.clicked()
+        {
+            return (Color32::TRANSPARENT, false);
         }
         let frame = ui.ctx().cumulative_frame_nr();
         let (now, dt, key_up) = ui.input(|i| {
@@ -210,13 +264,17 @@ impl Indication {
                 i.key_released(egui::Key::Enter) || i.key_released(egui::Key::Space),
             )
         });
-        let mut s = ui.data(|d| d.get_temp::<Self>(id)).unwrap_or_default();
+        let mut s = previous.unwrap_or_default();
         if s.motion.frame.is_some_and(|last| frame > last + 1) {
             s = Self::default();
         }
-        let down = s
-            .motion
-            .pressed(PressInput::read(response), response.rect, frame);
+        let input = if dragging {
+            // The draggable thumb consumed the press and cancelled toggleable.
+            PressInput::default()
+        } else {
+            PressInput::read(response)
+        };
+        let down = s.motion.pressed(input, response.rect, frame);
         // A completed press stays visible for 200 ms. Cancellations, including
         // drags away from the button, do not start a release timer.
         if down {
@@ -239,10 +297,19 @@ impl Indication {
         let active = [
             down || s.release.is_some(),
             held,
-            response.hovered(),
+            hovered,
             response.has_focus(),
         ];
         if let Some(i) = (0..4).find(|&i| s.active[i] != active[i]) {
+            if matches!(
+                source,
+                IndicationSource::Toggle { .. } | IndicationSource::Preference { .. }
+            ) {
+                // A row and its toggle both start each new indication at
+                // play time zero. Keep velocity across interruptions, but
+                // don't apply elapsed time from before the press or hold.
+                s.motion.frame = Some(frame);
+            }
             s.spring = match (i < 2, active[i]) {
                 (true, true) => (0.99, 0.15),
                 (true, false) => (0.99, 0.30),
@@ -295,9 +362,16 @@ impl Indication {
         if m.position != target || m.velocity != Vec2::ZERO {
             ui.ctx().request_repaint();
         }
+        if !active.contains(&true) && m.position == Vec2::ZERO && m.velocity == Vec2::ZERO {
+            ui.data_mut(|d| d.remove::<Self>(id));
+            return (Color32::TRANSPARENT, false);
+        }
         ui.data_mut(|d| d.insert_temp(id, s));
-        p.on_background
-            .gamma_multiply(s.motion.position.x.clamp(0., 1.))
+        (
+            p.on_background
+                .gamma_multiply(s.motion.position.x.clamp(0., 1.)),
+            down,
+        )
     }
 }
 
@@ -320,7 +394,7 @@ fn paint_face(
         } else if radius >= edge * 0.5 {
             painter.rect_filled(face, radius, color);
         } else {
-            fill_squircle(&painter, face, radius, color);
+            Squircle::of(ui).fill(&painter, face, radius, color);
         }
     };
     if background.a() > 0 {
@@ -339,13 +413,18 @@ fn paint_face(
     }
 }
 
-fn paint_content(
-    ui: &mut Ui,
-    face: Rect,
-    radius: f32,
-    ink: Color32,
-    content: impl FnOnce(&mut Ui),
-) {
+pub(crate) fn icon_button_sense(ui: &Ui) -> Sense {
+    // egui's directional focus search runs at the end of the pass. A disabled
+    // click target would keep its previously focusable ID in that search,
+    // even after surrender_focus. Hover preserves allocation and skips it.
+    if ui.is_enabled() {
+        Sense::click()
+    } else {
+        Sense::hover()
+    }
+}
+
+pub(crate) fn button_content_ui(ui: &mut Ui, face: Rect, ink: Color32) -> Ui {
     let direction = if crate::controls::reading_rtl(ui) {
         Direction::RightToLeft
     } else {
@@ -361,6 +440,17 @@ fn paint_content(
     body.shrink_clip_rect(face);
     body.style_mut().interaction.selectable_labels = false;
     body.visuals_mut().override_text_color = Some(ink);
+    body
+}
+
+fn paint_content(
+    ui: &mut Ui,
+    face: Rect,
+    radius: f32,
+    ink: Color32,
+    content: impl FnOnce(&mut Ui),
+) {
+    let mut body = button_content_ui(ui, face, ink);
     // Only the content is clipped. The shadow, indication and focus ring
     // are already painted, and interior widgets keep their native shapes.
     let first = (radius > 0.).then(|| ui.painter().add(Shape::Noop));
@@ -369,7 +459,7 @@ fn paint_content(
         let extension = if radius >= face.size().min_elem() * 0.5 {
             1.
         } else {
-            DEFAULT_EXTENSION
+            Squircle::of(ui).extension()
         };
         let path = squircle_points_with_extension(face, radius, extension);
         crate::material::clip::surface(ui, first, face, &path);
@@ -397,7 +487,7 @@ impl<const FLOATING: bool, C: FnOnce(&mut Ui)> Widget for GlyphButton<'_, FLOATI
             }
             return response;
         }
-        let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+        let (rect, mut response) = ui.allocate_exact_size(size, icon_button_sense(ui));
         // Filter before semantics and indication. A synthesized release can
         // arrive one frame after cancellation and must not start the hold.
         crate::controls::cancel_press(ui, &mut response);
@@ -446,7 +536,8 @@ impl<const FLOATING: bool, C: FnOnce(&mut Ui)> Widget for GlyphButton<'_, FLOATI
                 FaceContent::Custom(content) => paint_content(ui, rect, radius, fg, content),
                 FaceContent::Icon(ButtonIcon::Symbol(symbol)) => {
                     let size = 24_f32.min(side);
-                    symbol.paint(
+                    symbol.paint_button(
+                        ui,
                         &ui.painter_at(rect),
                         Rect::from_center_size(rect.center(), Vec2::splat(size)),
                         fg,

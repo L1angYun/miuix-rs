@@ -4,12 +4,12 @@
 
 use super::{
     CLEAR_DIAMETER, CLEAR_END, CLEAR_WIDTH, SEARCH_HEIGHT, SearchClearButton, paint_clear,
-    transform::{edit_query, reset_query},
+    query::{edit_query, exit_alpha, may_insert, prepare_query_escape, reset_query},
 };
 use crate::{
     Colors, SearchEscape, Symbol,
     geometry::fill_squircle,
-    glass_search::{consume_system_back, hint, prepare_query_escape},
+    glass_search::hint,
     typography::{TextStyle, TextStyles},
 };
 use egui::{
@@ -17,14 +17,29 @@ use egui::{
     WidgetInfo, vec2,
 };
 
+mod slot;
+use slot::{FieldLayout, InputRow, Visibility};
+
 #[cfg(test)]
 mod tests;
+
+/// Arguments passed to [SearchBar::input_field].
+pub struct SearchInput<'a> {
+    /// The query borrowed by [SearchBar::new]. Custom inputs own their edits,
+    /// decorations and clearing policy, including on collapse.
+    pub query: &'a mut String,
+    /// Supply this ID to the editor for focus and typing on its first frame.
+    /// Widgets with an automatic ID receive focus after returning their response.
+    pub id: Id,
+    /// The current expansion state, before processing this pass's requests.
+    pub expanded: bool,
+}
 
 /// Result of drawing a [SearchBar]. The response belongs to the text editor,
 /// so focus requests and change notifications work like a normal text field.
 pub struct SearchBarResponse {
     pub response: Response,
-    /// The actual capsule, excluding the wrapper margins and outside action.
+    /// The input slot, excluding the wrapper margins and outside action.
     pub field_rect: Rect,
     pub clear: Option<Response>,
     /// The current value. Controlled bars keep the supplied value until the
@@ -36,6 +51,7 @@ pub struct SearchBarResponse {
 }
 
 type Slot<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
+type InputSlot<'a> = Box<dyn FnOnce(&mut Ui, SearchInput<'_>) -> (Response, bool) + 'a>;
 
 enum Adornment<'a> {
     Icon(Symbol),
@@ -55,6 +71,7 @@ pub struct SearchBar<'a> {
     enabled: bool,
     style: Option<TextStyle>,
     background: Option<Color32>,
+    input: Option<InputSlot<'a>>,
     leading: Adornment<'a>,
     trailing: Option<Adornment<'a>>,
     outside: Option<(f32, Slot<'a>)>,
@@ -73,11 +90,41 @@ impl<'a> SearchBar<'a> {
             enabled: true,
             style: None,
             background: None,
+            input: None,
             leading: Adornment::Icon(Symbol::Search),
             trailing: None,
             outside: None,
             content: None,
         }
+    }
+
+    /// Replace the whole capsule, including its background, icons, hint and
+    /// clear button. Return the editor response and its submission signal.
+    /// The closure runs once per layout pass. Its measured height determines
+    /// the row, and only the returned widget activates search on click or focus.
+    /// The bar still handles margins, expansion, Back and animated slots.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui, query: &mut String) {
+    /// let result = miuix::SearchBar::new(query)
+    ///     .input_field(|ui, field| {
+    ///         let mut submitted = false;
+    ///         let editor = miuix::TextField::new(field.query)
+    ///             .id(field.id)
+    ///             .label("Filter")
+    ///             .single_line(true)
+    ///             .on_keyboard_action(|| submitted = true);
+    ///         (ui.add(editor), submitted)
+    ///     })
+    ///     .show(ui);
+    /// # }
+    /// ```
+    pub fn input_field(
+        mut self,
+        input: impl FnOnce(&mut Ui, SearchInput<'_>) -> (Response, bool) + 'a,
+    ) -> Self {
+        self.input = Some(Box::new(input));
+        self
     }
 
     /// The placeholder appears only while collapsed with an empty query.
@@ -195,6 +242,8 @@ struct State {
     escape: SearchEscape,
     content_height: f32,
     scope: Option<Rect>,
+    custom_editor: Option<Id>,
+    visibility: Visibility,
 }
 
 // On the first frame of focus egui may clear focus on Escape before it
@@ -203,20 +252,6 @@ struct State {
 struct BackOwner {
     editor: Id,
     frame: u64,
-}
-
-// Animatable<Float>.animateTo uses a critically damped spring with the
-// default medium stiffness (1500), starting from rest for this fade.
-fn exit_alpha(elapsed: f64, animate: bool) -> f32 {
-    if elapsed < 0.1 {
-        return 1.;
-    }
-    if !animate {
-        return 0.;
-    }
-    let t = (elapsed as f32 - 0.1) * 1500_f32.sqrt();
-    let alpha = (1. + t) * (-t).exp();
-    if alpha < 0.01 { 0. } else { alpha }
 }
 
 impl State {
@@ -283,7 +318,7 @@ impl State {
         if !active {
             return false;
         }
-        consume_system_back(ui.ctx()) || escape
+        SearchEscape::consume_system_back(ui.ctx()) || escape
     }
 }
 
@@ -386,24 +421,49 @@ impl SearchBar<'_> {
         .inner
     }
 
-    fn show_inner(self, ui: &mut Ui, key: Id, edit_id: Id, clear_id: Id) -> SearchBarResponse {
+    fn show_inner(mut self, ui: &mut Ui, key: Id, edit_id: Id, clear_id: Id) -> SearchBarResponse {
         // Leaving composition cancels the delayed clear. A later bar at the
         // same layout position may be editing a different hoisted value.
         let frame = ui.ctx().cumulative_frame_nr();
         let previous = ui
             .data(|d| d.get_temp::<State>(key))
             .filter(|state| frame.wrapping_sub(state.frame) <= 1);
-        if previous.is_none() {
-            reset_query(ui.ctx(), edit_id);
-        }
         let mut state = previous.unwrap_or_default();
         state.frame = frame;
+        let custom = self.input.is_some();
+        let custom_id = edit_id.with("custom");
+        if let Some(previous) = previous {
+            if custom != previous.custom_editor.is_some() {
+                // Replacing the input cancels any pending default cleanup.
+                // A hidden editor must not capture the next key or IME event.
+                let old = previous.custom_editor.unwrap_or(edit_id);
+                ui.memory_mut(|m| {
+                    state.focus_pending |= state.expanded && m.has_focus(old);
+                    m.surrender_focus(old);
+                    m.surrender_focus(clear_id);
+                });
+                state.had_focus = false;
+                state.closing = None;
+                state.escape = SearchEscape::default();
+                reset_query(ui.ctx(), edit_id);
+            }
+        } else {
+            reset_query(ui.ctx(), edit_id);
+        }
+        let edit_id = if custom {
+            state.custom_editor.unwrap_or(custom_id)
+        } else {
+            edit_id
+        };
         let enabled = self.enabled && ui.is_enabled();
         let animate = ui.style().animation_time > 0. && previous.is_some();
         let now = ui.input(|i| i.time);
         let focused = ui.memory(|m| m.has_focus(edit_id));
         if let Some(expanded) = self.expanded {
             state.transition(expanded, focused, now);
+        }
+        if custom && state.closing.take().is_some() {
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
         }
         let active = state.expanded
             && enabled
@@ -415,7 +475,18 @@ impl SearchBar<'_> {
                 || active
                 || ui.stack().contained_in(egui::UiKind::Popup)
                 || ui.stack().contained_in(egui::UiKind::Menu));
+        if enabled && !interactive {
+            // TextEdit's interactive flag alone does not cover keyboard
+            // activation of Clear, the outside action or a suggestion.
+            state.focus_pending |= focused;
+            let opacity = ui.opacity();
+            ui.disable();
+            ui.set_opacity(opacity);
+        }
         if !enabled {
+            if custom && ui.is_enabled() {
+                ui.disable();
+            }
             ui.memory_mut(|m| {
                 m.surrender_focus(edit_id);
                 m.surrender_focus(clear_id);
@@ -428,31 +499,10 @@ impl SearchBar<'_> {
         }
         let owner_id = Id::new(("search-back-owner", ui.ctx().viewport_id()));
         let back = state.back(ui, active, edit_id, clear_id, owner_id);
-        let empty = self.query.is_empty();
-        let (alpha, finish) = state.cleanup(ui, now, empty);
-        if finish {
-            ui.memory_mut(|m| m.surrender_focus(edit_id));
-        }
-
-        let colors = Colors::of(ui);
-        let rtl = ui.layout().prefer_right_to_left();
-        let ctx = ui.ctx().clone();
-        let fade = |id: Id, show: bool| {
-            ctx.animate_bool_with_time(id, show, if animate { 0.22 } else { 0. })
-        };
-        let progress = fade(key.with("visibility"), state.expanded);
-        let default_clear = self.trailing.is_none();
-        let clear_opacity = if default_clear {
-            fade(clear_id.with("visibility"), !empty)
-        } else {
-            0.
-        };
-        let reserve_clear = default_clear && (!empty || clear_opacity > 0.);
-        let start = self.leading.size();
-        let end = self.trailing.as_ref().map_or_else(
-            || vec2(if reserve_clear { CLEAR_WIDTH } else { 0. }, 0.),
-            Adornment::size,
-        );
+        let has_slots = self.outside.is_some() || self.content.is_some();
+        let progress = state
+            .visibility
+            .sample(ui, now, state.expanded, animate && has_slots);
         let width = self
             .width
             .unwrap_or(ui.available_width())
@@ -461,185 +511,65 @@ impl SearchBar<'_> {
         let action_width = self.outside.as_ref().map_or(0., |s| s.0.min(width));
         let outside = progress * action_width;
         let margin = self.margin.x.min((width - outside) * 0.5);
-        let field_width = (width - margin * 2. - outside).max(0.);
-        let default_style = TextStyles::of(ui).main.medium();
-        let style = self.style.unwrap_or(default_style);
-        let label_style = self.style.unwrap_or(TextStyle {
-            font_size: 17.,
-            ..default_style
-        });
-        let font = style.font_id(ui);
-        let tint = colors.on_surface_container_high;
-        let hint = if !state.expanded && empty {
-            self.hint
-        } else {
-            ""
-        };
-        let label = if !hint.is_empty() && field_width > 0. {
-            let dummy = Rect::from_min_size(egui::Pos2::ZERO, vec2(field_width, SEARCH_HEIGHT));
-            let (_, edit, _) = geometry(dummy, start.x, end.x, rtl);
-            (edit.width() > 0.).then(|| label_style.layout_galley(ui, hint, tint, edit.width()))
-        } else {
-            None
-        };
-        let height = crate::typography::platform_dp(ui, SEARCH_HEIGHT)
-            .max(start.y)
-            .max(end.y)
-            .max(style.line_height_for(ui))
-            .max(label_style.line_height_for(ui))
-            .max(ui.fonts(|fonts| fonts.row_height(&font)))
-            .max(label.as_ref().map_or(0., |g| g.size().y));
-        let (_, row) = ui.allocate_space(vec2(width, height + 2. * self.margin.y));
-        let field = Rect::from_min_size(
-            row.min + vec2(margin + if rtl { outside } else { 0. }, self.margin.y),
-            vec2(field_width, height),
-        );
-        let (leading, edit_rect, trailing) = geometry(field, start.x, end.x, rtl);
-        let background = self.background.unwrap_or(colors.surface_container_high);
-        if field.is_positive() {
-            fill_squircle(ui.painter(), field, height * 0.5, background);
-        }
-
-        // The surrounding padding and lens can focus the editor. Neither is
-        // another keyboard destination. Register the actual clear button last.
-        let pad = ui.interact(
-            field,
-            key.with("pad"),
-            Sense::click().difference(Sense::focusable_noninteractive()),
-        );
-        let mut edit = ui.new_child(
-            UiBuilder::new()
-                .max_rect(edit_rect)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        edit.shrink_clip_rect(edit_rect);
-        if !enabled {
-            edit.disable();
-        }
-        // Only the editable text fades during cleanup. The decorator uses
-        // its own theme tint and the same measured line box as the parent.
-        let decoration =
-            label.map(|label| hint::paint(&edit, edit_rect, rtl, label_style, tint, label));
-        let foreground = crate::text::content_color(ui);
-        let visuals = edit.visuals_mut();
-        visuals.selection.bg_fill = colors.primary.gamma_multiply(0.22);
-        visuals.selection.stroke.color = colors.primary;
-        visuals.text_cursor.stroke.color = colors.primary;
-        edit.multiply_opacity(alpha);
-        // Only the decoration disappears while editing. Retain the field's
-        // identity in focus and value-change events throughout the session.
-        let hint = hint::semantics(&edit, self.hint);
-        let (mut response, submitted, preediting) = edit_query(
-            &mut edit,
+        let layout = FieldLayout {
+            key,
             edit_id,
-            self.query,
+            clear_id,
+            width,
+            outside,
+            margin: vec2(margin, self.margin.y),
+            rtl: ui.layout().prefer_right_to_left(),
+            animate,
             interactive,
-            Margin::ZERO,
-            font,
-            |editor| {
-                editor
-                    .hint_text(hint)
-                    .text_color(foreground)
-                    .min_size(vec2(0., height))
-                    .vertical_align(Align::Center)
-                    .horizontal_align(if rtl { Align::Max } else { Align::Min })
-            },
-        );
-        if (preediting || !self.query.is_empty())
-            && let Some(commands) = decoration
-        {
-            hint::hide(&edit, commands);
-        }
-        if finish {
-            clear_value(self.query, &mut response, self.hint);
-        }
-        // A press and release may arrive together. TextEdit has already
-        // processed the press outside its own bounds by this point.
-        if interactive && pad.clicked() {
-            response.request_focus();
-        }
-        // Keep the action and suggestion IDs stable on the first keystroke.
-        // The editor can add text on the very frame the pointer targets Cancel.
-        let (leading, trailing, clear_opacity) = if default_clear && empty && !self.query.is_empty()
-        {
-            let (leading, _, trailing) = geometry(field, start.x, CLEAR_WIDTH, rtl);
-            (leading, trailing, fade(clear_id.with("visibility"), true))
-        } else {
-            (leading, trailing, clear_opacity)
         };
-        self.leading.show(ui, leading, false, enabled, tint);
-        let target = glyph(trailing, !rtl);
-        let clear = if let Some(content) = self.trailing {
-            ui.memory_mut(|m| m.surrender_focus(clear_id));
-            content.show(ui, trailing, true, enabled, tint);
-            None
-        } else if !self.query.is_empty() && target.is_positive() {
-            let mut button_ui = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(key.with("clear-area"))
-                    .max_rect(target),
-            );
-            if !enabled {
-                button_ui.disable();
-            }
-            let clear = SearchClearButton::new()
-                .content_description("Search Cleanup")
-                .show_at(&button_ui, clear_id, target, target.center(), clear_opacity);
-            if clear.clicked() {
-                clear_value(self.query, &mut response, self.hint);
-                response.request_focus();
-            }
-            response |= clear.clone();
-            Some(clear)
+        let outside = self.outside.take();
+        let content = self.content.take();
+        let controlled = self.expanded.is_some();
+        let InputRow {
+            row,
+            field,
+            response,
+            clear,
+            submitted,
+            activated,
+        } = if let Some(input) = self.input.take() {
+            layout.custom(
+                ui,
+                input,
+                SearchInput {
+                    query: self.query,
+                    id: custom_id,
+                    expanded: state.expanded,
+                },
+            )
         } else {
-            // Keep the outside action and results on their original IDs
-            // without constructing a child Ui for an absent clear button.
-            ui.skip_ahead_auto_ids(1);
-            ui.memory_mut(|m| m.surrender_focus(clear_id));
-            if reserve_clear {
-                paint_clear(ui, target, false, clear_opacity);
-            }
-            None
+            self.default_field(ui, &mut state, layout, now)
         };
-        if empty != self.query.is_empty() {
-            ui.ctx().request_repaint();
-        }
-        response.rect = row;
-        response.interact_rect = field.intersect(ui.clip_rect());
-        if response.has_focus() {
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(
-                    edit_id,
-                    egui::EventFilter {
-                        escape: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        ..Default::default()
-                    },
-                )
-            });
-        }
+        let edit_id = response.id;
+        state.custom_editor = custom.then_some(edit_id);
         let request = if back {
             Some(false)
-        } else if enabled
+        } else if interactive
             && !state.expanded
             && response.has_focus()
-            && (!state.had_focus || response.clicked() || pad.clicked())
+            && (!state.had_focus || activated)
         {
             Some(true)
         } else {
             None
         };
-        if self.expanded.is_none()
-            && let Some(next) = request
-        {
+        if !controlled && let Some(next) = request {
             state.transition(next, response.has_focus() || state.had_focus, now);
+            if custom && !next {
+                state.closing = None;
+                response.surrender_focus();
+            }
             state.focus_pending = false;
             ui.ctx().request_repaint();
         }
         state.had_focus = response.has_focus();
-        if progress > 0. {
-            Self::show_slots(ui, row, &mut state, progress, self.outside, self.content);
+        if progress > 0. || state.expanded {
+            Self::show_slots(ui, row, &mut state, progress, outside, content, enabled);
         }
         state.scope = state
             .expanded
@@ -670,6 +600,272 @@ impl SearchBar<'_> {
         }
     }
 
+    fn default_field(
+        self,
+        ui: &mut Ui,
+        state: &mut State,
+        layout: FieldLayout,
+        now: f64,
+    ) -> InputRow {
+        let FieldLayout {
+            key,
+            edit_id,
+            clear_id,
+            animate,
+            interactive,
+            ..
+        } = layout;
+        // Child Uis already inherit a disabled parent or a covering popup.
+        let enabled = self.enabled;
+        let (alpha, finish) = state.cleanup(ui, now, self.query.is_empty());
+        if finish {
+            ui.memory_mut(|m| m.surrender_focus(edit_id));
+        }
+        // The editor response carries the value-change event below. Measure
+        // the restored label and start the clear icon exit in this same pass.
+        let empty = finish || self.query.is_empty();
+
+        let colors = Colors::of(ui);
+        let rtl = layout.rtl;
+        let ctx = ui.ctx().clone();
+        let fade = |id: Id, show: bool| {
+            ctx.animate_bool_with_time(id, show, if animate { 0.22 } else { 0. })
+        };
+        let default_clear = self.trailing.is_none();
+        let clear_opacity = if default_clear {
+            fade(clear_id.with("visibility"), !empty)
+        } else {
+            0.
+        };
+        let reserve_clear = default_clear && (!empty || clear_opacity > 0.);
+        let start = self.leading.size();
+        let end = self.trailing.as_ref().map_or_else(
+            || vec2(if reserve_clear { CLEAR_WIDTH } else { 0. }, 0.),
+            Adornment::size,
+        );
+        let field_width = layout.field_width();
+        let default_style = TextStyles::of(ui).main.medium();
+        let style = self.style.unwrap_or(default_style);
+        let label_style = self.style.unwrap_or(TextStyle {
+            font_size: 17.,
+            ..default_style
+        });
+        let font = style.font_id(ui);
+        let tint = colors.on_surface_container_high;
+        let hint = if !state.expanded && empty {
+            self.hint
+        } else {
+            ""
+        };
+        let label = if !hint.is_empty() && field_width > 0. {
+            let dummy = Rect::from_min_size(egui::Pos2::ZERO, vec2(field_width, SEARCH_HEIGHT));
+            let (_, edit, _) = geometry(dummy, start.x, end.x, rtl);
+            (edit.width() > 0.).then(|| label_style.layout_galley(ui, hint, tint, edit.width()))
+        } else {
+            None
+        };
+        let height = crate::typography::platform_dp(ui, SEARCH_HEIGHT)
+            .max(start.y)
+            .max(end.y)
+            .max(style.line_height_for(ui))
+            .max(label_style.line_height_for(ui))
+            .max(ui.fonts(|fonts| fonts.row_height(&font)))
+            .max(label.as_ref().map_or(0., |g| g.size().y));
+        let (_, row) = ui.allocate_space(vec2(layout.width, height + 2. * self.margin.y));
+        let field = layout.field(row, height);
+        let background = self.background.unwrap_or(colors.surface_container_high);
+        if field.is_positive() {
+            fill_squircle(ui.painter(), field, height * 0.5, background);
+        }
+
+        // The surrounding padding and lens can focus the editor. Neither is
+        // another keyboard destination. Register the actual clear button last.
+        let pad = ui.interact(
+            field,
+            key.with("pad"),
+            Sense::click().difference(Sense::focusable_noninteractive()),
+        );
+        // The release can share a frame with the first keystroke or IME
+        // commit. Restore focus before TextEdit reads that batch.
+        if interactive && pad.clicked() {
+            ui.memory_mut(|m| m.request_focus(edit_id));
+        }
+        let first_insert = default_clear
+            && !reserve_clear
+            && interactive
+            && ui.memory(|m| m.has_focus(edit_id))
+            && may_insert(ui);
+        let (leading, edit_rect, trailing) = geometry(
+            field,
+            start.x,
+            if first_insert { CLEAR_WIDTH } else { end.x },
+            rtl,
+        );
+        let mut edit = ui.new_child(
+            UiBuilder::new()
+                .max_rect(edit_rect)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        edit.shrink_clip_rect(edit_rect);
+        if !enabled {
+            edit.disable();
+        }
+        // Only the editable text fades during cleanup. The decorator uses
+        // its own theme tint and the same measured line box as the parent.
+        let decoration =
+            label.map(|label| hint::paint(&edit, edit_rect, rtl, label_style, tint, label));
+        let foreground = crate::text::content_color(ui);
+        let visuals = edit.visuals_mut();
+        visuals.selection.bg_fill = colors.primary.gamma_multiply(0.22);
+        visuals.selection.stroke.color = colors.primary;
+        visuals.text_cursor.stroke.color = colors.primary;
+        edit.multiply_opacity(alpha);
+        // Only the decoration disappears while editing. Retain the field's
+        // identity in focus and value-change events throughout the session.
+        let hint = hint::semantics(&edit, self.hint);
+        // BasicTextField expands on a completed tap. egui selects text on
+        // pointer-down, even in an empty field. Preserve the click identity
+        // through release without activating search while a drag is undecided.
+        let holding = !state.expanded
+            && empty
+            && ui.input(|i| i.pointer.primary_down())
+            && !ui.memory(|m| m.has_focus(edit_id))
+            && ui
+                .ctx()
+                .read_response(edit_id)
+                .is_some_and(|r| r.is_pointer_button_down_on());
+        let editor_start = (default_clear && !empty && ui.input(|i| !i.events.is_empty()))
+            .then(|| hint::next(&edit));
+        let (mut response, submitted, preediting) = edit_query(
+            &mut edit,
+            edit_id,
+            self.query,
+            interactive && !holding,
+            Margin::ZERO,
+            font,
+            |editor| {
+                editor
+                    .hint_text(hint)
+                    .text_color(foreground)
+                    .min_size(vec2(0., height))
+                    .vertical_align(Align::Center)
+                    .horizontal_align(if rtl { Align::Max } else { Align::Min })
+            },
+        );
+        let editor_commands = editor_start.map(|start| start..hint::next(&edit));
+        if finish {
+            clear_value(self.query, &mut response, self.hint);
+        }
+        if (preediting || !self.query.is_empty())
+            && let Some(commands) = decoration
+        {
+            hint::hide(&edit, commands);
+        }
+        // A press and release may arrive together. TextEdit has already
+        // processed the press outside its own bounds by this point.
+        if interactive && pad.clicked() && !response.has_focus() {
+            response.request_focus();
+        }
+        // Keep the action and suggestion IDs stable on the first keystroke.
+        // The editor can add text on the very frame the pointer targets Cancel.
+        let (leading, trailing, clear_opacity) = if default_clear && empty && !self.query.is_empty()
+        {
+            let (leading, _, trailing) = geometry(field, start.x, CLEAR_WIDTH, rtl);
+            (leading, trailing, fade(clear_id.with("visibility"), true))
+        } else {
+            (leading, trailing, clear_opacity)
+        };
+        self.leading.show(ui, leading, false, enabled, tint);
+        let target = glyph(trailing, !rtl);
+        let clear = if let Some(content) = self.trailing {
+            ui.memory_mut(|m| m.surrender_focus(clear_id));
+            content.show(ui, trailing, true, enabled, tint);
+            None
+        } else if !self.query.is_empty() && target.is_positive() {
+            let mut button_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(key.with("clear-area"))
+                    .max_rect(target),
+            );
+            if !enabled {
+                button_ui.disable();
+            }
+            let clear = SearchClearButton::new()
+                .content_description("Search Cleanup")
+                .show_at(&button_ui, clear_id, target, target.center(), clear_opacity);
+            if clear.clicked() {
+                // Remove only the previous editor ink. Leading content
+                // and the clear button's own exit animation stay visible.
+                if let Some(commands) = editor_commands {
+                    hint::hide(&edit, commands);
+                }
+                clear_value(self.query, &mut response, self.hint);
+                // Compose Desktop drops editor focus on a mouse click. Keep
+                // keyboard activation and touch usable for the next query.
+                let mouse = clear.clicked_by(egui::PointerButton::Primary)
+                    && !ui.input(|input| {
+                        input.any_touches()
+                            || input.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::Touch {
+                                        phase: egui::TouchPhase::End,
+                                        ..
+                                    }
+                                )
+                            })
+                    });
+                if mouse {
+                    response.surrender_focus();
+                } else {
+                    response.request_focus();
+                }
+            }
+            response |= clear.clone();
+            Some(clear)
+        } else {
+            // Keep the outside action and results on their original IDs
+            // without constructing a child Ui for an absent clear button.
+            ui.skip_ahead_auto_ids(1);
+            ui.memory_mut(|m| m.surrender_focus(clear_id));
+            if reserve_clear {
+                paint_clear(ui, target, false, clear_opacity);
+            }
+            None
+        };
+        if empty != self.query.is_empty() {
+            ui.ctx().request_repaint();
+        }
+        response.rect = row;
+        response.interact_rect = field.intersect(ui.clip_rect());
+        if response.has_focus() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    edit_id,
+                    egui::EventFilter {
+                        escape: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        ..Default::default()
+                    },
+                )
+            });
+        } else if ui.memory(|m| m.has_focus(edit_id)) {
+            // egui still writes the logically focused editor's cursor
+            // while the window is inactive. Keep focus for its return.
+            ui.output_mut(|o| o.ime = None);
+        }
+        let activated = response.clicked() || pad.clicked();
+        InputRow {
+            row,
+            field,
+            response,
+            clear,
+            submitted,
+            activated,
+        }
+    }
+
     fn show_slots(
         ui: &mut Ui,
         row: Rect,
@@ -677,6 +873,7 @@ impl SearchBar<'_> {
         progress: f32,
         action: Option<(f32, Slot<'_>)>,
         content: Option<Slot<'_>>,
+        enabled: bool,
     ) {
         let rtl = ui.layout().prefer_right_to_left();
         let width = row.width();
@@ -696,7 +893,7 @@ impl SearchBar<'_> {
                 Layout::left_to_right(Align::Center)
             }));
             slot.shrink_clip_rect(row.intersect(bounds));
-            if !state.expanded {
+            if !enabled || !state.expanded || progress <= 0. {
                 let opacity = slot.opacity();
                 slot.disable();
                 slot.set_opacity(opacity);
@@ -710,7 +907,7 @@ impl SearchBar<'_> {
             rect.min.y = row.bottom();
             let mut body = ui.new_child(UiBuilder::new().max_rect(rect));
             body.multiply_opacity(progress);
-            if !state.expanded {
+            if !enabled || !state.expanded || progress <= 0. {
                 let opacity = body.opacity();
                 body.disable();
                 body.set_opacity(opacity);

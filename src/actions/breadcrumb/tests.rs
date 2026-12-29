@@ -485,6 +485,22 @@ fn breadcrumb_theme_uses_only_body_size_and_keeps_explicit_weights() {
 }
 
 #[test]
+fn breadcrumb_opacity_replaces_the_translucent_theme_alpha() {
+    let dark = BreadcrumbBarColors::from(Colors::fixed(true));
+    assert_eq!(dark.color, Color32::from_white_alpha(140));
+    assert_eq!(dark.background_color, Color32::from_white_alpha(26));
+
+    let mut custom = Colors::fixed(false);
+    custom.primary = Color32::BLUE.gamma_multiply(0.5);
+    let colors = BreadcrumbBarColors::from(custom);
+    assert_eq!(
+        colors.highlight_background_color,
+        Color32::BLUE.gamma_multiply(0.2)
+    );
+    assert_eq!(colors.highlight_color, custom.primary);
+}
+
+#[test]
 fn fixed_and_monet_selection_use_primary_and_container_roles() {
     for dark in [false, true] {
         let theme = Colors::fixed(dark);

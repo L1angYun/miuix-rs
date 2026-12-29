@@ -35,9 +35,17 @@ pub fn search_capture(ui: &egui::Ui, texture: egui::TextureId) -> egui::PaintCal
     }
 }
 
-pub fn dialog_capture(ui: &egui::Ui) {
-    ui.painter()
-        .add(marker(ui.ctx().screen_rect(), blur::Boundary::BeforeScrim));
+pub fn dialog_backdrop(painter: &egui::Painter, scrim: egui::Color32) {
+    painter.add(marker(
+        painter.ctx().screen_rect(),
+        blur::Boundary::BeforeScrim(scrim),
+    ));
+}
+
+#[cfg(test)]
+fn dialog_capture(ui: &egui::Ui) {
+    // Raw page capture for callers of GlassDialog::before_scrim.
+    dialog_backdrop(ui.painter(), egui::Color32::TRANSPARENT);
 }
 
 /// Composite the shapes since `slot` at native resolution. The page and
@@ -211,8 +219,10 @@ pub fn popup_filter(
     radius_px: f32,
 ) {
     let opacity = opacity.clamp(0., 1.);
-    let radius = if radius_px > 0.5 {
-        radius_px.min(50.)
+    // The source blur goes up to 50 px before the transform. During
+    // dismissal the enlarged anchor can cover several times that width.
+    let radius = if radius_px.is_finite() && radius_px > 0.5 {
+        radius_px
     } else {
         0.
     };
@@ -297,6 +307,9 @@ pub struct Gpu {
     renderer: Renderer,
     blur: Option<blur::Blur>,
     about: about::Cache,
+    // Drained before presentation. Keep only CPU storage across frames.
+    captures: Vec<blur::Capture>,
+    clips: SceneClips,
 }
 
 impl Gpu {
@@ -348,6 +361,8 @@ impl Gpu {
             renderer,
             blur: None,
             about: about::Cache::default(),
+            captures: Vec::new(),
+            clips: SceneClips::default(),
         })
     }
 
@@ -455,6 +470,18 @@ impl Gpu {
         output: egui::FullOutput,
         recorder: &mut impl blur::work::Recorder,
     ) {
+        self.submit(texture, size, ctx, output, recorder, None);
+    }
+
+    fn submit(
+        &mut self,
+        texture: &wgpu::Texture,
+        size: [u32; 2],
+        ctx: &egui::Context,
+        output: egui::FullOutput,
+        recorder: &mut impl blur::work::Recorder,
+        readback: Option<wgpu::TexelCopyBufferInfo<'_>>,
+    ) {
         let screen = ScreenDescriptor {
             size_in_pixels: size,
             pixels_per_point: output.pixels_per_point,
@@ -509,21 +536,22 @@ impl Gpu {
             } else {
                 crate::effects::Config::get(ctx)
             };
-            let captures = blur.prepare(
+            blur.prepare(
                 &self.device,
                 &self.queue,
                 &mut self.renderer,
                 &mut jobs,
                 blur::FrameEffects::new(config, overlay, scheme, dark),
+                &mut self.captures,
             );
-            Some((scene, captures))
+            Some(scene)
         } else {
             if let Some(blur) = &mut self.blur {
                 blur.release(&mut self.renderer);
             }
             None
         };
-        let mut commands =
+        let commands =
             self.renderer
                 .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
         // Every capture is a prefix of this same vertex/index upload. A later
@@ -549,28 +577,24 @@ impl Gpu {
                 .forget_lifetime();
             renderer.render(&mut pass, jobs, &screen);
         };
-        if let Some((scene, captures)) = filters {
-            let blur = self.blur.as_ref().expect("prepared blur");
+        if let Some(scene) = filters {
+            let blur = self.blur.as_mut().expect("prepared blur");
             // Only mesh prefixes in this same frame can be extended. A callback
             // can change the framebuffer or draw outside its declared bounds.
             let mesh_only = !blur.full_region
                 && jobs
                     .iter()
                     .all(|j| matches!(&j.primitive, egui::epaint::Primitive::Mesh(_)));
-            let count = captures.len();
+            let count = self.captures.len();
             let mut rendered = None;
-            let mut clips = Vec::new();
-            for (i, capture) in captures.into_iter().enumerate() {
+            let clips = &mut self.clips;
+            for (i, capture) in self.captures.drain(..).enumerate() {
                 if let Some(start) = capture.isolated_from {
                     rendered = None;
                     // egui-wgpu indexes its shared buffers from the first mesh.
                     // Empty scissors preserve these indices without replaying
                     // the page into the bar's transparent render target.
-                    clips.extend(
-                        jobs[..start]
-                            .iter_mut()
-                            .map(|job| std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO)),
-                    );
+                    clips.hide_prefix(&mut jobs, start);
                     draw(
                         &mut encoder,
                         &self.renderer,
@@ -578,9 +602,6 @@ impl Gpu {
                         &jobs[..capture.index],
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     );
-                    for (job, clip) in jobs.iter_mut().zip(clips.drain(..)) {
-                        job.clip_rect = clip;
-                    }
                     // Later captures and the final render see only the filtered quad.
                     for job in &mut jobs[start..capture.index] {
                         job.clip_rect = egui::Rect::ZERO;
@@ -589,30 +610,29 @@ impl Gpu {
                     // A scrim can refer to an earlier page. Restart in that case.
                     let previous = rendered.filter(|&end| end <= capture.index);
                     recorder.scene(capture.index, previous);
-                    if previous != Some(capture.index) {
-                        let load = if let Some(end) = previous {
-                            clips.extend(jobs[..end].iter_mut().map(|job| {
-                                std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO)
-                            }));
+                    // Only the last read can leave the rest of the scene stale.
+                    // The area includes the reduction's padded input, not just the bar.
+                    let area = if mesh_only && i + 1 == count {
+                        blur.scene_clip(&capture)
+                    } else {
+                        None
+                    };
+                    if previous.is_none_or(|end| {
+                        scene_extension_needed(
+                            &jobs[end..capture.index],
+                            area,
+                            screen.pixels_per_point,
+                        )
+                    }) {
+                        clips.hide_prefix(&mut jobs, previous.unwrap_or_default());
+                        let load = if previous.is_some() {
                             wgpu::LoadOp::Load
                         } else {
-                            if mesh_only
-                                && i + 1 == count
-                                && let Some(area) = blur.scene_clip(&capture)
-                            {
-                                // The final capture cannot invalidate a later full-scene read.
-                                clips.extend(jobs[..capture.index].iter_mut().map(|job| {
-                                    let clip = job.clip_rect.intersect(area);
-                                    let clip = if clip.is_positive() {
-                                        clip
-                                    } else {
-                                        egui::Rect::ZERO
-                                    };
-                                    std::mem::replace(&mut job.clip_rect, clip)
-                                }));
-                            }
                             wgpu::LoadOp::Clear(wgpu::Color::WHITE)
                         };
+                        if let Some(area) = area {
+                            clips.limit_last(&mut jobs[..capture.index], area);
+                        }
                         draw(
                             &mut encoder,
                             &self.renderer,
@@ -620,16 +640,15 @@ impl Gpu {
                             &jobs[..capture.index],
                             load,
                         );
-                        for (job, clip) in jobs.iter_mut().zip(clips.drain(..)) {
-                            job.clip_rect = clip;
-                        }
                     }
                     rendered = mesh_only.then_some(capture.index);
                 }
                 if capture.direct.is_none() {
+                    // The filter only reads jobs starting at capture.index.
                     blur.apply(&mut encoder, &mut jobs, capture, recorder);
                 }
             }
+            clips.hide_prefix(&mut jobs, 0);
         }
         let view = texture.create_view(&Default::default());
         draw(
@@ -639,8 +658,15 @@ impl Gpu {
             &jobs,
             wgpu::LoadOp::Clear(wgpu::Color::WHITE),
         );
-        commands.push(encoder.finish());
-        self.queue.submit(commands);
+        if let Some(destination) = readback {
+            // The color attachment has been stored. Encode the copy after
+            // that pass on the same queue timeline as the draw.
+            encoder.copy_texture_to_buffer(texture.as_image_copy(), destination, texture.size());
+        }
+        // egui returns an empty Vec on mesh-only frames. Preserve any
+        // callback commands in order without growing that Vec for our pass.
+        self.queue
+            .submit(commands.into_iter().chain([encoder.finish()]));
         for id in output.textures_delta.free {
             self.renderer.free_texture(&id);
         }
@@ -698,27 +724,21 @@ impl Gpu {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        self.paint(&texture, size, ctx, output);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PNG readback"),
             size: bytes,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(pitch),
-                    rows_per_image: None,
-                },
+        let destination = wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: None,
             },
-            texture.size(),
-        );
-        self.queue.submit([encoder.finish()]);
+        };
+        self.submit(&texture, size, ctx, output, &mut (), Some(destination));
         let (tx, rx) = mpsc::channel();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -735,10 +755,160 @@ impl Gpu {
     }
 }
 
+// Successive captures usually extend the same scene. Leave the consumed
+// prefix hidden until a rewind, an overlapping isolated group or presentation.
+// The saved clips always correspond to jobs[0..saved.len()].
+#[derive(Default)]
+struct SceneClips {
+    saved: Vec<egui::Rect>,
+}
+
+impl SceneClips {
+    fn hide_prefix(&mut self, jobs: &mut [egui::ClippedPrimitive], end: usize) {
+        let old = self.saved.len();
+        if end < old {
+            for (job, clip) in jobs[end..old].iter_mut().zip(self.saved.drain(end..)) {
+                job.clip_rect = clip;
+            }
+        } else {
+            self.saved.extend(
+                jobs[old..end]
+                    .iter_mut()
+                    .map(|job| std::mem::replace(&mut job.clip_rect, egui::Rect::ZERO)),
+            );
+        }
+    }
+
+    // Only the last capture can narrow the remaining clips before restore.
+    fn limit_last(&mut self, jobs: &mut [egui::ClippedPrimitive], area: egui::Rect) {
+        let start = self.saved.len();
+        self.saved.extend(jobs[start..].iter_mut().map(|job| {
+            let clip = job.clip_rect.intersect(area);
+            let clip = if clip.is_positive() {
+                clip
+            } else {
+                egui::Rect::ZERO
+            };
+            std::mem::replace(&mut job.clip_rect, clip)
+        }));
+    }
+}
+
+// The previous prefix already covers the whole scene. If the new meshes
+// cannot reach the last filter's input, omit its attachment Load/Store pass.
+// The filter itself and the final presentation still run on every frame.
+fn scene_extension_needed(
+    delta: &[egui::ClippedPrimitive],
+    area: Option<egui::Rect>,
+    density: f32,
+) -> bool {
+    let Some(area) = area else {
+        return !delta.is_empty();
+    };
+    delta.iter().any(|job| {
+        let egui::epaint::Primitive::Mesh(mesh) = &job.primitive else {
+            return true;
+        };
+        let clip = job.clip_rect.intersect(area);
+        if !clip.is_positive() {
+            return false;
+        }
+        // Mesh vertices already include feathering. Allow another physical
+        // pixel for rasterization and the renderer's rounded scissors.
+        let bounds = mesh.calc_bounds();
+        !bounds.is_finite() || bounds.intersects(clip.expand(density.recip()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn readback_copies_the_current_pass_and_strips_row_padding() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        for (width, color) in [
+            (67, Color32::RED),
+            (64, Color32::BLUE),
+            (67, Color32::GREEN),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 3.));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                        screen.expand(1.),
+                        0.,
+                        color,
+                    );
+                },
+            );
+            let bytes = gpu.readback([width, 3], &ctx, output)?;
+            assert_eq!(bytes.len(), 4 * width as usize * 3);
+            let (pixels, remainder) = bytes.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert!(pixels.iter().all(|p| *p == color.to_array()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn expanded_rail_captures_the_page_surface_before_any_shared_glass() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let size = [1280, 800];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32));
+        let mut sample = |name, dark| -> Result<Vec<u8>> {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let mut demo = crate::demo::Demo::new(0, dark, false);
+            demo.fixed_theme();
+            demo.routes.open(name)?;
+            let mut output = egui::FullOutput::default();
+            for frame in 0..=5 {
+                output.append(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(frame) / 60.),
+                        ..Default::default()
+                    },
+                    |ctx| demo.show(ctx),
+                ));
+            }
+            let pixels = gpu.readback(size, &ctx, output)?;
+            // This band is below every destination and clear of the rail rim.
+            Ok((510..700)
+                .flat_map(|y| {
+                    let row = y * size[0] as usize;
+                    pixels[(row + 56) * 4..(row + 202) * 4].iter().copied()
+                })
+                .collect())
+        };
+        for dark in [true, false] {
+            let reference = sample("Navigation test", dark)?;
+            let actual = sample("Glass Component", dark)?;
+            assert!(
+                reference
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|c| c[3] == 255 && (c[0] < 128) == dark)
+            );
+            assert!(
+                reference == actual,
+                "dark={dark}, expected {:?}, got {:?}",
+                &reference[..4],
+                &actual[..4]
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
@@ -750,6 +920,7 @@ mod tests {
             screen,
             Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         );
+        let mut capture_storage = None;
         let mut draw = |full, isolated, count| {
             gpu.blur
                 .get_or_insert_with(|| blur::Blur::new(&gpu.device))
@@ -773,11 +944,140 @@ mod tests {
                     }
                 },
             );
-            gpu.readback([257, 193], &ctx, output)
+            let image = gpu.readback([257, 193], &ctx, output);
+            assert!(gpu.captures.is_empty() && gpu.clips.saved.is_empty());
+            if !isolated && count == 3 {
+                assert!(gpu.captures.capacity() >= count);
+                let ptr = gpu.captures.as_ptr();
+                if let Some(first) = capture_storage.replace(ptr) {
+                    assert_eq!(first, ptr);
+                }
+            }
+            image
         };
         for (isolated, count) in [(false, 1), (false, 3), (true, 3)] {
             assert!(draw(false, isolated, count)? == draw(true, isolated, count)?);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scene_clips_extend_rewind_and_restore_without_reviving_isolated_content() {
+        let mut original =
+            [0., 10., 20., 30., 40.].map(|x| Rect::from_min_size(pos2(x, 0.), vec2(10., 10.)));
+        let mut jobs = original.map(|clip_rect| egui::ClippedPrimitive {
+            clip_rect,
+            primitive: egui::epaint::Primitive::Mesh(Mesh::default()),
+        });
+        let mut clips = SceneClips::default();
+        for end in [1, 3, 3, 2, 0, 5, 0] {
+            clips.hide_prefix(&mut jobs, end);
+            assert_eq!(clips.saved, original[..end]);
+            assert!(jobs[..end].iter().all(|job| job.clip_rect == Rect::ZERO));
+            assert_eq!(
+                jobs.each_ref().map(|job| job.clip_rect)[end..],
+                original[end..]
+            );
+        }
+        let storage = clips.saved.as_ptr();
+        // An isolated pass rewinds into the hidden prefix, then permanently
+        // hides its contents. A later ordinary capture starts from scratch.
+        clips.hide_prefix(&mut jobs, 4);
+        clips.hide_prefix(&mut jobs, 2);
+        assert_eq!(jobs[2].clip_rect, original[2]);
+        jobs[2].clip_rect = Rect::ZERO;
+        original[2] = Rect::ZERO;
+        clips.hide_prefix(&mut jobs, 0);
+        assert_eq!(jobs.each_ref().map(|job| job.clip_rect), original);
+
+        clips.hide_prefix(&mut jobs, 1);
+        let area = Rect::from_min_max(pos2(35., 0.), pos2(45., 5.));
+        clips.limit_last(&mut jobs[..4], area);
+        assert!(jobs[..3].iter().all(|job| job.clip_rect == Rect::ZERO));
+        assert_eq!(jobs[3].clip_rect, original[3].intersect(area));
+        assert_eq!(jobs[4].clip_rect, original[4]);
+        clips.hide_prefix(&mut jobs, 0);
+        assert_eq!(jobs.each_ref().map(|job| job.clip_rect), original);
+        assert!(clips.saved.is_empty());
+        assert_eq!(clips.saved.as_ptr(), storage);
+    }
+
+    #[test]
+    fn final_scene_extension_respects_coverage_and_rounded_scissors() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200., 400.));
+        let area = Rect::from_min_max(pos2(8., 310.), pos2(192., 400.));
+        let job = |bounds, clip_rect| {
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(bounds, Color32::RED);
+            egui::ClippedPrimitive {
+                clip_rect,
+                primitive: egui::epaint::Primitive::Mesh(mesh),
+            }
+        };
+        let header = Rect::from_min_size(Pos2::ZERO, vec2(200., 80.));
+        let delta = [job(header, screen), job(screen, header)];
+        assert!(!scene_extension_needed(&delta, Some(area), 1.75));
+        assert!(scene_extension_needed(&delta, None, 1.75));
+        assert!(!scene_extension_needed(&[], None, 1.75));
+        let edge = Rect::from_min_max(pos2(8., 306.), pos2(10., 309.75));
+        assert!(scene_extension_needed(
+            &[job(edge, screen)],
+            Some(area),
+            1.75
+        ));
+        assert!(scene_extension_needed(
+            &[job(screen, screen)],
+            Some(area),
+            1.75
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn final_scene_extension_matches_full_replay_with_and_without_halo_ink() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        let density = 1.75;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(257., 513.) / density);
+        let uv = egui::emath::RectTransform::from_to(
+            screen,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        );
+        let band = |y, h| Rect::from_min_size(pos2(8., y) / density, vec2(241., h) / density);
+        let mut draw = |full, ink| {
+            gpu.blur
+                .get_or_insert_with(|| blur::Blur::new(&gpu.device))
+                .full_region = full;
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let frame = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(screen, 0., Color32::BLUE);
+                let top = band(9., 48.);
+                p.image(NAV_GLASS, top, uv.transform_rect(top), Color32::WHITE);
+                p.rect_filled(band(70., 12.), 0., Color32::GREEN);
+                if ink {
+                    // Only the kernel halo, never the bar's own rectangle.
+                    p.rect_filled(band(376., 30.), 0., Color32::RED);
+                }
+                let bottom = band(409., 82.);
+                p.image(NAV_BLUR, bottom, uv.transform_rect(bottom), Color32::WHITE);
+            });
+            gpu.readback([257, 513], &ctx, frame)
+        };
+        let header_only = draw(false, false)?;
+        assert!(header_only == draw(true, false)?);
+        let with_ink = draw(false, true)?;
+        assert!(with_ink == draw(true, true)?);
+        let red = 4 * (412 * 257 + 128);
+        assert!(with_ink[red] > header_only[red]);
         Ok(())
     }
 
@@ -968,6 +1268,52 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn dialog_scrim_matches_a_predimmed_source_before_glass_tint() -> Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320., 240.));
+        let mut open = true;
+        let mut render = |color, dim| -> Result<Vec<u8>> {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    ctx.layer_painter(egui::LayerId::background())
+                        .rect_filled(screen, 0., color);
+                    miuix::GlassDialog::new("")
+                        .large_screen(true)
+                        .max_width(160.)
+                        .stroke(false)
+                        .enable_window_dim(dim)
+                        .dim_color(Color32::from_black_alpha(102))
+                        .backdrop_texture(OVERLAY_GLASS)
+                        .capture_backdrop(dialog_backdrop)
+                        .show(ctx, &mut open, |ui| {
+                            ui.allocate_space(vec2(100., 56.));
+                        });
+                },
+            );
+            gpu.readback([320, 240], &ctx, output)
+        };
+        let base = Color32::from_rgb(160, 120, 80);
+        render(base, false)?;
+        let clear = render(base, false)?;
+        let dimmed = render(base, true)?;
+        let expected = render(Color32::from_rgb(96, 72, 48), false)?;
+        let center = (120 * 320 + 160) * 4;
+        assert_ne!(dimmed[center], clear[center]);
+        for i in center..center + 4 {
+            assert!(dimmed[i].abs_diff(expected[i]) <= 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn dialog_glass_captures_the_page_before_its_own_scrim() -> Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
         let ctx = egui::Context::default();
@@ -1131,6 +1477,28 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn enlarged_popup_icon_passes_its_full_sigma_to_the_renderer() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            let p = ctx.layer_painter(egui::LayerId::background());
+            let panel = Rect::from_min_size(pos2(80., 60.), vec2(240., 180.));
+            let slot = p.add(egui::Shape::Noop);
+            p.circle_filled(panel.center(), 20., Color32::WHITE);
+            popup_filter(&p, slot, panel, 0.25, 50. * 0.75 * 3.);
+        });
+        let sigma = output.shapes.iter().find_map(|entry| {
+            let egui::Shape::Callback(cb) = &entry.shape else {
+                return None;
+            };
+            match cb.callback.downcast_ref::<blur::Boundary>()? {
+                blur::Boundary::Bar { sigma_px } => Some(*sigma_px),
+                _ => None,
+            }
+        });
+        assert_eq!(sigma, Some(isolated_sigma(112.5)));
     }
 
     #[test]

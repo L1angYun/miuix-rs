@@ -7,7 +7,7 @@
 use crate::{
     Colors, SearchClearButton, Symbol,
     glass_popup::GlassPopupFilter,
-    input::transform::{cancel_query_escape, edit_query, reset_query},
+    input::query::{edit_query, may_insert, prepare_query_escape, reset_query},
     symbols::SymbolWeights,
     typography::TextStyles,
 };
@@ -21,43 +21,6 @@ use std::{hash::Hash, sync::Arc};
 pub(crate) mod hint;
 mod pill;
 
-pub(crate) fn prepare_query_escape(ctx: &Context, edit: Id) {
-    // The first Escape after focus can precede egui's focus lock. Restore
-    // only that editor so a composing query cancels the candidate first.
-    if !ctx.input(|i| i.focused && i.key_pressed(Key::Escape)) {
-        return;
-    }
-    if ctx.memory(|m| m.focused().is_none() && m.had_focus_last_frame(edit)) {
-        ctx.memory_mut(|m| m.request_focus(edit));
-    }
-    cancel_query_escape(ctx, edit);
-}
-
-pub(crate) fn consume_system_back(ctx: &Context) -> bool {
-    ctx.input_mut(|i| {
-        if !i.focused {
-            return false;
-        }
-        let browser = i.consume_key(Modifiers::NONE, Key::BrowserBack);
-        // The aggregate button flag stays true throughout the pass. A
-        // second search must not handle an already consumed navigation tap.
-        let before = i.events.len();
-        if i.pointer.button_pressed(PointerButton::Extra1) {
-            i.events.retain(|e| {
-                !matches!(
-                    e,
-                    Event::PointerButton {
-                        button: PointerButton::Extra1,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
-        }
-        browser || i.events.len() != before
-    })
-}
-
 /// Pairs Escape presses with releases for a single search overlay.
 ///
 /// Store one per overlay and reset it when expansion changes. A higher layer
@@ -68,6 +31,41 @@ pub struct SearchEscape {
 }
 
 impl SearchEscape {
+    /// Consume system Back on the active search layer. Only a fresh key or
+    /// mouse press dismisses search. A held key can outlive the popup that
+    /// consumed its first press, and the aggregate pointer flag survives
+    /// removal of the corresponding input event.
+    pub fn consume_system_back(ctx: &Context) -> bool {
+        ctx.input_mut(|input| {
+            if !input.focused {
+                return false;
+            }
+            let mut fresh = false;
+            input.events.retain(|event| match *event {
+                Event::Key {
+                    key: Key::BrowserBack,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if modifiers.matches_logically(Modifiers::NONE) => {
+                    fresh |= !repeat;
+                    false
+                }
+                Event::PointerButton {
+                    button: PointerButton::Extra1,
+                    pressed: true,
+                    ..
+                } => {
+                    fresh = true;
+                    false
+                }
+                _ => true,
+            });
+            fresh
+        })
+    }
+
     /// Call each frame with `active` true only for the expanded, topmost
     /// search without an open popup. An interrupted gesture is discarded.
     /// System Back is handled independently on press.
@@ -188,6 +186,7 @@ struct Transition {
     from: Sample,
     expanded: bool,
     start: Option<f64>,
+    awaiting_frame: bool,
     focus_pending: bool,
     ime_hidden: bool,
     ime: Option<egui::output::IMEOutput>,
@@ -239,6 +238,9 @@ impl Transition {
     fn sample(&self, now: f64, animate: bool) -> Sample {
         // Geometry is the last track to finish. The app bar and page also
         // sample this transition while the overlay stays closed.
+        if self.awaiting_frame && animate {
+            return self.from;
+        }
         let Some(start) = self.start.filter(|_| animate) else {
             return Sample::endpoint(self.expanded);
         };
@@ -265,6 +267,7 @@ impl Transition {
 
     fn switch(&mut self, expanded: bool, now: f64, animate: bool) {
         self.from = self.sample(now, animate);
+        self.awaiting_frame = false;
         self.expanded = expanded;
         self.start = (animate && self.from != Sample::endpoint(expanded)).then_some(now);
         self.focus_pending = expanded;
@@ -316,6 +319,7 @@ pub struct GlassSearchOverlay<'a> {
     rtl: bool,
     search_icon: Symbol,
     close_icon: Symbol,
+    defer_entry: bool,
 }
 
 impl<'a> GlassSearchOverlay<'a> {
@@ -346,12 +350,21 @@ impl<'a> GlassSearchOverlay<'a> {
             shadow: true,
             rtl: false,
             search_icon: Symbol::Search,
-            close_icon: Symbol::Close1,
+            close_icon: Symbol::Close,
+            defer_entry: false,
         }
     }
 
     pub fn label(mut self, label: &'a str) -> Self {
         self.label = label;
+        self
+    }
+
+    /// If the page requested search during this frame, start the entry
+    /// animation on the next frame clock tick. The modal and editor still
+    /// mount immediately. This has no effect with reduced motion.
+    pub fn defer_entry(mut self, defer: bool) -> Self {
+        self.defer_entry = defer;
         self
     }
 
@@ -642,7 +655,8 @@ impl<'a> GlassSearchOverlay<'a> {
         let p = Colors::of(ui);
         let hint = p.on_surface_container_high;
         let was_empty = query.is_empty();
-        let (lens, text, target) = self.editor_parts(rect, !was_empty, ui.pixels_per_point());
+        let reserve_clear = !was_empty || (active && may_insert(ui));
+        let (lens, text, target) = self.editor_parts(rect, reserve_clear, ui.pixels_per_point());
         let pad = ui.interact(
             rect,
             id.with("pad"),
@@ -673,7 +687,10 @@ impl<'a> GlassSearchOverlay<'a> {
         visuals.selection.bg_fill = p.primary.gamma_multiply(0.22);
         visuals.selection.stroke.color = p.primary;
         visuals.text_cursor.stroke.color = p.primary;
-        if active && state.focus_pending && !ui.is_sizing_pass() {
+        let restoring = active && state.focus_pending && !ui.is_sizing_pass();
+        // A click on the decorator can return focus from a result or Cancel.
+        // Text arriving with that release belongs to the query already.
+        if restoring || (active && pad.clicked()) {
             ui.memory_mut(|m| m.request_focus(id));
             state.focus_pending = false;
         }
@@ -696,8 +713,8 @@ impl<'a> GlassSearchOverlay<'a> {
             let galley = style.layout_galley(ui, self.label, hint, slot.width());
             hint::paint(ui, slot, self.rtl, style, hint, galley)
         };
-        let decoration = was_empty.then(|| draw_hint(&edit, text));
-        let editor_start = (!was_empty).then(|| hint::next(&edit));
+        let decoration = (!reserve_clear).then(|| draw_hint(&edit, text));
+        let editor_start = reserve_clear.then(|| hint::next(&edit));
         let label = hint::semantics(&edit, self.label);
         let (mut field, submitted, preediting) =
             edit_query(&mut edit, id, query, active, margin, font, |editor| {
@@ -717,7 +734,7 @@ impl<'a> GlassSearchOverlay<'a> {
         field.interact_rect = rect.intersect(ui.clip_rect());
         // egui blurs on pointer down. A drag through the results should
         // leave the keyboard alone, and a background tap only hides it.
-        if (active && pad.clicked()) || (keep_focus && ui.memory(|m| m.focused().is_none())) {
+        if keep_focus && ui.memory(|m| m.focused().is_none()) {
             field.request_focus();
             ui.ctx().request_repaint();
         }
@@ -740,7 +757,7 @@ impl<'a> GlassSearchOverlay<'a> {
             || pad.clicked()
             || field.clicked()
             || field.changed()
-            || field.gained_focus()
+            || (field.gained_focus() && !restoring)
         {
             state.ime_hidden = false;
         }
@@ -768,7 +785,8 @@ impl<'a> GlassSearchOverlay<'a> {
             && (!preediting || clear.is_some())
             && let Some(start) = editor_start
         {
-            // A nonempty value became empty after the clear action was built.
+            // Clearing, deleting or a batch that inserted nothing leaves
+            // the full width for the hint.
             let cleared = clear.is_some();
             if cleared {
                 // The old value and clear button were painted before the tap.
@@ -785,9 +803,12 @@ impl<'a> GlassSearchOverlay<'a> {
         if was_empty != query.is_empty() || submitted {
             ui.ctx().request_repaint();
         }
-        if active && field.has_focus() {
+        // TextEdit still writes IME bounds for a logically focused editor
+        // while the window is inactive. Keep the last keyboard intent.
+        if active && ui.memory(|m| m.has_focus(id)) {
+            let hide = state.ime_hidden || !ui.input(|i| i.focused);
             ui.output_mut(|o| {
-                if state.ime_hidden {
+                if hide {
                     o.ime = None;
                 } else if keep_focus && o.ime.is_none() {
                     // Carry the last cursor bounds through the press frame.
@@ -814,10 +835,20 @@ impl<'a> GlassSearchOverlay<'a> {
         let animate = ctx.style().animation_time > 0.;
         let previous = self.transition(ctx);
         let mut state = previous.unwrap_or_default();
-        state.frame = ctx.cumulative_frame_nr();
+        let frame = ctx.cumulative_frame_nr();
+        // A second layout pass is still part of the triggering frame.
+        if state.awaiting_frame && (state.frame != frame || !animate) {
+            state.awaiting_frame = false;
+            state.start = animate.then_some(now);
+        }
+        state.frame = frame;
         let edit_id = self.id.with("query");
         if previous.is_none() || state.expanded != *expanded {
             state.switch(*expanded, now, animate);
+            if self.defer_entry && *expanded && state.start.is_some() {
+                state.awaiting_frame = true;
+                state.start = None;
+            }
             query.clear();
             reset_query(ctx, edit_id);
             if !*expanded && previous.is_some() {
@@ -827,7 +858,9 @@ impl<'a> GlassSearchOverlay<'a> {
         // The shield can disappear before the page finishes restoring its
         // scale or opacity, especially after an interrupted opening. Keep
         // the page moving, but never re-arm a tween after reduced motion.
-        if let Some(start) = state.start {
+        if state.awaiting_frame {
+            ctx.request_repaint();
+        } else if let Some(start) = state.start {
             if animate && ((now - start) as f32) < Transition::DURATION {
                 ctx.request_repaint();
             } else {
@@ -876,7 +909,7 @@ impl<'a> GlassSearchOverlay<'a> {
             prepare_query_escape(ctx, edit_id);
         }
         let escape = state.escape.released(ctx, active);
-        let back = active && consume_system_back(ctx);
+        let back = active && SearchEscape::consume_system_back(ctx);
         let modal = Modal::new(self.id)
             .area(area)
             .frame(Frame::NONE)
@@ -885,7 +918,10 @@ impl<'a> GlassSearchOverlay<'a> {
                 let p = Colors::of(ui);
                 ui.set_min_size(screen.size());
                 ui.set_clip_rect(screen);
-                if !state.expanded {
+                if !active {
+                    // Scope the input guard to the results as well as the
+                    // header. A focused result can be clicked with Enter.
+                    state.focus_pending |= state.expanded && ui.memory(|m| m.has_focus(edit_id));
                     let opacity = ui.opacity();
                     ui.disable();
                     ui.set_opacity(opacity);
@@ -909,11 +945,6 @@ impl<'a> GlassSearchOverlay<'a> {
                         .max_rect(body),
                 );
                 header.shrink_clip_rect(body);
-                if !active && header.is_enabled() {
-                    let opacity = header.opacity();
-                    header.disable();
-                    header.set_opacity(opacity);
-                }
                 let visible = |rect: Rect| {
                     header.opacity() > 0.
                         && body.is_positive()

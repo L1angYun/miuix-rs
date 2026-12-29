@@ -11,6 +11,27 @@ use egui::{
 const PRIMARY: Contact = (TouchDeviceId(1), TouchId(7));
 
 #[test]
+fn a_second_finger_in_the_transparent_corner_does_not_block_the_next_drag() {
+    let mut scene = Scene::default();
+    scene.frame(vec![]);
+    scene.frame(vec![touch(PRIMARY, Start, 40.)]);
+    let corner = Event::Touch {
+        device_id: PRIMARY.0,
+        id: TouchId(8),
+        phase: Start,
+        pos: pos2(255., 1.),
+        force: None,
+    };
+    scene.frame(vec![corner]);
+    scene.frame(vec![touch(PRIMARY, End, 120.)]);
+    assert_eq!(scene.activations, [1]);
+    scene.frame(vec![touch(PRIMARY, Start, 40.)]);
+    scene.frame(vec![touch(PRIMARY, Move, 200.)]);
+    scene.frame(vec![touch(PRIMARY, End, 200.)]);
+    assert_eq!(scene.activations, [1, 2]);
+}
+
+#[test]
 fn native_touch_without_pointer_echo_owns_one_ordered_gesture() {
     let mut s = Scene::default();
     s.frame(vec![]);
@@ -77,6 +98,7 @@ struct Scene {
     changed: bool,
     blurred: bool,
     rtl: bool,
+    count: Option<usize>,
     width: Option<f32>,
     density: Option<f32>,
     delay: f64,
@@ -124,7 +146,9 @@ impl Scene {
                     ui.layer_id(),
                     egui::emath::TSTransform::from_translation(vec2(self.translation, 0.)),
                 );
-                let bar = GlassNavigationBar::new(&mut self.selected, &["A", "B", "C"])
+                let count = self.count.unwrap_or(3);
+                let labels = ["A", "B", "C"];
+                let bar = GlassNavigationBar::new(&mut self.selected, &labels[..count])
                     .horizontal_margin(0.)
                     .controlled(self.controlled)
                     .on_select(|index| self.activations.push(index));
@@ -134,11 +158,11 @@ impl Scene {
                 } else {
                     ui.add(bar)
                 };
-                let id = response.id.with(("glass", 3usize, false, self.rtl));
+                let id = response.id.with(("glass", count, false, self.rtl));
                 self.id = Some(id);
                 self.changed = response.changed();
                 self.clicked = response.clicked();
-                state = session::Session::motion(ctx, id);
+                state = session::Session::motion(ctx, response.id.with("glass_motion"));
             });
             if repeat && ctx.current_pass_index() == 0 {
                 ctx.request_discard("Repeat navigation layout");
@@ -179,6 +203,42 @@ fn controlled_selection_waits_for_parent_and_emits_rejected_request_once() {
     let accepted = scene.frame(vec![]);
     assert_eq!(accepted.target, at_slot(1, 80.));
     assert_eq!(scene.activations, [1]);
+}
+
+#[test]
+fn changing_the_measured_slot_keeps_this_frames_spring_sample() {
+    for rtl in [false, true] {
+        let mut steady = Scene {
+            rtl,
+            ..Default::default()
+        };
+        let mut wider = Scene {
+            rtl,
+            ..Default::default()
+        };
+        for scene in [&mut steady, &mut wider] {
+            scene.frame(vec![]);
+            scene.frame(mouse(Start, 128.));
+            scene.frame(mouse(End, 128.));
+            scene.frame(vec![]);
+            assert_eq!(scene.selected, 1);
+        }
+        wider.width = Some(316.);
+        let before = steady.frame(vec![]);
+        let measured = wider.render(vec![], true);
+        assert_eq!(before.target, at_slot(1, 80.));
+        assert_eq!(measured.target, at_slot(1, 100.));
+        for (a, b) in before.edges.iter().zip(measured.edges) {
+            close(a.value, b.value);
+            close(a.velocity, b.velocity);
+        }
+
+        let reference = steady.frame(vec![]);
+        let next = wider.frame(vec![]);
+        assert!(next.edges[0].value > reference.edges[0].value);
+        assert!(next.edges[1].value > reference.edges[1].value);
+        assert_eq!(wider.activations, [1]);
+    }
 }
 
 #[test]
@@ -371,6 +431,66 @@ fn cancellation_must_suppress_the_synthetic_pointer_click_too() {
 }
 
 #[test]
+fn controlled_row_becoming_empty_keeps_the_layout_cursor_and_cancels_input() {
+    for input in [mouse, primary] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |count: usize, external: usize, events| {
+            let mut calls = Vec::new();
+            let mut selected = external;
+            let mut next = None;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 120.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        ui.spacing_mut().item_spacing.y = 7.;
+                        let before = ui.next_widget_position();
+                        let labels = ["A", "B"];
+                        let bar = GlassNavigationBar::new(&mut selected, &labels[..count])
+                            .horizontal_margin(0.)
+                            .default_window_insets_padding(false)
+                            .controlled(true)
+                            .on_select(|i| calls.push(i));
+                        let height = bar.height(ui);
+                        let response = ui.add(bar);
+                        assert!(!response.changed());
+                        if count == 0 {
+                            assert_eq!(height, 0.);
+                            assert_eq!(response.rect.size(), Vec2::ZERO);
+                            assert_eq!(ui.next_widget_position(), before);
+                        } else {
+                            let id = response.id.with("glass_motion");
+                            let motion = session::Session::motion(ctx, id).unwrap();
+                            if motion.gesture.is_none() {
+                                let slot = (response.rect.width() - 2. * INSET) / count as f32;
+                                assert_eq!(motion.target, at_slot(external.min(count - 1), slot));
+                            }
+                        }
+                        next = Some(ui.next_auto_id());
+                    });
+                },
+            );
+            assert_eq!(selected, external);
+            (next.unwrap(), calls)
+        };
+        let (following, _) = draw(2, 1, vec![]);
+        draw(2, 1, input(Start, 230.));
+        assert_eq!(draw(0, 1, vec![]), (following, vec![]));
+        assert_eq!(draw(1, 1, input(End, 230.)), (following, vec![]));
+        draw(1, 1, input(Start, 230.));
+        assert_eq!(draw(1, 1, input(End, 230.)), (following, vec![0]));
+        draw(2, 0, vec![]);
+        draw(2, 1, input(Start, 230.));
+        draw(1, 1, vec![]);
+        assert_eq!(draw(1, 1, input(End, 230.)), (following, vec![]));
+    }
+}
+
+#[test]
 fn a_skipped_or_empty_bar_cancels_the_old_mouse_and_touch_press() {
     for input in [mouse, primary] {
         for empty in [false, true] {
@@ -387,6 +507,34 @@ fn a_skipped_or_empty_bar_cancels_the_old_mouse_and_touch_press() {
             assert!(restored.gesture.is_none());
             assert_eq!(restored.target, at_slot(1, 80.));
             scene.frame(input(Start, 120.));
+            scene.frame(input(End, 210.));
+            assert_eq!(scene.activations, [2]);
+        }
+    }
+}
+
+#[test]
+fn a_parent_taking_the_drag_cancels_selection_even_on_an_immediate_release() {
+    for input in [mouse, primary] {
+        for immediate in [false, true] {
+            let mut scene = Scene::default();
+            scene.frame(vec![]);
+            scene.frame(input(Start, 120.));
+            if immediate {
+                scene.frame(input(Move, 210.));
+            }
+            let parent = egui::Id::new("parent scroll");
+            scene.ctx.set_dragged_id(parent);
+            if !immediate {
+                // egui still retains the item's potential click at this point.
+                assert!(scene.frame(vec![]).gesture.is_none());
+            }
+            let cancelled = scene.frame(input(End, 210.));
+            assert_eq!(scene.ctx.drag_stopped_id(), Some(parent));
+            assert_eq!(cancelled.target, at_slot(0, 80.));
+            assert!(scene.activations.is_empty());
+            assert!(!scene.clicked && !scene.changed);
+            scene.frame(input(Start, 40.));
             scene.frame(input(End, 210.));
             assert_eq!(scene.activations, [2]);
         }
@@ -422,6 +570,86 @@ fn a_new_down_never_inherits_the_previous_drags_pending_trail_reset() {
         s.frame(input(End, 210.));
         assert_eq!(s.activations, [1, 2]);
     }
+}
+
+#[test]
+fn changing_destinations_cancels_the_drag_but_keeps_the_indicator_in_motion() {
+    for input in [mouse, primary] {
+        let mut scene = Scene::default();
+        scene.frame(vec![]);
+        scene.frame(input(Start, 48.));
+        scene.frame(input(Move, 208.));
+        for _ in 0..30 {
+            scene.frame(vec![]);
+        }
+        let held = scene.frame(vec![]);
+        assert_eq!(held.gesture.unwrap().pressed, 2);
+        assert_eq!(held.fill.value, 1.);
+        scene.count = Some(2);
+        let cancelled = scene.render(vec![], true);
+        assert!(cancelled.gesture.is_none());
+        assert_eq!(cancelled.target, at_slot(0, 120.));
+        assert!(cancelled.edges[0].value > 120.);
+        assert_eq!(cancelled.fill.value, held.fill.value);
+        scene.frame(input(End, 208.));
+        assert!(scene.activations.is_empty());
+        assert!(!scene.clicked);
+        for _ in 0..90 {
+            scene.frame(vec![]);
+        }
+        let settled = scene.frame(vec![]);
+        assert_eq!(settled.edges.map(|edge| edge.value), at_slot(0, 120.));
+        assert_eq!(settled.fill.value, 0.);
+        scene.count = Some(3);
+        let growing = scene.frame(vec![]);
+        assert_eq!(growing.edges.map(|edge| edge.value), at_slot(0, 120.));
+        assert_eq!(growing.target, at_slot(0, 80.));
+        scene.frame(input(Start, 208.));
+        scene.frame(input(End, 208.));
+        assert_eq!(scene.activations, [2]);
+    }
+}
+
+#[test]
+fn reversing_reading_direction_cancels_the_contact_without_resetting_the_springs() {
+    let ctx = Context::default();
+    let draw = |time, rtl, events| {
+        let mut state = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(256., 120.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut host = ui.new_child(
+                        egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl)),
+                    );
+                    let mut index = 0;
+                    let bar = host.add(
+                        GlassNavigationBar::new(&mut index, &["A", "B", "C"])
+                            .horizontal_margin(0.)
+                            .on_select(|_| {
+                                panic!("the old contact must not commit after mirroring")
+                            }),
+                    );
+                    state = session::Session::motion(ctx, bar.id.with("glass_motion"));
+                });
+            },
+        );
+        state.unwrap()
+    };
+    draw(0., false, vec![]);
+    draw(0.01, false, mouse(Start, 208.));
+    let moving = draw(0.04, false, vec![]);
+    assert_eq!(moving.gesture.unwrap().pressed, 2);
+    let mirrored = draw(0.07, true, mouse(End, 208.));
+    assert!(mirrored.gesture.is_none());
+    assert_eq!(mirrored.target, at_slot(0, 80.));
+    assert!(mirrored.edges[0].value > moving.edges[0].value);
+    assert!(mirrored.fill.value > 0.);
 }
 
 #[test]
@@ -882,6 +1110,47 @@ fn tonal_material_replaces_the_third_layer_on_a_uniform_backdrop() {
         material(Color32::BLACK, true, Some(tint)),
         Color32::from_rgb(122, 62, 26)
     );
+}
+
+#[test]
+fn a_later_pointer_echo_cannot_reorder_a_secondary_contact() {
+    let mut scene = Scene::default();
+    scene.frame(vec![]);
+    scene.frame(primary(Start, 32.));
+
+    // desktop/events.rs only mirrors the primary. B reaches the bar,
+    // A lifts, then C becomes the new primary at B's reported position.
+    // All three events may arrive before the next redraw.
+    let second = (PRIMARY.0, TouchId(8));
+    let third = (PRIMARY.0, TouchId(9));
+    let mut next = primary(Start, 120.);
+    next[0] = touch(third, Start, 120.);
+    let mut batch = vec![touch(second, Start, 120.)];
+    batch.extend(primary(End, 210.));
+    batch.extend(next);
+    let result = scene.render(batch, true);
+    assert_eq!(scene.activations, [2]);
+    assert!(result.gesture.is_none());
+
+    let mut up = primary(End, 120.);
+    up[0] = touch(third, End, 120.);
+    scene.frame(up);
+    scene.frame(vec![touch(second, End, 120.)]);
+    assert_eq!(scene.activations, [2]);
+    scene.frame(primary(Start, 32.));
+    scene.frame(primary(End, 120.));
+    assert_eq!(scene.activations, [2, 1]);
+}
+
+#[test]
+fn a_delayed_button_echo_keeps_the_native_press_before_its_release() {
+    let mut scene = Scene::default();
+    scene.frame(vec![]);
+    let mut events = vec![touch(PRIMARY, Start, 32.), touch(PRIMARY, End, 210.)];
+    events.extend(mouse(Start, 32.));
+    events.extend(mouse(End, 210.));
+    assert!(scene.frame(events).gesture.is_none());
+    assert_eq!(scene.activations, [2]);
 }
 
 #[test]

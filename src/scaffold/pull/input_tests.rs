@@ -54,6 +54,76 @@ fn press(ctx: &Context, y: f32) {
     frame(ctx, vec![Event::PointerMoved(at(y)), button(y, true)]);
 }
 
+fn touch_input(pos: Pos2, phase: egui::TouchPhase) -> Vec<Event> {
+    let mut events = vec![Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    }];
+    events.push(Event::PointerMoved(pos));
+    if matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::End) {
+        events.push(Event::PointerButton {
+            pos,
+            pressed: phase == egui::TouchPhase::Start,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        });
+    }
+    if phase == egui::TouchPhase::End {
+        events.push(Event::PointerGone);
+    }
+    events
+}
+
+#[test]
+fn a_small_sideways_touch_before_a_vertical_fling_cannot_lock_the_wrong_axis() {
+    use egui::TouchPhase::{End, Move, Start};
+    for (intervals, batch) in [
+        (&[8, 16, 24][..], true),
+        (&[4, 8, 12, 16, 20, 24][..], false),
+        (&[2, 5, 8, 11, 17, 22, 24][..], false),
+    ] {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.input_options.max_click_dist = 6.);
+        frame_at(&ctx, vec![], Some(0.));
+        frame_at(&ctx, touch_input(at(300.), Start), Some(0.01));
+        // 1000 pt/s vertically, with two points of lateral noise after DOWN.
+        let mut noise = touch_input(pos2(122., 299.), Move);
+        if !batch {
+            frame_at(&ctx, std::mem::take(&mut noise), Some(0.011));
+        }
+        for &ms in intervals {
+            let phase = if ms == 24 { End } else { Move };
+            let mut events = std::mem::take(&mut noise);
+            events.extend(touch_input(at(300. - ms as f32), phase));
+            let state = frame_at(&ctx, events, Some(0.01 + f64::from(ms) / 1000.));
+            assert_eq!(state.offset, (ms as f32 - 6.).max(0.));
+            if phase == End {
+                assert!((state.velocity + 1000.).abs() < 0.1, "{state:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sub_slop_touch_wobble_never_opens_the_refresh_header() {
+    use egui::TouchPhase::{End, Move, Start};
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.input_options.max_click_dist = 6.);
+    frame(&ctx, vec![]);
+    frame(&ctx, touch_input(at(300.), Start));
+    for (phase, y) in [(Move, 304.), (Move, 299.), (End, 303.)] {
+        let state = frame(&ctx, touch_input(at(y), phase));
+        assert_eq!(state.phase, RefreshState::Idle);
+        assert_eq!(state.drag_offset, 0.);
+        assert_eq!(state.overscroll_offset(), 0.);
+        assert_eq!(state.offset, 0.);
+        assert_eq!(state.velocity, 0.);
+    }
+}
+
 #[test]
 fn hover_after_release_cannot_reverse_the_fling_or_arm_refresh() {
     let ctx = Context::default();

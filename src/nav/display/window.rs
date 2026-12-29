@@ -27,8 +27,21 @@ pub(super) fn accepts_back(input: &InputState) -> bool {
     input.raw.focused && !minimized(input)
 }
 
+// A predictive stream cannot span a focus loss, even if the source
+// regained focus before its next frame or terminal callback.
+pub(super) fn accepts_prediction(input: &InputState) -> bool {
+    accepts_back(input)
+        && !input
+            .raw
+            .events
+            .iter()
+            .any(|e| matches!(e, egui::Event::WindowFocused(false)))
+}
+
 pub(super) fn unobstructed(ctx: &Context) -> bool {
-    ctx.memory(|m| m.top_modal_layer().is_none()) && !egui::Popup::is_any_open(ctx)
+    ctx.memory(|m| m.top_modal_layer().is_none())
+        && !egui::Popup::is_any_open(ctx)
+        && !crate::dialog::has_local_dialog(ctx)
 }
 
 /// The egui context and viewport that own a navigation stack. Capture this
@@ -69,6 +82,7 @@ impl WindowNavigationEventScope {
 
     /// Give an inner stack first refusal before drawing an enclosing display.
     /// A disabled stack or a stack at its root leaves Back for its parent.
+    /// Returns true when consumed, even if a custom handler kept the page.
     pub fn handle_input<K: Clone + PartialEq>(
         &self,
         display: &mut NavDisplay<K>,
@@ -107,7 +121,7 @@ impl WindowNavigationEventScope {
     // source viewport. Focus and density always come from its own input.
     fn native_density(&self) -> Option<f32> {
         let density = self.ctx.input_for(self.viewport, |i| {
-            (i.focused && !minimized(i)).then_some(i.pixels_per_point)
+            (i.focused && accepts_prediction(i)).then_some(i.pixels_per_point)
         })?;
         (self.ctx.viewport_id() != self.viewport || unobstructed(&self.ctx)).then_some(density)
     }
@@ -145,11 +159,11 @@ impl WindowNavigationEventScope {
         let now = self.time();
         display.driver.set_cross_activity(display.cross_activity);
         display.reconcile(&nav.back_stack, now);
-        let popped = display.discrete_back(nav, now);
-        if popped {
+        let handled = display.discrete_back(nav, now);
+        if handled {
             self.repaint();
         }
-        popped
+        handled
     }
 }
 
@@ -184,6 +198,7 @@ impl WindowNavigationEventBridge {
     }
 
     /// A discrete completion from the platform, without a predictive stream.
+    /// Returns true when consumed, even if a custom handler kept the page.
     pub fn back<K: Clone + PartialEq>(
         &mut self,
         display: &mut NavDisplay<K>,

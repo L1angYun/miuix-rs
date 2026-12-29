@@ -15,6 +15,7 @@ pub(super) struct Gesture {
     // The first decisive motion locks the axis until UP, even if the
     // pointer later turns a corner or batches both motions into one pass.
     claimed: Option<bool>,
+    touch_slop: f32,
     refresh: bool,
     // Keep finger distances while held. The inverse loses precision near
     // full stretch, so use it only when catching a running spring.
@@ -37,18 +38,29 @@ impl Gesture {
         axis: usize,
         density: f32,
     ) -> f32 {
-        let delta = pointer - self.last;
-        if self.claimed.is_none() && delta[axis].abs() != delta[1 - axis].abs() {
-            self.claimed = Some(delta[axis].abs() > delta[1 - axis].abs());
+        let movement = pointer - self.last;
+        let mut delta = movement[axis];
+        if self.claimed.is_none() {
+            // Compare total displacement from DOWN. High-rate touches can
+            // report a tiny sideways wobble before the intended movement.
+            let cross = movement[1 - axis].abs();
+            // egui still accepts a click at exactly max_click_dist. Do not
+            // start a fling when there is no post-slop movement to consume.
+            if delta.abs() == cross || delta.abs().max(cross) <= self.touch_slop {
+                return 0.;
+            }
+            self.claimed = Some(delta.abs() > cross);
+            // Compose TouchSlopDetector starts with the post-slop distance.
+            delta -= self.touch_slop.copysign(delta);
         }
         if self.claimed != Some(true) {
             return 0.;
         }
         self.last = pointer;
-        if delta[axis] != 0. {
-            self.shift(delta[axis], offset, max, range, density);
+        if delta != 0. {
+            self.shift(delta, offset, max, range, density);
         }
-        delta[axis]
+        delta
     }
 
     fn shift(&mut self, mut delta: f32, offset: &mut f32, max: f32, range: f32, density: f32) {
@@ -265,6 +277,18 @@ impl PullToRefreshState {
             if drag.drag_started()
                 && let Some(pos) = ui.input(|i| i.pointer.press_origin())
             {
+                // Mirror the pager's configured touch threshold. Grabbing a
+                // moving list or a returning edge remains immediate.
+                let touch_slop = if self.velocity == 0.
+                    && !self.edge.active()
+                    && self.drag_offset == 0.
+                    && ui.input(|i| {
+                        i.any_touches() || i.events.iter().any(|e| matches!(e, Event::Touch { .. }))
+                    }) {
+                    ui.ctx().options(|o| o.input_options.max_click_dist.max(0.))
+                } else {
+                    0.
+                };
                 self.velocity = 0.;
                 self.haptic.begin_fling(0.);
                 self.spring_time = None;
@@ -273,6 +297,7 @@ impl PullToRefreshState {
                 self.gesture = Some(Gesture {
                     last: local(pos),
                     claimed: None,
+                    touch_slop,
                     refresh: trigger.is_some(),
                     pull: touch(self.drag_offset, range),
                     edge: touch(self.edge.offset, range),
@@ -282,8 +307,10 @@ impl PullToRefreshState {
                 self.offset = self.offset.clamp(0., max);
                 // Nested pre-scroll consumes each reversal separately. Stop
                 // at primary UP even when a hover move shares its input batch.
-                let sampled = ui.input(|input| {
-                    let mut sampled = drag.drag_started() || released;
+                let deciding = gesture.claimed.is_none();
+                let sample = ui.input(|input| {
+                    let mut sample =
+                        (drag.drag_started() || released).then_some(gesture.last[axis]);
                     let mut started = !drag.drag_started() || !input.pointer.primary_pressed();
                     for event in &input.events {
                         let (pos, up) = match event {
@@ -311,24 +338,31 @@ impl PullToRefreshState {
                             if !HORIZONTAL {
                                 self.haptic.on_pre_scroll(delta * density);
                             }
-                            sampled = true;
+                            // Slop delays scrolling, not the velocity history.
+                            sample = Some(pos[axis]);
                         }
                         if up {
                             break;
                         }
                     }
-                    sampled
+                    sample
                 });
                 // Track the owned contact through UP. egui can omit the
                 // last touch position on PointerGone or include later hover.
                 // A redraw without input is not a stationary touch sample.
-                let velocity = if sampled {
+                let velocity = if gesture.claimed == Some(false) {
+                    // The other axis owns the rest of this contact.
+                    if deciding {
+                        ui.data_mut(|data| data.remove::<GestureVelocity>(owner));
+                    }
+                    0.
+                } else if let Some(position) = sample {
                     ui.data_mut(|data| {
                         let samples = data.get_temp_mut_or_default::<GestureVelocity>(owner);
                         if drag.drag_started() {
                             *samples = GestureVelocity::default();
                         }
-                        samples.add(now, gesture.last[axis]);
+                        samples.add(now, position);
                         if released {
                             let velocity = samples.velocity().unwrap_or_default();
                             data.remove::<GestureVelocity>(owner);
@@ -500,6 +534,7 @@ mod tests {
         let mut gesture = Gesture {
             last: Pos2::ZERO,
             claimed: Some(true),
+            touch_slop: 0.,
             refresh: true,
             edge: touch(-damping(60., 600.), 600.),
             pull: 0.,
@@ -526,6 +561,7 @@ mod tests {
             let mut gesture = Gesture {
                 last: Pos2::ZERO,
                 claimed: Some(true),
+                touch_slop: 0.,
                 refresh: false,
                 edge: -0.75,
                 pull: 0.,

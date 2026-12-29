@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""The two engines must receive exactly the same physical input and frame schedule."""
+from contextlib import redirect_stderr
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+import controls as c
+
+
+class ControlTests(unittest.TestCase):
+    def test_batch_has_one_capture_per_name_and_shared_clock(self):
+        files, regions, frames = c.batch(c.CASES)
+        scenes = files.pop("scenes.tsv").splitlines()
+        self.assertEqual(scenes[0], "scene\tpage\troute")
+        self.assertEqual(len(files), 2 * len(c.CASES))
+        self.assertEqual(len(files), len(scenes) - 1)
+        self.assertEqual(regions.keys(), frames.keys())
+        seen = set()
+        for scene in scenes[1:]:
+            name, page, route = scene.split("\t")
+            self.assertIn(int(page), range(7))
+            self.assertTrue(route)
+            last, down = -1, False
+            rows = files[name + ".tsv"]
+            for line in rows.splitlines():
+                kind, f, stamp, stage, *args = line.split("\t")
+                frame = int(f)
+                self.assertGreaterEqual(frame, last)
+                last = frame
+                if kind == "capture":
+                    self.assertEqual(int(stamp), c.nanos(frame))
+                    key = f"{name}-{stage}"
+                    self.assertNotIn(key, seen)
+                    seen.add(key)
+                    self.assertEqual(frames[key], frame)
+                    continue
+                self.assertEqual(kind, "event")
+                self.assertEqual(len(args), 4)
+                self.assertEqual(int(stamp), c.nanos(frame) // 1_000_000)
+                if stage in ("Press", "Release"):
+                    self.assertEqual(stage == "Release", down)
+                    down = not down
+            self.assertFalse(down)
+            self.assertEqual(rows, files[name.replace("light-", "dark-", 1) + ".tsv"])
+        self.assertEqual(seen, frames.keys())
+
+    def test_editor_traces_focus_commit_then_delete_via_the_actual_control(self):
+        for name, launch, field in [
+            ("sheet-field", (350, 311), (360, 1270)),
+            ("half-sheet-field", (350, 565), (360, 857)),
+            ("search-clear", None, (177, 286)),
+        ]:
+            with self.subTest(name=name):
+                case = next(c for c in c.CASES if c.name == name)
+                text, stages = c.trace(case)
+                events = [line.split("\t") for line in text.splitlines() if line.startswith("event\t")]
+                taps = [(int(r[1]), (int(r[4]), int(r[5]))) for r in events if r[3] == "Release"]
+                self.assertEqual(case.page, "BottomSheet" if launch else 0)
+                if launch:
+                    opened, point = taps.pop(0)
+                    self.assertEqual(point, launch)
+                    self.assertGreater(stages["idle"], opened)
+                focused, point = taps.pop(0)
+                self.assertEqual(point, field)
+                self.assertTrue(stages["idle"] < focused < stages["settled"])
+                commit, = [r for r in events if r[3] == "Commit"]
+                self.assertEqual(commit[4:], ["米", "0", "0", "0"])
+                self.assertTrue(stages["settled"] < int(commit[1]) < stages["typing"] < stages["floating"] < stages["filled"])
+                if launch:
+                    self.assertFalse(taps)
+                    self.assertEqual(events[-1][3:], ["Backspace", "0", "0", "0", "0"])
+                else:
+                    self.assertEqual([pos for _, pos in taps], [(529, 286)])
+                    self.assertLess(stages["cleardown"], taps[0][0])
+                    self.assertFalse(any(r[3] == "Backspace" for r in events))
+                self.assertTrue(stages["filled"] < int(events[-1][1]) < stages["deleting"] < stages["cleared"])
+
+    def test_preference_rows_use_the_real_route_and_edit_only_router(self):
+        cases = [case for case in c.CASES if case.name in ("preference-field", "preference-disabled")]
+        files, regions, frames = c.batch(cases)
+        for theme in ("light", "dark"):
+            for case, y in (("preference-field", 393), ("preference-disabled", 748)):
+                name = f"{theme}-{case}"
+                self.assertIn(f"{name}\t0\tPreferences", files["scenes.tsv"].splitlines())
+                idle = frames[name + "-idle"]
+                self.assertEqual(idle, 5 + 48)
+                rows = [r.split("\t") for r in files[name + ".tsv"].splitlines() if r.startswith("event\t")]
+                self.assertGreater(int(rows[0][1]), idle)
+                self.assertEqual([r[3] for r in rows[:3]], ["Move", "Press", "Release"])
+                self.assertTrue(all(r[4:6] == ["608", str(y)] for r in rows[:3]))
+                x0, y0, x1, y1 = regions[name + "-idle"]
+                self.assertTrue(x0 <= 608 < x1 and y0 <= y < y1)
+                if case == "preference-disabled":
+                    self.assertEqual(len(rows), 3)
+                    self.assertNotIn(name + "-filled", frames)
+                else:
+                    self.assertEqual([r[3:5] for r in rows[3:]], [["Commit", "米"], ["Backspace", "0"]])
+                    self.assertTrue(frames[name + "-settled"] < int(rows[3][1]) < frames[name + "-filled"]
+                                    < int(rows[4][1]) < frames[name + "-cleared"])
+
+    def test_full_sheet_uses_its_own_close_button_after_reselection(self):
+        case = next(c for c in c.CASES if c.name == "glass-sheet")
+        text, stages = c.trace(case)
+        presses = [line.split("\t")[4:6] for line in text.splitlines() if "\tPress\t" in line]
+        self.assertEqual(presses[-1], ["59", "91"])
+        self.assertLess(stages["reselected"], stages["leaving"])
+        self.assertLess(stages["leaving"], stages["restored"])
+
+    def test_sheet_handle_traces_cover_distance_and_velocity_in_both_directions(self):
+        for name, handle_y, far, direction in [
+            ("sheet-dismiss", 705, True, 0),
+            ("half-sheet-rebound", 680, False, 0),
+            ("half-sheet-fling", 680, False, 1),
+            ("glass-sheet-reverse", 21, True, -1),
+        ]:
+            with self.subTest(name=name):
+                case = next(case for case in c.CASES if case.name == name)
+                self.assertEqual(case.page, "BottomSheet")
+                text, stages = c.trace(case)
+                rows = (line.split("\t") for line in text.splitlines())
+                events = [row for row in rows if row[0] == "event" and int(row[1]) > stages["settled"]]
+                move, down, *drag, up = events
+                self.assertEqual([move[3], down[3], up[3]], ["Move", "Press", "Release"])
+                self.assertEqual(down[4:6], ["360", str(handle_y)])
+                self.assertEqual(move[4:6], down[4:6])
+                self.assertEqual(up[4:6], drag[-1][4:6])
+                self.assertTrue(all(row[3:5] == ["Move", "360"] for row in drag))
+                self.assertEqual([int(row[1]) for row in drag],
+                                 list(range(stages["grip"] + 1, stages["drag"] + 1)))
+                self.assertEqual(stages["release"], int(up[1]))
+                self.assertEqual(stages["release"] - stages["drag"], 1 if direction else 8)
+                self.assertEqual(stages["result"] - stages["release"], 48)
+                ys = [handle_y] + [int(row[5]) for row in drag]
+                self.assertTrue(all(case.bounds[1] <= y < case.bounds[3] for y in ys))
+                self.assertEqual(ys[-1] - handle_y > 150 * 1.75, far)
+                if direction:
+                    self.assertGreater(direction * (ys[-1] - ys[-2]) * 60, 800 * 1.75)
+                if direction < 0:
+                    self.assertLess(stages["turn"], stages["drag"])
+                    self.assertGreater(max(ys), ys[-1])
+
+    def test_duplicate_scene_is_refused(self):
+        with self.assertRaises(ValueError):
+            c.batch([c.CASES[0]] * 2)
+
+    def test_glass_action_opens_the_row_holds_move_and_restores_navigation(self):
+        case = next(case for case in c.CASES if case.name == "glass-action")
+        text, stages = c.trace(case)
+        self.assertEqual((case.page, case.bounds), ("Glass Component", c.BAR))
+        events = [line.split("\t") for line in text.splitlines() if line.startswith("event\t")]
+        wheels = [(int(row[1]), int(row[7])) for row in events if row[3] == "Scroll"]
+        self.assertEqual([lines for _, lines in wheels], [3, 3])
+        self.assertGreater(wheels[1][0] - wheels[0][0], 6)
+        toggles = [(int(row[1]), tuple(map(int, row[4:6]))) for row in events
+                   if row[3] in ("Press", "Release")]
+        (enable, first), (enabled, _), (down, point), (up, end), (disable, last), (off, _) = toggles
+        self.assertEqual(first, (627, 1233))
+        self.assertEqual(last, first)
+        self.assertEqual(point, (288, 1478))
+        self.assertEqual(end, point)
+        self.assertGreaterEqual(up - down, 18)
+        self.assertEqual(stages["release"], up)
+        timeline = [wheels[1][0], stages["navigation"], enable, enabled, stages["closing"],
+                    stages["entering"], stages["idle"], down, stages["pressing"],
+                    stages["pressed"], up, stages["early"], stages["middle"], stages["settled"],
+                    disable, off, stages["leaving"], stages["restored"]]
+        self.assertEqual(timeline, sorted(set(timeline)))
+
+    def test_hashes_cover_traces_and_reject_stale_results(self):
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            traces, images = {"light-s.tsv": "original"}, ["light-s-idle.png"]
+            meta = {"rev": "one"}
+            frame = Image.new("RGB", (720, 1563))
+            c.record(dest, traces, images, lambda d: frame.save(d / images[0]), meta)
+            c.validate(dest, traces, images, meta)
+            with self.assertRaises(ValueError):
+                c.validate(dest, traces, images, {"rev": "two"})
+            with self.assertRaises(ValueError):
+                c.validate(dest, {"light-s.tsv": "another"}, images, meta)
+            (dest / images[0]).write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                c.validate(dest, traces, images, meta)
+
+    def test_invalid_last_frame_or_mutated_input_preserves_previous_recording(self):
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            names = ["light-s-idle.png", "light-s-settled.png"]
+            traces = {"light-s.tsv": "original"}
+            frame = Image.new("RGB", (720, 1563))
+
+            def draw(folder):
+                for name in names:
+                    frame.save(folder / name)
+
+            c.record(dest, traces, names, draw, {"rev": "one"})
+            before = {p.name: p.read_bytes() for p in dest.iterdir()}
+            for filename, message in ((names[-1], "PNG"), ("light-s.tsv", "trace")):
+                def faulty(folder):
+                    draw(folder)
+                    (folder / filename).write_bytes(b"changed")
+
+                with self.subTest(file=filename), self.assertRaisesRegex(ValueError, message):
+                    c.record(dest, traces, names, faulty, {"rev": "two"})
+                self.assertEqual({p.name: p.read_bytes() for p in dest.iterdir()}, before)
+
+    def test_reuse_checks_the_binary_hash_format_and_trace_inventory(self):
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            name = "light-s-idle.png"
+            frame = Image.new("RGB", (720, 1563))
+            base = {"reference": "b" * 64}
+            info = dict(base, rust="a" * 64)
+            c.record(dest, {}, [name], lambda d: frame.save(d / name), info)
+            self.assertEqual(c.validate(dest, {}, [name], base), info)
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                c.validate(dest, {}, [name], dict(base, rust="f" * 64))
+            extra = dest / "obsolete.TSV"
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "unexpected"):
+                c.validate(dest, {}, [name], base)
+            extra.unlink()
+            path = dest / "manifest.json"
+            stored = json.loads(path.read_text(encoding="utf8"))
+            for malformed in (None, 1, "", "z" * 64):
+                path.write_text(json.dumps(dict(stored, rust=malformed)), encoding="utf8")
+                with self.subTest(rust=malformed), self.assertRaisesRegex(ValueError, "fingerprint"):
+                    c.validate(dest, {}, [name], base)
+
+    def test_changed_replay_inputs_are_not_published(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "mock"
+            binary.write_bytes(b"dummy")
+            files, regions, _ = c.batch(c.CASES[:1])
+            images = [stem + ".png" for stem in regions]
+            frame = Image.new("RGB", (720, 1563))
+
+            def draw(folder):
+                for name in images:
+                    frame.save(folder / name)
+
+            compose = root / "compose"
+            meta = dict(upstream=c.REVISION, fps=60, size=[720, 1563], density=1.75)
+            c.record(compose, files, images, draw, meta)
+
+            def replay(_binary, _mode, source, dest):
+                draw(dest)
+                (source / "scenes.tsv").write_bytes(b"changed")
+
+            with patch.object(c, "run", replay), self.assertRaisesRegex(ValueError, "trace"):
+                c.main(["--output", tmp, "--rust", str(binary), "--cases", c.CASES[0].name])
+            self.assertFalse((root / "rust/manifest.json").exists())
+            self.assertFalse((root / "metrics.json").exists())
+
+    def test_report_cannot_overwrite_inputs_or_metrics(self):
+        with TemporaryDirectory() as tmp, redirect_stderr(StringIO()):
+            for name in ("compose/scenes.tsv", "rust/manifest.json", "metrics.json"):
+                with self.subTest(path=name), self.assertRaises(SystemExit) as error:
+                    c.main(["--output", tmp, "--html", str(Path(tmp) / name)])
+                self.assertEqual(error.exception.code, 2)
+
+    def test_report_cannot_overwrite_programs_or_add_untracked_recording_files(self):
+        with TemporaryDirectory() as tmp, redirect_stderr(StringIO()):
+            root = Path(tmp)
+            binary = root / "desktop.exe"
+            gradle = root / "gradle.bat"
+            for output in (binary, gradle, root / "compose/extra.TSV", root / "rust/extra.tsv"):
+                with self.subTest(output=output), self.assertRaises(SystemExit) as error:
+                    c.main(["--output", tmp, "--rust", str(binary), "--gradle", str(gradle),
+                            "--html", str(output)])
+                self.assertEqual(error.exception.code, 2)
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_partial_capture_does_not_publish_a_manifest(self):
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            with self.assertRaises(ValueError):
+                c.record(dest, {}, ["bad.png"], lambda d: None, {})
+            self.assertFalse((dest / "manifest.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -78,6 +78,7 @@ impl<'a> From<&'a str> for DropdownItem<'a> {
 #[must_use = "add the option with ui.add(...)"]
 pub struct DropdownRow<'a> {
     item: DropdownItem<'a>,
+    custom: Option<crate::DropdownIconPainter<'a>>,
     first: bool,
     last: bool,
     dialog: bool,
@@ -89,6 +90,7 @@ impl<'a> DropdownRow<'a> {
     /// Accept a text label or a complete item. A single row has both outer insets.
     pub fn new(item: impl Into<DropdownItem<'a>>) -> Self {
         Self {
+            custom: None,
             item: item.into(),
             first: true,
             last: true,
@@ -109,6 +111,12 @@ impl<'a> DropdownRow<'a> {
     pub fn edges(mut self, first: bool, last: bool) -> Self {
         self.first = first;
         self.last = last;
+        self
+    }
+
+    /// Draw the leading icon in the existing row, preserving its input and semantics.
+    pub fn icon_content(mut self, paint: crate::DropdownIconPainter<'a>) -> Self {
+        self.custom = Some(paint);
         self
     }
 
@@ -150,16 +158,13 @@ impl Widget for DropdownRow<'_> {
             submenu: self.submenu,
         };
         let palette = RowColors::new(ui, mode, self.colors);
-        let layout = Layout::measure(
-            ui,
-            self.item,
-            ui.available_width(),
-            mode,
-            self.first,
-            self.last,
-        );
+        let item = crate::menus::RowContent {
+            data: self.item,
+            custom: self.custom,
+        };
+        let layout = Layout::measure(ui, item, ui.available_width(), mode, self.first, self.last);
         let id = ui.next_auto_id();
-        show_row(ui, id, self.item, mode, layout, 0., &palette)
+        show_row(ui, id, item, mode, layout, 0., &palette)
     }
 }
 

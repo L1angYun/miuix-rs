@@ -31,7 +31,7 @@ pub(crate) fn semantics(ui: &Ui, text: &str) -> WidgetText {
     }
 }
 
-pub(super) fn next(ui: &Ui) -> usize {
+pub(crate) fn next(ui: &Ui) -> usize {
     let layer = ui.layer_id();
     ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0)
 }
@@ -57,7 +57,10 @@ pub(crate) fn paint(
     // Glass has a fixed-height capsule. Clip long paragraphs at the bottom
     // instead of centering their overflow and losing the opening words.
     let size = egui::vec2(label.size().x, label.size().y.min(rect.height()));
-    let pos = align.align_size_within_rect(size, rect).min + style.galley_offset(ui, &label);
+    // A trailing-aligned galley uses a negative local x for its rows.
+    let anchor = egui::vec2(label.job.halign.to_factor() * size.x, 0.);
+    let pos =
+        align.align_size_within_rect(size, rect).min + anchor + style.galley_offset(ui, &label);
     let first = next(ui);
     paint_galley(&ui.painter_at(rect), pos, label, color);
     first..next(ui)

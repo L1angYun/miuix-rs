@@ -13,7 +13,7 @@ use crate::{
         SliderFeedback, SliderHapticEffect, SliderScale, reading_rtl, slider_fraction,
         slider_pointer,
     },
-    geometry::{fill_squircle, squircle_points},
+    geometry::{fill_squircle_with_corners, squircle_points_with_extension},
     typography::platform_dp,
 };
 use egui::{
@@ -261,6 +261,7 @@ pub(super) fn show(
         }
         response |= hit;
     }
+    let extension = crate::Squircle::of(ui).extension();
     if alpha {
         response |= alpha_slider(
             ui,
@@ -269,10 +270,11 @@ pub(super) fn show(
             selection.base,
             color,
             haptic_effect,
+            extension,
         );
     }
     if show_preview {
-        preview(ui, rect, *color);
+        preview(ui, rect, *color, extension);
     }
     selection.last = *color;
     ui.data_mut(|d| d.insert_temp(id, selection));
@@ -282,9 +284,15 @@ pub(super) fn show(
     response
 }
 
-pub(super) fn preview(ui: &Ui, rect: Rect, color: Color32) {
+pub(super) fn preview(ui: &Ui, rect: Rect, color: Color32, extension: f32) {
     let preview = Rect::from_min_size(rect.min, vec2(rect.width(), platform_dp(ui, HEIGHT)));
-    fill_squircle(ui.painter(), preview, preview.height() * 0.5, color);
+    fill_squircle_with_corners(
+        ui.painter(),
+        preview,
+        [preview.height() * 0.5; 4],
+        extension,
+        color,
+    );
 }
 
 pub(super) fn bottom(rect: Rect) -> Rect {
@@ -328,6 +336,7 @@ pub(super) fn alpha_slider(
     base: Color32,
     color: &mut Color32,
     haptic_effect: SliderHapticEffect,
+    extension: f32,
 ) -> Response {
     rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
@@ -338,13 +347,13 @@ pub(super) fn alpha_slider(
         *color = with_alpha(base, (255. * alpha).round() as u8);
     }
     if ui.is_rect_visible(rect) {
-        checkerboard(ui, rect);
+        checkerboard(ui, rect, extension);
         paint(ui, &hit, &[Color32::TRANSPARENT, base], alpha, dragging);
     }
     hit
 }
 
-fn checkerboard(ui: &Ui, rect: Rect) {
+fn checkerboard(ui: &Ui, rect: Rect, extension: f32) {
     let slot = visible_texture(ui, ImageKey::Checkerboard);
     let checker = slot.get_or_init(|| {
         let light = Color32::from_gray(0xcc);
@@ -353,7 +362,7 @@ fn checkerboard(ui: &Ui, rect: Rect) {
         ui.ctx()
             .load_texture("Transparency grid", image, TextureOptions::NEAREST_REPEAT)
     });
-    texture(ui, rect, CAP, checker, |pos| {
+    texture(ui, rect, CAP, extension, checker, |pos| {
         ((pos - rect.min) / 6.).to_pos2()
     });
 }
@@ -362,10 +371,11 @@ pub(super) fn texture(
     ui: &Ui,
     rect: Rect,
     radius: f32,
+    extension: f32,
     handle: &TextureHandle,
     uv: impl Fn(Pos2) -> Pos2,
 ) {
-    let contour = squircle_points(rect, radius);
+    let contour = squircle_points_with_extension(rect, radius, extension);
     if contour.len() < 3 {
         return;
     }
@@ -524,7 +534,7 @@ fn paint_gradient(ui: &Ui, rect: Rect, stops: &[Color32], rtl: bool) {
     let span = rect.width() - HEIGHT;
     let color_at = |i: usize| stops[if rtl { stops.len() - 1 - i } else { i }];
     if span == 0. {
-        fill_squircle(ui.painter(), rect, CAP, color_at(stops.len() - 1));
+        crate::Squircle::of(ui).fill(ui.painter(), rect, CAP, color_at(stops.len() - 1));
         return;
     }
     // Constant endpoint caps flank the gradient's full thumb travel.
@@ -605,7 +615,13 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool)
     let center = rect.min + vec2(if rtl { rect.width() - x } else { x }, y);
     indicator(ui, center, 25.);
     if let Some(first) = clip {
-        crate::material::clip::children(ui, first, rect, &squircle_points(rect, CAP), false);
+        crate::material::clip::children(
+            ui,
+            first,
+            rect,
+            &crate::Squircle::of(ui).points(rect, CAP),
+            false,
+        );
     }
     if hit.has_focus() {
         ui.painter().rect_stroke(
