@@ -13,7 +13,7 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 mod border;
 mod corner;
 pub use border::{squircle_border, squircle_border_with_extension};
-pub(crate) use corner::contains_uniform;
+pub(crate) use corner::{contains_uniform, refine_glass_capsule};
 
 /// The default corner spans up to 110% of the requested circular radius.
 pub const DEFAULT_EXTENSION: f32 = 1.1;

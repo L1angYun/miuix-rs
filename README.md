@@ -8,9 +8,9 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。B27 对照 Miuix [40b062d](https://github.com/compose-miuix-ui/miuix/tree/40b062d86f0d8708cf16680ce57e3360e1f5f420)，修订贴底栏文字动画和双向布局，改进 MiSans 字形、滑块和多窗口输入。原生窗口可直接把录制的背景传入[多段 WGSL 画刷](docs/SHADERS.md)。
+以上为 Rust 发布版实际渲染。B28 对照 Miuix [3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3)，核对了玻璃悬浮、普通悬浮和贴底三种导航。最新上游 [f68fd9f](https://github.com/compose-miuix-ui/miuix/commit/f68fd9fbecbdcad401f540a546d32298a73b6cc1) 仅更新圆角文档。浅色首页的玻璃悬浮栏内，平均通道误差由 0.198 降到 0.116。贴底栏的[连续动画测量](tools/compose-reference/BADGES.md)覆盖 60、90 和 120 Hz，40,608 条几何记录全部匹配。
 
-三种底栏的浅色和深色场景共测 9,024 个常规单指位置，全部吻合。补充手势有 142 / 3,282 帧在松手后偏离，最大 14 像素。贴底栏[布局测试](tools/compose-reference/BADGES.md)的 5,832 条记录全部匹配，另测连续改选与底部留白变化时，有 6 / 40,608 条角标位置相差 1 像素。截图尚未逐像素一致。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[上游声明索引](docs/API_INDEX.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+三种底栏的深浅色场景共测 9,024 个常规单指位置，全部吻合。补充手势有 148 / 3,282 帧在松手后偏离，最大 14 像素。文字、玻璃合成和部分动画仍有差异。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[上游声明索引](docs/API_INDEX.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 

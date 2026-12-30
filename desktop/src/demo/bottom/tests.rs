@@ -392,6 +392,36 @@ fn original_bar_and_cached_shadow_follow_the_theme_corner_switch() {
 }
 
 #[test]
+fn desktop_glass_gap_survives_ime_redraw_and_return_from_a_wide_window() {
+    use miuix::typography::{FontWeight, set_platform_metrics};
+    let mut scene = Scene::new(true, true);
+    let mut fonts = egui::FontDefinitions::default();
+    let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+    fonts.families.insert(FontWeight::Normal.family(), stack);
+    scene.ctx.set_fonts(fonts);
+    set_platform_metrics(&scene.ctx, true);
+    scene.density = 1.5;
+    let base = scene.at(0.);
+    assert!((base.gap * scene.density - 32.).abs() < 0.001);
+    for (time, ime) in [
+        (0.1, egui::ImeEvent::Enabled),
+        (0.2, egui::ImeEvent::Disabled),
+    ] {
+        scene.events = vec![Event::Ime(ime)];
+        assert_eq!(scene.at(time).height, base.height);
+    }
+    scene.width = 960.;
+    scene.wide = true;
+    assert_eq!(scene.at(0.3).height, 0.);
+    scene.width = 420.;
+    scene.wide = false;
+    let restored = scene.at(0.4);
+    assert_eq!(restored.opacity, 1.);
+    assert_eq!(restored.height, base.height);
+    assert_eq!(scene.at(300.).gap, base.gap);
+}
+
+#[test]
 fn measured_height_includes_actual_safe_gap_and_wrapped_labels() {
     for density in [1., 1.25, 1.5, 1.75, 2.] {
         for (floating, glass) in STYLES {

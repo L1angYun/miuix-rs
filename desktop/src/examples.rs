@@ -653,24 +653,14 @@ impl Numbers {
                                 separator(ui);
                                 let last = last_day(self.year, self.month);
                                 self.day = self.day.min(last);
-                                // A month scroll can still be settling when the day
-                                // drag starts. Keep its raw index across shorter months.
-                                let mut supplied = self.day;
-                                let mut days = NumberPicker::new(&mut supplied, 1..=last)
-                                    .controlled(true)
-                                    .on_value_change(|d| self.day = d);
+                                // Month and year changes can shorten a day drag's
+                                // range. All valid days are accepted synchronously.
+                                let mut days = NumberPicker::new(&mut self.day, 1..=last)
+                                    .preserve_drag_on_range_change(true);
                                 if self.leading_zero {
                                     days = days.label(|d| format!("{d:02}"));
                                 }
                                 column(ui, days, day);
-                                // Dragging already paints the preview. Echo discrete
-                                // inputs before painting the selected date and wheel.
-                                if self.day != supplied && !ui.input(|i| i.pointer.primary_down()) {
-                                    ui.ctx().request_discard("Confirm the selected day");
-                                    if !ui.ctx().will_discard() {
-                                        ui.ctx().request_repaint();
-                                    }
-                                }
                             }
                             _ => pick(ui, &mut self.weekday, 1..=7, width),
                         }
@@ -1368,6 +1358,100 @@ mod tests {
             // label is 1 + (32 % 28) or 1 + (32 % 29), without another DOWN.
             frame(&mut picker, vec![Event::PointerMoved(day - step * 2.)]);
             assert_eq!((picker.month, picker.day), (2, expected_day));
+        }
+    }
+
+    #[test]
+    fn date_columns_and_readout_agree_on_the_frame_that_accepts_a_step() {
+        use egui::{Event, FullOutput, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput};
+
+        fn labels(out: &FullOutput) -> impl Iterator<Item = (Pos2, &str)> {
+            out.shapes.iter().filter_map(|item| {
+                let egui::Shape::Text(t) = &item.shape else {
+                    return None;
+                };
+                Some((t.pos + t.galley.rect.center().to_vec2(), t.galley.text()))
+            })
+        }
+
+        for passes in [1, 2] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let mut picker = Numbers {
+                demo: 1,
+                year: 1999,
+                month: 12,
+                day: 31,
+                ..Default::default()
+            };
+            let frame = |picker: &mut Numbers, events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 840.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| picker.show(ui));
+                    },
+                )
+            };
+            let idle = frame(&mut picker, vec![]);
+            let [year, month, day] = ["1999", "12", "31"]
+                .map(|name| labels(&idle).find(|&(_, text)| text == name).unwrap().0);
+            let mut check = |events, expected: (i32, i32, i32)| {
+                let out = frame(&mut picker, events);
+                assert_eq!((picker.year, picker.month, picker.day), expected);
+                let (y, m, d) = expected;
+                let date = format!("{y}/{m:02}/{d:02}");
+                assert!(labels(&out).any(|(_, text)| text == date));
+                for (center, label) in [
+                    (year, y.to_string()),
+                    (month, format!("{m:02}")),
+                    (day, format!("{d:02}")),
+                ] {
+                    assert!(
+                        labels(&out).any(|(pos, text)| pos.distance(center) < 1. && text == label),
+                        "missing {label} at {center:?} for {date} with {passes} passes"
+                    );
+                }
+            };
+            // Six unsmoothed trackpad samples form one 42-point row.
+            for (pos, sign, expected) in [
+                (year, 1., (2000, 12, 31)),
+                (month, 1., (2000, 1, 31)),
+                (month, 1., (2000, 2, 29)),
+                (day, 1., (2000, 2, 1)),
+                (day, 1., (2000, 2, 2)),
+                (day, -1., (2000, 2, 1)),
+                (day, -1., (2000, 2, 29)),
+                (year, 1., (2001, 2, 28)),
+                (year, -1., (2000, 2, 28)),
+            ] {
+                let mut events = vec![Event::PointerMoved(pos)];
+                events.extend((0..6).map(|_| Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., -7. * sign),
+                    modifiers: Modifiers::NONE,
+                }));
+                check(events, expected);
+            }
+            // Like the upstream draggable, the demo ignores stationary
+            // mouse clicks, including rapid clicks on neighboring rows.
+            for center in [day, day, month, year, day] {
+                let pos = center + vec2(0., 42.);
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                };
+                check(
+                    vec![Event::PointerMoved(pos), button(true), button(false)],
+                    (2000, 2, 28),
+                );
+            }
         }
     }
 

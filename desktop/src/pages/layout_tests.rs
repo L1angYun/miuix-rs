@@ -252,16 +252,18 @@ fn text_style_dividers_follow_measured_glyph_rows_with_independent_spacing() {
             });
         });
         let px = |v: f32| (v * density).round();
+        // Subpixel strokes paint one extra pixel above the layout edge.
+        // Include it in the mesh height, but measure spacing from the edge.
+        let stroke_px = miuix::Divider::THICKNESS * density;
+        let leading_px = if stroke_px < 1.0 { 1.0 } else { 0.0 };
         let dividers = out
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                // The last fractional pixel is a second strip in the same
-                // mesh. Spacing is measured between the leading edges.
                 Shape::Mesh(mesh) if mesh.texture_id == egui::TextureId::default() => {
                     let bounds = mesh.calc_bounds();
-                    (bounds.width() > 250. && px(bounds.height()) == (0.75_f32 * density).ceil())
-                        .then_some(bounds.top())
+                    (bounds.width() > 250. && px(bounds.height()) == stroke_px.ceil() + leading_px)
+                        .then_some(bounds.top() + leading_px / density)
                 }
                 _ => None,
             })

@@ -19,6 +19,8 @@
 //! ```
 
 pub(crate) mod clip;
+#[doc(hidden)]
+pub use clip::SurfacePaintCallback;
 mod overlay;
 #[cfg(test)]
 mod regression;

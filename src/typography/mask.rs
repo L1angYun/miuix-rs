@@ -17,6 +17,7 @@ use std::sync::{Arc, Weak};
 
 pub(super) mod atlas;
 mod desktop;
+mod picker_slot;
 mod synthetic;
 pub use synthetic::{synthetic_bold_mask, synthetic_bold_mask_with_phase};
 
@@ -35,12 +36,13 @@ pub(crate) struct Mask {
     pub(crate) label: String,
     em: f32,
     half: bool,
-    phase: u8,
+    phase: f32,
     ink: Option<u8>,
     pub(crate) texture: TextureHandle,
     size: [usize; 2],
     offset: egui::Vec2,
     idle: u8,
+    slot: Option<picker_slot::Use>,
 }
 
 // egui temp data has no expiry. Age the masks independently so a visible
@@ -53,6 +55,7 @@ fn age_masks(ctx: &egui::Context) {
         return;
     }
     ctx.data_mut(|d| {
+        picker_slot::release_spill(d);
         let mut ids = std::mem::take(&mut d.get_temp_mut_or_default::<ActiveCaches>(Id::NULL).0);
         ids.retain(|&id| {
             let masks = d.get_temp_mut_or_default::<Vec<Mask>>(id);
@@ -111,14 +114,15 @@ impl Run<'_> {
         fits: impl Fn([usize; 2], egui::Vec2) -> bool,
         build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
     ) -> bool {
-        self.paint_at_phase(painter, 0, None, fits, build)
+        self.paint_at_phase(painter, 0., None, None, fits, build)
     }
 
     fn paint_at_phase(
         self,
         painter: &Painter,
-        phase: u8,
+        phase: f32,
         layer: Option<TSTransform>,
+        slot: Option<picker_slot::Use>,
         fits: impl Fn([usize; 2], egui::Vec2) -> bool,
         build: impl FnOnce(&FontData) -> Option<(ColorImage, egui::Vec2)>,
     ) -> bool {
@@ -141,6 +145,8 @@ impl Run<'_> {
             let cache = d.get_temp_mut_or_default::<Vec<Mask>>(id);
             let index = cache.iter().position(|m| {
                 m.em == em
+                    && m.slot.map(|s| (s.owner, s.outline_em))
+                        == slot.map(|s| (s.owner, s.outline_em))
                     && m.half == half
                     && m.phase == phase
                     && m.ink == ink
@@ -148,10 +154,10 @@ impl Run<'_> {
                     && std::ptr::eq(m.face.as_ptr(), Arc::as_ptr(&face))
             })?;
             cache[..=index].rotate_right(1);
-            // The cache owns the immutable texture. A draw only needs its
-            // ID and dimensions, avoiding texture-manager locks on a hit.
+            // Pin even a hit before another row can request a replacement.
             let mask = &mut cache[0];
             mask.idle = 0;
+            mask.slot = slot;
             Some((mask.texture.id(), mask.size, mask.offset))
         });
         let (texture, [w, h], offset) = if let Some((texture, size, offset)) = cached {
@@ -167,7 +173,11 @@ impl Run<'_> {
                 return false;
             }
             let size = pixels.size;
-            let texture = ctx.load_texture("miuix::glyph-mask", pixels, TextureOptions::LINEAR);
+            let texture = if let Some(stamp) = slot {
+                stamp.upload(ctx, id, pixels)
+            } else {
+                ctx.load_texture("miuix::glyph-mask", pixels, TextureOptions::LINEAR)
+            };
             let texture_id = texture.id();
             let mut install = false;
             ctx.data_mut(|d| {
@@ -192,6 +202,7 @@ impl Run<'_> {
                         size,
                         offset,
                         idle: 0,
+                        slot,
                     },
                 );
                 let mut remaining = CACHE_BYTES;
@@ -199,7 +210,7 @@ impl Run<'_> {
                     .iter()
                     .take(CACHE_SIZE)
                     .take_while(|m| {
-                        let [w, h] = m.size;
+                        let [w, h] = picker_slot::extent(m.size, m.slot);
                         let Some(rest) = remaining.checked_sub(w * h * size_of::<Color32>()) else {
                             return false;
                         };
@@ -207,7 +218,12 @@ impl Run<'_> {
                         true
                     })
                     .count();
-                cache.truncate(keep);
+                if slot.is_some() && cache.len() > keep {
+                    let spill = picker_slot::evict(cache, keep);
+                    picker_slot::retain_spill(d, spill);
+                } else {
+                    cache.truncate(keep);
+                }
             });
             if install {
                 ctx.on_end_pass("miuix::glyph-masks", Arc::new(age_masks));
@@ -217,12 +233,8 @@ impl Run<'_> {
         let size = egui::vec2(w as f32, h as f32);
         let rect = Rect::from_min_size((origin + offset) / density, size / density);
         let rect = layer.map_or(rect, |layer| layer.inverse() * rect);
-        painter.image(
-            texture,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            color,
-        );
+        let uv = picker_slot::uv([w, h], slot);
+        painter.image(texture, rect, uv, color);
         true
     }
 }
@@ -359,25 +371,132 @@ fn plain_run(g: &Galley) -> bool {
         && g.job.sections.iter().all(|s| s.format == *f)
 }
 
-// Keep the unscaled layout box as the transform origin. The desktop
-// reference places the baseline on the device grid after scaling and
-// translation, even when the wheel has moved a fraction of a pixel.
+// The original layout determines the pivot and the baseline for both
+// picker paths, even when the wheel has moved a fraction of a pixel.
+fn scaled_baseline(center: Pos2, line: &Galley, scale: f32) -> Option<(f32, f32)> {
+    let [row] = line.rows.as_slice() else {
+        return None;
+    };
+    let first = row.glyphs.first()?;
+    let density = line.pixels_per_point;
+    let source = ((row.pos.y + first.pos.y) * density).round();
+    // Galley bounds are rounded to egui points. Recover the measured
+    // pixel height before scaling around the center of the text box.
+    let pivot = (line.rect.height() * density).round() * 0.5;
+    Some((
+        source,
+        (center.y * density + (source - pivot) * scale).round(),
+    ))
+}
+
 fn scaled_label_layer(center: Pos2, line: &Galley, scale: f32) -> TSTransform {
     let pivot = pos2(center.x, line.rect.center().y);
     let mut layer = TSTransform::new(center.to_vec2() - pivot.to_vec2() * scale, scale);
-    if let [row] = line.rows.as_slice()
-        && let Some(first) = row.glyphs.first()
-    {
-        let density = line.pixels_per_point;
-        // atlas::paint_at uses y = 0 as the source origin for this layer.
-        let source_px = ((row.pos.y + first.pos.y) * density).round();
-        // Galley bounds are rounded to egui points. Recover the measured
-        // pixel height before scaling around the center of the text box.
-        let pivot_px = (line.rect.height() * density).round() * 0.5;
-        let target_px = center.y * density + (source_px - pivot_px) * scale;
-        layer.translation.y = (target_px.round() - source_px * scale) / density;
+    if let Some((source, target)) = scaled_baseline(center, line, scale) {
+        layer.translation.y = (target - source * scale) / line.pixels_per_point;
     }
     layer
+}
+
+/// Rasterize a moving, centered picker row at its final device size. Return
+/// false without painting if the caller should keep the original layer.
+pub(crate) fn paint_scaled_line(
+    painter: &Painter,
+    center: Pos2,
+    line: &Arc<Galley>,
+    scale: f32,
+    color: Color32,
+) -> bool {
+    let ctx = painter.ctx();
+    if !cfg!(windows)
+        || !(0. < scale && scale < 1.)
+        || !center.is_finite()
+        || line.job.halign != egui::Align::Center
+        || line.job.justify
+        || line.elided
+        || line.text().len() > 4 * atlas::MAX_SCALED_GLYPHS
+        || line.rows.len() != 1
+        || line.rows[0].glyphs.len() > atlas::MAX_SCALED_GLYPHS
+        || line.pixels_per_point != painter.pixels_per_point()
+        || !plain_run(line)
+        || !super::platform_enabled(ctx)
+    {
+        return false;
+    }
+    let font = &line.job.sections[0].format.font_id;
+    let em = font.size * line.pixels_per_point;
+    if !(8.0..=96.).contains(&em) || !(8.0..=96.).contains(&(em * scale)) {
+        return false;
+    }
+    let Some(face) = super::face_metrics(ctx, font)
+        .filter(|m| m.subpixel_masks)
+        .and_then(|m| m.data.upgrade())
+    else {
+        return false;
+    };
+    paint_scaled_mask(painter, center, line, scale, color, face)
+}
+
+fn paint_scaled_mask(
+    painter: &Painter,
+    center: Pos2,
+    line: &Arc<Galley>,
+    scale: f32,
+    color: Color32,
+    face: Arc<FontData>,
+) -> bool {
+    let Some((_, baseline)) = scaled_baseline(center, line, scale) else {
+        return false;
+    };
+    let ctx = painter.ctx();
+    let max = ctx.input(|i| i.max_texture_side);
+    if max < atlas::PAGE {
+        return false;
+    }
+    if color.a() == 0 {
+        return true;
+    }
+    let density = line.pixels_per_point;
+    let source_em = line.job.sections[0].format.font_id.size * density;
+    // Keep advances and the anchors at the original scale. The desktop
+    // reference rasterizes these outlines on a 1/1024 scale grid.
+    let em = source_em * scale;
+    let outline_em = source_em * ((scale * 1024.).round() / 1024.);
+    if !outline_em.is_finite() || outline_em <= 0. {
+        return false;
+    }
+    // Keep the fractional anchor until the final glyph positions are known.
+    let center_x = center.x * density;
+    if !center_x.is_finite() || !baseline.is_finite() {
+        return false;
+    }
+    let x = center_x.round();
+    let phase = center_x - x;
+    let ink = desktop::ink(color);
+    // One bounded cache of complete masks, independent of the atlas pages
+    // holding static text. Translation by whole pixels needs no new texture.
+    let run = Run {
+        face: face.clone(),
+        label: line.text(),
+        em,
+        half: false,
+        ink: Some(ink),
+        origin: pos2(x, baseline),
+        color,
+        cache_id: Id::new("miuix::picker::scaled-lines"),
+    };
+    let mut painted = false;
+    super::MeshLabels::paint_title(painter, line, || {
+        painted = run.paint_at_phase(
+            painter,
+            phase,
+            None,
+            Some(picker_slot::Use::new(ctx, outline_em)),
+            |[w, h], _| w.max(h) <= max,
+            |_| atlas::scaled_bitmap(ctx, &face, line, em, outline_em, phase, ink),
+        );
+    });
+    painted
 }
 
 /// Reuse the original glyph masks at every scroll position and scale.
@@ -563,9 +682,14 @@ fn platform_line(
             Id::new(("miuix::platform::labels", centered))
         },
     }
-    .paint_at_phase(painter, phase, layer, fits, |face| {
-        shaped_ink(face, label, em, true, centered.then_some(half), ink, phase)
-    })
+    .paint_at_phase(
+        painter,
+        f32::from(phase) * 0.125,
+        layer,
+        None,
+        fits,
+        |face| shaped_ink(face, label, em, true, centered.then_some(half), ink, phase),
+    )
 }
 
 /// Unelided one-line display text in the host's opt-in MiSans family.

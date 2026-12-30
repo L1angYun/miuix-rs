@@ -118,11 +118,9 @@ impl WindowComponentFrame {
     pub fn outline(self, window: Rect) -> Vec<Pos2> {
         let top = self.top_corner_radius;
         let bottom = self.bottom_corner_radius;
-        crate::geometry::squircle_points_with_corners(
-            self.bounds(window),
-            [top, top, bottom, bottom],
-            crate::geometry::DEFAULT_EXTENSION,
-        )
+        // Compose scales an oversized vertical pair before capping each
+        // corner at half the shorter side of the inset client area.
+        crate::GlassShape::corners(top, top, bottom, bottom).contour(self.bounds(window), false)
     }
 
     /// Nearest frame supplied by [Self::scope] in this owner UI.
@@ -136,8 +134,43 @@ impl WindowComponentFrame {
         info.with_tag_value(Self::TAG, self)
     }
 
-    /// Provide custom window geometry to descendant window sheets without
-    /// changing the caption's own clipping or other viewports.
+    fn clips_click(self, ui: &egui::Ui) -> bool {
+        if !ui.is_enabled() || (self.top_corner_radius <= 0. && self.bottom_corner_radius <= 0.) {
+            return false;
+        }
+        let ctx = ui.ctx();
+        let Some(pos) = ctx.input(|i| {
+            let pointer = &i.pointer;
+            pointer
+                .interact_pos()
+                .filter(|_| pointer.any_click() && !pointer.any_down())
+        }) else {
+            return false;
+        };
+        if !self.clipped_corner(ctx.screen_rect(), pos) {
+            return false;
+        }
+        // A disjoint sibling can share this layer. Use the scope's last
+        // allocation so that a click elsewhere remains visible to its UI.
+        let scope = ui.response().interact_rect;
+        ctx.interaction_snapshot(|hits| {
+            if hits.dragged.is_some() || hits.drag_stopped.is_some() {
+                None
+            } else {
+                hits.clicked
+            }
+        })
+        .and_then(|id| ctx.read_response(id))
+        .is_some_and(|hit| {
+            hit.layer_id == ui.layer_id()
+                // A custom control can use ui.interact without allocating space.
+                && (!scope.is_positive() || scope.intersect(hit.interact_rect).is_positive())
+        })
+    }
+
+    /// Provide geometry to descendant window components. The owner keeps
+    /// its painting and input behavior even when the radii are nonzero.
+    /// For a layer clipped to this frame, see [Self::scope_with_corner_click_filter].
     ///
     /// ```
     /// # fn show(ui: &mut egui::Ui, open: &mut bool) {
@@ -157,6 +190,47 @@ impl WindowComponentFrame {
     ) -> egui::InnerResponse<R> {
         let info = self.attach(egui::UiStackInfo::default());
         ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), content)
+    }
+
+    /// Like [Self::scope], for a host that already clips this layer to
+    /// [Self::outline]. When an ordinary click ends in a clipped corner,
+    /// content runs without pointer state. Raw events and keyboard actions
+    /// remain available. This does not mask hover or drag initiation.
+    pub fn scope_with_corner_click_filter<R>(
+        self,
+        ui: &mut egui::Ui,
+        content: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        self.scope(ui, |ui| {
+            let _guard = self.clips_click(ui).then(|| CornerClick::hide(ui.ctx()));
+            content(ui)
+        })
+    }
+}
+
+// egui builds the CLICKED response flag from the pointer's release events.
+// Keep the UI enabled and the keyboard, focus, close requests and output live.
+struct CornerClick {
+    ctx: egui::Context,
+    viewport: egui::ViewportId,
+    pointer: egui::PointerState,
+}
+
+impl CornerClick {
+    fn hide(ctx: &egui::Context) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            viewport: ctx.viewport_id(),
+            pointer: ctx.input_mut(|i| std::mem::take(&mut i.pointer)),
+        }
+    }
+}
+
+impl Drop for CornerClick {
+    fn drop(&mut self) {
+        self.ctx.input_mut_for(self.viewport, |i| {
+            std::mem::swap(&mut self.pointer, &mut i.pointer);
+        });
     }
 }
 

@@ -676,7 +676,7 @@ impl<'a> BottomSheet<'a> {
             // makes the visible body shorter than its natural height.
             state.advance(dt, viewport, self.motion, animate);
         }
-        if state.phase.closing() && (!animate || state.y >= state.exit_limit(viewport)) {
+        if state.phase.closing() && (!animate || state.exit_complete(viewport)) {
             if state.phase == Phase::Fling {
                 result.dismiss_requested = true;
                 *open = false;
@@ -779,9 +779,6 @@ impl<'a> BottomSheet<'a> {
                 let tail_slot = (shape.is_some() && split && offset < 0.)
                     .then(|| ui.painter().add(Shape::Noop));
                 let mut layers = self.layers.take().filter(|_| overlay && shape.is_some());
-                if let Some(layers) = &mut layers {
-                    layers.after_background(ui);
-                }
                 let x = self.inside.x.min((width - 1.) * 0.5);
                 let bottom = self.inside.y.min((max_h - 24.).max(0.));
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
@@ -798,6 +795,68 @@ impl<'a> BottomSheet<'a> {
                         .ui_stack_info(paint),
                 );
                 column.set_width(bounds.width());
+                let mut title_row = None;
+                if let Some(layers) = &mut layers {
+                    let mut panel_height = predicted;
+                    if layers.has_ui() {
+                        // Compose measures the header before subcomposing either
+                        // background. Reuse the wrapped galley for the real row
+                        // without calling the user's actions or content twice.
+                        title_row = self.title_row(&column, p, decoration.is_some());
+                        let native = crate::typography::uses_platform_metrics(&column);
+                        let dp = |v: f32| {
+                            if native {
+                                v.round_to_pixels(density).round_ui()
+                            } else {
+                                v
+                            }
+                        };
+                        let mut inset = dp(24.);
+                        if let Some(row) = &title_row {
+                            inset += dp(6.) + row.height.round_ui() + dp(12.);
+                        }
+                        if self.below.is_some() {
+                            inset += state.header_extra;
+                        }
+                        let inset = inset.min(max_h);
+                        let delta = inset - state.header_h;
+                        if delta.abs() > 0.1 {
+                            state.header_h = inset;
+                            if insert_header_padding {
+                                panel_height = (state.content_height + delta).max(1.).min(max_h);
+                            }
+                            // A different bottom anchor needs the normal second
+                            // layout. Do not run interactive slots on both passes.
+                            if (!insert_header_padding
+                                || (panel_height - predicted).abs() > 0.5 / density)
+                                && !ctx.input(|i| {
+                                    i.pointer.any_click()
+                                        || crate::nav::pending_discrete_back(i).is_some()
+                                })
+                            {
+                                if !ctx.will_discard() {
+                                    ctx.request_discard("Align sheet after header reflow");
+                                }
+                                if ctx.will_discard() {
+                                    layers.skip_ui();
+                                }
+                            }
+                        }
+                    }
+                    layers.after_background(ui, &column, |ui| {
+                        let mut panel =
+                            Rect::from_min_size(ui.min_rect().min, vec2(width, panel_height));
+                        if offset < 0. {
+                            panel.max.y = panel.bottom().max(screen.bottom() - keyboard);
+                        }
+                        BottomSheetLayerScope::new(
+                            panel,
+                            state.header_h,
+                            self.scroll_offset.unwrap_or(state.scroll_y),
+                            self.radius,
+                        )
+                    });
+                }
                 let has_slots = self.start.is_some() || self.end.is_some() || self.below.is_some();
                 let header_builder = |alpha| {
                     let builder = UiBuilder::new().id_salt("header").max_rect(bounds);
@@ -812,10 +871,12 @@ impl<'a> BottomSheet<'a> {
                         // Scope the resting material to all three header slots.
                         // The body must remain a sibling with its normal ink.
                         let mut header = column.new_child(header_builder(0.));
-                        self.header(&mut header, handle_id, p, &mut state.header, true);
+                        state.header_extra =
+                            self.header(&mut header, handle_id, p, &mut state.header, true, None);
                         column.add_space(header.min_rect().height());
                     } else {
-                        self.header(&mut column, handle_id, p, &mut state.header, false);
+                        state.header_extra =
+                            self.header(&mut column, handle_id, p, &mut state.header, false, None);
                     }
                     state.header.reset_overlay();
                     // Switching to an overlay can reuse this measurement.
@@ -889,7 +950,15 @@ impl<'a> BottomSheet<'a> {
                     // Keep callbacks and meshes with different textures out of
                     // the same Shape::Vec for egui's parallel tessellator.
                     if let Some(layers) = &mut layers {
-                        layers.before_header(ui);
+                        layers.before_header(ui, &column, |ui| {
+                            let height = full_height.max(state.header_h).max(1.).min(max_h);
+                            BottomSheetLayerScope::new(
+                                Rect::from_min_size(ui.min_rect().min, vec2(width, height)),
+                                state.header_h,
+                                scroll_offset,
+                                self.radius,
+                            )
+                        });
                     }
                     let (mask, alpha) = if decoration.is_some() {
                         state
@@ -902,12 +971,13 @@ impl<'a> BottomSheet<'a> {
                         .then(|| std::array::from_fn(|_| ui.painter().add(Shape::Noop)));
                     let mut header =
                         column.new_child(header_builder(alpha).sense(Sense::CLICK | Sense::DRAG));
-                    self.header(
+                    state.header_extra = self.header(
                         &mut header,
                         handle_id,
                         p,
                         &mut state.header,
                         decoration.is_some(),
+                        title_row,
                     );
                     let measured = header.min_rect().height().min(max_h);
                     if (measured - state.header_h).abs() > 0.1 {
@@ -1161,14 +1231,25 @@ impl<'a> BottomSheet<'a> {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, id: Id, p: Colors, motion: &mut HeaderMotion, glass: bool) {
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        p: Colors,
+        motion: &mut HeaderMotion,
+        glass: bool,
+        title_row: Option<TitleRow>,
+    ) -> f32 {
         let spacing = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.;
-        self.title_and_handle(ui, id, p, motion, glass);
+        self.title_and_handle(ui, id, p, motion, glass, title_row);
         ui.spacing_mut().item_spacing.y = spacing;
         if let Some(content) = self.below.take() {
+            let before = ui.min_rect().height();
             content(ui);
+            return ui.min_rect().height() - before;
         }
+        0.
     }
 
     fn title_and_handle(
@@ -1178,6 +1259,7 @@ impl<'a> BottomSheet<'a> {
         p: Colors,
         motion: &mut HeaderMotion,
         glass: bool,
+        title_row: Option<TitleRow>,
     ) {
         use crate::navigation::centered;
 
@@ -1214,38 +1296,15 @@ impl<'a> BottomSheet<'a> {
                 .to_opaque()
                 .gamma_multiply(if held { 0.35 } else { 0.2 }),
         );
-        if self.title.is_none() && self.start.is_none() && self.end.is_none() {
+        let Some(TitleRow {
+            style,
+            standalone,
+            height,
+        }) = title_row.or_else(|| self.title_row(ui, p, glass))
+        else {
             return;
-        }
-        ui.add_space(dp(6.));
-        let styles = TextStyles::of(ui);
-        // TitleAndActionsRow supplies title4's size and Medium weight.
-        // The remaining text properties come from the main text style.
-        let style = crate::typography::TextStyle {
-            font_size: styles.title4.font_size,
-            ..styles.main
-        }
-        .medium();
-        // A standalone title determines the height of its own row. Measure
-        // all lines before laying out the content below the pinned header.
-        // With actions the available width is known only after the slots run.
-        let standalone = self
-            .title
-            .filter(|_| self.start.is_none() && self.end.is_none())
-            .map(|title| {
-                let mut job = style.layout_job(ui, title, p.on_surface, ui.available_width());
-                job.halign = Align::Center;
-                crate::typography::layout_paragraph(ui, job)
-            });
-        let height = if let Some(text) = &standalone {
-            pixels(text.size().y)
-        } else {
-            dp(if glass {
-                crate::GlassBottomSheetDefaults::BUTTON_SIZE
-            } else {
-                40.
-            })
         };
+        ui.add_space(dp(6.));
         let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
         let mut inset = 0.0_f32;
         for (end, action) in [(false, self.start.take()), (true, self.end.take())] {
@@ -1305,6 +1364,55 @@ impl<'a> BottomSheet<'a> {
         }
         ui.add_space(dp(12.));
     }
+
+    fn title_row(&self, ui: &Ui, p: Colors, glass: bool) -> Option<TitleRow> {
+        if self.title.is_none() && self.start.is_none() && self.end.is_none() {
+            return None;
+        }
+        // TitleAndActionsRow supplies title4's size and Medium weight.
+        // The remaining text properties come from the main text style.
+        let styles = TextStyles::of(ui);
+        let style = crate::typography::TextStyle {
+            font_size: styles.title4.font_size,
+            ..styles.main
+        }
+        .medium();
+        // Only standalone titles wrap. With actions the available width
+        // is known only after the slots run, and the row has a fixed height.
+        let standalone = self
+            .title
+            .filter(|_| self.start.is_none() && self.end.is_none())
+            .map(|title| {
+                let mut job = style.layout_job(ui, title, p.on_surface, ui.available_width());
+                job.halign = Align::Center;
+                crate::typography::layout_paragraph(ui, job)
+            });
+        let height = if let Some(text) = &standalone {
+            text.size().y.round_to_pixels(ui.pixels_per_point())
+        } else {
+            let height = if glass {
+                crate::GlassBottomSheetDefaults::BUTTON_SIZE
+            } else {
+                40.
+            };
+            if crate::typography::uses_platform_metrics(ui) {
+                height.round_to_pixels(ui.pixels_per_point())
+            } else {
+                height
+            }
+        };
+        Some(TitleRow {
+            style,
+            standalone,
+            height,
+        })
+    }
+}
+
+struct TitleRow {
+    style: crate::typography::TextStyle,
+    standalone: Option<std::sync::Arc<egui::Galley>>,
+    height: f32,
 }
 
 struct CustomSurface<'a> {
@@ -1399,6 +1507,7 @@ struct State {
     travel: f32,
     header: HeaderMotion,
     header_h: f32,
+    header_extra: f32,
     back_from: f32,
     back_dim_from: f32,
     scroll_y: f32,
@@ -1437,6 +1546,7 @@ impl State {
             travel: height,
             header: HeaderMotion::default(),
             header_h: 24.,
+            header_extra: 0.,
             back_from: 0.,
             back_dim_from: 0.,
             scroll_y: 0.,
@@ -1467,6 +1577,12 @@ impl State {
     }
 
     fn placement_y(&self) -> f32 {
+        // slideOffset reads the live parent or sheet size even though the
+        // exit threshold is fixed. The frozen drag stays in screen points.
+        if self.phase == Phase::Closing && self.exit.travel > 0. && self.travel != self.exit.travel
+        {
+            return self.exit.held + (self.y - self.exit.held) * (self.travel / self.exit.travel);
+        }
         self.y + self.entry.map_or(0., |slide| slide.y)
     }
 
@@ -1488,12 +1604,18 @@ impl State {
     }
 
     // SheetMotion.slideOffset uses normalized progress. A host change
-    // rescales the current entry and its velocity, never a user's drag.
+    // rescales the slide and its velocity, never a user's drag. An exit
+    // with a known crossing is projected only at placement until reversed.
     fn resize_entry(&mut self, travel: f32) {
         if self.travel != travel {
             let ratio = travel / self.travel;
             if self.phase == Phase::Opening {
                 self.y *= ratio;
+                self.velocity *= ratio;
+            } else if self.phase == Phase::Closing && self.exit.travel == 0. {
+                // The caller can reverse entry and rotate before the first
+                // exit animation frame establishes its reference distance.
+                self.y = self.exit.held + (self.y - self.exit.held) * ratio;
                 self.velocity *= ratio;
             } else if let Some(entry) = &mut self.entry {
                 entry.y *= ratio;
@@ -1526,19 +1648,36 @@ impl State {
             self.y += entry.y;
             self.velocity = entry.velocity;
         }
-        self.exit = Exit::new(held, drag_alpha);
+        self.exit = Exit::new(held, drag_alpha, self.natural_height.is_none());
         self.begin(Phase::Closing);
     }
 
-    fn exit_limit(&self, viewport: f32) -> f32 {
-        // BottomSheetContentLayout ends a slide with one dp remaining.
-        // A user fling owns the scrim until the entire panel has cleared.
-        let height = self.height().min(viewport);
-        if self.phase == Phase::Closing {
-            (height - 1.).max(0.)
-        } else {
-            height
+    fn exit_limit(&self, distance: f32) -> f32 {
+        if self.phase != Phase::Closing {
+            // A user fling owns the scrim until the entire panel has cleared.
+            return self.height().min(distance);
         }
+        if self.exit.travel > 0. {
+            return self.exit.limit;
+        }
+        // Clamp only the remaining slide. With the IME up, a portrait
+        // measurement can survive a change to landscape.
+        let held = self.exit.held;
+        if self.exit.wait_for_settle {
+            return held + distance;
+        }
+        held + (self.height() - held - 1.).clamp(0., distance)
+    }
+
+    fn exit_complete(&self, distance: f32) -> bool {
+        let limit = self.exit_limit(distance);
+        if self.phase == Phase::Closing && self.exit.wait_for_settle {
+            // Without an unrestricted measurement Compose waits for the
+            // spring to settle, including its small overshoot.
+            return (self.exit.travel == 0. && self.exit.held >= distance)
+                || (self.y == limit && self.velocity == 0.);
+        }
+        self.y >= limit
     }
 
     fn begin(&mut self, phase: Phase) {
@@ -1546,6 +1685,10 @@ impl State {
             // Compose resets dragOffsetY and dimAlpha on re-entry. Preserve
             // only the slide and its velocity, and the independent dim tween.
             self.y -= self.exit.held;
+            if self.exit.travel > 0. {
+                // resize_entry converts both spring values to the new host.
+                self.travel = self.exit.travel;
+            }
         }
         self.dim_start = self.dim;
         self.elapsed = 0.;
@@ -1898,16 +2041,16 @@ impl State {
         let glass = motion == SheetMotion::Glass;
         let target = match self.phase {
             Phase::Closing => {
-                let travel = if glass { self.height() } else { viewport };
-                let limit = self.exit_limit(viewport);
-                if !animate || self.y >= limit {
+                let travel = if glass { self.travel } else { viewport };
+                if !animate || self.exit_complete(travel) {
                     self.dim = 0.;
                     self.y = self.y.max(travel);
                     self.velocity = 0.;
                     return;
                 }
+                let limit = self.exit_limit(travel);
                 self.exit
-                    .target(travel, limit, glass, self.elapsed, (self.y, self.velocity))
+                    .target(travel, limit, glass, (self.y, self.velocity))
             }
             Phase::Fling => viewport,
             _ => 0.,

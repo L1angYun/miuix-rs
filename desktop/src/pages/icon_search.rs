@@ -22,6 +22,7 @@ const RESULT_PADDING: f32 = 4.;
 #[derive(Default)]
 pub(super) struct ResultRows {
     active_frame: Option<u64>,
+    filter: icon_catalog::Filter,
     has_keyword: bool,
     scroll: Option<Id>,
     block_press: bool,
@@ -74,16 +75,18 @@ impl ResultRows {
             return;
         }
         let origin = ui.cursor().top();
+        // The offsets include both 4 dp gaps. A gap alone must not keep a
+        // clipped result in the tab order or accept Enter on an invisible row.
         let first = self
             .offsets
-            .partition_point(|&y| y <= clip.top() - origin)
+            .partition_point(|&y| y <= clip.top() - origin + RESULT_PADDING)
             .saturating_sub(1);
         ui.add_space(self.offsets[first]);
         // One push_id per row, even when the leading rows are virtualized.
         ui.skip_ahead_auto_ids(first);
         let mut end = first;
         let mut delta = 0.;
-        while end < count && ui.cursor().top() < clip.bottom() {
+        while end < count && ui.cursor().top() + RESULT_PADDING < clip.bottom() {
             let top = ui.cursor().top();
             render(ui, end);
             let height = (ui.cursor().top() - top).round_ui();
@@ -335,7 +338,9 @@ impl Pages {
             // surrounding whitespace and the case of ASCII icon names.
             let keyword = query.trim();
             if !keyword.eq_ignore_ascii_case(self.last_query.trim()) {
-                self.matches = icon_catalog::search(keyword);
+                self.search_rows
+                    .filter
+                    .search_into(keyword, &mut self.matches);
                 self.search_rows.offsets.clear();
             }
             self.search_rows.has_keyword = !keyword.is_empty();
@@ -749,16 +754,27 @@ mod tests {
         let capacity = pages.search_rows.offsets.capacity();
         assert!(capacity > SUGGESTIONS.len() + 1);
         let matches = pages.matches.as_ptr();
+        let mut tail = egui::scroll_area::State::default();
+        tail.offset.y = 1_000_000.;
+        tail.store(&ctx, pages.search_rows.scroll.unwrap());
+        draw(&mut pages, "S");
+        assert!(pages.search_offset > 0.);
+        assert_eq!(pages.matches.as_ptr(), matches);
         draw(&mut pages, " s \t");
         assert_eq!(pages.matches.as_ptr(), matches);
         assert_eq!(pages.last_query, " s \t");
+        assert_eq!(pages.search_offset, 0.);
         draw(&mut pages, "NoSuchIconName");
+        assert!(pages.matches.is_empty() && pages.matches.capacity() > 0);
         assert!(pages.search_rows.offsets.is_empty());
         assert_eq!(pages.search_rows.scroll, None);
         draw(&mut pages, "");
         assert_eq!(pages.search_rows.offsets.len(), SUGGESTIONS.len() + 1);
         assert_eq!(pages.search_rows.offsets.capacity(), capacity);
+        draw(&mut pages, "S");
+        assert_eq!(pages.matches.as_ptr(), matches);
         pages.reset_query();
+        assert_eq!(pages.matches.capacity(), 0);
         assert_eq!(pages.search_rows.offsets.capacity(), 0);
     }
 
@@ -807,6 +823,10 @@ mod tests {
         let (next, scrolled) = draw(400., line);
         assert_eq!(next[0], start[1]);
         assert_eq!(scrolled, extent);
+        // Only the first row's bottom gap, or the third row's top gap,
+        // intersects the viewport. Neither should register another widget.
+        assert_eq!(draw(400., line - 2.), (next, extent));
+        assert_eq!(draw(400., line * 0.5 + 2.), (start, extent));
         let (tail, jumped) = draw(400., extent - line);
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].0, count - 1);

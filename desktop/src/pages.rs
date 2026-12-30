@@ -275,7 +275,9 @@ impl Pages {
                     for i in layout.visible_cells(grid, ui.clip_rect(), section.len()) {
                         let icon = &section[i];
                         let cell = layout.cell(grid, i);
-                        if !ui.is_rect_visible(cell) {
+                        // Touching the clip edge is visible to egui's rectangle
+                        // test, but leaves no cell for keyboard activation.
+                        if !cell.intersect(ui.clip_rect()).is_positive() {
                             continue;
                         }
                         let width = (cell.width() - 2. * snap(4.)).max(1.);

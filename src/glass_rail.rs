@@ -16,7 +16,7 @@
 //! ```
 
 use crate::{
-    Badge, GlassPress, Palette, Symbol,
+    Badge, GlassPress, Palette, Symbol, fast_out_slow_in as easing,
     geometry::{fill_squircle, squircle_points},
     glass::{Badges, nav_content},
 };
@@ -1710,19 +1710,6 @@ impl Widget for GlassNavigationRail<'_> {
     }
 }
 
-fn easing(x: f32) -> f32 {
-    // CubicBezier(0.4, 0, 0.2, 1).
-    if x <= 0. || x >= 1. {
-        return x;
-    }
-    let mut t = x;
-    for _ in 0..5 {
-        t = (t - (t * (1.2 + t * (-1.8 + 1.6 * t)) - x) / (1.2 + t * (-3.6 + 4.8 * t)))
-            .clamp(0., 1.);
-    }
-    t * t * (3. - 2. * t)
-}
-
 #[derive(Clone)]
 struct State {
     measurements: RailMeasurements,
@@ -1887,6 +1874,41 @@ impl State {
         self.speed = 0.;
     }
 
+    fn wheel_over_column(ui: &Ui, hit: &Response) -> bool {
+        let Some(pos) = ui.input(|i| {
+            i.pointer
+                .interact_pos()
+                .filter(|_| i.smooth_scroll_delta.y != 0.)
+        }) else {
+            return false;
+        };
+        let layer = hit.layer_id;
+        let local = ui
+            .ctx()
+            .layer_transform_from_global(layer)
+            .unwrap_or_default()
+            * pos;
+        // Widget hits can include the interaction radius and last frame's
+        // bounds. Keep the header and clipped rows out of wheel input.
+        if !hit.interact_rect.is_positive() || !hit.interact_rect.contains(local) {
+            return false;
+        }
+        ui.memory(|memory| {
+            let top = memory.layer_id_at(pos);
+            // A floating Ui can be on its own layer without an egui Area.
+            // In that case the area lookup returns the page below the rail.
+            // Use the column's actual hit, respecting dialogs and popups.
+            top == Some(layer)
+                || (hit.contains_pointer()
+                    && memory.area_rect(layer.id).is_none()
+                    && memory.allows_interaction(layer)
+                    && top.is_none_or(|under| {
+                        under.order < layer.order
+                            || memory.areas().parent_layer(layer) == Some(under)
+                    }))
+        })
+    }
+
     fn scroll(&mut self, ui: &Ui, rect: Rect, id: egui::Id, max: f32, dt: f32) {
         self.offset = self.offset.clamp(0., max);
         if max <= 0. || !ui.is_enabled() {
@@ -1896,7 +1918,7 @@ impl State {
         }
         // Scrolling is not an extra tab stop before the first destination.
         let drag = ui.interact(rect, id, Sense::DRAG);
-        let wheel = if ui.rect_contains_pointer(rect) {
+        let wheel = if Self::wheel_over_column(ui, &drag) {
             ui.input_mut(|input| {
                 let delta = input.smooth_scroll_delta.y;
                 let new = (self.offset - delta).clamp(0., max);

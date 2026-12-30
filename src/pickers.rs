@@ -93,6 +93,7 @@ impl NumberPickerColors {
 pub struct NumberPicker<'a> {
     binding: Binding<'a>,
     controlled: bool,
+    dynamic_range: bool,
     range: RangeInclusive<i32>,
     width: f32,
     count: usize,
@@ -116,6 +117,7 @@ impl<'a> NumberPicker<'a> {
         Self {
             binding: Binding::bound(value),
             controlled: false,
+            dynamic_range: false,
             range,
             width: f32::INFINITY,
             count: 5,
@@ -144,6 +146,14 @@ impl<'a> NumberPicker<'a> {
     /// Response::changed only reports actual writes to a mutable binding.
     pub fn controlled(mut self, controlled: bool) -> Self {
         self.controlled = controlled;
+        self
+    }
+
+    /// Keep a mutable picker's in-progress drag at the same row index when
+    /// its bounds change, e.g. the last day of a month. A new range still
+    /// cancels a fling. Controlled pickers already preserve active drags.
+    pub fn preserve_drag_on_range_change(mut self, enabled: bool) -> Self {
+        self.dynamic_range = enabled;
         self
     }
 
@@ -281,7 +291,7 @@ struct PickerState {
     sync: ValueSync,
     bounds: (i32, i32),
     // NumberPicker.kt keeps the unwrapped row index under the finger.
-    // Its label can change if a controlled parent updates the bounds.
+    // Its label can change if the parent updates the bounds.
     drag_index: i64,
     drag: f64,
     // Keep the unrounded remainder in points across physical input packets.
@@ -306,6 +316,7 @@ struct PickerState {
     frame: u64,
     fling: Option<Fling>,
     launch_time: f64,
+    launch_index: i64,
 }
 
 impl PickerState {
@@ -345,7 +356,7 @@ impl PickerState {
         self.input_points = 0.;
     }
 
-    fn advance_controlled_drag(&mut self, wheel: Wheel, value: i32, delta: f64, pitch: f64) -> i32 {
+    fn advance_indexed_drag(&mut self, wheel: Wheel, value: i32, delta: f64, pitch: f64) -> i32 {
         if wheel.wrap {
             // Retain whole turns as well as the visible row. The next
             // range can have a different number of days.
@@ -632,14 +643,16 @@ impl Widget for NumberPicker<'_> {
         let width = self.width.min(ui.available_width().max(0.0));
         let width = if width.is_finite() { width } else { 112. };
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), sense);
-        // Compose reads the latest bounds at onDragStarted. A controlled
-        // date column can change its last day after DOWN but before slop.
+        // Compose reads the latest bounds at onDragStarted. The last day
+        // of the month can change after DOWN but before slop.
         // Preserve the pointer in that case, never the old scroll position.
         let id = response.id.with("number_picker");
         // A controlled picker can also resize its visible window without
         // changing either the row pitch or the scroll position.
-        let fixed_layout = (!self.controlled).then_some((lo, hi, half));
-        let config = id.with((fixed_layout, wheel.wrap, pitch.to_bits()));
+        let dynamic_range = self.controlled || self.dynamic_range;
+        let fixed_range = (!dynamic_range).then_some((lo, hi));
+        let fixed_rows = (!self.controlled).then_some(half);
+        let config = id.with((fixed_range, fixed_rows, wheel.wrap, pitch.to_bits()));
         if self.controlled {
             self.binding.set_controlled();
         }
@@ -649,6 +662,9 @@ impl Widget for NumberPicker<'_> {
         let animate = ui.style().animation_time > 0.;
         let cached = ui.memory_mut(|m| m.caches.cache::<Wheels>().take(id, config));
         let range_changed = cached.as_ref().is_some_and(|s| s.bounds != (lo, hi));
+        // A direct write to a mutable model with unchanged bounds still
+        // replaces the ongoing gesture, even for a dynamic day column.
+        let keep_drag = self.controlled || (self.dynamic_range && range_changed);
         let mut state = cached.unwrap_or_else(|| PickerState::new(bound));
         // As with Modifier.draggable(Vertical), capture the gesture on the
         // first vertical movement past slop. The helper also preserves the
@@ -708,21 +724,21 @@ impl Widget for NumberPicker<'_> {
             state.sync = ValueSync::new(bound);
         } else if state.sync.cancels_motion(
             bound,
-            self.controlled && state.last_y.is_some(),
+            keep_drag && state.last_y.is_some(),
             range_changed,
         ) {
             // A correction can end the previous fling while the next
             // touch is still below slop. Compose's onDragStarted then
             // takes the new model as its origin without another DOWN.
-            let waiting = self.controlled && state.held && state.drag_only;
+            let waiting = keep_drag && state.held && state.drag_only;
             state = PickerState {
                 held: waiting,
                 drag_only: waiting,
                 ..PickerState::new(bound)
             };
         } else if range_changed && state.last_y.is_some() {
-            // Only a controlled drag survives a range change. Map the same
-            // index to the new labels without issuing a request on redraw.
+            // Map the same index to the new labels without issuing a
+            // request on redraw.
             state.preview = Some(if wheel.wrap {
                 wheel.wrapped(lo, state.drag_index)
             } else {
@@ -797,7 +813,11 @@ impl Widget for NumberPicker<'_> {
                         // moving wheel even if the first delta is sub-row.
                         state.sync.emit(&mut self.binding, value);
                         state.input_points = state.drag * pitch;
-                        state.drag_index = i64::from(value) - i64::from(lo);
+                        // Catching a spring or decay preserves its unwrapped
+                        // index. Only an idle wheel starts at the model row.
+                        if !dynamic_range || !wheel.wrap || state.preview.is_none() {
+                            state.drag_index = i64::from(value) - i64::from(lo);
+                        }
                         let direction = (sample.pos.y - sample.origin.y).signum();
                         state.last_y = Some(sample.origin.y + direction * mouse_slop.unwrap_or(0.));
                     }
@@ -809,8 +829,8 @@ impl Widget for NumberPicker<'_> {
                         .replace(sample.pos.y)
                         .unwrap_or(sample.origin.y);
                     let delta = f64::from(previous) - f64::from(sample.pos.y);
-                    let next = if self.controlled {
-                        state.advance_controlled_drag(wheel, value, delta, pitch)
+                    let next = if dynamic_range {
+                        state.advance_indexed_drag(wheel, value, delta, pitch)
                     } else {
                         wheel.advance_points(value, delta, pitch, &mut state.input_points)
                     };
@@ -845,6 +865,7 @@ impl Widget for NumberPicker<'_> {
                         state.sync.emit(&mut self.binding, fling.target(wheel));
                         state.fling = Some(fling);
                         state.launch_time = now;
+                        state.launch_index = state.drag_index;
                     } else {
                         // A range change may have relabeled the pressed row
                         // since the last move. Emit the release target once.
@@ -956,7 +977,17 @@ impl Widget for NumberPicker<'_> {
                 } else if let Some(fling) = state.fling {
                     // Absolute time makes layout retries idempotent.
                     let finished;
-                    (value, state.drag, finished) = fling.sample(wheel, now - state.launch_time);
+                    let elapsed = now - state.launch_time;
+                    if dynamic_range && wheel.wrap {
+                        let travel;
+                        (value, state.drag, finished, travel) =
+                            fling.sample_with_travel(wheel, elapsed);
+                        state.drag_index = state
+                            .launch_index
+                            .saturating_add(nearest_row(travel) as i64);
+                    } else {
+                        (value, state.drag, finished) = fling.sample(wheel, elapsed);
+                    }
                     if finished || !animate {
                         state.settle_after_decay(now);
                     }

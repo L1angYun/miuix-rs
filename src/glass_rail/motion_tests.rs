@@ -3,6 +3,15 @@
 use super::*;
 use egui::{Context, Event, Frame, FullOutput, Modifiers, PointerButton, RawInput};
 
+#[test]
+fn rail_morph_and_icon_enter_share_the_curve_at_different_speeds() {
+    let mut flight = Flight::at(false);
+    flight.step(true, 0.);
+    flight.step(true, 0.15);
+    assert_eq!(flight.morph, crate::fast_out_slow_in(0.5));
+    assert_eq!(flight.icons, crate::fast_out_slow_in(0.75));
+}
+
 struct Scene {
     ctx: Context,
     selected: usize,
@@ -135,6 +144,61 @@ fn label_rect(out: &FullOutput, label: &str) -> Option<Rect> {
         Shape::Text(t) if t.galley.text() == label => Some(e.clip_rect),
         _ => None,
     })
+}
+
+#[test]
+fn floating_column_wheel_respects_its_clip_transform_and_covering_dialog() {
+    let ctx = Context::default();
+    let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("floating-rail"));
+    let body = Rect::from_min_size(pos2(12., 72.), vec2(250., 180.));
+    let shift = vec2(40., 24.);
+    let mut state = State::new(true, Some(0), 2, 2, &[0., 60., 120.]);
+    let mut frame = |pos, delta, dialog| {
+        let mut result = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 400.))),
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., delta),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.move_to_top(layer);
+                ctx.set_transform_layer(layer, egui::emath::TSTransform::from_translation(shift));
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    layer.id,
+                    egui::UiBuilder::new().layer_id(layer),
+                );
+                ui.shrink_clip_rect(body.shrink(4.));
+                state.scroll(&ui, body, layer.id.with("scroll"), 10., 0.016);
+                if ctx.current_pass_index() == 0 {
+                    result = Some((state.offset, ctx.input(|i| i.smooth_scroll_delta.y)));
+                }
+                if dialog {
+                    egui::Modal::new(layer.id.with("dialog")).show(ctx, |ui| ui.label("Confirm"));
+                }
+            },
+        );
+        result.unwrap()
+    };
+    let middle = body.center() + shift;
+    frame(middle, 0., false);
+    assert_eq!(
+        frame(body.center_top() + shift + vec2(0., 2.), -6., false),
+        (0., -6.)
+    );
+    assert_eq!(frame(middle, -6., false), (6., 0.));
+    assert_eq!(frame(middle, -6., false), (10., -2.));
+    frame(middle, 0., true);
+    frame(middle, 0., true);
+    assert_eq!(frame(middle, 6., true), (10., 6.));
 }
 
 #[test]

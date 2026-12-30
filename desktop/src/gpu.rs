@@ -17,6 +17,8 @@ pub(crate) mod benchmark;
 #[path = "blur.rs"]
 mod blur;
 mod capabilities;
+mod squircle;
+pub use squircle::paint_squircle_src_over;
 #[cfg(all(test, feature = "demo"))]
 pub(crate) mod pressure;
 #[cfg(feature = "demo")]
@@ -70,26 +72,23 @@ pub fn nav_filter(
     outline: &[egui::Pos2],
     opacity: f32,
 ) {
-    let clip = painter.clip_rect().intersect(painter.ctx().screen_rect());
+    // Scissor and vertices are in layer coordinates. The renderer clamps the
+    // final clip to the target after egui applies the layer transform.
+    let clip = painter.clip_rect();
     let mesh = navigation_mesh(outline, opacity, painter.pixels_per_point());
-    if !clip.is_positive()
-        || !painter.is_visible()
-        || mesh.is_empty()
-        || !mesh.calc_bounds().intersects(clip)
-    {
+    let bounds = mesh.calc_bounds();
+    if !clip.is_positive() || !painter.is_visible() || mesh.is_empty() || !bounds.intersects(clip) {
         clear_group(painter, slot);
         return;
     }
     // Both callbacks use the same clip. A callback at the end prevents egui
     // from batching the masks of two groups that end at the same position.
-    let layer = painter
-        .ctx()
-        .layer_painter(painter.layer_id())
-        .with_clip_rect(clip);
-    layer.set(slot, marker(clip, blur::Boundary::NavStart));
+    let mut layer = painter.ctx().layer_painter(painter.layer_id());
+    layer.set_clip_rect(clip);
+    layer.set(slot, marker(bounds, blur::Boundary::NavStart));
     layer.add(marker(
-        clip,
-        blur::Boundary::NavEnd(std::sync::Arc::new(mesh)),
+        bounds,
+        blur::Boundary::NavEnd(std::sync::Arc::new(mesh), bounds),
     ));
 }
 
@@ -213,6 +212,22 @@ fn navigation_mesh(outline: &[egui::Pos2], opacity: f32, density: f32) -> egui::
     mesh
 }
 
+// The fan stores a center followed by inner/outer feather pairs. Move the
+// edge midpoints with the layer, keeping the one-device-pixel AA width.
+fn move_navigation_mesh(mesh: &mut egui::Mesh, from: egui::Rect, to: egui::Rect) {
+    let Some((center, ring)) = mesh.vertices.split_first_mut() else {
+        return;
+    };
+    let transform = egui::emath::RectTransform::from_to(from, to);
+    center.pos = transform * center.pos;
+    for pair in ring.as_chunks_mut::<2>().0 {
+        let half = (pair[1].pos - pair[0].pos) * 0.5;
+        let edge = transform * (pair[0].pos + half);
+        pair[0].pos = edge - half;
+        pair[1].pos = edge + half;
+    }
+}
+
 /// Render just this bar into a transparent layer. The surrounding page must
 /// remain sharp through the transparent corners and beyond the moving shadow.
 pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, opacity: f32) {
@@ -326,6 +341,51 @@ pub fn glass_preview(ctx: &egui::Context, index: usize) {
 }
 
 type WindowSurface = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration);
+
+// FullOutput::append replaces shapes but accumulates texture deltas. A mask
+// created and retired between submissions may no longer have a consumer.
+// Keep the final draw's textures even when their handles have just dropped.
+pub(crate) fn prune_retired_uploads(
+    delta: &mut egui::TexturesDelta,
+    jobs: &[egui::ClippedPrimitive],
+) {
+    use egui::{TextureId, epaint::Primitive};
+
+    if delta.set.is_empty() || delta.free.is_empty() {
+        return;
+    }
+    // New managed IDs normally follow the old icons being freed on scroll.
+    // Avoid building a set or scanning meshes in that common case.
+    let managed_id = |id: &TextureId| match id {
+        TextureId::Managed(n) if *n != 0 => Some(*n),
+        _ => None,
+    };
+    let Some(last) = delta.free.iter().filter_map(managed_id).max() else {
+        return;
+    };
+    if !delta
+        .set
+        .iter()
+        .any(|(id, _)| managed_id(id).is_some_and(|n| n <= last))
+    {
+        return;
+    }
+    let mut retired: std::collections::HashSet<_> =
+        delta.free.iter().filter_map(managed_id).collect();
+    for job in jobs {
+        if let Primitive::Mesh(mesh) = &job.primitive
+            && let TextureId::Managed(n) = mesh.texture_id
+        {
+            retired.remove(&n);
+            if retired.is_empty() {
+                return;
+            }
+        }
+    }
+    delta
+        .set
+        .retain(|(id, _)| managed_id(id).is_none_or(|n| !retired.contains(&n)));
+}
 
 // Headless exports are sequential. Retain only the last successfully
 // unmapped pair, even when one replay traverses many viewport sizes.
@@ -509,6 +569,14 @@ impl Gpu {
         self.dialog = None;
     }
 
+    // These attachments contain only intermediate pixels. Pending egui
+    // output still has markers, resolved to fresh native IDs at submission.
+    pub(crate) fn release_blur_targets(&mut self) {
+        if let Some(blur) = &mut self.blur {
+            blur.release(&mut self.renderer);
+        }
+    }
+
     /// On a transient timeout retain the pending egui output for the next attempt.
     pub fn acquire(&mut self, size: [u32; 2]) -> Result<Option<wgpu::SurfaceTexture>> {
         self.acquire_native(size, false)
@@ -658,9 +726,11 @@ impl Gpu {
         recorder.mark(SubmitStep::Tessellate);
         let mut jobs = ctx.tessellate(output.shapes, screen.pixels_per_point);
         recorder.mark(SubmitStep::Encode);
-        for (id, image) in &output.textures_delta.set {
+        let mut textures = output.textures_delta;
+        prune_retired_uploads(&mut textures, &jobs);
+        for (id, image) in textures.set {
             self.renderer
-                .update_texture(&self.device, &self.queue, *id, image);
+                .update_texture(&self.device, &self.queue, id, &image);
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         #[cfg(feature = "demo")]
@@ -725,9 +795,7 @@ impl Gpu {
             );
             Some(scene)
         } else {
-            if let Some(blur) = &mut self.blur {
-                blur.release(&mut self.renderer);
-            }
+            self.release_blur_targets();
             None
         };
         let commands =
@@ -865,7 +933,7 @@ impl Gpu {
         recorder.mark(SubmitStep::QueueSubmit);
         self.queue.submit(commands);
         recorder.mark(SubmitStep::Submitted);
-        for id in output.textures_delta.free {
+        for id in textures.free {
             self.renderer.free_texture(&id);
         }
     }
@@ -1065,11 +1133,89 @@ fn reaches_clip(job: &egui::ClippedPrimitive, padded: egui::Rect) -> bool {
 mod material_tests;
 #[cfg(test)]
 mod shader_tests;
+#[cfg(test)]
+mod squircle_gpu_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Color32, Mesh, Pos2, Rect, TextureId, pos2, vec2};
+
+    #[test]
+    fn merged_icon_frames_upload_only_the_final_draw_and_live_preloads() {
+        use egui::{ColorImage, TextureOptions, epaint::Primitive};
+        let ctx = egui::Context::default();
+        let bitmap = |alpha| ColorImage::filled([32, 16], Color32::from_white_alpha(alpha));
+        let preload = ctx.load_texture("next icon", bitmap(255), TextureOptions::LINEAR);
+        let mut output = egui::FullOutput::default();
+        for alpha in 128..192 {
+            let icon = bitmap(alpha);
+            let frame = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(miuix::Icon::from_bitmap(&icon).size(32.));
+                });
+            });
+            output.append(frame);
+        }
+        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let delta = &mut output.textures_delta;
+        let frees = delta.free.clone();
+        let last = jobs
+            .iter()
+            .find_map(|job| match &job.primitive {
+                Primitive::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+                    Some(mesh.texture_id)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let icons = |delta: &egui::TexturesDelta| {
+            delta
+                .set
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| *id != TextureId::default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(icons(delta).len(), 65);
+        prune_retired_uploads(delta, &jobs);
+        assert_eq!(icons(delta), [preload.id(), last]);
+        assert_eq!(delta.free, frees);
+    }
+
+    #[test]
+    fn retired_mask_uploads_preserve_visible_patches_and_user_textures() {
+        use egui::{
+            ClippedPrimitive, ColorImage, TextureOptions,
+            epaint::{ImageDelta, Primitive},
+        };
+        let mut delta = egui::TexturesDelta::default();
+        let gone = TextureId::Managed(42);
+        let last = TextureId::Managed(41);
+        let keep = [TextureId::default(), last, TextureId::User(42)];
+        for id in [gone, keep[0], last, keep[2]] {
+            let pixels = || ColorImage::filled([1, 1], Color32::WHITE);
+            delta
+                .set
+                .push((id, ImageDelta::full(pixels(), TextureOptions::NEAREST)));
+            delta.set.push((
+                id,
+                ImageDelta::partial([0, 0], pixels(), TextureOptions::LINEAR),
+            ));
+            delta.free.push(id);
+        }
+        let jobs = [ClippedPrimitive {
+            clip_rect: Rect::EVERYTHING,
+            primitive: Primitive::Mesh(Mesh::with_texture(last)),
+        }];
+        prune_retired_uploads(&mut delta, &jobs);
+        let writes = delta.set.iter().map(|(id, d)| (*id, d.pos));
+        assert!(
+            writes.eq(keep
+                .into_iter()
+                .flat_map(|id| [(id, None), (id, Some([0, 0]))]))
+        );
+    }
 
     #[test]
     #[ignore = "requires a wgpu adapter"]

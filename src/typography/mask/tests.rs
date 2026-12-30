@@ -66,6 +66,272 @@ fn picker_snaps_the_baseline_after_scaling_about_the_layout_center() {
     }
 }
 
+fn centered_number(ui: &Ui) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        "15".into(),
+        egui::FontId::monospace(32.),
+        Color32::WHITE,
+        160.,
+    );
+    job.halign = egui::Align::Center;
+    ui.painter().layout_job(job)
+}
+
+#[test]
+fn scaled_picker_masks_match_target_outlines_at_fractional_anchors() {
+    // Use the bundled monospace face to exercise the rasterizer on all hosts.
+    let ctx = Context::default();
+    let defs = FontDefinitions::default();
+    let face = &defs.font_data["Hack"];
+    let font = FontRef::try_from_slice_and_index(&face.font, face.index).unwrap();
+    let units = font.units_per_em().unwrap();
+    let _ = run(&ctx, 1.75, |ui| {
+        let line = centered_number(ui);
+        for (em, outline_em) in [
+            (49., 49.),
+            (52.5, 52.5),
+            (55.50651, 55.50651),
+            (55.50651, 56. * 1015. / 1024.),
+        ] {
+            let size = font.height_unscaled() * outline_em / units;
+            let advance = font.h_advance_unscaled(font.glyph_id('1')) * em / units;
+            for phase in [-0.5_f32, -0.25, 0., 0.1, 0.25, 0.42] {
+                let mut bounds = Rect::NOTHING;
+                let outlines = [('1', phase - advance), ('5', phase)].map(|(ch, left)| {
+                    let pen = (left * 4. + 0.5).floor() * 0.25;
+                    let glyph = font
+                        .glyph_id(ch)
+                        .with_scale_and_position(size, point(pen, 0.));
+                    let outline = font.outline_glyph(glyph).unwrap();
+                    let bb = outline.px_bounds();
+                    bounds = bounds.union(Rect::from_min_max(
+                        pos2(bb.min.x, bb.min.y),
+                        pos2(bb.max.x, bb.max.y),
+                    ));
+                    outline
+                });
+                let expected = desktop::rasterize(face, &outlines, bounds, outline_em, 0).unwrap();
+                let actual =
+                    atlas::scaled_bitmap(&ctx, face, &line, em, outline_em, phase, 0).unwrap();
+                assert_eq!(actual.1, expected.1, "{em}, phase {phase}");
+                assert_eq!(actual.0.size, expected.0.size);
+                assert_eq!(actual.0.pixels, expected.0.pixels, "{em}, phase {phase}");
+            }
+        }
+    });
+}
+
+#[test]
+fn picker_reuses_only_matching_size_phase_and_ink_and_keeps_the_source_label() {
+    use crate::typography::MeshLabels;
+    let ctx = Context::default();
+    let defs = FontDefinitions::default();
+    let face = &defs.font_data["Hack"];
+    set_platform_metrics(&ctx, true);
+    let draw = |x: f32, scale: f32, color: Color32| {
+        let mut source = None;
+        let (out, labels) = MeshLabels::capture(|| {
+            run(&ctx, 1.75, |ui| {
+                let line = centered_number(ui);
+                let center = pos2(x / 1.75, 80.);
+                // A non-MiSans default stack must preserve the existing fallback.
+                assert!(!paint_scaled_line(
+                    ui.painter(),
+                    center,
+                    &line,
+                    scale,
+                    color
+                ));
+                assert!(paint_scaled_mask(
+                    ui.painter(),
+                    center,
+                    &line,
+                    scale,
+                    color,
+                    face.clone()
+                ));
+                source = Some(line);
+            })
+        });
+        let source = source.unwrap();
+        let mut rows = out.shapes.iter().filter_map(|item| {
+            if let Shape::Mesh(mesh) = &item.shape
+                && let Some(galley) = labels.get(mesh)
+            {
+                assert!(std::ptr::eq(galley, source.as_ref()));
+                Some(mesh)
+            } else {
+                None
+            }
+        });
+        let mesh = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        assert_eq!(mesh.vertices.len(), 4);
+        for vertex in &mesh.vertices {
+            assert_eq!(vertex.color, color);
+            let px = vertex.pos * 1.75;
+            assert!((px - px.round()).length() < 0.001);
+        }
+        let id = mesh.texture_id;
+        let uploaded = out.textures_delta.set.iter().any(|(key, _)| *key == id);
+        (id, uploaded)
+    };
+    let first = draw(192., 0.875, Color32::BLACK);
+    assert!(first.1);
+    assert_eq!(
+        draw(193., 0.875, Color32::from_black_alpha(128)),
+        (first.0, false)
+    );
+    for (x, scale, tint) in [
+        (192.1, 0.875, Color32::BLACK),
+        (192., 0.9375, Color32::BLACK),
+        (192., 0.875, Color32::WHITE),
+    ] {
+        let (id, uploaded) = draw(x, scale, tint);
+        assert_ne!(id, first.0);
+        assert!(uploaded);
+    }
+    assert_eq!(draw(192., 0.875, Color32::BLACK), (first.0, false));
+
+    let _ = run(&ctx, 1.75, |ui| {
+        let line = centered_number(ui);
+        for step in 0..CACHE_SIZE + 2 {
+            assert!(paint_scaled_mask(
+                ui.painter(),
+                pos2(100., 80.),
+                &line,
+                0.8 + step as f32 / 200.,
+                Color32::WHITE,
+                face.clone(),
+            ));
+        }
+        let id = Id::new("miuix::picker::scaled-lines");
+        let masks = ctx.data(|d| d.get_temp::<Vec<Mask>>(id)).unwrap();
+        assert_eq!(masks.len(), CACHE_SIZE);
+        assert!(masks.iter().map(|m| m.texture.byte_size()).sum::<usize>() <= CACHE_BYTES);
+    });
+}
+
+#[test]
+fn picker_slots_pin_hits_and_recordings_and_restore_the_clamped_edge() {
+    use crate::icon::RecordedTextures;
+
+    let ctx = Context::default();
+    let face = FontDefinitions::default().font_data["Hack"].clone();
+    let draw = |keys: &[usize]| {
+        run(&ctx, 1., |ui| {
+            for &key in keys {
+                let em = 32. + key as f32 * 0.25;
+                let run = Run {
+                    face: face.clone(),
+                    label: "15",
+                    em,
+                    half: false,
+                    ink: Some(0),
+                    origin: pos2(34., 30.),
+                    color: Color32::WHITE,
+                    cache_id: Id::new("miuix::picker::scaled-lines"),
+                };
+                assert!(run.paint_at_phase(
+                    ui.painter(),
+                    0.,
+                    None,
+                    Some(picker_slot::Use::new(&ctx, em)),
+                    |_, _| true,
+                    |_| {
+                        let size = if key < CACHE_SIZE { [8, 8] } else { [5, 6] };
+                        let mut image = ColorImage::filled(size, Color32::from_gray(key as u8));
+                        image[(4, 5)] = Color32::WHITE;
+                        Some((image, egui::vec2(-2., -3.)))
+                    }
+                ));
+            }
+        })
+    };
+    let ids = |out: &egui::FullOutput| {
+        out.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(m) => Some(m.texture_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = draw(&(0..CACHE_SIZE).collect::<Vec<_>>());
+    let all = ids(&first);
+    assert_eq!(all.len(), CACHE_SIZE);
+    let held = RecordedTextures::capture(
+        &ctx,
+        &[first
+            .shapes
+            .iter()
+            .find(|s| s.shape.texture_id() == all[0])
+            .unwrap()
+            .clone()],
+    );
+    // The oldest ID is recorded, the next oldest was hit earlier in this
+    // pass. Neither may be chosen for subsequent misses.
+    let next = draw(&[1, CACHE_SIZE, CACHE_SIZE + 1]);
+    assert_eq!(ids(&next), [all[1], all[2], all[3]]);
+    let mut patches = 0;
+    for (id, delta) in &next.textures_delta.set {
+        if !all.contains(id) {
+            continue;
+        }
+        let key = CACHE_SIZE + patches;
+        assert_eq!(*id, all[2 + patches]);
+        assert_eq!(delta.pos, Some([0, 0]));
+        let egui::ImageData::Color(pixels) = &delta.image;
+        assert_eq!(pixels.size, [6, 7]);
+        for y in 0..7 {
+            for x in 0..6 {
+                let expected = if x >= 4 && y >= 5 {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(key as u8)
+                };
+                assert_eq!(pixels[(x, y)], expected);
+            }
+        }
+        patches += 1;
+    }
+    assert_eq!(patches, 2);
+    assert!(next.textures_delta.free.is_empty());
+    let mesh = next
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Mesh(m) if m.texture_id == all[2] => Some(m),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        mesh.calc_bounds(),
+        Rect::from_min_max(pos2(32., 27.), pos2(37., 33.))
+    );
+    assert_eq!(mesh.vertices[3].uv, pos2(5. / 8., 6. / 8.));
+    drop(held);
+    assert_eq!(ids(&draw(&[CACHE_SIZE + 2])), [all[0]]);
+
+    // All slots touched. Further misses require distinct IDs even when a
+    // texture has no extra handle yet. Spill handles expire at pass end.
+    let overflow = draw(&(100..100 + CACHE_SIZE + 2).collect::<Vec<_>>());
+    let seen = ids(&overflow);
+    assert_eq!(
+        seen.iter().collect::<std::collections::HashSet<_>>().len(),
+        CACHE_SIZE + 2
+    );
+    assert!(overflow.textures_delta.free.contains(&seen[0]));
+    assert!(overflow.textures_delta.free.contains(&seen[1]));
+    let last = *seen.last().unwrap();
+    for pass in 1..=GRACE_PASSES {
+        assert_eq!(
+            draw(&[]).textures_delta.free.contains(&last),
+            pass == GRACE_PASSES
+        );
+    }
+}
+
 #[test]
 fn heading_reuses_ink_during_translation_and_tint_but_separates_platform_metrics() {
     let ctx = context();

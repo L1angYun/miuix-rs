@@ -423,3 +423,73 @@ fn a_wrapped_day_keeps_its_turn_when_the_month_length_changes_under_the_finger()
     assert_eq!(host.requests, [1, 5]);
     host.settle(17);
 }
+
+#[test]
+fn catching_a_wrapped_day_before_it_settles_keeps_the_turn_across_months() {
+    for (start, delta, wrapped, february) in [(31, -1_f32, 1, 4), (1, 1., 31, 28)] {
+        let mut host = Parent::new();
+        host.wrap = true;
+        host.bounds = 1..=31;
+        host.supply(start);
+        host.touch(16, TouchPhase::Start, host.center);
+        // Stop with a fractional row left to settle, then catch the spring
+        // while it still represents index 31 or -1, not index 0 or 30.
+        host.touch(
+            80,
+            TouchPhase::Move,
+            host.center + vec2(0., delta * host.pitch * 1.25),
+        );
+        host.stop();
+        assert_eq!(host.requests, [wrapped]);
+        assert_eq!(host.visible.0, wrapped);
+        assert!(host.visible.1 > 0.);
+        host.touch(16, TouchPhase::Start, host.center);
+        host.touch(
+            16,
+            TouchPhase::Move,
+            host.center - vec2(0., delta * host.pitch * 0.25),
+        );
+        assert_eq!(host.visible.0, wrapped);
+        host.bounds = 1..=28;
+        host.supply(17);
+        assert_eq!(host.visible.0, february);
+        assert_eq!(host.requests, [wrapped]);
+        host.touch(80, TouchPhase::End, host.finger);
+        assert_eq!(host.requests, [wrapped, february]);
+        host.settle(17);
+    }
+}
+
+#[test]
+fn catching_a_fling_after_wrap_retains_the_turn_visible_at_capture() {
+    let mut host = Parent::new();
+    host.wrap = true;
+    host.bounds = 1..=31;
+    host.supply(30);
+    host.touch(16, TouchPhase::Start, host.center);
+    // Launch from index 30.2 at twenty rows per second. The target is
+    // index 33, but the animation has reached only index 31 at the catch.
+    for step in 1..=3 {
+        let pos = host.center - vec2(0., host.pitch * 0.4 * step as f32);
+        host.touch(20, TouchPhase::Move, pos);
+    }
+    host.touch(1, TouchPhase::End, host.finger);
+    assert_eq!(host.requests, [31, 3]);
+
+    host.touch(80, TouchPhase::Start, host.center);
+    assert_eq!(host.visible.0, 1);
+    assert_eq!(host.requests, [31, 3]);
+    host.touch(
+        16,
+        TouchPhase::Move,
+        host.center + vec2(0., host.pitch * 0.25),
+    );
+    assert_eq!(host.requests, [31, 3, 1]);
+    host.bounds = 1..=28;
+    host.supply(17);
+    assert_eq!(host.visible.0, 4);
+    assert_eq!(host.requests, [31, 3, 1]);
+    host.touch(80, TouchPhase::End, host.finger);
+    assert_eq!(host.requests, [31, 3, 1, 4]);
+    host.settle(17);
+}

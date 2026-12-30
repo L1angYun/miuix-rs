@@ -3,7 +3,7 @@
 // Switch.kt, Checkbox.kt and RadioButton.kt interaction and motion.
 use super::*;
 use crate::color_space::{OkLab, Rgb};
-use crate::{motion::spring_with, nav::mix_oklab};
+use crate::{fast_out_slow_in, motion::spring_with, nav::mix_oklab};
 use egui::{Id, Rgba};
 use std::sync::Arc;
 
@@ -694,27 +694,9 @@ fn animate<T: Copy + PartialEq + Send + Sync + 'static>(
     value
 }
 
-// FastOutSlowInEasing, cubic-bezier(0.4,0,0.2,1).
-fn ease(x: f32) -> f32 {
-    if x <= 0. || x >= 1. {
-        return x;
-    }
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..12 {
-        let t = (lo + hi) * 0.5;
-        if ((1.6 * t - 1.8) * t + 1.2) * t < x {
-            lo = t;
-        } else {
-            hi = t;
-        }
-    }
-    let t = (lo + hi) * 0.5;
-    t * t * (3. - 2. * t)
-}
-
 fn tween(ui: &Ui, id: Id, on: bool, duration: f32) -> f32 {
     animate(ui, id, f32::from(on), duration, |a, b, t| {
-        egui::lerp(a..=b, ease(t))
+        egui::lerp(a..=b, fast_out_slow_in(t))
     })
 }
 
@@ -794,7 +776,7 @@ pub(super) fn check_colors(
     let (bg, fg) = colors.pair(hit.enabled(), on);
     let color = |key: &str, target| {
         animate(ui, hit.id.with(key), target, 0.3, |a, b, t| {
-            mix_oklab(a, b, ease(t))
+            mix_oklab(a, b, fast_out_slow_in(t))
         })
     };
     (color("check_bg", bg), color("check_fg", fg))
@@ -806,7 +788,7 @@ pub(super) fn check_trim(ui: &Ui, id: Id, on: bool) -> (f32, f32) {
         id.with("start_trim"),
         if on { 0.186 } else { 0.1 },
         if on { 0.2 } else { 0.3 },
-        |a, b, t| egui::lerp(a..=b, if b > 0.1 { ease(t) } else { t }),
+        |a, b, t| egui::lerp(a..=b, if b > 0.1 { fast_out_slow_in(t) } else { t }),
     );
     let end = animate(
         ui,
@@ -820,7 +802,7 @@ pub(super) fn check_trim(ui: &Ui, id: Id, on: bool) -> (f32, f32) {
             } else if t < 2. / 3. {
                 egui::lerp(a..=0.85, t * 1.5)
             } else {
-                egui::lerp(0.85..=b, ease(t * 3. - 2.))
+                egui::lerp(0.85..=b, fast_out_slow_in(t * 3. - 2.))
             }
         },
     );

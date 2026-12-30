@@ -140,6 +140,105 @@ fn closing_an_active_or_parked_editor_releases_only_its_own_history() {
 }
 
 #[test]
+fn deferred_parent_reuses_undo_only_while_the_same_window_is_alive() {
+    use egui::{ViewportEvent, ViewportId, ViewportInfo};
+
+    // Derive the native window list from egui's output, including passes
+    // that receive a close request but still show the same viewport.
+    fn run(ctx: &Context, raw: &mut RawInput, viewport: ViewportId, draw: impl FnMut(&Context)) {
+        assert!(raw.viewports.contains_key(&viewport));
+        raw.viewport_id = viewport;
+        let out = ctx.run(raw.take(), draw);
+        raw.viewports = out
+            .viewport_output
+            .into_iter()
+            .map(|(id, view)| {
+                let info = ViewportInfo {
+                    parent: (id != ViewportId::ROOT).then_some(view.parent),
+                    ..Default::default()
+                };
+                (id, info)
+            })
+            .collect();
+    }
+
+    let root = ViewportId::ROOT;
+    let child = ViewportId::from_hash_of("document");
+    let id = Id::new("editor");
+    for parent in [root, ViewportId::from_hash_of("workspace")] {
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+        let mut raw = RawInput::default();
+        if parent != root {
+            // This is the root's only frame. A deferred parent can keep
+            // repainting independently for the rest of the test.
+            run(&ctx, &mut raw, root, |ctx| {
+                ctx.show_viewport_deferred(parent, Default::default(), |_, _| {});
+            });
+        }
+        let show = |raw: &mut RawInput, visible: bool| {
+            run(&ctx, raw, parent, |ctx| {
+                if visible {
+                    ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+                }
+            });
+            assert_eq!(raw.viewports.contains_key(&child), visible);
+        };
+        let edit = |raw: &mut RawInput, value: &mut String, events| {
+            raw.events = events;
+            run(&ctx, raw, child, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    ui.add(TextField::new(value).id(id).single_line(true));
+                });
+            });
+        };
+        let mut value = "旧".to_owned();
+        show(&mut raw, true);
+        edit(&mut raw, &mut value, vec![]);
+        edit(&mut raw, &mut value, vec![Event::Text("字".into())]);
+        assert_eq!(value, "旧字");
+        raw.viewports
+            .get_mut(&child)
+            .unwrap()
+            .events
+            .push(ViewportEvent::Close);
+        show(&mut raw, true);
+        assert!(ctx.cumulative_pass_nr_for(child) > 0);
+        // A discarded layout can forget egui's viewport and recreate it in
+        // the very same parent frame. No native window was removed.
+        run(&ctx, &mut raw, parent, |ctx| {
+            if ctx.current_pass_index() == 0 {
+                ctx.request_discard("reopen on final layout");
+            } else {
+                ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+            }
+        });
+        assert!(raw.viewports.contains_key(&child));
+        assert_eq!(ctx.cumulative_pass_nr_for(child), 0);
+        edit(&mut raw, &mut value, vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(value, "旧");
+        edit(&mut raw, &mut value, vec![key(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(value, "旧字");
+
+        show(&mut raw, false);
+        assert_eq!(ctx.cumulative_pass_nr_for(child), 0);
+        show(&mut raw, true);
+        assert!(TextEdit::load_state(&ctx, id).is_none());
+        value = "重新打开".into();
+        edit(&mut raw, &mut value, vec![key(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(value, "重新打开");
+        let cursor = TextEdit::load_state(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert_eq!(cursor.as_sorted_char_range(), 4..4);
+    }
+}
+
+#[test]
 fn closed_child_editors_leave_no_composition_or_multiline_scroll() {
     let ctx = Context::default();
     let id = Id::new("multiline");

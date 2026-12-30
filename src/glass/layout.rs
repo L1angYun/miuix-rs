@@ -201,6 +201,8 @@ impl Row {
                     job.halign = Align::Center;
                     job.wrap.max_rows = 2;
                     let galley = ui.painter().layout_job(job);
+                    let galley = crate::navigation::reflow_caption(ui, &galley, text_width)
+                        .unwrap_or(galley);
                     item.width = if !tracked_caption {
                         item.offset = style.galley_offset(ui, &galley);
                         if platform {
@@ -394,6 +396,45 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn narrow_glass_labels_keep_the_second_line_ellipsis_at_three_x() {
+        let ctx = crate::typography::test_metrics_context(true);
+        ctx.set_pixels_per_point(3.);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut selected = 0;
+                for size in [11., 16.] {
+                    let probe = Row::measure(
+                        ui,
+                        &GlassNavigationBar::new(&mut selected, &["推荐图集"]),
+                        256.,
+                        0.,
+                        size,
+                        true,
+                        false,
+                    );
+                    let first = probe.items()[0].caption.as_ref().unwrap();
+                    let limit = (first.rows[0].size.x * 3.).round() - 1.;
+                    for count in 3..=5 {
+                        let labels = ["推荐图集推荐图集"; 5];
+                        let bar = GlassNavigationBar::new(&mut selected, &labels[..count]);
+                        let width = 2. * INSET + count as f32 * (limit / 3. + 2. * OVERHANG);
+                        for rtl in [false, true] {
+                            let row = Row::measure(ui, &bar, width, 0., size, true, rtl);
+                            for item in row.items() {
+                                let text = item.caption.as_ref().unwrap();
+                                assert!(text.elided);
+                                assert_eq!(text.rows.len(), 2);
+                                assert_eq!(text.rows[0].glyphs.len(), 3);
+                                assert_eq!(text.rows[1].glyphs.last().unwrap().chr, '…');
+                            }
+                        }
+                    }
+                }
+            });
+        });
     }
 
     #[test]

@@ -73,66 +73,57 @@ impl Spring {
 pub(super) struct Exit {
     pub(super) held: f32,
     pub(super) drag_alpha: f32,
-    target: f32,
-    limit: f32,
+    pub(super) travel: f32,
+    pub(super) limit: f32,
+    pub(super) wait_for_settle: bool,
     glass: bool,
-    from: f32,
-    start: f32,
     end: f32,
 }
 
 impl Exit {
-    pub(super) fn new(held: f32, drag_alpha: f32) -> Self {
+    pub(super) fn new(held: f32, drag_alpha: f32, wait_for_settle: bool) -> Self {
         Self {
             held,
             drag_alpha,
+            wait_for_settle,
             ..Self::default()
         }
     }
 
-    /// The slide is added to the stationary downward drag. Only solve
-    /// once per exit, or when resizing changes the remaining travel.
+    /// LaunchedEffect(show) samples the crossing and dim duration once.
+    /// Run the spring in those original units until it finishes or reverses.
     pub(super) fn target(
         &mut self,
         travel: f32,
         limit: f32,
         glass: bool,
-        elapsed: f32,
         position: (f32, f32),
     ) -> f32 {
-        let target = travel + self.held;
-        if self.target != target || self.limit != limit || self.glass != glass {
+        if self.travel == 0. {
             let (y, v) = position;
-            let millis = Spring::slide().exit_millis(y, v, target, limit);
-            // Keep the current point on the easing curve across a resize.
-            // The launcher cap is measured from the original dismissal.
-            self.from = if self.target > 0. {
-                self.fraction(elapsed)
+            let millis = if self.wait_for_settle {
+                // SheetMotion.dimExitSpec(null) applies to both presets.
+                250
             } else {
-                0.
+                Spring::slide().exit_millis(y, v, travel + self.held, limit)
             };
-            self.target = target;
+            self.travel = travel;
             self.limit = limit;
             self.glass = glass;
-            self.start = elapsed;
-            self.end = elapsed + millis as f32 / 1000.;
+            self.end = millis as f32 / 1000.;
             if glass {
                 self.end = self.end.min(0.25);
             }
         }
-        target
-    }
-
-    fn fraction(self, elapsed: f32) -> f32 {
-        if elapsed >= self.end {
-            1.
-        } else {
-            self.from + (1. - self.from) * (elapsed - self.start) / (self.end - self.start)
-        }
+        self.travel + self.held
     }
 
     pub(super) fn alpha(self, elapsed: f32) -> f32 {
-        let t = self.fraction(elapsed);
+        let t = if elapsed >= self.end {
+            1.
+        } else {
+            elapsed / self.end
+        };
         if self.glass {
             1. - t.powi(3)
         } else {

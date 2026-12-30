@@ -4,41 +4,6 @@
 use super::*;
 use crate::glass_controls::{awaiting_focus_tap, desktop_caret};
 use crate::input::transform;
-use egui::{Galley, cache::FramePublisher};
-use std::sync::{Arc, Weak};
-
-// The editor and its hint share headline1. Move only the ink, keeping the
-// row box, selection, hit targets and IME rect in native editor coordinates.
-fn align_ink(ui: &Ui, style: TextStyle, line: Arc<Galley>) -> Arc<Galley> {
-    let y = style.galley_offset(ui, &line).y;
-    if y == 0. {
-        return line;
-    }
-    // Reuse a shifted row while the source galley is cached. The weak
-    // reference reserves its address even if fonts change between passes.
-    type Rows = FramePublisher<(usize, u32), (Weak<Galley>, Arc<Galley>)>;
-    let key = (Arc::as_ptr(&line) as usize, y.to_bits());
-    ui.memory_mut(|memory| {
-        let cache = memory.caches.cache::<Rows>();
-        let pair = cache.get(&key).cloned().unwrap_or_else(|| {
-            let delta = vec2(0., y);
-            let mut aligned = (*line).clone();
-            for placed in &mut aligned.rows {
-                let row = Arc::make_mut(&mut placed.row);
-                for glyph in &mut row.glyphs {
-                    glyph.pos.y += y;
-                }
-                row.visuals.mesh.translate(delta);
-                row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
-            }
-            aligned.mesh_bounds = aligned.mesh_bounds.translate(delta);
-            (Arc::downgrade(&line), Arc::new(aligned))
-        });
-        let result = pair.1.clone();
-        cache.set(key, pair);
-        result
-    })
-}
 
 impl TextFieldPreference<'_> {
     pub(super) fn edit(
@@ -86,7 +51,7 @@ impl TextFieldPreference<'_> {
             for section in &mut job.sections {
                 section.format.line_height = Some(bounds.height());
             }
-            align_ink(ui, style, ui.painter().layout_job(job))
+            transform::align_ink(ui, style, ui.painter().layout_job(job))
         };
         let batch = if enabled {
             transform::filter(

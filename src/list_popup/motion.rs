@@ -30,21 +30,8 @@ impl Spring {
     }
 }
 
-// Compose's default tween uses cubic-bezier(0.4, 0, 0.2, 1).
 pub(crate) fn fade(t: f32) -> f32 {
-    if t == 0. || t == 1. {
-        return t;
-    }
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..13 {
-        let u = (lo + hi) * 0.5;
-        if u * (1.2 + u * (1.6 * u - 1.8)) < t {
-            lo = u;
-        } else {
-            hi = u;
-        }
-    }
-    lo * lo * (3. - 2. * lo)
+    crate::fast_out_slow_in(t.clamp(0., 1.))
 }
 
 #[derive(Clone, Default)]

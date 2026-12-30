@@ -3,6 +3,194 @@ use super::*;
 use egui::{Context, Event, Frame, RawInput, pos2};
 
 #[test]
+fn rounded_scope_filters_child_clicks_without_disabling_content_or_losing_close() {
+    let ctx = Context::default();
+    let size = vec2(200., 160.);
+    let window = Rect::from_min_size(Pos2::ZERO, size);
+    let frame = WindowComponentFrame {
+        top_corner_radius: 60.,
+        ..Default::default()
+    };
+    let corner = pos2(2., 2.);
+    assert!(frame.clipped_corner(window, corner));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let tap = |pos| {
+        vec![
+            Event::PointerMoved(pos),
+            button(pos, true),
+            button(pos, false),
+        ]
+    };
+    let render = |events, enabled, filter| {
+        let mut result = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.scope_builder(UiBuilder::new().closable(), |ui| {
+                            let click = ui.input(|i| i.pointer.any_click());
+                            let content = |ui: &mut Ui| {
+                                assert_eq!(WindowComponentFrame::of(ui), Some(frame));
+                                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    ui.close();
+                                }
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.allocate_response(size, Sense::click_and_drag())
+                                })
+                                .inner
+                            };
+                            let child = if filter {
+                                frame.scope_with_corner_click_filter(ui, content)
+                            } else {
+                                frame.scope(ui, content)
+                            }
+                            .inner;
+                            assert_eq!(child.enabled(), enabled);
+                            assert_eq!(ui.input(|i| i.pointer.any_click()), click);
+                            result = Some((child, ui.should_close()));
+                        });
+                    });
+            },
+        );
+        result.unwrap()
+    };
+    // Supplying geometry for overlays must not block a visible owner button.
+    render(vec![], true, false);
+    assert!(render(tap(corner), true, false).0.clicked());
+    let draw = |events, enabled| render(events, enabled, true);
+    draw(vec![], true);
+    assert!(draw(tap(window.center()), true).0.clicked());
+    let mut events = tap(corner);
+    events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (child, closed) = draw(events, true);
+    assert!(child.interact_rect.contains(corner));
+    assert!(!child.clicked());
+    assert!(closed);
+    draw(vec![button(window.center(), true)], true);
+    assert!(draw(vec![Event::PointerMoved(corner)], true).0.dragged());
+    assert!(draw(vec![button(corner, false)], true).0.drag_stopped());
+    assert!(!draw(tap(window.center()), false).0.clicked());
+}
+
+#[test]
+fn a_corner_click_still_dismisses_a_disjoint_sibling_on_the_same_layer() {
+    let ctx = Context::default();
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(200., 160.));
+    let frame = WindowComponentFrame {
+        top_corner_radius: 60.,
+        ..Default::default()
+    };
+    let pos = pos2(2., 2.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut releases = 0;
+    let mut draw = |events, focus| {
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let released = ui.input(|i| i.pointer.primary_released());
+                        let first = frame
+                            .scope_with_corner_click_filter(ui, |ui| {
+                                if released {
+                                    assert!(!ui.input(|i| i.pointer.primary_clicked()));
+                                    assert!(ui.input(|i| {
+                                        i.events
+                                            .iter()
+                                            .any(|e| matches!(e, Event::MouseWheel { .. }))
+                                    }));
+                                }
+                                ui.allocate_response(vec2(96., 36.), Sense::click())
+                            })
+                            .inner;
+                        assert!(!first.clicked());
+                        assert_eq!(ui.input(|i| i.pointer.primary_released()), released);
+                        frame.scope_with_corner_click_filter(ui, |ui| {
+                            let sibling = ui.allocate_response(vec2(96., 36.), Sense::click());
+                            if focus {
+                                sibling.request_focus();
+                            }
+                            if released {
+                                assert_eq!(first.layer_id, sibling.layer_id);
+                                assert!(!first.interact_rect.intersects(sibling.interact_rect));
+                                assert!(sibling.clicked_elsewhere());
+                                assert!(!sibling.has_focus());
+                                assert!(ui.input(|i| i.pointer.primary_released()));
+                                releases += 1;
+                                ctx.request_discard("repeat layout without replaying the release");
+                            }
+                        });
+                    });
+            },
+        );
+    };
+    draw(vec![], true);
+    draw(
+        vec![
+            Event::PointerMoved(pos),
+            button(true),
+            button(false),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., 12.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        false,
+    );
+    assert_eq!(releases, 1);
+}
+
+#[test]
+fn oversized_frame_radii_scale_together_before_the_individual_cap() {
+    let window = Rect::from_min_size(pos2(15., 20.), vec2(180., 100.));
+    let frame = WindowComponentFrame {
+        insets: crate::SafeInsets {
+            top: 10.,
+            bottom: 10.,
+            ..Default::default()
+        },
+        top_corner_radius: 120.,
+        bottom_corner_radius: 40.,
+    };
+    // The 80-point client height scales (120, 40) to (60, 20).
+    // Only the top radius reaches the 40-point cap.
+    let expected = crate::geometry::squircle_points_with_corners(
+        frame.bounds(window),
+        [40., 40., 20., 20.],
+        crate::geometry::DEFAULT_EXTENSION,
+    );
+    assert_eq!(frame.outline(window), expected);
+}
+
+#[test]
 fn custom_client_frame_adds_the_caption_and_owns_only_the_remaining_corners() {
     let outer = Rect::from_min_size(pos2(15., 20.), vec2(240., 160.));
     let insets = crate::SafeInsets {

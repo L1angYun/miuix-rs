@@ -5,6 +5,7 @@ use super::*;
 
 fn settled(height: f32) -> State {
     let mut state = State::new(height);
+    state.natural_height = Some(height);
     state.advance(1., 860., SheetMotion::Default, false);
     state
 }
@@ -139,18 +140,24 @@ fn reversing_entry_includes_its_velocity_and_reopening_preserves_alpha() {
 }
 
 #[test]
-fn resizing_retimes_only_the_remaining_fade_without_restarting_the_glass_cap() {
+fn resizing_keeps_the_original_exit_crossing_and_glass_cap() {
     let mut s = settled(430.);
+    s.resize_entry(860.);
     s.close(true);
     s.advance(0.05, 860., SheetMotion::Default, true);
     let (y, dim) = (s.y, s.dim);
+    s.resize_entry(600.);
     s.advance(0., 600., SheetMotion::Default, true);
     near(s.y, y);
+    near(s.placement_y(), y * (600. / 860.));
     near(s.dim, dim);
-    // With the current position and velocity, 62 ms now remain.
-    s.advance(0.031, 600., SheetMotion::Default, true);
+    // The 96 ms crossing was sampled when show changed. At 50 ms
+    // rotating the window leaves exactly 46 ms on the same curve.
+    s.advance(0.023, 600., SheetMotion::Default, true);
     near(s.dim, dim * 0.125);
-    s.advance(0.031, 600., SheetMotion::Default, true);
+    s.advance(0.022, 600., SheetMotion::Default, true);
+    assert!(s.y < s.exit_limit(600.));
+    s.advance(0.001, 600., SheetMotion::Default, true);
     assert!(s.y >= s.exit_limit(600.));
     near(s.dim, 0.);
 
@@ -158,11 +165,148 @@ fn resizing_retimes_only_the_remaining_fade_without_restarting_the_glass_cap() {
     glass.close(true);
     glass.advance(0.05, 860., SheetMotion::Glass, true);
     glass.natural_height = Some(900.);
+    glass.resize_entry(900.);
     glass.advance(0.075, 900., SheetMotion::Glass, true);
+    near(glass.placement_y(), glass.y * (900. / 430.));
     near(glass.dim, 0.875);
     glass.advance(0.125, 900., SheetMotion::Glass, true);
     near(glass.dim, 0.);
     assert!(glass.y < glass.exit_limit(900.));
+}
+
+#[test]
+fn a_keyboard_can_preserve_a_taller_measurement_when_closing_in_landscape() {
+    for motion in [SheetMotion::Default, SheetMotion::Glass] {
+        let mut s = settled(760.);
+        s.measured = 250.;
+        s.begin(Phase::Settling);
+        s.y = 60.;
+        let glass = motion == SheetMotion::Glass;
+        s.resize_entry(if glass { 760. } else { 400. });
+        s.close(true);
+        s.advance(0.2, 400., motion, true);
+        // The held 60 dp remains separate from the slide. Only the platform
+        // travel is capped at 400 dp. Glass still travels its natural height.
+        near(s.exit_limit(400.), if glass { 759. } else { 460. });
+        assert!(s.placement_y() > 399. && !s.exit_complete(400.));
+        s.advance(0.3, 400., motion, true);
+        assert!(s.exit_complete(400.));
+    }
+}
+
+#[test]
+fn closing_before_any_unrestricted_measurement_uses_the_full_spring() {
+    for motion in [SheetMotion::Default, SheetMotion::Glass] {
+        let mut s = State::new(800.);
+        s.measured = 240.;
+        s.advance(1., 800., motion, false);
+        s.close(true);
+        s.advance(0.125, 800., motion, true);
+        near(
+            s.dim,
+            if motion == SheetMotion::Glass {
+                0.875
+            } else {
+                0.125
+            },
+        );
+        assert!(s.y > s.measured && !s.exit_complete(800.));
+        // A later measurement must not replace the animation chosen at close.
+        s.natural_height = Some(240.);
+        s.advance(0.125, 800., motion, true);
+        near(s.dim, 0.);
+        s.advance(0.19, 800., motion, true);
+        assert!(s.y > 800. && !s.exit_complete(800.));
+        s.advance(1., 800., motion, true);
+        assert!(s.exit_complete(800.));
+    }
+}
+
+#[test]
+fn rotating_a_closing_half_sheet_moves_its_anchor_without_restarting_the_fade() {
+    for motion in [SheetMotion::Default, SheetMotion::Glass] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| {
+            style.animation_time = 0.;
+            style.spacing.item_spacing.y = 0.;
+        });
+        let key = BottomSheet::new("rotate").id.with("motion");
+        let mut open = true;
+        let mut frame = |time, size: egui::Vec2, close| {
+            let mut result = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(time),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                result = Some(BottomSheet::new("rotate").motion(motion).show(
+                    ctx,
+                    &mut open,
+                    |ui| {
+                        ui.add_space(size.y * 0.5 - 24.);
+                        if close {
+                            ui.close();
+                        }
+                    },
+                ));
+            });
+            result.unwrap()
+        };
+        let portrait = vec2(430., 860.);
+        let landscape = vec2(860., 430.);
+        frame(0., portrait, false);
+        frame(0.1, portrait, false);
+        ctx.style_mut(|style| style.animation_time = 0.2);
+        assert!(frame(0.2, portrait, true).dismiss_requested);
+        frame(1., portrait, false);
+        for (ms, size) in [
+            (50, portrait),
+            (66, landscape),
+            (80, portrait),
+            (95, landscape),
+        ] {
+            let elapsed = ms as f32 / 1000.;
+            let response = frame(1. + f64::from(ms) / 1000., size, false);
+            assert!(!response.finished && !response.dismiss_requested);
+            let rect = response.rect.unwrap();
+            let state = ctx.data(|d| d.get_temp::<State>(key)).unwrap();
+            let glass = motion == SheetMotion::Glass;
+            let distance = if glass { size.y * 0.5 } else { size.y };
+            let y = Spring::slide().step(0., 0., distance, elapsed).0;
+            near(rect.center().x, size.x * 0.5);
+            near(rect.height(), size.y * 0.5);
+            near(rect.bottom(), size.y + y.round());
+            near(
+                state.dim,
+                if glass {
+                    1. - (elapsed / 0.25).powi(3)
+                } else {
+                    (1. - elapsed / 0.096).powi(3)
+                },
+            );
+        }
+        let crossed = frame(1.096, landscape, false);
+        assert_eq!(crossed.finished, motion == SheetMotion::Default);
+        assert!(!frame(1.097, landscape, false).finished);
+    }
+}
+
+#[test]
+fn reopening_after_rotation_rescales_only_the_slide_and_its_velocity() {
+    let mut s = settled(430.);
+    s.begin(Phase::Settling);
+    s.y = 90.;
+    s.close(true);
+    s.advance(0.05, 860., SheetMotion::Glass, true);
+    let (slide, speed, dim) = (s.y - 90., s.velocity, s.dim);
+    s.resize_entry(215.);
+    near(s.placement_y(), 90. + slide * 0.5);
+    s.begin(Phase::Opening);
+    s.resize_entry(215.);
+    near(s.placement_y(), slide * 0.5);
+    near(s.velocity, speed * 0.5);
+    near(s.dim, dim);
 }
 
 #[test]

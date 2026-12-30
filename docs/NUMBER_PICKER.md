@@ -3,6 +3,12 @@
 
 [`NumberPicker`](../src/pickers.rs) 从 `i32` 闭区间中选值。可以直接编辑数据，也可以启用受控模式，让父级决定是否接受每次请求。依赖和中文字体配置见[组件库接入](../README.md#组件库)。
 
+## 桌面字形
+
+缩放时按连续比例计算字宽和基线，保留每个数字的水平子像素位置。当前轮廓比例用 1/1024 步长近似，这是根据 Windows 桌面样本选出的拟合值。其他字体、密度和光栅化后端需要单独测量。
+
+B28 在 1.75 倍密度下测量明暗两套页面。770 帧的选值均相同，数字区平均绝对误差由 0.13732 降至 0.01798。详见[控件测量](CONTROLS.md#b28-关键帧与边界)和[纹理开销测试](../tools/PICKER_BUDGET.md)。
+
 ## 体验桌面示例
 
 在仓库根目录运行以下命令，或从 Home 打开 NumberPicker。
@@ -116,7 +122,7 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 }
 ```
 
-- 惯性中禁用会停止滚动。直接绑定保留已提交值，受控模式回到最近的父级确认值。重新启用后从该值继续操作。更改区间时，两种模式都会停止惯性，直接绑定还会取消拖动。
+- 惯性中禁用会停止滚动。直接绑定保留已提交值，受控模式回到最近的父级确认值。重新启用后从该值继续操作。更改区间时，两种模式都会停止惯性。直接绑定默认取消拖动，设置 `preserve_drag_on_range_change(true)` 后可和受控模式一样保留正在进行的拖动。Date 示例的日列启用了此选项。
 - [输入越界](../src/pickers/value.rs)时按最近端点显示。只有启用的直接绑定会写回修正值，此时 `changed()` 可能为真，回调不会触发。空区间显示横线并保留原值。只有一个可选值时不可操作。
 - 循环支持负数和 `i32::MIN..=i32::MAX`。若业务代码需要计算非空区间长度，用 `i64::from(hi) - i64::from(lo) + 1`，完整区间共 2³² 项。控件仅绘制可见区域附近的标签。
 - 默认占满可用宽度，显示 5 行。`visible_item_count` 至少为 3，偶数向上取奇数。`item_height` 设置相邻行中心间距，默认 42 个逻辑点。非正数和非有限值会被忽略，小于 1 的正数按 1 计算。取整前的总高度为 `(行数 − 1) × 间距 + 42`。
@@ -124,13 +130,13 @@ fn weekday(ui: &mut miuix::egui::Ui, day: &mut i32, enabled: bool) {
 ## 输入与可访问性
 
 - 快速松手触发[惯性](../src/pickers/fling.rs)时，当次绘制就报告预测目标，与上次相同则跳过回调。之后经过各行可产生触觉反馈，动画本身不会再逐行请求改值。若要立即关窗，先处理松手事件并保存选值或确认请求。
-- 触摸轻点不会选行。设置 `click_to_select(false)` 关闭鼠标点选，仍支持拖动、滚轮和键盘。惯性中再次拖动，超过拖动阈值后从当前可见行继续。
+- 触摸轻点不会选行。设置 `click_to_select(false)` 关闭鼠标点选，仍支持拖动、滚轮和键盘。惯性或回弹中再次拖动，超过拖动阈值后会先请求当前可见行（与上次请求相同则跳过），再处理新位移。循环滚轮若启用了跨区间保留拖动，重新抓取时也会保留完整圈数。例如从 31 日向前滚到 1 日，停稳前重新抓住并切换到 28 天的月份，原始行号 31 对应 4 日。仅更改范围不会触发请求。
 - 获得焦点后，↑ 和 ↓ 分别减、加 1，Page Up 和 Page Down 分别减、加 10，Home 和 End 跳至下界和上界。
 - 非空区间通过 `WidgetInfo::slider` 提供数值、可操作状态和带范围的标签。例如星期轮选中周三时，数值为 3，标签为 `周三, 1 - 7`。受控模式报告按区间修正的父级确认值。在焦点保持期间，单纯的预览和被拒绝的请求不会触发 `ValueChanged`。父级稍后确认新值时，控件可在下一次布局报告变化。实际朗读依赖宿主接入平台辅助功能服务。
 
 ## 验证选值
 
-上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
+上游 [NumberPickerTest.kt 的九项用例](https://github.com/compose-miuix-ui/miuix/blob/3834c4f779a2009968786870632f47cd2d7748b3/miuix-ui/src/desktopTest/kotlin/top/yukonga/miuix/kmp/basic/NumberPickerTest.kt)在 Rust 中对应以下三组公共接口测试。另有[多列与焦点测试](../tests/number_picker_columns.rs)验证布局重试和延迟确认。
 
 | 测试 | 核验行为 |
 | --- | --- |

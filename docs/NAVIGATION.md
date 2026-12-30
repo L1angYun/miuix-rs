@@ -92,11 +92,11 @@ fn main() {
 
 数字角标使用内容宽度和行高计算外框，宽度至少等于高度。圆点仍按圆点尺寸定位。限制角标字号不会限制底栏标签的字号。大字体下先测量图标和标签，再将角标限制在槽位允许的范围内，左右方向随布局镜像。避免再给角标手工叠加一层固定偏移。
 
-[独立采样](../tools/compose-reference/BADGES.md)验证了玻璃底栏 36 组栏体和角标边界。贴底导航增加了选中项过渡和双向布局，5,832 条记录全部匹配。另测三种刷新率下的连续改选和底部留白变化，40,608 条记录中有 6 条角标纵向相差 1 像素。文字抗锯齿与整栏玻璃效果另见[控件测量](CONTROLS.md)和[首页截图](DESKTOP.md)。
+[独立采样](../tools/compose-reference/BADGES.md)验证了玻璃底栏 36 组栏体和角标边界。贴底导航的 5,832 条布局记录均匹配。另测 60、90、120 Hz 下连续改选和底部留白变化，40,608 条几何记录均匹配。文字抗锯齿与整栏玻璃效果另见[控件测量](CONTROLS.md)和[首页截图](DESKTOP.md)。
 
 ### 玻璃栏的宽度与选中请求
 
-[上游组件](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L246)和 Rust 的 `GlassNavigationBar` **默认铺满可用宽度**。要复现[上游首页](https://github.com/compose-miuix-ui/miuix/blob/40b062d86f0d8708cf16680ce57e3360e1f5f420/example/shared/src/commonMain/kotlin/AppContent.kt#L810)，请像[桌面示例](../desktop/src/demo/bottom.rs)一样显式加上 `.horizontal_margin(24.0)`。从旧版升级且想保留原来的两侧留白时，也需要加这一行。
+[上游组件](https://github.com/compose-miuix-ui/miuix/blob/3834c4f779a2009968786870632f47cd2d7748b3/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L246)和 Rust 的 `GlassNavigationBar` **默认铺满可用宽度**。要复现[上游首页](https://github.com/compose-miuix-ui/miuix/blob/3834c4f779a2009968786870632f47cd2d7748b3/example/shared/src/commonMain/kotlin/AppContent.kt#L810)，请像[桌面示例](../desktop/src/demo/bottom.rs)一样显式加上 `.horizontal_margin(24.0)`。从旧版升级且想保留原来的两侧留白时，也需要加这一行。
 
 下例使用受控模式，只在宿主接受切换后更新索引。把 `has_edits` 换成当前页面的未保存状态即可。
 

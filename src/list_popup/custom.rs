@@ -14,8 +14,8 @@ use std::{hash::Hash, time::Duration};
 /// Custom foreground content without a menu surface or automatic outside dismissal.
 /// Submit once per frame under a stable id, including during exit. Back and
 /// `ui.close()` from interactive content set the visibility flag to false.
-/// A reopen waits for both fades to finish. Only the retained drawing is
-/// shown while closing.
+/// A reopen waits for both fades to finish. [Self::show] replays the last
+/// drawing while closing. [Self::show_with_exit] can redraw it instead.
 ///
 /// ```
 /// use miuix::{PopupLayout, egui};
@@ -31,7 +31,7 @@ use std::{hash::Hash, time::Duration};
 ///         });
 /// }
 /// ```
-#[must_use = "Call show every frame"]
+#[must_use = "Call show or show_with_exit every frame"]
 pub struct PopupLayout {
     id: Id,
     root: bool,
@@ -78,13 +78,14 @@ impl PopupLayout {
     }
 
     /// Keep visible content drawing under another panel without receiving
-    /// input. Defaults to true. When false, the closure still runs with the
-    /// same widget ids in a disabled UI. Its `ui.close()` is ignored. Keep
-    /// application mutations and separate windows outside the disabled UI.
+    /// input. Defaults to true. When false or the owner is disabled, the
+    /// closure still runs with the same widget ids in a disabled UI.
+    /// Its `ui.close()` is ignored. Keep application mutations and separate
+    /// windows outside the disabled UI.
     ///
     /// Back handling and the backdrop are independent. Disable
     /// [touch blocking](Self::enable_touch_blocking) as well to pass taps
-    /// through the entire popup. Exit always replays the last drawing.
+    /// through the entire popup. Exit content is always noninteractive.
     pub fn content_interactive(mut self, interactive: bool) -> Self {
         self.interactive = interactive;
         self
@@ -144,6 +145,46 @@ impl PopupLayout {
         visible: &mut bool,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<R> {
+        self.show_inner(owner, visible, content, None::<fn(&mut Ui)>)
+    }
+
+    /// Like [Self::show], with a separate drawing callback for the outgoing
+    /// content. Supply both closures each pass. At most one runs per call.
+    /// A live `ui.close()` keeps that call's drawing and return value.
+    ///
+    /// During a visible exit, `draw_exit` runs in a disabled Ui with the same
+    /// widget ids. Input and platform output are isolated. Avoid application
+    /// mutations and separate windows here. This method returns None during
+    /// exit, including when only the backdrop remains and neither closure runs.
+    /// If reopening early, keep supplying the outgoing model to `draw_exit`
+    /// until `content` runs again. No closures are stored between passes.
+    ///
+    /// ```
+    /// fn panel(ui: &miuix::egui::Ui, open: &mut bool, status: &str) {
+    ///     let _ = miuix::PopupLayout::new("transfer").show_with_exit(
+    ///         ui, open,
+    ///         |ui| { if ui.button(status).clicked() { ui.close(); } },
+    ///         |ui| { ui.label(status); },
+    ///     );
+    /// }
+    /// ```
+    pub fn show_with_exit<R>(
+        self,
+        owner: &Ui,
+        visible: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+        draw_exit: impl FnOnce(&mut Ui),
+    ) -> Option<R> {
+        self.show_inner(owner, visible, content, Some(draw_exit))
+    }
+
+    fn show_inner<R>(
+        self,
+        owner: &Ui,
+        visible: &mut bool,
+        content: impl FnOnce(&mut Ui) -> R,
+        draw_exit: Option<impl FnOnce(&mut Ui)>,
+    ) -> Option<R> {
         let ctx = owner.ctx();
         let bounds = if self.root {
             ctx.screen_rect()
@@ -195,8 +236,7 @@ impl PopupLayout {
             state = fresh();
         }
 
-        let mut result = None;
-        if !state.clock.leaving && *visible && bounds.is_positive() {
+        let prepare = || {
             ctx.set_sublayer(host.layer, input);
             let start = ctx.graphics_mut(|g| g.entry(input).next_idx().0);
             let builder = UiBuilder::new()
@@ -205,9 +245,18 @@ impl PopupLayout {
                 .max_rect(bounds)
                 .style(owner.style().clone())
                 .closable();
-            let builder = Squircle::of(owner).attach(builder);
-            let close = if self.interactive {
+            (start, Squircle::of(owner).attach(builder))
+        };
+        let capture =
+            |start, previous| Some(RecordedRows::capture(ctx, input, start, bounds, previous));
+        let mut result = None;
+        let mut previous_ime = None;
+        if !state.clock.leaving && *visible && bounds.is_positive() {
+            let (start, builder) = prepare();
+            // Ui::new doesn't inherit the owner's disabled state.
+            let close = if self.interactive && owner.is_enabled() {
                 let mut ui = Ui::new(ctx.clone(), input.id, builder);
+                previous_ime = ctx.output(|o| o.ime);
                 result = Some(content(&mut ui));
                 // egui registers the entire root's minimum rectangle on drop.
                 // Leave empty space between live children transparent to taps.
@@ -222,13 +271,7 @@ impl PopupLayout {
                 ));
                 false
             };
-            state.rows = Some(RecordedRows::capture(
-                ctx,
-                input,
-                start,
-                bounds,
-                state.rows.take(),
-            ));
+            state.rows = capture(start, state.rows.take());
             if close {
                 *visible = false;
                 release_targets(ctx, input);
@@ -236,10 +279,30 @@ impl PopupLayout {
         }
         if !state.clock.leaving && !*visible {
             host.release_focus(&owner.response(), Some(input), false);
+            // A TextEdit can publish a caret before ui.close(). Even a
+            // discarded pass keeps it in PlatformOutput::append. Undo that
+            // publication unless focus already moved to another layer.
+            if result.is_some() && ctx.memory(|m| m.focused().is_none()) {
+                ctx.output_mut(|o| o.ime = previous_ime);
+            }
             let current = sample(&mut state.clock);
             state.clock.leave(current);
         }
         let alpha = sample(&mut state.clock);
+        // Never run a second body when a live row called ui.close(). Keep
+        // queued replacement content out of the outgoing panel, even if its
+        // owner has already set visible back to true.
+        if let Some(draw_exit) = draw_exit
+            && state.clock.leaving
+            && result.is_none()
+            && state.rows.is_some()
+            && alpha.content > 0.
+            && bounds.is_positive()
+        {
+            let (start, builder) = prepare();
+            super::inert::record_inert_ui(ctx, input, bounds, builder, draw_exit);
+            state.rows = capture(start, state.rows.take());
+        }
         let shifted = ctx.layer_transform_to_global(input).map(|_| input);
         if alpha.finished {
             host.close(ctx);
@@ -381,6 +444,75 @@ mod tests {
                 assert_eq!(ctx.memory(|m| m.focused().is_some()), step == 0);
                 assert_eq!(ctx.layer_transform_to_global(layer).is_none(), interactive);
                 assert_eq!(ctx.style().interaction.interact_radius, radius);
+            });
+        }
+    }
+
+    #[test]
+    fn disabling_the_owner_or_the_content_leaves_keyboard_ime_and_wheel_to_the_page() {
+        for disabled_owner in [false, true] {
+            let ctx = Context::default();
+            let mut visible = true;
+            let raw = RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Ime(egui::ImeEvent::Commit("abc".into())),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., -8.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let _ = run(&ctx, raw, |ui| {
+                let page = ui.button("Page");
+                page.request_focus();
+                let ime = egui::output::IMEOutput {
+                    rect: page.rect,
+                    cursor_rect: page.rect,
+                };
+                ctx.output_mut(|o| o.ime = Some(ime));
+                let wheel = ctx.input(|i| i.raw_scroll_delta);
+                assert_ne!(wheel, egui::Vec2::ZERO);
+                ui.add_enabled_ui(!disabled_owner, |ui| {
+                    crate::WindowInsets::new([0, 28, 0, 0], [0; 4]).scope(ui, |owner| {
+                        PopupLayout::new("covered menu")
+                            .content_interactive(disabled_owner)
+                            .enable_back_handler(false)
+                            .enable_touch_blocking(false)
+                            .show(owner, &mut visible, |ui| {
+                                assert_eq!(crate::WindowInsets::safe_insets(ui).top, 28.);
+                                assert!(
+                                    !ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                                );
+                                ui.input(|i| {
+                                    assert!(i.events.is_empty() && i.raw.events.is_empty());
+                                    assert_eq!(i.raw_scroll_delta, egui::Vec2::ZERO);
+                                    assert_eq!(i.smooth_scroll_delta, egui::Vec2::ZERO);
+                                });
+                                assert!(!ui.is_enabled());
+                                ui.button("Covered").request_focus();
+                                ui.output_mut(|o| o.ime = None);
+                                ui.close();
+                            })
+                            .unwrap();
+                    });
+                });
+                assert!(visible);
+                assert_eq!(ctx.memory(|m| m.focused()), Some(page.id));
+                assert_eq!(ctx.output(|o| o.ime), Some(ime));
+                ctx.input(|i| {
+                    assert!(i.key_pressed(Key::Escape));
+                    assert!(i.events.iter().any(|e| matches!(e, Event::Ime(_))));
+                    assert_eq!(i.raw_scroll_delta, wheel);
+                });
             });
         }
     }
@@ -616,6 +748,209 @@ mod tests {
         assert_eq!(frame(0.12, false), (false, [true, true]));
         assert_eq!(frame(0.34, true), (false, [false, true]));
         assert_eq!(frame(0.54, true), (true, [true, false]));
+    }
+
+    #[test]
+    fn live_exit_draws_one_body_per_pass_and_waits_for_the_backdrop_before_reopening() {
+        use std::cell::Cell;
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let slot = Cell::new(None);
+        let interactive = Cell::new(false);
+        let draw = |time, target, close, live: &'static str, exit: Option<&'static str>| {
+            let mut visible = target;
+            let mut calls = [0, 0];
+            let mut result = None;
+            let raw = RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let out = run(&ctx, raw, |owner| {
+                let popup = PopupLayout::new("live exit")
+                    .content_interactive(interactive.get())
+                    .content_fade(Duration::ZERO, Duration::from_millis(200))
+                    .dim_fade(Duration::ZERO, Duration::from_millis(400));
+                let label = |ui: &mut Ui, text: &'static str| {
+                    let id = ui.label(text).id;
+                    assert_eq!(slot.replace(Some(id)).unwrap_or(id), id);
+                };
+                let [normal, closing] = &mut calls;
+                let body = |ui: &mut Ui| {
+                    *normal += 1;
+                    assert_eq!(ui.is_enabled(), interactive.get());
+                    label(ui, live);
+                    if close {
+                        ui.close();
+                    }
+                    7
+                };
+                result = if let Some(text) = exit {
+                    popup.show_with_exit(owner, &mut visible, body, |ui| {
+                        *closing += 1;
+                        assert!(!ui.is_enabled());
+                        label(ui, text);
+                        ui.close();
+                    })
+                } else {
+                    popup.show(owner, &mut visible, body)
+                };
+            });
+            assert_eq!(result, (calls[0] == 1).then_some(7));
+            assert_eq!(visible, target && !close);
+            let text = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (calls, text)
+        };
+        let check = |time, target, close, body, exit, calls, text: &str| {
+            let (actual, painted) = draw(time, target, close, body, exit);
+            assert_eq!(actual, calls);
+            assert_eq!(painted, text);
+        };
+        check(0., true, false, "Covered", Some("Skip"), [1, 0], "Covered");
+        interactive.set(true);
+        check(0.1, true, false, "Old", None, [1, 0], "Old");
+        check(0.2, true, true, "Done", Some("Skip"), [1, 0], "Done");
+        check(0.22, false, false, "New", Some("One"), [0, 1], "One");
+        check(0.26, true, false, "New", Some("Two"), [0, 1], "Two");
+        check(0.3, true, false, "New", None, [0, 0], "Two");
+        check(0.48, true, false, "New", Some("Skip"), [0, 0], "");
+        check(0.62, true, false, "New", Some("Skip"), [1, 0], "New");
+        check(0.65, false, false, "New", Some("End"), [0, 1], "End");
+    }
+
+    #[test]
+    fn closing_editor_does_not_publish_a_stale_caret_on_a_retry_or_single_pass() {
+        for passes in [1usize, 2] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = passes.try_into().unwrap());
+            let mut visible = true;
+            let editor = Id::new("popup editor");
+            let mut text = String::from("draft");
+            let mut calls = [0, 0];
+            let out = run(&ctx, RawInput::default(), |owner| {
+                let [live, exit] = &mut calls;
+                let ticket = String::from("accepted");
+                let closing = String::from("leaving");
+                let was_visible = visible;
+                let value = PopupLayout::new("edit")
+                    .content_fade(Duration::ZERO, Duration::from_millis(200))
+                    .show_with_exit(
+                        owner,
+                        &mut visible,
+                        |ui| {
+                            *live += 1;
+                            ctx.memory_mut(|m| m.request_focus(editor));
+                            ui.add(egui::TextEdit::singleline(&mut text).id(editor));
+                            assert!(ctx.output(|o| o.ime.is_some()));
+                            ui.close();
+                            ticket
+                        },
+                        |ui| {
+                            *exit += 1;
+                            ui.label(closing);
+                            ui.close();
+                        },
+                    );
+                assert_eq!(value.as_deref(), was_visible.then_some("accepted"));
+            });
+            assert!(!visible);
+            assert_eq!(calls, [1, passes - 1]);
+            assert_eq!(ctx.memory(|m| m.focused()), None);
+            assert_eq!(out.platform_output.ime, None);
+        }
+    }
+
+    #[test]
+    fn closing_popup_keeps_the_page_editor_and_reopens_after_a_frame_gap() {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let page = Id::new("page editor");
+        let mut text = String::from("page");
+        for time in [0., 10.] {
+            let mut visible = true;
+            let raw = RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let out = run(&ctx, raw, |owner| {
+                ctx.memory_mut(|m| m.request_focus(page));
+                owner.add(egui::TextEdit::singleline(&mut text).id(page));
+                let popup = PopupLayout::new("notice")
+                    .content_fade(Duration::ZERO, Duration::from_millis(200));
+                let value = if time == 0. {
+                    popup.show(owner, &mut visible, |ui| ui.close())
+                } else {
+                    popup.show_with_exit(owner, &mut visible, |_| (), |_| panic!("expired exit"))
+                };
+                assert_eq!(value, Some(()));
+            });
+            assert_eq!(visible, time != 0.);
+            assert_eq!(ctx.memory(|m| m.focused()), Some(page));
+            assert!(out.platform_output.ime.is_some());
+        }
+    }
+
+    #[test]
+    fn recreating_a_viewport_drops_the_old_exit_before_the_new_body() {
+        use egui::ViewportId;
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let child = ViewportId::from_hash_of("dialog");
+        let create = || {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+            });
+        };
+        let draw = |time, mut visible, text: &'static str| {
+            let mut raw = RawInput {
+                viewport_id: child,
+                time: Some(time),
+                ..Default::default()
+            };
+            raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+            let mut current = None;
+            let output = run(&ctx, raw, |ui| {
+                current = PopupLayout::new("live exit")
+                    .content_fade(Duration::ZERO, Duration::from_secs(1))
+                    .show_with_exit(
+                        ui,
+                        &mut visible,
+                        |ui| {
+                            ui.label(text);
+                            ui.layer_id()
+                        },
+                        |ui| {
+                            ui.label("Leaving");
+                        },
+                    );
+            });
+            let labels = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(labels, [if visible { text } else { "Leaving" }]);
+            current
+        };
+        create();
+        let layer = draw(0., true, "Old").unwrap();
+        assert!(draw(0.1, false, "Old").is_none());
+        assert!(ctx.layer_transform_to_global(layer).is_some());
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert!(ctx.layer_transform_to_global(layer).is_none());
+        create();
+        assert_eq!(draw(0.2, true, "New"), Some(layer));
     }
 
     #[test]

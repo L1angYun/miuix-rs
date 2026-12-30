@@ -19,6 +19,8 @@ use wgpu::{
     *,
 };
 
+mod local;
+
 const RGBA: TextureFormat = TextureFormat::Rgba8Unorm;
 
 // The context only gets a weak link. No GPU allocations until the first paint.
@@ -178,6 +180,15 @@ impl ImageSweep {
         {
             self.0.push(Arc::downgrade(target));
         }
+    }
+}
+
+impl Drop for ImageSweep {
+    fn drop(&mut self) {
+        // A window can release its last image just after its final pass.
+        // The renderer can outlive it in a context that never drew a brush.
+        // Use the same nonblocking sweep, preserving other windows' live views.
+        egui::cache::CacheTrait::update(self);
     }
 }
 
@@ -1073,6 +1084,59 @@ mod tests {
         assert!(other.is_installed(&ctx));
         assert!(Arc::ptr_eq(&Target::current(&ctx).unwrap(), &b));
         drop(output);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn runtime_shader_closing_the_only_watched_context_releases_expired_uploads()
+    -> crate::gpu::Result<()> {
+        let gpu = pollster::block_on(crate::gpu::Gpu::new(None))?;
+        let first = gpu.context();
+        let peer = gpu.context();
+        let target = Target::current(&first).unwrap();
+        let shader = crate::RuntimeShader::new(
+            "
+            @group(0) @binding(0) var src: texture_2d<f32>;
+            fn shade(uv: vec2f) -> vec4f { return textureLoad(src, vec2i(0), 0); }
+        ",
+        )?;
+        let draw = |ctx: &Context, pixels: &Arc<ColorImage>| {
+            let _ = ctx.run(Default::default(), |ctx| {
+                let mut stage = shader.clone();
+                stage.set_image("src", pixels.clone()).unwrap();
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                stage
+                    .as_brush()
+                    .unwrap()
+                    .paint(&painter, ctx.screen_rect())
+                    .unwrap();
+            });
+            let mut guard = target.cache.lock().unwrap();
+            guard.as_mut().unwrap().images.lookup(pixels).unwrap()
+        };
+        let expired = image(2);
+        let shared = image(1);
+        drop(draw(&first, &expired));
+        let original = draw(&first, &shared);
+        let count = || {
+            target
+                .cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .images
+                .entries
+                .len()
+        };
+        assert_eq!(count(), 2);
+        drop(expired);
+        drop(first);
+        // This context shares the target but has never registered a sweep.
+        let _ = peer.run(Default::default(), |_| {});
+        assert_eq!(count(), 1);
+        assert_eq!(draw(&peer, &shared), original);
         Ok(())
     }
 

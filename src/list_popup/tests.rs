@@ -9,6 +9,16 @@ use egui::{
 };
 
 #[test]
+fn only_popup_content_uses_the_default_tween() {
+    let mut motion = Motion::default();
+    motion.update(0., true, 0., true);
+    motion.update(0.1, true, 0., true);
+    let (_, content, dim) = motion.values();
+    assert_eq!(content, crate::fast_out_slow_in(0.5));
+    assert_eq!(dim, crate::SinOutEasing.transform(0.1 / 0.3));
+}
+
+#[test]
 fn frozen_menu_rows_follow_the_host_and_the_current_font_atlas() {
     use crate::{
         GlassDropdownPopup, GlassSecondaryPopup, GlassTransformPopup, glass_popup::MenuOptions,

@@ -42,21 +42,37 @@ fn glass(page: &mut usize) -> GlassNavigationBar<'_> {
 }
 
 impl State {
+    pub(super) fn clear(&mut self) {
+        self.outer = None;
+        self.dock = None;
+        self.owner = None;
+    }
+
     pub(super) fn measure(
         &mut self,
         ui: &Ui,
         s: &Settings,
-        mut page: usize,
+        page: usize,
         wide: bool,
         safe: f32,
     ) -> Bottom {
         // Switching scaffolds disposes both visibility scopes.
         if wide || s.sub != 0 {
-            self.outer = None;
-            self.dock = None;
-            self.owner = None;
+            self.clear();
             return Bottom::default();
         }
+        self.measure_main(ui, s, page, safe)
+    }
+
+    // A Main entry exposed by a gesture is still a full compact scaffold,
+    // even when Settings::sub names the destination above it.
+    pub(super) fn measure_main(
+        &mut self,
+        ui: &Ui,
+        s: &Settings,
+        mut page: usize,
+        safe: f32,
+    ) -> Bottom {
         let owner = (s.nav, s.floating, s.floating && s.glass);
         if self.owner != Some(owner) {
             self.owner = Some(owner);
@@ -82,10 +98,11 @@ impl State {
         } else {
             0.
         };
-        // The original bar measures its minimum inset in physical pixels
-        // before adding it to the row. The glass API keeps a logical gap.
+        // NavigationBarInsets.kt rounds the gap before bottom alignment.
+        // At 1.5x, rounding the glass body's top first leaves 31 px instead
+        // of 32. Keep the compact preview's existing logical measurements.
         let gap = if s.glass {
-            safe.max(21.)
+            miuix::typography::platform_dp(ui, safe.max(21.))
         } else {
             safe.max(21.).round_to_pixels(ui.pixels_per_point())
         };
@@ -134,6 +151,10 @@ impl State {
 }
 
 impl Bottom {
+    pub(super) fn clearance(self, safe: f32) -> f32 {
+        if self.height > 0. { self.height } else { safe }
+    }
+
     pub(super) fn show(
         self,
         ui: &mut Ui,

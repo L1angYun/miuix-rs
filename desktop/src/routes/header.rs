@@ -149,8 +149,30 @@ impl TitleMotion {
         let area = out.id.with("area");
         if dragging {
             self.corrected_velocity = 0.;
-            let (time, y) = ui.input(|i| (i.time, i.pointer.latest_pos().map(|p| p.y)));
             let started = ui.ctx().drag_started_id() == Some(area);
+            let (time, y, down) = ui.input(|i| {
+                let p = &i.pointer;
+                let down = if started && p.primary_pressed() {
+                    p.press_origin().map(|origin| (origin.y, p.delta().y))
+                } else {
+                    None
+                };
+                (i.time, p.latest_pos().map(|p| p.y), down)
+            });
+            // ScrollArea's drag-only response starts on DOWN and applies
+            // the whole frame delta, including any hover before the press.
+            // Recompute from the press, even if that delta hit a boundary.
+            if let (Some(y), Some((origin, delta))) = (y, down)
+                && !out.inner
+                && ui.is_enabled()
+                && y - origin != delta
+            {
+                let max = (out.content_size.y - out.inner_rect.height()).max(0.);
+                if out.state.offset.y == (offset - delta).clamp(0., max) {
+                    out.state.offset.y = (offset - (y - origin)).clamp(0., max);
+                    out.state.store(ui.ctx(), out.id);
+                }
+            }
             ui.data_mut(|data| {
                 let samples = data.get_temp_mut_or_default::<DragSamples>(area);
                 if started {

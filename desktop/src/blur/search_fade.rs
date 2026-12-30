@@ -184,6 +184,104 @@ mod tests {
     use egui::{CentralPanel, Context, Event, Frame, Key, Modifiers, Pos2, RawInput, vec2};
     use miuix::{GlassSearchOverlay, Palette};
 
+    // Both local handles expire before submit. The left mask is still
+    // needed for the navigation capture that feeds the search fade.
+    fn retired_group(
+        ctx: &Context,
+        right: impl Fn(&egui::Painter, Rect),
+    ) -> (egui::FullOutput, egui::TextureId, egui::TextureId) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(64., 32.));
+        let mut ids = None;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let load = |color| {
+                    ctx.load_texture(
+                        "temporary icon",
+                        egui::ColorImage::filled([2, 2], color),
+                        egui::TextureOptions::LINEAR,
+                    )
+                };
+                let icon = load(Color32::RED);
+                let obsolete = load(Color32::BLUE);
+                ids = Some((icon.id(), obsolete.id()));
+                let p = ctx.layer_painter(egui::LayerId::background());
+                let slot = p.add(egui::Shape::Noop);
+                p.image(
+                    icon.id(),
+                    Rect::from_min_size(Pos2::ZERO, vec2(32., 32.)),
+                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                right(&p, Rect::from_min_max(egui::pos2(32., 0.), screen.max));
+                crate::gpu::nav_filter(
+                    &p,
+                    slot,
+                    &[
+                        screen.left_top(),
+                        screen.right_top(),
+                        screen.right_bottom(),
+                        screen.left_bottom(),
+                    ],
+                    1.,
+                );
+                p.add(marker(screen, Boundary::FadeStart(Color32::BLACK, 0.5)));
+                p.rect_filled(screen, 0., Color32::BLACK.gamma_multiply(0.5));
+                p.add(marker(screen, Boundary::FadeEnd(Color32::BLACK, 0.5)));
+            },
+        );
+        let (icon, obsolete) = ids.unwrap();
+        (output, icon, obsolete)
+    }
+
+    #[test]
+    fn retired_navigation_icon_survives_until_the_prefix_is_drawn() {
+        let ctx = Context::default();
+        let (out, icon, obsolete) = retired_group(&ctx, |p, rect| {
+            p.rect_filled(rect, 0., Color32::GREEN);
+        });
+        let jobs = ctx.tessellate(out.shapes, out.pixels_per_point);
+        let mut delta = out.textures_delta;
+        for id in [icon, obsolete] {
+            assert!(delta.free.contains(&id));
+            assert!(delta.set.iter().any(|entry| entry.0 == id));
+        }
+        crate::gpu::prune_retired_uploads(&mut delta, &jobs);
+        assert!(delta.set.iter().any(|entry| entry.0 == icon));
+        assert!(!delta.set.iter().any(|entry| entry.0 == obsolete));
+        assert!(delta.free.contains(&icon) && delta.free.contains(&obsolete));
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn retired_navigation_icon_and_runtime_shader_replay_through_fade() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(crate::gpu::Gpu::new(None))?;
+        let ctx = gpu.context();
+        let mut shader = crate::RuntimeShader::new(
+            "@group(0) @binding(0) var src: texture_2d<f32>;
+             fn shade(uv: vec2f) -> vec4f { return textureLoad(src, vec2i(0), 0); }",
+        )?;
+        shader.set_image("src", egui::ColorImage::filled([1, 1], Color32::GREEN))?;
+        let brush = shader.as_brush()?;
+        let (out, icon, obsolete) = retired_group(&ctx, |p, rect| brush.paint(p, rect).unwrap());
+        let pixels = gpu.readback([64, 32], &ctx, out)?;
+        let targets = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+        assert_eq!(targets.groups.len(), 1);
+        assert!(targets.search_pass.is_some());
+        // With black page and surface, the three integer blends in
+        // search_fade take a fully saturated channel through 128, 64, 31.
+        for (x, expected) in [(16usize, [31u8, 0, 0, 255]), (48, [0, 31, 0, 255])] {
+            let offset = (16 * 64 + x) * 4;
+            assert_eq!(&pixels[offset..offset + 4], &expected);
+        }
+        assert!(gpu.renderer.texture(&icon).is_none());
+        assert!(gpu.renderer.texture(&obsolete).is_none());
+        Ok(())
+    }
+
     // Draw the real modal and its empty content layer. Opaque channel ramps
     // below the header exercise rounding across low and high contrast text.
     fn transition(

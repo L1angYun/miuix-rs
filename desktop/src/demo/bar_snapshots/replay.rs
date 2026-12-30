@@ -10,8 +10,10 @@ use std::fmt::Write;
 
 mod controls;
 mod touch;
+mod wheel_clock;
 pub(crate) use controls::replay_controls;
 pub(crate) use touch::replay_touch;
+pub(crate) use wheel_clock::replay_wheel_clock;
 
 #[derive(Default)]
 struct Frame {
@@ -28,6 +30,10 @@ fn number(s: &str) -> Result<f32> {
 }
 
 fn parse(input: &str) -> Result<Vec<Frame>> {
+    parse_timed(input, None)
+}
+
+fn parse_timed(input: &str, clock: Option<&[u64]>) -> Result<Vec<Frame>> {
     let mut frames = Vec::new();
     let scale = SnapshotViewport::README.density;
     for line in input.lines() {
@@ -43,7 +49,10 @@ fn parse(input: &str) -> Result<Vec<Frame>> {
             frames.resize_with(index + 1, Frame::default);
         }
         let frame = &mut frames[index];
-        let ns = (index as u64 * 1_000_000_000 + 30) / 60;
+        let ns = match clock {
+            Some(times) => *times.get(index).ok_or("Missing recorded frame time")?,
+            None => (index as u64 * 1_000_000_000 + 30) / 60,
+        };
         match fields.as_slice() {
             ["capture", _, time, stage] if time.parse::<u64>()? == ns => {
                 if stage.is_empty()
@@ -329,13 +338,13 @@ mod tests {
         assert_eq!(measured[0], 0);
         assert!(measured[..7].windows(2).all(|p| p[1] > p[0]));
         assert_eq!(measured[6], measured[7]);
-        // With the latest padding the title finishes on frame 71.
-        // Verify the extra resting frame as well as the moving ones.
+        // With the glass padding applied on the next layout pass the title
+        // reaches its initial position on frame 72 in the 60 Hz reference.
         assert!(
-            measured[7..15].windows(2).all(|p| p[1] < p[0]),
+            measured[7..].windows(2).all(|p| p[1] < p[0]),
             "{measured:?}"
         );
-        assert_eq!(&measured[14..], &[0, 0]);
+        assert_eq!(measured[15], 0);
         // These exact pixels are the MiSans reference. Other fonts can
         // change the height of the large title and the baseline phase.
         if std::env::var_os("MIUIX_FONT").is_none()
@@ -344,7 +353,7 @@ mod tests {
             assert_eq!(
                 measured,
                 [
-                    0, 48, 74, 111, 149, 186, 223, 223, 213, 175, 138, 101, 74, 26, 0, 0
+                    0, 11, 48, 111, 149, 186, 223, 223, 213, 175, 138, 101, 74, 63, 26, 0
                 ]
             );
         }

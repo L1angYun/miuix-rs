@@ -443,6 +443,7 @@ fn standalone_title_uses_the_main_line_height_and_keeps_all_lines() {
                                 colors,
                                 &mut HeaderMotion::default(),
                                 false,
+                                None,
                             );
                     });
             },
@@ -495,6 +496,7 @@ fn platform_title_centers_the_ink_inside_the_measured_box() {
                                 colors,
                                 &mut HeaderMotion::default(),
                                 true,
+                                None,
                             );
                     });
             },

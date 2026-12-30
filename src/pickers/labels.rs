@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from the graphics layers in basic/NumberPicker.kt (Apache-2.0).
 
-use crate::typography::{TextStyle, paint_centered_galley, uses_platform_metrics};
+use crate::typography::{TextStyle, mask, paint_centered_galley, uses_platform_metrics};
 use egui::{
     Align, Color32, Galley, Id, Painter, Pos2, Ui, Vec2,
     cache::ComputerMut,
@@ -111,14 +111,16 @@ impl Line {
 }
 
 // Painting and optional mouse selection must use the same row boundaries.
-// Compose measures the whole wheel in device pixels. Odd heights retain
-// a half pixel, and the pitch and scroll offset remain fractional.
+// Compose places and measures the wheel in device pixels. Odd dimensions
+// retain a half pixel, and the pitch and scroll offset remain fractional.
 pub(super) fn wheel_center(rect: egui::Rect, density: Option<f32>) -> Pos2 {
     let mut center = rect.center();
     if let Some(density) = density {
-        let top = (rect.top() * density).round();
-        let height = (rect.height() * density).round();
-        center.y = (top + height * 0.5) / density;
+        // A tiny error from egui's UI grid can push a scaled glyph
+        // across a quarter-pixel boundary.
+        let origin = (rect.min * density).round();
+        let size = (rect.size() * density).round();
+        center = (origin + size * 0.5) / density;
     }
     center
 }
@@ -222,7 +224,10 @@ impl<'a> Rows<'a> {
                 paint_centered_galley(painter, anchor, line.original.clone(), color);
                 return;
             }
-            if crate::typography::mask::scaled_label(painter, anchor, &line.original, scale, color)
+            // Rasterize after scaling when the desktop face supports it.
+            // The original layout owns the pivot, clipping and label text.
+            if mask::paint_scaled_line(painter, anchor, &line.original, scale, color)
+                || mask::scaled_label(painter, anchor, &line.original, scale, color)
             {
                 return;
             }
@@ -255,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn wheel_center_preserves_device_height_parity_before_scroll() {
+    fn wheel_center_preserves_device_pixel_parity_before_scroll() {
         use egui::emath::GuiRounding;
         let density = 1.75;
         for platform in [false, true] {
@@ -269,15 +274,15 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
                     let rows = Rows::new(ui, TextStyle::new(32.), Color32::WHITE, 128.);
-                    for height in [367., 368.] {
-                        let rect = egui::Rect::from_min_max(
-                            egui::pos2(0., 228. / density),
-                            egui::pos2(128., (228. + height) / density),
-                        )
-                        .round_ui();
+                    for (left, width, height) in [(42., 300., 368.), (377., 301., 367.)] {
+                        let origin = egui::pos2(left, 228.);
+                        let size = egui::vec2(width, height);
+                        let rect =
+                            egui::Rect::from_min_size(origin / density, size / density).round_ui();
                         let center = rows.wheel_center(rect);
                         if platform {
-                            assert!((center.y * density - (228. + height * 0.5)).abs() < 0.001);
+                            let expected = origin + size * 0.5;
+                            assert!(center.distance(expected / density) * density < 0.001);
                         } else {
                             assert_eq!(center, rect.center());
                         }
@@ -432,12 +437,9 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn clipped_misans_labels_use_the_same_mask_before_and_during_motion() {
-        use crate::typography::{FontWeight, MeshLabels, set_platform_metrics};
-        let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Semibold.ttf") else {
-            return;
-        };
+    fn misans_context() -> Option<Context> {
+        use crate::typography::{FontWeight, set_platform_metrics};
+        let bytes = std::fs::read("C:/Windows/Fonts/MiSans-Semibold.ttf").ok()?;
         let ctx = Context::default();
         let mut fonts = egui::FontDefinitions::default();
         fonts
@@ -448,6 +450,228 @@ mod tests {
         }
         ctx.set_fonts(fonts);
         set_platform_metrics(&ctx, true);
+        Some(ctx)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moving_digits_use_native_masks_at_the_scaled_size_and_original_pivot() {
+        use crate::typography::MeshLabels;
+
+        // Compare nonempty texels at their device coordinates. A whole
+        // label texture and a set of atlas tiles can represent the same ink.
+        fn pixels(out: &egui::FullOutput, mesh: &egui::Mesh, density: f32) -> Vec<(i32, i32, u8)> {
+            let egui::ImageData::Color(image) = out
+                .textures_delta
+                .set
+                .iter()
+                .rev()
+                .find_map(|(id, delta)| {
+                    (*id == mesh.texture_id && delta.pos.is_none()).then_some(&delta.image)
+                })
+                .expect("initial mask upload");
+            let integer = |v: f32| {
+                assert!(
+                    (v - v.round()).abs() < 0.001,
+                    "fractional mask coordinate {v}"
+                );
+                v.round() as i32
+            };
+            let mut ink = Vec::new();
+            for quad in mesh.vertices.as_chunks::<4>().0 {
+                let start = quad[0];
+                let end = quad[3];
+                let size = (end.pos - start.pos) * density;
+                let x = integer(start.pos.x * density);
+                let y = integer(start.pos.y * density);
+                let u = integer(start.uv.x * image.width() as f32);
+                let v = integer(start.uv.y * image.height() as f32);
+                let w = integer(end.uv.x * image.width() as f32) - u;
+                let h = integer(end.uv.y * image.height() as f32) - v;
+                assert_eq!((integer(size.x), integer(size.y)), (w, h));
+                for row in 0..h {
+                    for col in 0..w {
+                        let alpha = image[((u + col) as usize, (v + row) as usize)].a();
+                        if alpha != 0 {
+                            ink.push((x + col, y + row, alpha));
+                        }
+                    }
+                }
+            }
+            assert!(!ink.is_empty());
+            ink.sort_unstable();
+            ink
+        }
+
+        let Some(ctx) = misans_context() else { return };
+        let density = 1.75;
+        let tint = Color32::from_black_alpha(173);
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let (out, labels) = MeshLabels::capture(|| {
+            ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let style = TextStyle::new(32.).semibold();
+                    let width = style.single_line_width(ui, "15").unwrap() + 101. / density;
+                    let rows = Rows::new(ui, style, Color32::WHITE, width);
+                    let layout = |size, color| {
+                        let mut job = TextStyle::new(size)
+                            .semibold()
+                            .layout_job(ui, "15", color, width);
+                        job.halign = Align::Center;
+                        ui.painter().layout_job(job)
+                    };
+                    let baseline = |g: &Galley| g.rows[0].pos.y + g.rows[0].glyphs[0].pos.y;
+                    let original = layout(32., Color32::WHITE);
+                    let ascent = (baseline(&original) * density).round();
+                    let half = (original.rect.height() * density).round() * 0.5;
+                    // Use integer and half-pixel centers, including a
+                    // near-center scale where the first digit changes phase.
+                    for (x, y, size) in [
+                        (191.5, 100.25, 28.),
+                        (192., 200.75, 30.),
+                        (191.5, 300.25, 31.5),
+                    ] {
+                        let scale = size / 32.;
+                        let distance = (1. - scale) / 0.2;
+                        let center = egui::pos2(x / density, y / density);
+                        rows.paint(ui.painter(), 15, None, center, distance, tint);
+
+                        // Native text on the scaled source baseline, centered
+                        // after giving the left inset the odd spare pixel.
+                        let target = layout(size, tint);
+                        let target_y = (y + (ascent - half) * scale).round();
+                        let at = egui::pos2(
+                            (x + 0.5) / density,
+                            target_y / density - baseline(&target) + target.rect.center().y,
+                        );
+                        paint_centered_galley(ui.painter(), at, target, tint);
+                    }
+                });
+            })
+        });
+        let mut lines = Vec::new();
+        for entry in &out.shapes {
+            if let Shape::Mesh(mesh) = &entry.shape
+                && let Some(line) = labels.get(mesh)
+            {
+                assert_eq!(line.text(), "15");
+                assert!(mesh.vertices.iter().all(|v| v.color == tint));
+                lines.push((
+                    line.job.sections[0].format.font_id.size,
+                    pixels(&out, mesh, density),
+                ));
+            }
+        }
+        assert_eq!(lines.len(), 6);
+        for pair in lines.as_chunks::<2>().0 {
+            assert_eq!(pair[0].0, 32.);
+            let (moving, native) = (&pair[0].1, &pair[1].1);
+            assert_eq!(moving.len(), native.len());
+            for (actual, expected) in moving.iter().zip(native) {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moving_labels_keep_fallback_runs_intact_when_the_primary_face_changes() {
+        use crate::typography::{FontWeight, MeshLabels, font_has_glyph, set_platform_metrics};
+        let load = || {
+            std::fs::read("C:/Windows/Fonts/MiSans-Semibold.ttf")
+                .ok()
+                .map(egui::FontData::from_owned)
+        };
+        let Some(primary) = load() else { return };
+        let ctx = Context::default();
+        set_platform_metrics(&ctx, true);
+        let install = |first: Arc<egui::FontData>| {
+            // Keep the family and registered name fixed across replacements.
+            let mut defs = egui::FontDefinitions::default();
+            defs.font_data.insert("picker".into(), first);
+            let mut stack = vec!["picker".into()];
+            if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/arial.ttf") {
+                defs.font_data
+                    .insert("secondary".into(), egui::FontData::from_owned(bytes).into());
+                stack.push("secondary".into());
+            }
+            defs.families
+                .insert(FontWeight::Normal.family(), stack.clone());
+            defs.families.insert(FontWeight::Semibold.family(), stack);
+            ctx.set_fonts(defs);
+        };
+        let draw = |caption: &str| {
+            let (out, labels) = MeshLabels::capture(|| {
+                ctx.run(Default::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let rows =
+                            Rows::new(ui, TextStyle::new(32.).semibold(), Color32::WHITE, 240.);
+                        rows.paint(
+                            ui.painter(),
+                            12,
+                            Some(caption),
+                            egui::pos2(160., 80.),
+                            0.4,
+                            Color32::WHITE,
+                        );
+                    });
+                })
+            });
+            let mut rendered = out.shapes.iter().filter_map(|entry| match &entry.shape {
+                Shape::Mesh(mesh) => {
+                    assert_eq!(labels.get(mesh)?.text(), caption);
+                    assert_eq!(mesh.vertices.len(), 4);
+                    Some(Some(mesh.texture_id))
+                }
+                Shape::Text(t) => {
+                    assert_eq!(t.galley.text(), caption);
+                    Some(None)
+                }
+                _ => None,
+            });
+            let result = rendered.next().expect("one complete picker label");
+            assert!(
+                rendered.next().is_none(),
+                "a fallback row must not paint a prefix"
+            );
+            result
+        };
+
+        let missing = ["١٢", "۱۲", "אב", "1ع2", "1\u{10ffff}2"]
+            .map(|text| (text, text.chars().any(|ch| !font_has_glyph(&primary, ch))));
+        install(Arc::new(primary));
+        let latin = draw("12").unwrap();
+        let first = draw("１２").expect("fullwidth digits supported by MiSans");
+        assert_eq!(draw("１２"), Some(first));
+        for (text, absent) in missing {
+            if absent {
+                assert_eq!(draw(text), None, "{text:?}");
+            }
+        }
+        assert_eq!(draw("１２"), Some(first));
+
+        // Same caption and em. Neither an incompatible replacement nor a
+        // fresh allocation of the old face may use its cached texture.
+        install(egui::FontDefinitions::default().font_data["Hack"].clone());
+        assert_eq!(draw("12"), None);
+        assert_eq!(draw("１２"), None);
+        install(Arc::new(load().unwrap()));
+        assert_ne!(draw("12").unwrap(), latin);
+        let next = draw("１２").unwrap();
+        assert_ne!(next, first);
+        assert_eq!(draw("１２"), Some(next));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clipped_misans_labels_use_the_same_mask_before_and_during_motion() {
+        use crate::typography::MeshLabels;
+        let Some(ctx) = misans_context() else { return };
         let (out, labels) = MeshLabels::capture(|| {
             ctx.run(Default::default(), |ctx| {
                 CentralPanel::default().show(ctx, |ui| {

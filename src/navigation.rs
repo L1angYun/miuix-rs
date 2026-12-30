@@ -21,7 +21,7 @@ mod interaction;
 mod measure;
 pub use bars::NavigationBarInsets;
 pub(crate) use bars::{centered, docked_slot as weighted_slot};
-pub(crate) use measure::column_width;
+pub(crate) use measure::{column_width, reflow_caption};
 mod rail;
 pub use rail::{NavigationRailState, NavigationRailValue};
 #[cfg(test)]

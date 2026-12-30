@@ -107,6 +107,46 @@ fn circle_border_keeps_the_same_hole_and_outer_edge_across_extensions() {
 }
 
 #[test]
+fn border_cache_shares_invariant_outlines_and_rebuilds_after_resize() {
+    let ctx = Context::default();
+    ctx.tessellation_options_mut(|o| o.feathering = false);
+    let draw = |width, radius, extension| {
+        let bounds = Rect::from_min_size(pos2(24., 16.), vec2(width, 80.));
+        let key = Key {
+            rect: bounds,
+            radius,
+            extension,
+            width: 2.,
+            feather: 0.,
+            ink: Color32::BLUE,
+        };
+        let mesh = frame(&ctx, 1., |p| {
+            squircle_border_with_extension(p, bounds, radius, extension, (key.width, key.ink));
+        })
+        .pop()
+        .unwrap();
+        // The cold builder still sees the unmodified extension.
+        let fresh = Builder::default().compute(key);
+        assert_eq!(mesh.vertices, fresh.vertices);
+        assert_eq!(mesh.indices, fresh.indices);
+        mesh
+    };
+    for radius in [16., 20., 24., 12.] {
+        draw(80., radius, 1.1);
+    }
+    let circle = draw(80., 40., 1.1);
+    assert!(Arc::ptr_eq(&circle, &draw(80., 40., 1.)));
+    assert!(Arc::ptr_eq(&circle, &draw(80., 40., 2.)));
+    let capsule = draw(144., 40., 1.);
+    let extended = draw(144., 40., 1.1);
+    assert_ne!(capsule.vertices, extended.vertices);
+    let square = draw(144., 0., 1.);
+    assert!(Arc::ptr_eq(&square, &draw(144., 0., 2.)));
+    assert!(!Arc::ptr_eq(&circle, &draw(80., 40., 1.1)));
+    draw(80., 20., 1.1);
+}
+
+#[test]
 fn wide_borders_cover_each_point_once_and_preserve_the_hole() {
     let ctx = Context::default();
     ctx.tessellation_options_mut(|o| o.feathering = false);

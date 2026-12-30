@@ -281,7 +281,7 @@ fn contains_texture(output: &FullOutput, needle: TextureId) -> bool {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn home_uses_the_current_line_wheel_tick_for_both_title_and_list() {
+fn home_defers_glass_title_padding_but_keeps_the_current_wheel_tick() {
     for glass in [false, true] {
         let mut page = Page::new(0, glass);
         let expanded = page.origin;
@@ -296,13 +296,18 @@ fn home_uses_the_current_line_wheel_tick_for_both_title_and_list() {
                 },
             ],
         );
-        // The 6 dp initial impulse is followed by 10 ms at 1 dp/ms.
+        // The 6 dp impulse is followed by 10 ms at 1 dp/ms. Glass still
+        // displays the previously measured padding on this layout.
         page.frame(0.010, vec![]);
+        let expected = if glass { 6. } else { 16. };
         assert!(
-            (expanded - page.origin - 16.).abs() < 0.1,
+            (expanded - page.origin - expected).abs() < 0.1,
             "glass {glass}, shift {}",
             expanded - page.origin
         );
+        // A fresh layout at the same time exposes the pending measurement.
+        page.frame(0., vec![]);
+        assert!((expanded - page.origin - 16.).abs() < 0.1);
         let current = page.origin;
         page.frame(0., vec![]);
         assert_eq!(current, page.origin);
@@ -624,6 +629,39 @@ fn classic_search_and_its_track_follow_the_measured_header() {
             .read_response(edit)
             .expect("search opens from its painted capsule");
         assert!(page.host.contains_rect(field.rect));
+    }
+}
+
+#[test]
+fn five_lists_keep_distinct_offsets_across_compact_and_wide_layouts() {
+    let mut page = Page::new(0, true);
+    page.ctx.style_mut(|s| s.animation_time = 0.);
+    page.head.wide = true;
+    page.host.max.x += 560.;
+    let mut origins = [0.; 5];
+    for (index, origin) in origins.iter_mut().enumerate() {
+        page.head.page = index;
+        page.frame(0.02, vec![]);
+        let top = page.origin;
+        for _ in 0..=index {
+            page.scroll(-6.);
+        }
+        *origin = page.origin;
+        assert!((top - *origin - 6. * (index + 1) as f32).abs() < 0.5);
+    }
+    // AppContent moves the pager between scaffolds. Hidden pages only
+    // remeasure their title and body when they become visible again.
+    for wide in [false, true] {
+        page.head.wide = wide;
+        page.host.max.x = page.host.left() + if wide { 980. } else { 420. };
+        for (index, origin) in origins.iter().enumerate() {
+            page.head.page = index;
+            page.frame(0.02, vec![]);
+            assert!(
+                (page.origin - origin).abs() < 0.5,
+                "page={index}, wide={wide}"
+            );
+        }
     }
 }
 

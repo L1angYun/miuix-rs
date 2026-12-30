@@ -618,6 +618,18 @@ impl SliderScale {
         (f64::from(value) - f64::from(self.min)) / (f64::from(self.max) - f64::from(self.min))
     }
 
+    // Slider.kt normalizes the grab and marks in Float. One ULP can
+    // change a step tie or a strict magnet comparison.
+    pub fn input_fraction(self, value: f32) -> f32 {
+        let span = self.max - self.min;
+        if span.is_finite() {
+            unit((value - self.min) / span)
+        } else {
+            // Keep extreme ranges on the wide path when the span overflows.
+            unit(self.fraction(value) as f32)
+        }
+    }
+
     pub fn value(self, fraction: f64) -> f32 {
         let t = fraction.clamp(0.0, 1.0);
         if self.steps != 0 {
@@ -643,6 +655,12 @@ impl SliderScale {
     pub fn pointer_value(self, fraction: f32) -> f32 {
         let t = unit(fraction);
         if self.steps == 0 {
+            // androidx.compose.ui.util.lerp multiplies both terms in Float.
+            // Even a one-ULP change after a tap is visible to the caller.
+            let value = (1. - t) * self.min + t * self.max;
+            if value.is_finite() && (self.max - self.min).is_finite() {
+                return value;
+            }
             return self.value(f64::from(t));
         }
         // Slider.kt rounds the index in Float before interpolating in Double.
@@ -743,17 +761,23 @@ impl SliderPoints<'_> {
         key
     }
 
-    // Only pointer edits are magnetic. Work in value space to preserve
-    // exact custom marks and exclude the boundary of a magnetic zone.
-    pub fn snap(self, value: f32, a: f32, b: f32) -> f32 {
-        let mut nearest = value;
-        let mut distance = (f64::from(b) - f64::from(a)).abs() * f64::from(self.threshold);
-        for &mark in self.values.unwrap_or_default() {
+    // Slider.kt compares Float fractions before interpolating the pointer
+    // value. Only the winning mark is returned in the original value units.
+    pub fn snap(self, scale: SliderScale, fraction: f32) -> Option<f32> {
+        let marks = self.values?;
+        if scale.steps != 0 || self.threshold <= 0. {
+            return None;
+        }
+        let (a, b) = (scale.min, scale.max);
+        let mut nearest = None;
+        let mut distance = self.threshold;
+        for &mark in marks {
             if mark.is_finite() {
                 let mark = mark.clamp(a.min(b), a.max(b));
-                let d = (f64::from(mark) - f64::from(value)).abs();
+                let t = scale.input_fraction(mark);
+                let d = (t - fraction).abs();
                 if d < distance {
-                    nearest = mark;
+                    nearest = Some(mark);
                     distance = d;
                 }
             }
@@ -1539,38 +1563,24 @@ impl Track {
         (self.along(point) - current).abs() * self.start.distance(self.end) <= self.radius * 1.22
     }
 
-    fn drag(
-        &self,
-        down: &Track,
-        grabbed: f32,
-        pointer: &SliderPointer,
-        stepped: bool,
-    ) -> Option<f32> {
+    fn drag(&self, down: &Track, grabbed: f32, pointer: &SliderPointer) -> f32 {
         let origin = pointer.origin;
-        let on_thumb = down.near(origin, grabbed);
-        if pointer.tap && self == down && on_thumb && !stepped {
-            // Preserve an unstepped value exactly when tapping its knob.
-            return None;
-        }
-        let offset = if on_thumb {
-            origin - down.point(grabbed)
-        } else {
-            Vec2::ZERO
-        };
         let pos = if pointer.tap { origin } else { pointer.pos };
-        let at = pos - offset;
-        if !stepped {
-            return Some(self.along(at));
-        }
-        // Slider.kt divides from the left or top before mirroring in Float.
-        // Reversing the numerator instead can round a midpoint one tick up.
-        let (p, start, end) = if self.start.x == self.end.x {
-            (at.y, self.start.y, self.end.y)
-        } else {
-            (at.x, self.start.x, self.end.x)
-        };
-        let visual = unit((p - start.min(end)) / (end - start).abs());
-        Some(if start > end { 1. - visual } else { visual })
+        // Even a tap on a knob goes through the local, physical center.
+        // Interpolating absolute endpoints or skipping the inverse mapping
+        // changes rounding at step and magnet boundaries.
+        let vertical = down.start.x == down.end.x;
+        let axis = |p: Pos2| if vertical { p.y } else { p.x };
+        let (start, end) = (axis(down.start), axis(down.end));
+        let min = start.min(end) - down.radius;
+        let mirror = |t: f32| if start > end { 1. - t } else { t };
+        let center = down.radius + mirror(grabbed) * (end - start).abs();
+        let offset = (axis(origin) - min) - center;
+        let on_thumb = offset.abs() <= down.radius * 0.72 + down.radius * 0.5;
+        let at = (axis(pos) - min) - if on_thumb { offset } else { 0. };
+        let travel = (axis(self.end) - axis(self.start)).abs();
+        let visual = unit((at - self.radius) / travel);
+        mirror(visual)
     }
 }
 
@@ -1598,9 +1608,8 @@ impl Slider<'_> {
         } else {
             vec2(length, self.thickness)
         };
-        let valid = self.range.start().is_finite()
-            && self.range.end().is_finite()
-            && self.range.start() != self.range.end();
+        let (a, b) = (*self.range.start(), *self.range.end());
+        let valid = a.is_finite() && b.is_finite() && a != b;
         // A drag sense retains a previously enabled slider in egui's
         // directional focus search, even when it cannot edit the value.
         let sense = if valid && ui.is_enabled() {
@@ -1622,7 +1631,6 @@ impl Slider<'_> {
         let dragging = pointer.is_some_and(|p| !p.tap && !p.released);
         let mut pressing = false;
         if enabled {
-            let (a, b) = (*self.range.start(), *self.range.end());
             let current_value = self.value.clamp(a.min(b), a.max(b));
             let (grabbed, down_rect) = gesture.grabbed_at(ui, response.id, current_value, rect);
             let (down, input_track) = if down_rect == rect {
@@ -1636,9 +1644,10 @@ impl Slider<'_> {
                     Track::new(resized, self.vertical, reverse),
                 )
             };
-            pressing = gesture.pending.is_some_and(|origin| {
-                down.near(origin, unit(self.scale().fraction(grabbed) as f32))
-            });
+            let current = self.scale().input_fraction(grabbed);
+            pressing = gesture
+                .pending
+                .is_some_and(|origin| down.near(origin, current));
             let mut edit = if pointer.is_none() {
                 self.keyboard(ui, &response, reverse)
             } else {
@@ -1648,21 +1657,11 @@ impl Slider<'_> {
                 if pointer.started {
                     response.request_focus();
                 }
-                let current = unit(self.scale().fraction(grabbed) as f32);
-                let fraction = input_track.drag(&down, current, pointer, self.steps > 0);
-                // No displacement means re-resolve the grabbed value. Keep an
-                // unstepped value exact instead of round-tripping through f32
-                // coordinates, which can otherwise emit a spurious changed().
-                let value = match fraction {
-                    None if self.steps == 0 && grabbed.is_finite() => grabbed,
-                    _ => self.value_at(fraction.unwrap_or(current)),
-                };
-                let value = if self.steps == 0 {
-                    self.points
-                        .snap(value, *self.range.start(), *self.range.end())
-                } else {
-                    value
-                };
+                let t = input_track.drag(&down, current, pointer);
+                let value = self
+                    .points
+                    .snap(self.scale(), t)
+                    .unwrap_or_else(|| self.value_at(t));
                 SliderFeedback {
                     effect: self.haptic_effect,
                     scale: self.scale(),
@@ -1681,7 +1680,18 @@ impl Slider<'_> {
             }
         }
         gesture.clear_values::<f32>(ui, response.id);
-        response.widget_info(|| WidgetInfo::slider(enabled, f64::from(*self.value), ""));
+        // Slider.kt exposes the clamped current value, including off-grid
+        // inputs. Announcing it must not edit the caller's controlled value.
+        response.widget_info(|| {
+            let value = if !valid {
+                *self.value
+            } else if self.value.is_nan() {
+                a
+            } else {
+                self.value.clamp(a.min(b), a.max(b))
+            };
+            WidgetInfo::slider(enabled, f64::from(value), "")
+        });
         let finished = gesture.finished || (pointer.is_none() && response.changed());
         if !ui.is_rect_visible(rect) {
             return SliderResponse { response, finished };

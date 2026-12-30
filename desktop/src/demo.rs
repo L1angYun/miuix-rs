@@ -236,23 +236,25 @@ impl Demo {
                 let safe_bottom = if self.readme { 50. / 1.75 } else { 0. };
                 #[cfg(test)]
                 let measure = std::time::Instant::now();
-                let bar = self.bottom.measure(ui, s, self.page, wide, safe_bottom);
+                // A pop selects Main before the outgoing page has finished
+                // moving. Keep the pager and its fixed controls out of that
+                // gesture until the actual stack contains only Main.
+                let mut outer = s.sub == 0 && (self.page != 4 || !self.settings_nav.covers_main());
+                let mut bar =
+                    outer.then(|| self.bottom.measure(ui, s, self.page, wide, safe_bottom));
                 #[cfg(test)]
                 {
                     self.bottom_cpu[0] += measure.elapsed();
                 }
-                let height = if bar.height > 0. {
-                    bar.height
-                } else {
-                    safe_bottom
-                };
+                let height = bar.unwrap_or_default().clearance(safe_bottom);
                 let bottom = (bounds.bottom() - height).max(bounds.top());
-                let gesture = (s.page_scroll && s.sub == 0 && routes.home_gestures_enabled())
-                    .then_some(if s.cross_axis {
+                let gesture = (s.page_scroll && outer && routes.home_gestures_enabled()).then_some(
+                    if s.cross_axis {
                         miuix::PagerGesture::CrossAxis
                     } else {
                         miuix::PagerGesture::Horizontal
-                    });
+                    },
+                );
                 let viewport = Rect::from_min_max(bounds.min, pos2(bounds.right(), bottom));
                 self.page = self.pager.update_selection(
                     ctx,
@@ -275,6 +277,19 @@ impl Demo {
                         .attach(egui::UiBuilder::new().id_salt("pages").max_rect(bounds)),
                 );
                 let moving = self.pager.is_dragging() || self.pager.position() != self.page as f32;
+                // Keep the mobile preview on its screen-wide material path.
+                let bar_texture = if self.readme {
+                    BACKDROP
+                } else {
+                    crate::gpu::NAV_GLASS
+                };
+                let floating =
+                    |ui: &mut egui::Ui, s: &Settings, mut safe: Rect, inset: f32, bottom: f32| {
+                        safe.min.y = (safe.top() + inset).min(safe.bottom());
+                        safe.max.y = (safe.bottom() - safe_bottom).max(safe.top());
+                        s.floating_actions
+                            .show(ui, safe, bottom, s.blur.then_some(BACKDROP));
+                    };
                 for (page, offset) in self.pager.visible_pages(LABELS.len()) {
                     let viewport = bounds;
                     // Compose places each page in physical pixels. Rounding
@@ -289,7 +304,28 @@ impl Demo {
                     );
                     let ui = &mut panel;
                     ui.shrink_clip_rect(bounds.intersect(viewport));
-                    let mut paint = |ui: &mut egui::Ui, s: &mut Settings, sub: usize| {
+                    let mut paint = |ui: &mut egui::Ui,
+                                     s: &mut Settings,
+                                     sub: usize,
+                                     layered: bool| {
+                        let entry = ui.max_rect();
+                        if page == 4 && sub == 0 && self.page == 4 {
+                            outer = !layered && s.sub == 0;
+                            if !wide && bar.is_none() {
+                                bar = Some(self.bottom.measure_main(ui, s, page, safe_bottom));
+                            }
+                        }
+                        let main_bar = bar.unwrap_or_default();
+                        let height = if sub == 0 {
+                            main_bar.clearance(safe_bottom)
+                        } else {
+                            safe_bottom
+                        };
+                        let inset = if s.top || sub == 2 {
+                            layout.bar_top()
+                        } else {
+                            safe_top
+                        };
                         let head = header::PrimaryHeader {
                             page,
                             sub,
@@ -317,6 +353,32 @@ impl Demo {
                             }
                         }
                         self.feedback.show(ui, page, head.sub, height, message);
+                        if page == 4 && sub == 0 && !outer {
+                            // Paint inside the moving Main entry, before the
+                            // upper page's scrim, clip and contents. Its bar
+                            // and floating actions are visual only for the
+                            // whole gesture, including an interrupted return.
+                            let mut chrome = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt("main-controls")
+                                    .max_rect(entry),
+                            );
+                            chrome.disable();
+                            chrome.set_opacity(ui.opacity());
+                            let mut selected = page;
+                            main_bar.show(&mut chrome, &mut selected, s, bar_texture);
+                            let bottom = (entry.bottom() - height).max(entry.top());
+                            floating(&mut chrome, s, entry, inset, bottom);
+                            if main_bar.height > 0. && ui.is_enabled() {
+                                let band =
+                                    Rect::from_min_max(pos2(entry.left(), bottom), entry.max);
+                                ui.interact(
+                                    band,
+                                    ui.id().with("main-bar-shield"),
+                                    Sense::click_and_drag() - Sense::focusable_noninteractive(),
+                                );
+                            }
+                        }
                         if back && sub == s.sub {
                             s.back();
                         }
@@ -325,7 +387,7 @@ impl Demo {
                         self.settings_nav.show(ui, s, home_owns_back, paint);
                     } else {
                         let sub = s.sub;
-                        paint(ui, s, sub);
+                        paint(ui, s, sub, false);
                     }
                 }
                 self.feedback.finish_frame();
@@ -336,30 +398,24 @@ impl Demo {
                     ui.interact(viewport, ui.id().with("paging_click"), Sense::CLICK);
                     ui.interact(viewport, ui.id().with("paging_drag"), Sense::DRAG);
                 }
-                // The Skiko probe covers the desktop consumer. Keep the mobile
-                // preview on its original screen-wide material path.
-                let bar_texture = if self.readme {
-                    BACKDROP
-                } else {
-                    crate::gpu::NAV_GLASS
-                };
                 #[cfg(test)]
                 let show = std::time::Instant::now();
-                bar.show(ui, &mut self.page, s, bar_texture);
+                if bar.is_none() {
+                    self.bottom.clear();
+                }
+                let bar = bar.unwrap_or_default();
+                if outer {
+                    bar.show(ui, &mut self.page, s, bar_texture);
+                }
                 #[cfg(test)]
                 {
                     self.bottom_cpu[1] += show.elapsed();
                 }
-                if s.sub == 0 {
+                if outer && s.sub == 0 {
                     // Floating items paint above both the pager and the navigation
                     // bar. EndOverlay is allowed to overlap the bottom bar.
-                    let mut safe = bounds;
-                    safe.min.y = (safe.top() + inset).min(safe.bottom());
-                    if self.readme {
-                        safe.max.y = (safe.bottom() - safe_bottom).max(safe.top());
-                    }
-                    s.floating_actions
-                        .show(ui, safe, bottom, s.blur.then_some(BACKDROP));
+                    let bottom = (bounds.bottom() - bar.clearance(safe_bottom)).max(bounds.top());
+                    floating(ui, s, bounds, inset, bottom);
                 }
             });
         if controller != s.controller(s.dark) {

@@ -107,7 +107,12 @@ fn choosing_a_scrolled_suggestion_resets_the_header_in_one_retry() {
         ctx.style_mut(|s| s.animation_time = 0.);
         ctx.options_mut(|o| o.max_passes = limit.try_into().unwrap());
         let mut pages = Pages::default();
-        pages.icon_viewport(Rect::from_min_size(Pos2::ZERO, vec2(420., 192.)), 0., 0.);
+        pages.icon_viewport(
+            Rect::from_min_size(Pos2::ZERO, vec2(420., 192.)),
+            0.,
+            0.,
+            0.,
+        );
         pages.toggle_search();
         settle(&ctx, &mut pages);
         frame(
@@ -174,6 +179,36 @@ fn opaque_search_suspends_grid_labels_and_hits_until_dismissal() {
         assert_eq!(label(&restored, "Abstract"), Some(first));
         assert!(ctx.read_response(id).is_some());
     }
+}
+
+#[test]
+fn enter_cannot_open_a_grid_cell_scrolled_to_the_clip_edge() {
+    let ctx = Context::default();
+    let mut pages = Pages::default();
+    let cell = Id::new(("icon.cell", Symbol::Add));
+    let draw = |pages: &mut Pages, bottom: f32, events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 640.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let mut clip = ui.clip_rect();
+                clip.max.y = bottom;
+                ui.shrink_clip_rect(clip);
+                pages.show(ui, 1);
+            });
+        });
+    };
+    draw(&mut pages, 640., vec![]);
+    let top = ctx.read_response(cell).unwrap().rect.top();
+    ctx.memory_mut(|m| m.request_focus(cell));
+    draw(&mut pages, top + 1., vec![]);
+    assert!(ctx.memory(|m| m.has_focus(cell)));
+    draw(&mut pages, top, vec![key(Key::Enter)]);
+    assert!(pages.preview.is_none());
+    assert!(!ctx.memory(|m| m.has_focus(cell)));
 }
 
 #[test]
@@ -681,7 +716,7 @@ fn plain_header_is_pinned_then_the_field_travels_from_it_to_the_safe_top() {
             CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    pages.icon_viewport(bounds, 16., header);
+                    pages.icon_viewport(bounds, 16., header, (header - 72.).max(0.));
                     ScrollArea::vertical().show(ui, |ui| {
                         ui.add_space(header);
                         pages.show(ui, 1);
@@ -708,6 +743,13 @@ fn plain_header_is_pinned_then_the_field_travels_from_it_to_the_safe_top() {
     }
     assert_eq!(ctx.read_response(field).unwrap().rect.top(), 28.);
     assert!(ctx.read_response(pager.with("cancel")).is_some());
+    assert!(ctx.memory(|m| m.has_focus(field)));
+    draw(108., 350., vec![key(Key::BrowserBack)]);
+    assert!(!ctx.memory(|m| m.has_focus(field)));
+    for _ in 0..6 {
+        draw(108., 350., vec![]);
+    }
+    assert_eq!(draw(108., 350., vec![])[0], Some(origin));
 }
 
 fn key(key: Key) -> Event {

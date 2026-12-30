@@ -275,7 +275,11 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
         let scroll_to = state
             .update_scroll::<HORIZONTAL>(ui, &input, range, None)
             .or(self.offset);
-        state.show_scroll(ui, &input, rect, scroll_to, self.bar, |ui, _| content(ui))
+        let out = state.show_scroll(ui, &input, rect, scroll_to, self.bar, |ui, _| content(ui));
+        if self.overscroll_disabled {
+            observer::mark_disabled(ui, out.scroll.id);
+        }
+        out
     }
 }
 

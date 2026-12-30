@@ -352,6 +352,285 @@ fn pixel_changes_replay_the_last_raw_value_and_reset_old_receivers_once() {
 }
 
 #[test]
+fn disabled_lists_detach_the_old_receiver_and_mount_without_replaying_zero() {
+    let mut scene = Scene::new();
+    let a = record_offset('a');
+    let b = record_offset('b');
+    let mut draw = |enabled, offset, observer: &OverscrollObserver| {
+        scene.draw(vec![], |ui| {
+            let mut out = OverscrollArea::vertical()
+                .overscroll_enabled(enabled)
+                .show(ui, |_| ());
+            out.overscroll_offset = offset;
+            out.on_offset_changed(ui, observer);
+            out.on_offset_changed(ui, &observer.clone());
+        });
+    };
+    draw(true, 3.25, &a);
+    draw(true, 3.1, &a);
+    draw(false, 0., &b);
+    draw(false, 0., &a);
+    draw(true, 0., &b);
+    draw(true, 3.25, &b);
+    draw(true, 3.1, &b);
+    draw(true, 3.1, &a);
+    scene.draw(vec![], |_| ());
+    scene.draw(vec![], |ui| {
+        let mut out = OverscrollArea::vertical().show(ui, |_| ());
+        out.overscroll_offset = 3.25;
+        out.on_offset_changed(ui, &a);
+    });
+    assert_eq!(
+        offset_log(&scene.ctx),
+        [
+            ('a', 3.25),
+            ('a', 0.),
+            ('b', 3.25),
+            ('b', 0.),
+            ('a', 3.25),
+            ('a', 0.),
+            ('a', 3.25)
+        ]
+    );
+}
+
+#[test]
+fn context_teardown_clears_a_pixel_receiver_only_after_the_last_handle() {
+    use std::sync::{Arc, Mutex};
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let observer = OverscrollObserver::from_pixels({
+        let log = log.clone();
+        move |pixels| log.lock().unwrap().push(pixels)
+    });
+    let mut scene = Scene::new();
+    for offset in [3., 0.25, 0.1] {
+        scene.draw(vec![], |ui| {
+            let mut out = OverscrollArea::vertical().show(ui, |_| ());
+            out.overscroll_offset = offset;
+            out.on_offset_changed(ui, &observer);
+        });
+    }
+    let last = scene.ctx.clone();
+    drop(scene);
+    assert_eq!(*log.lock().unwrap(), [3., 0.25]);
+    drop(last);
+    assert_eq!(*log.lock().unwrap(), [3., 0.25, 0.]);
+}
+
+#[test]
+fn detach_all_uses_the_host_context_once_and_allows_a_new_attachment() {
+    let mut scene = Scene::new();
+    let observer = record_offset('a');
+    for _ in 0..2 {
+        scene.draw(vec![], |ui| {
+            let mut out = OverscrollArea::vertical().show(ui, |_| ());
+            out.overscroll_offset = -5.;
+            out.on_offset_changed(ui, &observer);
+        });
+        OverscrollObserver::detach_all(&scene.ctx);
+        OverscrollObserver::detach_all(&scene.ctx);
+        assert_eq!(offset_log(&scene.ctx), [('a', -5.), ('a', 0.)]);
+    }
+}
+
+#[test]
+fn replacing_egui_memory_does_not_transfer_the_previous_hosts_observers() {
+    let mut scene = Scene::new();
+    let observer = record_offset('a');
+    let draw = |scene: &mut Scene| {
+        scene.draw(vec![], |ui| {
+            let mut out = OverscrollArea::vertical().show(ui, |_| ());
+            out.overscroll_offset = 2.;
+            out.on_offset_changed(ui, &observer);
+        });
+    };
+    draw(&mut scene);
+    assert_eq!(offset_log(&scene.ctx), [('a', 2.)]);
+    let copy = scene.ctx.memory(Clone::clone);
+    let other = Scene::new();
+    other.ctx.memory_mut(|m| *m = copy);
+    OverscrollObserver::detach_all(&other.ctx);
+    assert!(offset_log(&other.ctx).is_empty());
+    // Replacing memory in the original context leaves the old end-pass
+    // hook responsible for the previous receiver's final reset.
+    scene.ctx.memory_mut(|m| m.data.clear());
+    draw(&mut scene);
+    assert_eq!(offset_log(&scene.ctx), [('a', 0.), ('a', 2.)]);
+}
+
+#[test]
+fn reusing_a_listener_across_axes_resets_before_the_next_report() {
+    let mut scene = Scene::new();
+    let observer = record_offset('a');
+    for horizontal in [false, true, true] {
+        scene.draw(vec![], |ui| {
+            let mut out = if horizontal {
+                OverscrollArea::horizontal()
+                    .id_salt("list")
+                    .show(ui, |_| ())
+            } else {
+                OverscrollArea::vertical().id_salt("list").show(ui, |_| ())
+            };
+            out.overscroll_offset = if horizontal { -2. } else { 2. };
+            out.on_offset_changed(ui, &observer);
+        });
+    }
+    assert_eq!(offset_log(&scene.ctx), [('a', 2.), ('a', 0.), ('a', -2.)]);
+}
+
+#[test]
+fn end_pass_can_register_the_next_observer_with_or_without_detaching_first() {
+    use std::sync::{Arc, Mutex};
+    for detach in [false, true] {
+        let mut scene = Scene::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let replacement = OverscrollObserver::from_pixels({
+            let log = log.clone();
+            move |px| log.try_lock().unwrap().push(('b', px))
+        });
+        let observer = OverscrollObserver::new({
+            let log = log.clone();
+            move |ctx, px| {
+                // A synchronous recursive reset would re-enter this application lock.
+                let mut events = log.try_lock().unwrap();
+                events.push(('a', px));
+                if px != 0. {
+                    if detach {
+                        OverscrollObserver::detach_all(ctx);
+                    }
+                    let ui = Ui::new(ctx.clone(), Id::new("rebind"), UiBuilder::new());
+                    observed_sample(&ui, "list", 7., &replacement);
+                }
+            }
+        });
+        scene.draw(vec![], |ui| observed_sample(ui, "list", 2., &observer));
+        assert_eq!(log.lock().unwrap().len(), if detach { 2 } else { 1 });
+        scene.draw(vec![], |_| ());
+        assert_eq!(*log.lock().unwrap(), [('a', 2.), ('a', 0.), ('b', 7.)]);
+        // The context destructor must see the new live sample, not the old owner.
+        drop(scene);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [('a', 2.), ('a', 0.), ('b', 7.), ('b', 0.)]
+        );
+    }
+}
+
+fn observed_sample(ui: &Ui, key: &str, pixels: f32, observer: &OverscrollObserver) {
+    let out = OverscrollAreaOutput {
+        scroll: ScrollAreaOutput {
+            inner: (),
+            id: Id::new(key),
+            state: Default::default(),
+            content_size: Vec2::ZERO,
+            inner_rect: Rect::NOTHING,
+        },
+        scrolling: false,
+        wheel_delta: 0.,
+        overscroll_offset: pixels / ui.pixels_per_point(),
+        rebounding: false,
+    };
+    out.on_offset_changed(ui, observer);
+}
+
+#[test]
+fn a_reset_can_cancel_a_replacement_before_its_first_notification() {
+    let mut scene = Scene::new();
+    let observer = OverscrollObserver::new(|ctx, px| {
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<(char, f32)>>(Id::NULL)
+                .push(('a', px))
+        });
+        if px == 0. {
+            OverscrollObserver::detach_all(ctx);
+        }
+    });
+    let replacement = record_offset('b');
+    scene.draw(vec![], |ui| observed_sample(ui, "list", 2., &observer));
+    scene.draw(vec![], |ui| observed_sample(ui, "list", 4., &replacement));
+    OverscrollObserver::detach_all(&scene.ctx);
+    assert_eq!(offset_log(&scene.ctx), [('a', 2.), ('a', 0.)]);
+}
+
+#[test]
+fn releasing_a_silent_receiver_can_reenter_the_registry() {
+    use std::sync::{Arc, Weak};
+    struct Cleanup(Weak<Context>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(ctx) = self.0.upgrade() {
+                OverscrollObserver::detach_all(&ctx);
+            }
+        }
+    }
+    let mut scene = Scene::new();
+    let host = Arc::new(scene.ctx.clone());
+    let cleanup = Cleanup(Arc::downgrade(&host));
+    let idle = OverscrollObserver::new(move |_, _| {
+        let _keep_alive = &cleanup;
+    });
+    scene.draw(vec![], |ui| observed_sample(ui, "list", 0., &idle));
+    drop(idle);
+    // The silent receiver's last reference goes away before the next report.
+    let next = record_offset('b');
+    scene.draw(vec![], |ui| observed_sample(ui, "list", 4., &next));
+    assert_eq!(Arc::weak_count(&host), 0);
+    assert!(offset_log(&scene.ctx).is_empty());
+}
+
+#[test]
+fn detaching_during_delivery_only_resets_already_delivered_values() {
+    use std::sync::{Arc, Mutex};
+    let mut scene = Scene::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let observer = OverscrollObserver::new({
+        let log = log.clone();
+        move |ctx, px| {
+            let mut events = log.try_lock().unwrap();
+            events.push(px);
+            OverscrollObserver::detach_all(ctx);
+        }
+    });
+    scene.draw(vec![], |ui| {
+        observed_sample(ui, "first", 3., &observer);
+        observed_sample(ui, "second", 5., &observer);
+    });
+    // Map order is immaterial. The second list has not yet been reported.
+    let events = log.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!([3., 5.].contains(&events[0]));
+    assert_eq!(events[1], 0.);
+}
+
+#[test]
+fn a_closed_child_callback_can_detach_the_root_and_register_its_replacement() {
+    use egui::ViewportId;
+    let ctx = Context::default();
+    let child = ViewportId::from_hash_of("secondary");
+    let root = record_offset('r');
+    let replacement = record_offset('n');
+    let closing = OverscrollObserver::new(move |ctx, pixels| {
+        if pixels == 0. {
+            OverscrollObserver::detach_all(ctx);
+            let ui = Ui::new(ctx.clone(), Id::new("rebind"), UiBuilder::new());
+            observed_sample(&ui, "shared", 9., &replacement);
+        }
+    });
+    for (viewport_id, receiver) in [(ViewportId::ROOT, &root), (child, &closing)] {
+        let mut raw = RawInput {
+            viewport_id,
+            ..Default::default()
+        };
+        raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| observed_sample(ui, "shared", 4., receiver));
+        });
+    }
+    let _ = ctx.run(RawInput::default(), |_| {});
+    assert_eq!(offset_log(&ctx), [('r', 4.), ('r', 0.), ('n', 9.)]);
+}
+
+#[test]
 fn discarded_layout_does_not_publish_or_detach() {
     let mut scene = Scene::new();
     let observer = record_offset('a');

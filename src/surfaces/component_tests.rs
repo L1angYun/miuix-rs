@@ -519,6 +519,104 @@ fn a_long_press_can_be_the_only_action_and_never_repeats_or_fires_on_release() {
 }
 
 #[test]
+fn card_holds_measure_motion_only_between_the_primary_down_and_up() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.options_mut(|opts| {
+            opts.input_options.max_click_duration = 0.5;
+            opts.input_options.max_click_dist = 8.;
+        });
+        let draw = |time, events| {
+            render(&ctx, 300., time, events, |ui| {
+                let child = |ui: &mut Ui| ui.set_min_height(72.);
+                if glass {
+                    crate::GlassCard::new().long_press(true).show(ui, child)
+                } else {
+                    Card::new().long_press(true).show(ui, child)
+                }
+                .response
+            })
+            .0
+        };
+        let p = draw(0., vec![]).rect.center();
+        let hover = || Event::PointerMoved(p + vec2(40., 0.));
+        let down = || vec![Event::PointerMoved(p), button(p, true)];
+        draw(0.1, vec![hover(), Event::PointerMoved(p), button(p, true)]);
+        assert!(draw(0.7, vec![]).long_touched());
+        assert!(!draw(0.8, vec![button(p, false)]).long_touched());
+
+        // The host first draws past the timeout in the release frame.
+        draw(0.9, down());
+        let up = draw(1.5, vec![button(p, false), hover()]);
+        assert!(up.long_touched() && !up.clicked());
+
+        // egui retains interact_pos for the frame that loses the pointer.
+        draw(1.7, down());
+        assert!(!draw(2.3, vec![Event::PointerGone]).long_touched());
+        assert!(!draw(2.4, vec![button(p, false)]).long_touched());
+
+        // A move on the down frame must not shift the slop origin.
+        draw(
+            2.5,
+            vec![button(p, true), Event::PointerMoved(p + vec2(5., 0.))],
+        );
+        assert!(!draw(3.1, vec![Event::PointerMoved(p + vec2(9., 0.))]).long_touched());
+        assert!(!draw(3.2, vec![button(p, false)]).long_touched());
+    }
+}
+
+#[test]
+fn a_batched_repress_transfers_one_long_press_to_the_front_card() {
+    for glass in [false, true] {
+        for retry in [false, true] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| {
+                o.input_options.max_click_duration = 0.5;
+                o.input_options.max_click_dist = 64.;
+            });
+            let draw = |time, events, discard| {
+                render(&ctx, 300., time, events, |ui| {
+                    let mut card = |index, x| {
+                        let bounds = Rect::from_min_size(egui::pos2(x, 0.), vec2(180., 72.));
+                        let mut child =
+                            ui.new_child(egui::UiBuilder::new().id_salt(index).max_rect(bounds));
+                        let content = |ui: &mut Ui| ui.set_min_height(72.);
+                        if glass {
+                            crate::GlassCard::new()
+                                .long_press(true)
+                                .show(&mut child, content)
+                        } else {
+                            Card::new().long_press(true).show(&mut child, content)
+                        }
+                        .response
+                    };
+                    let hits = [card(0, 0.), card(1, 90.)];
+                    if discard && ui.ctx().current_pass_index() == 0 {
+                        ui.ctx().request_discard("Repeat overlapping card layout");
+                    }
+                    hits.map(|hit| hit.long_touched())
+                })
+                .0
+            };
+            let a = egui::pos2(60., 36.);
+            let b = egui::pos2(110., 36.);
+            let none = [false, false];
+            assert_eq!(draw(0., vec![], false), none);
+            assert_eq!(draw(0.1, vec![button(a, true)], false), none);
+            assert_eq!(
+                draw(0.3, vec![button(a, false), button(b, true)], retry),
+                none
+            );
+            assert_eq!(draw(0.35, vec![], false), none);
+            assert_eq!(draw(0.61, vec![], false), none);
+            assert_eq!(draw(0.81, vec![], false), [false, true]);
+            assert_eq!(draw(0.85, vec![], false), none);
+            assert_eq!(draw(0.9, vec![button(b, false)], false), none);
+        }
+    }
+}
+
+#[test]
 fn custom_button_row_remeasures_both_axes_and_inherits_the_primary_color() {
     for rtl in [false, true] {
         let ctx = Context::default();

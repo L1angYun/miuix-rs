@@ -19,7 +19,6 @@ const MIN_HEIGHT: f32 = 45.;
 const ICON_SLOT: f32 = 44.;
 const MARGIN: f32 = 12.;
 const BOTTOM: f32 = 6.;
-const COLLAPSED_TITLE: f32 = 56.;
 const TITLE: &str = "Search icons";
 
 #[derive(Clone, Copy)]
@@ -27,6 +26,20 @@ struct Viewport {
     bounds: Rect,
     inset: f32,
     header: f32,
+    travel: f32,
+}
+
+impl Viewport {
+    fn slot_height(self, launcher: &FieldLayout, offset: f32) -> f32 {
+        // TopAppBarState reports zero collapse for a pinned wide bar. Its
+        // title stays small, but IconPage retains all 12 dp above Search.
+        let fraction = if self.travel > 0. {
+            offset / self.travel
+        } else {
+            0.
+        };
+        launcher.dp(MARGIN * (1. - fraction)) + launcher.collapsed_height()
+    }
 }
 
 #[derive(Default)]
@@ -176,7 +189,10 @@ impl Motion {
         let t = 20. * elapsed;
         Sample {
             position: blend(self.from.position, ease(elapsed / 0.3, 0.)),
-            alpha: blend(self.from.alpha, ease(elapsed / 0.2, 0.4)),
+            alpha: blend(
+                self.from.alpha,
+                miuix::fast_out_slow_in((elapsed / 0.2).min(1.)),
+            ),
             cancel: blend(
                 self.from.cancel,
                 if elapsed >= 0.3 {
@@ -216,7 +232,7 @@ impl SearchPager {
             return 72.;
         };
         let launcher = self.launcher.as_ref().filter(|_| !glass);
-        v.inset + 72. + launcher.map_or(0., FieldLayout::collapsed_height)
+        v.inset + 72. + launcher.map_or(0., |field| v.slot_height(field, v.travel))
     }
 }
 
@@ -232,11 +248,12 @@ impl Pages {
         (pass == ctx.cumulative_pass_nr()).then_some(layer)
     }
 
-    pub fn icon_viewport(&mut self, bounds: Rect, inset: f32, header: f32) {
+    pub fn icon_viewport(&mut self, bounds: Rect, inset: f32, header: f32, travel: f32) {
         self.search_pager.viewport = Some(Viewport {
             bounds,
             inset,
             header,
+            travel,
         });
     }
 
@@ -246,12 +263,10 @@ impl Pages {
         if v.header <= 0. || self.glass_top {
             return None;
         }
-        let travel = (v.header - v.inset - COLLAPSED_TITLE).max(0.);
-        let offset = scroll_y.clamp(0., travel);
-        let fraction = if travel > 0. { offset / travel } else { 1. };
+        let offset = scroll_y.clamp(0., v.travel);
         let origin = v.bounds.min + vec2(0., v.header - offset);
         let launcher = self.search_pager.launcher.as_ref()?;
-        let height = launcher.dp(MARGIN * (1. - fraction)) + launcher.collapsed_height();
+        let height = v.slot_height(launcher, offset);
         Some(Rect::from_min_size(origin, vec2(v.bounds.width(), height)))
     }
 
@@ -886,7 +901,7 @@ mod tests {
                     .show(ctx, |ui| {
                         assert_eq!(ui.pixels_per_point(), 1.75);
                         assert!(uses_platform_metrics(ui));
-                        pages.icon_viewport(ui.max_rect(), 16., 108.);
+                        pages.icon_viewport(ui.max_rect(), 16., 108., 36.);
                         pages.reserve_icon_search_bar(ui);
                         pages.icon_search_bar(ui, 100.);
                     });
@@ -895,6 +910,14 @@ mod tests {
             assert!(
                 (pages.search_pager.grid_clearance(false) - 16. - 72. - slot.height()).abs()
                     < 0.001
+            );
+            let bounds = pages.search_pager.viewport.unwrap().bounds;
+            pages.icon_viewport(bounds, 16., 72., 0.);
+            let pinned = pages.icon_search_rect(100.).unwrap();
+            assert_eq!(pages.icon_search_rect(0.), Some(pinned));
+            assert_eq!(((pinned.height() - slot.height()) * 1.75).round(), 21.);
+            assert!(
+                (pages.search_pager.grid_clearance(false) - 88. - pinned.height()).abs() < 0.001
             );
             slot.height()
         };
@@ -1177,10 +1200,12 @@ mod tests {
         let middle = motion.sample(0.1, true);
         assert!((middle.position - 0.68509).abs() < 0.0001);
         assert!((middle.alpha - 0.77556).abs() < 0.0001);
+        assert_eq!(middle.alpha, miuix::fast_out_slow_in(0.5));
         let surface = motion.sample(0.2, true);
         assert_eq!(surface.alpha, 1.);
         assert!(surface.position < 1.);
         assert_eq!(motion.sample(0.3, true).position, 1.);
+        assert_eq!(motion.sample(0.3, true).alpha, 1.);
         motion.target(false, 0.2, true);
         let reversed = motion.sample(0.2, true);
         assert_eq!(surface.position, reversed.position);

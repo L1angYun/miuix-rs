@@ -50,6 +50,10 @@ pub fn panel(
 - [软件材质](../src/glass_effect/request.rs)可复用未变的录制和参数对应的纹理。应用不要改写槽中的纹理，清空槽可强制刷新。软件路径能读取字体图集，其他图片用 `styled.sample_with` 提供 CPU 图像。自定义绘制回调不能直接重放。
 - `RenderCapabilities::current` 只返回宿主上报的能力。`can_capture` 检查格式能力与物理尺寸，不保证分配成功，也不会创建背景。
 
+## 在 NativeWindow 中裁剪自绘回调
+
+普通网格可以随 `SquircleSurface::show` 裁剪。已有 wgpu 回调需要连续圆角时，预乘 SrcOver 管线可选用 `compositor::paint_squircle_src_over`。依赖页面原色的回调应保留直绘。参见[自绘预览示例与父层裁剪限制](SQUIRCLE.md)。
+
 ## 在 wgpu 25 中缓存着色器管线
 
 `MATERIAL_WGSL` 是可拼接的函数源码，提供轮廓距离、梯度和边光等计算。入口、绑定、绘制和背景捕获由应用实现。下面复用[现有色块示例](../examples/material_wgsl.rs)的完整入口，演示如何缓存可直接绘制的管线。色块用于单独预览材质，不能当作上面面板的全屏背景。

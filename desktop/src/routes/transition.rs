@@ -235,6 +235,23 @@ impl Transition<'_> {
                 return;
             }
             if transform != TSTransform::IDENTITY {
+                // The Settings host paints Main inside the moving group.
+                // transform_range moves its vertices but leaves window-space
+                // material coordinates unchanged, just like a layer transform.
+                if !is_upper && layer.index == 0 {
+                    let window = host.ctx().screen_rect();
+                    let id = host.layer_id();
+                    if window.is_positive() {
+                        host.ctx().graphics_mut(|graphics| {
+                            let list = graphics.entry(id);
+                            for i in start.0..list.next_idx().0 {
+                                list.mutate_shape(egui::layers::ShapeIdx(i), |item| {
+                                    align_home_glass(&mut item.shape, window, transform);
+                                });
+                            }
+                        });
+                    }
+                }
                 nav_transform_group(host.painter(), start, transform);
             }
             let radius = cross_activity_radius(self.corner_clip, relative_depth, frame.scale);

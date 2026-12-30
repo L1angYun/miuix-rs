@@ -187,17 +187,14 @@ pub fn fast_out_slow_in(x: f32) -> f32 {
     if x <= 0. || x >= 1. {
         return x;
     }
-    let (mut lo, mut hi) = (0., 1.);
-    for _ in 0..12 {
-        let t = (lo + hi) * 0.5;
-        if ((1.6 * t - 1.8) * t + 1.2) * t < x {
-            lo = t;
-        } else {
-            hi = t;
-        }
+    // Invert 8t³ - 9t² + 6t = 5x with Newton's method. The denominator is
+    // at least 21/8. Match both endpoints and the inverse slope 5/12 at x = 1.
+    let x = f64::from(x);
+    let mut t = x + (7. / 12.) * x * (1. - x);
+    for _ in 0..4 {
+        t = (5. * x + t * t * (16. * t - 9.)) / (6. + t * (24. * t - 18.));
     }
-    let t = (lo + hi) * 0.5;
-    t * t * (3. - 2. * t)
+    (t * t * (3. - 2. * t)) as f32
 }
 
 #[cfg(test)]
@@ -229,6 +226,24 @@ mod tests {
                 assert!(current >= previous);
                 previous = current;
             }
+        }
+    }
+
+    #[test]
+    fn fast_out_slow_in_tracks_the_parametric_curve() {
+        for x in [-1., 0., 1., 2.] {
+            assert_eq!(fast_out_slow_in(x), x);
+        }
+        let mut previous = 0.;
+        for i in 0..=1024 {
+            let t = f64::from(i) / 1024.;
+            let u = 1. - t;
+            let x = 1.2 * u * u * t + 0.6 * u * t * t + t * t * t;
+            let y = t * t * (3. * u + t);
+            let value = fast_out_slow_in(x as f32);
+            assert!(value >= previous);
+            assert!((f64::from(value) - y).abs() <= f64::from(f32::EPSILON));
+            previous = value;
         }
     }
 

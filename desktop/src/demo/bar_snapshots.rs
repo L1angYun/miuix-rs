@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Exercise the demo bars, pager and GPU path at a fixed 60 Hz.
+//! Exercise the demo bars, pager and GPU path at 60 Hz or an explicit replay clock.
 //! Paging uses pointer events. Visibility tests change the same settings
 //! as the switches and selectors on the Settings page.
 
@@ -13,7 +13,7 @@ use crate::{
 use egui::{Context, Event, FullOutput, PointerButton, Theme, pos2};
 use std::path::Path;
 mod replay;
-pub(crate) use replay::{replay, replay_controls, replay_touch};
+pub(crate) use replay::{replay, replay_controls, replay_touch, replay_wheel_clock};
 
 struct Scene {
     ctx: Context,
@@ -46,8 +46,12 @@ impl Scene {
     }
 
     fn advance(&mut self, events: Vec<Event>) {
+        self.advance_at(events, self.frame as f64 / 60.);
+    }
+
+    fn advance_at(&mut self, events: Vec<Event>, time: f64) {
         let SnapshotViewport { size, density } = SnapshotViewport::README;
-        let mut input = self.input.take(size, density, self.frame as f64 / 60.);
+        let mut input = self.input.take(size, density, time);
         input.system_theme = Some(self.theme);
         input.events = events;
         self.output

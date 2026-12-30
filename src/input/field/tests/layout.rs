@@ -93,6 +93,83 @@ fn desktop_midline_commit_keeps_the_ime_anchor_before_the_suffix() {
 
 #[cfg(windows)]
 #[test]
+fn editor_and_hint_masks_follow_replaced_faces_size_and_density() {
+    use crate::typography::{FontWeight, MeshLabels};
+    let (Ok(first), Ok(second)) = (
+        std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf"),
+        std::fs::read("C:/Windows/Fonts/MiSans-Regular.ttf"),
+    ) else {
+        return;
+    };
+    let first = Arc::new(egui::FontData::from_owned(first));
+    let second = Arc::new(egui::FontData::from_owned(second));
+    let ctx = crate::typography::test_metrics_context(true);
+    let install = |font: &Arc<egui::FontData>| {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("field".into(), font.clone());
+        for weight in [FontWeight::Normal, FontWeight::Medium] {
+            fonts.families.insert(weight.family(), vec!["field".into()]);
+        }
+        ctx.set_fonts(fonts);
+    };
+    let draw = |hint: bool, size, density| {
+        let sample = "A米17";
+        let mut value = if hint { String::new() } else { sample.into() };
+        let mut raw = RawInput::default();
+        raw.viewports
+            .get_mut(&raw.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let (output, labels) = MeshLabels::capture(|| {
+            ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    ui.add(
+                        TextField::new(&mut value)
+                            .id(Id::new("same editor"))
+                            .hint(sample)
+                            .single_line(true)
+                            .text_style(TextStyle::new(size))
+                            .inside_margin(0, 0)
+                            .width(240.),
+                    );
+                });
+            })
+        });
+        assert_eq!(output.pixels_per_point, density);
+        let mesh = output
+            .shapes
+            .into_iter()
+            .find_map(|entry| match entry.shape {
+                Shape::Mesh(m) if labels.get(&m).is_some_and(|g| g.text() == sample) => Some(m),
+                _ => None,
+            })
+            .unwrap();
+        // The same texture page may serve both faces. Check the actual tiles.
+        let uv: Vec<_> = mesh.vertices.iter().map(|v| v.uv).collect();
+        let points: Vec<_> = mesh.vertices.iter().map(|v| v.pos).collect();
+        ((mesh.texture_id, uv), points)
+    };
+    for hint in [true, false] {
+        install(&first);
+        let a = draw(hint, 17., 1.);
+        install(&second);
+        let b = draw(hint, 17., 1.);
+        assert_ne!(a.0, b.0);
+        assert_ne!(b.0, draw(hint, 17., 1.75).0);
+        if !hint {
+            assert_ne!(b.0, draw(false, 21., 1.).0);
+            // Same physical em: reuse glyphs, but place them at half size.
+            let small = draw(false, 8.5, 2.);
+            assert_eq!(small.0, b.0);
+            assert!(small.1.iter().zip(&b.1).all(|(p, q)| *p * 2. == *q));
+        }
+        install(&first);
+        assert_eq!(a, draw(hint, 17., 1.));
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn desktop_misans_commit_advances_one_full_em_and_backspace_returns_to_origin() {
     use crate::typography::FontWeight;
     let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf") else {
@@ -225,6 +302,97 @@ fn the_layout_only_exposes_masked_preedit_and_preserves_the_model_selection() {
     assert_eq!(committed.galley.text(), mask.repeat(3));
     assert_eq!(committed.cursor_range.unwrap().primary.index, 2);
     assert_eq!(value, "A好B");
+}
+
+#[test]
+fn desktop_explicit_leading_survives_ime_wrapping_and_selection() {
+    let ctx = crate::typography::test_metrics_context(true);
+    let style = TextStyle::new(18.).line_height(2.);
+    let id = Id::new("wrapped selection");
+    let mut value = "AB".to_owned();
+    let mut state = TextEditState::default();
+    let selection = CCursorRange::two(CCursor::new(2), CCursor::new(1));
+    state.cursor.set_char_range(Some(selection));
+    let mut draw = |events| {
+        let mut layout = None;
+        let mut baseline = 0.;
+        let (_, out) = frame(&ctx, events, |ui| {
+            ui.memory_mut(|m| m.request_focus(id));
+            baseline = style.platform_baseline(ui, &style.font_id(ui)).unwrap();
+            ui.add(
+                TextField::new(&mut value)
+                    .id(id)
+                    .state(&mut state)
+                    .text_style(style)
+                    .max_lines(2)
+                    .width(112.)
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        let layout = layout.unwrap();
+        assert_eq!(
+            layout.cursor_rect,
+            Some(out.platform_output.ime.unwrap().cursor_rect)
+        );
+        assert_eq!(state.cursor.char_range(), Some(selection));
+        for row in &layout.galley.rows {
+            assert_eq!(row.glyphs[0].pos.y, baseline);
+            // The highlight spans the original row, not the shifted glyphs.
+            let vertices = &row.visuals.mesh.vertices;
+            assert!(vertices.iter().any(|v| v.pos.y == 0.));
+            assert!(vertices.iter().any(|v| v.pos.y == row.height()));
+        }
+        layout
+    };
+    assert_eq!(draw(vec![]).galley.rows.len(), 1);
+    let marked = draw(vec![Event::Ime(ImeEvent::Preedit("m".repeat(24)))]);
+    assert!(marked.composing && marked.galley.rows.len() > 2);
+    assert_eq!(marked.cursor_range.unwrap().as_sorted_char_range(), 1..25);
+    let cancelled = draw(vec![Event::Ime(ImeEvent::Disabled)]);
+    assert_eq!(cancelled.cursor_range, Some(selection));
+    assert_eq!(value, "AB");
+}
+
+#[test]
+fn desktop_password_leading_uses_only_the_displayed_glyphs() {
+    let ctx = crate::typography::test_metrics_context(true);
+    let style = TextStyle::new(18.).line_height(2.);
+    let id = Id::new("masked leading");
+    let mask = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR;
+    let mut value = "AB".to_owned();
+    let mut draw = |visible, events| {
+        let mut layout = None;
+        let mut expected = 0.;
+        let (_, output) = frame(&ctx, events, |ui| {
+            ui.memory_mut(|m| m.request_focus(id));
+            let first = if visible { 'A' } else { mask };
+            let reference = style.layout_galley(ui, &first.to_string(), egui::Color32::WHITE, 200.);
+            expected = reference.rows[0].glyphs[0].pos.y + style.galley_offset(ui, &reference).y;
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .id(id)
+                    .password_with_visibility(visible)
+                    .text_style(style)
+                    .on_text_layout(|result| layout = Some(result)),
+            )
+        });
+        let layout = layout.unwrap();
+        assert_eq!(
+            layout.cursor_rect,
+            Some(output.platform_output.ime.unwrap().cursor_rect)
+        );
+        assert_eq!(layout.galley.rows[0].glyphs[0].pos.y, expected);
+        if !visible {
+            assert!(layout.galley.text().chars().all(|c| c == mask));
+        }
+        layout
+    };
+    draw(false, vec![]);
+    let marked = draw(false, vec![Event::Ime(ImeEvent::Preedit("mi".into()))]);
+    assert_eq!(marked.galley.text().chars().count(), 4);
+    assert_eq!(draw(true, vec![]).galley.text(), "ABmi");
+    draw(false, vec![Event::Ime(ImeEvent::Disabled)]);
+    assert_eq!(value, "AB");
 }
 
 #[test]
@@ -602,6 +770,74 @@ fn programmatic_selection_reveals_its_active_end_without_pinning_manual_scroll()
             .y_range()
             .contains(layout.cursor_rect.unwrap().center().y)
     );
+}
+
+#[test]
+fn replacing_a_font_can_move_the_caret_without_changing_total_height() {
+    use crate::typography::FontWeight;
+    let ctx = crate::typography::test_metrics_context(true);
+    let install = |name: &str| {
+        let mut fonts = egui::FontDefinitions::default();
+        let face = fonts.font_data[name].clone();
+        fonts.font_data.insert("field".into(), face);
+        fonts
+            .families
+            .insert(FontWeight::Normal.family(), vec!["field".into()]);
+        ctx.set_fonts(fonts);
+    };
+    let id = Id::new("font swap");
+    // Ubuntu wraps these paragraphs into 1 + 3 rows. Hack uses 2 + 2.
+    // Keep the caret at the beginning of the second paragraph.
+    let mut value = "iiiiiiiiii\nmmmmmmmmmm".to_owned();
+    let mut state = TextEditState::default();
+    state
+        .cursor
+        .set_char_range(Some(CCursorRange::one(CCursor::new(11))));
+    let mut offset = 0.;
+    let mut draw = |manual: Option<f32>| {
+        if let Some(scroll) = manual {
+            offset = scroll;
+        }
+        let mut layout = None;
+        let (_, output) = frame(&ctx, vec![], |ui| {
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.add(
+                TextField::new(&mut value)
+                    .id(id)
+                    .state(&mut state)
+                    .inside_margin(0, 0)
+                    .width(66.)
+                    .max_lines(2)
+                    .text_style(TextStyle::new(17.).line_height(1.5))
+                    .scroll_offset(&mut offset)
+                    .on_text_layout(|l| layout = Some(l)),
+            )
+        });
+        let layout = layout.unwrap();
+        assert_eq!(
+            layout.cursor_rect,
+            Some(output.platform_output.ime.unwrap().cursor_rect)
+        );
+        assert_eq!(layout.cursor_range.unwrap().primary.index, 11);
+        assert_eq!(layout.galley.rows.len(), 4);
+        (layout, offset)
+    };
+    install("Ubuntu-Light");
+    let (before, initial) = draw(None);
+    assert_eq!(initial, 0.);
+    assert!(before.galley.rows[0].ends_with_newline);
+    install("Hack");
+    let (after, moved) = draw(None);
+    assert_eq!(before.galley.size().y, after.galley.size().y);
+    assert!(after.galley.rows[1].ends_with_newline);
+    assert!(moved > 0.);
+    assert!(
+        after
+            .text_clip_rect
+            .y_range()
+            .contains(after.cursor_rect.unwrap().center().y)
+    );
+    assert_eq!(draw(Some(0.)).1, 0.);
 }
 
 #[test]

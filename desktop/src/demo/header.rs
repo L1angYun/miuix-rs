@@ -150,15 +150,16 @@ impl PrimaryHeader {
             .data(|d| d.get_temp::<TitleMotion>(key))
             .unwrap_or_default();
         let home = self.page == 0 && self.sub == 0;
-        // Home measures the header before its OverscrollArea. Apply this
-        // tick's padding to the rows as well, including on a glass surface.
-        let offset = motion.offset(ui, layout.travel, self.glass && !home);
+        // Home also lays out its rows with the last measured glass title
+        // padding. Keep the current tick for the title and list travel.
+        let offset = motion.offset(ui, layout.travel, self.glass);
         let icons = self.page == 1 && self.sub == 0;
         if icons {
             catalog.icon_viewport(
                 view,
                 self.inset,
                 if self.enabled { layout.height(0.) } else { 0. },
+                layout.travel,
             );
         }
         let mut item_sizes = Vec::new();

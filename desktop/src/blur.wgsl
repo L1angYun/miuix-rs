@@ -418,7 +418,16 @@ fn reduce_scene(v: Vertex) -> vec4f {
 fn foreground(v: Vertex) -> @location(0) vec4f {
     let kernel = params.kernel;
     let stage = kernel.w;
-    if stage < 2.0 { return reduce_scene(v); }
+    if stage < 2.0 {
+        let reduced = reduce_scene(v);
+        // Repeated exact 2x recordings are read back as RGBA8 by the
+        // next filter. Resolve halfway samples before UNORM conversion.
+        let twice = vec2f(2.0) / vec2f(textureDimensions(source, 0));
+        if stage == 1.0 && all(kernel.xy == twice) {
+            return rgba8(reduced);
+        }
+        return reduced;
+    }
     if stage == 2.0 || stage == 3.0 {
         // Every pair uses the weighted centroid of two adjacent texels,
         // including the single last tap of an odd-radius kernel.
@@ -452,6 +461,9 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
                 if color.a > 0.0 {
                     let rgb = material(color.rgb / color.a, params.demo.w == 5.0);
                     color = vec4f(rgb * color.a, color.a);
+                    // The following upsample reads the recorded byte colour.
+                    // With noise, keep full precision until after dithering.
+                    if params.controls.w == 0.0 { color = rgba8(color); }
                 }
             } else if params.demo.x != 0.0 {
                 color = rgba8(color);

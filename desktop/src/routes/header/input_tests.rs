@@ -185,6 +185,27 @@ fn point_tick(distance: f32) -> Vec<Event> {
 }
 
 #[test]
+fn the_first_list_drag_counts_only_motion_after_the_press() {
+    let moved = |y| Event::PointerMoved(pos2(120., y));
+    for (hover, end, expected) in [(306., 300., 6.), (480., 270., 36.), (100., 270., 36.)] {
+        let ctx = Context::default();
+        frame(&ctx, 0, vec![], 0., true);
+        frame(&ctx, 1, point_tick(6.), 0., true);
+        frame(&ctx, 2, vec![moved(hover)], 0., true);
+        let press = frame(
+            &ctx,
+            3,
+            vec![moved(300.), button(300., true), moved(end)],
+            0.,
+            true,
+        );
+        assert_eq!(press.state.scroll_offset(), expected, "hover={hover}");
+        let next = frame(&ctx, 4, vec![moved(end - 20.)], 0., true);
+        assert_eq!(next.state.scroll_offset(), expected + 20.);
+    }
+}
+
+#[test]
 fn a_precise_tick_finishes_the_title_before_the_body_can_move() {
     for glass in [false, true] {
         let ctx = Context::default();

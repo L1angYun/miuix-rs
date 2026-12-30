@@ -126,8 +126,8 @@ impl VariableSymbol {
         Self::from_encoded_with_metrics(name, encoded, SymbolMetrics::default())
     }
 
-    /// Decode a Base91 outline with custom metrics. The axis must be finite,
-    /// nonnegative and ordered, with positive height and advances at all masters.
+    /// Decode a Base91 outline with custom metrics. Signed axis coordinates must
+    /// be ordered with finite intervals. Height and master advances must be positive.
     /// Coordinates and deltas must fit i16. The packed format allows 32767
     /// points and contours. Reject overhang beyond one em on any side.
     pub fn from_encoded_with_metrics(
@@ -136,10 +136,10 @@ impl VariableSymbol {
         metrics: SymbolMetrics,
     ) -> Result<Self, SymbolError> {
         let m = metrics;
-        if !(0.0 <= m.min_weight
-            && m.min_weight <= m.default_weight
+        if !(m.min_weight <= m.default_weight
             && m.default_weight <= m.max_weight
-            && m.max_weight.is_finite())
+            && (m.default_weight - m.min_weight).is_finite()
+            && (m.max_weight - m.default_weight).is_finite())
             || m.em_height() <= 0.0
             || m.advance_width <= 0
             || [m.advance_width_delta_min, m.advance_width_delta_max]

@@ -22,7 +22,7 @@ pub enum PathNode {
 /// Coordinates can extend beyond the viewport. No automatic RTL mirroring is applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageVector {
-    /// Upstream display name, with the weight truncated to an integer.
+    /// Upstream display name, with the weight truncated to a signed 32-bit integer.
     /// Distinct fractional weights can share a name.
     pub name: String,
     /// Exact clamped weight used to compute the outline and advance.
@@ -83,7 +83,7 @@ impl SymbolRef<'_> {
         }
         let viewport = vec2(m.advance_width_at(weight).max(1.0), m.em_height());
         ImageVector {
-            name: format!("{}@{}", self.name(), weight as u32),
+            name: format!("{}@{}", self.name(), weight as i32),
             weight,
             default_size: vec2(24.0 * (viewport.x / viewport.y), 24.0),
             viewport,

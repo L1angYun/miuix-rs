@@ -316,7 +316,7 @@ impl Dialog<'_> {
                 // this layer's clipped tap, leaving higher popups untouched.
                 let inner = {
                     let _guard = corner.then(|| crate::list_popup::isolate_input(ctx));
-                    frame.scope(ui, content).inner
+                    frame.scope_with_corner_click_filter(ui, content).inner
                 };
                 if dismiss {
                     ui.close();

@@ -12,12 +12,13 @@ import tomllib
 HERE = Path(__file__).resolve().parent
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 STATUS = 37
-EXAMPLES = ("native", "glass")
+EXAMPLES = ("native", "glass", "scoped_shader")
 PROBES = (
     ("reject", 41, "NATIVE_REJECT_OK 41"),
     ("native-consumer", STATUS, f"NATIVE_CONSUMER_OK {STATUS}"),
     ("wake", 0, "HIDDEN_WAKE_OK"),
     ("retire", 43, "NATIVE_RETIRE_OK 43"),
+    ("shader", 0, "HIDDEN_SCOPED_SHADER_OK"),
 )
 PROBE_BINS = tuple(name for name, _, _ in PROBES)
 CHECK_BINS = (*EXAMPLES, "guide")
@@ -44,6 +45,11 @@ edition = "2024"
 version = "0.0.0"
 publish = false
 
+# This consumer-only feature selects the windowed example verbatim.
+# It intentionally shares a name with, but does not enable, the SDK gallery.
+[features]
+demo = []
+
 [build-dependencies]
 tauri-build = "=2.8.1"
 
@@ -56,7 +62,7 @@ miuix_tauri = {{ package = "miuix-desktop", path = {json.dumps(desktop.as_posix(
 debug = 0
 ''', encoding="utf-8")
     (app / "src/bin").mkdir(parents=True)
-    for name in ("wake", "reject", "retire"):
+    for name in ("wake", "reject", "retire", "shader"):
         shutil.copyfile(HERE / f"native-window-{name}.rs", app / f"src/bin/{name}.rs")
     for example in EXAMPLES:
         shutil.copyfile(desktop / f"examples/{example}.rs", app / f"src/bin/{example}.rs")
@@ -88,15 +94,15 @@ fn main() -> tauri::Result<()> {
     return dict(os.environ, TAURI_CONFIG=json.dumps({"bundle": {"resources": [marker]}}))
 
 
-def _cargo(app, target, env, check, names=None):
+def _cargo(app, target, env, check, names):
     command = ["cargo", "check" if check else "build", "--offline",
                "--target-dir", str(target), "--message-format=json-render-diagnostics"]
-    if names is None:
-        command.append("--bins")
-        names = CHECK_BINS + PROBE_BINS
-    else:
-        for name in names:
-            command.extend(["--bin", name])
+    for name in names:
+        command.extend(["--bin", name])
+    if "scoped_shader" in names:
+        # Otherwise the example only validates WGSL on the CPU and never
+        # type-checks RuntimeShader::cached or the application's UI callback.
+        command.extend(["--features", "native-consumer/demo"])
     result = subprocess.run(command, cwd=app, stdout=subprocess.PIPE, env=env,
                             creationflags=FLAGS, check=True)
     runtime_seen = False
@@ -110,6 +116,10 @@ def _cargo(app, target, env, check, names=None):
             runtime_seen = True
             require("demo" not in event["features"], "Demo leaked into the runtime build")
         elif "bin" in event["target"]["kind"]:
+            if name == "scoped_shader":
+                require("demo" in event["features"], "Skipped the scoped shader UI")
+            if name == "shader":
+                require("demo" not in event["features"], "Probe inherited the example feature")
             binaries[name] = event.get("executable")
     require(runtime_seen, "No miuix_tauri library artifact")
     require(set(binaries) == set(names),
@@ -120,12 +130,10 @@ def _cargo(app, target, env, check, names=None):
 
 
 def build(app, target, env, check):
-    if check:
-        return _cargo(app, target, env, True)
-    # Type-check the guide and examples first. Only the four probes need
-    # linked executables, and all repetitions share those same artifacts.
+    # Keep the example's local feature off for every probe, even in check-only
+    # mode. Link just the probes and reuse those artifacts across repetitions.
     checked = _cargo(app, target, env, True, CHECK_BINS)
-    return checked | _cargo(app, target, env, False, PROBE_BINS)
+    return checked | _cargo(app, target, env, check, PROBE_BINS)
 
 
 def main():
@@ -133,7 +141,7 @@ def main():
     parser.add_argument("--repo", type=Path, default=HERE.parent)
     parser.add_argument("--target-dir", type=Path, help="Defaults to the repository's target directory")
     parser.add_argument("--timeout", type=int, default=45, help="Seconds allowed for the hidden app")
-    parser.add_argument("--check-only", action="store_true", help="Check all seven apps without a GPU")
+    parser.add_argument("--check-only", action="store_true", help="Check all apps without a GPU")
     parser.add_argument("--repeat", type=int, default=1, help="Run the probes again without recompiling")
     args = parser.parse_args()
     require(args.repeat > 0, "Repeat count must be positive")
@@ -146,7 +154,7 @@ def main():
         env = prepare(repo, app)
         binaries = build(app, target, env, args.check_only)
         if args.check_only:
-            print("Guide, two examples and four consumer probes checked without the gallery.")
+            print(f"Guide, {len(EXAMPLES)} examples and {len(PROBES)} probes checked without the gallery.")
             return
         for _ in range(args.repeat):
             for name, code, marker in PROBES:

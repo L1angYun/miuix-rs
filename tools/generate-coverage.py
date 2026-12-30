@@ -16,10 +16,10 @@ from collections import Counter
 from functools import cache
 from pathlib import Path
 
-REV = "40b062d86f0d8708cf16680ce57e3360e1f5f420"
+REV = "3834c4f779a2009968786870632f47cd2d7748b3"
 URL = "https://github.com/compose-miuix-ui/miuix"
 BASE = f"{URL}/blob/{REV}/"
-DIGEST = "d04535e633883bc7b10b559b5a838ba36536d182cfe6411bcfbc804262c9f6f5"
+DIGEST = "7d9971e06263479f305de147513c52bb3ea709998b90877e58456b4f18720445"
 INDEX = Path(__file__).with_name("coverage.tsv")
 DECL = re.compile(
     r"^(?:(?:public|open|const|data|enum|value|sealed|inline|annotation|operator|expect|"

@@ -244,3 +244,68 @@ fn material_wgsl_matches_software_across_corners_and_density() -> Result<()> {
     }
     Ok(())
 }
+
+// Sample the production egui draw on black, without the
+// separate material-shader example, a blur pass, or any rounded corners.
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn glass_edge_straight_readback() -> Result<()> {
+    use egui::{Color32, Id, Pos2, RawInput, Rect, Ui, UiBuilder, pos2};
+    use miuix::{EdgeStroke, GlassStyles};
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(192., 128.));
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            let ui = Ui::new(
+                ctx.clone(),
+                Id::new("edge"),
+                UiBuilder::new().max_rect(screen),
+            );
+            ui.painter()
+                .rect_filled(screen.expand(1.), 0, Color32::BLACK);
+            let style = GlassStyles::COMMON_MEDIUM_REGULAR_DARK;
+            let mut unshaded = style;
+            unshaded.background.un_shade = 1.;
+            for (top, height) in [(8., 4.), (20., 8.)] {
+                GlassShape::RECTANGLE.draw_glass_edge(
+                    &ui,
+                    Rect::from_min_size(pos2(8., top), vec2(80., height)),
+                    EdgeStroke::bloom_big(false),
+                    unshaded,
+                    Color32::BLACK,
+                    1.,
+                );
+            }
+            GlassShape::RECTANGLE.draw_glass_edge(
+                &ui,
+                Rect::from_min_size(pos2(8., 40.), vec2(160., 80.)),
+                None,
+                style,
+                Color32::BLACK,
+                1.,
+            );
+        },
+    );
+    let bytes = gpu.readback([192, 128], &ctx, output)?;
+    for (x, y, reference) in [
+        (48usize, 8usize, 58u8),
+        (48, 9, 34),
+        (48, 20, 58),
+        (48, 21, 34),
+        (88, 40, 26),
+    ] {
+        let i = (y * 192 + x) * 4;
+        // Pixel-centre samples of the upstream straight-edge lighting equations.
+        assert_eq!(
+            &bytes[i..i + 4],
+            &[reference, reference, reference, 255],
+            "edge light at ({x},{y})"
+        );
+    }
+    Ok(())
+}

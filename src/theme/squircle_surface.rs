@@ -87,6 +87,13 @@ impl SquircleSurface {
         (radii, extension)
     }
 
+    /// Resolve the contour for a custom painter, including RTL and the nearest
+    /// [Squircle] scope. Fill and child clipping settings do not affect geometry.
+    pub fn contour(self, ui: &Ui, rect: egui::Rect) -> Vec<egui::Pos2> {
+        let (radii, extension) = self.physical(ui);
+        squircle_points_with_corners(rect, radii, extension)
+    }
+
     /// Measure once and share the resulting contour between the background and
     /// the child clip. With four square corners only the fill is applied.
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {

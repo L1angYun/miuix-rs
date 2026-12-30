@@ -363,20 +363,30 @@ impl<'a> TopAppBar<'a> {
         // Register the tap consumer before its children so controls retain
         // their own hit targets and uncovered header space blocks the list.
         let rtl = ui.layout().prefer_right_to_left();
+        let label = if self.small {
+            BarLabel(Some((self.title, "")))
+        } else {
+            BarLabel::new(
+                self.title,
+                self.expandable.then_some(self.large_title),
+                self.subtitle,
+                self.fraction,
+                ui.opacity(),
+            )
+        };
         let builder = UiBuilder::new()
             .id_salt(("top_app_bar", ui.next_auto_id()))
             // Trailing controls pack inward, opposite the reading direction.
             .ui_stack_info(crate::menus::direction_info(rtl))
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
-            .sense(background_sense(ui));
+            .sense(label.sense(ui));
         let response = ui
             .scope_builder(builder, |ui| {
                 let surface = self.resolve_colors(ui);
                 self.contents(ui, navigation, actions, bottom, surface);
             })
             .response;
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), self.title));
+        label.describe(&response);
         response
     }
 
@@ -551,13 +561,43 @@ impl<'a> TopAppBar<'a> {
     }
 }
 
-// TopAppBarLayout consumes taps with pointerInput. Its title is a label,
-// so only screen-reader navigation should stop before the slot controls.
-pub(crate) fn background_sense(ui: &Ui) -> Sense {
-    if ui.memory(|m| m.options.screen_reader) {
-        Sense::click()
-    } else {
-        Sense::click() - Sense::focusable_noninteractive()
+// Keep one screen-reader stop across the title transition. Switching at the
+// large title's fade boundary avoids reading both layers during a reversal.
+pub(crate) struct BarLabel<'a>(Option<(&'a str, &'a str)>);
+
+impl<'a> BarLabel<'a> {
+    pub(crate) fn new(
+        compact: &'a str,
+        large: Option<&'a str>,
+        subtitle: &'a str,
+        fraction: f32,
+        opacity: f32,
+    ) -> Self {
+        let title = large.filter(|_| fraction * 3. < 1.).unwrap_or(compact);
+        let visible = opacity > 0. && (!title.is_empty() || !subtitle.is_empty());
+        Self(visible.then_some((title, subtitle)))
+    }
+
+    pub(crate) fn sense(&self, ui: &Ui) -> Sense {
+        // Even a hidden title must keep the bar's pointer barrier behind its controls.
+        if self.0.is_some() && ui.memory(|m| m.options.screen_reader) {
+            Sense::click()
+        } else {
+            Sense::click() - Sense::focusable_noninteractive()
+        }
+    }
+
+    pub(crate) fn describe(&self, response: &Response) {
+        if let Some((title, subtitle)) = self.0 {
+            response.widget_info(|| WidgetInfo {
+                enabled: response.enabled(),
+                label: Some(match (title, subtitle) {
+                    ("", text) | (text, "") => text.to_owned(),
+                    _ => format!("{title}, {subtitle}"),
+                }),
+                ..WidgetInfo::new(WidgetType::Label)
+            });
+        }
     }
 }
 
@@ -1635,12 +1675,19 @@ mod tests {
                 }
                 assert!(sample(5, 1. / 3.).is_none());
                 assert!(sample(6, 1.).is_none());
+                let first = sample(7, 1.).unwrap();
                 let early = sample(9, 1.).unwrap();
                 let middle = sample(16, 1.).unwrap();
+                let boundary = sample(22, 1.).unwrap();
                 let settled = sample(64, 1.).unwrap();
                 assert!(early.0.x < middle.0.x && middle.0.x < settled.0.x);
-                for ((origin, alpha), elapsed) in [(early, 3.), (middle, 10.)] {
-                    let phase = std::f32::consts::TAU * elapsed / 60. / 0.3;
+                // At 60 Hz, 16 frames become 266 ms. The remaining 0.5002 px
+                // rounds down if evaluated at the untruncated frame time.
+                assert_eq!(((boundary.0.y - settled.0.y) * scale).round(), 1.);
+                for ((origin, alpha), millis) in
+                    [(first, 16.), (early, 50.), (middle, 166.), (boundary, 266.)]
+                {
+                    let phase = std::f32::consts::TAU * millis / 1e3 / 0.3;
                     let rest = (1. + phase) * (-phase).exp();
                     assert!((alpha - (1. - rest)).abs() < 0.005);
                     assert!(((origin.y - settled.0.y) * scale - 20. * rest).abs() < 0.02);

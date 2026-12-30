@@ -326,6 +326,9 @@ pub(crate) fn replay_controls(source: &Path, dest: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+mod picker_budget;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -442,44 +445,9 @@ mod tests {
     fn picker_replay_keeps_dense_captures_on_input_frames() -> Result<()> {
         use egui::{Event, pos2};
 
-        // Press, drag and release each wheel on the same scene clock.
-        let mut trace = String::new();
-        for i in 5_u64..=109 {
-            let ns = (i * 1_000_000_000 + 30) / 60;
-            let pointer = match i {
-                6 => Some(("Move", 188, 553)),
-                7 => Some(("Press", 188, 553)),
-                9 => Some(("Move", 188, 486)),
-                10 => Some(("Move", 188, 419)),
-                11 => Some(("Move", 188, 352)),
-                12 => Some(("Move", 188, 285)),
-                13 => Some(("Release", 188, 285)),
-                17 => Some(("Move", 532, 277)),
-                18 => Some(("Press", 532, 277)),
-                20 => Some(("Move", 532, 333)),
-                21 => Some(("Move", 532, 396)),
-                22 => Some(("Move", 532, 462)),
-                23 => Some(("Move", 532, 529)),
-                24 => Some(("Release", 532, 529)),
-                _ => None,
-            };
-            if let Some((kind, x, y)) = pointer {
-                writeln!(
-                    trace,
-                    "event\t{i}\t{}\t{kind}\t{x}\t{y}\t0\t0",
-                    ns / 1_000_000
-                )?;
-            }
-            let stage = match i {
-                5 => "idle".to_owned(),
-                109 => "settled".to_owned(),
-                _ => format!("t{i}"),
-            };
-            writeln!(trace, "capture\t{i}\t{ns}\t{stage}")?;
-        }
         let mut batch = recordings(
             "scene\tpage\troute\nlight-picker-both\t0\tNumberPicker\n",
-            |_| Ok(trace.clone()),
+            |_| picker_budget::trace("both"),
         )?;
         let recording = batch.pop().unwrap();
         let frames = &recording.frames;

@@ -14,6 +14,53 @@ mod grapheme;
 pub(crate) use grapheme::Buffer;
 pub mod query;
 
+// Apply the same primary-face baseline as a hint without changing the
+// row box, selection, hit targets and IME rect in native editor coordinates.
+pub(crate) fn align_ink(
+    ui: &Ui,
+    style: crate::typography::TextStyle,
+    line: Arc<Galley>,
+) -> Arc<Galley> {
+    let y = style.galley_offset(ui, &line).y;
+    if y == 0. {
+        return line;
+    }
+    // Reuse a shifted row while the source galley is cached. The weak
+    // reference reserves its address even if fonts change between passes.
+    type Rows = egui::cache::FramePublisher<(usize, u32), (std::sync::Weak<Galley>, Arc<Galley>)>;
+    let key = (Arc::as_ptr(&line) as usize, y.to_bits());
+    ui.memory_mut(|memory| {
+        let cache = memory.caches.cache::<Rows>();
+        let pair = cache.get(&key).cloned().unwrap_or_else(|| {
+            let mut aligned = line.clone();
+            shift_ink(&mut aligned, y);
+            (Arc::downgrade(&line), aligned)
+        });
+        let result = pair.1.clone();
+        cache.set(key, pair);
+        result
+    })
+}
+
+// Shift the displayed glyphs before TextEdit adds selection rectangles.
+// Passwords can also use this without retaining a transformed galley.
+pub(crate) fn shift_ink(line: &mut Arc<Galley>, y: f32) {
+    if y == 0. {
+        return;
+    }
+    let delta = egui::vec2(0., y);
+    let aligned = Arc::make_mut(line);
+    for placed in &mut aligned.rows {
+        let row = Arc::make_mut(&mut placed.row);
+        for glyph in &mut row.glyphs {
+            glyph.pos.y += y;
+        }
+        row.visuals.mesh.translate(delta);
+        row.visuals.mesh_bounds = row.visuals.mesh_bounds.translate(delta);
+    }
+    aligned.mesh_bounds = aligned.mesh_bounds.translate(delta);
+}
+
 pub(crate) type EditCheck<'a> = dyn Fn(&str, CCursorRange, &str, CCursorRange) -> bool + 'a;
 
 pub(crate) struct Rules<'a> {
@@ -135,6 +182,7 @@ struct ParkedEditor(TextEditState);
 // when a child disappears, including scroll areas with parent-dependent ids.
 #[derive(Clone, Default)]
 struct ChildEditors {
+    parent: egui::ViewportId,
     ids: egui::IdMap<()>,
     scrolls: egui::IdMap<()>,
 }
@@ -158,10 +206,12 @@ pub(crate) fn remember_child_scroll(ctx: &egui::Context, scroll: Id) {
 }
 
 fn release_closed_editors(ctx: &egui::Context) {
-    // Check once before the root can open immediate children or retry layout.
-    if ctx.viewport_id() != egui::ViewportId::ROOT || ctx.current_pass_index() != 0 {
+    // A deferred parent can close and reopen a child while the root sleeps.
+    // Inspect the previous window list before either parent can reuse the id.
+    if ctx.current_pass_index() != 0 {
         return;
     }
+    let current = ctx.viewport_id();
     let mut children = ctx.data_mut(|data| {
         std::mem::take(
             &mut data
@@ -173,7 +223,9 @@ fn release_closed_editors(ctx: &egui::Context) {
         return;
     }
     children.retain(|&viewport, editors| {
-        if ctx.input(|i| i.raw.viewports.contains_key(&viewport)) {
+        if (current != egui::ViewportId::ROOT && current != editors.parent)
+            || ctx.input(|i| i.raw.viewports.contains_key(&viewport))
+        {
             return true;
         }
         ctx.data_mut(|data| {
@@ -203,15 +255,13 @@ fn release_closed_editors(ctx: &egui::Context) {
 
 pub(crate) fn activate_editor(ctx: &egui::Context, id: Id) {
     let viewport = ctx.viewport_id();
+    let parent = (viewport != egui::ViewportId::ROOT).then(|| ctx.parent_viewport_id());
     let install = ctx.data_mut(|data| {
-        let install = if viewport != egui::ViewportId::ROOT {
+        let install = if let Some(parent) = parent {
             let views = data.get_temp_mut_or_default::<EditorViewports>(Id::NULL);
-            views
-                .children
-                .entry(viewport)
-                .or_default()
-                .ids
-                .insert(id, ());
+            let child = views.children.entry(viewport).or_default();
+            child.parent = parent;
+            child.ids.insert(id, ());
             !std::mem::replace(&mut views.installed, true)
         } else {
             false

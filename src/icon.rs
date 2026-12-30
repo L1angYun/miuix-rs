@@ -222,6 +222,12 @@ impl Widget for Icon<'_> {
         if !bounds.is_finite() || !bounds.is_positive() || !bounds.intersects(painter.clip_rect()) {
             return response;
         }
+        // Standalone Symbol samples weight before tint in the same draw pass.
+        // Keep retained painters lazy when their alpha suppresses drawing.
+        let weight = match (&self.source, self.weight) {
+            (Source::SymbolBox(_), DrawValue::Dynamic(read)) => DrawValue::Fixed(read()),
+            (_, weight) => weight,
+        };
         let tint = self.tint.resolve(|| Some(crate::text::content_color(ui)));
         let draw_texture = |id| {
             painter.image(
@@ -242,7 +248,7 @@ impl Widget for Icon<'_> {
                         ui.painter(),
                         rect,
                         color,
-                        self.weight.resolve(|| source.weight()),
+                        weight.resolve(|| source.weight()),
                         true,
                     );
                 }
@@ -253,7 +259,7 @@ impl Widget for Icon<'_> {
                     rect,
                     tint.or_else(|| symbol.default_color())
                         .unwrap_or(Color32::BLACK),
-                    self.weight.resolve(|| symbol.metrics().default_weight),
+                    weight.resolve(|| symbol.metrics().default_weight),
                     intrinsic.is_some(),
                 );
             }

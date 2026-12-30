@@ -10,12 +10,13 @@
 cargo run --locked -p miuix-desktop --example native
 cargo run --locked -p miuix-desktop --example glass
 cargo run --locked -p miuix-desktop --example runtime_shader
+cargo run --locked -p miuix-desktop --example scoped_shader
 cargo run --locked -p miuix-desktop --example backdrop_shader
 ```
 
 [设置窗口](../desktop/examples/native.rs)包括昵称输入框、通知开关和系统明暗主题。[玻璃面板](../desktop/examples/glass.rs)在彩色图形上叠加背景模糊，关闭开关即可观察差异。
 
-[双色壁纸](../desktop/examples/runtime_shader.rs)用滑块调整右半张图片的着色强度。[折射透镜](../desktop/examples/backdrop_shader.rs)用两段 WGSL 放大指针下的背景并绘制透镜边缘。示例窗口依赖默认的 `demo` 功能，关闭默认功能后仍可在自己的应用中使用 [WGSL 画刷](SHADERS.md)。在绘制回调中查询 `RuntimeShader::is_supported(ctx)`，`configure` 执行时渲染器尚未就绪。
+[双色壁纸](../desktop/examples/runtime_shader.rs)用滑块调整右半张图片的着色强度。[山间日色](../desktop/examples/scoped_shader.rs)让两个面板复用着色器，各自调整太阳高度。[折射透镜](../desktop/examples/backdrop_shader.rs)用两段 WGSL 放大指针下的背景并绘制透镜边缘。示例窗口依赖默认的 `demo` 功能，关闭默认功能后仍可在自己的应用中使用 [WGSL 画刷](SHADERS.md)。在绘制回调中查询 `RuntimeShader::is_supported(ctx)`，`configure` 执行时渲染器尚未就绪。
 
 ## 在已有项目中使用
 
@@ -34,36 +35,116 @@ tauri-build = "=2.8.1"
 
 下面的函数可以直接从已有的 `setup` 调用。纯原生程序可使用 `tauri::Builder::default().setup(add_settings).run(tauri::generate_context!())`，并在 `tauri.conf.json` 中设置 `"app": { "windows": [] }`。混合应用可以保留原有的窗口列表。
 
+示例把圆角参数传给通知对话框，设置页仍按矩形接收点击。点“测试圆角”会切换到一块手绘蓝色区域。点击白色角落应留在测试页，点击蓝色区域或按 Esc 返回。
+
 ```rust
 use miuix_tauri::{
     NativeWindow, egui,
-    miuix::{Card, SwitchPreference, ThemeController},
+    miuix::{Card, Dialog, SwitchPreference, ThemeController, WindowComponentFrame},
     tauri,
 };
+
+fn corner_preview(ui: &mut egui::Ui, frame: WindowComponentFrame) -> bool {
+    let window = ui.ctx().screen_rect();
+    let bounds = frame.bounds(window);
+    if !bounds.is_positive() {
+        return false;
+    }
+    frame
+        .scope_with_corner_click_filter(ui, |ui| {
+            let hit = ui.allocate_rect(bounds, egui::Sense::click());
+            ui.painter().add(egui::Shape::convex_polygon(
+                frame.outline(window),
+                egui::Color32::from_rgb(24, 91, 197),
+                egui::Stroke::NONE,
+            ));
+            ui.painter().text(
+                bounds.center(),
+                egui::Align2::CENTER_CENTER,
+                "点蓝色区域返回",
+                egui::FontId::proportional(16.),
+                egui::Color32::WHITE,
+            );
+            hit.clicked()
+        })
+        .inner
+}
 
 fn add_settings(app: &mut tauri::App) -> miuix_tauri::Result<()> {
     let mut enabled = true;
     let mut enlarged = true;
+    let mut open = false;
+    let mut preview = false;
+    let frame = WindowComponentFrame {
+        top_corner_radius: 36.,
+        bottom_corner_radius: 20.,
+        ..Default::default()
+    };
     NativeWindow::new("通知设置")
         .inner_size(420., 300.)
         .configure(|ctx| NativeWindow::request_zoom(ctx, 1.25))
         .attach(app, move |ctx, _window| {
             ThemeController::default().apply(ctx);
+            if preview {
+                let back = egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(egui::Color32::WHITE))
+                    .show(ctx, |ui| corner_preview(ui, frame))
+                    .inner;
+                if back || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    preview = false;
+                    ctx.request_repaint();
+                }
+                return;
+            }
             egui::CentralPanel::default().show(ctx, |ui| {
-                Card::new().show(ui, |ui| {
-                    ui.add(SwitchPreference::new("消息通知", &mut enabled));
-                    if ui
-                        .add(SwitchPreference::new("放大界面", &mut enlarged))
-                        .changed()
-                    {
-                        NativeWindow::request_zoom(ctx, if enlarged { 1.25 } else { 1.0 });
-                    }
+                frame.scope(ui, |ui| {
+                    Card::new().show(ui, |ui| {
+                        ui.add(SwitchPreference::new("消息通知", &mut enabled));
+                        if ui
+                            .add(SwitchPreference::new("放大界面", &mut enlarged))
+                            .changed()
+                        {
+                            NativeWindow::request_zoom(ctx, if enlarged { 1.25 } else { 1.0 });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("通知状态").clicked() {
+                            open = true;
+                        }
+                        if ui.button("测试圆角").clicked() {
+                            preview = true;
+                            ctx.request_repaint();
+                        }
+                    });
+                    Dialog::new("通知状态")
+                        .window(true)
+                        .show_in_ui(ui, &mut open, |ui| {
+                            ui.label(if enabled { "已开启" } else { "已关闭" });
+                            if ui.button("关闭").clicked() {
+                                ui.close();
+                            }
+                        });
                 });
             });
         })?;
     Ok(())
 }
 ```
+
+## 圆角和点击范围
+
+[`WindowComponentFrame`](../src/window/geometry.rs) 描述 egui 客户区，不会改变系统窗框或让点击穿透到其他应用。
+
+| 参数或方法 | 用法 |
+| --- | --- |
+| `insets` | 用 `miuix_tauri::miuix::SafeInsets` 指定左、上、右、下的留白，默认全为零。只计算客户区内实际占用的空间，不要重复加系统标题栏。 |
+| `top_corner_radius`、`bottom_corner_radius` | 上下两对圆角分别设置，单位与留白都是 egui 逻辑点。默认值 0 表示直角。上下半径之和超过可用区域短边时，先等比缩小，再将每个半径限制到短边的一半。 |
+| `scope` | 只传递几何信息，保留主界面的正常点击。启用 `.window(true)` 后，将当前 UI 传给 `show_in_ui`，让对话框继承设置。 |
+| `scope_with_corner_click_filter` | 仅对已按 `outline` 绘制的层启用。同层普通点击在 `bounds` 矩形内、轮廓外松开时，闭包暂时读不到指针状态，键盘和原始事件仍可用。它不裁剪画面，也不拦截悬停和起拖。 |
+
+例如可用区域为 180 × 80 点，设置上下半径为 120 和 40 点时，实际得到 40 和 20 点。每帧将当前的 `ctx.screen_rect()` 同时传给 `bounds` 与 `outline`，让点击区域和画面随窗口一起缩放。
+
+如果自己绘制标题栏，可用 `MiuixWindowInfo::component_frame` 生成参数。它会把标题栏高度加到顶部留白。标题栏可见时，下面的内容区顶部为直角，底部保留传入的半径。
 
 ## 窗口和输入
 
@@ -93,11 +174,11 @@ python -B -X utf8 tools/test-native-window.py --check-only
 python -B -X utf8 tools/test-native-window.py --repeat 3
 ```
 
-[`--check-only`](../tools/test-native-window.py) 在新的 Tauri 项目中编译检查本页 Rust 片段、`native`、`glass` 和四个测试，不需要桌面会话。[SDK 接入示例](../tools/native-window-consumer.rs)展示如何保留已有的 `main` 窗口并挂载 Miuix。文件中的画刷片段只做编译检查，脚本不会运行双色壁纸示例。
+[`--check-only`](../tools/test-native-window.py) 在新的 Tauri 项目中编译检查本页 Rust 片段、`native`、`glass`、`scoped_shader` 和五个测试，不需要桌面会话。为了检查 `scoped_shader` 的窗口代码，测试项目声明了自己的 `demo` 功能。脚本检查 Cargo 构建记录，确保 `miuix_tauri` 依赖的同名功能始终关闭。
 
-去掉该参数后，脚本还会运行四个隐藏窗口测试，需要图形适配器和桌面会话。它们分别检查[非法参数与重名窗口](../tools/native-window-reject.rs)、[宿主状态与退出策略](../tools/native-window-consumer.rs)、[后台唤醒及隐藏弹层](../tools/native-window-wake.rs)和[附加窗口销毁后的主窗口关闭策略](../tools/native-window-retire.rs)。测试不会启动浏览器。
+去掉该参数后，脚本会在测试项目也关闭 `demo` 时运行五个隐藏窗口测试，需要图形适配器和桌面会话。它们分别检查[非法参数与重名窗口](../tools/native-window-reject.rs)、[宿主状态与退出策略](../tools/native-window-consumer.rs)、[后台唤醒及隐藏弹层](../tools/native-window-wake.rs)、[附加窗口销毁后的主窗口关闭策略](../tools/native-window-retire.rs)和[画刷的局部缓存](../tools/native-window-shader.rs)。最后一项检查字段同名时的报错与回退绘制请求、跨帧复用、局部清理和退出时的默认缓存释放。测试未读回回退画面的像素。`--repeat` 复用编译结果，每轮启动新进程。测试不会启动浏览器。
 
-B24 在 Windows 上用独立应用复跑两次，四项隐藏测试每次都通过。两次后台线程的立即请求均在同一毫秒内观测到，900 毫秒的延时请求分别在 886 和 885 毫秒观测到。提前量包含既有帧调度的补偿。该接口适合唤醒界面，精确定时应由应用的时钟控制。脚本对文档和两个示例只做编译检查，重复运行时只链接四个需要启动的程序。
+B24 在 Windows 上用独立应用复跑两次，当时的四项隐藏测试每次都通过。两次后台线程的立即请求均在同一毫秒内观测到，900 毫秒的延时请求分别在 886 和 885 毫秒观测到。提前量包含既有帧调度的补偿。该接口适合唤醒界面，精确定时应由应用的时钟控制。
 
 ## Windows 前台手动检查
 

@@ -148,7 +148,7 @@ pub use pager::*;
 pub use pickers::{NumberPicker, NumberPickerColors};
 pub use preferences::*;
 pub use press_feedback::{
-    PressFeedback, PressFeedbackType, PressInteraction, PressOrigin, Pressable,
+    PressAnimationSpec, PressFeedback, PressFeedbackType, PressInteraction, PressOrigin, Pressable,
 };
 pub use ranges::*;
 pub use scaffold::*;

@@ -16,8 +16,8 @@ pub use gpu::Result;
 pub mod compositor {
     pub use crate::gpu::{
         NAV_BLUR, NAV_DOCKED, NAV_FLOATING, NAV_GLASS, OVERLAY_GLASS, SEARCH_GLASS, bar_filter,
-        begin_search_fade, dialog_backdrop, end_search_fade, nav_filter, popup_filter,
-        search_capture, trailing_action_filter,
+        begin_search_fade, dialog_backdrop, end_search_fade, nav_filter, paint_squircle_src_over,
+        popup_filter, search_capture, trailing_action_filter,
     };
 }
 pub use host::{NativeWake, NativeWindow};
@@ -159,11 +159,14 @@ pub fn run_gallery() -> Result<()> {
             args.get(1).ok_or("Missing action snapshot directory")?,
         ));
     }
-    if let Some(mode @ ("--replay-bars" | "--replay-controls" | "--replay-touch")) =
-        args.first().map(String::as_str)
+    if let Some(
+        mode @ ("--replay-bars" | "--replay-controls" | "--replay-touch" | "--replay-wheel-clock"),
+    ) = args.first().map(String::as_str)
     {
         let replay = if mode == "--replay-bars" {
             demo::bar_snapshots::replay
+        } else if mode == "--replay-wheel-clock" {
+            demo::bar_snapshots::replay_wheel_clock
         } else if mode == "--replay-touch" {
             demo::bar_snapshots::replay_touch
         } else {
@@ -375,6 +378,62 @@ fn snapshots(
 #[cfg(all(feature = "demo", test))]
 mod viewport_tests {
     use super::*;
+
+    // Same 420 × 840 scene, theme changes and remount as ColorRetention.kt.
+    // Count solid color interiors only. Outlines and glyphs vary by renderer.
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn color_page_tracks_the_system_card_but_remembers_mounted_swatches() -> Result<()> {
+        const SIZE: [u32; 2] = [420, 840];
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        for cold_dark in [true, false] {
+            let ctx = gpu.context();
+            let mut gallery = Gallery::new(&ctx, cold_dark);
+            let mut input = Input::default();
+            let mut out = egui::FullOutput::default();
+            for frame in 0..=24 {
+                let dark = cold_dark || frame >= 4;
+                if frame == 0 || frame == 14 {
+                    gallery.demo = Some(demo::Demo::new(2, false, false));
+                } else if frame == 12 {
+                    gallery.demo = None;
+                }
+                let mut raw = input.take(SIZE, 1., f64::from(frame) / 60.);
+                raw.system_theme = Some(if dark {
+                    egui::Theme::Dark
+                } else {
+                    egui::Theme::Light
+                });
+                out.append(ctx.run(raw, |ctx| {
+                    if gallery.demo.is_some() {
+                        gallery.show(ctx);
+                    }
+                }));
+                if !matches!(frame, 3 | 11 | 24) {
+                    continue;
+                }
+                let data = gpu.readback(SIZE, &ctx, std::mem::take(&mut out))?;
+                let count = |rgb: [u8; 3]| {
+                    data.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|p| p[..3] == rgb)
+                        .count()
+                };
+                let card = count([0x24, 0x24, 0x24]);
+                let light = count([0xfd, 0xf6, 0xf4]);
+                let deep = count([0x2e, 0x06, 0x03]);
+                let dark_swatches = cold_dark || frame == 24;
+                eprintln!(
+                    "coldDark={cold_dark} frame={frame} darkCard={card} lightError={light} darkError={deep}"
+                );
+                assert_eq!(card > 2000, dark);
+                assert_eq!(light > 2000, !dark_swatches);
+                assert_eq!(deep > 2000, dark_swatches);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn switched_snapshot_keeps_platform_and_viewport_commands_and_one_full_atlas() {

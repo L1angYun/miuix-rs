@@ -550,6 +550,9 @@ struct CaretTarget {
     prefer_next_row: bool,
     viewport: Vec2,
     content_height: f32,
+    // A replacement font can reflow a prefix without changing the total
+    // row count or the selected character. Follow the new row just once.
+    row: egui::Rangef,
 }
 
 impl CaretTarget {
@@ -559,6 +562,7 @@ impl CaretTarget {
             prefer_next_row: cursor.prefer_next_row,
             viewport: vec2(galley.job.wrap.max_width, height),
             content_height: galley.size().y,
+            row: galley.pos_from_cursor(cursor).y_range(),
         }
     }
 }
@@ -603,8 +607,7 @@ fn initial_scroll(
                     || i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
             });
         if follow {
-            let row = galley.pos_from_cursor(cursor);
-            offset = offset.max(row.bottom() - height).min(row.top());
+            offset = offset.max(target.row.max - height).min(target.row.min);
         }
     }
     offset.max(0.).min(galley.size().y - height)
@@ -801,7 +804,8 @@ impl Widget for GlassTextField<'_> {
         let min_lines = self.lines[0].min(max_lines);
         let bounded = !single && max_lines < usize::MAX;
         let [horizontal, vertical] = self.margin;
-        let (font, custom_height, paragraph) = if let Some(font) = self.font {
+        let platform = uses_platform_metrics(ui);
+        let (font, custom_height, desktop_style) = if let Some(font) = self.font {
             (font, None, None)
         } else {
             let style = self.style.unwrap_or_else(|| TextStyles::of(ui).main);
@@ -810,15 +814,11 @@ impl Widget for GlassTextField<'_> {
                 .map(|_| style.line_height_for(ui))
                 .filter(|height| height.is_finite() && *height > 0.)
                 .map(|height| height.max(ui.pixels_per_point().recip()));
-            // Keep native single-line and transformed buffers on their
-            // existing cursor and source-to-display mapping paths.
-            let paragraph = (!single
-                && self.display.is_none()
-                && self.formatter.is_none()
-                && uses_platform_metrics(ui))
-            .then_some(style);
-            (style.font_id(ui), height, paragraph)
+            (style.font_id(ui), height, platform.then_some(style))
         };
+        // Passwords and transformed buffers retain their own glyph mapping.
+        let paragraph = desktop_style
+            .filter(|_| !self.password && self.display.is_none() && self.formatter.is_none());
         let font_height = ui.fonts(|fonts| fonts.row_height(&font));
         // epaint rounds each row individually to the physical pixel grid.
         let line_height = custom_height
@@ -941,14 +941,21 @@ impl Widget for GlassTextField<'_> {
                 // Reuse the paragraph advances and soft breaks for both
                 // measurement and editing. Keep TextEdit's row height and
                 // its one cursor stop per source character, even on fallback.
+                let width = if single { f32::INFINITY } else { width };
                 let mut job = style.layout_job(ui, value, ink, width);
+                job.break_on_newline = !single;
                 for section in &mut job.sections {
                     section.format.line_height = custom_height;
                 }
                 let mut galley = crate::typography::layout_paragraph(ui, job);
-                if rtl {
+                // Keep explicit leading when a second row appears, including
+                // temporary wraps introduced by the IME.
+                if galley.rows.len() == 1 || custom_height.is_some() {
+                    galley = transform::align_ink(ui, style, galley);
+                }
+                if rtl && !single {
                     align_rows_to_end(&mut galley);
-                } else {
+                } else if !rtl {
                     align_editor_end(ui, &font, &mut galley);
                 }
                 return formatted::Layout::new(ui, value, galley, None);
@@ -977,6 +984,12 @@ impl Widget for GlassTextField<'_> {
             };
             job.sections[0].format.line_height = custom_height;
             let mut galley = ui.painter().layout_job(job);
+            if custom_height.is_some()
+                && let Some(style) = desktop_style
+            {
+                let y = style.galley_offset(ui, &galley).y;
+                transform::shift_ink(&mut galley, y);
+            }
             if rtl && !single {
                 align_rows_to_end(&mut galley);
             }
@@ -996,14 +1009,21 @@ impl Widget for GlassTextField<'_> {
         // alongside the editor. Floating only transforms its painted layer:
         // the row breaks and the height reserved by the box stay unchanged.
         let has_label = !self.placeholder && !self.label.is_empty();
+        let label_style = TextStyle::new(FONT).medium();
         let title = has_label.then(|| {
-            let job = egui::text::LayoutJob::simple(
-                self.label.into(),
-                TextStyle::new(FONT).medium().font_id(ui),
-                label,
-                text_width,
-            );
-            let mut galley = ui.painter().layout_job(job);
+            // Both empty-field modes are the same Medium Text in
+            // TextFieldDecorationBox, including tracking and fallback.
+            let mut galley = if platform {
+                let job = label_style.layout_job(ui, self.label, label, text_width);
+                crate::typography::layout_paragraph(ui, job)
+            } else {
+                ui.painter().layout_job(egui::text::LayoutJob::simple(
+                    self.label.into(),
+                    label_style.font_id(ui),
+                    label,
+                    text_width,
+                ))
+            };
             if rtl {
                 align_rows_to_end(&mut galley);
             }
@@ -1206,14 +1226,14 @@ impl Widget for GlassTextField<'_> {
         .return_key(None);
         let mut decoration = 0..0;
         if self.placeholder {
-            let style = TextStyle::new(FONT).medium();
+            let style = label_style;
             // When this batch deletes the last character, use the same
             // baseline and clip as the following idle frame. Otherwise egui
             // briefly top-aligns its own hint inside the value's line box.
             if paint
                 && !self.label.is_empty()
                 && (empty || batch.as_ref().is_some_and(|batch| batch.clears_text))
-                && uses_platform_metrics(ui)
+                && platform
             {
                 // Paint only the decoration. TextEdit still owns selection,
                 // composition, the caret and the accessible hint string.
@@ -1227,14 +1247,13 @@ impl Widget for GlassTextField<'_> {
                     let mut job = style.layout_job(&child, self.label, label, width);
                     job.break_on_newline = !single;
                     let mut galley = crate::typography::layout_paragraph(&child, job);
-                    if !single {
-                        // TextFieldDecorationBox aligns a multiline hint to
-                        // TopStart even when the editor reserves extra rows.
-                        if rtl {
-                            align_rows_to_end(&mut galley);
-                        }
-                        bounds.max.y = bounds.bottom().min(bounds.top() + galley.size().y);
+                    if rtl && !single {
+                        align_rows_to_end(&mut galley);
                     }
+                    // TextFieldDecorationBox uses TopStart in both modes.
+                    // Even one native row can include extra font line gap.
+                    // Do not center the hint within that extra space.
+                    bounds.max.y = bounds.bottom().min(bounds.top() + galley.size().y);
                     let clip = child.clip_rect();
                     child.shrink_clip_rect(bounds);
                     decoration = hint::paint(&child, bounds, rtl, style, label, galley);
@@ -1261,6 +1280,7 @@ impl Widget for GlassTextField<'_> {
         // Keep TextEdit in password mode for native clipboard handling and
         // masked widget events. Only the rendered glyphs change on reveal.
         if !single
+            || paragraph.is_some()
             || self.reveal_password
             || map.is_some()
             || formatter.is_some()
@@ -1269,9 +1289,11 @@ impl Widget for GlassTextField<'_> {
             edit = edit.layouter(&mut layouter);
         }
         let layer_id = ui.layer_id();
-        let desktop = paint && can_edit && uses_platform_metrics(ui);
+        let desktop = paint && can_edit && platform;
+        let mask = cfg!(windows) && paragraph.is_some() && !composing;
         let start = (paint
             && (desktop
+                || mask
                 || (single && composing)
                 || (has_label && offset != 0)
                 || formatter.is_some()))
@@ -1301,6 +1323,16 @@ impl Widget for GlassTextField<'_> {
             && let Some(range) = out.cursor_range
         {
             desktop_caret(&child, start, &out, range, font_height);
+        }
+        // Match the hint's MiSans rasterizer only for a plain, visible line.
+        // The native command remains intact on selection, scroll or fallback.
+        if mask
+            && let (Some(first), Some(style)) = (start, paragraph)
+            && out.galley.rows.len() == 1
+            && !out.galley.text().contains(['\r', '\n'])
+        {
+            let align = if rtl { Align::Max } else { Align::Min };
+            crate::typography::mask::editor_line(&child, first.0, &out, style, ink, align);
         }
         // Save the post-edit caret in source coordinates, before mapping the
         // selection to formatted text. A manual scroll on the following pass
@@ -1491,6 +1523,11 @@ impl Widget for GlassTextField<'_> {
                     },
                     (outer - box_height) * 0.5 - lift,
                 );
+            let position = if platform {
+                position + label_style.galley_offset(ui, &title) * scale
+            } else {
+                position
+            };
             paint_title(ui, id, &painter, position, title, label, scale);
         }
         let focus = decoration_progress(

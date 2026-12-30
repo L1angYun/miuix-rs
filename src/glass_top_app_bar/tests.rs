@@ -930,6 +930,104 @@ fn collapsed_glass_actions_never_steal_a_back_press_or_keyboard_focus() {
     }
 }
 
+fn tab_press() -> Event {
+    Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn screen_reader_announces_the_active_title_and_subtitle_once() {
+    for glass in [false, true] {
+        for (fraction, expandable, expected) in [
+            (0., true, "Full, Hint"),
+            (0.32, true, "Full, Hint"),
+            (1. / 3., true, "Short, Hint"),
+            (1., true, "Short, Hint"),
+            (0., false, "Short, Hint"),
+        ] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.screen_reader = true);
+            let out = frame(&ctx, vec![tab_press()], |ui| {
+                if glass {
+                    GlassTopAppBar::new("Short")
+                        .large_title("Full")
+                        .subtitle("Hint")
+                        .expandable(expandable)
+                        .collapsed_fraction(fraction)
+                        .show(ui, |_| {}, |_| {});
+                } else {
+                    crate::TopAppBar::new("Short")
+                        .large_title("Full")
+                        .subtitle("Hint")
+                        .expandable(expandable)
+                        .collapsed_fraction(fraction)
+                        .show(ui, |_| {}, |_| {});
+                }
+            });
+            let labels: Vec<_> = out
+                .platform_output
+                .events
+                .iter()
+                .map(|e| e.widget_info())
+                .filter(|info| info.typ == WidgetType::Label)
+                .filter_map(|info| info.label.as_deref())
+                .collect();
+            assert_eq!(labels, [expected]);
+        }
+    }
+}
+
+#[test]
+fn transparent_title_skips_focus_but_keeps_back_and_the_pointer_barrier() {
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.screen_reader = true);
+    let draw = |alpha, events| {
+        let mut result = None;
+        let out = frame(&ctx, events, |ui| {
+            let mut back = None;
+            let header = GlassTopAppBar::new("Settings")
+                .subtitle("Version")
+                .expandable(false)
+                .title_alpha(alpha)
+                .show(ui, |slot| back = Some(slot.button("Back")), |_| {});
+            result = Some((header, back.unwrap()));
+        });
+        let (header, back) = result.unwrap();
+        if alpha == 0. {
+            assert!(
+                !out.platform_output
+                    .events
+                    .iter()
+                    .any(|e| e.widget_info().typ == WidgetType::Label)
+            );
+        }
+        (header, back)
+    };
+    let (hidden, back) = draw(0., vec![tab_press()]);
+    assert!(back.has_focus());
+    assert!(hidden.sense.senses_click() && !hidden.sense.is_focusable());
+    let pos = hidden.rect.center();
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let _ = draw(0., vec![Event::PointerMoved(pos), pointer(true)]);
+    assert!(draw(0., vec![pointer(false)]).0.clicked());
+    let (shown, _) = draw(1., vec![]);
+    assert!(shown.sense.is_focusable());
+    shown.request_focus();
+    let (hidden, _) = draw(0., vec![]);
+    assert_eq!(hidden.id, shown.id);
+    assert!(!hidden.has_focus());
+}
+
 #[test]
 fn tab_reaches_the_first_custom_control_before_and_after_title_collapse() {
     for variant in 0..3 {

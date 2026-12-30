@@ -8,6 +8,9 @@ struct Scene {
     ctx: Context,
     now: f64,
     offset: f32,
+    reverse: bool,
+    occupied: Option<Rect>,
+    clip: Option<Rect>,
 }
 
 impl Scene {
@@ -31,7 +34,14 @@ impl Scene {
                 egui::CentralPanel::default()
                     .frame(Frame::NONE)
                     .show(ctx, |ui| {
-                        let mut adapter = ScrollOffsetAdapter::new(&mut self.offset, 1000., span);
+                        if let Some(clip) = self.clip {
+                            ui.shrink_clip_rect(clip);
+                        }
+                        if let Some(rect) = self.occupied {
+                            ui.interact(rect, Id::new("other"), Sense::drag());
+                        }
+                        let mut adapter = ScrollOffsetAdapter::new(&mut self.offset, 1000., span)
+                            .reverse_layout(self.reverse);
                         let view = ScrollBar::<H>::bounds(0., 0., span, 120.);
                         response = bar.attach_adapter(ui, Id::new("test"), view, &mut adapter);
                     });
@@ -502,6 +512,19 @@ fn focused_bar_fades_after_hover_and_keyboard_changes_reveal_it_again() {
 }
 
 #[test]
+fn thumb_tween_clamps_elapsed_time_before_retargeting() {
+    egui::__run_test_ui(|ui| {
+        let mut tween = Tween::at(0.);
+        assert_eq!(tween.sample(ui, 0., 1., 0., None), 0.);
+        assert_eq!(
+            tween.sample(ui, 0.075, 1., 0., None),
+            crate::fast_out_slow_in(0.5)
+        );
+        assert_eq!(tween.sample(ui, 0.3, 0., 0., None), 1.);
+    });
+}
+
+#[test]
 fn length_follows_the_150ms_tween_and_snaps_subpixel_changes() {
     let mut s = Scene::default();
     let bar = VerticalScrollBar::new().fade(false);
@@ -866,6 +889,137 @@ fn a_thumb_longer_than_its_original_span_consumes_no_scroll_or_delayed_jump() {
     };
     assert_eq!(drag.target(100., resized, offset), 0.);
     assert_eq!(drag.target(105., track, offset), 25.);
+}
+
+#[test]
+fn hover_stays_inside_the_padded_strip_despite_egui_hit_slop() {
+    fn check<const H: bool>(rtl: bool) {
+        let mut scene = Scene::default();
+        let bar = ScrollBar::<H>::new()
+            .right_to_left(rtl)
+            .track_padding(Margin::same(16));
+        let at = |along, from_edge| {
+            if H {
+                pos2(along, 120. - from_edge)
+            } else {
+                pos2(if rtl { from_edge } else { 120. - from_edge }, along)
+            }
+        };
+        scene.step(bar, 200., 0., vec![]);
+        // All three miss by less than egui's default interaction radius.
+        for p in [at(100., 14.), at(14., 6.), at(186., 6.)] {
+            let (response, thumb) = scene.step(bar, 200., 0.02, vec![Event::PointerMoved(p)]);
+            assert!(!response.hovered() && thumb.is_none());
+        }
+        let (response, thumb) =
+            scene.step(bar, 200., 0.02, vec![Event::PointerMoved(at(100., 6.))]);
+        assert!(response.hovered() && thumb.is_some());
+    }
+    for rtl in [false, true] {
+        check::<true>(rtl);
+        check::<false>(rtl);
+    }
+}
+
+#[test]
+fn track_press_requires_visibility_or_a_mouse_enter_and_respects_the_clip() {
+    let bar = VerticalScrollBar::new();
+    let pos = pos2(114., 100.);
+    for (visible, enter, clipped, expected) in [
+        (false, false, false, 0.),
+        (false, true, false, 400.),
+        (true, false, false, 400.),
+        (true, true, true, 0.),
+    ] {
+        let mut scene = Scene::default();
+        let bar = bar.fade(!visible);
+        scene.step(bar, 200., 0., vec![]);
+        if clipped {
+            scene.clip = Some(Rect::from_min_max(Pos2::ZERO, pos2(120., 98.)));
+        }
+        let mut events = press(pos);
+        if !enter {
+            events.remove(0);
+        }
+        scene.step(bar, 200., 0.02, events);
+        assert_eq!(scene.offset, expected);
+    }
+}
+
+fn touch_packet(pos: Pos2, down: bool) -> Vec<Event> {
+    let mut events = vec![Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: if down {
+            egui::TouchPhase::Start
+        } else {
+            egui::TouchPhase::Move
+        },
+        pos,
+        force: None,
+    }];
+    if down {
+        events.extend(press(pos));
+    } else {
+        events.push(Event::PointerMoved(pos));
+    }
+    events
+}
+
+#[test]
+fn a_first_touch_uses_the_full_thumb_strip_in_both_layout_directions() {
+    fn check<const H: bool>(rtl: bool, reverse: bool) {
+        let mut scene = Scene {
+            reverse,
+            ..Default::default()
+        };
+        let bar = ScrollBar::<H>::new().fade(false).right_to_left(rtl);
+        let at = |moved: f32| {
+            let along = if reverse { 180. - moved } else { 20. + moved };
+            if H {
+                pos2(if rtl { 200. - along } else { along }, 98.)
+            } else {
+                pos2(if rtl { 22. } else { 98. }, along)
+            }
+        };
+        scene.step(bar, 200., 0., vec![]);
+        // 22 points from the outer edge lies beyond even the expanded
+        // mouse search radius but inside the 24-point touch target.
+        scene.step(bar, 200., 0.02, touch_packet(at(0.), true));
+        scene.step(bar, 200., 0.02, touch_packet(at(20.), false));
+        assert!((scene.offset - 100.).abs() < 0.001);
+        // Once captured, leaving the strip on the cross axis does not drop the drag.
+        let mut outside = at(40.);
+        outside[ScrollBar::<H>::CROSS] = 60.;
+        scene.step(bar, 200., 0.02, touch_packet(outside, false));
+        assert!((scene.offset - 200.).abs() < 0.001);
+    }
+    for rtl in [false, true] {
+        for reverse in [false, true] {
+            check::<true>(rtl, reverse);
+            check::<false>(rtl, reverse);
+        }
+    }
+}
+
+#[test]
+fn a_touch_outside_the_visible_thumb_or_owned_elsewhere_does_not_scrub() {
+    for (pos, visible, occupied) in [
+        (pos2(95., 20.), true, false),
+        (pos2(98., 80.), true, false),
+        (pos2(98., 20.), false, false),
+        (pos2(98., 20.), true, true),
+    ] {
+        let mut scene = Scene {
+            occupied: occupied.then(|| Rect::from_center_size(pos, vec2(8., 8.))),
+            ..Default::default()
+        };
+        let bar = VerticalScrollBar::new().fade(!visible);
+        scene.step(bar, 200., 0., vec![]);
+        scene.step(bar, 200., 0.02, touch_packet(pos, true));
+        scene.step(bar, 200., 0.02, touch_packet(pos + vec2(0., 20.), false));
+        assert_eq!(scene.offset, 0.);
+    }
 }
 
 #[test]

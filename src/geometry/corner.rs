@@ -287,6 +287,38 @@ pub(super) fn append_contour(
     })
 }
 
+// Only the texture mask of a full navigation capsule needs subpixel chords.
+// Keep the ordinary profile as a floor and the same bounded corner cache.
+pub(crate) fn refine_glass_capsule(out: &mut Vec<Pos2>, rect: Rect, extension: f32, density: f32) {
+    let half = rect.size() * 0.5;
+    let radius = half.min_elem();
+    if !(radius > 0. && density > 0. && density.is_finite()) {
+        return;
+    }
+    let mut profile = Profile::new(half, radius, super::sanitize_extension(extension));
+    // At the extended tangent the first arc advances as angle^p along
+    // the edge and radius * angle^2 / 2 across it. The peak normal gap
+    // from its chord occurs near u=(p/2)^(1/(2-p)) of the angular step.
+    // For a circle p=1, giving the usual radius * step^2 / 8 sagitta.
+    const TOLERANCE_PX: f64 = 1. / 256.;
+    let r = f64::from(radius);
+    let inset = (1. - FRAC_1_SQRT_2) * r / f64::from(profile.span.max_elem());
+    let p = -2. * (-inset).ln_1p() / LN_2;
+    // max(u^p - u^2) on [0,1], evaluated with one power.
+    let peak = (1. - 0.5 * p) * (0.5 * p).powf(p / (2. - p));
+    let gap = 0.5 * r * f64::from(density) * peak;
+    // Round up each half quadrant to preserve the diagonal anchor.
+    let segments = (FRAC_PI_2 * 0.5 * (gap / TOLERANCE_PX).sqrt()).ceil() as usize;
+    let steps = 2 * segments.min(MAX_STEPS / 2);
+    if steps <= profile.steps {
+        return;
+    }
+    profile.steps = steps;
+    out.clear();
+    CORNERS.with_borrow_mut(|cache| assemble(out, rect, [samples(cache, profile); 4]));
+    super::trim_rounded_vertices(out, 0);
+}
+
 fn assemble(out: &mut Vec<Pos2>, rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) {
     // SquircleGeometry.addPath emits a straight edge only for a positive
     // local gap. Translating the two ends independently can otherwise open
@@ -339,6 +371,27 @@ fn assemble(out: &mut Vec<Pos2>, rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) {
 mod tests {
     use super::*;
     use crate::geometry::{squircle_points_with_extension, trim_rounded_vertices};
+
+    #[test]
+    fn glass_capsule_uses_physical_curvature_and_preserves_the_regular_profile() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300., 54.));
+        let original = squircle_points_with_extension(rect, 27., 1.);
+        let mut previous = 0;
+        for density in [0.75, 1., 1.75, 3.] {
+            let mut path = original.clone();
+            refine_glass_capsule(&mut path, rect, 1., density);
+            let steps = (path.len() - 2) / 4;
+            assert!(steps > previous && steps.is_multiple_of(2));
+            let gap = |n| 27. * f64::from(density) * (1. - (0.5 * FRAC_PI_2 / n as f64).cos());
+            assert!(gap(steps) <= 1. / 256. && gap(steps - 2) > 1. / 256.);
+            previous = steps;
+            assert_eq!(Rect::from_points(&path), rect);
+            assert_eq!(squircle_points_with_extension(rect, 27., 1.), original);
+        }
+        let mut path = original.clone();
+        refine_glass_capsule(&mut path, rect, 1., f32::MAX);
+        assert_eq!(path.len(), 4 * MAX_STEPS + 2);
+    }
 
     // Reference the original full angle sweep, four writes per sample and
     // post-translation rotation. Do not reuse the optimized sampler here.

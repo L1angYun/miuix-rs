@@ -12,7 +12,7 @@ use egui::{
 };
 
 use super::scroll_area;
-use crate::{Palette, Squircle};
+use crate::{Palette, Squircle, fast_out_slow_in};
 
 mod lazy_list;
 pub use lazy_list::LazyListScrollAdapter;
@@ -185,16 +185,6 @@ impl Drag {
     }
 }
 
-// The default Compose tween uses FastOutSlowIn, cubic-bezier(.4, 0, .2, 1).
-fn ease(fraction: f32) -> f32 {
-    let x = fraction.clamp(0., 1.);
-    let mut t = x;
-    for _ in 0..5 {
-        t -= (t * (1.2 + t * (-1.8 + 1.6 * t)) - x) / (1.2 + t * (-3.6 + 4.8 * t));
-    }
-    t * t * (3. - 2. * t)
-}
-
 #[derive(Clone, Copy)]
 enum TweenStart {
     Idle,
@@ -242,7 +232,7 @@ impl Tween {
                 0.
             }
         };
-        let value = egui::lerp(self.from..=self.to, ease(t));
+        let value = egui::lerp(self.from..=self.to, fast_out_slow_in(t.clamp(0., 1.)));
         if target != self.to && (target - self.to).abs() >= threshold {
             *self = Self {
                 from: value,
@@ -691,10 +681,37 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             Sense::hover()
         };
         let mut response = ui.interact(hit, id, sense);
+        // egui can hover a nearby widget using last pass's rectangle and
+        // interaction radius. Miuix only highlights the current clipped strip.
+        let in_strip = response
+            .hover_pos()
+            .is_some_and(|pos| response.interact_rect.contains(pos));
+        if !in_strip {
+            response.flags.remove(egui::response::Flags::HOVERED);
+        }
         if enabled {
             let primary = PointerButton::Primary;
-            let held =
-                response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+            // The last pass usually registered the narrow mouse strip. A
+            // first touch can land inside the 24-point thumb target but
+            // outside that strip. Never take another widget's contact.
+            let touch_start = touch
+                && ui.input(|i| {
+                    i.pointer.button_pressed(primary)
+                        && i.pointer.primary_down()
+                        && i.events.iter().any(|event| {
+                            matches!(
+                                event,
+                                egui::Event::Touch {
+                                    phase: egui::TouchPhase::Start,
+                                    ..
+                                }
+                            )
+                        })
+                })
+                && !ui.ctx().is_using_pointer()
+                && ui.rect_contains_pointer(response.interact_rect);
+            let held = touch_start
+                || (response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()));
             let dragging = response.dragged_by(primary);
             // A press on the thumb is already owned before crossing egui's
             // click slop. If the first Move and Up share a frame, egui emits
@@ -713,6 +730,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                 let local = |p: egui::Pos2| transform.map_or(p, |t| t * p);
                 // A release can share a pass with the last drag move. Its
                 // coordinates finish the gesture, but introduce no new delta.
+                let mut can_grab = visible;
                 ui.input(|input| {
                     for event in &input.events {
                         match *event {
@@ -726,7 +744,8 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                                 state.drag = None;
                                 let at = local(pos);
                                 if pressed
-                                    && hit.contains(at)
+                                    && can_grab
+                                    && response.interact_rect.contains(at)
                                     && let Some((drag, initial)) =
                                         track.grab(at[Self::AXIS], next, touch)
                                 {
@@ -742,12 +761,19 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                                     let position = local(pos)[Self::AXIS];
                                     scrubbed |= position != drag.previous;
                                     next = drag.target(position, track, next);
+                                } else if !touch && response.interact_rect.contains(local(pos)) {
+                                    // A mouse enter can precede the press in this batch.
+                                    can_grab = true;
                                 }
                             }
                             _ => {}
                         }
                     }
                 });
+                if touch_start && state.drag.is_some() {
+                    ui.ctx().set_dragged_id(id);
+                    response = ui.ctx().read_response(id).unwrap_or(response);
+                }
             }
             if !held && !dragging {
                 state.drag = None;
@@ -809,11 +835,11 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
                 ui.data_mut(|d| d.remove::<BarState>(id));
                 return Some(response);
             }
-            response = response.on_hover_cursor(if state.drag.is_some() {
-                CursorIcon::Grabbing
+            response = if state.drag.is_some() {
+                response.on_hover_and_drag_cursor(CursorIcon::Grabbing)
             } else {
-                CursorIcon::Grab
-            });
+                response.on_hover_cursor(CursorIcon::Grab)
+            };
         } else {
             state.drag = None;
         }
@@ -831,7 +857,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
         });
         // On PointerGone egui may retain the previous hit for this pass.
         // Begin the fade delay at the actual exit, even if focus stays here.
-        let hovered = !touch && response.hovered() && ui.input(|i| i.pointer.hover_pos().is_some());
+        let hovered = !touch && in_strip && (visible || !ui.input(|i| i.pointer.any_down()));
         let active = enabled && (hovered || state.drag.is_some());
         if active || state.active || state.offset != offset || !self.fade {
             state.activity = now;
@@ -854,7 +880,7 @@ impl<const HORIZONTAL: bool> ScrollBar<HORIZONTAL> {
             1.
         } else if animate && elapsed < FADE_DELAY + FADE_DURATION {
             ui.ctx().request_repaint();
-            1. - ease(((elapsed - FADE_DELAY) / FADE_DURATION) as f32)
+            1. - fast_out_slow_in(((elapsed - FADE_DELAY) / FADE_DURATION) as f32)
         } else {
             0.
         };

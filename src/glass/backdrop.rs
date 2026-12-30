@@ -136,7 +136,7 @@ impl Geometry {
             feather,
             ..
         } = key;
-        let contour = squircle_points_with_corners(bar, outline.radii, outline.extension);
+        let mut contour = squircle_points_with_corners(bar, outline.radii, outline.extension);
         if contour.len() < 3 {
             return None;
         }
@@ -174,6 +174,16 @@ impl Geometry {
                 Arc::new(mesh)
             });
         let fill = if texture.is_some() || outline.custom {
+            // Custom faces share their exact chords with the child clip.
+            // Refine only the textured capsule, after building rim and shadow.
+            if !outline.custom && outline.radii[0] >= bar.size().min_elem() * 0.5 {
+                crate::geometry::refine_glass_capsule(
+                    &mut contour,
+                    bar,
+                    outline.extension,
+                    key.density,
+                );
+            }
             let mut path = egui::epaint::tessellator::Path::default();
             path.add_line_loop(&contour);
             let id = texture.unwrap_or_default();
@@ -205,7 +215,7 @@ impl Geometry {
     }
 }
 
-fn clip_only(
+pub(super) fn clip_only(
     ctx: &egui::Context,
     bar: Rect,
     radii: [f32; 4],
@@ -385,6 +395,15 @@ pub(super) fn paint(
                 peak.round() > 255.
             })
         });
+    // The texture mask, shadow and rim already stop at the shorter
+    // half-axis. A radius tween beyond it must not rebuild the dense face.
+    let mut outline = outline;
+    if !outline.custom && texture.is_some() {
+        let limit = bar.size().min_elem() * 0.5;
+        if limit > 0. && outline.radii[0] > limit {
+            outline.radii = [limit; 4];
+        }
+    }
     let key = Key {
         bar,
         screen,
@@ -590,6 +609,149 @@ mod tests {
     use super::*;
     use crate::geometry::squircle_points_with_extension;
     use egui::{Context, LayerId, RawInput, pos2};
+
+    #[test]
+    fn compact_capsule_reuses_dense_face_and_rim_until_the_outline_changes() {
+        let ctx = Context::default();
+        let density = 1.75;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / density);
+        let bar = Rect::from_min_max(pos2(42., 1431.) / density, pos2(678., 1526.) / density);
+        let limit = bar.height() * 0.5;
+        let draw = |radius, extension| {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(density);
+            let out = ctx.run(input, |ctx| {
+                let _ = paint(
+                    &ctx.layer_painter(LayerId::background()),
+                    bar,
+                    Some(TextureId::User(7)),
+                    Color32::WHITE,
+                    Outline {
+                        radii: [radius; 4],
+                        extension,
+                        custom: false,
+                    },
+                    Some(EdgeStroke::middle(false)),
+                    Some(GlassShadow::FLOAT),
+                );
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|c| match c.shape {
+                    Shape::Mesh(m) => Some(m),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = draw(limit, 1.1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].vertices.len(), 2 * (4 * 66 + 2));
+        // Compare against a cold build that bypasses normalization.
+        let raw = Geometry::build(Key {
+            bar,
+            screen: crate::material::backdrop_screen(&ctx.layer_painter(LayerId::background())),
+            texture: Some(TextureId::User(7)),
+            outline: Outline {
+                radii: [50.; 4],
+                extension: 1.1,
+                custom: false,
+            },
+            fill_color: Color32::WHITE,
+            stroke: Some(EdgeStroke::middle(false)),
+            shadow: Some(GlassShadow::FLOAT),
+            edge_alpha: 1.,
+            density,
+            feather: 1. / density,
+        })
+        .unwrap();
+        let Fill::Cached(face) = raw.fill else {
+            panic!("textured face")
+        };
+        assert!(first[0] == face, "face changed after radius normalization");
+        assert!(
+            first[1] == raw.edges.unwrap(),
+            "rim changed after radius normalization"
+        );
+        for radius in [limit, limit + 0.25, 50., f32::INFINITY, limit] {
+            let next = draw(radius, 1.1);
+            assert_eq!(next.len(), first.len());
+            for (a, b) in first.iter().zip(&next) {
+                assert!(Arc::ptr_eq(a, b));
+            }
+        }
+        assert_ne!(first[0].vertices, draw(limit, 1.)[0].vertices);
+        let inset = draw(limit - 1., 1.1);
+        assert!(inset[0].vertices.len() < first[0].vertices.len());
+        let rebuilt = draw(limit, 1.1);
+        assert!(!Arc::ptr_eq(&first[0], &rebuilt[0]));
+        assert_eq!(*first[0], *rebuilt[0]);
+    }
+
+    #[test]
+    fn compact_glass_face_matches_the_dense_mask_at_all_eight_pixel_phases() {
+        let density = 1.75;
+        let texture = TextureId::User(7);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / density);
+        for axis in 0..2 {
+            for phase in 0..8 {
+                let mut shift = Vec2::ZERO;
+                shift[axis] = phase as f32 / 8.;
+                let bar = Rect::from_min_max(
+                    (pos2(42., 1431.) + shift) / density,
+                    (pos2(678., 1526.) + shift) / density,
+                );
+                let key = Key {
+                    bar,
+                    screen,
+                    texture: Some(texture),
+                    outline: Outline {
+                        radii: [bar.height() * 0.5; 4],
+                        extension: 1.1,
+                        custom: false,
+                    },
+                    fill_color: Color32::WHITE,
+                    stroke: Some(EdgeStroke::middle(false)),
+                    shadow: Some(GlassShadow::FLOAT),
+                    edge_alpha: 1.,
+                    density,
+                    feather: 1. / density,
+                };
+                let surface = Geometry::build(key).unwrap();
+                let Fill::Cached(face) = surface.fill else {
+                    panic!("textured face")
+                };
+                // The isolated mask probe increased the profile's 18 chords
+                // to 66 by exact binary scaling before the one-pixel feather.
+                let scaled = Rect::from_min_max(bar.min * 16., bar.max * 16.);
+                let mut dense = crate::geometry::squircle_points(scaled, scaled.height() * 0.5);
+                assert_eq!(dense.len(), 4 * 66 + 2);
+                for point in &mut dense {
+                    *point = *point / 16.;
+                }
+                let mut path = egui::epaint::tessellator::Path::default();
+                path.add_line_loop(&dense);
+                let mut expected = Mesh::with_texture(texture);
+                path.fill_with_uv(
+                    key.feather,
+                    Color32::WHITE,
+                    texture,
+                    |p| ((p - screen.min) / screen.size()).to_pos2(),
+                    &mut expected,
+                );
+                assert_eq!(*face, expected, "axis={axis} phase={phase}");
+                let regular = crate::geometry::squircle_points(bar, bar.height() * 0.5);
+                assert_eq!(regular.len(), 4 * 18 + 2);
+                assert_eq!(*surface.edges.unwrap(), glass_edges(key, &regular));
+            }
+        }
+    }
 
     fn render_shadow(
         ctx: &Context,

@@ -6,6 +6,7 @@ use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, Shape};
 
 struct Scene {
     app: Demo,
+    size: Vec2,
     ctx: Context,
     time: f64,
     output: FullOutput,
@@ -14,10 +15,15 @@ struct Scene {
 
 impl Scene {
     fn new(page: usize) -> Self {
-        let mut app = Demo::new(page, false, false);
+        Self::themed(page, false)
+    }
+
+    fn themed(page: usize, dark: bool) -> Self {
+        let mut app = Demo::new(page, dark, false);
         app.settings.swipe_back = true;
         Self {
             app,
+            size: vec2(1280., 1220.),
             ctx: Context::default(),
             time: 0.,
             output: FullOutput::default(),
@@ -31,7 +37,7 @@ impl Scene {
             Some(input) => input.take([1280, 1220], 1., self.time),
             None => RawInput {
                 time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 1220.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 ..Default::default()
             },
         };
@@ -84,6 +90,356 @@ impl Scene {
         self.press(end, false);
         self.settle();
     }
+
+    fn bar(&self, texture: egui::TextureId) -> Option<(usize, Rect)> {
+        fn face(shape: &Shape, id: egui::TextureId, width: f32) -> Option<&egui::epaint::Mesh> {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| face(shape, id, width)),
+                Shape::Mesh(m) if m.texture_id == id && m.calc_bounds().width() > width => Some(m),
+                _ => None,
+            }
+        }
+        let mut bars = self
+            .output
+            .shapes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| {
+                let m = face(&entry.shape, texture, self.size.x * 0.45)?;
+                Some((i, m))
+            });
+        let (i, mesh) = bars.next()?;
+        assert!(bars.next().is_none(), "a second bar escaped the Main layer");
+        if self.app.settings.transition_style == 1 {
+            for v in &mesh.vertices {
+                assert!((v.uv.to_vec2() * self.size - v.pos.to_vec2()).length() < 0.001);
+            }
+        }
+        Some((i, mesh.calc_bounds()))
+    }
+}
+
+#[test]
+fn settings_swipe_reveals_main_bar_below_the_outgoing_surface() {
+    use crate::gpu::{NAV_DOCKED, NAV_FLOATING, NAV_GLASS};
+    for (kind, texture) in [
+        ("glass", NAV_GLASS),
+        ("original", NAV_FLOATING),
+        ("docked", NAV_DOCKED),
+    ] {
+        let mut s = Scene::new(4);
+        s.size = vec2(360., 720.);
+        s.app.navigation(kind, true).unwrap();
+        s.app.link_feedback("Main notice");
+        s.settle();
+        let (_, rest) = s.bar(texture).unwrap();
+        let notice = s.label("Main notice").unwrap();
+        assert!(notice.y < rest.top());
+        s.click("Theme Settings");
+        s.frame(0.016, vec![]);
+        s.frame(0.09, vec![]);
+        assert!(s.bar(texture).unwrap().1.left() < rest.left());
+        assert!((s.label("Main notice").unwrap().y - notice.y).abs() < 1.);
+        s.settle();
+        assert!(s.bar(texture).is_none());
+        let start = pos2(24., 350.);
+        let short = pos2(104., start.y);
+        s.press(start, true);
+        s.frame(0.2, vec![Event::PointerMoved(short)]);
+        let (index, during) = s.bar(texture).unwrap();
+        assert!(during.left() < rest.left());
+        assert!((during.bottom() - rest.bottom()).abs() < 0.01);
+        assert!(
+            s.output.shapes[index + 1..].iter().any(|entry| {
+                matches!(&entry.shape, Shape::Rect(r)
+                if r.rect.left() > 0. && r.rect.left() < during.right()
+                    && r.rect.width() >= s.size.x - 1. && r.rect.bottom() >= s.size.y
+                    && r.fill.a() == 255)
+            }),
+            "{kind}: missing occluding surface"
+        );
+        s.press(short, false);
+        s.settle();
+        assert_eq!(s.app.settings.sub, 1);
+        assert!(s.bar(texture).is_none());
+        let end = pos2(308., start.y);
+        s.press(start, true);
+        s.frame(0.2, vec![Event::PointerMoved(end)]);
+        s.press(end, false);
+        assert_eq!(s.app.settings.sub, 0);
+        assert!(s.bar(texture).unwrap().1.left() < rest.left());
+        // A press begun on the exposed strip cannot become a tab activation
+        // when the returning page settles before the corresponding release.
+        s.press(rest.center(), true);
+        s.frame(0.8, vec![]);
+        s.press(rest.center(), false);
+        s.settle();
+        assert_eq!(s.app.page, 4);
+        assert_eq!(s.bar(texture).unwrap().1, rest);
+    }
+}
+
+#[test]
+fn settings_return_remeasures_the_active_scaffold_after_resize_or_style_change() {
+    use crate::gpu::{NAV_FLOATING, NAV_GLASS};
+    let mut s = Scene::new(5);
+    s.size = vec2(420., 840.);
+    s.app.transition_style(1);
+    s.app.link_feedback("Theme notice");
+    s.settle();
+    assert!(s.bar(NAV_GLASS).is_none());
+    let notice = s.label("Theme notice").unwrap();
+    s.app.settings.back();
+    s.frame(0.016, vec![]);
+    assert!((s.label("Theme notice").unwrap().y - notice.y).abs() < 1.);
+    s.frame(0.08, vec![]);
+    let (_, moving) = s.bar(NAV_GLASS).unwrap();
+    s.size = vec2(960., 720.);
+    s.frame(0.016, vec![]);
+    assert!(s.bar(NAV_GLASS).is_none());
+    s.app.navigation("original", false).unwrap();
+    s.size = vec2(320., 640.);
+    s.frame(0.016, vec![]);
+    assert!(s.bar(NAV_GLASS).is_none());
+    let (_, changed) = s.bar(NAV_FLOATING).unwrap();
+    assert!(changed.bottom() < moving.bottom());
+    s.settle();
+    assert!(s.bar(NAV_FLOATING).unwrap().1.left() > changed.left());
+}
+
+fn reverse_settings_swipe(
+    setup: impl Fn(&Context, bool),
+    mut capture: impl FnMut(String, &Context, FullOutput) -> crate::Result<()>,
+) -> crate::Result<()> {
+    use crate::gpu::{NAV_DOCKED, NAV_FLOATING, NAV_GLASS};
+    for (style, motion, dark) in [
+        (0, "slide", false),
+        (1, "cross", false),
+        (0, "slide-dark", true),
+        (1, "cross-dark", true),
+    ] {
+        for (kind, texture) in [
+            ("glass", NAV_GLASS),
+            ("original", NAV_FLOATING),
+            ("docked", NAV_DOCKED),
+        ] {
+            let mut s = Scene::themed(5, dark);
+            setup(&s.ctx, dark);
+            s.size = vec2(420., 840.);
+            s.app.navigation(kind, true)?;
+            s.app.transition_style(style);
+            let point = |x| pos2(x, 360.);
+            let button = |x, pressed| Event::PointerButton {
+                pos: point(x),
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut output = FullOutput::default();
+            let mut last_edge = s.size.x;
+            let mut sub = 1;
+            // Release still beyond halfway (243 / 420), with the last four
+            // samples travelling rapidly in the opposite direction.
+            for (dt, events, stage) in [
+                (0., vec![], None),
+                (0.04, vec![], None),
+                (
+                    0.02,
+                    vec![Event::PointerMoved(point(24.)), button(24., true)],
+                    None,
+                ),
+                (0.16, vec![Event::PointerMoved(point(365.))], None),
+                (0.016, vec![Event::PointerMoved(point(335.))], Some("drag")),
+                (0.016, vec![Event::PointerMoved(point(305.))], None),
+                (
+                    0.016,
+                    vec![Event::PointerMoved(point(275.)), button(275., false)],
+                    Some("reverse"),
+                ),
+                (0.06, vec![], Some("cancel")),
+                (0.9, vec![], Some("cancelled")),
+                // Release at the same x after a pause. With no reverse
+                // velocity this time the gesture must complete.
+                (
+                    0.02,
+                    vec![Event::PointerMoved(point(24.)), button(24., true)],
+                    None,
+                ),
+                (0.16, vec![Event::PointerMoved(point(275.))], None),
+                (0.2, vec![button(275., false)], Some("commit")),
+                (0.06, vec![], Some("progress")),
+                (0.9, vec![], Some("complete")),
+            ] {
+                s.frame(dt, events);
+                if stage == Some("commit") {
+                    sub = 0;
+                }
+                assert_eq!(
+                    (s.app.page, s.app.settings.sub),
+                    (4, sub),
+                    "{motion}-{kind}-{stage:?}"
+                );
+                if stage == Some("cancelled") {
+                    assert!(s.bar(texture).is_none());
+                    assert!(s.app.settings_nav.covers_main());
+                    last_edge = 0.;
+                } else if stage == Some("complete") {
+                    assert!(!s.app.settings_nav.covers_main());
+                    let (_, bar) = s.bar(texture).unwrap();
+                    assert!((bar.center().x - s.size.x / 2.).abs() < 1.);
+                } else if let Some(stage) = stage {
+                    let (index, rect) = s.bar(texture).expect("Main must still be visible");
+                    let shapes = &s.output.shapes;
+                    assert!(shapes[index].clip_rect.contains(rect.center()));
+                    assert_eq!(miuix::Colors::installed_in(&s.ctx).unwrap().dark, dark);
+                    // Measure the uncovered strip at mid-height, away from
+                    // the rounded corners and the fading outgoing content.
+                    let cover = shapes[index + 1..]
+                        .iter()
+                        .find_map(|entry| match &entry.shape {
+                            Shape::Rect(r)
+                                if r.fill.a() == 255
+                                    && r.rect.left() > 0.
+                                    && r.rect.height() > s.size.y * 0.85
+                                    && r.rect.width() > s.size.x * 0.85 =>
+                            {
+                                Some(r.rect.intersect(entry.clip_rect))
+                            }
+                            _ => None,
+                        })
+                        .expect("missing Theme Settings surface above Main");
+                    let edge = cover.left();
+                    assert!(edge > rect.left().max(0.) && edge < rect.right());
+                    assert!(
+                        if sub == 0 {
+                            edge > last_edge
+                        } else {
+                            edge < last_edge
+                        },
+                        "{motion}-{kind}-{stage}: {last_edge} -> {edge}"
+                    );
+                    last_edge = edge;
+                    if style == 0 {
+                        let shift = (edge - s.size.x) * 0.25;
+                        assert!((rect.center().x - s.size.x / 2. - shift).abs() < 1.);
+                    } else if sub == 1 {
+                        assert!(
+                            edge < s.size.x * 0.1 && cover.top() > 0. && cover.bottom() < s.size.y
+                        );
+                    }
+                    // The middle symbol follows its slot, including the dock's
+                    // new icon row. Its mask keeps local UVs, unlike the face.
+                    assert!(
+                        shapes[index + 1..].iter().any(|entry| {
+                            let Shape::Mesh(m) = &entry.shape else {
+                                return false;
+                            };
+                            let center = m.calc_bounds().center();
+                            matches!(m.texture_id, egui::TextureId::Managed(n) if n != 0)
+                                && m.vertices.len() == 4
+                                && (center.x - rect.center().x).abs() < 8.
+                                && rect.contains(center)
+                                && entry.clip_rect.contains(center)
+                                && m.vertices.iter().any(|v| v.uv == Pos2::ZERO)
+                                && m.vertices.iter().any(|v| v.uv == pos2(1., 1.))
+                        }),
+                        "{motion}-{kind}-{stage}: missing center icon"
+                    );
+                    if style == 1 {
+                        let marker = |entry: &egui::epaint::ClippedShape| {
+                            matches!(entry.shape, Shape::Callback(_))
+                        };
+                        assert!(shapes[..index].iter().any(marker));
+                        assert!(shapes[index + 1..].iter().any(marker));
+                    }
+                    if stage == "drag" && kind == "docked" {
+                        s.app.settings.nav_mode = 2;
+                    }
+                }
+                output.append(std::mem::take(&mut s.output));
+                if let Some(stage) = stage {
+                    capture(
+                        format!("{motion}-{kind}-{stage}.png"),
+                        &s.ctx,
+                        std::mem::take(&mut output),
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_reverse_fling_cancels_without_leaking_the_main_bar() -> crate::Result<()> {
+    reverse_settings_swipe(|_, _| {}, |_, _, _| Ok(()))
+}
+
+#[test]
+fn regrabbed_settings_return_accepts_the_first_tab_tap_and_retarget() {
+    use crate::gpu::{NAV_DOCKED, NAV_FLOATING, NAV_GLASS};
+    for style in [0, 1] {
+        for (kind, texture) in [
+            ("glass", NAV_GLASS),
+            ("original", NAV_FLOATING),
+            ("docked", NAV_DOCKED),
+        ] {
+            let mut s = Scene::new(5);
+            s.size = vec2(420., 840.);
+            s.app.navigation(kind, true).unwrap();
+            s.app.settings.nav_mode = 2;
+            s.app.transition_style(style);
+            s.settle();
+            // Each drag alone is short of halfway. UP follows a 200 ms
+            // pause, so only the sampled position can decide the result.
+            for (x, sub) in [(144., 1), (214., 0)] {
+                s.press(pos2(24., 360.), true);
+                let end = pos2(x, 360.);
+                s.frame(0.016, vec![Event::PointerMoved(end)]);
+                s.press(end, false);
+                assert_eq!(s.app.settings.sub, sub, "{style}/{kind} at {x}");
+                assert!(s.bar(texture).is_some());
+                // No settling frame: regrab the running cancellation.
+            }
+            // Draw the settled root exactly once, then use its first press.
+            s.frame(0.6, vec![]);
+            let (_, bar) = s.bar(texture).unwrap();
+            for index in [3, 4] {
+                let pos = bar.center() + vec2((index as f32 - 2.) * bar.width() / 5., 0.);
+                s.press(pos, true);
+                s.press(pos, false);
+                assert_eq!(s.app.page, index, "{style}/{kind}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn settings_return_frames() -> crate::Result<()> {
+    let dir = std::env::var_os("MIUIX_SETTINGS_RETURN_PNG").map(std::path::PathBuf::from);
+    if let Some(dir) = &dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut gpu = pollster::block_on(crate::gpu::Gpu::new(None))?;
+    let generation = gpu.generation.clone();
+    reverse_settings_swipe(
+        |ctx, dark| {
+            generation.install(ctx);
+            let _ = crate::gallery::Gallery::new(ctx, dark);
+        },
+        |name, ctx, output| {
+            if let Some(dir) = &dir {
+                return gpu.snapshot(&dir.join(name), [420, 840], ctx, output);
+            }
+            let data = gpu.readback([420, 840], ctx, output)?;
+            assert!(
+                data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255),
+                "{name}"
+            );
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -227,6 +583,48 @@ fn expanded_rail_is_excluded_and_swipe_back_follows_the_content_viewport() {
         assert_eq!(s.app.settings.sub, 0);
         assert_eq!(s.app.page, 4);
     }
+}
+
+#[test]
+fn settings_keeps_covered_lists_but_reopening_a_popped_detail_starts_at_the_top() {
+    let mut s = Scene::new(4);
+    let wide = vec2(1280., 540.);
+    s.size = wide;
+    s.ctx.style_mut(|style| style.animation_time = 0.);
+    s.settle();
+    let scroll = |s: &mut Scene, label: &str| {
+        let before = s.label(label).unwrap();
+        s.frame(
+            0.016,
+            vec![
+                Event::PointerMoved(before),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -6.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        s.settle();
+        let after = s.label(label).unwrap();
+        assert!(after.y < before.y - 5.);
+        (before.y, after.y)
+    };
+    let (_, main) = scroll(&mut s, "Theme Settings");
+    s.click("Theme Settings");
+    s.settle();
+    let (initial, detail) = scroll(&mut s, "Follow System");
+    s.size = vec2(420., 800.);
+    s.settle();
+    s.size = wide;
+    s.settle();
+    assert_eq!(s.label("Follow System").unwrap().y, detail);
+    s.app.settings.back();
+    s.settle();
+    assert_eq!(s.label("Theme Settings").unwrap().y, main);
+    s.click("Theme Settings");
+    s.settle();
+    assert_eq!(s.label("Follow System").unwrap().y, initial);
 }
 
 #[test]

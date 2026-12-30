@@ -47,53 +47,97 @@ fn rank(name: &str, query: &str) -> Option<usize> {
     substring
 }
 
+// Keep the three non-exact ranks only for the lifetime of an open search.
+// Draining them into the visible list preserves their backing allocations.
+#[derive(Default)]
+pub(super) struct Filter {
+    buckets: [Vec<Symbol>; 3],
+}
+
+impl Filter {
+    pub(super) fn search_into(&mut self, query: &str, result: &mut Vec<Symbol>) {
+        result.clear();
+        let query = query.trim();
+        if query.is_empty() {
+            return;
+        }
+        // Kotlin's ignoreCase compares single characters. These are the four
+        // non-ASCII characters whose JVM upper-then-lower case matches ASCII.
+        // Fold once per edit and keep the common ASCII path allocation-free.
+        let mut folded = String::new();
+        let query = if query.is_ascii() {
+            query
+        } else {
+            let mut start = 0;
+            for (index, c) in query.char_indices().filter(|(_, c)| !c.is_ascii()) {
+                let replacement = match c {
+                    '\u{0130}' | '\u{0131}' => 'i',
+                    '\u{017f}' => 's',
+                    '\u{212a}' => 'k',
+                    _ => return,
+                };
+                // Reject an unsupported character before copying an ASCII
+                // prefix, e.g. when a Chinese IME commits after Latin text.
+                folded.push_str(&query[start..index]);
+                folded.push(replacement);
+                start = index + c.len_utf8();
+            }
+            folded.push_str(&query[start..]);
+            folded.as_str()
+        };
+        // Search uses the generated source order, independent of the grid sections.
+        for &symbol in Symbol::ALL {
+            match rank(symbol.name(), query) {
+                Some(0) => result.push(symbol),
+                Some(i) => self.buckets[i - 1].push(symbol),
+                None => {}
+            }
+        }
+        result.reserve(self.buckets.iter().map(Vec::len).sum());
+        for group in &mut self.buckets {
+            result.append(group);
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn search(query: &str) -> Vec<Symbol> {
-    let query = query.trim();
-    if query.is_empty() {
-        return Vec::new();
-    }
-    // Kotlin's ignoreCase compares single characters. These are the four
-    // non-ASCII characters whose JVM upper-then-lower case matches ASCII.
-    // Fold once per edit and keep the common ASCII path allocation-free.
-    let mut folded = String::new();
-    let query = if query.is_ascii() {
-        query
-    } else {
-        for c in query.chars() {
-            folded.push(match c {
-                '\u{0130}' | '\u{0131}' => 'i',
-                '\u{017f}' => 's',
-                '\u{212a}' => 'k',
-                c if c.is_ascii() => c,
-                _ => return Vec::new(),
-            });
-        }
-        folded.as_str()
-    };
-    // Search uses the generated source order, independent of the grid sections.
-    let mut buckets = [const { Vec::new() }; 4];
-    for &symbol in Symbol::ALL {
-        if let Some(i) = rank(symbol.name(), query) {
-            buckets[i].push(symbol);
-        }
-    }
-    // Like filterIconIndices, keep a single matching bucket as-is. If
-    // several ranks matched, grow the first buffer once in source order.
-    let total: usize = buckets.iter().map(Vec::len).sum();
-    let mut groups = buckets.into_iter().filter(|group| !group.is_empty());
-    let Some(mut result) = groups.next() else {
-        return Vec::new();
-    };
-    result.reserve_exact(total - result.len());
-    for group in groups {
-        result.extend(group);
-    }
+    let mut result = Vec::new();
+    Filter::default().search_into(query, &mut result);
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warmed_search_reuses_all_rank_buffers_and_drops_old_hits() {
+        let mut filter = Filter::default();
+        let mut result = Vec::new();
+        let queries = [
+            "S", "Se", "Search", "Search__", "", "中文", "Se中", "in", "WİFİ",
+        ];
+        let expected = queries.map(|query| {
+            let folded = query.replace('İ', "i");
+            let mut hits = Symbol::ALL.to_vec();
+            hits.retain(|s| !folded.is_empty() && rank(s.name(), &folded).is_some());
+            hits.sort_by_key(|s| rank(s.name(), &folded));
+            filter.search_into(query, &mut result);
+            assert_eq!(result, hits);
+            hits
+        });
+        let buffer = |v: &Vec<Symbol>| (v.as_ptr(), v.capacity());
+        let output = buffer(&result);
+        let scratch = filter.buckets.each_ref().map(buffer);
+        for (query, expected) in queries.into_iter().zip(expected) {
+            filter.search_into(query, &mut result);
+            assert_eq!(result, expected);
+            assert_eq!(buffer(&result), output);
+            assert_eq!(filter.buckets.each_ref().map(buffer), scratch);
+            assert!(filter.buckets.iter().all(Vec::is_empty));
+        }
+    }
 
     #[test]
     fn search_prioritizes_exact_prefix_and_later_word_boundaries() {

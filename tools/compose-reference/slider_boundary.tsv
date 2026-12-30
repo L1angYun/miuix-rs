@@ -1,0 +1,14 @@
+name	kind	rtl	reverse	min	max	initial	upper	steps	mark	threshold	x	y
+reverse-out	h	false	true	0	100	12	-	0	10	0.02	102	14
+reverse-in	h	false	true	0	100	27	-	0	25	0.02	87	14
+rtl-in	h	true	false	0	100	27	-	0	25	0.02	87	14
+rtl-cancel	h	true	true	0	100	27	-	0	25	0.02	41	14
+vertical-rtl	v	true	false	0	100	12	-	0	10	0.02	14	102
+vertical-reverse	v	false	true	0	100	27	-	0	25	0.02	14	41
+step-h	h	false	false	0	1	0.16666667	-	2	0	0.02	35	14
+step-v	v	false	false	0	1	0.16666667	-	2	0	0.02	14	100
+range-out	range	false	false	0.1	0.9	0.236	0.85	0	0.22	0.02	31	14
+range-rtl-out	range	true	false	0.1	0.9	0.252	0.85	0	0.236	0.02	95	14
+range-rtl-step	range	true	false	0.1	0.9	0.53999996	0.85	9	0.5	0.02	59	14
+track-in	h	false	true	0	100	0	-	0	25	0.02	87	14
+track-out	h	false	true	0	100	100	-	0	10	0.02	102	14

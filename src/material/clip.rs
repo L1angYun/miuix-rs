@@ -10,6 +10,54 @@ use egui::{
     layers::ShapeIdx,
 };
 
+/// A host callback explicitly opting into the same convex clips as child meshes.
+/// Ordinary egui callbacks retain their original payload and scissor semantics.
+pub struct SurfacePaintCallback {
+    pub callback: egui::PaintCallback,
+    pub outline: Vec<Pos2>,
+    pub opacity: f32,
+}
+
+impl SurfacePaintCallback {
+    /// egui transforms the outer callback rectangle, leaving its payload alone.
+    pub fn outline_at(&self, rect: Rect) -> std::borrow::Cow<'_, [Pos2]> {
+        if rect == self.callback.rect {
+            return std::borrow::Cow::Borrowed(&self.outline);
+        }
+        let transform = egui::emath::RectTransform::from_to(self.callback.rect, rect);
+        std::borrow::Cow::Owned(self.outline.iter().map(|&p| transform * p).collect())
+    }
+}
+
+fn clip_callback(mut callback: egui::PaintCallback, edges: &[Edge]) -> Option<Shape> {
+    if let Some(mask) = callback.callback.downcast_ref::<SurfacePaintCallback>() {
+        let rect = callback.rect;
+        let mut points: Vec<_> = mask
+            .outline_at(rect)
+            .iter()
+            .map(|&pos| Vertex {
+                pos,
+                ..Default::default()
+            })
+            .collect();
+        clip_polygon(&mut points, &mut Vec::new(), edges);
+        if points.len() < 3 {
+            return None;
+        }
+        // Rebase at this layer. Further parents see the intersection, while
+        // any other occurrence of the original Arc keeps its own contour.
+        callback.callback = std::sync::Arc::new(SurfacePaintCallback {
+            callback: egui::PaintCallback {
+                rect,
+                callback: mask.callback.callback.clone(),
+            },
+            outline: points.into_iter().map(|v| v.pos).collect(),
+            opacity: mask.opacity,
+        });
+    }
+    Some(Shape::Callback(callback))
+}
+
 pub(super) fn convex_path(mut path: Vec<Pos2>, rect: Rect) -> Option<Vec<Pos2>> {
     path.dedup();
     if path.first() == path.last() {
@@ -168,7 +216,7 @@ fn clip_range(
         entry.shape = Shape::Vec(
             jobs.into_iter()
                 .filter_map(|job| match job.primitive {
-                    Primitive::Callback(callback) => Some(Shape::Callback(callback)),
+                    Primitive::Callback(callback) => clip_callback(callback, edges),
                     Primitive::Mesh(mesh) => {
                         let mesh = clip_mesh(&mesh, edges);
                         (!mesh.indices.is_empty()).then(|| Shape::mesh(mesh))
@@ -186,6 +234,42 @@ fn clip_range(
 }
 
 // Sutherland–Hodgman, retaining interpolated UVs and premultiplied colors.
+fn clip_polygon(polygon: &mut Vec<Vertex>, next: &mut Vec<Vertex>, edges: &[Edge]) {
+    for edge in edges {
+        if polygon.len() < 3 {
+            break;
+        }
+        if polygon.iter().all(|v| edge.inside(v.pos)) {
+            continue;
+        }
+        next.clear();
+        let mut a = polygon[polygon.len() - 1];
+        let mut da = edge.side(a.pos);
+        for &b in polygon.iter() {
+            let db = edge.side(b.pos);
+            // Crossing and inclusion share the exact same zero plane.
+            // An endpoint on the plane is emitted once by the db test.
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                let ratio = da / (da - db);
+                let interpolate =
+                    |a: f32, b: f32| (f64::from(a) * (1.0 - ratio) + f64::from(b) * ratio) as f32;
+                let t = ratio as f32;
+                next.push(Vertex {
+                    pos: egui::pos2(interpolate(a.pos.x, b.pos.x), interpolate(a.pos.y, b.pos.y)),
+                    uv: a.uv.lerp(b.uv, t),
+                    color: a.color.lerp_to_gamma(b.color, t),
+                });
+            }
+            if db <= 0.0 {
+                next.push(b);
+            }
+            a = b;
+            da = db;
+        }
+        std::mem::swap(polygon, next);
+    }
+}
+
 fn clip_mesh(mesh: &Mesh, edges: &[Edge]) -> Mesh {
     let mut out = Mesh::with_texture(mesh.texture_id);
     let mut polygon = Vec::with_capacity(8);
@@ -193,43 +277,7 @@ fn clip_mesh(mesh: &Mesh, edges: &[Edge]) -> Mesh {
     for tri in mesh.triangles() {
         polygon.clear();
         polygon.extend(tri.map(|i| mesh.vertices[i as usize]));
-        for edge in edges {
-            if polygon.len() < 3 {
-                break;
-            }
-            if polygon.iter().all(|v| edge.inside(v.pos)) {
-                continue;
-            }
-            next.clear();
-            let mut a = polygon[polygon.len() - 1];
-            let mut da = edge.side(a.pos);
-            for &b in &polygon {
-                let db = edge.side(b.pos);
-                // Crossing and inclusion share the exact same zero plane.
-                // An endpoint on the plane is emitted once by the db test.
-                if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
-                    let ratio = da / (da - db);
-                    let interpolate = |a: f32, b: f32| {
-                        (f64::from(a) * (1.0 - ratio) + f64::from(b) * ratio) as f32
-                    };
-                    let t = ratio as f32;
-                    next.push(Vertex {
-                        pos: egui::pos2(
-                            interpolate(a.pos.x, b.pos.x),
-                            interpolate(a.pos.y, b.pos.y),
-                        ),
-                        uv: a.uv.lerp(b.uv, t),
-                        color: a.color.lerp_to_gamma(b.color, t),
-                    });
-                }
-                if db <= 0.0 {
-                    next.push(b);
-                }
-                a = b;
-                da = db;
-            }
-            std::mem::swap(&mut polygon, &mut next);
-        }
+        clip_polygon(&mut polygon, &mut next, edges);
         if polygon.len() >= 3 {
             let first = out.vertices.len() as u32;
             out.vertices.extend_from_slice(&polygon);
@@ -245,6 +293,56 @@ fn clip_mesh(mesh: &Mesh, edges: &[Edge]) -> Mesh {
 mod tests {
     use super::*;
     use egui::{Color32, Vec2, pos2, vec2};
+
+    #[test]
+    fn only_opted_in_contours_follow_multiple_parent_clips() {
+        use egui::PaintCallback;
+        use std::sync::Arc;
+        let rect = Rect::from_min_max(Pos2::ZERO, pos2(8., 8.));
+        let raw = PaintCallback {
+            rect,
+            callback: Arc::new(()),
+        };
+        let marker = Arc::new(SurfacePaintCallback {
+            callback: raw.clone(),
+            outline: vec![
+                rect.left_top(),
+                rect.right_top(),
+                rect.right_bottom(),
+                rect.left_bottom(),
+            ],
+            opacity: 0.5,
+        });
+        let moved = Rect::from_min_max(pos2(4., 4.), pos2(20., 20.));
+        let child = PaintCallback {
+            rect: moved,
+            callback: marker.clone(),
+        };
+        let diagonal = edges(&[moved.left_top(), moved.right_top(), moved.left_bottom()]);
+        let left = edges(&[pos2(8., 4.), pos2(20., 4.), pos2(20., 20.), pos2(8., 20.)]);
+        let Some(Shape::Callback(first)) = clip_callback(child, &diagonal) else {
+            panic!()
+        };
+        let Some(Shape::Callback(second)) = clip_callback(first, &left) else {
+            panic!()
+        };
+        let clipped = second
+            .callback
+            .downcast_ref::<SurfacePaintCallback>()
+            .unwrap();
+        let crop = PreparedClip::new(&clipped.outline);
+        assert!(crop.contains(pos2(9., 6.)));
+        assert!(!crop.contains(pos2(6., 6.)));
+        assert!(!crop.contains(pos2(18., 18.)));
+        assert_eq!(clipped.callback.rect, moved);
+        assert_eq!(clipped.opacity, 0.5);
+        assert_eq!(marker.callback.rect, rect);
+        assert_eq!(marker.outline.len(), 4);
+        let Some(Shape::Callback(unchanged)) = clip_callback(raw.clone(), &diagonal) else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&unchanged.callback, &raw.callback));
+    }
 
     #[test]
     fn large_triangle_contains_its_own_diagonal_endpoints() {

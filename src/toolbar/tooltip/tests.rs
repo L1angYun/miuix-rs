@@ -92,6 +92,150 @@ fn a_late_wake_samples_the_actual_timeout_and_finishes_the_exit() {
 }
 
 #[test]
+fn a_fading_custom_tooltip_leaves_input_for_the_foreground() {
+    let ctx = Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let state = TooltipState::new("covered tooltip");
+    for (time, visible) in [(0., true), (0.4, true), (0.41, false)] {
+        frame(&ctx, time, vec![], |ui| {
+            RichTooltipBox::new("")
+                .state(state)
+                .visible(visible)
+                .attach_with(ui, &anchor(ui, 32.), |ui| ui.button("More"));
+        });
+    }
+    assert!(!state.is_open(&ctx) && state.is_visible(&ctx));
+    let mut events = key(Key::Escape);
+    events.push(Event::Ime(egui::ImeEvent::Commit("abc".into())));
+    frame(&ctx, 0.45, events, |ui| {
+        let trigger = anchor(ui, 32.);
+        trigger.request_focus();
+        ctx.input_mut(|i| i.smooth_scroll_delta = vec2(0., -8.));
+        RichTooltipBox::new("")
+            .state(state)
+            .visible(false)
+            .attach_with(ui, &trigger, |ui| {
+                assert!(!ui.is_enabled());
+                assert!(!ui.input_mut(crate::nav::take_discrete_back));
+                ui.input(|i| {
+                    assert!(i.events.is_empty() && i.raw.events.is_empty());
+                    assert_eq!(i.smooth_scroll_delta, Vec2::ZERO);
+                });
+                ui.button("More").request_focus();
+            })
+            .unwrap();
+        assert_eq!(ctx.memory(|m| m.focused()), Some(trigger.id));
+        assert!(ctx.input_mut(crate::nav::take_discrete_back));
+        ctx.input(|i| {
+            assert!(i.events.iter().any(|e| matches!(e, Event::Ime(_))));
+            assert_eq!(i.smooth_scroll_delta, vec2(0., -8.));
+        });
+    });
+}
+
+#[test]
+fn fading_tooltip_keeps_paint_without_occluding_the_parent_drag_in_either_viewport() {
+    use egui::ViewportId;
+    let ctx = Context::default();
+    ctx.set_embed_viewports(false);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let child = ViewportId::from_hash_of("settings");
+    let state = TooltipState::new("same anchor");
+    let draw = |viewport, time, visible, events| {
+        let mut raw = RawInput {
+            viewport_id: viewport,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 200.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        let mut center = Pos2::ZERO;
+        let mut dragged = false;
+        let output = ctx.run(raw, |ctx| {
+            if viewport == ViewportId::ROOT {
+                ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+            }
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let mut page = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with(("page", viewport)),
+                    Sense::drag(),
+                );
+                if visible {
+                    page.request_focus();
+                } else {
+                    assert!(page.has_focus());
+                }
+                page.mark_changed();
+                page.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, "Page"));
+                let announcements = ctx.output(|o| o.events.clone());
+                let wheel = ctx.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta));
+                let popup = RichTooltipBox::new("")
+                    .state(state)
+                    .visible(visible)
+                    .inside_margin(Vec2::ZERO)
+                    .attach_with(ui, &anchor(ui, 120.), |ui| {
+                        let mut row = ui.allocate_response(vec2(100., 44.), Sense::click());
+                        ui.painter().rect_filled(row.rect, 0., Color32::GREEN);
+                        if !visible {
+                            row.request_focus();
+                            row.mark_changed();
+                            row.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Button, false, "Closing")
+                            });
+                        }
+                    })
+                    .unwrap();
+                center = popup.response.rect.center();
+                if !visible {
+                    assert_eq!(ctx.memory(|m| m.focused()), Some(page.id));
+                    assert!(!announcements.is_empty());
+                    assert_eq!(ctx.output(|o| o.events.clone()), announcements);
+                    assert_eq!(
+                        ctx.input(|i| (i.raw_scroll_delta, i.smooth_scroll_delta)),
+                        wheel
+                    );
+                    if ctx.input(|i| i.pointer.any_pressed()) {
+                        assert_eq!(wheel.0, vec2(0., -8.));
+                        dragged = ctx.dragged_id() == Some(page.id);
+                    }
+                }
+            });
+        });
+        if !visible {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Rect(r)
+                if r.fill.g() > 0 && r.fill.r() == 0 && r.fill.b() == 0
+                    && r.rect.contains(center) && s.clip_rect.contains(center)))
+            );
+        }
+        (center, dragged)
+    };
+    for time in [0., 0.4] {
+        draw(ViewportId::ROOT, time, true, vec![]);
+        draw(child, time, true, vec![]);
+    }
+    let root_pos = draw(ViewportId::ROOT, 0.41, false, vec![]).0;
+    let child_pos = draw(child, 0.41, false, vec![]).0;
+    for (viewport, pos) in [(ViewportId::ROOT, root_pos), (child, child_pos)] {
+        let events = vec![
+            Event::PointerMoved(pos),
+            pointer(pos, true),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -8.),
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        assert!(draw(viewport, 0.43, false, events).1);
+    }
+}
+
+#[test]
 fn a_programmatic_timer_cannot_shorten_a_mouse_hover_on_the_same_anchor() {
     let ctx = no_motion();
     let state = TooltipState::new("hover priority");

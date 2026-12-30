@@ -683,7 +683,20 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, state: TrackPai
         StrokeKind::Inside,
     );
     let target = value.clamp(0., 1.);
-    let progress = slider_fraction(ui, hit.id.with("indicator"), target, state.dragging);
+    let id = hit.id.with("indicator");
+    let progress = if crate::Colors::installed(ui).is_some() {
+        // ColorPicker.kt uses the same animateFloatAsState clock as Slider.kt.
+        // A new channel value updates the color now, before the ring moves.
+        let (damping, stiffness) = if state.dragging {
+            (0.9, 1755.)
+        } else {
+            (0.96, 322.)
+        };
+        // Match the 0.0001 visibility threshold used by SliderMotion::fraction.
+        (crate::motion::target_spring(ui, id, target * 10., damping, stiffness) / 10.).clamp(0., 1.)
+    } else {
+        slider_fraction(ui, id, target, state.dragging)
+    };
     ui.data_mut(|d| d.insert_temp(hit.id.with("painted_progress"), progress));
     let (x, y) = if crate::typography::uses_platform_metrics(ui) {
         let scale = ui.pixels_per_point();
@@ -954,6 +967,79 @@ mod tests {
                 let y = (ring.center.y - rect.top()) * density;
                 let top = i as f32 * (height + gap);
                 assert!((y - top - 0.5 * height).abs() < 0.6);
+            }
+        }
+    }
+
+    #[test]
+    fn themed_hue_drag_updates_color_immediately_and_tracks_the_compose_frame_clock() {
+        // Replay color-hue.tsv at 60 Hz. Compose's 622 px strip starts at x=49.
+        const SCALE: f32 = 1.75;
+        let at = |x: f32| pos2((x - 49.) / SCALE, 23. / SCALE);
+        let button = |x, pressed| Event::PointerButton {
+            pos: at(x),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for (dark, initial, early, selected) in [
+            (false, 419.5, 301.5, Color32::from_rgb(103, 255, 52)),
+            (true, 417.5, 300.5, Color32::from_rgb(91, 247, 39)),
+        ] {
+            let ctx = crate::typography::test_metrics_context(true);
+            ctx.set_pixels_per_point(SCALE);
+            let mut color = crate::Colors::fixed(dark).apply(&ctx).primary;
+            for frame in 0..=60 {
+                let events = match frame {
+                    6 => vec![Event::PointerMoved(at(419.))],
+                    7 => vec![button(419., true)],
+                    9 => vec![Event::PointerMoved(at(370.))],
+                    10 => vec![Event::PointerMoved(at(300.))],
+                    11 => vec![Event::PointerMoved(at(240.))],
+                    12 => vec![button(240., false)],
+                    _ => vec![],
+                };
+                let out = ctx.run(
+                    RawInput {
+                        time: Some(f64::from(frame) / 60.),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            ui.add(
+                                ColorPicker::new(&mut color)
+                                    .color_space(ColorSpace::Hsv)
+                                    .width(622. / SCALE)
+                                    .show_preview(false),
+                            );
+                        });
+                    },
+                );
+                if frame >= 11 {
+                    assert_eq!(color, selected, "dark={dark} frame={frame}");
+                }
+                let expected = match frame {
+                    5 | 8 | 11 | 12 => initial,
+                    15 => early,
+                    21 => 239.5,
+                    60 => 240.5,
+                    _ => continue,
+                };
+                let x = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Circle(c) if c.stroke.color == Color32::WHITE => Some(c.center.x),
+                        _ => None,
+                    })
+                    .unwrap()
+                    * SCALE
+                    + 49.;
+                assert!(
+                    (x - expected).abs() < 0.01,
+                    "dark={dark} frame={frame}: x={x}"
+                );
             }
         }
     }

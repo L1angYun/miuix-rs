@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-const PAGE: usize = 512;
+pub(super) const PAGE: usize = 512;
 const LIMIT: usize = 3;
 const PAD: usize = 1;
 
@@ -362,32 +362,38 @@ impl<'a> Request<'a> {
             }
             self.font.as_ref()?
         };
-        let bb = font.glyph_bounding_box(ttf_parser::GlyphId(key.id))?;
-        if bb.x_min >= bb.x_max || bb.y_min >= bb.y_max {
-            return None;
-        }
-        // Preserve ab_glyph's scale order and signed subpixel rounding.
-        // Its bounds conversion needs no copy of the glyph's curves.
-        let height = f32::from(font.ascender()) - f32::from(font.descender());
-        let size = height * self.em / f32::from(font.units_per_em());
-        let scale = PxScaleFactor {
-            horizontal: size / height,
-            vertical: size / height,
-        };
-        let origin = point(f32::from(key.phase) * 0.25, 0.);
-        let bounds = Outline {
-            bounds: ab_glyph::Rect {
-                min: point(bb.x_min.into(), bb.y_max.into()),
-                max: point(bb.x_max.into(), bb.y_min.into()),
-            },
-            curves: Vec::new(),
-        }
-        .px_bounds(scale, origin);
-        Some((
-            GlyphId(key.id).with_scale_and_position(size, origin),
-            bounds,
-        ))
+        measure_glyph(font, self.em, key.id, key.phase)
     }
+}
+
+fn measure_glyph(
+    font: &ttf_parser::Face<'_>,
+    em: f32,
+    id: u16,
+    phase: u8,
+) -> Option<(Glyph, ab_glyph::Rect)> {
+    let bb = font.glyph_bounding_box(ttf_parser::GlyphId(id))?;
+    if bb.x_min >= bb.x_max || bb.y_min >= bb.y_max {
+        return None;
+    }
+    // Preserve ab_glyph's scale order and signed subpixel rounding.
+    // Its bounds conversion needs no copy of the glyph's curves.
+    let height = f32::from(font.ascender()) - f32::from(font.descender());
+    let size = height * em / f32::from(font.units_per_em());
+    let scale = PxScaleFactor {
+        horizontal: size / height,
+        vertical: size / height,
+    };
+    let origin = point(f32::from(phase) * 0.25, 0.);
+    let bounds = Outline {
+        bounds: ab_glyph::Rect {
+            min: point(bb.x_min.into(), bb.y_max.into()),
+            max: point(bb.x_max.into(), bb.y_min.into()),
+        },
+        curves: Vec::new(),
+    }
+    .px_bounds(scale, origin);
+    Some((GlyphId(id).with_scale_and_position(size, origin), bounds))
 }
 
 enum Lookup {
@@ -593,6 +599,58 @@ pub(super) fn row_shift(
         .get(right)
         .map_or_else(|| shaped.advance_pixels(em), |p| p.em * em);
     Some((begin - positions.first()?.em * em) + (end - begin) * align.to_factor())
+}
+
+// The longest signed i32 takes 11 glyphs. Leave room for formatted
+// units without allocating a glyph vector for every animation frame.
+pub(super) const MAX_SCALED_GLYPHS: usize = 16;
+
+pub(super) fn scaled_bitmap(
+    ctx: &Context,
+    face: &Arc<FontData>,
+    line: &Galley,
+    em: f32,
+    outline_em: f32,
+    phase: f32,
+    ink: u8,
+) -> Option<(ColorImage, Vec2)> {
+    let [row] = line.rows.as_slice() else {
+        return None;
+    };
+    let shaped = advances::cached(ctx, face, line.text())?;
+    if shaped.positions.len() != row.glyphs.len() {
+        return None;
+    }
+    let start = shaped.positions.first()?.em;
+    let shift = row_shift(line.job.halign, row, &shaped.positions, em, &shaped)?;
+    let offset = phase - shift;
+    let mut raster = desktop::Rasterizer::new(face, outline_em)?;
+    let mut glyphs: [_; MAX_SCALED_GLYPHS] =
+        std::array::from_fn(|_| (GlyphId(0).with_scale(0.), ab_glyph::Rect::default()));
+    let mut len = 0;
+    let mut bounds = Rect::NOTHING;
+    for (g, pos) in row.glyphs.iter().zip(shaped.positions.iter()) {
+        if g.chr == ' ' || g.chr == '\u{3000}' {
+            continue;
+        }
+        if pos.id == 0 {
+            return None;
+        }
+        // Resolve each phase at the scaled pen. Translate the integer
+        // bounds afterwards, just as for a separately painted atlas tile.
+        let (x, phase) = quarter((pos.em - start) * em + offset);
+        let (mut glyph, mut bb) = measure_glyph(&raster.font, outline_em, pos.id, phase)?;
+        glyph.position.x += x;
+        bb.min.x += x;
+        bb.max.x += x;
+        bounds = bounds.union(Rect::from_min_max(
+            pos2(bb.min.x, bb.min.y),
+            pos2(bb.max.x, bb.max.y),
+        ));
+        *glyphs.get_mut(len)? = (glyph, bb);
+        len += 1;
+    }
+    raster.draw(glyphs[..len].iter().map(|(g, bb)| (g, *bb)), bounds, ink)
 }
 
 /// Build all meshes before painting any of them. If a glyph is missing,

@@ -15,6 +15,10 @@
 //! # }
 //! ```
 
+use crate::{
+    SpringSpec,
+    glass::{GlassEasing, GlassTween},
+};
 use egui::{
     Event, Key, PointerButton, Pos2, Rect, Response, Shape, Ui, Vec2, emath::TSTransform,
     epaint::Primitive, layers::ShapeIdx, pos2, vec2,
@@ -34,7 +38,57 @@ pub enum PressFeedbackType {
     Tilt,
 }
 
-/// A surface press effect with adjustable strength and spring response.
+/// Timing shared by press, hold, release and cancellation. Pass a [SpringSpec]
+/// or [GlassTween] directly to [PressFeedback::animation_spec], or use
+/// [Self::tween] for a custom curve.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PressAnimationSpec(Timing);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Timing {
+    Spring(SpringSpec),
+    Tween(GlassTween, Option<Curve>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Curve(fn(f32) -> f32);
+
+impl PartialEq for Curve {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
+impl From<SpringSpec> for PressAnimationSpec {
+    fn from(spec: SpringSpec) -> Self {
+        Self(Timing::Spring(spec))
+    }
+}
+
+impl From<GlassTween> for PressAnimationSpec {
+    fn from(spec: GlassTween) -> Self {
+        Self(Timing::Tween(spec, None))
+    }
+}
+
+impl PressAnimationSpec {
+    /// Ease a fraction of the elapsed duration after the delay. A zero
+    /// duration snaps at the end of the delay. The curve should map 0 to 0
+    /// and 1 to 1. Intermediate values may overshoot. If the squared magnitude
+    /// of a sample overflows or is nonfinite, progress falls back to linear.
+    /// Use a function or a noncapturing closure.
+    #[must_use]
+    pub const fn tween(duration_ms: u32, delay_ms: u32, easing: fn(f32) -> f32) -> Self {
+        let clock = GlassTween {
+            duration_ms,
+            delay_ms,
+            easing: GlassEasing::Linear,
+        };
+        Self(Timing::Tween(clock, Some(Curve(easing))))
+    }
+}
+
+/// A surface press effect with adjustable strength and timing.
 /// The target applies to cards up to 160 points on their longest side.
 /// Larger cards attenuate both effects without changing their hit bounds.
 ///
@@ -47,12 +101,17 @@ pub enum PressFeedbackType {
 ///     .show(ui, |ui| ui.label("Details"));
 /// # }
 /// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PressFeedback {
     pub(crate) kind: PressFeedbackType,
     amount: f32,
-    damping: f32,
-    stiffness: f32,
+    spec: PressAnimationSpec,
+}
+
+impl Default for PressFeedback {
+    fn default() -> Self {
+        Self::new(PressFeedbackType::None)
+    }
 }
 
 impl PressFeedback {
@@ -66,8 +125,11 @@ impl PressFeedback {
         Self {
             kind,
             amount,
-            damping,
-            stiffness,
+            spec: PressAnimationSpec(Timing::Spring(SpringSpec {
+                damping_ratio: damping,
+                stiffness,
+                visibility_threshold: None,
+            })),
         }
     }
 
@@ -92,17 +154,42 @@ impl PressFeedback {
 
     /// Use a unit-mass spring with a positive, finite damping ratio and stiffness.
     /// A ratio of one is critically damped. Higher values produce overdamping.
-    /// Invalid pairs leave the current spring unchanged.
+    /// Invalid pairs leave the current timing unchanged.
     #[must_use]
-    pub fn spring(mut self, damping_ratio: f32, stiffness: f32) -> Self {
-        if damping_ratio.is_finite()
-            && damping_ratio > 0.
-            && stiffness.is_finite()
-            && stiffness > 0.
+    pub fn spring(self, damping_ratio: f32, stiffness: f32) -> Self {
+        self.animation_spec(SpringSpec {
+            damping_ratio,
+            stiffness,
+            visibility_threshold: None,
+        })
+    }
+
+    /// Use the same animation for entering and leaving a press. A new
+    /// target starts from the current value. Springs also retain velocity.
+    /// An explicit spring visibility threshold is in scale units for Sink
+    /// or degrees for Tilt. Invalid spring parameters leave the effect unchanged.
+    ///
+    /// ```
+    /// use miuix::{PressFeedback, fast_out_slow_in, folme_spring};
+    /// use miuix::glass::GlassMotion;
+    /// use miuix::press_feedback::PressAnimationSpec;
+    /// let sink = PressFeedback::sink(0.92)
+    ///     .animation_spec(PressAnimationSpec::tween(160, 20, fast_out_slow_in));
+    /// let tilt = PressFeedback::tilt(6.).animation_spec(GlassMotion::nav_content());
+    /// let spring = sink.animation_spec(folme_spring(0.8, 0.3, Some(0.001)));
+    /// ```
+    #[must_use]
+    pub fn animation_spec(mut self, spec: impl Into<PressAnimationSpec>) -> Self {
+        let spec = spec.into();
+        let valid = |x: f32| x.is_finite() && x > 0.;
+        if let Timing::Spring(s) = spec.0
+            && !(valid(s.damping_ratio)
+                && valid(s.stiffness)
+                && s.visibility_threshold.is_none_or(valid))
         {
-            self.damping = damping_ratio;
-            self.stiffness = stiffness;
+            return self;
         }
+        self.spec = spec;
         self
     }
 }
@@ -305,17 +392,30 @@ impl Motion {
         if input.tap {
             self.tap_frame = Some(frame);
         }
+        let keyboard = self.keys.contains(&true);
         if let Some(origin) = input.pointer_start {
             self.direction = direction(rect, origin);
-        } else if !self.pointer && (input.tap || input.key_start.contains(&true)) {
+        } else if !self.pointer && (input.tap || keyboard) {
+            // A key can outlive the pointer that temporarily owned the pivot.
             self.direction = direction(rect, rect.center());
         }
-        self.pointer || self.keys.contains(&true) || self.tap_frame == Some(frame)
+        self.pointer || keyboard || self.tap_frame == Some(frame)
     }
 
     // Exact unit-mass spring. Retain both axis velocities when
     // releasing early or pressing again during the return stroke.
     pub(crate) fn advance(&mut self, target: Vec2, dt: f32, damping: f32, stiffness: f32) {
+        self.advance_to(target, dt, damping, stiffness, 1e-6);
+    }
+
+    fn advance_to(
+        &mut self,
+        target: Vec2,
+        dt: f32,
+        damping: f32,
+        stiffness: f32,
+        threshold_sq: f32,
+    ) {
         if dt <= 0. {
             return;
         }
@@ -359,8 +459,8 @@ impl Motion {
         }
         if !self.position.is_finite()
             || !self.velocity.is_finite()
-            || ((self.position - target).length_sq() < 1e-6
-                && self.velocity.length_sq() <= 1e-6 * stiffness)
+            || ((self.position - target).length_sq() < threshold_sq
+                && self.velocity.length_sq() <= threshold_sq * stiffness)
         {
             self.position = target;
             self.velocity = Vec2::ZERO;
@@ -374,41 +474,96 @@ impl Motion {
 struct FeedbackMotion {
     effect: PressFeedback,
     motion: Motion,
+    // Only the final layout pass determines the destination of the next interval.
+    requested: Vec2,
+    sampled_at: f64,
+    clock_reset: bool,
     target: Vec2,
     started: f64,
     start_position: Vec2,
     start_velocity: Vec2,
+    // An overshooting easing may pass the target before its clock ends.
+    tween_pending: bool,
 }
 
 impl FeedbackMotion {
+    fn is_animating(&self) -> bool {
+        self.motion.position != self.requested
+            || self.motion.velocity != Vec2::ZERO
+            || (self.tween_pending && self.target == self.requested)
+    }
+
     fn sample(&mut self, target: Vec2, now: f64, animate: bool, frame: u64) {
+        let fresh = self.motion.frame != Some(frame);
+        // A discarded egui pass can temporarily change hold_down. Commit the
+        // previous frame's final request at its original timestamp, so a retry
+        // cannot restart an in-flight delay, easing curve or spring.
+        if fresh {
+            self.clock_reset = !now.is_finite()
+                || !self.sampled_at.is_finite()
+                || (self.motion.frame.is_some() && now < self.sampled_at);
+            if self.target != self.requested {
+                self.target = self.requested;
+                self.started = self.sampled_at;
+                self.start_position = self.motion.position;
+                self.start_velocity = self.motion.velocity;
+                self.tween_pending = false;
+            }
+            self.sampled_at = now;
+        }
+        let snap = !animate
+            || self.clock_reset
+            || matches!(self.effect.spec.0, Timing::Tween(clock, _)
+                if clock.duration_ms == 0 && clock.delay_ms == 0);
+        let advance = fresh && self.is_animating();
         let m = &mut self.motion;
-        let snap = !animate || !now.is_finite() || !self.started.is_finite() || now < self.started;
         if snap {
+            self.target = target;
+            self.tween_pending = false;
             m.position = target;
             m.velocity = Vec2::ZERO;
-        } else if m.frame != Some(frame) && (m.position != self.target || m.velocity != Vec2::ZERO)
-        {
-            // Compose FloatSpringSpec samples whole milliseconds. Quantize
-            // total play time, so e.g. six 60 Hz intervals still give 100 ms.
-            let ms = (((now - self.started) * 1e9).round() as u64) / 1_000_000;
-            m.position = self.start_position;
-            m.velocity = self.start_velocity;
-            m.advance(
-                self.target,
-                ms as f32 * 0.001,
-                self.effect.damping,
-                self.effect.stiffness,
-            );
+        } else if advance {
+            let ns = ((now - self.started) * 1e9).round() as u64;
+            match self.effect.spec.0 {
+                Timing::Spring(s) => {
+                    // FloatSpringSpec samples total play time in whole milliseconds.
+                    let dt = (ns / 1_000_000) as f32 * 0.001;
+                    m.position = self.start_position;
+                    m.velocity = self.start_velocity;
+                    if let Some(limit) = s.visibility_threshold {
+                        // FeedbackMotion tracks unit displacement before size attenuation.
+                        let limit = (limit / self.effect.amount.abs())
+                            .powi(2)
+                            .max(f32::MIN_POSITIVE);
+                        m.advance_to(self.target, dt, s.damping_ratio, s.stiffness, limit);
+                    } else {
+                        m.advance(self.target, dt, s.damping_ratio, s.stiffness);
+                    }
+                }
+                Timing::Tween(clock, curve) => {
+                    let delay = u64::from(clock.delay_ms) * 1_000_000;
+                    self.tween_pending = ns < delay + u64::from(clock.duration_ms) * 1_000_000;
+                    m.position = if !self.tween_pending {
+                        self.target
+                    } else if ns <= delay {
+                        self.start_position
+                    } else {
+                        let fraction = clock.progress(ns as f64 * 1e-9);
+                        let progress = curve.map_or(fraction, |Curve(f)| f(fraction));
+                        let delta = self.target - self.start_position;
+                        let sample = self.start_position + delta * progress;
+                        // A finite but extreme negative overshoot can otherwise
+                        // overflow even a small card's paint transform.
+                        if sample.length_sq().is_finite() {
+                            sample
+                        } else {
+                            self.start_position + delta * fraction
+                        }
+                    };
+                }
+            }
         }
-        // The elapsed interval belonged to the previous target. A press,
-        // release or reversal starts at the just-sampled value, at time zero.
-        if snap || self.target != target {
-            self.target = target;
-            self.started = now;
-            self.start_position = m.position;
-            self.start_velocity = m.velocity;
-        }
+        self.requested = target;
         m.frame = Some(frame);
     }
 }
@@ -429,11 +584,12 @@ impl PressFeedback {
         }
         // An untouched visible card needs no Motion entry or input scan.
         // A released tilt can still own a pivot for a later external hold.
-        if !held
+        let previous = ui.data(|data| data.get_temp::<FeedbackMotion>(id));
+        if previous.is_none()
+            && !held
             && !response.is_pointer_button_down_on()
             && !response.clicked()
             && !response.has_focus()
-            && ui.data(|data| data.get_temp::<FeedbackMotion>(id).is_none())
         {
             return;
         }
@@ -441,40 +597,33 @@ impl PressFeedback {
         let now = ui.input(|i| i.time);
         let input = PressInput::read(response);
         let animate = ui.style().animation_time > 0.;
-        let (state, target) = ui.data_mut(|data| {
-            let state = data.get_temp_mut_or_default::<FeedbackMotion>(id);
-            // Pressable.kt replaces the indication node when its factory
-            // changes. Never carry an old tilt or velocity into the new one.
-            if state.effect != self
-                || state
-                    .motion
-                    .frame
-                    .is_some_and(|last| frame.saturating_sub(last) > 1)
-            {
-                *state = FeedbackMotion {
-                    effect: self,
-                    started: now,
-                    ..Default::default()
-                };
-            }
-            let pressed = state.motion.pressed(input, rect, frame);
-            let target = if !pressed && !held {
-                Vec2::ZERO
-            } else if self.kind == PressFeedbackType::Sink {
-                Vec2::X
-            } else {
-                // HoldDown keeps an established tilt. It cannot choose a
-                // corner before the first pointer or keyboard interaction.
-                state.motion.direction
-            };
-            state.sample(target, now, animate, frame);
-            (state.motion, target)
-        });
+        // Pressable.kt replaces the indication node when its factory changes.
+        // Sample user easing outside egui's context lock.
+        let mut feedback = previous
+            .filter(|s| {
+                s.effect == self
+                    && s.motion
+                        .frame
+                        .is_some_and(|last| frame.saturating_sub(last) <= 1)
+            })
+            .unwrap_or_else(|| FeedbackMotion {
+                effect: self,
+                ..Default::default()
+            });
+        let pressed = feedback.motion.pressed(input, rect, frame);
+        let target = if !pressed && !held {
+            Vec2::ZERO
+        } else if self.kind == PressFeedbackType::Sink {
+            Vec2::X
+        } else {
+            // A hold retains the last tilt, but cannot pick the initial pivot.
+            feedback.motion.direction
+        };
+        feedback.sample(target, now, animate, frame);
+        ui.data_mut(|data| *data.get_temp_mut_or_default::<FeedbackMotion>(id) = feedback);
+        let state = feedback.motion;
         // Even with reduced motion, a one-frame tap needs a repaint to reset.
-        if state.tap_frame == Some(frame)
-            || state.position != target
-            || state.velocity != Vec2::ZERO
-        {
+        if state.tap_frame == Some(frame) || feedback.is_animating() {
             ui.ctx().request_repaint();
         }
         if state.position == Vec2::ZERO {
@@ -893,13 +1042,19 @@ mod tests {
         assert_eq!(tilt.spring(f32::INFINITY, 400.), tilt);
         let effect = sink.spring(1., 400.);
         let mut m = Motion::default();
-        m.advance(Vec2::X, 0.05, effect.damping, effect.stiffness);
+        let Timing::Spring(s) = effect.spec.0 else {
+            unreachable!()
+        };
+        m.advance(Vec2::X, 0.05, s.damping_ratio, s.stiffness);
         let e = std::f32::consts::E;
         assert!((m.position.x - (1. - 2. / e)).abs() < 1e-6);
         assert!((m.velocity.x - 20. / e).abs() < 1e-5);
         let effect = tilt.spring(1.25, 400.);
         let mut m = Motion::default();
-        m.advance(Vec2::X, 0.1, effect.damping, effect.stiffness);
+        let Timing::Spring(s) = effect.spec.0 else {
+            unreachable!()
+        };
+        m.advance(Vec2::X, 0.1, s.damping_ratio, s.stiffness);
         // Roots -10 and -40 for a step from rest.
         assert!((m.position.x - (1. - (4. / e - e.powi(-4)) / 3.)).abs() < 1e-6);
         assert!((m.velocity.x - 40. * (1. / e - e.powi(-4)) / 3.).abs() < 1e-5);
@@ -968,65 +1123,339 @@ mod tests {
     }
 
     #[test]
+    fn custom_tween_scales_both_cards_on_hold_release_and_repress() {
+        for glass in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.2);
+            let effect =
+                PressFeedback::sink(0.85).animation_spec(PressAnimationSpec::tween(100, 20, |x| {
+                    crate::AccelerateEasing::default().transform(x)
+                }));
+            for (time, held, progress) in [
+                (0_f64, true, 0_f32),
+                (0.02, true, 0.),
+                (0.07, true, 0.25),
+                (0.12, true, 1.),
+                (0.20, false, 1.),
+                (0.22, false, 1.),
+                (0.27, true, 0.75),
+                (0.34, true, 0.8125),
+                (0.39, true, 1.),
+                (0.40, false, 1.),
+                (0.52, false, 0.),
+            ] {
+                // At 320 points the 15% sink attenuates to 10%.
+                let _ =
+                    check_card_frame(&ctx, glass, effect, held, Some(time), 1. - progress * 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn delayed_keyboard_tween_survives_a_discarded_release_and_repress() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SAMPLES: AtomicUsize = AtomicUsize::new(0);
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.2);
+        let effect =
+            PressFeedback::sink(0.9).animation_spec(PressAnimationSpec::tween(100, 20, |t| {
+                SAMPLES.fetch_add(1, Ordering::Relaxed);
+                t * t
+            }));
+        let draw = |time, events, held: bool, reflow: bool| {
+            let input = RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(240., 160.))),
+                events,
+                ..Default::default()
+            };
+            let mut result = None;
+            let output = ctx.run(input, |ctx| {
+                let discard = reflow && ctx.current_pass_index() == 0;
+                CentralPanel::default().show(ctx, |ui| {
+                    let hit = Card::new()
+                        .press_feedback_with(effect)
+                        .hold_down(if discard { !held } else { held })
+                        .show(ui, |ui| ui.allocate_space(vec2(120., 80.)))
+                        .response;
+                    let id = hit.id.with("press_feedback");
+                    let state = ui
+                        .data(|d| d.get_temp::<FeedbackMotion>(id))
+                        .unwrap_or_default();
+                    result = Some((hit, state.motion.position.x));
+                });
+                if discard {
+                    ctx.request_discard("Remeasure external hold");
+                }
+            });
+            assert_eq!(
+                output.platform_output.num_completed_passes,
+                if reflow { 2 } else { 1 }
+            );
+            result.unwrap()
+        };
+        draw(0., vec![], false, false).0.request_focus();
+        assert_eq!(draw(1., vec![key(Key::Space, true)], false, true).1, 0.);
+        // The first pass releases the key, but the final pass hands it off
+        // to an external hold. The original 20 ms delay must not restart.
+        let (_, during) = draw(1.06, vec![key(Key::Space, false)], true, true);
+        assert!((during - 0.16).abs() < 1e-6);
+        assert_eq!(SAMPLES.load(Ordering::Relaxed), 1);
+        assert_eq!(draw(1.07, vec![], true, false).1, 0.25);
+        assert_eq!(draw(1.12, vec![], false, false).1, 1.);
+        assert_eq!(draw(1.19, vec![key(Key::Enter, true)], false, true).1, 0.75);
+        assert_eq!(draw(1.26, vec![], false, false).1, 0.8125);
+        assert_eq!(draw(100., vec![key(Key::Enter, false)], false, false).1, 1.);
+        assert_eq!(draw(200., vec![], false, false).1, 0.);
+        assert_eq!(SAMPLES.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_held_key_recovers_its_tilt_after_the_pointer_ends() {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(120., 60.));
+        for cancelled in [false, true] {
+            let mut motion = Motion::default();
+            let key_down = [false, true];
+            let both = PressInput {
+                key_down,
+                key_start: key_down,
+                pointer_down: true,
+                pointer_start: Some(rect.left_top()),
+                ..Default::default()
+            };
+            assert!(motion.pressed(both, rect, 0));
+            assert_eq!(motion.direction, vec2(1., -1.));
+            let keyboard = PressInput {
+                key_down,
+                pointer_cancelled: cancelled,
+                ..Default::default()
+            };
+            assert!(motion.pressed(keyboard, rect, 1));
+            assert_eq!(motion.direction, vec2(-1., 1.));
+        }
+    }
+
+    #[test]
+    fn rewind_within_a_tween_snaps_and_large_gaps_skip_the_callback() {
+        let mut state = FeedbackMotion {
+            effect: PressFeedback::sink(0.9).animation_spec(PressAnimationSpec::tween(
+                100,
+                20,
+                |x| x,
+            )),
+            ..Default::default()
+        };
+        state.sample(Vec2::X, 3., true, 0);
+        state.sample(Vec2::X, 3.07, true, 1);
+        assert_eq!(state.motion.position.x, 0.5);
+        // The clock discontinuity applies to every pass of this frame.
+        state.sample(Vec2::ZERO, 3.04, true, 2);
+        assert_eq!(state.motion.position, Vec2::ZERO);
+        state.sample(Vec2::X, 3.04, true, 2);
+        assert_eq!(state.motion.position, Vec2::X);
+        assert!(!state.is_animating());
+        state.sample(Vec2::ZERO, 3.05, true, 3);
+        state.sample(Vec2::ZERO, 3.12, true, 4);
+        assert_eq!(state.motion.position.x, 0.5);
+        state.sample(Vec2::ZERO, 3., true, 5);
+        assert_eq!(state.motion.position, Vec2::ZERO);
+        assert!(!state.is_animating());
+
+        let mut long = FeedbackMotion {
+            effect: PressFeedback::sink(0.9).animation_spec(PressAnimationSpec::tween(
+                u32::MAX,
+                u32::MAX,
+                |_| panic!("not inside the easing interval"),
+            )),
+            ..Default::default()
+        };
+        long.sample(Vec2::X, 0., true, 0);
+        long.sample(Vec2::X, 4_000_000., true, 1);
+        assert_eq!(long.motion.position, Vec2::ZERO);
+        assert!(long.is_animating());
+        long.sample(Vec2::X, 1e20, true, 2);
+        assert_eq!(long.motion.position, Vec2::X);
+        assert!(!long.is_animating());
+    }
+
+    #[test]
+    fn unsafe_custom_overshoot_falls_back_before_transforming_the_card() {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.2);
+        let effect =
+            PressFeedback::sink(0.85).animation_spec(PressAnimationSpec::tween(100, 0, |t| {
+                if t < 0.5 {
+                    f32::NAN
+                } else if t == 0.5 {
+                    f32::INFINITY
+                } else {
+                    f32::MIN
+                }
+            }));
+        for (time, scale) in [
+            (0., 1.),
+            (0.025, 0.975),
+            (0.05, 0.95),
+            (0.075, 0.925),
+            (0.1, 0.9),
+        ] {
+            let _ = check_card_frame(&ctx, false, effect, true, Some(time), scale);
+        }
+    }
+
+    #[test]
+    fn tween_redirects_both_tilt_axes_and_obeys_delay_snap_and_reduced_motion() {
+        let mut state = FeedbackMotion {
+            effect: PressFeedback::tilt(8.).animation_spec(crate::glass::GlassMotion::fade_in()),
+            ..Default::default()
+        };
+        let tilt = vec2(1., -1.);
+        state.sample(tilt, 1., true, 0);
+        state.sample(-tilt, 1.04, true, 1);
+        assert_eq!(state.motion.position, tilt * 0.5);
+        state.sample(-tilt, 1.08, true, 2);
+        assert_eq!(state.motion.position, tilt * -0.25);
+        state.sample(-tilt, 1.10, true, 2);
+        assert_eq!(state.motion.position, tilt * -0.25);
+        state.sample(-tilt, 1.12, true, 3);
+        assert_eq!(state.motion.position, -tilt);
+        assert!(!state.tween_pending);
+        state.sample(Vec2::ZERO, 1.13, false, 4);
+        assert_eq!(state.motion.position, Vec2::ZERO);
+        assert!(!state.tween_pending);
+
+        for delay in [0, 25] {
+            let mut state = FeedbackMotion {
+                effect: PressFeedback::sink(0.9).animation_spec(PressAnimationSpec::tween(
+                    0,
+                    delay,
+                    |x| x,
+                )),
+                ..Default::default()
+            };
+            state.sample(Vec2::X, 2., true, 0);
+            assert_eq!(state.is_animating(), delay != 0);
+            assert_eq!(
+                state.motion.position,
+                if delay == 0 { Vec2::X } else { Vec2::ZERO }
+            );
+            state.sample(Vec2::X, 2.025, true, 1);
+            assert_eq!(state.motion.position, Vec2::X);
+            assert!(!state.tween_pending);
+        }
+    }
+
+    #[test]
+    fn easing_can_cross_the_target_before_completion_and_springs_can_replace_it() {
+        let spec = PressAnimationSpec::tween(100, 0, |x| 3. * x - 2. * x * x);
+        let effect = PressFeedback::sink(0.9).animation_spec(spec);
+        let mut state = FeedbackMotion {
+            effect,
+            ..Default::default()
+        };
+        state.sample(Vec2::X, 0., true, 0);
+        state.sample(Vec2::X, 0.05, true, 1);
+        assert_eq!(state.motion.position, Vec2::X);
+        assert!(state.tween_pending);
+        state.sample(Vec2::X, 0.075, true, 2);
+        assert_eq!(state.motion.position.x, 1.125);
+        state.sample(Vec2::X, 0.1, true, 3);
+        assert_eq!(state.motion.position, Vec2::X);
+        assert!(!state.tween_pending);
+
+        let spring = SpringSpec {
+            damping_ratio: 1.,
+            stiffness: 400.,
+            visibility_threshold: None,
+        };
+        assert_eq!(effect.animation_spec(spring), effect.spring(1., 400.));
+        assert_eq!(effect.spring(0., 400.), effect);
+        let at_200_ms = |limit| {
+            let mut state = FeedbackMotion {
+                effect: effect.animation_spec(SpringSpec {
+                    visibility_threshold: limit,
+                    ..spring
+                }),
+                ..Default::default()
+            };
+            state.sample(Vec2::X, 0., true, 0);
+            state.sample(Vec2::X, 0.2, true, 1);
+            state.motion.position.x
+        };
+        assert!((at_200_ms(None) - (1. - 5. * (-4_f32).exp())).abs() < 1e-6);
+        assert_eq!(at_200_ms(Some(0.02)), 1.);
+    }
+
+    // Exercise both renderers and measure a child's painted radius, not just
+    // the state stored by the indication.
+    fn check_card_frame(
+        ctx: &Context,
+        glass: bool,
+        effect: PressFeedback,
+        held: bool,
+        time: Option<f64>,
+        scale: f32,
+    ) -> Option<FeedbackMotion> {
+        let input = RawInput {
+            time,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 240.))),
+            ..Default::default()
+        };
+        let mut motion = None;
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let child = |ui: &mut Ui| {
+                        let (_, rect) = ui.allocate_space(vec2(200., 60.));
+                        ui.painter().circle_filled(rect.center(), 10., Color32::RED)
+                    };
+                    let card = if glass {
+                        crate::GlassCard::new()
+                            .press_feedback_with(effect)
+                            .hold_down(held)
+                            .show(ui, child)
+                    } else {
+                        Card::new()
+                            .press_feedback_with(effect)
+                            .hold_down(held)
+                            .show(ui, child)
+                    };
+                    assert_eq!(card.response.rect.width(), 320.);
+                    assert!(card.response.sense.senses_click());
+                    let id = card.response.id.with("press_feedback");
+                    motion = ui.data(|d| d.get_temp::<FeedbackMotion>(id));
+                    let layer = ui.layer_id();
+                    ctx.graphics(|g| {
+                        let entry = g
+                            .get(layer)
+                            .unwrap()
+                            .all_entries()
+                            .nth(card.inner.0)
+                            .unwrap();
+                        let Shape::Circle(c) = &entry.shape else {
+                            panic!("interior circle missing")
+                        };
+                        assert!((c.radius - 10. * scale).abs() < 1e-5, "{glass} at {time:?}");
+                    });
+                });
+        });
+        motion
+    }
+
+    #[test]
     fn idle_cards_skip_motion_and_both_materials_scale_the_child_on_hold() {
         for glass in [false, true] {
             let ctx = Context::default();
             ctx.style_mut(|s| s.animation_time = 0.);
             let effect = PressFeedback::sink(0.85);
-            for (untouched, held, scale) in
-                [(true, false, 1.), (false, true, 0.90), (false, false, 1.)]
-            {
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 240.))),
-                    ..Default::default()
-                };
-                let _ = ctx.run(input, |ctx| {
-                    CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ctx, |ui| {
-                            let child = |ui: &mut Ui| {
-                                let (_, rect) = ui.allocate_space(vec2(200., 60.));
-                                ui.painter().circle_filled(rect.center(), 10., Color32::RED)
-                            };
-                            let card = if glass {
-                                crate::GlassCard::new()
-                                    .press_feedback_with(effect)
-                                    .hold_down(held)
-                                    .show(ui, child)
-                            } else {
-                                Card::new()
-                                    .press_feedback_with(effect)
-                                    .hold_down(held)
-                                    .show(ui, child)
-                            };
-                            assert_eq!(card.response.rect.width(), 320.);
-                            assert!(card.response.sense.senses_click());
-                            let id = card.response.id.with("press_feedback");
-                            let motion = ui.data(|d| d.get_temp::<FeedbackMotion>(id));
-                            if untouched {
-                                assert!(motion.is_none());
-                            } else if held {
-                                assert_eq!(motion.unwrap().motion.position, Vec2::X);
-                            }
-                            let layer = ui.layer_id();
-                            ctx.graphics(|g| {
-                                let entry = g
-                                    .get(layer)
-                                    .unwrap()
-                                    .all_entries()
-                                    .nth(card.inner.0)
-                                    .unwrap();
-                                let Shape::Circle(c) = &entry.shape else {
-                                    panic!("interior circle missing")
-                                };
-                                assert!((c.radius - 10. * scale).abs() < 1e-5);
-                            });
-                        });
-                });
-            }
+            assert!(check_card_frame(&ctx, glass, effect, false, None, 1.).is_none());
+            let held = check_card_frame(&ctx, glass, effect, true, None, 0.90).unwrap();
+            assert_eq!(held.motion.position, Vec2::X);
+            let _ = check_card_frame(&ctx, glass, effect, false, None, 1.);
         }
     }
-
     #[test]
     fn strength_uses_the_longest_side_in_logical_points() {
         let scale = |w, h| {

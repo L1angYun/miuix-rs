@@ -115,10 +115,18 @@ impl Extremum {
     }
 }
 
+// The control point or line endpoint adjacent to a contour vertex.
+#[derive(Clone, Copy, Default)]
+struct Neighbor {
+    point: Vec2,
+    curved: bool,
+}
+
 // One reusable glyph-sized signed difference buffer. All subrows contribute
 // to the same row, so a 4x4 sampling grid needs no enlarged bitmap.
 struct Scan {
     grid: Grid,
+    preserve_tips: bool,
     scale: f32,
     origin: Vec2,
     first: Vec2,
@@ -130,7 +138,8 @@ struct Scan {
     first_inclusive: Option<bool>,
     last_inclusive: bool,
     // An acute terminal may straddle the contour seam.
-    first_line_end: Option<Vec2>,
+    first_neighbor: Option<Neighbor>,
+    last_neighbor: Neighbor,
     last_bottom: bool,
     first_arm: Option<Extremum>,
     last_arm: Option<Extremum>,
@@ -147,6 +156,7 @@ impl Scan {
     fn new(grid: Grid, scale: f32) -> Self {
         Self {
             grid,
+            preserve_tips: false,
             scale,
             origin: Vec2::ZERO,
             first: Vec2::ZERO,
@@ -155,7 +165,8 @@ impl Scan {
             pending: None,
             first_inclusive: None,
             last_inclusive: false,
-            first_line_end: None,
+            first_neighbor: None,
+            last_neighbor: Neighbor::default(),
             first_arm: None,
             last_arm: None,
             last_bottom: false,
@@ -280,14 +291,22 @@ impl Scan {
         let vertical = from.x == to.x && control.is_none_or(|b| b.x == from.x);
         let bottom = horizontal && from.x > to.x;
         let starts = bottom || from.y < to.y;
+        let next = Neighbor {
+            point: control.unwrap_or(to),
+            curved: control.is_some(),
+        };
         if self.first_inclusive.is_none() {
             self.first_inclusive = Some(starts);
-            self.first_line_end = control.is_none().then_some(to);
+            self.first_neighbor = Some(next);
         } else if self.last_inclusive && starts {
             self.shared_sample(from);
-        } else if self.last_bottom && control.is_none() {
-            self.terminal(from, to);
+        } else {
+            self.join(from, next);
         }
+        self.last_neighbor = Neighbor {
+            point: control.unwrap_or(from),
+            curved: control.is_some(),
+        };
         self.last_bottom = bottom;
         self.last_inclusive = bottom || (vertical && from.y > to.y);
         if horizontal && !bottom {
@@ -324,6 +343,64 @@ impl Scan {
         } else {
             let slope = (c.x - a.x) / (c.y - a.y);
             self.span(a.y, c.y, sign, |y| a.x + (y - a.y) * slope);
+        }
+    }
+
+    fn join(&mut self, p: Vec2, next: Neighbor) {
+        if self.last_bottom && !next.curved {
+            self.terminal(p, next.point);
+            return;
+        }
+        if !self.preserve_tips {
+            return;
+        }
+        let prev = self.last_neighbor;
+        let a = prev.point - p;
+        let b = next.point - p;
+        if a.y * b.y <= 0. {
+            return;
+        }
+        // At a convex extremum either a diagonal joins an upward stem,
+        // or a line and a curve straddle the tip on opposite sides.
+        let stem = !prev.curved && !next.curved && b.x == 0. && a.y < 0. && a.x >= -a.y;
+        let mixed = prev.curved != next.curved && a.x * b.x < 0. && a.x * a.y < 0.;
+        if !stem && !mixed {
+            return;
+        }
+        let near = p.y * 4. - 0.5;
+        let row = if a.y > 0. { near.ceil() } else { near.floor() };
+        let y = (row + 0.5) * 0.25;
+        let dy = y - p.y;
+        if row < 0. || row as usize >= self.height * 4 || dy.abs() > a.y.abs().min(b.y.abs()) {
+            return;
+        }
+        let sample = if stem {
+            // The vertical side includes its left boundary. Both half-open
+            // edges omit a bottom endpoint exactly on a sample.
+            let left = p.x * 4. - 0.5;
+            let q = left.ceil();
+            let x = prev.point.x + (y - prev.point.y) * (a.x / a.y);
+            if (dy == 0. && left != q) || (dy != 0. && (x * 4. + 0.5).floor() != q) {
+                return;
+            }
+            q
+        } else {
+            // Use local tangents only within half a sample of the tip.
+            if dy.abs() > 0.125 {
+                return;
+            }
+            let xa = p.x + a.x * dy / a.y;
+            let xb = p.x + b.x * dy / b.y;
+            if (xa * 4. + 0.5).floor() != (xb * 4. + 0.5).floor() {
+                return;
+            }
+            // A midpoint exactly on a sample boundary belongs to the left.
+            ((xa + xb) * 2.).ceil() - 1.
+        };
+        if sample >= 0. && sample as usize / 4 < self.stride - 1 {
+            let at = row as usize / 4 * self.stride + sample as usize / 4;
+            self.deltas[at] -= 1;
+            self.deltas[at + 1] += 1;
         }
     }
 
@@ -521,7 +598,7 @@ impl OutlineBuilder for Scan {
         self.first = self.map(x, y);
         self.pen = self.first;
         self.first_inclusive = None;
-        self.first_line_end = None;
+        self.first_neighbor = None;
         self.first_arm = None;
         self.last_arm = None;
         self.last_bottom = false;
@@ -563,10 +640,8 @@ impl OutlineBuilder for Scan {
         self.include_extremum(self.first, self.first_arm);
         if self.last_inclusive && self.first_inclusive == Some(true) {
             self.shared_sample(self.first);
-        } else if self.last_bottom
-            && let Some(to) = self.first_line_end
-        {
-            self.terminal(self.first, to);
+        } else if let Some(next) = self.first_neighbor {
+            self.join(self.first, next);
         }
     }
 }
@@ -612,10 +687,22 @@ impl<'a> Rasterizer<'a> {
         let units_per_em = font.units_per_em();
         let scale = em / f32::from(units_per_em);
         let expected = (f32::from(font.ascender()) - f32::from(font.descender())) * scale;
+        let mut scan = Scan::new(grid, outline_scale(em, units_per_em));
+        // Only MiSans was measured with this dropout rule. Inspect the
+        // actual UTF-16BE family once per run. An alias may select a fallback.
+        scan.preserve_tips = grid == Grid::Symmetric
+            && font.names().into_iter().any(|name| {
+                name.name_id == rustybuzz::ttf_parser::name_id::FAMILY
+                    && name.is_unicode()
+                    && name
+                        .name
+                        .strip_prefix(b"\0M\0i\0S\0a\0n\0s")
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"\0 "))
+            });
         Some(Self {
             font,
             expected,
-            scan: Scan::new(grid, outline_scale(em, units_per_em)),
+            scan,
         })
     }
 
@@ -802,6 +889,82 @@ mod tests {
                 scan.close();
                 assert_eq!(row(&scan)[0], COVERAGE[0][level]);
                 points.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
+    fn vertical_tip_keeps_only_the_missing_sample_across_the_contour_seam() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        scan.preserve_tips = true;
+        // Missing interval, exact sample, covered interval, off-grid endpoint.
+        for (x, y, level) in [
+            (0.4375, 0.6875, 4),
+            (0.375, 0.625, 6),
+            (0.375, 0.6875, 6),
+            (0.4375, 0.625, 3),
+        ] {
+            let mut points = [(1.25, 0.), (x, y), (x, 0.)];
+            for _ in 0..3 {
+                scan.begin(Vec2::ZERO, 2, 1);
+                scan.move_to(points[0].0, -points[0].1);
+                for &(x, y) in &points[1..] {
+                    scan.line_to(x, -y);
+                }
+                scan.close();
+                assert_eq!(row(&scan), [COVERAGE[0][level], 0]);
+                points.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_tip_restores_only_a_missing_exterior_sample_at_any_seam() {
+        let mut scan = Scan::new(Grid::Symmetric, 1.);
+        scan.preserve_tips = true;
+        for (depth, level) in [(0.625, 5), (0.671875, 5), (0.8125, 4)] {
+            // The first two tips drop out at y=5/8. For the deeper tip
+            // the same row is more than half a sampling interval away.
+            let v = [(0.875, 0.), (0.5, -depth), (0.125, 0.)];
+            for reverse in [false, true] {
+                for start in 0..3 {
+                    scan.begin(Vec2::ZERO, 1, 1);
+                    scan.move_to(v[start].0, v[start].1);
+                    let mut i = start;
+                    for _ in 0..3 {
+                        let j = (i + if reverse { 2 } else { 1 }) % 3;
+                        if i + j == 1 {
+                            scan.quad_to(0.75, -0.375, v[j].0, v[j].1);
+                        } else {
+                            scan.line_to(v[j].0, v[j].1);
+                        }
+                        i = j;
+                    }
+                    scan.close();
+                    assert_eq!(row(&scan), [COVERAGE[0][if reverse { 4 } else { level }]]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_preserves_coverage_at_both_kinds_of_tip() {
+        // Hack at 18 px has one hit at y=3.125. Both crossings cancel at
+        // y=3.375. Its 22 px diagonal and stem cancel at y=-4.875, leaving
+        // the entire pixel empty. A blanket correction adds ink to both.
+        let defs = FontDefinitions::default();
+        for (ch, em, pixel, hits) in [(',', 18., (3, 23), 1), ('%', 22., (0, 15), 0)] {
+            let mut raster = Rasterizer::new(&defs.font_data["Hack"], em).unwrap();
+            let glyph = raster.font.glyph_index(ch).unwrap();
+            let scan = &mut raster.scan;
+            assert!(!scan.preserve_tips);
+            for expected in [hits, hits + 1] {
+                scan.begin(vec2(0., 20.), 24, 24);
+                raster.font.outline_glyph(glyph, scan).unwrap();
+                let mut image = ColorImage::filled([24, 24], Color32::TRANSPARENT);
+                scan.paint(&mut image, 0, 0, &COVERAGE[0]);
+                assert_eq!(image[pixel].a(), COVERAGE[0][expected]);
+                scan.preserve_tips = true;
             }
         }
     }

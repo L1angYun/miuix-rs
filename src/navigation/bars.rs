@@ -685,6 +685,11 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
             width
         };
         let mut caption = Caption::layout(ui, self.labels[index], style, wrap, selected, F);
+        if !F && let Some(line) = reflow_caption(ui, &caption.galley, width) {
+            caption.galley = line;
+            let style = if selected { style.bold() } else { style };
+            caption.offset = style.galley_offset(ui, &caption.galley);
+        }
         if caption.platform && !caption.galley.elided && caption.galley.rows.len() == 1 {
             // Column positions the whole Text composable at an integer
             // pixel before TextAlign.Center centers its fractional ink.
@@ -1225,6 +1230,42 @@ mod tests {
     }
 
     #[test]
+    fn narrow_docked_columns_wrap_at_the_pixel_limit_in_both_directions() {
+        let ctx = crate::typography::test_metrics_context(true);
+        ctx.set_pixels_per_point(3.);
+        frame(&ctx, 0., |ui| {
+            for scale in [1., 2.] {
+                let mut selected = 0;
+                let labels = ["推荐图集"; 5];
+                let probe = NavigationBar::new(&mut selected, &labels)
+                    .font_scale(scale)
+                    .bar_caption(ui, 1, 256., false, true, true);
+                let slot_px = (probe.galley.rows[0].size.x * 3.).round() - 1.;
+                for align in [Align::Min, Align::Max] {
+                    let child =
+                        ui.new_child(UiBuilder::new().layout(egui::Layout::top_down(align)));
+                    for count in 3..=5 {
+                        let labels = ["推荐图集推荐图集"; 5];
+                        let layout = NavigationBar::new(&mut selected, &labels[..count])
+                            .font_scale(scale)
+                            .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                            .width(slot_px * count as f32 / 3.)
+                            .icon_painter(|_, _, _, _, _| {})
+                            .measure_bar(&child, false);
+                        assert_eq!(layout.rtl, align == Align::Max);
+                        let item = &layout.cells[1];
+                        assert_eq!((item.slot.1 * 3.).round(), slot_px);
+                        let text = &item.caption.as_ref().unwrap().galley;
+                        assert!(!text.elided);
+                        assert_eq!(text.rows.len(), 3);
+                        assert_eq!(text.rows[0].glyphs.len(), 3);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
     fn odd_pixel_columns_wrap_large_cjk_labels_without_resizing_the_icons() {
         for platform in [false, true] {
             let ctx = crate::typography::test_metrics_context(platform);
@@ -1481,6 +1522,39 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    #[test]
+    fn selected_label_retargets_during_compaction_at_90_hz() {
+        let ctx = Context::default();
+        for n in 3..=22 {
+            let (active, inset) = match n {
+                3 => (0, 32.),
+                4..=10 => (2, 4.),
+                11..=13 => (0, 0.),
+                14..=18 => (1, 22.),
+                _ => (2, 32.),
+            };
+            let nanos = (i64::from(n) * 1_000_000_000 + 45) / 90;
+            frame(&ctx, nanos as f64 / 1e9, |ui| {
+                let mut selected = active;
+                let top = Cell::new(f32::NAN);
+                let bar = NavigationBar::new(&mut selected, &["A", "B", "C"])
+                    .mode(NavigationBarDisplayMode::IconWithSelectedLabel)
+                    .show_divider(false)
+                    .bottom_inset(inset)
+                    .icon_painter(|_, index, bounds, _, _| {
+                        if index == 1 {
+                            top.set(bounds.top());
+                        }
+                    });
+                let bounds = ui.add(bar).rect;
+                if n == 22 {
+                    // Compose places the middle icon at round(12.49944).
+                    assert_eq!(top.get() - bounds.top(), 12.);
+                }
+            });
         }
     }
 

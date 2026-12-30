@@ -1,8 +1,8 @@
 # 迁移范围与实测记录
 
-B27 的源码基准是 [Miuix 40b062d](https://github.com/compose-miuix-ui/miuix/tree/40b062d86f0d8708cf16680ce57e3360e1f5f420)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B28 的源码基准是 [Miuix 3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
-从 B26 升级时，先核对[接入和默认行为变化](#从-b26-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
+从 B27 升级时，先核对[接入和默认行为变化](#从-b27-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
 
 [手机截图比较](#截图比较)保留 B22 的测量结果。[桌面对照](DESKTOP.md)、[控件关键帧](CONTROLS.md)、[手势回放](GESTURES.md)和[性能记录](PERFORMANCE.md)分别说明各自的采样条件。复测时请核对上游提交、程序摘要和输入轨迹。版本变更见[迭代记录](ITERATIONS.md)。
 
@@ -72,6 +72,15 @@ B27 的源码基准是 [Miuix 40b062d](https://github.com/compose-miuix-ui/miuix
 | 嵌入 egui 应用 | [工作区](../Cargo.toml)默认构建 `miuix`。组件库采用 Rust 2024，直接使用[重新导出的 `miuix::egui`](../src/lib.rs) 即可。另行依赖 egui 时请与本库的 0.32.3 保持一致，避免不同版本的 `Ui` 和 `Response` 混用。宿主需在首帧前设置含目标语言字形的字体 |
 | 启动桌面示例 | 安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/)，用 `cargo run --release --locked -p miuix-desktop`。原生窗口通过 [`wry_plugin`](../desktop/src/host.rs) 接入渲染器。[桌面清单](../desktop/Cargo.toml)启用 `unstable` 接口并固定 `tauri` 与 `tauri-runtime` 为 2.13.1，`tauri-runtime-wry` 为 2.14.0。升级时一起核对这三项和锁文件 |
 | 检查移植 | [Windows CI](../.github/workflows/check.yml)单独构建库，用仅显式链接 `miuix` 的 rustdoc 检查库首页与 README 示例，再运行工作区测试和 Clippy。离屏 GPU 检查和 Compose 对照的命令见[复现](#复现) |
+
+### 从 B27 升级
+
+上游 [f68fd9f](https://github.com/compose-miuix-ui/miuix/commit/f68fd9fbecbdcad401f540a546d32298a73b6cc1) 仅改动中英文圆角指南。录制环境固定在代码相同的 [3834c4f](https://github.com/compose-miuix-ui/miuix/tree/3834c4f779a2009968786870632f47cd2d7748b3)，两版的平台差异见[圆角说明](SQUIRCLE.md)。
+
+- 普通底栏连续切换时的缓动精度提高。玻璃侧栏现在能在独立图层里接收滚轮。自定义窗口若已按轮廓绘制，可用 `WindowComponentFrame::scope_with_corner_click_filter` 排除松手点位于裁去圆角内的普通点击，悬停和拖动起点仍需单独处理。
+- 默认弹层退场仍回放已录制的画面。需要动态内容时可改用 [`PopupLayout::show_with_exit`](OVERLAYS.md)。底部面板的 `background_ui` 和 `header_background_ui` 支持在背景层放置交互控件。
+- [数字选择器](NUMBER_PICKER.md)的区间在拖动中变化时，可选择保留当前拖动。跨多列提交日期时请依次应用回调。释放滚动容器前若需在上下文仍有效时清空越界位移，可调用 [`OverscrollObserver::detach_all`](../src/scaffold/overscroll/observer.rs)。仅接收物理像素的回调可用 `from_pixels`。
+- 重复绘制同一段 WGSL 可用 [`RuntimeShader::cached`](SHADERS.md) 复用程序，同时保留每次调用独立的参数和纹理。可参照[作用域示例](../desktop/examples/scoped_shader.rs)。既有着色器无需改动。
 
 ### 从 B26 升级
 
@@ -150,6 +159,41 @@ B22 新增 [`Symbol::Font`](https://github.com/compose-miuix-ui/miuix/blob/2cbbe
 - [TabRow](../src/surfaces/tabs.rs) 按需排版标签。Home、End 移到屏外目标时当帧提供无障碍名称。[TabRowState](../src/surfaces/tabs/viewport.rs) 允许直接或平滑滚到指定项，滚动本身不修改选中项。更改缩放时[玻璃分段标签](../src/glass_controls/tests/tab_rows.rs)取消当前按压。
 - [SnackbarHostState](../src/surfaces/snackbar.rs) 中被完全遮住的待显示项首次进入视口才开始计时。自定义内容需指定 `custom_body` 高度，用 `show_with` 或 `show_in_ui_with` 绘制。退场立即停用操作，收缩到零后释放位置。
 - [NumberPicker](../src/pickers.rs) 默认允许鼠标点选可见行。`click_to_select(false)` 保留拖动、滚轮和键盘选择。受控模式下，父级决定是否接受选值，焦点和数值变化事件报告已确认的值。惯性中的预览行可能暂时与它不同。[滚动条](../src/scaffold/scrollbar.rs)可接收顶栏状态，在标题折叠时更新滑块与可见范围。
+
+### 卡片的按压反馈
+
+[`ThemeController::default()`](../src/theme/scheme.rs) 跟随系统明暗，宿主未提供系统主题时使用浅色。两种主题下，`Card`、`GlassCard` 和 `Surface` 默认都不缩放或倾斜。用 `.press_feedback(PressFeedbackType::Sink)` 启用下沉，换成 `Tilt` 则向按下的位置倾斜。两者只改变绘制效果，布局和点击范围保持不变。
+
+下面的函数可在每帧的绘制回调中调用。它返回本次点击信号，菜单是否打开由应用保存。若项目只依赖 [`miuix_tauri`](TAURI.md#在已有项目中使用)，在代码前加一行 `use miuix_tauri::miuix;`。
+
+```rust
+use miuix::{Card, PressAnimationSpec, PressFeedback, ThemeController, egui};
+
+pub fn file_options(ctx: &egui::Context, menu_open: bool) -> bool {
+    ThemeController::default().apply(ctx);
+    let timing = PressAnimationSpec::tween(140, 20, |t| t * (2.0 - t));
+    let effect = PressFeedback::sink(0.94).animation_spec(timing);
+    egui::CentralPanel::default()
+        .show(ctx, |ui| {
+            Card::new()
+                .padding(16)
+                .clickable(true)
+                .show_indication(true)
+                .press_feedback_with(effect)
+                .hold_down(menu_open)
+                .show(ui, |ui| ui.label("文件选项"))
+                .response
+                .clicked()
+        })
+        .inner
+}
+```
+
+- **幅度和弹簧**　[`Sink`](../src/press_feedback.rs) 默认缩至原尺寸的 94%，阻尼比为 0.8，刚度为 600。`Tilt` 默认每轴 8°，阻尼比为 0.6，刚度为 400。长边超过 160 逻辑点时效果减弱，例如长边 320 点时默认下沉缩至 96%。`sink` 接受 0 到 1 的目标比例。可用 `PressFeedback::tilt(5.0).spring(0.85, 500.0)` 调整倾角和弹簧，阻尼比与刚度都须为有限正数。
+- **自定义缓动**　`tween(时长, 延迟, 缓动函数)` 的时间单位是毫秒。示例按下和复位时都先等 20 毫秒，再用 140 毫秒完成补间。时长为零时，延迟结束就到达目标。缓动函数可用 `fn(f32) -> f32` 或不捕获变量的闭包，输入从 0 到 1，输出两端应分别为 0 和 1，中间可以过冲。`animation_spec` 也接受 `miuix::SpringSpec<f32>` 和 `miuix::glass::GlassTween`。
+- **键盘与保持**　卡片获得焦点后，按住 Enter 或空格即可看到反馈，松键、失焦或按 Esc 会结束键盘按压。`hold_down(true)` 能在菜单打开期间保持外观，不产生点击。倾斜需要先按下指针或按键来确定方向。`show_indication(true)` 单独控制悬停、焦点和按压时的着色。
+- **中途反向**　松开后马上再按，补间从当前值重新计时，弹簧还会保留速度。换掉反馈类型、幅度或动画规格会重置动画状态，建议等反馈复位后再切换配置。
+- **重绘开销**　动画会自行请求重绘。如果后台任务改变了 `menu_open`，请调用 `ctx.request_repaint()` 通知界面。同一帧重复布局时，同一控件的缓动函数最多采样一次。下沉直接缩放图形，倾斜需要把内容转成三角网格并逐顶点投影，内容复杂时可优先选下沉。在绘制卡片前设置 `ui.style_mut().animation_time = 0.0;` 可让反馈立即到位。设为正值时仍按所选动画规格计时。
 
 ## 偏好选择和级联菜单
 

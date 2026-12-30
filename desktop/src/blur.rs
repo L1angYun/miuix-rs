@@ -150,12 +150,16 @@ pub(super) enum Boundary {
     FadeEnd(egui::Color32, f32),
     Bar { sigma_px: f32 },
     Preview(Preview, Rect),
+    Squircle,
     NavStart,
-    NavEnd(std::sync::Arc<egui::Mesh>),
+    NavEnd(std::sync::Arc<egui::Mesh>, Rect),
 }
 
 fn boundary(job: &ClippedPrimitive) -> Option<Boundary> {
     if let Primitive::Callback(cb) = &job.primitive {
+        if cb.callback.is::<miuix::SurfacePaintCallback>() {
+            return Some(Boundary::Squircle);
+        }
         cb.callback.downcast_ref::<Boundary>().cloned().or_else(|| {
             cb.callback
                 .downcast_ref::<Preview>()
@@ -169,14 +173,22 @@ fn boundary(job: &ClippedPrimitive) -> Option<Boundary> {
 fn navigation_mask(
     marker: ClippedPrimitive,
     mesh: std::sync::Arc<egui::Mesh>,
+    original: Rect,
     texture_id: TextureId,
     scale: egui::Vec2,
 ) -> ClippedPrimitive {
     let clip_rect = marker.clip_rect;
+    let moved = match &marker.primitive {
+        Primitive::Callback(cb) => cb.rect,
+        _ => original,
+    };
     // boundary() cloned the NavEnd Arc. Release our callback's reference
     // before taking the buffers. A retained draw list still gets its own copy.
     drop(marker);
     let mut mesh = std::sync::Arc::unwrap_or_clone(mesh);
+    if original != moved {
+        super::move_navigation_mesh(&mut mesh, original, moved);
+    }
     mesh.texture_id = texture_id;
     for vertex in &mut mesh.vertices {
         vertex.uv = (vertex.pos.to_vec2() * scale).to_pos2();
@@ -383,7 +395,11 @@ pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
                 | DOCKED_NAV
         ),
         // Probing for filters does not require cloning the NavEnd Arc.
-        Primitive::Callback(cb) => cb.callback.is::<Boundary>() || cb.callback.is::<Preview>(),
+        Primitive::Callback(cb) => {
+            cb.callback.is::<Boundary>()
+                || cb.callback.is::<Preview>()
+                || cb.callback.is::<miuix::SurfacePaintCallback>()
+        }
     }
 }
 
@@ -890,6 +906,13 @@ impl Blur {
                     }
                     Boundary::Bar { sigma_px } => bar_layers.push((index, sigma_px)),
                     Boundary::Preview(effect, rect) => previews.push((index, effect, rect)),
+                    Boundary::Squircle => {
+                        // Expand after egui moves the layer, before update_buffers.
+                        // Revisit this index to consume the ordinary group markers.
+                        if let Some(group) = super::squircle::group(&removed, t.density, t.size) {
+                            jobs.splice(index..index, group);
+                        }
+                    }
                     Boundary::NavStart => {
                         navigation.push((
                             index,
@@ -898,7 +921,7 @@ impl Blur {
                             results.take(),
                         ));
                     }
-                    Boundary::NavEnd(mesh) => {
+                    Boundary::NavEnd(mesh, original) => {
                         let Some((start, parent_end, parent_scrim, parent_results)) =
                             navigation.pop()
                         else {
@@ -928,7 +951,7 @@ impl Blur {
                         let (view, id) = &t.groups[groups];
                         let scale =
                             egui::vec2(t.density / t.size[0] as f32, t.density / t.size[1] as f32);
-                        jobs.insert(index, navigation_mask(removed, mesh, *id, scale));
+                        jobs.insert(index, navigation_mask(removed, mesh, original, *id, scale));
                         captures.push(Capture {
                             index,
                             isolated_from: Some(start),
@@ -1873,7 +1896,7 @@ mod tests {
             );
             assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
             let original = buffers(&mesh);
-            let end = Boundary::NavEnd(std::sync::Arc::new(mesh));
+            let end = Boundary::NavEnd(std::sync::Arc::new(mesh), rect);
             let egui::Shape::Callback(callback) = crate::gpu::marker(rect, end) else {
                 panic!("expected navigation marker");
             };
@@ -1883,10 +1906,10 @@ mod tests {
                 primitive: Primitive::Callback(callback),
             };
             assert!(is_backdrop(&marker));
-            let Some(Boundary::NavEnd(mesh)) = boundary(&marker) else {
+            let Some(Boundary::NavEnd(mesh, reference)) = boundary(&marker) else {
                 panic!("missing navigation mesh");
             };
-            let result = navigation_mask(marker, mesh, target, scale);
+            let result = navigation_mask(marker, mesh, reference, target, scale);
             assert_eq!(result.clip_rect, clip_rect);
             let Primitive::Mesh(mesh) = result.primitive else {
                 panic!("missing mask");
@@ -1898,7 +1921,8 @@ mod tests {
                     .all(|v| v.uv == (v.pos.to_vec2() * scale).to_pos2())
             );
             if let Some(callback) = retained {
-                let Some(Boundary::NavEnd(source)) = callback.callback.downcast_ref::<Boundary>()
+                let Some(Boundary::NavEnd(source, _)) =
+                    callback.callback.downcast_ref::<Boundary>()
                 else {
                     panic!("lost retained navigation mesh");
                 };
@@ -2311,6 +2335,16 @@ mod tests {
             old = active(&gpu);
             assert!(&frame == expected, "stale image at {size:?}");
         }
+        // Suspension can skip all submissions until restore. Keep the egui
+        // atlas but retire the previous pass even without a replacement frame.
+        gpu.release_blur_targets();
+        gpu.release_blur_targets();
+        assert!(gpu.blur.as_ref().unwrap().targets.is_none());
+        assert!(gpu.renderer.texture(&old).is_none());
+        assert!(gpu.renderer.texture(&TextureId::default()).is_some());
+        assert!(paint(&mut gpu, a, 1.75, OVERLAY, false)? == reference);
+        assert_ne!(active(&gpu), old);
+        old = active(&gpu);
         // The PNG target survives a plain frame, but the filter tree and
         // all its registered texture IDs must be gone.
         let blank = snapshot(&mut gpu, a, |_, _| {})?;

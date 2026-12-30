@@ -784,6 +784,11 @@ impl View {
             }
         }
         if suspended {
+            // A hidden or zero-sized view can sleep indefinitely without
+            // submitting the next frame that would retire its full-size targets.
+            if !was_suspended {
+                self.gpu.release_blur_targets();
+            }
             #[cfg(feature = "demo")]
             self.caption.invalidate();
             #[cfg(windows)]

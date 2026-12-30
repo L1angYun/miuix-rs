@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = ROOT / "target"
-REVISION = "40b062d86f0d8708cf16680ce57e3360e1f5f420"
+REVISION = "3834c4f779a2009968786870632f47cd2d7748b3"
 HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt", "runtime.gradle.kts")
 FINGERPRINT = hashlib.sha256(b"\0".join((HERE / path).read_bytes() for path in HARNESS))
 BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])
@@ -102,7 +102,7 @@ def run(*command, cwd=None, env=None):
                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
-def prepare(source, build):
+def prepare(source, build, *, gesture_probe=None):
     """Only modify files in a new, dedicated clone. Never edit a caller's checkout."""
     revision = subprocess.check_output(
         ["git", "-C", source, "rev-parse", "HEAD"], text=True
@@ -123,11 +123,11 @@ def prepare(source, build):
         "--", source, build)
     run("git", "checkout", "--quiet", "--detach", REVISION, cwd=build)
     app = build / "example/shared"
-    for name, text in overlays(build).items():
+    for name, text in overlays(build, gesture_probe=gesture_probe).items():
         (app / name).write_text(text, encoding="utf-8")
 
 
-def overlays(build):
+def overlays(build, *, gesture_probe=None):
     def original(name):
         return subprocess.check_output(
             ["git", "show", f"{REVISION}:example/shared/{name}"], cwd=build,
@@ -156,7 +156,7 @@ def overlays(build):
         if code.count(before) != 1:
             raise ValueError(f"Upstream page initializer changed: {before}")
         code = code.replace(before, after)
-    return {
+    files = {
         source: code + "\ninternal var referenceInitialPage: Int = 0\ninternal var referenceRoute: Route? = null\n"
             "internal val LocalReferencePointerObserver = staticCompositionLocalOf<Modifier> { Modifier }\n",
         "build.gradle.kts": original("build.gradle.kts") + "\n" +
@@ -164,15 +164,19 @@ def overlays(build):
         **{"src/desktopMain/kotlin/" + name: (HERE / name).read_text(encoding="utf-8-sig")
            for name in ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt")},
     }
+    # Optional, separately fingerprinted probes use their own build directory.
+    if gesture_probe is not None:
+        files["src/desktopMain/kotlin/GestureProbe.kt"] = gesture_probe
+    return files
 
 
-def check_prepared(build):
+def check_prepared(build, *, gesture_probe=None):
     """A reused directory must still match the pinned source and current harness."""
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=build, text=True).strip()
     if head != REVISION:
         raise ValueError(f"Wrong upstream revision in {build}.")
     app = build / "example/shared"
-    expected = overlays(build)
+    expected = overlays(build, gesture_probe=gesture_probe)
     for name, text in expected.items():
         if (app / name).read_text(encoding="utf-8-sig") != text:
             raise ValueError(f"Stale overlay {name}. Prepare a fresh clone with --source.")

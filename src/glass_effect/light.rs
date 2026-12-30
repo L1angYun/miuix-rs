@@ -379,7 +379,9 @@ pub(crate) fn lighting(
     let limit = rect.size().min_elem() * density * 0.5;
     let stroke = stroke.filter(|s| s.width > 0.0).map(|mut s| {
         s.width = (s.width * density + 0.5).min(limit).max(0.75);
-        s.bevel = (s.bevel * density + 0.5).max(0.5).min(limit.max(0.5));
+        // The short side bounds the mesh and the stroke band. The shader
+        // still computes the surface normal with the full optical bevel.
+        s.bevel = (s.bevel * density + 0.5).max(0.5);
         (s.prepare(), StrokeProfile::new(points, rect, density))
     });
     let edge = rim.map_or(0.0, |(r, _)| {
@@ -403,11 +405,11 @@ pub(crate) fn lighting(
     for (j, d) in distances[1..stride].iter_mut().enumerate() {
         *d = -extent * j as f32 / steps as f32;
     }
-    // EdgeStrokeShader evaluates the nonlinear band and lights at pixel
-    // centres. For stroke-only panels, move the nearest interior ring to
-    // each such depth. At two or more steps per pixel these are distinct.
-    // Preserve the silhouette, terminal ring, mesh size and shaded rim.
-    if rim.is_none() && extent * 2.0 <= steps as f32 {
+    // Both the stroke and the rim evaluate nonlinear light at pixel centres.
+    // Move the nearest interior ring to each such depth while preserving the
+    // silhouette, terminal ring and vertex count. With at least two steps
+    // per pixel these samples are distinct.
+    if extent * 2.0 <= steps as f32 {
         let mut depth = 0.5;
         while depth < extent {
             let i = (depth * steps as f32 / extent).round() as usize;

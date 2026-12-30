@@ -44,6 +44,18 @@ fn id() -> Id {
     Id::new("demo.glass-sidebar")
 }
 
+// AppContent hoists the glass expansion state, but both rails create their
+// own rememberScrollState inside the conditional branch. Reusing egui's
+// widget IDs must not bring a removed destination column back mid-scroll.
+fn column_remounted(ctx: &Context, glass: bool) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Option<u64>>(id().with(("column", glass)))
+            .replace(frame)
+            .is_some_and(|previous| frame.wrapping_sub(previous) > 1)
+    })
+}
+
 impl Demo {
     pub(crate) fn is_wide(size: Vec2) -> bool {
         // AdaptiveUtils.kt compares the rounded Float ratio. Multiplying
@@ -104,7 +116,11 @@ impl Demo {
         if wide && s.nav && !glass {
             let expanded = self.original_rail_expanded.get_or_insert(default);
             let before = *expanded;
-            let bar = NavigationRail::new(&mut self.page, &LABELS).expanded_state(expanded);
+            let mut top = 0.;
+            let mut bar = NavigationRail::new(&mut self.page, &LABELS).expanded_state(expanded);
+            if column_remounted(ctx, false) {
+                bar = bar.scroll_offset(&mut top);
+            }
             let response = destinations(bar, s.badges).show_side_panel(ctx, "sidebar");
             if response.changed() || (response.clicked() && before == *expanded) {
                 self.routes.return_to_main();
@@ -179,11 +195,17 @@ impl Demo {
             Symbol::Custom,
             Symbol::Wallpaper,
         ];
+        let mut top = 0.;
         let mut rail = GlassNavigationRail::new(&mut selected, &labels, &icons)
             .id(id())
             .overlay(true)
             .expanded(&mut self.expanded)
             .secondary_start(5);
+        // Only bind the initial offset. A live column still handles focus
+        // changes and reveals destinations as the available height changes.
+        if column_remounted(ctx, true) {
+            rail = rail.scroll_offset(&mut top);
+        }
         if s.badges {
             rail = rail.badge(1, Badge::new("8")).badge(3, Badge::dot());
         }
@@ -258,6 +280,12 @@ mod tests {
     fn search_field(ctx: &Context) -> Rect {
         let modal = ctx.memory(|m| m.top_modal_layer()).unwrap();
         ctx.read_response(modal.id.with("query")).unwrap().rect
+    }
+
+    // SearchPager reserves 12 dp below the safe inset. IconPage adds its
+    // own 12 dp inside the row for both pinned and fully expanded titles.
+    fn icon_search_gap(glass: bool) -> f32 {
+        if glass { 4. } else { 12. + 12. }
     }
 
     // egui swaps this_pass and prev_pass when run returns. Read the active
@@ -418,6 +446,50 @@ mod tests {
     }
 
     #[test]
+    fn short_rail_keeps_scroll_while_mounted_and_resets_after_bottom_navigation() {
+        // Sample the center of Icon in each expanded rail. The original
+        // toggle has 24 dp of space on both sides. Glass pins its header.
+        for (style, icon_y, pitch) in [
+            ("original", 24. + 56. + 24. + 56. + 28., 56.),
+            ("glass", GlassNavigationRail::MARGIN + 64. + 46. + 21., 46.),
+        ] {
+            for remount in [false, true] {
+                let ctx = Context::default();
+                ctx.style_mut(|s| s.animation_time = 0.);
+                let mut demo = Demo::new(0, false, false);
+                demo.rail_style(style).unwrap();
+                let size = vec2(1280., 260.);
+                let p = pos2(106., icon_y);
+                frame(&ctx, &mut demo, size, vec![Event::PointerMoved(p)]);
+                frame(&ctx, &mut demo, size, vec![]);
+                // One wheel step moves Color into Icon's old hit target.
+                let raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    if ctx.current_pass_index() == 0 {
+                        ctx.input_mut(|input| input.smooth_scroll_delta.y = -pitch);
+                    }
+                    demo.show(ctx);
+                });
+                frame(&ctx, &mut demo, size, vec![]);
+                if remount {
+                    frame(&ctx, &mut demo, vec2(420., 800.), vec![]);
+                    assert!(!demo.settings.wide);
+                }
+                frame(&ctx, &mut demo, size, vec![]);
+                click_at_size(&ctx, &mut demo, size, p);
+                assert_eq!(
+                    demo.page,
+                    if remount { 1 } else { 2 },
+                    "{style}, remount={remount}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn original_rail_initializes_from_width_without_overwriting_the_glass_toggle() {
         let ctx = Context::default();
         ctx.style_mut(|s| s.animation_time = 0.);
@@ -486,17 +558,19 @@ mod tests {
             let ctx = Context::default();
             let mut demo = Demo::new(1, false, false);
             demo.settings.glass_top = glass;
-            let gap = if glass { 4. } else { 12. };
+            let gap = icon_search_gap(glass);
             let large = vec2(1280., 800.);
             let small = vec2(840., 1130.);
             frame(&ctx, &mut demo, small, vec![]);
             let launch = ctx.read_response(Id::new("icon.search.launch"));
+            assert_eq!(launch.is_some(), !glass);
             demo.catalog.toggle_search();
             frame(&ctx, &mut demo, small, vec![]);
             if !glass {
                 let edit = Id::new("icon.search.pager").with("query");
                 let start = ctx.read_response(edit).unwrap().rect.top();
-                assert_eq!(start, launch.unwrap().rect.top());
+                // The launch hit area includes the padding above the capsule.
+                assert_eq!(start, launch.unwrap().rect.top() + 12.);
             }
             for _ in 0..24 {
                 frame(&ctx, &mut demo, small, vec![]);
@@ -520,7 +594,7 @@ mod tests {
             demo.settings.nav = true;
             demo.settings.glass_rail = false;
             assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap);
-            // Compact classic titles restore their own 12-point search padding.
+            // The compact title is still fully expanded at the top of the list.
             let compact = search_frame(&ctx, &mut demo, vec2(420., 840.));
             assert_eq!(compact.top(), if glass { 4. } else { 24. });
             assert_eq!(search_frame(&ctx, &mut demo, small).top(), gap);
@@ -598,7 +672,7 @@ mod tests {
             }
             let toggle = || ctx.read_response(id().with("toggle")).unwrap();
             let field = || search_field(&ctx);
-            let top = 80. / 1.75 + if glass { 4. } else { 12. };
+            let top = 80. / 1.75 + icon_search_gap(glass);
             assert!((field().top() - top - 52.).abs() < 1.);
             assert!((toggle().rect.center().y - (80. / 1.75 + 26.)).abs() < 1.);
             assert_eq!(toggle().layer_id.order, Order::Foreground);

@@ -433,6 +433,16 @@ impl<'a> GlassTopAppBar<'a> {
         let full = self.fraction == Some(1.) && (self.offset.is_none() || self.scrolled.is_some());
         let large = if full { None } else { self.large(ui, width) };
         let expansion = large.as_ref().map_or(0., Titles::height);
+        let fraction = self
+            .fraction
+            .unwrap_or_else(|| unit(self.offset.unwrap_or(0.) / expansion.max(1.)));
+        let label = crate::appbar::BarLabel::new(
+            self.title,
+            large.as_ref().map(|_| self.large_title),
+            self.subtitle,
+            fraction,
+            self.title_alpha * ui.opacity(),
+        );
         let floating = self.floating(expansion, ui.pixels_per_point());
         let [mask, material] = paint::float_progress(ui, id, floating);
         let backdrop = self
@@ -450,12 +460,9 @@ impl<'a> GlassTopAppBar<'a> {
                     .with_tag_value("miuix.reading.rtl", rtl),
             )
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
-            .sense(crate::appbar::background_sense(ui));
+            .sense(label.sense(ui));
         let result = ui.scope_builder(builder, |ui| {
             let start = ui.available_rect_before_wrap().min;
-            let fraction = self
-                .fraction
-                .unwrap_or_else(|| unit(self.offset.unwrap_or(0.) / expansion.max(1.)));
             let visible = large
                 .as_ref()
                 .map_or(0., |g| g.visible_height(ui, fraction));
@@ -567,8 +574,7 @@ impl<'a> GlassTopAppBar<'a> {
             }
         });
         let response = result.response;
-        response
-            .widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), self.title));
+        label.describe(&response);
         response
     }
 }

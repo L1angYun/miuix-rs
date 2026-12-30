@@ -26,6 +26,7 @@ struct Active {
     origin: PressOrigin,
     down: Option<Pos2>,
     deadline: Option<f64>,
+    awaiting_capture: bool,
 }
 
 // Modifier.pressable only produces press interactions. Keep this tint
@@ -130,8 +131,9 @@ impl Pressable {
     }
 
     /// Call each frame with a click-sensing response, or `None` on removal.
-    /// A quick tap emits Press and Release together. A cancelled pending
-    /// press emits nothing. Notifications run outside egui's context locks.
+    /// A quick tap emits Press and Release together, including each tap of
+    /// a double click on the same widget. A cancelled pending press emits
+    /// nothing. Notifications run outside egui's context locks.
     pub fn observe(&mut self, hit: Option<&Response>, mut emit: impl FnMut(PressInteraction)) {
         let mut released = false;
         self.observe_pointer(hit, |event| {
@@ -218,10 +220,19 @@ impl Pressable {
             return;
         };
         let clicked = hit.clicked_by(PointerButton::Primary);
-        if self.active.is_none() && !hit.is_pointer_button_down_on() && !clicked {
+        let ctx = &hit.ctx;
+        let repressed = hit.contains_pointer()
+            && !hit.is_pointer_button_down_on()
+            && ctx.input(|i| {
+                i.pointer.primary_down()
+                    && i.pointer.primary_pressed()
+                    && i.pointer.primary_released()
+                    && i.pointer.latest_pos().is_some()
+                    && i.pointer.could_any_button_be_click()
+            });
+        if self.active.is_none() && !hit.is_pointer_button_down_on() && !clicked && !repressed {
             return;
         }
-        let ctx = &hit.ctx;
         let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
         let previous = self.last.replace(stamp);
         if !hit.enabled()
@@ -246,6 +257,27 @@ impl Pressable {
             return;
         }
         let input = PressInput::read(hit);
+        if input.pointer_cancelled || hit.dragged() || hit.drag_stopped() {
+            self.cancel(&mut emit);
+            return;
+        }
+        if let Some(active) = &mut self.active
+            && active.awaiting_capture
+        {
+            // Only the new capture owner may publish this press. A release
+            // before the repaint can confirm ownership with a click instead.
+            if clicked
+                || hit.long_touched()
+                || hit.is_pointer_button_down_on()
+                || ctx
+                    .read_response(hit.id)
+                    .is_some_and(|r| r.is_pointer_button_down_on())
+            {
+                active.awaiting_capture = false;
+            } else {
+                self.active = None;
+            }
+        }
         let (now, down, released, moved) = ctx.input(|i| {
             (
                 i.time,
@@ -256,18 +288,56 @@ impl Pressable {
                     .any(|e| matches!(e, egui::Event::PointerMoved(_))),
             )
         });
+        // A release and the next press can share one input batch. egui has
+        // just one clicked flag and clears the down flag on any release.
+        let from =
+            if released && (input.pointer_start.is_some() || repressed && self.active.is_some()) {
+                self.finish_earlier_taps(hit, &mut emit)
+            } else if repressed {
+                // The previous release belonged to a different observer.
+                ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .rposition(|e| {
+                            matches!(
+                                e,
+                                egui::Event::PointerButton {
+                                    button: PointerButton::Primary,
+                                    pressed: true,
+                                    ..
+                                }
+                            )
+                        })
+                        .unwrap_or(0)
+                })
+            } else {
+                0
+            };
+        // The clicked ID belongs to the previous release, while several
+        // overlapping controls may contain the new down. Wait for egui to
+        // expose the capture on the next frame before notifying either one.
+        let awaiting_capture = repressed && (!clicked || Self::overlaps_click_target(hit));
+        let start = if awaiting_capture {
+            down.map(|p| {
+                ctx.layer_transform_from_global(hit.layer_id)
+                    .map_or(p, |t| t * p)
+            })
+        } else {
+            input.pointer_start
+        };
+        if (from != 0 || awaiting_capture) && start.is_none_or(|p| !hit.interact_rect.contains(p)) {
+            return;
+        }
         let up = released
-            && !input.pointer_cancelled
-            && Self::valid_release(hit, self.active.as_ref().and_then(|s| s.down));
-        if hit.dragged()
-            || hit.drag_stopped()
-            || (moved && Self::mouse_left_while_down(hit, self.active.is_some()))
-            || (!up && (!hit.contains_pointer() || !input.pointer_down))
+            && !repressed
+            && Self::valid_release(hit, self.active.as_ref().and_then(|s| s.down), from);
+        let held = hit.contains_pointer() && (input.pointer_down || repressed);
+        if (moved && Self::mouse_left_while_down(hit, self.active.is_some(), from)) || !(up || held)
         {
             self.cancel(&mut emit);
             return;
         }
-        if let Some(pos) = input.pointer_start {
+        if let Some(pos) = start {
             self.cancel(&mut emit);
             self.active = Some(Active {
                 origin: PressOrigin {
@@ -276,7 +346,12 @@ impl Pressable {
                 },
                 down,
                 deadline: Some(now + self.delay.as_secs_f64()),
+                awaiting_capture,
             });
+            if awaiting_capture {
+                ctx.request_repaint();
+                return;
+            }
         }
         let Some(s) = &mut self.active else { return };
         if let Some(end) = s.deadline {
@@ -296,9 +371,85 @@ impl Pressable {
         }
     }
 
+    fn overlaps_click_target(hit: &Response) -> bool {
+        // read_response needs its own context lock.
+        let under_pointer = hit.ctx.interaction_snapshot(|s| s.contains_pointer.clone());
+        under_pointer.into_iter().any(|id| {
+            id != hit.id
+                && hit
+                    .ctx
+                    .read_response(id)
+                    .is_some_and(|other| other.enabled() && other.sense.senses_click())
+        })
+    }
+
+    // Process only complete gestures preceding another down. The final
+    // gesture keeps the ordinary delay, capture and release path above.
+    fn finish_earlier_taps(
+        &mut self,
+        hit: &Response,
+        emit: &mut impl FnMut(PressInteraction),
+    ) -> usize {
+        let mut from = 0;
+        while let Some((next, start)) = hit.ctx.input(|input| {
+            let mut start = None;
+            let mut released = false;
+            for (index, event) in input.events.iter().enumerate().skip(from) {
+                if let egui::Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed,
+                    pos,
+                    ..
+                } = event
+                {
+                    if !pressed {
+                        released = true;
+                    } else if released {
+                        return Some((index, start));
+                    } else {
+                        start = Some(*pos);
+                    }
+                }
+            }
+            None
+        }) {
+            let first = std::mem::replace(&mut from, next);
+            let (origin, down, published) = if let Some(pos) = start {
+                self.cancel(emit);
+                let local = hit
+                    .ctx
+                    .layer_transform_from_global(hit.layer_id)
+                    .map_or(pos, |t| t * pos);
+                if !hit.interact_rect.contains(local) {
+                    continue;
+                }
+                let origin = PressOrigin {
+                    widget: hit.id,
+                    position: local - hit.rect.min.to_vec2(),
+                };
+                (origin, None, false)
+            } else if let Some(active) = self.active.take() {
+                (active.origin, active.down, active.deadline.is_none())
+            } else {
+                continue;
+            };
+            if Self::valid_release(hit, down, first)
+                && !Self::mouse_left_while_down(hit, down.is_some(), first)
+            {
+                if !published {
+                    emit(PressInteraction::Press(origin));
+                }
+                emit(PressInteraction::Release(origin));
+            } else if published {
+                emit(PressInteraction::Cancel(origin));
+            }
+        }
+        from
+    }
+
     // waitForUpOrCancellation observes every movement. A short excursion
     // across an edge and back can fit within egui's click slop and one frame.
-    fn mouse_left_while_down(hit: &Response, mut down: bool) -> bool {
+    fn mouse_left_while_down(hit: &Response, mut down: bool, from: usize) -> bool {
         let bounds = hit
             .ctx
             .layer_transform_to_global(hit.layer_id)
@@ -313,7 +464,7 @@ impl Pressable {
             {
                 return false;
             }
-            for event in &input.events {
+            for event in input.events.iter().skip(from) {
                 match event {
                     egui::Event::PointerButton {
                         button: PointerButton::Primary,
@@ -325,6 +476,7 @@ impl Pressable {
                         }
                         down = true;
                     }
+                    egui::Event::PointerGone if down => return true,
                     egui::Event::PointerMoved(pos) if down && !bounds.contains(*pos) => {
                         return true;
                     }
@@ -338,11 +490,11 @@ impl Pressable {
     // A hold may outlive egui's click timeout. Conversely, egui may report
     // a click if the first large displacement arrives in the up event.
     // Evaluate the gesture up to that event, not the end of the frame.
-    fn valid_release(hit: &Response, mut start: Option<Pos2>) -> bool {
+    fn valid_release(hit: &Response, mut start: Option<Pos2>, from: usize) -> bool {
         let ctx = &hit.ctx;
         let limit = ctx.options(|o| o.input_options.max_click_dist);
         let release = ctx.input(|i| {
-            for event in &i.events {
+            for event in i.events.iter().skip(from) {
                 match event {
                     egui::Event::PointerMoved(pos)
                         if start.is_some_and(|p| p.distance(*pos) > limit) =>
@@ -384,6 +536,8 @@ impl Pressable {
     /// The response supplies the enabled state and actions. `info` supplies the role,
     /// value, selection and optional label. Nonempty child labels are appended in
     /// reading order, one per line. This does not hide or merge child nodes in egui.
+    /// To keep independent child controls under this target in the accessibility
+    /// tree, use [Self::observe_with_children] instead.
     ///
     /// Call once per pass with a fresh response. Pass `None` if only a frozen
     /// drawing remains. Controls such as [crate::Switch] already publish their
@@ -423,6 +577,29 @@ impl Pressable {
         }
         self.observe(hit, emit);
     }
+
+    /// Publish a custom target and scope its separately actionable descendants.
+    /// Pass the text of passive, painter-only captions in `child_labels`. Ordinary
+    /// widgets created in `children` keep their own labels, focus and actions.
+    /// Do not repeat their labels in the parent's description.
+    ///
+    /// When the host enables AccessKit, egui attaches new nodes to this target.
+    /// Existing nodes cannot be reparented. The closure runs once with or without
+    /// AccessKit, or never for a missing target. Use the target's child UI for
+    /// layout and disabled state.
+    pub fn observe_with_children<R>(
+        &mut self,
+        hit: Option<&Response>,
+        info: &WidgetInfo,
+        child_labels: &[&str],
+        emit: impl FnMut(PressInteraction),
+        children: impl FnOnce() -> R,
+    ) -> Option<R> {
+        // egui expects the parent node to exist before the first child is created.
+        self.observe_with_info(hit, info, child_labels, emit);
+        let hit = hit?;
+        Some(hit.ctx.with_accessibility_parent(hit.id, children))
+    }
 }
 
 impl PressInput {
@@ -446,7 +623,7 @@ impl PressInput {
                 .ctx
                 .input(|i| i.pointer.primary_released() && !i.pointer.primary_clicked())
             && hit.ctx.memory(|m| m.allows_interaction(hit.layer_id))
-            && Pressable::valid_release(hit, Some(start))
+            && Pressable::valid_release(hit, Some(start), 0)
     }
 }
 
@@ -456,8 +633,12 @@ mod tests {
     use egui::{CentralPanel, Context, Event, Frame, Modifiers, RawInput, Rect, Sense, pos2, vec2};
 
     fn button(pressed: bool) -> Event {
+        button_at(pos2(24., 28.), pressed)
+    }
+
+    fn button_at(pos: Pos2, pressed: bool) -> Event {
         Event::PointerButton {
-            pos: pos2(24., 28.),
+            pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
@@ -593,6 +774,132 @@ mod tests {
         tap.extend([button(false), Event::PointerGone]);
         assert_eq!(frame(0.2, tap), pair);
         assert!(!press.is_pressed());
+    }
+
+    #[test]
+    fn both_taps_of_a_batched_double_click_keep_their_own_origins() {
+        let ctx = Context::default();
+        let mut press = Pressable::new();
+        let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+        frame(0., vec![]);
+        let second = pos2(27., 30.);
+        let other = PressOrigin {
+            position: pos2(19., 20.),
+            ..origin()
+        };
+        let mut taps = down();
+        taps.extend([
+            button(false),
+            button_at(second, true),
+            button_at(second, false),
+        ]);
+        assert_eq!(
+            frame(0.1, taps),
+            [
+                Press(origin()),
+                Release(origin()),
+                Press(other),
+                Release(other)
+            ]
+        );
+
+        // The first gesture's excessive movement cannot invalidate the next tap.
+        let mut invalid = down();
+        invalid.extend([
+            Event::PointerMoved(pos2(70., 28.)),
+            button(false),
+            button_at(second, true),
+            button_at(second, false),
+        ]);
+        assert_eq!(frame(0.2, invalid), [Press(other), Release(other)]);
+        assert!(!press.is_pressed());
+    }
+
+    #[test]
+    fn a_batched_repress_finishes_the_first_press_then_waits_its_own_delay() {
+        for delay in [Duration::ZERO, Duration::from_millis(150)] {
+            let ctx = Context::default();
+            let mut press = Pressable::new().delay(delay);
+            let second = pos2(27., 30.);
+            let other = PressOrigin {
+                position: pos2(19., 20.),
+                ..origin()
+            };
+            let mut frame = |t, events| draw(&ctx, &mut press, t, events, "preview");
+            frame(0., vec![]);
+            let first = frame(0.05, down());
+            let next = frame(0.10, vec![button(false), button_at(second, true)]);
+            if delay.is_zero() {
+                assert_eq!(first, [Press(origin())]);
+                assert_eq!(next, [Release(origin()), Press(other)]);
+                assert!(frame(0.26, vec![]).is_empty());
+            } else {
+                assert!(first.is_empty());
+                assert_eq!(next, [Press(origin()), Release(origin())]);
+                assert!(frame(0.24, vec![]).is_empty());
+                assert_eq!(frame(0.26, vec![]), [Press(other)]);
+            }
+            assert_eq!(
+                frame(0.30, vec![button_at(second, false)]),
+                [Release(other)]
+            );
+            assert!(!press.is_pressed());
+        }
+    }
+
+    #[test]
+    fn overlapping_targets_publish_only_the_confirmed_repress() {
+        for cancel in [false, true] {
+            let ctx = Context::default();
+            let mut observers = [
+                Pressable::new().delay(Duration::ZERO),
+                Pressable::new().delay(Duration::ZERO),
+            ];
+            let front = PressOrigin {
+                widget: Id::new("front"),
+                position: pos2(9., 18.),
+            };
+            let mut frame = |time, events| {
+                let mut sent = Vec::new();
+                let input = RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let hits = [(origin().widget, 8.), (front.widget, 55.)].map(|(id, x)| {
+                            ui.interact(
+                                Rect::from_min_size(pos2(x, 10.), vec2(100., 64.)),
+                                id,
+                                Sense::click(),
+                            )
+                        });
+                        for (observer, hit) in observers.iter_mut().zip(&hits) {
+                            for _ in 0..2 {
+                                observer.observe(Some(hit), |event| sent.push(event));
+                            }
+                        }
+                    });
+                });
+                sent
+            };
+            let pos = pos2(64., 28.);
+            assert!(frame(0., vec![]).is_empty());
+            assert_eq!(frame(0.05, down()), [Press(origin())]);
+            assert_eq!(
+                frame(0.1, vec![button(false), button_at(pos, true)]),
+                [Release(origin())]
+            );
+            if cancel {
+                assert!(frame(0.12, vec![Event::PointerGone]).is_empty());
+                assert!(frame(0.14, vec![button_at(pos, false)]).is_empty());
+            } else {
+                assert_eq!(frame(0.12, vec![]), [Press(front)]);
+                assert_eq!(frame(0.14, vec![button_at(pos, false)]), [Release(front)]);
+            }
+            assert!(observers.iter().all(|observer| !observer.is_pressed()));
+        }
     }
 
     #[test]
@@ -806,6 +1113,62 @@ mod tests {
         });
         assert_eq!(sent, [Cancel(origin())]);
         assert!(out.platform_output.events.is_empty());
+    }
+
+    #[test]
+    fn grouped_target_keeps_its_passive_caption_and_independent_child_action() {
+        use egui::{WidgetType, output::OutputEvent};
+
+        let ctx = Context::default();
+        let mut press = Pressable::new();
+        let info = WidgetInfo::new(WidgetType::Button);
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let rect = Rect::from_min_size(pos2(8., 10.), vec2(160., 64.));
+                let mut parent = ui.interact(rect, origin().widget, Sense::click());
+                parent.mark_changed();
+                let child_id = origin().widget.with("toggle");
+                let result = press.observe_with_children(
+                    Some(&parent),
+                    &info,
+                    &["Network", "Home"],
+                    |_| panic!("programmatic updates are not presses"),
+                    || {
+                        let mut child = ui.interact(
+                            Rect::from_center_size(rect.center(), vec2(30., 20.)),
+                            child_id,
+                            Sense::click(),
+                        );
+                        child.mark_changed();
+                        child.widget_info(|| {
+                            WidgetInfo::selected(WidgetType::Checkbox, true, true, "Wi-Fi")
+                        });
+                        child.id
+                    },
+                );
+                assert_eq!(result, Some(child_id));
+            });
+        });
+        let [
+            OutputEvent::ValueChanged(parent),
+            OutputEvent::ValueChanged(child),
+        ] = out.platform_output.events.as_slice()
+        else {
+            panic!("expected one event per target");
+        };
+        assert_eq!(parent.typ, WidgetType::Button);
+        assert_eq!(parent.label.as_deref(), Some("Network\nHome"));
+        assert_eq!(child.typ, WidgetType::Checkbox);
+        assert_eq!(child.label.as_deref(), Some("Wi-Fi"));
+        assert_eq!(child.selected, Some(true));
+        let missing: Option<()> = press.observe_with_children(
+            None,
+            &info,
+            &[],
+            |_| panic!("unexpected press"),
+            || panic!("stale child"),
+        );
+        assert!(missing.is_none());
     }
 
     #[test]

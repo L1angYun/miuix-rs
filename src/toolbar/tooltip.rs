@@ -386,6 +386,17 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                 if !active {
                     popup.disable();
                 }
+                // Disabled widgets still have access to Ui::input_mut. Keep
+                // a custom body from consuming the next layer's events while
+                // fading out, or restoring a focus target it no longer owns.
+                let _input = (custom && !active).then(|| {
+                    if let Some(id) = ctx.memory(|m| m.focused())
+                        && ctx.read_response(id).is_some_and(|r| r.layer_id == layer)
+                    {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    }
+                    crate::list_popup::isolate_input(ctx)
+                });
                 popup.set_opacity(state.alpha() * ui.opacity());
                 // Area starts a new Ui stack. Carry the anchor's text scale
                 // across that boundary for both built-in and custom content.
@@ -437,7 +448,6 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
             let recorded = ctx.layer_transform_to_global(layer).unwrap_or_default();
             crate::input::transform::replay_ime(ctx, layer, recorded, transform);
         }
-        ctx.set_transform_layer(layer, transform);
         state.bounds = Some(transform * out.response.rect);
         out.response.rect = target;
         out.response.interact_rect = target;
@@ -448,6 +458,18 @@ impl<'a, const RICH: bool> AnchoredTooltip<'a, RICH> {
                 state.close_after_layout(ui);
             }
         }
+        let input_transform = if state.open() {
+            transform
+        } else {
+            // egui tests layer occlusion before discarding disabled widgets.
+            // Keep the exit at its painted position, but put the hit map used
+            // by the next pass outside this viewport's pointer search radius.
+            let dx = window.width() * 2. + ctx.style().interaction.interact_radius;
+            let hidden = TSTransform::from_translation(vec2(dx, 0.));
+            ctx.transform_layer_shapes(layer, hidden.inverse() * transform);
+            hidden
+        };
+        ctx.set_transform_layer(layer, input_transform);
         state.save(ctx, id);
         Some(out)
     }

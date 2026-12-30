@@ -3,7 +3,7 @@
 // BasicCard and combined click handling from basic/Card.kt.
 
 use super::{Colors, InnerResponse, Palette, PressFeedbackType, Surface, Ui};
-use egui::{Color32, Event, Key, Margin, Pos2, Response, TouchPhase, response::Flags};
+use egui::{Color32, Event, Margin, PointerButton, Pos2, Response, response::Flags};
 
 /// Full-width surface for grouping rows. Its default inner padding and row spacing are zero.
 #[derive(Clone, Copy, Default)]
@@ -157,6 +157,7 @@ struct Hold {
     start: f64,
     frame: u64,
     consumed: bool,
+    awaiting_capture: bool,
 }
 
 pub(crate) fn recognize_hold(ui: &Ui, response: &mut Response, short: bool) {
@@ -171,50 +172,86 @@ pub(crate) fn recognize_hold(ui: &Ui, response: &mut Response, short: bool) {
             o.input_options.max_click_dist,
         )
     });
-    let (time, down, pressed, pos, cancel) = ui.input(|i| {
+    let (time, down, press, released, cancel) = ui.input(|i| {
+        let press = i
+            .events
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, event)| match event {
+                Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    pos,
+                    ..
+                } => Some((index + 1, *pos)),
+                _ => None,
+            });
         (
             i.time,
             i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
-            i.pointer.interact_pos(),
-            !i.focused
-                || i.key_pressed(Key::Escape)
-                || i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        Event::WindowFocused(false)
-                            | Event::Touch {
-                                phase: TouchPhase::Cancel,
-                                ..
-                            }
-                    )
-                }),
+            press,
+            i.pointer.primary_released(),
+            crate::controls::pointer_cancelled(i),
         )
     });
     let cancel =
         cancel || !response.enabled() || !ui.memory(|m| m.allows_interaction(response.layer_id));
-    if pressed {
-        hold = pos
-            .filter(|_| down && response.is_pointer_button_down_on())
-            .map(|origin| Hold {
-                origin,
-                start: time,
-                frame,
-                consumed: cancel,
-            });
+    if let Some((_, origin)) = press {
+        // egui clears the down flag on a release, even if a second down
+        // follows it. Never let a discarded pass revive the old card's hold.
+        if hold.is_some() {
+            ui.data_mut(|d| d.remove::<Hold>(key));
+        }
+        let captured = response.is_pointer_button_down_on();
+        let pending = released && down && !captured && response.contains_pointer() && !cancel;
+        if pending {
+            ui.ctx().request_repaint();
+        }
+        hold = (down && captured || pending).then_some(Hold {
+            origin,
+            start: time,
+            frame,
+            consumed: cancel,
+            awaiting_capture: pending,
+        });
     }
     if let Some(state) = &mut hold {
         state.frame = frame;
+        if state.awaiting_capture && press.is_none() {
+            // Several cards can contain the same pointer. Only egui's actual
+            // capture may start the timer. The card's filtered response can
+            // hide an unconfirmed press, so read the original widget flags.
+            state.awaiting_capture = false;
+            state.consumed |= !response.long_touched()
+                && !ui
+                    .ctx()
+                    .read_response(response.id)
+                    .is_some_and(|r| r.is_pointer_button_down_on());
+        }
+        // A host can batch hover motion before the down and after the up.
+        // Only movement during this hold counts against the original press.
         state.consumed |= cancel
-            || pos.is_none_or(|p| p.distance(state.origin) > slop)
             || ui.input(|i| {
-                i.events.iter().any(
-                    |e| matches!(e, Event::PointerMoved(at) if at.distance(state.origin) > slop),
-                )
+                let moved = |p: Pos2| p.distance(state.origin) > slop;
+                for event in i.events.iter().skip(press.map_or(0, |(start, _)| start)) {
+                    match event {
+                        Event::PointerGone => return true,
+                        Event::PointerMoved(pos) if moved(*pos) => return true,
+                        Event::PointerButton {
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            pos,
+                            ..
+                        } => return moved(*pos),
+                        _ => {}
+                    }
+                }
+                i.pointer.interact_pos().is_none_or(moved)
             });
         if state.consumed {
             response.flags.remove(Flags::LONG_TOUCHED);
-        } else {
+        } else if !state.awaiting_capture {
             let remaining = timeout - (time - state.start);
             if response.long_touched() || remaining <= 0. {
                 state.consumed = true;

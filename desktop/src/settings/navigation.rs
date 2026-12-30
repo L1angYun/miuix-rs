@@ -85,12 +85,16 @@ impl Default for SettingsNavigation {
 }
 
 impl SettingsNavigation {
+    pub(crate) fn covers_main(&self) -> bool {
+        self.display.layers().any(|layer| *layer.key != 0)
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         settings: &mut Settings,
         active: bool,
-        mut paint: impl FnMut(&mut Ui, &mut Settings, usize),
+        mut paint: impl FnMut(&mut Ui, &mut Settings, usize, bool),
     ) {
         let screen = ui.max_rect();
         let ctx = ui.ctx();
@@ -171,7 +175,7 @@ impl SettingsNavigation {
         for mut layer in self.display.layers() {
             layer.interactive &= !shield;
             transition.show(ui, &mut self.lifecycle, layer, |ui, layer| {
-                paint(ui, settings, *layer.key);
+                paint(ui, settings, *layer.key, upper_id.is_some());
             });
         }
         if shield {

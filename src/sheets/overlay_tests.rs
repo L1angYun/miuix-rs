@@ -87,6 +87,181 @@ fn measured_overlay_orders_the_capture_body_band_actions_and_foreground() {
 }
 
 #[test]
+fn background_children_follow_paint_and_hit_order_without_reflow_or_id_changes() {
+    let ctx = context();
+    let mut open = true;
+    let mut frame = |events, overlay, slots| {
+        let mut panel = Rect::NOTHING;
+        let mut header = None;
+        let mut body = None;
+        let hit = std::cell::Cell::new(None);
+        let mark_hit = |ui: &Ui, row: &egui::Response, n| {
+            ui.painter().add(mark(row.rect, n));
+            if row.clicked() {
+                assert!(hit.replace(Some(n)).is_none());
+            }
+        };
+        let output = ctx.run(input(events), |ctx| {
+            let mut sheet = BottomSheet::new("background children")
+                .overlay_header(overlay)
+                .surface(|s| mark(s.rect, 1))
+                .background_modifier(|s| mark(s.rect, 2))
+                .body_modifier(|s| mark(s.rect, 5))
+                .header_background(|s| mark(s.header_rect, 6))
+                .header_bottom_content(|ui| {
+                    let row = ui.allocate_response(vec2(ui.available_width(), 32.), Sense::click());
+                    mark_hit(ui, &row, 8);
+                    header = Some(row.id);
+                })
+                .foreground_surface(|s| mark(s.rect, 9));
+            if slots {
+                sheet = sheet
+                    .background_ui(|ui, s| {
+                        assert_eq!(ui.max_rect(), s.rect);
+                        assert_eq!(ui.min_rect(), s.rect);
+                        let row = ui.interact(s.rect, ui.id().with("fill"), Sense::click());
+                        mark_hit(ui, &row, 3);
+                    })
+                    .header_background_ui(|ui, s| {
+                        assert_eq!(ui.max_rect(), s.rect);
+                        let band = vec2(s.rect.width(), s.header_rect.height() + 30.);
+                        let row = ui.allocate_response(band, Sense::click());
+                        mark_hit(ui, &row, 7);
+                        // A background cannot contribute to the measured body.
+                        ui.add_space(900.);
+                    });
+            }
+            panel = sheet
+                .show(ctx, &mut open, |ui| {
+                    let row =
+                        ui.allocate_response(vec2(ui.available_width(), 124.), Sense::click());
+                    mark_hit(ui, &row, 4);
+                    body = Some(row.id);
+                })
+                .rect
+                .unwrap();
+        });
+        let order = output
+            .shapes
+            .into_iter()
+            .filter_map(|entry| match entry.shape {
+                Shape::Rect(r) if r.fill.g() == 43 && r.fill.b() == 98 => Some(r.fill.r()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (panel, (body.unwrap(), header.unwrap()), order, hit.get())
+    };
+    frame(vec![], true, false);
+    let (panel, ids, _, _) = frame(vec![], true, false);
+    let (with_slots, new_ids, order, _) = frame(vec![], true, true);
+    assert_eq!((with_slots, new_ids), (panel, ids));
+    assert_eq!(panel.height(), 180.);
+    assert_eq!(order, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    for (x, y, expected) in [
+        (12., 120., 3),
+        (160., 120., 4),
+        (160., 72., 7),
+        (160., 40., 8),
+    ] {
+        let pos = panel.min + vec2(x, y);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos), button(true)], true, true);
+        assert_eq!(frame(vec![button(false)], true, true).3, Some(expected));
+    }
+    assert_eq!(frame(vec![], false, true).2, [1, 8, 4]);
+}
+
+#[test]
+fn wrapping_and_ime_changes_submit_each_background_once_at_the_final_inset() {
+    // BottomSheetOverlayColumn measures the header first. Background gets
+    // totalHeight but HeaderBackground has bodyHeight as its upper bound.
+    for body in [90., 1500.] {
+        let ctx = context();
+        let mut open = true;
+        let mut frame = |width, ime, events| {
+            let mut raw = input(events);
+            raw.screen_rect = Some(Rect::from_min_size(pos2(6., 9.), vec2(width, 720.)));
+            let mut base = Vec::new();
+            let mut band = Vec::new();
+            let mut painted = None;
+            let mut body_rect = Rect::NOTHING;
+            let output = ctx.run(raw, |ctx| {
+                body_rect = BottomSheet::new("wrap")
+                    .overlay_header(true)
+                    .title("Choose the folders that should be available offline on this device")
+                    .header_bottom_content(|ui| ui.add_space(12.))
+                    .window_insets(0., ime)
+                    .background_ui(|_, layer| base.push(layer))
+                    .header_background_ui(|_, layer| band.push(layer))
+                    .header_background(|layer| {
+                        painted = Some(layer);
+                        Shape::Noop
+                    })
+                    .show(ctx, &mut open, |ui| ui.add_space(body))
+                    .rect
+                    .unwrap();
+            });
+            let actual = painted.unwrap();
+            assert_eq!(band, [actual]);
+            assert_eq!(base.len(), 1);
+            let panel = base[0];
+            assert_eq!(panel.header_rect, actual.header_rect);
+            assert_eq!(actual.rect, body_rect);
+            assert_eq!(panel.rect.min, body_rect.min);
+            assert_eq!(panel.rect.bottom(), 729. - ime);
+            assert!(panel.rect.contains_rect(body_rect));
+            (actual, output.platform_output.num_completed_passes)
+        };
+        let (wide, _) = frame(520., 0., vec![]);
+        let (wrapped, _) = frame(218., 0., vec![]);
+        assert!(wrapped.header_rect.height() > wide.header_rect.height());
+        let (limited, _) = frame(218., 670., vec![]);
+        assert_eq!(limited.header_rect.height(), 50.);
+        let (restored, _) = frame(218., 0., vec![]);
+        assert_eq!(restored, wrapped);
+        if body > 720. {
+            let (scrolled, passes) = frame(
+                218.,
+                0.,
+                vec![
+                    Event::PointerMoved(pos2(120., 500.)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., -6.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(scrolled.scroll_offset > 0.);
+            assert_eq!(passes, 1);
+        } else {
+            let start = restored.rect.center_top() + vec2(0., 12.);
+            frame(
+                218.,
+                0.,
+                vec![
+                    Event::PointerMoved(start),
+                    Event::PointerButton {
+                        pos: start,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let (held, _) = frame(520., 0., vec![Event::PointerMoved(start - vec2(0., 100.))]);
+            assert_eq!(held.header_rect.height(), wide.header_rect.height());
+            assert!(held.rect.bottom() < wide.rect.bottom());
+        }
+    }
+}
+
+#[test]
 fn body_can_place_the_measured_padding_inside_its_page() {
     for glass in [false, true] {
         let ctx = context();
@@ -147,8 +322,10 @@ fn overlay_scroll_reading_tracks_wheel_and_supports_external_values_without_movi
     let mut open = true;
     let mut frame = |events, offset| {
         let mut seen = None;
+        let mut band = None;
         let _ = ctx.run(input(events), |ctx| {
             seen = None;
+            band = None;
             BottomSheet::new("scroll")
                 .overlay_header(true)
                 .enable_nested_scroll(false)
@@ -157,8 +334,10 @@ fn overlay_scroll_reading_tracks_wheel_and_supports_external_values_without_movi
                     seen = Some(s.scroll_offset);
                     Shape::Noop
                 })
+                .header_background_ui(|_, s| band = Some(s.scroll_offset))
                 .show(ctx, &mut open, |ui| ui.add_space(1600.));
         });
+        assert_eq!(seen, band);
         let key = BottomSheet::new("scroll").id.with("motion");
         (
             seen,
@@ -192,6 +371,8 @@ fn upward_pull_keeps_one_foreground_and_limits_the_header_to_the_natural_body() 
     let mut frame = |events| {
         let mut body = Rect::NOTHING;
         let mut seen = Vec::new();
+        let mut background = None;
+        let mut header = None;
         let out = ctx.run(input(events), |ctx| {
             seen.clear();
             body = BottomSheet::new("pull")
@@ -203,6 +384,8 @@ fn upward_pull_keeps_one_foreground_and_limits_the_header_to_the_natural_body() 
                     Shape::Noop
                 })
                 .background_modifier(|s| mark(s.rect, 2))
+                .background_ui(|_, s| background = Some(s.rect))
+                .header_background_ui(|_, s| header = Some(s.rect))
                 .header_background(|s| mark(s.rect, 5))
                 .foreground_surface(|s| {
                     assert!(!s.is_overscroll);
@@ -213,6 +396,13 @@ fn upward_pull_keeps_one_foreground_and_limits_the_header_to_the_natural_body() 
                 .rect
                 .unwrap();
         });
+        if !seen.is_empty() {
+            assert_eq!(header, Some(body));
+            assert_eq!(
+                background,
+                Some(seen.iter().fold(body, |r, s| r.union(s.rect)))
+            );
+        }
         (body, seen, out)
     };
     let _ = frame(vec![]);

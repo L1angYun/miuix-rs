@@ -44,13 +44,24 @@ impl Fling {
 
     /// Returns the painted row, signed remainder and whether to start the spring.
     pub(super) fn sample(self, wheel: Wheel, elapsed_seconds: f64) -> (i32, f64, bool) {
+        let (row, carry, done, _) = self.sample_with_travel(wheel, elapsed_seconds);
+        (row, carry, done)
+    }
+
+    // The final field is the continuous displacement from the launch row
+    // before wrapping. One display interval may span several whole turns.
+    pub(super) fn sample_with_travel(
+        self,
+        wheel: Wheel,
+        elapsed_seconds: f64,
+    ) -> (i32, f64, bool, f64) {
         let elapsed_ns = (elapsed_seconds * 1e9).round() as u64;
         self.at_ms(wheel, elapsed_ns / 1_000_000)
     }
 
-    fn at_ms(self, wheel: Wheel, ms: u64) -> (i32, f64, bool) {
+    fn at_ms(self, wheel: Wheel, ms: u64) -> (i32, f64, bool, f64) {
         if wheel.len() <= 1 {
-            return (wheel.lo, 0., true);
+            return (wheel.lo, 0., true, 0.);
         }
         let done = ms >= self.duration_ms;
         let index = f64::from(self.row) - f64::from(wheel.lo);
@@ -91,11 +102,13 @@ impl Fling {
             carry = 0.;
             f64::from((start - q) + q * factor) - index
         };
+        let travel = rows + carry;
         let value = wheel.advance(self.row, rows, &mut carry);
         (
             value,
             carry,
             done || wheel.at_edge(value, carry, self.velocity),
+            travel,
         )
     }
 }
@@ -133,6 +146,26 @@ mod tests {
         assert_eq!(fling.sample(WHEEL, 0.017).0, 6);
         assert_eq!(fling.sample(WHEEL, 0.048).0, 6);
         assert_eq!(fling.sample(WHEEL, 0.688).0, fling.target(WHEEL));
+    }
+
+    #[test]
+    fn an_interrupted_decay_reports_complete_turns_even_after_a_skipped_frame() {
+        let wheel = Wheel {
+            lo: 1,
+            hi: 5,
+            wrap: true,
+        };
+        for direction in [1., -1.] {
+            let fling = Fling::new(3, 0., direction * 168.);
+            for (elapsed, expected) in [(0.12, 13), (0.12, 13), (0.40, 19), (1., 20)] {
+                let (row, carry, done, travel) = fling.sample_with_travel(wheel, elapsed);
+                assert_eq!((row, carry, done), fling.sample(wheel, elapsed));
+                let crossed = super::super::nearest_row(travel) as i64;
+                assert_eq!(crossed, expected * direction as i64);
+                assert_eq!(wheel.wrapped(3, crossed), row);
+                assert!((travel - crossed as f64 - carry).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

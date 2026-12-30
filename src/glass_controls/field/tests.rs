@@ -135,6 +135,96 @@ fn clipped_decorations_leave_the_editor_and_its_layout_intact() {
 }
 
 #[test]
+fn desktop_label_hint_and_plain_editor_use_the_same_shaped_stops() {
+    // The bundled stack gives Normal and Medium the same face. A fallback
+    // at the start must not shift the baseline of the Latin suffix.
+    for scale in [1., 1.75] {
+        let ctx = crate::typography::test_metrics_context(true);
+        ctx.set_pixels_per_point(scale);
+        for text in ["mmmmmmmmmm", "😀米A"] {
+            let draw = |label: bool, mut value: String| {
+                let output = frame(&ctx, vec![], |ui| {
+                    let field = GlassTextField::new(&mut value).width(240.);
+                    ui.add(if label {
+                        field.label(text)
+                    } else {
+                        field.hint(text).single_line(true)
+                    });
+                });
+                let run = output
+                    .shapes
+                    .iter()
+                    .find_map(|entry| match &entry.shape {
+                        Shape::Text(t) if t.galley.text() == text => Some(t),
+                        _ => None,
+                    })
+                    .unwrap();
+                let row = &run.galley.rows[0];
+                let stops: Vec<_> = row.glyphs.iter().map(|g| g.pos.x).collect();
+                let baseline = run.pos.y + row.pos.y + row.glyphs.last().unwrap().pos.y;
+                (
+                    stops,
+                    baseline,
+                    run.galley.job.sections[0].format.line_height,
+                )
+            };
+            let title = draw(true, String::new());
+            let hint = draw(false, String::new());
+            let typed = draw(false, text.to_owned());
+            assert_eq!(title.2, hint.2);
+            assert_eq!(title.0, hint.0);
+            assert_eq!(typed.0, hint.0);
+            assert!((typed.1 - hint.1).abs() * scale <= 0.51);
+            assert!((title.1 - hint.1).abs() * scale <= 0.51);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_misans_plain_value_uses_the_label_atlas_without_replacing_selection() {
+    let Ok(bytes) = std::fs::read("C:/Windows/Fonts/MiSans-Medium.ttf") else {
+        return;
+    };
+    let ctx = crate::typography::test_metrics_context(true);
+    let mut fonts = egui::FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("MiSans".into(), egui::FontData::from_owned(bytes).into());
+    fonts.families.insert(
+        crate::typography::FontWeight::Normal.family(),
+        vec!["MiSans".into()],
+    );
+    ctx.set_fonts(fonts);
+    ctx.set_pixels_per_point(1.75);
+    let id = Id::new("mixed");
+    let mut value = "Mi米17".to_owned();
+    let mut draw = |selection: CCursorRange| {
+        let mut state = TextEditState::default();
+        state.cursor.set_char_range(Some(selection));
+        let mut caret = None;
+        let out = frame(&ctx, vec![], |ui| {
+            ui.memory_mut(|m| m.request_focus(id));
+            ui.add(
+                GlassTextField::new(&mut value)
+                    .id(id)
+                    .single_line(true)
+                    .state(&mut state)
+                    .on_text_layout(|l| caret = l.cursor_rect),
+            );
+        });
+        assert_eq!(caret, Some(out.platform_output.ime.unwrap().cursor_rect));
+        out
+    };
+    let plain = draw(CCursorRange::one(CCursor::new(5)));
+    assert!(plain.shapes.iter().any(|entry| matches!(&entry.shape,
+        Shape::Mesh(mesh) if mesh.texture_id != TextureId::default())));
+    let selected = draw(CCursorRange::two(CCursor::new(1), CCursor::new(3)));
+    assert!(selected.shapes.iter().any(|entry| matches!(&entry.shape,
+        Shape::Text(t) if t.galley.text() == "Mi米17")));
+}
+
+#[test]
 fn desktop_multiline_hint_uses_the_label_line_height_and_starts_at_the_top() {
     let ctx = crate::typography::test_metrics_context(true);
     let draw = |hint: &str, rows| {

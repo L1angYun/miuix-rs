@@ -2039,6 +2039,29 @@ fn switch_and_checkbox_animate_when_only_the_enabled_state_changes() {
 }
 
 #[test]
+fn radio_and_checkbox_share_the_default_curve_only_on_eased_segments() {
+    let ctx = Context::default();
+    for (time, on) in [(0., false), (1., true), (1.15, true), (1.25, true)] {
+        run(&ctx, time, vec![], |ui| {
+            let radio = selection::radio_trim(ui, ui.id(), on);
+            let (start, end) = selection::check_trim(ui, ui.id(), on);
+            let halfway = crate::fast_out_slow_in(0.5);
+            if time == 1.15 {
+                assert_eq!(radio, halfway);
+                assert_eq!(
+                    start,
+                    egui::lerp(0.1..=0.186, crate::fast_out_slow_in(0.75))
+                );
+                assert_eq!(end, egui::lerp(0.1..=0.85, 0.75));
+            } else if time == 1.25 {
+                assert_eq!(end, egui::lerp(0.85..=0.803, halfway));
+            }
+            ui.label("")
+        });
+    }
+}
+
+#[test]
 fn radio_and_checkbox_respect_reduced_motion_on_every_transition() {
     for radio in [false, true] {
         let ctx = Context::default();

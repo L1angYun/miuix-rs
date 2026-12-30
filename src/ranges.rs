@@ -199,9 +199,8 @@ impl Grab {
         ui: &Ui,
         id: Id,
         gesture: &SliderGesture,
-        scale: Scale,
         down: Rect,
-        values: [f32; 2],
+        fractions: [f32; 2],
         direction: f32,
     ) -> Option<Self> {
         let first = gesture.samples().next();
@@ -219,8 +218,7 @@ impl Grab {
         // Sign the resulting coordinates once to keep handoff direction logical.
         let radius = down.height() * 0.5;
         let travel = down.width() - down.height();
-        let centers = values.map(|v| {
-            let t = scale.fraction(v) as f32;
+        let centers = fractions.map(|t| {
             let visual = if direction < 0. { 1. - t } else { t };
             direction * (radius + visual * travel)
         });
@@ -355,8 +353,8 @@ impl RangeSlider<'_> {
         if enabled {
             let (grabbed, down) = gesture.grabbed_at(ui, layout.id, initial, rect);
             let direction = if rtl { -1. } else { 1. };
-            if let Some(mut grab) =
-                Grab::load(ui, layout.id, &gesture, scale, down, grabbed, direction)
+            let fractions = grabbed.map(|v| scale.input_fraction(v));
+            if let Some(mut grab) = Grab::load(ui, layout.id, &gesture, down, fractions, direction)
             {
                 if gesture.pending.is_some() && grab.offset.is_some() {
                     pressing = Some(grab.thumb);
@@ -372,22 +370,15 @@ impl RangeSlider<'_> {
                         pointer.pos
                     };
                     let x = direction * (pos.x - down.left());
-                    let mut target = if pointer.tap
-                        && scale.steps == 0
-                        && grab.offset.is_some()
-                        && down.size() == rect.size()
-                    {
-                        grabbed[grab.thumb]
-                    } else {
-                        // Divide before mirroring, as in horizontalVisualFraction.
-                        // Mirroring the numerator can change a Float step tie.
-                        let offset = direction * (x - grab.offset.unwrap_or_default());
-                        let visual = ((offset - radius) / travel).clamp(0., 1.);
-                        scale.pointer_value(if rtl { 1. - visual } else { visual })
-                    };
-                    if scale.steps == 0 {
-                        target = self.points.snap(target, scale.min, scale.max);
-                    }
+                    // Divide before mirroring. The original Float fraction
+                    // determines both step ties and custom key point hits.
+                    let offset = direction * (x - grab.offset.unwrap_or_default());
+                    let visual = ((offset - radius) / travel).clamp(0., 1.);
+                    let fraction = if rtl { 1. - visual } else { visual };
+                    let target = self
+                        .points
+                        .snap(scale, fraction)
+                        .unwrap_or_else(|| scale.pointer_value(fraction));
                     // The initial sample belongs to the thumb chosen at
                     // press. Only a subsequent delta can hand off the drag.
                     if pointer.started {

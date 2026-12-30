@@ -114,7 +114,7 @@ impl<const V: bool> Widget for DividerLine<V> {
 // Divider.kt places the centre at half the *unrounded* stroke width from
 // the leading edge. epaint converts very thin filled rects to centred,
 // pixel-snapped strokes, losing part of their coverage across a clip edge.
-// Use a solid strip and one antialiased trailing pixel in the same mesh.
+// Keep the two coverage strips in one mesh, including any leading fringe.
 fn line_mesh<const V: bool>(rect: Rect, density: f32, width: f32, color: Color32) -> Mesh {
     let mut mesh = Mesh::default();
     if !width.is_finite() || width <= 0.0 {
@@ -122,13 +122,8 @@ fn line_mesh<const V: bool>(rect: Rect, density: f32, width: f32, color: Color32
     }
     let full = width.floor();
     // Match four evenly spaced coverage samples on the trailing edge.
-    // A stroke narrower than a pixel uses proportional hairline opacity.
-    let coverage = if full == 0.0 {
-        width
-    } else {
-        (width.fract() * 4.0).round() * 0.25
-    };
-    let count = usize::from(full > 0.0) + usize::from(coverage > 0.0);
+    let tail = (width.fract() * 4.0).round() * 0.25;
+    let count = 1 + usize::from(full == 0.0 || tail > 0.0);
     mesh.reserve_vertices(count * 4);
     mesh.reserve_triangles(count * 2);
     let mut origin = rect.min;
@@ -144,11 +139,24 @@ fn line_mesh<const V: bool>(rect: Rect, density: f32, width: f32, color: Color32
             mesh.add_colored_rect(bounds, ink);
         }
     };
-    if full > 0.0 {
+    if full == 0.0 {
+        // A subpixel stroke is a hairline of opacity 'width'. Its centre
+        // lies (1 - width) / 2 pixels before the first pixel centre.
+        let leading = width * (1.0 - width) * 0.5;
+        for (offset, coverage) in [(-1.0, leading), (0.0, width - leading)] {
+            // Truncate premultiplied channels and alpha in one step. Rounding
+            // to the nearest byte overstates faint edges on dark surfaces.
+            let [r, g, b, a] = color.to_array().map(|v| (v as f32 * coverage) as u8);
+            let ink = Color32::from_rgba_premultiplied(r, g, b, a);
+            if ink != Color32::TRANSPARENT {
+                strip(offset, 1.0, ink);
+            }
+        }
+    } else {
         strip(0.0, full, color);
-    }
-    if coverage > 0.0 {
-        strip(full, 1.0, color.gamma_multiply(coverage));
+        if tail > 0.0 {
+            strip(full, 1.0, color.gamma_multiply(tail));
+        }
     }
     mesh
 }
@@ -162,7 +170,7 @@ mod tests {
     fn the_same_coverage_applies_to_rows_and_columns_at_each_density() {
         let ink = Color32::from_rgba_unmultiplied(255, 64, 16, 208);
         for (density, full, coverage) in [
-            (1.0, 0., 0.75),
+            (1.5, 1., 0.25),
             (1.75, 1., 0.25),
             (2.0, 1., 0.5),
             (3.0, 2., 0.25),
@@ -195,6 +203,34 @@ mod tests {
                             .iter()
                             .all(|v| (v.pos[axis] - rect.min[axis]) * density >= full - 1e-4)
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn thin_dividers_follow_the_unrounded_centre_on_both_axes() {
+        let color = Color32::from_rgba_premultiplied(160, 96, 48, 240);
+        let rect = Rect::from_min_size(pos2(12., 8.), vec2(40., 24.));
+        for (density, before, main) in [
+            (1.0, [15, 9, 4, 22], [105, 63, 31, 157]),
+            (1.25, [4, 2, 1, 7], [145, 87, 43, 217]),
+        ] {
+            let width = Divider::THICKNESS * density;
+            for (axis, mesh) in [
+                (1, line_mesh::<false>(rect, density, width, color)),
+                (0, line_mesh::<true>(rect, density, width, color)),
+            ] {
+                assert!(mesh.is_valid());
+                assert_eq!(mesh.vertices.len(), 8);
+                let bounds = mesh.calc_bounds();
+                assert!(((rect.min[axis] - bounds.min[axis]) * density - 1.).abs() < 1e-4);
+                assert!(((bounds.max[axis] - rect.min[axis]) * density - 1.).abs() < 1e-4);
+                assert_eq!(bounds.min[1 - axis], rect.min[1 - axis]);
+                assert_eq!(bounds.max[1 - axis], rect.max[1 - axis]);
+                for (vertices, rgba) in mesh.vertices.as_chunks::<4>().0.iter().zip([before, main])
+                {
+                    assert!(vertices.iter().all(|v| v.color.to_array() == rgba));
                 }
             }
         }

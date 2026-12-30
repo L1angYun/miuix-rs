@@ -67,8 +67,17 @@ impl<'a> GlassNavigationBar<'a> {
             .stroke(self.stroke.resolve(dark))
             .decorate_body(ui, rect, slot, target);
         // The pointer and content still need their clip at zero opacity.
-        let clip = matches!(self.corners, BarCorners::Custom(_))
-            .then(|| Arc::new(PreparedClip::new(&shape.contour(rect, rtl))));
+        let clip = matches!(self.corners, BarCorners::Custom(_)).then(|| {
+            super::backdrop::clip_only(
+                ui.ctx(),
+                rect,
+                shape.radii(rect.size(), rtl),
+                shape.extension,
+            )
+            // Keep an empty clip for degenerate contours rather than
+            // exposing the entire rectangular hit area.
+            .unwrap_or_else(|| Arc::new(PreparedClip::new(&[])))
+        });
         (clip, front)
     }
 }
@@ -90,6 +99,38 @@ mod tests {
                 _ => None,
             })
             .max()
+    }
+
+    #[test]
+    fn effect_clip_survives_material_changes_but_tracks_physical_corners() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(32., 32.), vec2(240., 54.));
+        let render = |rtl, enabled, extension| {
+            let mut result = None;
+            let _ = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut page = 0;
+                    let bar = GlassNavigationBar::new(&mut page, &["A", "B"])
+                        .shape(GlassShape::corners(0., 20., 0., 0.).extension(extension));
+                    let effect = GlassEffect::new().enabled(enabled);
+                    result = bar
+                        .effect_surface(ui, rect, effect, Color32::WHITE, false, rtl)
+                        .0;
+                });
+            });
+            result.unwrap()
+        };
+        let first = render(false, false, 1.1);
+        assert!(first.contains(rect.left_top()));
+        assert!(Arc::ptr_eq(&first, &render(false, true, 1.1)));
+        let flipped = render(true, true, 1.1);
+        assert!(!flipped.contains(rect.left_top()));
+        let circular = render(true, true, 1.);
+        assert!(!Arc::ptr_eq(&flipped, &circular));
+        let retired = Arc::downgrade(&circular);
+        drop(circular);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert!(retired.upgrade().is_none());
     }
 
     #[test]

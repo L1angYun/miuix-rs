@@ -1669,6 +1669,36 @@ fn key(key: Key) -> Vec<Event> {
 }
 
 #[test]
+fn slider_focus_reports_the_clamped_value_without_editing_or_snapping_it() {
+    use egui::output::OutputEvent;
+
+    for vertical in [false, true] {
+        for (initial, expected) in [(-2., 0.), (12., 10.), (3.5, 3.5), (f32::NAN, 0.)] {
+            let ctx = Context::default();
+            let mut value = initial;
+            let mut focus = None;
+            let mut draw = || {
+                frame(&ctx, vec![], |ui| {
+                    if let Some(id) = focus {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    let slider = Slider::new(&mut value, 0.0..=10.).steps(4);
+                    let out = if vertical { slider.vertical() } else { slider }.show(ui);
+                    assert!(!out.finished && !out.response.changed());
+                    focus = Some(out.response.id);
+                })
+            };
+            draw();
+            let out = draw();
+            assert_eq!(value.to_bits(), initial.to_bits());
+            assert!(out.platform_output.events.iter().any(|e| matches!(e,
+                OutputEvent::FocusGained(info)
+                    if info.typ == WidgetType::Slider && info.value == Some(expected))));
+        }
+    }
+}
+
+#[test]
 fn pointer_focus_keeps_keyboard_control_without_painting_a_focus_ring() {
     for kind in 0..3 {
         let ctx = Context::default();
@@ -1900,15 +1930,51 @@ fn continuous_custom_marks_are_pointer_only_and_exclude_the_boundary() {
     run(tap(at(20.)));
     assert_eq!(run(key(Key::ArrowRight)), [21., 80.]);
     assert_eq!(run(tap(at(61.))), [21., 60.]);
-    assert_eq!(run(tap(at(82.))), [21., 82.]);
+    // In Float, 0.82 - 0.80 is just inside the default 0.02 threshold.
+    assert_eq!(run(tap(at(82.))), [21., 80.]);
     assert_eq!(run(tap(at(66.))), [21., 66.]);
     let marks = SliderPoints {
         values: Some(&[80., 20., 23.]),
         threshold: 0.04,
     };
-    assert_eq!(marks.snap(22., 0., 100.), 23.);
-    assert_eq!(marks.snap(76., 0., 100.), 76.);
-    assert_eq!(marks.snap(21.5, 100., 0.), 20.);
+    let scale = |min, max| SliderScale { min, max, steps: 0 };
+    assert_eq!(marks.snap(scale(0., 100.), 0.22), Some(23.));
+    assert_eq!(marks.snap(scale(0., 100.), 0.76), None);
+    assert_eq!(marks.snap(scale(100., 0.), 0.785), Some(20.));
+    // An exactly representable boundary remains excluded.
+    let exact = SliderPoints {
+        values: Some(&[50.]),
+        threshold: 0.125,
+    };
+    assert_eq!(exact.snap(scale(0., 100.), 0.625), None);
+    assert_eq!(exact.snap(scale(-f32::MAX, f32::MAX), 0.5), Some(50.));
+}
+
+#[test]
+fn custom_mark_distances_use_float_fractions_before_value_interpolation() {
+    for vertical in [false, true] {
+        let ctx = Context::default();
+        let mut value = 0.;
+        let mut run = |events| {
+            frame(&ctx, events, |ui| {
+                let slider = Slider::new(&mut value, 0.0..=100.)
+                    .width(228.)
+                    .key_points(&[60., 40.])
+                    .magnet_threshold(0.2);
+                ui.add(if vertical { slider.vertical() } else { slider });
+            });
+            value
+        };
+        run(vec![]);
+        let mid = if vertical {
+            pos2(14., 114.)
+        } else {
+            pos2(114., 14.)
+        };
+        // Equal value distances would pick 60. The fraction 0.4 is closer
+        // to 0.5 than 0.6 is, even when the marks are not drawn.
+        assert_eq!(run(tap(mid)), 40.);
+    }
 }
 
 #[test]
@@ -1974,6 +2040,106 @@ fn disabled_magnets_and_discrete_steps_keep_independent_visible_marks() {
         );
         run(tap(pos2(96., 14.)));
         assert_eq!(value, expected);
+    }
+}
+
+#[test]
+fn thumb_taps_use_the_physical_center_for_step_and_magnet_boundaries() {
+    // The 1/6 knob sits on a step midpoint. Interpolating the absolute
+    // endpoints instead of adding the cap after scaling rounds it down.
+    for (vertical, reverse, max, initial, steps, mark, p, expected) in [
+        (false, false, 1., 1. / 6., 2, 0., 35., 1. / 3.),
+        (true, false, 1., 1. / 6., 2, 0., 100., 1. / 3.),
+        // 1 - 88/100 falls outside the 2% magnet. 1 - 73/100 falls inside.
+        (false, true, 100., 12., 0, 10., 102., 12.),
+        (false, true, 100., 27., 0, 25., 87., 25.),
+    ] {
+        let ctx = Context::default();
+        let mut value = initial;
+        let pos = if vertical { pos2(14., p) } else { pos2(p, 14.) };
+        let marks = [mark];
+        for events in [vec![], tap(pos)] {
+            frame(&ctx, events, |ui| {
+                let slider = Slider::new(&mut value, 0.0..=max)
+                    .width(128.)
+                    .reverse_direction(reverse)
+                    .steps(steps)
+                    .key_points(&marks);
+                ui.add(if vertical { slider.vertical() } else { slider });
+            });
+        }
+        assert_eq!(value, expected);
+    }
+
+    // Normalizing the lower thumb in Double before converting to Float
+    // changes both the grab center and the decision on nonzero ranges.
+    for (rtl, initial, steps, mark, x, expected) in [
+        (false, 0.236, 0, 0.22, 31., 0.236),
+        // SliderBoundaryProbe.kt records a one-ULP edit after missing the magnet.
+        (true, 0.252, 0, 0.236, 95., f32::from_bits(0x3e81_0626)),
+        (true, 0.53999996, 9, 0.5, 59., 0.58),
+    ] {
+        let ctx = Context::default();
+        let mut values = [initial, 0.85];
+        for events in [vec![], tap(pos2(x, 14.))] {
+            frame(&ctx, events, |ui| {
+                let row = egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl));
+                ui.scope_builder(row, |ui| {
+                    ui.add(
+                        RangeSlider::new(&mut values, 0.1..=0.9)
+                            .width(128.)
+                            .steps(steps)
+                            .key_points(&[mark]),
+                    );
+                });
+            });
+        }
+        assert_eq!(values, [expected, 0.85]);
+    }
+}
+
+#[test]
+fn thumb_taps_report_the_same_float_roundtrip_as_compose() {
+    // SliderBoundaryProbe.kt compares raw Float bits. A tap can miss
+    // the magnet by one ULP and still change the interpolated value.
+    for (vertical, rtl, range, point, bits) in [
+        (false, true, false, pos2(41., 14.), 0x41d8_0001),
+        (true, false, false, pos2(14., 41.), 0x41d8_0001),
+        (false, true, true, pos2(95., 14.), 0x3e81_0626),
+    ] {
+        let ctx = Context::default();
+        let mut single = 27.;
+        let mut values = [0.252, 0.85];
+        let mut draw = |events| {
+            let mut response = (false, false);
+            frame(&ctx, events, |ui| {
+                ui.scope_builder(
+                    egui::UiBuilder::new().ui_stack_info(crate::menus::direction_info(rtl)),
+                    |ui| {
+                        if range {
+                            let out = RangeSlider::new(&mut values, 0.1..=0.9)
+                                .width(128.)
+                                .key_points(&[0.236])
+                                .show(ui);
+                            response = (out.response.changed(), out.finished);
+                        } else {
+                            let slider = Slider::new(&mut single, 0.0..=100.)
+                                .width(128.)
+                                .reverse_direction(true)
+                                .key_points(&[25.]);
+                            let out = if vertical { slider.vertical() } else { slider }.show(ui);
+                            response = (out.response.changed(), out.finished);
+                        }
+                    },
+                );
+            });
+            response
+        };
+        assert_eq!(draw(vec![]), (false, false));
+        assert_eq!(draw(press(point)), (false, false));
+        assert_eq!(draw(vec![button(point, false)]), (true, true));
+        assert_eq!(if range { values[0] } else { single }.to_bits(), bits);
+        assert_eq!(values[1], 0.85);
     }
 }
 

@@ -326,6 +326,118 @@ fn scrolling_a_sibling_does_not_postpone_the_title_snap() {
 }
 
 #[test]
+fn preferences_end_keeps_wrapped_titles_collapsed_through_resize_and_repeated_discard() {
+    use crate::routes::snapshots::targets;
+    use miuix::typography::MeshLabels;
+
+    const PAGE: &str = "Preferences";
+    const WRAPPED: &str = "Preferences 偏好设置 Réglages supplémentaires";
+    let ctx = Context::default();
+    let _gallery = crate::gallery::Gallery::new(&ctx, false);
+    miuix::typography::set_platform_metrics(&ctx, true);
+    ctx.options_mut(|o| o.max_passes = 3.try_into().unwrap());
+    let mut examples = crate::examples::Examples::default();
+    let mut at = 0.;
+    let mut draw = |title: &str, width: f32, scale: f32, dt: f64, end: bool| {
+        at += dt;
+        examples.preferences_end = end;
+        let mut raw = RawInput {
+            time: Some(at),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 840.))),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&raw.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(scale);
+        let mut passes = Vec::new();
+        let (output, labels) = MeshLabels::capture(|| {
+            ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let bar = Header::unobstructed(true, true, true);
+                    let (fixed, travel) = bar.dimensions(ui, title, false);
+                    let key = ui.make_persistent_id(("title-motion", PAGE));
+                    let cover = ui
+                        .id()
+                        .with(Id::new(("component-header", false)))
+                        .with("cover");
+                    let mut origin = 0.;
+                    bar.show(ui, PAGE, title, |list| {
+                        origin = list.next_widget_position().y;
+                        examples.show_content(list, PAGE).page_edge
+                    });
+                    let motion = ctx.data(|data| data.get_temp::<TitleMotion>(key)).unwrap();
+                    // A discard may suppress painting and leave only last frame's
+                    // hit list. Read cover bounds on visible passes.
+                    let height = (!ctx.will_discard()).then(|| {
+                        ctx.read_response(cover)
+                            .expect("visible header")
+                            .rect
+                            .height()
+                    });
+                    passes.push((origin, height, fixed, travel, motion));
+                });
+                if passes.len() < 3 {
+                    ctx.request_discard("repeat route layout at the same frame time");
+                }
+            })
+        });
+        assert_eq!(passes.len(), 3);
+        assert!(!examples.preferences_end);
+        let (_, height, fixed, travel, _) = passes[2];
+        assert!(height.is_some());
+        let positions = targets(&output, &labels, title).collect::<Vec<_>>();
+        if at == 0. {
+            assert_eq!(positions.len(), 1);
+            assert!(positions[0].y > fixed && positions[0].y < fixed + travel);
+        } else {
+            for (pass, (origin, height, fixed, travel, motion)) in passes.into_iter().enumerate() {
+                assert_eq!(motion.state.collapsed_fraction(), 1.);
+                assert!(motion.state.content_offset() < 0.);
+                assert_eq!(motion.list_only, 0.);
+                // End fires after the first pass painted the original rows.
+                if end && pass == 0 {
+                    assert!((origin - fixed - travel).abs() < 1.);
+                    if let Some(height) = height {
+                        assert!((height - fixed - travel).abs() < 1.);
+                    }
+                } else {
+                    assert!(origin < 0.);
+                    if let Some(height) = height {
+                        assert!((height - fixed).abs() < 1.);
+                    }
+                }
+            }
+            // The compact spring can be transparent on its launch frame.
+            assert!(positions.iter().all(|p| p.y < fixed));
+            if dt > 0.5 {
+                assert_eq!(positions.len(), 1);
+                // Once settled the compact label clears the Back slot.
+                let button_end = GlassTopAppBar::HORIZONTAL_PADDING + GlassTopAppBar::BUTTON_SIZE;
+                assert!(positions[0].x > button_end && positions[0].x < width);
+                if title == PAGE {
+                    // Mesh bounds measure ink, not the advance of the galley.
+                    assert!((positions[0].x - width * 0.5).abs() < 4.);
+                }
+            }
+        }
+        travel
+    };
+    let single = draw(PAGE, 420., 1.75, 0., false);
+    draw(PAGE, 420., 1.75, 0.04, true);
+    draw(PAGE, 420., 1.75, 0.04, false);
+    draw(PAGE, 420., 1.75, 0.65, false);
+    for scale in [0.875, 1.125, 1.75] {
+        let wrapped = draw(WRAPPED, 260., scale, 0.04, false);
+        assert!(wrapped > single * 1.5);
+        draw(WRAPPED, 260., scale, 0.04, false);
+        draw(WRAPPED, 260., scale, 0.04, false);
+        draw(WRAPPED, 260., scale, 0.65, false);
+        draw(PAGE, 420., scale, 0.04, false);
+    }
+}
+
+#[test]
 fn a_wrapped_title_keeps_the_whole_scrollbar_below_the_content_inset() {
     let mut page = Page::new(true);
     page.title = "Progressive Blur with an intentionally long title for a narrow page";

@@ -62,6 +62,18 @@ impl Clock {
         }
         0.
     }
+
+    // FloatSpringSpec truncates elapsed play time to whole milliseconds.
+    // Keep the fractional remainder for the next step, including layout retries.
+    fn advance_millis(&mut self, frame: u64, now: f64) -> f32 {
+        let Self::Playing(last) = *self else {
+            return self.advance(frame, now);
+        };
+        let start_ns = (last * 1e9).round();
+        let millis = ((now * 1e9).round() - start_ns).max(0.).div_euclid(1e6);
+        *self = Self::Playing((start_ns + millis * 1e6) / 1e9);
+        millis as f32 / 1e3
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -133,7 +145,7 @@ pub(crate) fn compact(ui: &Ui, id: Id, visible: bool) -> f32 {
             motion.step(
                 target,
                 if visible { 0.3 } else { 0.15 },
-                clock.advance(frame, now),
+                clock.advance_millis(frame, now),
             );
         } else {
             *motion = Spring::at(target);

@@ -75,10 +75,12 @@ pub(super) fn prepare_backdrop(
                 return true;
             };
             // Navigation groups and search fades also work without a filter quad.
-            if matches!(
-                cb.callback.downcast_ref::<Boundary>(),
-                Some(Boundary::NavEnd(_) | Boundary::FadeEnd(..))
-            ) {
+            if cb.callback.is::<miuix::SurfacePaintCallback>()
+                || matches!(
+                    cb.callback.downcast_ref::<Boundary>(),
+                    Some(Boundary::NavEnd(..) | Boundary::FadeEnd(..))
+                )
+            {
                 return true;
             }
             markers = true;
@@ -159,7 +161,7 @@ mod tests {
         for (start, end) in [
             (
                 Boundary::NavStart,
-                Boundary::NavEnd(Arc::new(Mesh::default())),
+                Boundary::NavEnd(Arc::new(Mesh::default()), Rect::EVERYTHING),
             ),
             (
                 Boundary::FadeStart(Color32::WHITE, 0.5),

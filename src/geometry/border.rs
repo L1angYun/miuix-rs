@@ -68,6 +68,13 @@ pub fn squircle_border_with_extension(
     } else {
         radius
     };
+    // Square corners and full circles have no extendable axis. Normalize
+    // only after resolving the circular stroke's width-dependent collapse.
+    let extension = if radius == 0. || (rect.width() == rect.height() && radius == side * 0.5) {
+        1.
+    } else {
+        extension
+    };
     let feather = painter.ctx().tessellation_options(|options| {
         if options.feathering {
             options.feathering_size_in_pixels
