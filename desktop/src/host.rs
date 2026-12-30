@@ -3,24 +3,33 @@
 //! Native Tauri surfaces sharing one Tao event loop. No WebViews.
 mod dialog;
 mod dispatch;
+mod external_repaint;
+mod native;
+mod timer;
+use external_repaint::ExternalRepaint;
+pub use external_repaint::NativeWake;
+pub use native::NativeWindow;
 #[cfg(windows)]
 mod ime;
 #[cfg(test)]
 mod isolated_input;
+#[cfg(feature = "demo")]
 mod smoke;
 #[cfg(test)]
 mod tests;
 
-use crate::{Gallery, Gpu, Input, Result, caption};
+#[cfg(feature = "demo")]
+use crate::{Gallery, caption};
+use crate::{Gpu, Input, Result};
 use dialog::Dialog;
+#[cfg(feature = "demo")]
 use smoke::Smoke;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant},
+#[cfg(feature = "demo")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 use tauri::{EventLoopMessage as AppEvent, Window, window::WindowBuilder};
 use tauri_runtime_wry::{
     self as runtime, EventLoopIterationContext, Message, Plugin, PluginBuilder, WebContextStore,
@@ -34,11 +43,16 @@ use tauri_runtime_wry::{
 const MAIN: usize = 0;
 const COLORS: usize = 1;
 const LABELS: [&str; 2] = ["miuix", "miuix-colors"];
+#[cfg(feature = "demo")]
 const MIN_WIDTH: f64 = 380.;
+#[cfg(feature = "demo")]
 const MIN_HEIGHT: f64 = 600.;
+#[cfg(any(feature = "demo", test))]
 const DEMO_SIZE: (f64, f64) = (420., 840.);
+#[cfg(feature = "demo")]
 const WINDOW_GAP: f64 = 24.;
 
+#[cfg(feature = "demo")]
 pub fn run(
     ctx: egui::Context,
     ui: Gallery,
@@ -127,14 +141,21 @@ pub fn run(
             COLORS,
             window,
             color_ctx,
-            color_ui,
+            Content::Demo(Box::new(color_ui)),
             smoke,
             custom_caption,
         )?)
     } else {
         None
     };
-    let main = View::new(MAIN, main, ctx, ui, smoke, custom_caption)?;
+    let main = View::new(
+        MAIN,
+        main,
+        ctx,
+        Content::Demo(Box::new(ui)),
+        smoke,
+        custom_caption,
+    )?;
     let completed = smoke.then(|| Arc::new(AtomicBool::new(false)));
     let mut views = [Some(main), child];
     let capture = destination.map(|file| {
@@ -147,6 +168,7 @@ pub fn run(
         (timing, file)
     });
     app.wry_plugin(Host {
+        attached: None,
         views,
         wake: FrameWake::default(),
         smoke: completed.as_ref().map(|done| {
@@ -307,6 +329,7 @@ impl Repaint {
 
     // A future timer is real idle work to measure. Never wait for it to
     // disappear before starting the sample, or a periodic repaint can hide.
+    #[cfg(any(feature = "demo", test))]
     fn can_observe_idle(&self, now: Instant) -> bool {
         self.pending.is_none() && self.next.is_none_or(|at| at > now)
     }
@@ -344,12 +367,21 @@ impl Visibility {
     }
 }
 
+enum Content {
+    #[cfg(feature = "demo")]
+    Demo(Box<Gallery>),
+    Native(native::Draw),
+}
+
 struct View {
+    external: Option<ExternalRepaint>,
+    render_hidden: bool,
     window: Window,
+    #[cfg(feature = "demo")]
     caption: caption::State,
     dialog: Option<Dialog>,
     ctx: egui::Context,
-    ui: Gallery,
+    ui: Content,
     gpu: Gpu,
     size: [u32; 2],
     scale: f32,
@@ -359,12 +391,14 @@ struct View {
     focus: dialog::Focus,
     visibility: Visibility,
     escape: bool,
-    cursor: egui::CursorIcon,
+    // Remember the actual surface even if an active popup was destroyed.
+    cursor: (bool, egui::CursorIcon),
     start: Instant,
     repaint: Repaint,
     close_requested: bool,
     closing: bool,
     smoke: bool,
+    #[cfg(feature = "demo")]
     probe: smoke::Probe,
     frames: u64,
 }
@@ -374,13 +408,16 @@ impl View {
         slot: usize,
         window: Window,
         ctx: egui::Context,
-        mut ui: Gallery,
+        ui: Content,
         smoke: bool,
         custom_caption: bool,
     ) -> Result<Box<Self>> {
+        #[cfg(not(feature = "demo"))]
+        debug_assert!(!custom_caption);
         // Wry cannot synchronously create a new native window from a plugin
         // callback. Prebuild its hidden surface before entering the event loop.
         let dialog = Dialog::new(&window, slot, smoke)?;
+        #[cfg(feature = "demo")]
         if smoke {
             smoke::check_hidden(&window)?;
             smoke::check_hidden(&dialog.window)?;
@@ -388,17 +425,27 @@ impl View {
         let mut gpu = pollster::block_on(Gpu::new(Some(window.clone())))?;
         gpu.attach_dialog(dialog.window.clone())?;
         gpu.generation.install(&ctx);
-        let input = if let Some(demo) = &mut ui.demo {
-            demo.native_launch();
-            Input::for_window(window.theme().ok())
-        } else {
-            Input::default()
+        let mut ui = ui;
+        let input = match &mut ui {
+            #[cfg(feature = "demo")]
+            Content::Demo(gallery) => {
+                if let Some(demo) = &mut gallery.demo {
+                    demo.native_launch();
+                    Input::for_window(window.theme().ok())
+                } else {
+                    Input::default()
+                }
+            }
+            Content::Native(_) => Input::for_window(window.theme().ok()),
         };
         let start = Instant::now();
         Ok(Box::new(Self {
             size: window.inner_size()?.into(),
             scale: window.scale_factor()? as f32,
             window,
+            external: None,
+            render_hidden: false,
+            #[cfg(feature = "demo")]
             caption: caption::State::new(custom_caption),
             dialog: Some(dialog),
             ctx,
@@ -410,7 +457,7 @@ impl View {
             focus: dialog::Focus::new(),
             visibility: Visibility::default(),
             escape: false,
-            cursor: egui::CursorIcon::Default,
+            cursor: (false, egui::CursorIcon::Default),
             start,
             repaint: Repaint {
                 next: Some(start),
@@ -419,6 +466,7 @@ impl View {
             close_requested: false,
             closing: false,
             smoke,
+            #[cfg(feature = "demo")]
             probe: smoke::Probe::new(),
             frames: 0,
         }))
@@ -467,9 +515,14 @@ impl View {
     }
 
     fn handle(&mut self, event: &WindowEvent<'_>, dialog: bool) {
-        if self.closing || (self.smoke && !smoke::accepts_event(event)) {
+        if self.closing {
             return;
         }
+        #[cfg(feature = "demo")]
+        if self.smoke && !smoke::accepts_event(event) {
+            return;
+        }
+        #[cfg(feature = "demo")]
         if self.caption.observe(event, dialog) {
             self.repaint.invalidate_layout();
         }
@@ -558,11 +611,15 @@ impl View {
     }
 
     fn output(&mut self, probe: bool) -> Result<(egui::FullOutput, bool)> {
-        let zoom = self
-            .ui
-            .demo
-            .as_ref()
-            .map_or(1., crate::demo::Demo::density_scale);
+        let _drawing = self.external.as_ref().map(ExternalRepaint::drawing);
+        let zoom = match &self.ui {
+            #[cfg(feature = "demo")]
+            Content::Demo(gallery) => gallery
+                .demo
+                .as_ref()
+                .map_or(1., crate::demo::Demo::density_scale),
+            Content::Native(_) => 1.,
+        };
         let mut raw = self.input.take_zoomed(
             &self.ctx,
             self.size,
@@ -574,60 +631,84 @@ impl View {
             dialog::send_escape(&mut raw);
         }
         #[cfg(windows)]
-        let mut out = ime::dispatch(raw, |input| self.draw(input, probe))?;
+        let out = ime::dispatch(raw, |input| self.draw(input, probe))?;
         #[cfg(not(windows))]
-        let mut out = self.draw(raw, probe)?;
+        let out = self.draw(raw, probe)?;
+        #[cfg(feature = "demo")]
+        let mut out = out;
         let popup = miuix::take_window_popup(&self.ctx);
+        #[cfg(feature = "demo")]
         if self.smoke {
             // No clipboard writes or external links, including the owner-only
             // frames before and after the popup probe.
             smoke::check_output(&out.platform_output)?;
-        } else if let Some(message) = self.input.output(&out.platform_output)
-            && let Some(demo) = &mut self.ui.demo
-        {
-            demo.link_feedback(message);
-            if let Some(root) = out.viewport_output.get_mut(&egui::ViewportId::ROOT) {
-                root.repaint_delay = Duration::ZERO;
+        }
+        if !self.smoke {
+            match &mut self.ui {
+                Content::Native(_) => {
+                    if !self.input.clipboard_output(&out.platform_output) {
+                        eprintln!("Native clipboard copy failed");
+                    }
+                }
+                #[cfg(feature = "demo")]
+                Content::Demo(gallery) => {
+                    if let Some(message) = self.input.output(&out.platform_output)
+                        && let Some(demo) = &mut gallery.demo
+                    {
+                        demo.link_feedback(message);
+                        if let Some(root) = out.viewport_output.get_mut(&egui::ViewportId::ROOT) {
+                            root.repaint_delay = Duration::ZERO;
+                        }
+                    }
+                }
             }
         }
         Ok((out, popup))
     }
 
-    fn draw(&mut self, mut raw: egui::RawInput, probe: bool) -> Result<egui::FullOutput> {
-        if self.frames == 0
-            && let Some(demo) = &self.ui.demo
-        {
-            demo.prime_font_coverage(&self.ctx, raw.system_theme);
-        }
-        if self.dialog_active() || self.smoke {
-            // Draw the same client area, but leave drag, resize and caption
-            // actions to the owner after the popup has fully disappeared.
-            let maximized = self.caption.maximized_if_visible(&self.window)?;
-            if probe {
-                self.probe.begin(&mut raw);
-            }
-            Ok(self.ctx.run(raw, |ctx| {
-                if let Some(maximized) = maximized {
-                    let _ = caption::show(ctx, &mut self.ui, maximized);
+    fn draw(&mut self, raw: egui::RawInput, _probe: bool) -> Result<egui::FullOutput> {
+        #[cfg(feature = "demo")]
+        let covered = self.dialog_active() || self.smoke;
+        match &mut self.ui {
+            Content::Native(draw) => Ok(self.ctx.run(raw, |ctx| draw(ctx, &self.window))),
+            #[cfg(feature = "demo")]
+            Content::Demo(gallery) => {
+                let probe = _probe;
+                let mut raw = raw;
+                if self.frames == 0
+                    && let Some(demo) = &gallery.demo
+                {
+                    demo.prime_font_coverage(&self.ctx, raw.system_theme);
+                }
+                if covered {
+                    // Draw the same client area, but leave drag, resize and caption
+                    // actions to the owner after the popup has fully disappeared.
+                    let maximized = self.caption.maximized_if_visible(&self.window)?;
+                    if probe {
+                        self.probe.begin(&mut raw);
+                    }
+                    Ok(self.ctx.run(raw, |ctx| {
+                        if let Some(maximized) = maximized {
+                            let _ = caption::show(ctx, gallery, maximized);
+                        } else {
+                            gallery.show(ctx);
+                        }
+                        if probe {
+                            self.probe.show(ctx);
+                        }
+                    }))
                 } else {
-                    self.ui.show(ctx);
+                    caption::render(&self.window, &self.ctx, raw, gallery, &mut self.caption)
                 }
-                if probe {
-                    self.probe.show(ctx);
-                }
-            }))
-        } else {
-            caption::render(
-                &self.window,
-                &self.ctx,
-                raw,
-                &mut self.ui,
-                &mut self.caption,
-            )
+            }
         }
     }
 
-    fn render(&mut self, slot: usize, mut counts: Option<&mut smoke::Idle>) -> Result<()> {
+    fn render(
+        &mut self,
+        #[cfg(feature = "demo")] slot: usize,
+        #[cfg(feature = "demo")] mut counts: Option<&mut smoke::Idle>,
+    ) -> Result<()> {
         let smoke = self.smoke;
         let started = Instant::now();
         self.repaint.next = None;
@@ -637,9 +718,18 @@ impl View {
             self.stop();
             return Ok(());
         }
-        let suspended = self.visibility.update(self.size, smoke, || {
-            Ok(self.window.is_minimized()? || (cfg!(windows) && !self.window.is_visible()?))
-        })?;
+        let was_suspended = self.visibility.suspended;
+        let suspended = self
+            .visibility
+            .update(self.size, smoke || self.render_hidden, || {
+                Ok(self.window.is_minimized()?
+                    || ((self.external.is_some() || cfg!(windows)) && !self.window.is_visible()?))
+            })?;
+        if was_suspended != suspended
+            && let Some(wake) = &self.external
+        {
+            wake.set_suspended(suspended, &mut self.repaint);
+        }
         if !smoke && (self.focus.dirty || suspended) {
             let owner = !suspended && self.window.is_focused()?;
             let child = !suspended && self.dialog.as_ref().is_some_and(Dialog::focused);
@@ -654,6 +744,7 @@ impl View {
             }
         }
         if suspended {
+            #[cfg(feature = "demo")]
             self.caption.invalidate();
             #[cfg(windows)]
             self.ime.clear(&mut self.input);
@@ -671,6 +762,7 @@ impl View {
         // never advance the owner or trigger early destruction of its peer.
         let probe = smoke && matches!(self.frames, 1 | 2);
         let was_dialog = self.dialog_active();
+        #[cfg(feature = "demo")]
         if probe && self.probe.waiting_for_close() && !self.escape && self.repaint.pending.is_none()
         {
             // Wait for the native Close message to become an Escape press.
@@ -684,6 +776,7 @@ impl View {
                     frame = saved.refresh(frame);
                 }
                 let delay = frame.0.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                #[cfg(feature = "demo")]
                 if let Some(counts) = counts.as_mut() {
                     counts.request(delay);
                 }
@@ -695,9 +788,14 @@ impl View {
             return Err("Window popup request and native presentation target disagree".into());
         }
         let target = if let Some(d) = self.dialog.as_mut().filter(|_| popup) {
-            if !probe || !self.probe.waiting_for_alignment() {
+            #[cfg(feature = "demo")]
+            let waiting = probe && self.probe.waiting_for_alignment();
+            #[cfg(not(feature = "demo"))]
+            let waiting = false;
+            if !waiting {
                 d.align(&self.window, self.size)?;
             }
+            #[cfg(feature = "demo")]
             if probe
                 && !self
                     .probe
@@ -745,11 +843,22 @@ impl View {
         } else {
             self.ime.clear(&mut self.input);
         }
-        if !smoke && (cursor != self.cursor || popup != was_dialog) {
-            target.set_cursor_icon(native_cursor(cursor))?;
-            self.cursor = cursor;
+        if !smoke && self.cursor != (popup, cursor) {
+            let (previous_popup, previous_icon) = self.cursor;
+            if let Some(icon) = native_cursor(cursor) {
+                // The incoming window may still have its cursor hidden.
+                // Tao on GTK restores the default icon when showing a cursor.
+                if previous_popup != popup || previous_icon == egui::CursorIcon::None {
+                    target.set_cursor_visible(true)?;
+                }
+                target.set_cursor_icon(icon)?;
+            } else {
+                target.set_cursor_visible(false)?;
+            }
+            self.cursor = (popup, cursor);
         }
         self.gpu.present(frame, self.size, &self.ctx, out)?;
+        #[cfg(feature = "demo")]
         if let Some(counts) = counts {
             counts.submits[slot] += 1;
         }
@@ -757,12 +866,21 @@ impl View {
             self.input.invalidate_cursor();
         }
         if let Some(d) = &mut self.dialog {
-            d.presented(&self.window, popup, smoke)?;
+            // Hidden prewarming can still produce modal layers. Composite them
+            // offscreen without activating a separate, visible desktop window.
+            let hidden =
+                self.render_hidden && (self.window.is_minimized()? || !self.window.is_visible()?);
+            if hidden && d.shown {
+                d.suspend()?;
+            }
+            d.presented(&self.window, popup, smoke || hidden)?;
+            #[cfg(feature = "demo")]
             if smoke {
                 smoke::check_hidden(&self.window)?;
                 smoke::check_hidden(&d.window)?;
             }
         }
+        #[cfg(feature = "demo")]
         if probe {
             let d = self.dialog.as_ref().ok_or("Missing smoke popup window")?;
             match self.probe.presented(&self.ctx, d.active)? {
@@ -794,14 +912,29 @@ impl View {
     }
 }
 
-fn native_cursor(cursor: egui::CursorIcon) -> tauri::CursorIcon {
+fn native_cursor(cursor: egui::CursorIcon) -> Option<tauri::CursorIcon> {
     use egui::CursorIcon as E;
     use tauri::CursorIcon as T;
-    match cursor {
+    Some(match cursor {
+        E::Default => T::Default,
+        E::None => return None,
+        E::ContextMenu => T::ContextMenu,
+        E::Help => T::Help,
         E::PointingHand => T::Hand,
+        E::Progress => T::Progress,
+        E::Wait => T::Wait,
+        E::Cell => T::Cell,
+        E::Crosshair => T::Crosshair,
         E::Text => T::Text,
+        E::VerticalText => T::VerticalText,
+        E::Alias => T::Alias,
+        E::Copy => T::Copy,
+        E::Move => T::Move,
+        E::NoDrop => T::NoDrop,
+        E::NotAllowed => T::NotAllowed,
         E::Grab => T::Grab,
         E::Grabbing => T::Grabbing,
+        E::AllScroll => T::AllScroll,
         E::ResizeHorizontal => T::EwResize,
         E::ResizeVertical => T::NsResize,
         E::ResizeNeSw => T::NeswResize,
@@ -816,8 +949,9 @@ fn native_cursor(cursor: egui::CursorIcon) -> tauri::CursorIcon {
         E::ResizeSouthEast => T::SeResize,
         E::ResizeColumn => T::ColResize,
         E::ResizeRow => T::RowResize,
-        _ => T::Default,
-    }
+        E::ZoomIn => T::ZoomIn,
+        E::ZoomOut => T::ZoomOut,
+    })
 }
 
 // One Tao pump per UI thread. Coalesce wakes for all its surfaces until
@@ -876,25 +1010,35 @@ impl FrameWake {
 }
 
 struct Host {
+    attached: Option<native::Attached>,
     views: [Option<Box<View>>; 2],
     wake: FrameWake,
+    #[cfg(feature = "demo")]
     smoke: Option<(Smoke, Arc<AtomicBool>)>,
 }
 
 impl Host {
     fn render_due(&mut self) -> Result<Option<Instant>> {
+        #[cfg(feature = "demo")]
         let target = self
             .smoke
             .as_ref()
             .map_or(u64::MAX, |(test, _)| test.target());
         let mut owner_visibility_changed = false;
-        for (slot, view) in self.views.iter_mut().enumerate() {
-            let Some(view) = view else { continue };
+        for slot in [MAIN, COLORS] {
+            let Some(view) = &mut self.views[slot] else {
+                continue;
+            };
+            #[cfg(feature = "demo")]
             let waiting = self
                 .smoke
                 .as_ref()
                 .is_some_and(|(test, _)| test.waiting_for_resize(slot));
-            if view.closing || view.frames >= target || waiting {
+            #[cfg(feature = "demo")]
+            let paused = view.frames >= target || waiting;
+            #[cfg(not(feature = "demo"))]
+            let paused = false;
+            if view.closing || paused {
                 view.repaint.next = None;
                 continue;
             }
@@ -908,15 +1052,24 @@ impl Host {
             if view.ime.drain(&mut view.input) {
                 view.redraw();
             }
+            if let Some(wake) = &view.external {
+                wake.drain(&mut view.repaint, &mut view.visibility);
+            }
             if view.repaint.next.is_some_and(|t| t <= Instant::now()) {
+                #[cfg(feature = "demo")]
                 let before = view.frames;
                 let suspended = view.visibility.suspended;
+                #[cfg(feature = "demo")]
                 let counts = self
                     .smoke
                     .as_mut()
                     .and_then(|(test, _)| test.counts(Instant::now()));
+                #[cfg(feature = "demo")]
                 view.render(slot, counts)?;
+                #[cfg(not(feature = "demo"))]
+                view.render()?;
                 owner_visibility_changed = cfg!(windows) && view.visibility.suspended != suspended;
+                #[cfg(feature = "demo")]
                 if view.frames != before
                     && self
                         .smoke
@@ -936,6 +1089,7 @@ impl Host {
                 d.align(&view.window, view.size)?;
             }
         }
+        #[cfg(feature = "demo")]
         if let Some((test, _)) = &mut self.smoke {
             if Instant::now() >= test.deadline {
                 return Err("Tauri native smoke test stalled".into());
@@ -978,16 +1132,45 @@ impl Host {
                 }
             }
         }
-        Ok(self
+        let deadlines = self
             .views
             .iter()
             .flatten()
-            .filter_map(|view| view.repaint.next)
-            .chain(self.smoke.as_ref().map(|(test, _)| test.next_deadline()))
-            .min())
+            .filter_map(|view| view.repaint.next);
+        #[cfg(feature = "demo")]
+        let deadlines = deadlines.chain(self.smoke.as_ref().map(|(test, _)| test.next_deadline()));
+        Ok(deadlines.min())
+    }
+
+    fn render_attached(&mut self, proxy: &EventLoopProxy<Message<AppEvent>>) -> Result<()> {
+        let next = self.render_due()?;
+        let Some(a) = &mut self.attached else {
+            return Ok(());
+        };
+        if let Some(deadline) = next
+            && deadline <= Instant::now()
+        {
+            if let Some(t) = &mut a.timer {
+                t.schedule(None)?;
+            }
+            let _ = proxy.send_event(Message::Task(Box::new(|| {})));
+        } else {
+            if next.is_some() && a.timer.is_none() {
+                a.timer = Some(timer::Timer::new(proxy)?);
+            }
+            if let Some(t) = &mut a.timer {
+                t.schedule(next)?;
+            }
+        }
+        Ok(())
     }
 
     fn destroyed(&mut self, slot: usize) {
+        if slot == MAIN {
+            // The plugin can outlive the window in the caller's application.
+            // Release its timer, wake registration and callback captures.
+            self.attached = None;
+        }
         // Some platforms destroy owned windows first. On others explicitly
         // destroy surviving transients so the hidden popup cannot keep Wry alive.
         if let Some(mut view) = self.views[slot].take() {
@@ -998,6 +1181,7 @@ impl Host {
                 eprintln!("Failed to release popup window: {err}");
             }
         }
+        #[cfg(feature = "demo")]
         if let Some((test, done)) = &mut self.smoke {
             test.destroyed(slot);
             if test.complete() {
@@ -1043,12 +1227,22 @@ impl Plugin<AppEvent> for Host {
                 view.stop();
             }
             self.views = [None, None];
+            self.attached = None;
             return false;
         }
-        if matches!(flow, ControlFlow::ExitWithCode(_)) {
+        if matches!(flow, ControlFlow::ExitWithCode(_)) || self.views.iter().all(Option::is_none) {
             return false;
+        }
+        if let Some(attach) = &self.attached
+            && let Some(view) = &mut self.views[MAIN]
+            && view.external.is_none()
+        {
+            let mailbox = ExternalRepaint::install(&view.ctx, proxy);
+            let _ = attach.handle.set(mailbox.handle());
+            view.external = Some(mailbox);
         }
         if let Event::NewEvents(cause) = event {
+            #[cfg(feature = "demo")]
             if let Some(counts) = self
                 .smoke
                 .as_mut()
@@ -1061,6 +1255,24 @@ impl Plugin<AppEvent> for Host {
             }
         }
         if matches!(event, Event::RedrawEventsCleared) {
+            if self.attached.is_some() {
+                // Do not intercept RedrawEventsCleared or replace the surrounding
+                // application's ControlFlow. Only post a wake for the next frame.
+                if let Err(err) = self.render_attached(proxy) {
+                    let owner = self.views[MAIN].as_ref().map(|view| view.window.clone());
+                    let failed = self.attached.as_mut().and_then(|a| a.failed.take());
+                    self.destroyed(MAIN);
+                    if let Some(owner) = owner {
+                        let _ = owner.destroy();
+                    }
+                    if let Some(callback) = failed {
+                        callback(&err.to_string());
+                    } else {
+                        eprintln!("Native Miuix window stopped: {err}");
+                    }
+                }
+                return false;
+            }
             // Wry resets ControlFlow to Wait in its default handler. Let it
             // handle idle loops, and override the flow only for a wake or exit.
             match self.render_due() {
@@ -1096,6 +1308,11 @@ impl Plugin<AppEvent> for Host {
         let Some((slot, dialog, view)) = target else {
             return false;
         };
+        // A formerly owned popup label may have been reused by the host.
+        if dialog && view.dialog.is_none() {
+            return false;
+        }
+        #[cfg(feature = "demo")]
         if let Some((test, _)) = &mut self.smoke
             && let Signal::Input(event) = &signal
         {
@@ -1113,6 +1330,7 @@ impl Plugin<AppEvent> for Host {
             Signal::Destroyed | Signal::Destroy if dialog => drop(view.remove_dialog()),
             Signal::Destroyed => self.destroyed(slot),
             Signal::Close => {
+                #[cfg(feature = "demo")]
                 if dialog && view.smoke && !view.probe.receive_close() {
                     return true;
                 }
@@ -1128,11 +1346,13 @@ impl Plugin<AppEvent> for Host {
             Signal::Destroy => view.stop(),
             Signal::Visibility if !dialog => {
                 view.visibility.checked = false;
+                #[cfg(feature = "demo")]
                 if view.caption.invalidate() {
                     view.repaint.invalidate_layout();
                 }
                 view.redraw();
             }
+            #[cfg(feature = "demo")]
             Signal::Caption if !dialog => {
                 if view.caption.invalidate() {
                     view.repaint.invalidate_layout();
@@ -1143,6 +1363,7 @@ impl Plugin<AppEvent> for Host {
             Signal::Expose if !view.closing => {
                 let popup_shown = view.dialog.as_ref().is_some_and(|d| d.shown);
                 let now = Instant::now();
+                #[cfg(feature = "demo")]
                 if dialog == popup_shown
                     && let Some(counts) = self.smoke.as_mut().and_then(|(test, _)| test.counts(now))
                 {

@@ -130,6 +130,13 @@ impl<'a> SwitchPreference<'a> {
 
     row_options!();
 
+    /// Enable or disable both the row and its switch. This also sets their
+    /// colors when the page is first drawn beneath a navigation overlay.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.row.local_enabled = Some(enabled);
+        self
+    }
+
     /// Override the reading direction. A reversed switch is checked on the left.
     pub fn reverse_direction(mut self, reverse: bool) -> Self {
         self.reverse = Some(reverse);
@@ -145,9 +152,16 @@ impl<'a> SwitchPreference<'a> {
 
 impl Widget for SwitchPreference<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        let enabled = self.row.local_enabled;
+        if enabled == Some(false) && ui.is_enabled() {
+            return ui.add_enabled(false, self);
+        }
         let title = self.row.title;
         let row = self.row.show_with_custom_role(ui, |ui| {
             let mut switch = Switch::new(&mut *self.checked);
+            if let Some(enabled) = enabled {
+                switch = switch.enabled(enabled);
+            }
             if let Some(colors) = self.colors {
                 switch = switch.colors(colors);
             }

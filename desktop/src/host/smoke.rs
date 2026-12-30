@@ -312,6 +312,7 @@ const SAMPLE: Duration = Duration::from_secs(10);
 
 /// Last resort if a driver or native dispatch blocks the event-loop deadline.
 /// Dropping the sender cancels this thread without posting a Tao event.
+#[cfg(any(feature = "demo", test))]
 pub(super) fn watchdog() -> std::sync::mpsc::Sender<()> {
     use std::sync::mpsc::{RecvTimeoutError, channel};
     let (tx, rx) = channel();
@@ -354,6 +355,7 @@ pub(super) struct Smoke {
 }
 
 impl Smoke {
+    #[cfg(any(feature = "demo", test))]
     pub fn new(pair: bool) -> Self {
         Self {
             phase: if pair { Phase::Pair } else { Phase::Single },
@@ -363,6 +365,7 @@ impl Smoke {
         }
     }
 
+    #[cfg(any(feature = "demo", test))]
     pub fn with_idle(mut self, enabled: bool) -> Self {
         self.idle = enabled.then(Idle::default);
         self

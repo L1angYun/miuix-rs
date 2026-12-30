@@ -1,6 +1,6 @@
 # miuix-rs
 
-[Miuix](https://github.com/compose-miuix-ui/miuix) 的原生 Rust 移植。组件库使用 egui，桌面示例用 Tauri 2 创建原生窗口，通过 wgpu 和 WGSL 绘制。运行时不创建 WebView，无需 Node.js、Kotlin 或 JVM。
+[Miuix](https://github.com/compose-miuix-ui/miuix) 的原生 Rust 移植。组件使用 egui 排版，通过 wgpu 和 WGSL 绘制。可在[已有 Tauri 2 应用中添加原生窗口](docs/TAURI.md)，也可以独立使用组件库。原生窗口不创建 WebView，运行时无需 Node.js、Kotlin 或 JVM。
 
 <p>
   <img src="docs/home.png" alt="Rust 浅色首页和五项悬浮导航栏" width="31%">
@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 478 对交互帧、770 对选择器密集采样、3,000 帧底栏轨迹和 9,024 帧单指滚动。常规单指轨迹的列表位移逐帧一致。追加急刹和触顶测试仍有回弹差异，截图也未达到逐像素相同。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 478 对交互帧、770 对选择器密集采样、3,000 帧底栏轨迹和 9,024 帧单指滚动。常规单指轨迹的列表位移逐帧一致。追加五种急刹与触顶轨迹后，首轮 3,282 帧中有 93 帧的回弹位移有偏差。另测了 76 对控件边界关键帧。截图还未逐像素一致。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[上游声明索引](docs/API_INDEX.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -20,7 +20,14 @@ cd miuix-rs
 cargo run --release --locked -p miuix-desktop
 ```
 
-默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏，窗口宽度达到 1200 个逻辑像素时默认展开。
+要把组件放进自己的 Tauri 应用，可先运行 [中文设置窗口](desktop/examples/native.rs)或[玻璃面板](desktop/examples/glass.rs)。接入时关闭默认的 `demo` 功能，在原来的 `setup` 中调用 `NativeWindow::attach`。[接入指南](docs/TAURI.md)提供依赖配置、重绘和原生弹层示例。
+
+```sh
+cargo run --release --locked -p miuix-desktop --example native
+cargo run --release --locked -p miuix-desktop --example glass
+```
+
+完整示例默认打开 Home。底部依次为 Home、Icon、Color、TextStyle、Settings。按住悬浮栏横向拖动可以预览选中项，松开切换。进入 Settings，关闭 Use FloatingNavigationBar 可切换到贴底导航。FloatingNavigationBar Style 可在 Glass 和 Original 之间切换。宽屏使用侧栏，窗口宽度达到 1200 个逻辑像素时默认展开。
 
 主题设置支持动态配色，可选择种子色和调色板风格。首页向下滚动可打开各组件示例。图标页支持搜索、字重调节、预览和复制。桌面示例优先读取 `MIUIX_FONT` 指定的 TTF 或 TTC 文件。未指定或读取失败时，Windows 先尝试 `MiSans-Medium.ttf`，再尝试微软雅黑和黑体。macOS 和 Linux 从预设路径查找中文字体。若均无法读取，保留 egui 默认字体，中文可能缺字。仓库不分发字体。[MiSans 对照实验](docs/FONTS.md)分别测量控件、底栏标签和图标区域。
 

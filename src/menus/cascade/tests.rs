@@ -918,6 +918,73 @@ fn abandoning_a_predictive_back_preview_removes_its_input_transform() {
 }
 
 #[test]
+fn window_cascade_excludes_the_caption_but_owns_its_dismissal() {
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(440., 640.));
+    let pos = pos2(120., 14.);
+    let draw = |top, events| {
+        let mut dismissed = false;
+        let mut click = false;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(window),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let caption = Rect::from_min_size(window.min, vec2(window.width(), top));
+                    click |= ui
+                        .interact(caption, Id::new("caption"), Sense::click())
+                        .clicked();
+                    let frame = crate::WindowComponentFrame {
+                        insets: crate::SafeInsets {
+                            top,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    frame.scope(ui, |ui| {
+                        let trigger = ui.interact(
+                            Rect::from_center_size(window.center(), vec2(80., 40.)),
+                            Id::new("anchor"),
+                            Sense::click(),
+                        );
+                        let items = [DropdownItem::new("Item"); 16];
+                        let entries = [DropdownEntry::new(&items)];
+                        let out = CascadingListPopup::new(&trigger, &entries)
+                            .window(true)
+                            .visible(true)
+                            .position_provider(&|p| {
+                                assert_eq!(p.bounds, frame.bounds(window));
+                                p.default_position()
+                            })
+                            .on_dismiss_request(|| dismissed = true)
+                            .show(ui);
+                        assert!(out.activated.is_none());
+                    });
+                });
+            },
+        );
+        assert!(take_window_popup(&ctx));
+        assert!(!click);
+        dismissed
+    };
+    for top in [32., 48., 48.] {
+        assert!(!draw(top, vec![]));
+    }
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    assert!(!draw(48., vec![Event::PointerMoved(pos), button(true)]));
+    assert!(draw(48., vec![button(false)]));
+}
+
+#[test]
 fn long_cascades_size_both_viewports_from_the_first_eight_children() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.animation_time = 0.);
@@ -1484,4 +1551,70 @@ fn a_custom_cascade_positions_only_the_primary_then_tracks_the_moved_parent_row(
     assert_eq!(child.anchor, row.rect);
     assert_eq!(child.secondary.right(), child.anchor.right());
     assert!(host.contains_rect(child.secondary));
+}
+
+#[test]
+fn invalidated_submenu_restores_keyboard_navigation_without_replaying_confirmation() {
+    for window in [false, true] {
+        for disable in [false, true] {
+            for key in [Key::Enter, Key::Space] {
+                let mut s = Scene::new();
+                s.window = window;
+                s.open();
+                assert_eq!(s.fast_key(Key::ArrowRight).submenu, Some(PARENT));
+                s.settle();
+                assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.child_id(1)));
+                let target = if disable {
+                    s.parent_enabled = false;
+                    LEAF
+                } else {
+                    s.child_count = 0;
+                    PARENT
+                };
+                let refreshed = s.fast_key(key);
+                assert!(refreshed.expanded && refreshed.submenu.is_none());
+                assert!(refreshed.activated.is_none() && !refreshed.response.changed());
+                assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(target)));
+                let chosen = s.fast_key(key);
+                assert_eq!(chosen.activated, Some((target.0, target.1, None)));
+                assert!(!chosen.expanded);
+            }
+        }
+    }
+}
+
+#[test]
+fn disabling_a_parent_with_focused_header_keeps_the_bound_popup_live() {
+    let mut s = Scene::standalone();
+    s.child_count = 1; // Only the disabled child remains.
+    s.open();
+    assert_eq!(s.fast_key(Key::Enter).submenu, Some(PARENT));
+    s.settle();
+    assert_eq!(
+        s.ctx.memory(|m| m.focused()),
+        Some(s.id.with("children").with("header"))
+    );
+    s.parent_enabled = false;
+    let refreshed = s.frame(vec![]);
+    assert!(refreshed.expanded && refreshed.submenu.is_none());
+    assert_eq!(s.ctx.memory(|m| m.focused()), Some(s.id.with(LEAF)));
+    s.assert_bound(true, 0, 0);
+    assert!(s.bound.as_ref().unwrap().events.borrow().is_empty());
+    assert_eq!(s.fast_key(Key::Enter).activated, Some((2, 2, None)));
+    s.assert_bound(false, 1, 1);
+}
+
+#[test]
+fn invalidated_submenu_does_not_take_focus_back_from_the_owner() {
+    let mut s = Scene::standalone();
+    s.open();
+    assert_eq!(s.fast_key(Key::Enter).submenu, Some(PARENT));
+    s.settle();
+    let anchor = s.frame(vec![]).response;
+    anchor.request_focus();
+    s.parent_enabled = false;
+    let refreshed = s.frame(vec![]);
+    assert!(refreshed.expanded && refreshed.submenu.is_none());
+    assert!(refreshed.response.has_focus());
+    s.assert_bound(true, 0, 0);
 }

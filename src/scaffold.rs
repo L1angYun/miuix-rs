@@ -386,10 +386,14 @@ impl<'a> Scaffold<'a> {
 mod fling;
 #[cfg(test)]
 mod floating_tests;
+mod line_wheel;
 mod overscroll;
 mod pull;
 mod scrollbar;
-pub use overscroll::{OverscrollArea, OverscrollAreaOutput, OverscrollEffect, OverscrollState};
+pub use line_wheel::LineWheel;
+pub use overscroll::{
+    OverscrollArea, OverscrollAreaOutput, OverscrollEffect, OverscrollObserver, OverscrollState,
+};
 pub use scrollbar::*;
 
 fn scroll_area(id: Id, horizontal: bool) -> ScrollArea {

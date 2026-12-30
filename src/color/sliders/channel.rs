@@ -157,7 +157,7 @@ impl Widget for ColorSlider<'_> {
         let id = slot.id.with(("color_slider", self.space, self.channel));
         let before = self.space.position(self.channel, *self.value);
         let mut position = before;
-        let (mut hit, dragging) = interact(ui, id, rect, &mut position, self.haptic_effect);
+        let (mut hit, state) = interact(ui, id, rect, &mut position, self.haptic_effect);
         if position != before {
             let next = self.space.component(self.channel, position);
             if next != *self.value {
@@ -176,7 +176,7 @@ impl Widget for ColorSlider<'_> {
                 checkerboard(ui, rect, crate::Squircle::of(ui).extension());
             }
             let stops = self.space.stops(ui.ctx(), self.channel, self.channels);
-            paint(ui, &hit, &stops, position, dragging);
+            paint(ui, &hit, &stops, position, state);
         }
         hit
     }

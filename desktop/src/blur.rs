@@ -5,7 +5,6 @@
 //! Wide overlay kernels use the same reduced path. Isolated transitions and
 //! small direct filters still share full-resolution scratch.
 
-use crate::effects::{Config, Preview};
 use egui::{ClippedPrimitive, Rect, TextureId, epaint::Primitive};
 use egui_wgpu::{Renderer, ScreenDescriptor};
 use wgpu::{TextureFormat, TextureView, util::DeviceExt};
@@ -25,6 +24,64 @@ pub(super) mod work;
 use bands::GlassBands;
 use foreground::Foreground;
 use progressive::Progressive;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Config {
+    pub radius: f32,
+    pub direction: usize,
+    pub start: f32,
+    pub end: f32,
+    pub curve: f32,
+    pub noise: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            radius: 20.,
+            direction: 1,
+            start: 0.,
+            end: 1.,
+            curve: 1.,
+            noise: 0.,
+            brightness: 0.,
+            contrast: 1.,
+            saturation: 1.,
+        }
+    }
+}
+
+#[cfg(any(feature = "demo", test))]
+impl Config {
+    pub fn get(ctx: &egui::Context) -> Self {
+        ctx.data(|d| {
+            d.get_temp::<Self>(egui::Id::new("blur-configuration"))
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// A draw-list marker scopes settings to this preview, even while two pages
+/// are visible during a route transition. Foreground text follows the marker.
+#[derive(Clone, Copy)]
+pub(crate) struct Preview {
+    pub config: Config,
+    pub blend: usize,
+    pub dark: bool,
+    pub texture: TextureId,
+}
+
+#[cfg(any(feature = "demo", test))]
+impl Preview {
+    pub(crate) fn begin(self, painter: &egui::Painter, rect: Rect) {
+        painter.add(egui::Shape::Callback(egui::PaintCallback {
+            rect,
+            callback: std::sync::Arc::new(self),
+        }));
+    }
+}
 
 const BACKDROP: TextureId = TextureId::User(u64::MAX - 1);
 const TEXTURE: TextureId = TextureId::User(u64::MAX - 2);
@@ -159,11 +216,13 @@ impl GlassMaterial {
         let Some(c) = colors.filter(miuix::Colors::is_dynamic) else {
             return self;
         };
+        // GlassPopup.kt and GlassTabRow.kt choose the base layers from the
+        // background's linear luminance before replacing the third layer.
+        let [r, g, b, _] = egui::Rgba::from(c.background).to_rgba_unmultiplied();
+        let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
         match self {
-            Self::Thin(dark) => Self::TonalThin(dark, c.surface_container_high),
-            Self::Popup(dark) => {
-                Self::TonalPopup(dark, c.surface_container, c.surface_container_high)
-            }
+            Self::Thin(_) => Self::TonalThin(dark, c.surface_container_high),
+            Self::Popup(_) => Self::TonalPopup(dark, c.surface_container, c.surface_container_high),
             other => other,
         }
     }
@@ -334,8 +393,8 @@ pub(super) fn is_backdrop(job: &ClippedPrimitive) -> bool {
 // its own layer marker. Custom meshes, including feathered squircles, stay intact.
 fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
     for index in (0..jobs.len()).rev() {
-        let job = &jobs[index];
-        let Primitive::Mesh(mesh) = &job.primitive else {
+        let job = &mut jobs[index];
+        let Primitive::Mesh(mesh) = &mut job.primitive else {
             continue;
         };
         let count = mesh.vertices.len() / 4;
@@ -359,22 +418,27 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
         {
             continue;
         }
-        let parts: Vec<_> = mesh
-            .vertices
+        // Keep both buffers for the first quad. Moving the mesh out lets us
+        // insert the remaining quads directly, even if jobs has to grow.
+        let clip_rect = job.clip_rect;
+        let mut first = std::mem::take(mesh);
+        let parts = first.vertices[4..]
             .as_chunks::<4>()
             .0
             .iter()
             .map(|vertices| {
-                let mut part = egui::Mesh::with_texture(mesh.texture_id);
+                let mut part = egui::Mesh::with_texture(first.texture_id);
                 part.vertices.extend_from_slice(vertices);
                 part.indices.extend_from_slice(&quad);
                 ClippedPrimitive {
-                    clip_rect: job.clip_rect,
+                    clip_rect,
                     primitive: Primitive::Mesh(part),
                 }
-            })
-            .collect();
-        jobs.splice(index..=index, parts);
+            });
+        jobs.splice(index + 1..index + 1, parts);
+        first.vertices.truncate(4);
+        first.indices.truncate(6);
+        jobs[index].primitive = Primitive::Mesh(first);
     }
 }
 
@@ -1652,6 +1716,51 @@ mod tests {
     use egui::{Color32, Pos2, pos2, vec2};
 
     #[test]
+    fn split_regions_keep_first_buffers_and_preserve_neighboring_draws() {
+        let clip = Rect::from_min_size(pos2(5., 3.), vec2(320., 120.));
+        let quad = |id, x| {
+            let mut mesh = egui::Mesh::with_texture(id);
+            let rect = Rect::from_min_size(pos2(x, 9.), vec2(12., 24.));
+            mesh.add_rect_with_uv(rect, rect.shrink(2.), Color32::from_gray(x as u8));
+            mesh
+        };
+        let a = quad(SEARCH, 15.);
+        let b = quad(SEARCH, 37.);
+        let c = quad(SEARCH, 51.);
+        let mut batch = a.clone();
+        batch.append_ref(&b);
+        batch.append_ref(&c);
+        let buffers = (batch.vertices.as_ptr(), batch.indices.as_ptr());
+        let mut custom = batch.clone();
+        custom.indices.swap(1, 2);
+        let mut shared = batch.clone();
+        shared.texture_id = BACKDROP;
+        let mut jobs =
+            Vec::from(
+                [shared.clone(), batch, custom.clone()].map(|mesh| ClippedPrimitive {
+                    clip_rect: clip,
+                    primitive: Primitive::Mesh(mesh),
+                }),
+            );
+        for _ in 0..2 {
+            separate_regions(&mut jobs);
+            let expected = [&shared, &a, &b, &c, &custom];
+            assert_eq!(jobs.len(), expected.len());
+            for (job, expected) in jobs.iter().zip(expected) {
+                let Primitive::Mesh(mesh) = &job.primitive else {
+                    panic!()
+                };
+                assert_eq!(job.clip_rect, clip);
+                assert_eq!(mesh, expected);
+            }
+            let Primitive::Mesh(first) = &jobs[1].primitive else {
+                panic!()
+            };
+            assert_eq!((first.vertices.as_ptr(), first.indices.as_ptr()), buffers);
+        }
+    }
+
+    #[test]
     fn shared_dither_uses_the_host_float_lane_without_extra_bindings() {
         use wgpu::naga::{
             AddressSpace, Expression, Scalar, TypeInner, VectorSize,
@@ -1909,13 +2018,36 @@ mod tests {
     }
 
     #[test]
+    fn tonal_glass_uses_linear_background_luminance_before_tinting() {
+        for (background, dark) in [
+            (Color32::from_gray(187), true),
+            (Color32::from_gray(188), false),
+            (Color32::GREEN, false),
+            (Color32::RED, true),
+        ] {
+            let mut scheme = miuix::Colors::platform_dynamic(!dark);
+            scheme.background = background;
+            for base in [GlassMaterial::Thin(!dark), GlassMaterial::Popup(!dark)] {
+                assert_eq!(base.themed(Some(scheme)).uniforms().0, dark);
+                assert_eq!(base.themed(None), base);
+                assert_eq!(base.themed(Some(miuix::Colors::fixed(dark))), base);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a wgpu adapter"]
     fn tonal_glass_replaces_the_third_layer_for_each_surface() -> crate::gpu::Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
         // In a black scene, the first two passes leave 0 in light mode,
         // 0.4*86 for dark thin glass or 0.6*108 for dark dialogs/popups.
         // The third pass takes the theme tint at 60% or 72%, respectively.
-        for dark in [false, true] {
+        for (appearance, background, dark) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(187), true),
+            (true, Some(188), false),
+        ] {
             for (texture, dialog, expected) in [
                 (
                     BACKDROP,
@@ -1934,7 +2066,10 @@ mod tests {
                 ),
             ] {
                 let pixels = snapshot(&mut gpu, [96, 96], |p, rect| {
-                    let mut scheme = miuix::Colors::platform_dynamic(dark);
+                    let mut scheme = miuix::Colors::platform_dynamic(appearance);
+                    if let Some(gray) = background {
+                        scheme.background = Color32::from_gray(gray);
+                    }
                     scheme.surface_container_high = Color32::from_rgb(180, 80, 20);
                     scheme.surface_container = Color32::from_rgb(20, 80, 180);
                     scheme.apply(p.ctx());
@@ -1953,7 +2088,7 @@ mod tests {
                 let rgb = &pixels[index..index + 3];
                 assert!(
                     rgb.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
-                    "dark={dark}, {texture:?}, dialog={dialog}: {rgb:?}, expected {expected:?}"
+                    "appearance={appearance}, background={background:?}, {texture:?}, dialog={dialog}: {rgb:?}, expected {expected:?}"
                 );
             }
         }
@@ -2668,6 +2803,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "demo")]
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn progressive_preview_grid_excludes_the_card_feather() -> crate::gpu::Result<()> {
@@ -2707,6 +2843,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "demo")]
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn progressive_card_samples_unclipped_wallpaper_only() -> crate::gpu::Result<()> {
@@ -3025,6 +3162,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "demo")]
     #[test]
     #[ignore = "requires a wgpu adapter"]
     fn foreground_example_preserves_sharp_glyphs_and_freezes_for_reduced_motion()
@@ -3037,6 +3175,7 @@ mod tests {
         check_foreground(&mut gpu, [631, 561], 1.75, true)
     }
 
+    #[cfg(feature = "demo")]
     fn check_foreground(
         gpu: &mut Gpu,
         [width, height]: [u32; 2],

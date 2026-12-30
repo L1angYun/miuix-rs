@@ -32,3 +32,11 @@ jobs:
       - name: Build the material guide examples as separate consumers
         run: python -B -X utf8 tools/test-materials.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Verify the native Tauri library without the bundled gallery
+        shell: pwsh
+        run: |
+          cargo clippy --locked -p miuix-desktop --no-default-features --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p miuix-desktop --no-default-features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -X utf8 tools/test-native-window.py --check-only

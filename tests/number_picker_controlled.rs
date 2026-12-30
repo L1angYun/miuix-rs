@@ -13,6 +13,7 @@ struct Parent {
     context: Context,
     time_ms: u32,
     model: i32,
+    bounds: std::ops::RangeInclusive<i32>,
     enabled: bool,
     requests: Vec<i32>,
     center: Pos2,
@@ -27,6 +28,7 @@ impl Parent {
             context: Context::default(),
             time_ms: 0,
             model: 5,
+            bounds: 0..=50,
             enabled: true,
             requests: Vec::new(),
             center: Pos2::ZERO,
@@ -56,7 +58,7 @@ impl Parent {
                 let before = self.requests.len();
                 let response = ui.add_enabled(
                     self.enabled,
-                    NumberPicker::new(&mut self.model, 0..=50)
+                    NumberPicker::new(&mut self.model, self.bounds.clone())
                         .controlled(true)
                         .on_value_change(|value| self.requests.push(value))
                         .visible_item_count(5)
@@ -279,6 +281,57 @@ fn a_correction_before_drag_capture_rebases_without_dropping_the_new_touch() {
         host.settle(6);
         assert_eq!(host.requests, [6, 7, 8, 9, target, 7]);
     }
+}
+
+#[test]
+fn a_new_month_before_drag_capture_uses_the_new_last_day_without_another_down() {
+    for on_first_move in [false, true] {
+        let mut host = Parent::new();
+        host.bounds = 1..=31;
+        host.supply(31);
+        host.touch(16, TouchPhase::Start, host.center);
+        // The parent changes month while the finger is still below slop.
+        // Keep its confirmed value untouched and display the clamped leap day.
+        host.bounds = 1..=29;
+        if !on_first_move {
+            host.frame(16, vec![], true);
+            host.assert_centered(29);
+        }
+        host.touch(80, TouchPhase::Move, host.finger + vec2(0., host.pitch));
+        assert_eq!(host.requests, [28]);
+        assert_eq!(host.visible.0, 28);
+        assert_eq!(host.model, 31);
+        host.stop();
+        host.supply(29);
+        host.settle(29);
+        assert_eq!(host.requests, [28]);
+    }
+}
+
+#[test]
+fn a_new_hour_minimum_before_drag_capture_applies_to_the_pending_touch() {
+    let mut host = Parent::new();
+    host.bounds = 0..=23;
+    host.supply(0);
+    host.touch(16, TouchPhase::Start, host.center);
+    host.bounds = 1..=12;
+    host.step(80);
+    assert_eq!(host.requests, [2]);
+    assert_eq!(host.visible.0, 2);
+    host.stop();
+    host.supply(2);
+    host.settle(2);
+}
+
+#[test]
+fn changing_bounds_during_decay_still_retires_the_old_target() {
+    let mut host = Parent::new();
+    let target = host.flick();
+    host.bounds = 1..=12;
+    host.supply(7); // Matching an earlier request cannot extend the old fling.
+    host.assert_centered(7);
+    host.settle(7);
+    assert_eq!(host.requests, [6, 7, 8, 9, target]);
 }
 
 #[test]

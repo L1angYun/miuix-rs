@@ -581,6 +581,60 @@ fn separate_root_contexts_forward_cancel_and_commit_using_the_correct_clock_and_
 }
 
 #[test]
+fn clearing_the_stack_in_a_child_window_retires_the_preview_before_restore() {
+    let target = Context::default();
+    let source = Context::default();
+    frame(&target, 0., false);
+    frame(&source, 0., true);
+    let mut bridge = WindowNavigationEventScope::new(&target)
+        .bridge_from(&source)
+        .unwrap();
+    let (mut display, mut nav) = stack();
+    let old = bridge
+        .begin(&mut display, &nav, event(0.5, 80., 10))
+        .unwrap();
+    let previous = display.current_id().unwrap();
+
+    // No owner redraw between clearing and reopening the same detail.
+    nav.back_stack.clear();
+    assert!(!bridge.forward_input(&mut display, &mut nav));
+    assert!(!old.is_active(&display));
+    assert!(!display.contains(previous));
+    nav.try_restore_state_with("0,1", |text| {
+        text.split(',').map(str::parse::<u8>).collect()
+    })
+    .unwrap();
+    assert!(!bridge.finish(old, &mut display, &mut nav, true));
+    assert_eq!(nav.back_stack, [0, 1]);
+    let next = bridge
+        .begin(&mut display, &nav, event(0.25, 40., 20))
+        .unwrap();
+    assert_ne!(display.current_id(), Some(previous));
+    assert!(bridge.finish(next, &mut display, &mut nav, true));
+    assert_eq!(nav.back_stack, [0]);
+}
+
+#[test]
+fn native_back_at_the_root_cannot_finish_an_old_preview_after_a_push() {
+    let target = Context::default();
+    let source = Context::default();
+    frame(&target, 0., false);
+    frame(&source, 0., true);
+    let mut bridge = WindowNavigationEventScope::new(&target)
+        .bridge_from(&source)
+        .unwrap();
+    let (mut display, mut nav) = stack();
+    let old = bridge
+        .begin(&mut display, &nav, event(0.5, 80., 10))
+        .unwrap();
+    assert!(nav.pop());
+    assert!(!bridge.back(&mut display, &mut nav));
+    nav.push(1);
+    assert!(!bridge.finish(old, &mut display, &mut nav, true));
+    assert_eq!(nav.back_stack, [0, 1]);
+}
+
+#[test]
 fn dropped_or_unfocused_window_cancels_an_incomplete_gesture() {
     for closed in [false, true] {
         let target = Context::default();
@@ -752,6 +806,64 @@ fn forwarded_back_after_refocus_cancels_the_old_session_then_consumes_only_one_p
     assert!(!bridge.finish(old, &mut display, &mut nav, true));
     assert_eq!(nav.back_stack, [0, 1]);
     assert_eq!(display.driver().phase(), NavPhase::Programmatic);
+}
+
+#[test]
+fn page_menu_consuming_escape_preempts_the_deferred_back_aliases() {
+    let ctx = Context::default();
+    let (mut display, mut nav) = stack();
+    let mut menu_open = true;
+    let _ = ctx.run(
+        RawInput {
+            events: aliases(),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                display.show(ui, &mut nav, egui::Color32::WHITE, |ui, key, _| {
+                    if *key == 1 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                        menu_open = false;
+                    }
+                });
+            });
+        },
+    );
+    assert!(!menu_open);
+    assert_eq!(nav.back_stack, [0, 1]);
+    assert!(ctx.input(crate::nav::pending_discrete_back).is_none());
+}
+
+#[test]
+fn child_menu_preempts_the_bridge_but_the_next_press_reaches_the_parent() {
+    let owner = Context::default();
+    let source = Context::default();
+    let mut bridge = WindowNavigationEventScope::new(&owner)
+        .bridge_from(&source)
+        .unwrap();
+    let (mut display, mut nav) = stack();
+    let mut child = NavDisplay::new("child");
+    let mut root = NavController::new(0_u8);
+    for menu_open in [true, false] {
+        let _ = source.run(
+            RawInput {
+                events: aliases(),
+                ..Default::default()
+            },
+            |ctx| {
+                if ctx.current_pass_index() != 0 {
+                    return;
+                }
+                if menu_open {
+                    assert!(ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)));
+                }
+                let scope = WindowNavigationEventScope::new(ctx);
+                assert!(!scope.handle_input(&mut child, &mut root));
+                assert_eq!(bridge.forward_input(&mut display, &mut nav), !menu_open);
+                assert!(ctx.input(|i| i.key_released(Key::Escape)));
+            },
+        );
+        assert_eq!(nav.back_stack.len(), if menu_open { 2 } else { 1 });
+    }
 }
 
 #[test]

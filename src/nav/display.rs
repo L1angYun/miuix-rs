@@ -362,15 +362,27 @@ pub(crate) fn take_discrete_back(input: &mut egui::InputState) -> bool {
     if !input.focused || !window::accepts_back(input) {
         return false;
     }
-    let mut back = false;
+    let mut remaining = 0;
     input.events.retain(|event| {
         if let Some(fresh) = back_press(event) {
-            back |= fresh;
+            remaining += usize::from(fresh);
             return false;
         }
         true
     });
-    back
+    if remaining == 0 {
+        return false;
+    }
+    // A host menu can consume just Escape with egui's consume_key. Drain
+    // any aliases of that press without dispatching Back to a second owner.
+    // Removing a repeat or a modified shortcut does not claim a fresh press.
+    let original = input
+        .raw
+        .events
+        .iter()
+        .filter(|event| back_press(event) == Some(true))
+        .count();
+    remaining >= original
 }
 
 /// Stateful presenter for a NavController. Keep one instance per stack.

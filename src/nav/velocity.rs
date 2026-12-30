@@ -3,8 +3,9 @@
 
 use std::collections::VecDeque;
 
+use crate::velocity::{HISTORY_SIZE, tangent};
+
 // Compose UI VelocityTracker1D: the most recent contiguous run of samples.
-const HISTORY_SIZE: usize = 20;
 const HORIZON: f64 = 0.100;
 const STOPPED_AFTER: f64 = 0.040;
 
@@ -76,13 +77,37 @@ impl GestureVelocity {
 
     /// Tao may deliver the final motion together with UP, including the
     /// entire drag in two reports. A stationary UP only checks expiry.
-    pub(crate) fn touch_release(&mut self, up: f64, position: f32) -> f32 {
+    pub(crate) fn touch_release(&mut self, up: f64, position: f32, density: f32) -> f32 {
         if self.latest.is_some_and(|(_, last)| last != position) {
             self.add(up, position);
         }
-        self.velocity_before_up(up)
-            .or_else(|| self.velocity())
-            .unwrap_or_default()
+        let Some((end, last)) = self.latest else {
+            return 0.;
+        };
+        if up > end + STOPPED_AFTER + CLOCK_TOLERANCE {
+            return 0.;
+        }
+        if self.samples.len() < 2 {
+            return self.velocity().unwrap_or_default();
+        }
+        // Keep a stationary contact at rest even when all the rounded
+        // projection terms of a large absolute coordinate do not cancel.
+        if self.samples.iter().all(|&(_, y)| y == last) {
+            return 0.;
+        }
+        // Compose Desktop's LSQ2 projects absolute physical positions onto
+        // the millisecond basis in f32. A centered f64 fit can change which
+        // pixel the list reaches after a reversal near the end of a drag.
+        let mut time = [0.; HISTORY_SIZE];
+        let mut pixels = [0.; HISTORY_SIZE];
+        pixels[0] = last * density;
+        for (i, &(t, y)) in self.samples.iter().rev().enumerate() {
+            time[i + 1] = ((t - end) * 1000.) as f32;
+            pixels[i + 1] = y * density;
+        }
+        let n = self.samples.len() + 1;
+        let velocity = 1000. * tangent(&time[..n], &pixels[..n]) / density;
+        if velocity.is_finite() { velocity } else { 0. }
     }
 
     fn fit(&self, bound_to_segments: bool, trim_hold: bool) -> Option<f32> {
@@ -152,12 +177,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identical_touch_positions_have_no_residual_velocity() {
+        let mut tracker = GestureVelocity::default();
+        for ms in [0, 16, 32] {
+            tracker.add(f64::from(ms) / 1000., 2000.);
+        }
+        assert_eq!(tracker.touch_release(0.048, 2000., 2.), 0.);
+    }
+
+    #[test]
     fn forty_milliseconds_keeps_the_last_touch_but_forty_one_stops_it() {
         let mut tracker = GestureVelocity::default();
         tracker.add(0.018, 0.);
         tracker.add(0.058, 40.);
-        assert_eq!(tracker.touch_release(0.098, 40.), 1000.);
-        assert_eq!(tracker.touch_release(0.099, 40.), 0.);
+        assert_eq!(tracker.touch_release(0.098, 40., 1.75), 1000.);
+        assert_eq!(tracker.touch_release(0.099, 40., 1.75), 0.);
     }
 
     #[test]

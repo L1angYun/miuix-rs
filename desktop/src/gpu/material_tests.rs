@@ -28,6 +28,19 @@ fn probe(@builtin(global_invocation_id) id: vec3u) {
             miuix_silhouette_sdf(size, size, radii, 1.0),
             miuix_silhouette_sdf(size * 0.5, size, radii, 1.0));
     }
+    // A 1344 x 682 pt panel at 6x without allocating an 8K target. Probe
+    // straight edges so the answer is independent of the SDF implementation.
+    if id.x < 5u && id.y < 2u {
+        var wide_profile = profile;
+        wide_profile[0] = vec4f(8064.0, 4092.0, profile[0].zw);
+        let gap = select((f32(id.x) - 1.0) * 16.0, 0.25, id.x == 4u);
+        let top = id.y == 1u;
+        let local = select(vec2f(8065.5 + gap, 2046.0), vec2f(4032.0, -3.5 - gap), top);
+        let params = vec4f(1.5, -3.5, 32.0, select(0.5, 1.0, top));
+        let base = u32(profile[0].x * profile[0].y) + 1u;
+        results[base + id.y * 5u + id.x] = miuix_glass_shadow(
+            local, wide_profile, params, vec4f(1.0, 0.5, 0.25, 0.5));
+    }
 }
 "#;
 
@@ -127,7 +140,7 @@ fn material_wgsl_matches_software_across_corners_and_density() -> Result<()> {
         compilation_options: Default::default(),
         cache: None,
     });
-    let size = (48 * 24 + 1) * 16;
+    let size = (48 * 24 + 1 + 10) * 16;
     let buffer = |usage| {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -186,6 +199,7 @@ fn material_wgsl_matches_software_across_corners_and_density() -> Result<()> {
         {
             let mapped = slice.get_mapped_range();
             let (pixels, extra) = mapped.split_at(48 * 24 * 16);
+            let (extra, shadows) = extra.split_at(16);
             // Original SDF at top left: the 12 px tile contributes 3.251624,
             // the rounded box contributes 8 * (sqrt(2) - 1). The other
             // samples exercise square, capsule and interior fallback paths.
@@ -193,6 +207,17 @@ fn material_wgsl_matches_software_across_corners_and_density() -> Result<()> {
             for (bytes, value) in extra.as_chunks::<4>().0.iter().zip(expected) {
                 let actual = f32::from_le_bytes(*bytes);
                 assert!((actual - value).abs() < 0.002, "{actual} vs {value}");
+            }
+            // Inside, contour, halfway, cutoff and a quarter-pixel outside.
+            // The right edge is quadratic and the top edge is linear.
+            let near = 127.0 / 128.0;
+            let falloffs = [1., 1., 0.25, 0., near * near, 1., 1., 0.5, 0., near];
+            for (pixel, factor) in shadows.as_chunks::<16>().0.iter().zip(falloffs) {
+                let expected = [0.5, 0.25, 0.125, 0.5].map(|v| v * factor);
+                for (bytes, value) in pixel.as_chunks::<4>().0.iter().zip(expected) {
+                    let actual = f32::from_le_bytes(*bytes);
+                    assert!((actual - value).abs() < 1e-4, "shadow: {actual} vs {value}");
+                }
             }
             for (i, pixel) in pixels.as_chunks::<16>().0.iter().enumerate() {
                 let p = vec2((i % 48) as f32 + 0.5, (i / 48) as f32 + 0.5);

@@ -500,6 +500,84 @@ fn press_survives_release_for_200_ms_but_external_hold_takes_precedence() {
     );
     assert_eq!(frame(0.65, vec![], false), (false, press));
     assert_eq!(frame(0.76, vec![], false), (false, None));
+
+    // A stationary press can outlive egui's click candidate. Only the tint
+    // survives the release. The move after it removes the hover contribution.
+    ctx.options_mut(|o| o.input_options.max_click_duration = 0.5);
+    let down = || vec![Event::PointerMoved(pos), click(true)];
+    let away = Event::PointerMoved(pos2(80., 80.));
+    frame(0.8, down(), false);
+    frame(1.4, vec![], false);
+    assert_eq!(
+        frame(1.45, vec![click(false), away.clone()], false),
+        (false, press)
+    );
+    assert_eq!(frame(1.64, vec![], false), (false, press));
+    assert_eq!(frame(1.66, vec![], false), (false, None));
+
+    // Moving out before the up, or cancelling at the up, cancels the hold.
+    frame(1.7, down(), false);
+    frame(2.3, vec![], false);
+    assert_eq!(
+        frame(2.35, vec![away.clone(), click(false), away], false),
+        (false, None)
+    );
+    frame(2.4, down(), false);
+    frame(3., vec![], false);
+    let cancel = Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos,
+        force: None,
+    };
+    assert_eq!(
+        frame(3.05, vec![cancel, click(false), Event::PointerGone], false),
+        (false, None)
+    );
+
+    // Re-entry alone cannot recapture a press. A backend may deliver
+    // the corresponding button-up only after the pointer has returned.
+    for (time, lost) in [
+        (3.1, Event::PointerMoved(pos2(80., 80.))),
+        (4.1, Event::PointerGone),
+        (5.1, Event::WindowFocused(false)),
+    ] {
+        frame(time, down(), false);
+        frame(time + 0.6, vec![], false);
+        frame(time + 0.65, vec![lost], false);
+        frame(time + 0.7, vec![Event::PointerMoved(pos)], false);
+        assert_eq!(
+            frame(time + 0.75, vec![click(false), Event::PointerGone], false),
+            (false, None)
+        );
+    }
+
+    // Desktop touch end sends the up before PointerGone. A cancellation
+    // can precede a synthesized up by a separate frame.
+    let touch = |phase| Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(2),
+        phase,
+        pos,
+        force: None,
+    };
+    for (time, cancelled) in [(6.1, true), (7.1, false)] {
+        let mut events = vec![touch(egui::TouchPhase::Start)];
+        events.extend(down());
+        frame(time, events, false);
+        frame(time + 0.6, vec![], false);
+        let mut up = vec![click(false), Event::PointerGone];
+        if cancelled {
+            frame(time + 0.65, vec![touch(egui::TouchPhase::Cancel)], false);
+        } else {
+            up.insert(0, touch(egui::TouchPhase::End));
+        }
+        let expected = if cancelled { None } else { press };
+        assert_eq!(frame(time + 0.7, up, false), (false, expected));
+        assert_eq!(frame(time + 0.89, vec![], false), (false, expected));
+        assert_eq!(frame(time + 0.91, vec![], false), (false, None));
+    }
 }
 
 #[test]

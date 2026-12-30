@@ -85,6 +85,254 @@ fn wheel(delta: Vec2) -> Event {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows_wheel {
+    use super::*;
+
+    fn line(y: f32) -> Event {
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., y),
+            modifiers: Default::default(),
+        }
+    }
+
+    fn draw(scene: &mut Scene, events: Vec<Event>) -> f32 {
+        scene.draw(events, |ui| {
+            let out = OverscrollArea::vertical().line_wheel().show(ui, |list| {
+                list.set_min_height(3000.);
+            });
+            assert_eq!(out.overscroll_offset, 0.);
+            out.scroll.state.offset.y
+        })
+    }
+
+    fn start(height: f32) -> Scene {
+        let mut scene = Scene::new();
+        scene.size.y = height;
+        draw(&mut scene, vec![Event::PointerMoved(pos2(80., 80.))]);
+        scene
+    }
+
+    #[test]
+    fn three_lines_and_fractional_lines_use_the_measured_viewport_once() {
+        for (height, target) in [(600., 90.), (800., 120.), (1200., 180.)] {
+            for amount in [3., 1.5, 0.5] {
+                let mut scene = start(height);
+                assert_eq!(draw(&mut scene, vec![line(-amount)]), 6.);
+                for _ in 0..30 {
+                    draw(&mut scene, vec![]);
+                }
+                let offset = draw(&mut scene, vec![]);
+                assert!(
+                    (offset - target * amount / 3.).abs() < 0.001,
+                    "height={height} lines={amount} offset={offset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn point_input_does_not_replay_the_previous_line_tail() {
+        let mut scene = start(600.);
+        assert_eq!(draw(&mut scene, vec![line(-1.5)]), 6.);
+        let offset = draw(&mut scene, vec![wheel(vec2(0., -3.))]);
+        assert!((offset - 9.).abs() < 0.001);
+        for _ in 0..30 {
+            assert!((draw(&mut scene, vec![]) - 9.).abs() < 0.001);
+        }
+        // Mixed batches stay native, including egui's default 40 pt/line.
+        draw(&mut scene, vec![line(-0.5), wheel(vec2(0., -2.))]);
+        for _ in 0..30 {
+            draw(&mut scene, vec![]);
+        }
+        assert!((draw(&mut scene, vec![]) - 31.).abs() < 0.001);
+    }
+
+    #[test]
+    fn nested_list_owns_a_line_only_if_it_can_move() {
+        for (content_height, expected) in [(900., (45., 0.)), (302., (2., 0.)), (300., (0., 90.))] {
+            let mut scene = Scene::new();
+            let mut draw = |events| {
+                scene.draw(events, |ui| {
+                    let outer = OverscrollArea::vertical()
+                        .id_salt("outer")
+                        .line_wheel()
+                        .show(ui, |list| {
+                            let rect = Rect::from_min_size(list.min_rect().min, vec2(400., 300.));
+                            let mut child = list.new_child(UiBuilder::new().max_rect(rect));
+                            let inner = OverscrollArea::vertical()
+                                .id_salt("inner")
+                                .line_wheel()
+                                .show(&mut child, |rows| {
+                                    rows.set_min_height(content_height);
+                                });
+                            list.set_min_height(1800.);
+                            inner.scroll.state.offset.y
+                        });
+                    (outer.scroll.inner, outer.scroll.state.offset.y)
+                })
+            };
+            draw(vec![Event::PointerMoved(pos2(80., 80.))]);
+            draw(vec![line(-3.)]);
+            for _ in 0..30 {
+                draw(vec![]);
+            }
+            let (inner, outer) = draw(vec![]);
+            assert!((inner - expected.0).abs() < 0.001, "inner={inner}");
+            assert!((outer - expected.1).abs() < 0.001, "outer={outer}");
+        }
+    }
+}
+
+fn record_offset(name: char) -> OverscrollObserver {
+    OverscrollObserver::new(move |ctx, pixels| {
+        // Dispatch must be outside the memory lock.
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<(char, f32)>>(Id::NULL)
+                .push((name, pixels))
+        });
+    })
+}
+
+fn offset_log(ctx: &Context) -> Vec<(char, f32)> {
+    ctx.data_mut(|d| d.remove_temp(Id::NULL))
+        .unwrap_or_default()
+}
+
+#[test]
+fn pixel_changes_replay_the_last_raw_value_and_reset_old_receivers_once() {
+    let mut scene = Scene::new();
+    scene.ctx.set_pixels_per_point(2.);
+    scene.draw(vec![], |_| ());
+    let a = record_offset('a');
+    let b = record_offset('b');
+    let mut sample = |points, observer: Option<&OverscrollObserver>| {
+        scene.draw(vec![], |ui| {
+            let mut out = OverscrollArea::vertical().show(ui, |_| ());
+            out.overscroll_offset = points;
+            out.on_offset_changed(ui, observer);
+        });
+    };
+    sample(0.25, Some(&a)); // 0.5 px ties to zero
+    sample(0.875, Some(&a)); // 1.75 px
+    sample(1.25, Some(&a.clone())); // 2.5 px still rounds to two
+    sample(1., Some(&b));
+    sample(1., None);
+    sample(1., Some(&a));
+    sample(-0.125, Some(&a));
+    sample(0., Some(&a)); // subpixel residual must still reset
+    sample(0., Some(&b)); // replacement replays even zero
+    sample(-1., Some(&b));
+    scene.draw(vec![], |_| ());
+    scene.draw(vec![], |_| ());
+    assert_eq!(
+        offset_log(&scene.ctx),
+        vec![
+            ('a', 1.75),
+            ('a', 0.),
+            ('b', 1.75),
+            ('b', 0.),
+            ('a', 1.75),
+            ('a', -0.25),
+            ('a', 0.),
+            ('b', 0.),
+            ('b', -2.),
+            ('b', 0.)
+        ]
+    );
+}
+
+#[test]
+fn discarded_layout_does_not_publish_or_detach() {
+    let mut scene = Scene::new();
+    let observer = record_offset('a');
+    for retry in [false, true] {
+        scene.draw(vec![], |ui| {
+            if retry && ui.ctx().current_pass_index() == 0 {
+                ui.ctx().request_discard("retry without publishing");
+                return;
+            }
+            let mut out = OverscrollArea::vertical().show(ui, |_| ());
+            out.overscroll_offset = 3.;
+            out.on_offset_changed(ui, &observer);
+        });
+    }
+    assert_eq!(offset_log(&scene.ctx), [('a', 3.)]);
+}
+
+#[test]
+fn closing_a_child_resets_only_that_viewports_observer() {
+    use egui::ViewportId;
+    let ctx = Context::default();
+    let child = ViewportId::from_hash_of("second window");
+    let root_observer = record_offset('r');
+    let child_observer = record_offset('c');
+    let draw = |viewport_id, child_open, observer: &OverscrollObserver| {
+        let mut input = RawInput {
+            viewport_id,
+            ..Default::default()
+        };
+        if child_open {
+            input.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        }
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let mut list = OverscrollArea::vertical()
+                    .id_salt("shared")
+                    .show(ui, |_| ());
+                list.overscroll_offset = 4.;
+                list.on_offset_changed(ui, observer);
+            });
+        });
+    };
+    draw(ViewportId::ROOT, true, &root_observer);
+    draw(child, true, &child_observer);
+    draw(ViewportId::ROOT, true, &root_observer);
+    assert_eq!(offset_log(&ctx), [('r', 4.), ('c', 4.)]);
+    draw(ViewportId::ROOT, false, &root_observer);
+    assert_eq!(offset_log(&ctx), [('c', 0.)]);
+}
+
+#[test]
+fn observed_drag_and_spring_follow_physical_displacement_on_both_axes() {
+    fn check<const H: bool>() {
+        let mut scene = Scene::new();
+        let observer = record_offset('x');
+        let mut draw = |events| {
+            scene.draw(events, |ui| {
+                let out = OverscrollArea::<H>::default().show(ui, |list| {
+                    list.set_min_size(if H {
+                        vec2(500., 200.)
+                    } else {
+                        vec2(300., 720.)
+                    });
+                });
+                out.on_offset_changed(ui, &observer);
+                out.overscroll_offset
+            })
+        };
+        let start = point::<H>(100.);
+        let end = point::<H>(162.);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        let drag = draw(vec![Event::PointerMoved(end)]);
+        for _ in 0..5 {
+            draw(vec![]);
+        }
+        draw(vec![button(end, false)]);
+        for _ in 0..80 {
+            draw(vec![]);
+        }
+        let log = offset_log(&scene.ctx);
+        assert_eq!(log[0], ('x', drag));
+        assert!(log.iter().any(|&(_, px)| px > 0. && px < drag));
+        assert_eq!(log.last(), Some(&('x', 0.)));
+    }
+    check::<false>();
+    check::<true>();
+}
+
 #[test]
 fn default_overscroll_state_is_visible_during_list_layout_and_rebound() {
     fn check<const H: bool>() {
@@ -952,6 +1200,86 @@ mod title_handoff {
         draw(&[]);
         draw(&[(Start, 300.)]);
         draw
+    }
+
+    #[test]
+    fn reversing_a_downward_fling_defers_only_the_first_body_padding_change() {
+        for ppp in [1., 1.75] {
+            let mut scene = Scene::new();
+            scene.ctx.set_pixels_per_point(ppp);
+            scene.draw(vec![], |_| ());
+            let travel = 74. / ppp;
+            let mut state = crate::TopAppBarState::new(travel);
+            // Downward decay has just returned to the title from the body.
+            let from = 52.498;
+            scene.draw(vec![], |ui| {
+                state.record(ui, 52.596 / ppp, crate::TopAppBarScroll::Active);
+                let out = OverscrollArea::vertical()
+                    .collapsing_header(travel)
+                    .scroll_offset(from / ppp)
+                    .show(ui, |list| list.set_min_height(1600.));
+                state.record_overscroll(ui, &out);
+            });
+            // Title offsets use the original 2500 stiffness and clock. The
+            // body's first upward measure retains the reversal point even
+            // if the host asks for a second layout pass on that frame.
+            for (step, expected, painted) in [
+                (0, from, from),
+                (1, 56.868, from),
+                (2, 63.170, 63.170),
+                (3, 67.822, 67.822),
+            ] {
+                scene.draw(vec![], |ui| {
+                    let offset = state.advance(ui);
+                    let out = OverscrollArea::vertical()
+                        .collapsing_header(travel)
+                        .scroll_offset(offset)
+                        .show(ui, |list| {
+                            list.set_min_height(1600.);
+                            -list.min_rect().top() * ppp
+                        });
+                    assert!((offset * ppp - expected).abs() < 0.01);
+                    assert!((out.scroll.inner - painted).abs() < 0.04);
+                    assert_eq!(out.scroll.state.offset.y, offset);
+                    state.record_overscroll(ui, &out);
+                    assert_eq!(-state.height_offset(), offset);
+                    if step == 1 && ui.ctx().current_pass_index() == 0 {
+                        ui.ctx().request_discard("repeat the reversal measure");
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn settled_title_list_keeps_pixel_placement_and_fractional_scroll_state() {
+        let mut scene = Scene::new();
+        let ppp = 1.75;
+        scene.ctx.set_pixels_per_point(ppp);
+        // The first frame after changing the zoom uses the previous viewport's
+        // dimensions. Establish this scene's own viewport before measuring it.
+        scene.draw(vec![], |_| {});
+        for (travel, target_px, painted_px) in [
+            (74., 306.4933, 306.),
+            (74., 306.5067, 307.),
+            (74., 53.375, 53.375),
+            (0., 306.4933, 306.4933),
+        ] {
+            let target = target_px / ppp;
+            let scroll = scene.draw(vec![], |ui| {
+                OverscrollArea::vertical()
+                    .scroll_offset(target)
+                    .collapsing_header(travel / ppp)
+                    .show(ui, |list| {
+                        list.set_min_height(1600.);
+                        -list.min_rect().top() * ppp
+                    })
+                    .scroll
+            });
+            assert_eq!(scroll.state.offset.y, target);
+            // egui can round UI coordinates to the nearest 1/32 point.
+            assert!((scroll.inner - painted_px).abs() < 0.04);
+        }
     }
 
     #[test]

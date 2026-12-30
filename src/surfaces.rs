@@ -268,6 +268,7 @@ pub struct Preference<'a> {
     content: Option<PreferenceAction<'a>>,
     clickable: bool,
     held: bool,
+    pub(crate) local_enabled: Option<bool>,
     pub(crate) accent: bool,
     pub(crate) start: Option<PreferenceAction<'a>>,
     bottom: Option<PreferenceAction<'a>>,
@@ -285,6 +286,7 @@ impl<'a> Preference<'a> {
             content: None,
             clickable: false,
             held: false,
+            local_enabled: None,
             accent: false,
             start: None,
             bottom: None,
@@ -316,7 +318,7 @@ impl<'a> Preference<'a> {
     }
 
     fn label_colors(&self, ui: &Ui) -> (Color32, Color32) {
-        let enabled = crate::nav::paint_enabled(ui);
+        let enabled = self.local_enabled != Some(false) && crate::nav::paint_enabled(ui);
         if let (Some(title), Some(summary)) = (self.title_color, self.summary_color) {
             return (title.resolve(enabled), summary.resolve(enabled));
         }

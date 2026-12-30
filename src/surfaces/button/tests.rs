@@ -17,7 +17,16 @@ fn desktop() -> Context {
     ctx
 }
 
-fn draw(ctx: &Context, time: f64, mut show: impl FnMut(&mut Ui)) -> FullOutput {
+fn draw(ctx: &Context, time: f64, show: impl FnMut(&mut Ui)) -> FullOutput {
+    draw_at_scale(ctx, time, SCALE, show)
+}
+
+fn draw_at_scale(
+    ctx: &Context,
+    time: f64,
+    scale: f32,
+    mut show: impl FnMut(&mut Ui),
+) -> FullOutput {
     let mut input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 400.))),
         time: Some(time),
@@ -27,7 +36,7 @@ fn draw(ctx: &Context, time: f64, mut show: impl FnMut(&mut Ui)) -> FullOutput {
         .viewports
         .get_mut(&ViewportId::ROOT)
         .unwrap()
-        .native_pixels_per_point = Some(SCALE);
+        .native_pixels_per_point = Some(scale);
     ctx.run(input, |ctx| {
         CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
             assert!(uses_platform_metrics(ui));
@@ -71,30 +80,73 @@ fn desktop_button_fills_snap_independently_of_enabled_state_and_hit_box() {
 }
 
 #[test]
-fn plain_tab_outline_keeps_its_half_dp_inset_after_alignment() {
+fn plain_tab_outline_is_one_dp_inside_the_aligned_bounds() {
+    assert_plain_tab_outline(true, SCALE, 1., 6.6);
+}
+
+#[test]
+fn circular_plain_tab_outline_rounds_up_in_physical_pixels() {
+    // 1.25 distinguishes ceil from nearest-pixel rounding.
+    for scale in [1.25, SCALE, 2.] {
+        assert_plain_tab_outline(false, scale, 2. / scale, 6.);
+    }
+}
+
+fn assert_plain_tab_outline(smooth: bool, scale: f32, width: f32, span: f32) {
+    let ctx = desktop();
+    ctx.tessellation_options_mut(|o| o.feathering = false);
     let mut hit = Rect::NOTHING;
-    let out = draw(&desktop(), 0., |ui| {
+    let out = draw_at_scale(&ctx, 0., scale, |ui| {
         let mut selected = 0;
-        hit = ui
-            .add(
-                TabRow::new(&mut selected, &["First", "Second"])
-                    .width(304.)
-                    .plain(),
-            )
-            .rect;
+        let row = TabRow::new(&mut selected, &["First", "Second"])
+            .width(304.)
+            .item_spacing(8.)
+            .height(18.)
+            .corner_radius(6.)
+            .plain();
+        hit = Squircle::new(smooth).scope(ui, |ui| ui.add(row).rect).inner;
     });
     let stroke = out
         .shapes
         .iter()
         .find_map(|entry| match &entry.shape {
-            Shape::Path(path) if path.stroke.width == 1. => Some(Rect::from_points(&path.points)),
+            Shape::Mesh(mesh) => Some(mesh),
             _ => None,
         })
         .expect("missing 1dp border");
-    let expected = hit.round_to_pixels(SCALE).shrink(0.5);
-    assert!((stroke.top() - expected.top()).abs() < 1e-4);
-    assert!((stroke.bottom() - expected.bottom()).abs() < 1e-4);
-    assert!((stroke.right() - expected.right()).abs() < 1e-4);
+    // With feathering disabled the two rings are the actual paint edges.
+    let (outer, inner) = stroke.vertices.split_at(stroke.vertices.len() / 2);
+    for (ring, inset) in [(outer, 0.), (inner, width)] {
+        let mut bounds = Rect::NOTHING;
+        for v in ring {
+            bounds.extend_with(v.pos);
+        }
+        let expected = hit.round_to_pixels(scale).shrink(inset);
+        assert!((bounds.top() - expected.top()).abs() < 1e-4);
+        assert!((bounds.bottom() - expected.bottom()).abs() < 1e-4);
+        assert!((bounds.right() - expected.right()).abs() < 1e-4);
+    }
+    assert!((outer[0].pos.x - stroke.calc_bounds().left() - span).abs() < 1e-4);
+}
+
+#[test]
+fn circular_plain_tab_outline_fills_a_one_pixel_high_tab() {
+    let mut ink = Color32::TRANSPARENT;
+    let out = draw(&desktop(), 0., |ui| {
+        ink = Colors::of(ui).outline;
+        Squircle::new(false).scope(ui, |ui| {
+            let mut selected = 0;
+            ui.add(
+                TabRow::new(&mut selected, &["A", "B"])
+                    .plain()
+                    .width(304.)
+                    .height(1. / SCALE),
+            );
+        });
+    });
+    let border = fill(&out, ink);
+    assert!((border.height() * SCALE - 1.).abs() < 1e-4);
+    assert!(border.left() > 150.);
 }
 
 #[test]

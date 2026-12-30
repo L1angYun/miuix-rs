@@ -66,6 +66,27 @@ fn offset_and_dispersion_match_the_shadow_profile_in_design_units() {
 }
 
 #[test]
+fn shadow_uniforms_scale_lengths_once_and_keep_color_straight() {
+    let shadow = GlassShadow {
+        color: Color32::from_rgba_unmultiplied(255, 0, 0, 128),
+        offset: vec2(0.75, -1.75),
+        radius: 16.,
+        dispersion: 0.5,
+    };
+    let rows = shadow.shader_uniforms(6., 0.5).unwrap();
+    assert_eq!(std::mem::size_of_val(&rows), 32);
+    assert_eq!(rows[0], [1.5, -3.5, 32., 0.5]);
+    assert_eq!(rows[1], [1., 0., 0., 64. / 255.]);
+    let tiny = shadow.shader_uniforms(0.125, 2.).unwrap();
+    assert_eq!(tiny[0][2], 1.);
+    assert_eq!(tiny[1][3], 128. / 255.);
+    for density in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
+        assert!(shadow.shader_uniforms(density, 1.).is_none());
+    }
+    assert!(shadow.shader_uniforms(1., f32::NAN).is_none());
+}
+
+#[test]
 fn changing_a_light_moves_the_highlight_without_moving_the_geometry() {
     let rect = bounds();
     let points = GlassShape::new(16.0).contour(rect, false);

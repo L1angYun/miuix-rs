@@ -90,6 +90,29 @@ fn cancel_and_commit_preserve_the_original_selection_and_undo_history() {
 }
 
 #[test]
+fn holding_enter_after_accepting_a_candidate_does_not_submit_search() {
+    let ctx = Context::default();
+    let mut query = String::new();
+    show(&ctx, &mut query, 0., vec![]);
+    let mut enter = key(Key::Enter);
+    let up = enter.pop().unwrap();
+    let down = enter.pop().unwrap();
+    let (committed, _) = show(
+        &ctx,
+        &mut query,
+        0.1,
+        vec![Event::Ime(ImeEvent::Commit("米".into())), down.clone()],
+    );
+    assert!(committed.response.changed() && !committed.submitted);
+    let (held, _) = show(&ctx, &mut query, 0.2, vec![down, up]);
+    assert!(held.response.has_focus() && !held.submitted);
+    assert!(!ctx.input(|i| i.key_pressed(Key::Enter)));
+    let (fresh, _) = show(&ctx, &mut query, 0.3, key(Key::Enter));
+    assert!(fresh.submitted && !fresh.response.changed());
+    assert_eq!(query, "米");
+}
+
+#[test]
 fn single_line_inputs_and_the_next_mark_share_the_committed_caret() {
     let ctx = Context::default();
     let mut query = String::new();

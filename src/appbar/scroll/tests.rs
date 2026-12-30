@@ -63,6 +63,31 @@ fn wheel_sleeps_then_follows_the_critical_spring_without_extra_layout_steps() {
 }
 
 #[test]
+fn a_downward_fling_displays_its_final_padding_before_the_bar_reopens() {
+    let ctx = Context::default();
+    let mut state = TopAppBarState::new(74.);
+    frame(&ctx, 35. / 60., |ui| {
+        state.record(ui, 18.02, TopAppBarScroll::Active);
+        let mut host = Ui::new(ui.ctx().clone(), Id::new("list"), UiBuilder::new());
+        let mut area = crate::OverscrollArea::vertical().show(&mut host, |_| {});
+        area.scroll.state.offset.y = 17.98;
+        state.record_overscroll(ui, &area);
+    });
+    for i in [36, 37] {
+        frame(&ctx, i as f64 / 60., |ui| {
+            assert_eq!(state.advance(ui), 17.98);
+            assert_eq!(state.advance(ui), 17.98);
+        });
+    }
+    frame(&ctx, 38. / 60., |ui| {
+        let px = state.advance(ui);
+        assert_eq!(px.round(), 15.);
+        state.record(ui, 24., TopAppBarScroll::Active);
+        assert_eq!(state.advance(ui), 24.);
+    });
+}
+
+#[test]
 fn an_inertial_drag_interrupts_a_snap_and_settles_only_after_release() {
     use TopAppBarScroll::*;
     let ctx = Context::default();

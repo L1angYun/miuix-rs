@@ -128,7 +128,7 @@ impl DialogPage {
                 Kind::Glass => unreachable!(),
             };
             dialog
-                .show_open(ui.ctx(), &mut self.open, |ui| {
+                .show_in_ui(ui, &mut self.open, |ui| {
                     if columns {
                         wide_columns(ui);
                     } else if kind == Kind::Wide {

@@ -1183,6 +1183,74 @@ fn switch_track_press_in_a_scroll_parent_keeps_the_same_hover_and_release_spring
 }
 
 #[test]
+fn switch_mouse_overdrag_returns_to_either_side_of_the_midpoint() {
+    // controls.py --boundary: physical offsets from the idle thumb center.
+    // The two drags differ only at the last move and release, one pixel apart.
+    const SCALE: f32 = 1.75;
+    for (stop, early, middle, settled) in [(18., 15., 1., 0.), (19., 21., 35., 37.)] {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(SCALE);
+        let mut checked = false;
+        let point = |dx: f32| pos2((24. + dx) / SCALE, 14.);
+        for frame in 0..=72 {
+            let events = match frame {
+                6 => vec![Event::PointerMoved(point(0.))],
+                7 => vec![press(point(0.), true)],
+                9 => vec![Event::PointerMoved(point(4.))],
+                12 => vec![Event::PointerMoved(point(16.))],
+                15 => vec![Event::PointerMoved(point(53.))],
+                18 => vec![Event::PointerMoved(point(46.))],
+                21 => vec![Event::PointerMoved(point(stop))],
+                24 => vec![press(point(stop), false)],
+                _ => vec![],
+            };
+            let (hit, shapes) = run(&ctx, f64::from(frame) / 60., events, |ui| {
+                ui.add(Switch::new(&mut checked))
+            });
+            assert_eq!(hit.changed(), frame == 24 && stop == 19.);
+            assert_eq!(checked, frame >= 24 && stop == 19.);
+            let expected = match frame {
+                5 | 8 => 0.,
+                11 => 4.,
+                14 => 16.,
+                17 | 20 => 37.,
+                23..=25 => stop,
+                27 => early,
+                33 => middle,
+                72 => settled,
+                _ => continue,
+            };
+            let dx = (switch_paint(&shapes).2 - hit.rect.left()) * SCALE - 24.5;
+            assert!(
+                (dx - expected).abs() < 0.01,
+                "stop={stop} frame={frame} dx={dx}"
+            );
+        }
+    }
+}
+
+#[test]
+fn switch_small_mouse_drag_is_not_a_track_click() {
+    let ctx = Context::default();
+    let mut checked = false;
+    let mut draw = |frame, events| {
+        run(&ctx, f64::from(frame) / 60., events, |ui| {
+            ui.add(Switch::new(&mut checked))
+        })
+    };
+    let start = pos2(14., 14.);
+    let end = pos2(16., 14.);
+    draw(0, vec![]);
+    draw(1, vec![Event::PointerMoved(start), press(start, true)]);
+    assert_eq!(
+        switch_paint(&draw(2, vec![Event::PointerMoved(end)]).1).2,
+        end.x
+    );
+    let (up, _) = draw(3, vec![press(end, false)]);
+    assert!(!up.clicked() && !up.changed() && !checked);
+}
+
+#[test]
 fn switch_drag_release_never_springs_back_toward_the_old_binding() {
     let ctx = Context::default();
     let mut checked = false;
@@ -1293,6 +1361,75 @@ fn consecutive_theme_targets_keep_moving_both_switch_colors_then_settle() {
             .iter()
             .any(|cause| cause.file.ends_with("motion.rs"))
     );
+}
+
+#[test]
+fn covering_a_page_keeps_switch_colors_but_blocks_input() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        for selected in [false, true] {
+            for (parent, local) in [(true, true), (true, false), (false, true)] {
+                let ctx = Context::default();
+                palette.apply(&ctx);
+                let enabled = parent && local;
+                let (track, thumb) = SwitchColors::from_palette(palette).pair(enabled, selected);
+                let mut checked = selected;
+                let mut draw = |time, covered: bool, events| {
+                    let (hit, shapes) = run(&ctx, time, events, |ui| {
+                        if !parent {
+                            ui.disable();
+                            ui.set_opacity(1.);
+                        }
+                        let mut page = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("page")
+                                .ui_stack_info(crate::nav::page_stack_info(ui, !covered)),
+                        );
+                        if covered {
+                            page.disable();
+                            page.set_opacity(ui.opacity());
+                        }
+                        page.add_enabled(local, Switch::new(&mut checked))
+                    });
+                    assert_eq!(switch_fills(&shapes), [track, thumb]);
+                    assert_eq!(hit.enabled(), enabled && !covered);
+                    assert!(!hit.clicked() && !hit.changed());
+                    assert_eq!(checked, selected);
+                    assert!(crate::haptic::take_haptic_events(&ctx).is_empty());
+                    hit.rect.center()
+                };
+                let pos = draw(0., false, vec![]);
+                draw(0.1, true, vec![Event::PointerMoved(pos), press(pos, true)]);
+                // Include a second covered frame so a retargeted color spring
+                // cannot pass by displaying its initial color at play time zero.
+                draw(0.3, true, vec![press(pos, false)]);
+                draw(0.4, false, vec![]);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_explicit_switch_can_change_state_while_covered() {
+    let ctx = Context::default();
+    let palette = Palette::DARK;
+    palette.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let mut checked = true;
+    for (time, covered, local) in [(0., true, false), (0.1, true, true), (0.2, false, false)] {
+        let (hit, shapes) = run(&ctx, time, vec![], |ui| {
+            let mut page = ui.new_child(
+                egui::UiBuilder::new().ui_stack_info(crate::nav::page_stack_info(ui, !covered)),
+            );
+            if covered {
+                page.disable();
+                page.set_opacity(ui.opacity());
+            }
+            page.add(Switch::new(&mut checked).enabled(local))
+        });
+        let (track, thumb) = SwitchColors::from_palette(palette).pair(local, true);
+        assert_eq!(switch_fills(&shapes), [track, thumb]);
+        assert!(!hit.enabled() && !hit.changed() && checked);
+    }
 }
 
 #[test]

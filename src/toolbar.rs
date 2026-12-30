@@ -110,7 +110,7 @@ impl Surface {
         self
     }
 
-    /// A width of zero requests one physical pixel.
+    /// A width of zero requests one physical pixel. Negative widths hide the border.
     pub fn border(mut self, border: impl Into<Stroke>) -> Self {
         self.border = Some(border.into());
         self
@@ -248,7 +248,9 @@ impl Surface {
             out.response = out.response.on_hover_cursor(CursorIcon::PointingHand);
         }
         ui.painter().set(base, Shape::Vec(layers));
-        if let Some(mut stroke) = self.border {
+        if let Some(mut stroke) = self.border
+            && stroke.width >= 0.
+        {
             let density = ui.pixels_per_point();
             stroke.width = (stroke.width * density).ceil().max(1.) / density;
             if stroke.width * 2. >= rect.width().min(rect.height()) {
@@ -257,6 +259,10 @@ impl Surface {
                     stroke.color,
                     Stroke::NONE,
                 ));
+            } else if corners.enabled() && self.radius > 0. {
+                // Surface.kt clips a double-width stroke to the original
+                // contour, even when the inset would erase a small corner.
+                crate::geometry::squircle_border(ui.painter(), rect, self.radius, stroke);
             } else {
                 let half = stroke.width * 0.5;
                 let path = corners.points(rect.shrink(half), (self.radius - half).max(0.));
@@ -463,6 +469,39 @@ mod tests {
     use super::*;
     use TooltipAnchorPosition::*;
     use egui::pos2;
+
+    #[test]
+    fn small_smooth_surface_keeps_its_outer_corners_with_a_wide_border() {
+        let ctx = Context::default();
+        ctx.tessellation_options_mut(|o| o.feathering = false);
+        let mut rect = Rect::NOTHING;
+        let out = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for width in [-1., 4.] {
+                    rect = Surface::new()
+                        .corner_radius(2.)
+                        .border((width, Color32::RED))
+                        .show(ui, |ui| ui.set_min_size(vec2(40., 10.)))
+                        .response
+                        .rect;
+                }
+            });
+        });
+        let mut borders = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == Color32::RED) => Some(m),
+            _ => None,
+        });
+        let border = borders.next().unwrap();
+        assert!(borders.next().is_none());
+        assert_eq!(border.calc_bounds(), rect);
+        assert!(
+            border
+                .vertices
+                .iter()
+                .all(|v| v.pos.distance(rect.min) > 0.5)
+        );
+        assert!(border.vertices.iter().any(|v| v.pos.y == rect.top() + 4.));
+    }
 
     #[test]
     fn floating_toolbar_consumes_its_body_but_not_the_margin() {

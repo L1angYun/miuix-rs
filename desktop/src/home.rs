@@ -118,7 +118,7 @@ impl Home {
                         spaced_row(ui, 4, 49.0, 6.0, |ui| {
                             let rtl = ui.layout().prefer_right_to_left();
                             for (i, value) in self.switches.iter_mut().enumerate() {
-                                ui.add_enabled(i < 2, Switch::new(value).reverse_direction(rtl));
+                                ui.add(Switch::new(value).enabled(i < 2).reverse_direction(rtl));
                             }
                         });
                     });

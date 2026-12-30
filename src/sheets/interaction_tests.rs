@@ -163,6 +163,74 @@ fn fling_notifies_once_after_leaving_the_screen() {
     panic!("The fling never finished");
 }
 
+// Find a visible handle with more than 150 dp of *slide* remaining. Both the
+// modal and the controls have been measured before injecting real input.
+fn entering_sheet() -> (Scene, Rect) {
+    let mut scene = Scene {
+        ctx: Context::default(),
+        open: true,
+        body: 1200.,
+        keyboard: 0.,
+        allow: true,
+    };
+    scene.ctx.style_mut(|s| s.animation_time = 0.2);
+    for _ in 0..30 {
+        let panel = scene.frame(vec![]).rect.unwrap();
+        if (300.0..430.0).contains(&scene.state().y) {
+            return (scene, panel);
+        }
+    }
+    panic!("The sheet did not animate in");
+}
+
+#[test]
+fn dismissal_distance_excludes_the_unfinished_entry_slide() {
+    for from_body in [false, true] {
+        for distance in [24., 150., 151.] {
+            let (mut s, panel) = entering_sheet();
+            let start = panel.center_top() + vec2(0., if from_body { 100. } else { 12. });
+            s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+            assert!(s.state().y > 150.);
+            let end = start + vec2(0., distance);
+            let grabbed = s.frame(vec![Event::PointerMoved(end)]).rect.unwrap();
+            assert_eq!(s.state().y, distance);
+            assert!(grabbed.top() > distance + 150.);
+            let held = s.frame(vec![]).rect.unwrap();
+            assert!(
+                held.top() < grabbed.top(),
+                "the slide must continue under a held drag"
+            );
+            for _ in 0..12 {
+                s.frame(vec![]);
+            }
+            s.frame(vec![button(end, false)]);
+            let dismiss = distance > 150.;
+            assert_eq!(s.state().phase == Phase::Fling, dismiss);
+            for _ in 0..60 {
+                s.frame(vec![]);
+            }
+            assert_eq!(s.open, !dismiss);
+        }
+    }
+}
+
+#[test]
+fn first_upward_scroll_during_entry_belongs_to_the_body() {
+    let (mut s, panel) = entering_sheet();
+    let start = panel.center_top() + vec2(0., 100.);
+    s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+    s.frame(vec![Event::PointerMoved(start - vec2(0., 32.))]);
+    let state = s.state();
+    assert_eq!(state.phase, Phase::Opening);
+    assert!(
+        state.body_offset.is_none(),
+        "the slide must not consume list scroll"
+    );
+    s.frame(vec![Event::PointerMoved(start - vec2(0., 64.))]);
+    assert_eq!(s.ctx.dragged_id(), s.state().scroll_drag());
+    assert!(s.state().scroll_y > 0.);
+}
+
 #[test]
 fn a_new_vertical_drag_can_catch_a_released_sheet_before_it_clears_the_screen() {
     for body in [false, true] {

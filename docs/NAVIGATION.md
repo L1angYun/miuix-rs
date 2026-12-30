@@ -85,6 +85,7 @@ fn main() {
 
 - `Align::Min` 和 `Align::Max` 分别靠起始侧和结束侧，默认外边距 36 点。居中时忽略这个边距。
 - 贴底和普通悬浮栏都支持 `window_insets`。同一窗口的同一组边距使用稳定 ID，独立来源使用不同 ID。底部系统区、缺口、动画中的标题栏和圆角所需最小间距取最大值。标题栏变化持续 300 毫秒。桌面未提供圆角时，悬浮栏至少留 21 点，贴底栏不额外留白。
+- 自定义底栏可用 `insets.with_bottom_padding(ui, id, |ui| ui.label("正在播放"))`。它只在下方留出普通悬浮栏所需的间距，先扣除留白再布局，返回区域包含留白且不超过可用高度。使用 `TopBottomPanel` 时，为面板指定能容纳内容和留白的高度。
 - 需要给自绘内容对齐时，调用 `floating_bottom_padding` 或 `docked_bottom_padding`。三种导航栏的 `height(ui)` 都已包含底部留白。若父布局已处理安全区及最小间距，调用 `.default_window_insets_padding(false)`，避免重复预留。
 
 ### 玻璃栏的宽度与选中请求

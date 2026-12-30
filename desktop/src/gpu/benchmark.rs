@@ -58,8 +58,26 @@ struct Sample {
     repaint: Duration,
     full_first: bool,
     replay: Duration,
+    replay_submit: Duration,
     work: Counts,
     replay_work: Counts,
+}
+
+const SUBMIT_FIELDS: [&str; 4] = [
+    "tessellate_ns",
+    "encode_ns",
+    "queue_submit_ns",
+    "submit_other_ns",
+];
+
+fn write_submit_parts(file: &mut impl Write, work: &Counts, submit: Duration) -> Result<()> {
+    let parts = work
+        .submit_parts(submit)
+        .ok_or("Incomplete or inconsistent submit timings")?;
+    for part in parts {
+        write!(file, ",{}", part.as_nanos())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn run(
@@ -72,6 +90,7 @@ pub(crate) fn run(
     let count = frames(args)?;
     let wheel = args.iter().any(|s| s == "--scroll");
     let compare = args.iter().any(|s| s == "--compare-blur");
+    let timing = args.iter().any(|s| s == "--submit-timing");
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let [width, height] = size;
     gpu.generation.install(ctx);
@@ -134,8 +153,8 @@ pub(crate) fn run(
         } else {
             None
         };
-        let mut work = Counts::default();
-        let mut replay_work = Counts::default();
+        let mut work = Counts::for_frame(timing);
+        let mut replay_work = Counts::for_frame(timing && compare);
         let drawing = Instant::now();
         gpu.paint_with(&texture, size, ctx, output, &mut work);
         let submitted = Instant::now();
@@ -143,6 +162,7 @@ pub(crate) fn run(
         let done = Instant::now();
         gpu.capabilities()?;
         work.snapshot(gpu.blur.as_ref());
+        let mut replay_submit = Duration::ZERO;
         let replay = if let Some((copy, preset)) = replay {
             if let Some(index) = preset {
                 super::glass_preview(ctx, index);
@@ -150,8 +170,12 @@ pub(crate) fn run(
             gpu.blur.as_mut().expect("prepared comparison").full_region = !full_first;
             let second = Instant::now();
             gpu.paint_with(&texture, size, ctx, copy, &mut replay_work);
+            let replay_submitted = timing.then(Instant::now);
             gpu.device.poll(wgpu::PollType::Wait)?;
             let elapsed = second.elapsed();
+            if let Some(end) = replay_submitted {
+                replay_submit = end - second;
+            }
             gpu.capabilities()?;
             replay_work.snapshot(gpu.blur.as_ref());
             elapsed
@@ -181,6 +205,7 @@ pub(crate) fn run(
                 repaint,
                 full_first,
                 replay,
+                replay_submit,
                 work,
                 replay_work,
             });
@@ -221,6 +246,17 @@ pub(crate) fn run(
             write!(file, ",{prefix}{name}")?;
         }
     }
+    // Append optional columns after both original counter groups.
+    if timing {
+        for prefix in prefixes {
+            for name in SUBMIT_FIELDS {
+                write!(file, ",{prefix}{name}")?;
+            }
+        }
+        if compare {
+            write!(file, ",replay_submit_ns,replay_wait_ns")?;
+        }
+    }
     writeln!(file)?;
     for (index, s) in samples.iter().enumerate() {
         write!(
@@ -243,6 +279,17 @@ pub(crate) fn run(
         for work in [&s.work, &s.replay_work].into_iter().take(prefixes.len()) {
             for (_, value) in work.fields() {
                 write!(file, ",{value}")?;
+            }
+        }
+        if timing {
+            write_submit_parts(&mut file, &s.work, s.submit)?;
+            if compare {
+                write_submit_parts(&mut file, &s.replay_work, s.replay_submit)?;
+                let wait = s
+                    .replay
+                    .checked_sub(s.replay_submit)
+                    .ok_or("Invalid replay timing")?;
+                write!(file, ",{},{}", s.replay_submit.as_nanos(), wait.as_nanos())?;
             }
         }
         writeln!(file)?;

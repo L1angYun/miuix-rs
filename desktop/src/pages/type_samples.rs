@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from TextStylePage.kt (Apache-2.0).
 
-use super::{catalog_label, catalog_metrics::Metrics, catalog_title, inset};
+use super::{catalog_label, catalog_metrics::Metrics, inset};
 use egui::{Color32, Frame, Galley, Margin, Rect, Sense, Ui, Vec2, vec2};
 use miuix::{
     Card, Divider, Palette,
@@ -20,7 +20,7 @@ struct Grid {
     native: bool,
 }
 
-struct Sample {
+pub(super) struct Sample {
     size: Vec2,
     name: &'static str,
     detail: String,
@@ -178,9 +178,11 @@ pub(super) fn show(ui: &mut Ui, sizes: &mut Metrics) {
         density,
         native,
     };
-    // Each style is repeated in the overview. Share galleys for one pass
-    // only, so a font atlas rebuild can never leave stale glyph UVs.
-    let mut measured: [Option<Sample>; 14] = std::array::from_fn(|_| None);
+    // Scrolling changes the origin and clip, not these five jobs per row.
+    // Metrics::begin checks the font atlas and format before any reuse.
+    let mut measured = std::mem::take(&mut sizes.visible);
+    measured.resize_with(entries.len(), || None);
+    let mut keep = [false; 14];
     for (title, indices) in [
         ("Title Styles", 0..4),
         ("Headline Styles", 4..6),
@@ -188,7 +190,7 @@ pub(super) fn show(ui: &mut Ui, sizes: &mut Metrics) {
         ("Footnote Styles", 12..entries.len()),
         ("All Styles Overview", 0..entries.len()),
     ] {
-        catalog_title(ui, title);
+        sizes.heading(ui, title);
         inset(ui, |ui| {
             Card::new().show(ui, |ui| {
                 Frame::NONE
@@ -219,7 +221,10 @@ pub(super) fn show(ui: &mut Ui, sizes: &mut Metrics) {
                                 row
                             });
                             let (rect, _) = ui.allocate_exact_size(row.size, Sense::hover());
-                            if ui.is_rect_visible(rect) {
+                            // Match the conservative boundary in Metrics::clipped.
+                            let visible = ui.is_rect_visible(rect);
+                            keep[key] |= visible || ui.is_rect_visible(rect.expand(1. / density));
+                            if visible {
                                 grid.paint(ui, ui.id().with((title, name)), rect, style, row);
                             }
                         }
@@ -228,6 +233,12 @@ pub(super) fn show(ui: &mut Ui, sizes: &mut Metrics) {
         });
         ui.add_space(12.0);
     }
+    for (slot, retain) in measured.iter_mut().zip(keep) {
+        if !retain {
+            *slot = None;
+        }
+    }
+    sizes.visible = measured;
 }
 
 #[cfg(test)]
@@ -240,7 +251,7 @@ mod tests {
     struct Page {
         bottom: f32,
         next: Id,
-        labels: Vec<(String, Pos2)>,
+        labels: Vec<(Arc<Galley>, Pos2)>,
     }
 
     fn frame(ctx: &Context, pages: &mut Pages, width: f32, density: f32, scroll: f32) -> Page {
@@ -266,7 +277,7 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                Shape::Text(t) => Some((t.galley.clone(), t.pos)),
                 _ => None,
             })
             .collect();
@@ -274,6 +285,29 @@ mod tests {
             bottom,
             next,
             labels,
+        }
+    }
+
+    #[test]
+    fn clipped_headings_keep_their_exact_height_across_scroll_and_reflow() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(FontWeight::Normal.family(), stack);
+        ctx.set_fonts(fonts);
+        miuix::typography::set_platform_metrics(&ctx, true);
+        let mut pages = Pages::default();
+        for (width, scale) in [(344., 1.75), (164., 1.75), (164., 1.25)] {
+            let first = frame(&ctx, &mut pages, width, scale, 0.);
+            assert_eq!(pages.sample_sizes.skipped_headings, 0);
+            for scroll in [0., 127.5, first.bottom - 340.] {
+                let warm = frame(&ctx, &mut pages, width, scale, scroll);
+                assert!(pages.sample_sizes.skipped_headings > 0);
+                assert_eq!(
+                    warm,
+                    frame(&ctx, &mut Pages::default(), width, scale, scroll)
+                );
+            }
         }
     }
 
@@ -286,15 +320,20 @@ mod tests {
         assert_eq!(pages.sample_sizes.measured, 14);
         let warm = frame(&ctx, &mut pages, 344., 1., 0.);
         assert_eq!(warm, cold);
-        assert!((1..14).contains(&pages.sample_sizes.measured));
+        assert_eq!(pages.sample_sizes.measured, 0);
+        assert!(pages.sample_sizes.visible[0].is_some());
+        let moved = frame(&ctx, &mut pages, 344., 1., 8.);
+        assert_eq!(moved, frame(&ctx, &mut Pages::default(), 344., 1., 8.));
         let scroll = cold.bottom - 340.;
         let overview = frame(&ctx, &mut pages, 344., 1., scroll);
         assert!(!overview.labels.is_empty());
         assert!((1..14).contains(&pages.sample_sizes.measured));
+        assert!(pages.sample_sizes.visible[0].is_none());
         pages.sample_sizes = Metrics::default();
         assert_eq!(overview, frame(&ctx, &mut pages, 344., 1., scroll));
         pages.retain_pager_resources(1., miuix::Colors::from(Palette::LIGHT));
         assert_eq!(pages.sample_sizes.len(), 0);
+        assert!(pages.sample_sizes.visible.is_empty());
     }
 
     #[test]
@@ -318,7 +357,7 @@ mod tests {
         // to the same fallback. The warm cache must remain valid.
         miuix::typography::set_platform_metrics(&ctx, true);
         assert_eq!(scaled, frame(&ctx, &mut pages, 248., 1.25, 0.));
-        assert!((1..14).contains(&pages.sample_sizes.measured));
+        assert_eq!(pages.sample_sizes.measured, 0);
         miuix::typography::set_platform_metrics(&ctx, false);
         // Change the atlas first, then enable host metrics independently.
         let mut fonts = egui::FontDefinitions::default();
@@ -331,7 +370,7 @@ mod tests {
         let native = frame(&ctx, &mut pages, 248., 1.25, 0.);
         assert_eq!(pages.sample_sizes.measured, 14);
         assert_eq!(native, frame(&ctx, &mut pages, 248., 1.25, 0.));
-        assert!((1..14).contains(&pages.sample_sizes.measured));
+        assert_eq!(pages.sample_sizes.measured, 0);
         Palette::DARK.apply(&ctx);
         let final_page = frame(&ctx, &mut pages, 248., 1.25, 0.);
         assert_eq!(pages.sample_sizes.measured, 14);

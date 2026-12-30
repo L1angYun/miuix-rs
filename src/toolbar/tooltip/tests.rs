@@ -295,6 +295,54 @@ fn manual_passes_release_an_unmounted_owner_and_expire_unclaimed_requests() {
 }
 
 #[test]
+fn a_recreated_window_accepts_show_after_closing_over_a_hovered_anchor() {
+    use egui::ViewportId;
+    let ctx = no_motion();
+    ctx.set_embed_viewports(false);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let child = ViewportId::from_hash_of("settings");
+    let state = TooltipState::new("help");
+    let create = || {
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+        });
+    };
+    let draw = |events, show: bool| {
+        let mut raw = RawInput {
+            viewport_id: child,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 200.))),
+            events,
+            ..Default::default()
+        };
+        raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+        ctx.run(raw, |ctx| {
+            if show {
+                state.show(ctx);
+            }
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                TooltipBox::new("Help")
+                    .state(state)
+                    .attach(ui, &anchor(ui, 32.));
+            });
+        })
+    };
+    create();
+    draw(vec![], false);
+    draw(vec![Event::PointerMoved(pos2(42., 118.))], false);
+    assert!(label(&draw(vec![], false), "Help").is_some());
+    // No PointerGone or dismissal pass in the closing window.
+    let _ = ctx.run(RawInput::default(), |_| {});
+    assert_eq!(ctx.cumulative_pass_nr_for(child), 0);
+
+    create();
+    draw(vec![], false);
+    assert!(label(&draw(vec![], false), "Help").is_none());
+    // The new request lands on the same pass number as the old hover.
+    draw(vec![], true);
+    assert!(label(&draw(vec![], false), "Help").is_some());
+}
+
+#[test]
 fn dismissing_a_focused_rich_tooltip_hands_tab_focus_back_to_the_anchor() {
     let ctx = no_motion();
     let state = TooltipState::new("keyboard dismissal");

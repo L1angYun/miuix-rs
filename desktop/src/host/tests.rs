@@ -3,6 +3,21 @@
 use super::{ControlFlow, Duration, FrameWake, Instant, Repaint, StartCause, Visibility};
 
 #[test]
+fn each_egui_cursor_maps_to_a_distinct_native_request() {
+    use super::native_cursor;
+    use egui::CursorIcon as E;
+    use tauri::CursorIcon as T;
+
+    assert_eq!(native_cursor(E::None), None);
+    assert_eq!(native_cursor(E::Default), Some(T::Default));
+    assert_eq!(native_cursor(E::Text), Some(T::Text));
+    assert_eq!(native_cursor(E::Crosshair), Some(T::Crosshair));
+    assert_eq!(native_cursor(E::NotAllowed), Some(T::NotAllowed));
+    let requests: std::collections::HashSet<_> = E::ALL.into_iter().map(native_cursor).collect();
+    assert_eq!(requests.len(), E::ALL.len());
+}
+
+#[test]
 fn idle_observation_includes_delayed_repaints_but_excludes_acquisition_retries() {
     let now = Instant::now();
     let mut repaint = Repaint::default();
@@ -474,6 +489,7 @@ fn expired_masks_are_not_uploaded_when_a_stale_surface_recovers() {
     );
 }
 
+#[cfg(feature = "demo")]
 #[test]
 fn launch_appearance_initializes_the_font_atlas_once() {
     use super::{Gallery, Input};

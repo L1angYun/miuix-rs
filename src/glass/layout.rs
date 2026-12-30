@@ -192,6 +192,12 @@ impl Row {
                         job.sections[0].format.extra_letter_spacing = -0.4;
                         job
                     };
+                    // GalleyCache rounds the limit to points and LayoutJob adds
+                    // half a point. As in docked captions, keep an odd pixel
+                    // at 2x from granting a full extra point before elision.
+                    if text_width.fract() == 0.5 {
+                        job.wrap.max_width = text_width.floor();
+                    }
                     job.halign = Align::Center;
                     job.wrap.max_rows = 2;
                     let galley = ui.painter().layout_job(job);
@@ -387,6 +393,55 @@ mod tests {
                     });
                 });
             });
+        }
+    }
+
+    #[test]
+    fn odd_pixel_glass_columns_rewrap_and_elide_when_destinations_change() {
+        for platform in [false, true] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            ctx.set_pixels_per_point(2.);
+            let mut selected = 0;
+            for count in [2, 4, 5, 6, 5, 2] {
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        assert_eq!(ui.pixels_per_point(), 2.);
+                        let mut labels = ["A"; 6];
+                        labels[0] = "推荐图集";
+                        // Use the test font's own advance, including fallback glyphs.
+                        let probe = GlassNavigationBar::new(&mut selected, &labels[..1])
+                            .measure(ui)
+                            .row;
+                        let fourth =
+                            probe.items()[0].caption.as_ref().unwrap().rows[0].glyphs[3].max_x();
+                        let room = (fourth - 0.5).ceil() - 0.5;
+                        let width = 2. * INSET + 6. * (room + 2. * OVERHANG);
+                        for long in [false, true] {
+                            if long {
+                                labels[0] = "推荐图集推荐图集";
+                            }
+                            let bar = GlassNavigationBar::new(&mut selected, &labels[..count])
+                                .capsule_max_width(width)
+                                .icon_painter(|_, _, _, _, _| {});
+                            let row = bar.measure(ui).row;
+                            let text = row.items()[0].caption.as_ref().unwrap();
+                            assert_eq!(text.elided, long && count == 6);
+                            if count == 6 {
+                                assert_eq!(text.job.effective_wrap_width(), room);
+                                assert_eq!(text.rows[0].glyphs.len(), 3);
+                                assert_eq!(text.rows.len(), 2);
+                                if long {
+                                    assert_eq!(text.rows[1].glyphs.last().unwrap().chr, '…');
+                                }
+                            } else if !long {
+                                assert_eq!(text.rows.len(), 1);
+                            }
+                            let height = bar.height(ui);
+                            assert_eq!(ui.add(bar).rect.height(), height);
+                        }
+                    });
+                });
+            }
         }
     }
 

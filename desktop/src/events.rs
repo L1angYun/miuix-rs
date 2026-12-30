@@ -15,11 +15,27 @@ use tauri_runtime_wry::tao::{
     window::Theme,
 };
 
+// Native windows handle text only, even if Cargo also enabled the demo.
+// Ignore OpenUrl entirely, including the demo's copy-on-launch-failure path.
+fn copy_text_commands(output: &PlatformOutput, mut copy: impl FnMut(&str) -> bool) -> bool {
+    let mut success = true;
+    for command in &output.commands {
+        if let OutputCommand::CopyText(text) = command {
+            // A failed write must not suppress a later copy in the same frame.
+            success &= copy(text);
+        }
+    }
+    success
+}
+
+#[cfg(feature = "demo")]
 const PROJECT: &str = "https://github.com/L1angYun/miuix-rs";
+#[cfg(feature = "demo")]
 const GROUP: &str = "https://t.me/YuKongA13579";
 
 // Allow only the demo's two fixed destinations and the exact package pages
 // in the built-in third-party license list.
+#[cfg(feature = "demo")]
 fn dispatch(
     command: &OutputCommand,
     launch: impl FnOnce(&str) -> std::io::Result<()>,
@@ -38,6 +54,7 @@ fn dispatch(
 
 // Launching the browser and writing to the clipboard both happen after
 // egui has painted. Report the outcome to the originating page on redraw.
+#[cfg(feature = "demo")]
 fn deliver(
     command: &OutputCommand,
     launch: impl FnOnce(&str) -> std::io::Result<()>,
@@ -175,8 +192,15 @@ impl Input {
                 }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                if !self.cursor_stale
-                    && self.primary_touch.is_none()
+                // egui retains press origins in the previous point space.
+                // Reprojecting a held button would turn a DPI change into a
+                // drag. Touch contacts may have no new position until End.
+                if !self.pressed.is_empty()
+                    || self.primary_touch.is_some()
+                    || !self.other_touches.is_empty()
+                {
+                    self.cancel_pointer_capture();
+                } else if !self.cursor_stale
                     && let Some(px) = self.cursor_px
                 {
                     self.raw
@@ -341,9 +365,17 @@ impl Input {
         raw
     }
 
-    /// Only explicit egui output commands can launch a link. If handing it
-    /// off to the OS fails, copy the exact trusted address instead.
-    pub fn output(&mut self, output: &PlatformOutput) -> Option<&'static str> {
+    /// NativeWindow uses this in every feature configuration. Returns false
+    /// if any requested text copy failed. No other command has side effects.
+    pub(crate) fn clipboard_output(&mut self, output: &PlatformOutput) -> bool {
+        copy_text_commands(output, |text| {
+            self.clipboard().is_some_and(|c| c.set_text(text).is_ok())
+        })
+    }
+
+    /// Demo host only. Copy the exact trusted address on launch failure.
+    #[cfg(feature = "demo")]
+    pub(crate) fn output(&mut self, output: &PlatformOutput) -> Option<&'static str> {
         let mut feedback = None;
         for command in &output.commands {
             let result = deliver(
@@ -683,6 +715,31 @@ mod tests {
     use tauri_runtime_wry::tao::dpi::PhysicalPosition;
 
     #[test]
+    fn native_output_ignores_links_and_only_copies_explicit_text_in_order() {
+        let mut input = Input::default();
+        let mut out = PlatformOutput::default();
+        let link = "https://github.com/L1angYun/miuix-rs";
+        out.commands
+            .push(OutputCommand::OpenUrl(egui::OpenUrl::new_tab(link)));
+        assert!(input.clipboard_output(&out));
+        assert!(input.clipboard.is_none());
+
+        out.commands.extend([
+            OutputCommand::CopyText("甲".into()),
+            OutputCommand::OpenUrl(egui::OpenUrl::same_tab("https://example.org")),
+            OutputCommand::CopyText(link.into()),
+        ]);
+        let mut writes = Vec::new();
+        assert!(!copy_text_commands(&out, |text| {
+            writes.push(text.to_owned());
+            writes.len() != 1
+        }));
+        assert_eq!(writes, ["甲", link]);
+        assert!(copy_text_commands(&out, |_| true));
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
     fn only_explicit_trusted_links_dispatch_and_failed_launch_copies() {
         let mut package = include_str!("settings/licenses/windows.tsv")
             .lines()
@@ -890,6 +947,76 @@ mod tests {
             frame(&mut input);
             assert!(pointer(&mut input, false));
             assert!(frame(&mut input).clicked());
+        }
+    }
+
+    #[test]
+    fn dpi_round_trip_cancels_capture_without_dragging_and_accepts_the_next_tap() {
+        let px = pos2(280., 140.);
+        let scales = [1.25_f32, 1.75, 2., 1.75, 1.25];
+        for touch in [false, true] {
+            let ctx = egui::Context::default();
+            let mut input = Input::default();
+            for (step, native) in scales.into_iter().enumerate() {
+                let mut size =
+                    tauri::LogicalSize::new(420., 740.).to_physical::<u32>(native.into());
+                let physical = [size.width, size.height];
+                assert!(input.handle(
+                    &WindowEvent::ScaleFactorChanged {
+                        scale_factor: native.into(),
+                        new_inner_size: &mut size,
+                    },
+                    native
+                ));
+                let frame = |input: &mut Input| {
+                    let time = ctx.cumulative_frame_nr() as f64 / 60.;
+                    let raw = input.take_zoomed(&ctx, physical, native, time, 0.8);
+                    let mut hit = None;
+                    let out = ctx.run(raw, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            hit = Some(ui.interact(
+                                ui.max_rect(),
+                                ui.id().with("target"),
+                                egui::Sense::click_and_drag(),
+                            ));
+                        });
+                    });
+                    assert_eq!(out.pixels_per_point, native * 0.8);
+                    hit.unwrap()
+                };
+                let contact = |input: &mut Input, down| {
+                    if touch {
+                        let phase = if down {
+                            TouchPhase::Start
+                        } else {
+                            TouchPhase::End
+                        };
+                        input.touch(TouchDeviceId(1), TouchId(7), phase, px / native, None)
+                    } else {
+                        if down {
+                            input.cursor_moved(px, native);
+                        }
+                        input.button(px / native, PointerButton::Primary, down)
+                    }
+                };
+                let hit = frame(&mut input);
+                assert!(!hit.dragged() && !hit.clicked());
+                assert!(ctx.input(|i| !i.pointer.any_down() && !i.any_touches()));
+                if step != 0 {
+                    assert!(!contact(&mut input, false), "late up from the previous DPI");
+                }
+                assert!(contact(&mut input, true));
+                assert!(frame(&mut input).is_pointer_button_down_on());
+                let actual = ctx.pointer_hover_pos().unwrap() * ctx.pixels_per_point();
+                assert!(actual.distance(px) < 0.001);
+                assert!(contact(&mut input, false));
+                assert!(frame(&mut input).clicked());
+                // Hold the next press across the scale transition with no move.
+                if step + 1 < scales.len() {
+                    assert!(contact(&mut input, true));
+                    assert!(frame(&mut input).is_pointer_button_down_on());
+                }
+            }
         }
     }
 

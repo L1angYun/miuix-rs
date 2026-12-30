@@ -38,6 +38,13 @@ pub struct ImageVector {
 }
 
 impl Symbol {
+    /// Export inline SVG as in the upstream icon explorer. CSS controls the
+    /// size and monochrome fill. Symbols with a native color keep that color.
+    /// For a self-contained image with fixed dimensions use [ImageVector::to_svg].
+    pub fn to_inline_svg(self, weight: f32) -> String {
+        self.to_image_vector(weight).svg(None, self.default_color())
+    }
+
     /// Export a static outline at a continuous weight, with a default height of 24.
     /// Values are clamped to 150–700 and NaN selects Regular. No painter is required.
     ///
@@ -130,15 +137,32 @@ impl ImageVector {
 
     /// Serialize the snapshot as a standalone SVG with one compound path.
     pub fn to_svg(&self) -> String {
-        let [r, g, b, a] = self.fill.to_srgba_unmultiplied();
-        let mut svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}"><path fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{}" fill-rule="nonzero" d=""##,
-            self.default_size.x,
-            self.default_size.y,
-            self.viewport.x,
-            self.viewport.y,
-            f32::from(a) / 255.0,
-        );
+        self.svg(Some(self.default_size), Some(self.fill))
+    }
+
+    fn svg(&self, size: Option<Vec2>, fill: Option<Color32>) -> String {
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg""#);
+        if let Some(size) = size {
+            write!(svg, r#" width="{}" height="{}""#, size.x, size.y).expect("writing to a String");
+        }
+        write!(
+            svg,
+            r#" viewBox="0 0 {} {}"><path "#,
+            self.viewport.x, self.viewport.y
+        )
+        .expect("writing to a String");
+        if let Some(color) = fill {
+            let [r, g, b, a] = color.to_srgba_unmultiplied();
+            write!(
+                svg,
+                r##"fill="#{r:02x}{g:02x}{b:02x}" fill-opacity="{}""##,
+                f32::from(a) / 255.0
+            )
+            .expect("writing to a String");
+        } else {
+            svg.push_str(r#"fill="currentColor""#);
+        }
+        svg.push_str(r#" fill-rule="nonzero" d=""#);
         for node in &self.nodes {
             match node {
                 PathNode::MoveTo(p) => write!(svg, "M{} {}", p.x, p.y),
@@ -232,6 +256,27 @@ mod tests {
     use super::super::{Coverage, REGULAR, Symbol};
     use super::{PathNode::*, append_contour};
     use egui::{Color32, Context, Vec2, pos2, vec2};
+
+    #[test]
+    fn inline_svg_inherits_css_color_and_size_but_keeps_native_fill_and_holes() {
+        let inline = Symbol::Font.to_inline_svg(430.25);
+        let fixed = Symbol::Font.to_image_vector(430.25).to_svg();
+        assert!(inline.contains("fill=\"currentColor\""));
+        assert!(!inline.contains(" width=") && !inline.contains(" height="));
+        assert!(fixed.contains("width=\"24\" height=\"24\""));
+        assert!(fixed.contains("fill=\"#000000\""));
+        assert_eq!(
+            inline.split_once(" fill-rule=").unwrap().1,
+            fixed.split_once(" fill-rule=").unwrap().1
+        );
+        assert_eq!(inline.matches('Z').count(), 4);
+        let red = Symbol::FavoritesFill.to_inline_svg(REGULAR);
+        assert!(red.contains("fill=\"#fa382e\""));
+        assert!(!red.contains("currentColor"));
+        let wide = Symbol::SpeedPlayback0Point5x.to_inline_svg(515.);
+        assert!(wide.contains("viewBox=\"0 0 1945 1330\""));
+        assert!(wide.contains("M1832 610.5Q1820 598 1807.75 598"));
+    }
 
     #[test]
     fn search_exports_the_lens_and_its_counter_as_one_nonzero_path() {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from basic/PullToRefresh.kt and utils/{Overscroll,SpringUtils}.kt (Apache-2.0).
 
-use super::fling::{Spline, event_time};
+use super::fling::event_time;
 use super::{
     PointerButton, PullToRefreshState, RefreshState, Ui, damping, overscroll::ScrollInput,
 };
@@ -117,6 +117,7 @@ pub(super) struct Edge {
     pub(super) offset: f32,
     velocity: f32,
     slow: bool,
+    awaiting_frame: bool,
 }
 
 // SpringEngine integrates velocity before position, stops on crossing the
@@ -141,10 +142,18 @@ impl Edge {
     pub(super) fn start(&mut self, velocity: f32, density: f32) {
         self.velocity = velocity;
         self.slow = velocity.abs() * density > 5000.;
+        self.awaiting_frame = false;
+    }
+
+    pub(super) fn start_after_touch_fling(&mut self, velocity: f32, density: f32) {
+        self.start(velocity, density);
+        // A touch decay reaches the edge inside a frame. SpringUtils.kt
+        // starts its frame clock at the next callback, without stepping.
+        self.awaiting_frame = true;
     }
 
     fn advance(&mut self, dt: f32, density: f32) {
-        if self.active() {
+        if !std::mem::take(&mut self.awaiting_frame) && self.active() {
             step(&mut self.offset, &mut self.velocity, 0., dt, self.slow);
             if self.offset.abs() * density < 1. {
                 *self = Self::default();
@@ -237,7 +246,7 @@ impl PullToRefreshState {
         if !self.haptic.begin_frame(ui.ctx()) {
             return None;
         }
-        self.pending_header = 0.;
+        let previous_padding = std::mem::take(&mut self.pending_header);
         let drag = &input.drag;
         let owner = input.id.with("drag");
         let axis = usize::from(!HORIZONTAL);
@@ -405,7 +414,7 @@ impl PullToRefreshState {
                         }
                         if released {
                             let velocity = if finger {
-                                samples.touch_release(time, position)
+                                samples.touch_release(time, position, density)
                             } else {
                                 samples.velocity().unwrap_or_default()
                             };
@@ -460,10 +469,7 @@ impl PullToRefreshState {
                         self.release(velocity, density, input.free_pan);
                         self.spline = None;
                         if finger {
-                            self.spline = Spline::launch(now, self.velocity);
-                            if self.spline.is_none() {
-                                self.velocity = 0.;
-                            }
+                            self.launch_touch(now, input.header, previous_padding);
                         }
                         // The optional vertical list haptic is separate
                         // from the theme's two-axis overscroll effect.
@@ -526,6 +532,38 @@ impl PullToRefreshState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_touch_impact_waits_for_the_first_spring_frame() {
+        // Home edge trace: release at f20, contact at f27. Measure
+        // the elastic layer separately from the app bar's padding.
+        let density = 1.75;
+        let velocity = 841.85 / density;
+        let mut state = PullToRefreshState {
+            offset: 67. / density,
+            velocity,
+            spline: crate::scaffold::fling::Spline::launch(20. / 60., velocity),
+            ..Default::default()
+        };
+        for frame in 21..27 {
+            assert_eq!(
+                state.coast_touch(frame as f64 / 60., 600., density, 74. / density),
+                None
+            );
+        }
+        assert!(
+            state
+                .coast_touch(27. / 60., 600., density, 74. / density)
+                .is_some()
+        );
+        assert_eq!(state.offset, 0.);
+        assert!(state.edge.active());
+        for px in [0., 2., 3., 3., 3., 2., 2., 2., 2., 1., 1., 1., 0.] {
+            state.edge.advance(1. / 60., density);
+            assert_eq!((state.edge.offset * density).round_ties_even(), px);
+        }
+        assert!(!state.edge.active());
+    }
 
     #[test]
     fn a_free_pan_passes_the_attenuated_reversal_to_the_content() {

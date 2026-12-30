@@ -134,9 +134,9 @@ def review_integrations(root, rows):
     symbols = read(root / "src/symbols.rs")
     if re.search(r"^pub mod vector;", symbols, re.M):
         row = by_name["Symbol"]
-        row["rust"] += " src/symbols/vector.rs#Symbol::to_image_vector src/symbols/vector.rs#ImageVector::to_svg"
+        row["rust"] += " src/symbols/vector.rs#Symbol::to_image_vector src/symbols/vector.rs#ImageVector::to_svg src/symbols/vector.rs#Symbol::to_inline_svg"
         row["notes"] = ("固定与动态字重均可附带图像描述。`paint_vector` 直接绘制常规字重，"
-                        "`to_image_vector` 按指定字重生成独立矢量快照，可导出 SVG。"
+                        "`to_image_vector` 按指定字重生成独立矢量快照，可导出 SVG。`to_inline_svg` 在没有默认色时继承 `currentColor`。"
                         "快照使用 Rust 路径节点，不提供 Compose 对象或自动镜像。")
         detected.append("vector")
     if re.search(r"^pub mod painter;", symbols, re.M):
@@ -152,12 +152,12 @@ def review_integrations(root, rows):
     host = root / "examples/material_wgsl.rs"
     if re.search(r"^pub const MATERIAL_WGSL:", material, re.M):
         fragment = read(root / "src/material/material.wgsl")
-        check(all(f"fn miuix_glass_{name}(" in fragment for name in ("sdf", "gradient", "rim")),
+        check(all(f"fn miuix_glass_{name}(" in fragment for name in ("sdf", "gradient", "rim", "shadow")),
               "Review the WGSL fragment")
         row = by_name["MaterialAgsl"]
         row["rust"] = ("src/material.rs#MATERIAL_WGSL src/glass_effect/refraction/contour.rs#GlassSilhouette::shader_uniforms "
                        "src/glass_effect/request.rs#StyledGlassMaterialRequest::render_image")
-        row["notes"] = ("可拼接 WGSL 片段计算轮廓距离、梯度和边光。宿主负责绑定参数与创建管线。"
+        row["notes"] = ("可拼接 WGSL 片段计算轮廓距离、梯度、边光和轮廓外阴影。宿主负责绑定参数与创建管线。"
                         "未提供可直接拼接的 Android AGSL 源码。")
         detected.append("material-wgsl")
         if host.is_file():

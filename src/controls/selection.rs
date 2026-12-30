@@ -10,6 +10,7 @@ use egui::{Id, Rgba};
 struct Grab {
     start: f32,
     position: f32,
+    consumed: f32,
     reverse: bool,
     last_haptic: Option<bool>,
 }
@@ -112,6 +113,7 @@ struct SwitchEffects {
     checked: bool,
     interaction: bool,
     expanded: bool,
+    paint_disabled: bool,
 }
 
 pub(super) fn show_switch(
@@ -119,6 +121,7 @@ pub(super) fn show_switch(
     value: CheckValue<'_>,
     reverse: bool,
     colors: Option<SwitchColors>,
+    enabled: Option<bool>,
 ) -> Response {
     const TRAVEL: f32 = 21.;
     let size = vec2(
@@ -138,16 +141,35 @@ pub(super) fn show_switch(
     let position_id = id.with("switch_position");
     let grab_id = id.with("switch_grab");
     let effects_id = id.with("switch_effects");
-    let (previous, effects) = ui.data_mut(|d| {
+    let covered = !ui.is_enabled() && crate::nav::paint_enabled(ui);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (previous, effects, release) = ui.data_mut(|d| {
         let previous = d.get_temp::<Grab>(grab_id);
         let initial = SwitchEffects {
             checked: old,
             ..Default::default()
         };
-        (previous, *d.get_temp_mut_or(effects_id, initial))
+        let effects = d.get_temp_mut_or(effects_id, initial);
+        // A disabled Ui ignores the flag passed to add_enabled. On a covered
+        // page, use the explicit local flag even on the first frame. Legacy
+        // add_enabled callers keep the last state we could observe.
+        if !covered {
+            effects.paint_disabled = !hit.enabled();
+        } else if let Some(enabled) = enabled {
+            effects.paint_disabled = !enabled;
+        }
+        (previous, *effects, d.get_temp::<(u64, f32)>(position_id))
     });
     let animated = ui.style().animation_time > 0.;
     let target_position = if animated { effects.checked } else { old };
+    // Switch.kt snaps to the last drag position, then animateTo starts
+    // at play time zero on the next frame clock sample.
+    if animated
+        && let Some((released, held)) = release
+        && frame == released + 1
+    {
+        snap(ui, position_id, held);
+    }
     // While dragging, the finger owns the thumb. Advancing the spring
     // toward the bound value here would schedule another frame forever.
     let mut position = previous.map_or_else(
@@ -170,27 +192,40 @@ pub(super) fn show_switch(
     };
     // The full track toggles, but only the unscaled 20dp thumb owns drags.
     // Keep one tab stop and one accessible switch for both interactions.
-    let drag = if interactive {
+    let (drag, slop) = if interactive {
         let thumb = ui.interact(
             Rect::from_center_size(center(position), Vec2::splat(diameter)),
             id.with("switch_thumb"),
             Sense::click_and_drag() - Sense::focusable_noninteractive(),
         );
-        let drag = slider_pointer(ui, &thumb, false, || id.with(reverse));
+        // Desktop draggable consumes 1/8 physical pixel on mouse drag start.
+        // Keep the host's touch slop, including on a touch-up frame.
+        let mouse_slop = ui
+            .input(|i| {
+                !i.any_touches()
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Touch { .. }))
+            })
+            .then_some(0.125 / density);
+        let drag = slider_pointer_with_slop(ui, &thumb, false, || id.with(reverse), mouse_slop);
         hit = hit.union(thumb);
-        drag
+        (drag, mouse_slop.unwrap_or(0.))
     } else {
-        SliderGesture::default()
+        (SliderGesture::default(), 0.)
     };
     let cancelled = cancel_press(ui, &mut hit);
     let mut tracking = false;
     if let Some(last) = drag.edit.as_ref().filter(|g| !g.tap) {
+        drag.filter_click(&mut hit);
         let started = drag.samples().next().is_some_and(|g| g.started);
         let grab = if started {
             let start = unit(position);
             Some(Grab {
                 start,
                 position: start,
+                consumed: 0.,
                 reverse,
                 last_haptic: None,
             })
@@ -202,7 +237,18 @@ pub(super) fn show_switch(
             // Record every endpoint but move the painted thumb only once.
             for g in drag.samples().filter(|g| g.moved) {
                 let delta = (g.pos.x - g.origin.x) / TRAVEL;
-                position = unit(grab.start + if reverse { -delta } else { delta });
+                let delta = if reverse { -delta } else { delta };
+                if g.started {
+                    grab.consumed = delta.signum() * slop / TRAVEL;
+                }
+                // Keep exact endpoint hits (and their feedback). Inside
+                // the track consume the initial slop just once, even on reversal.
+                let raw = grab.start + delta;
+                position = if raw <= 0. || raw >= 1. {
+                    unit(raw)
+                } else {
+                    unit(raw - grab.consumed)
+                };
                 if position != grab.position && (position == 0. || position == 1.) {
                     let on = position == 1.;
                     haptics::toggle_at(ui, id, on, g.input_index);
@@ -210,13 +256,16 @@ pub(super) fn show_switch(
                 }
                 grab.position = position;
             }
-            if last.moved {
+            if last.moved || last.released {
                 snap(ui, position_id, position);
                 if !last.released {
                     ui.data_mut(|d| d.insert_temp(grab_id, grab));
                 }
             }
             if last.released {
+                if animated {
+                    ui.data_mut(|d| d.insert_temp(position_id, (frame, position)));
+                }
                 checked = position >= 0.5;
                 // A released partial drag confirms its target after at least
                 // one point of travel, unless the endpoint already did so.
@@ -275,7 +324,6 @@ pub(super) fn show_switch(
     } else {
         checked
     };
-    let frame = ui.ctx().cumulative_frame_nr();
     if effects.updated != Some(frame)
         && (effects.checked != selected
             || effects.interaction != active
@@ -291,6 +339,7 @@ pub(super) fn show_switch(
             checked: selected,
             interaction: active,
             expanded,
+            ..effects
         };
         ui.data_mut(|d| d.insert_temp(effects_id, next));
         if animated {
@@ -300,7 +349,7 @@ pub(super) fn show_switch(
     let expanded = if animated { effects.expanded } else { active };
     let scale = thumb_scale(ui, id.with("thumb_scale"), expanded);
     let colors = colors.unwrap_or_else(|| SwitchColors::from_palette(palette));
-    let (track, thumb) = colors.pair(hit.enabled(), selected);
+    let (track, thumb) = colors.pair(!effects.paint_disabled, selected);
     let bg = color_spring(ui, id.with("track_color"), track, 0.99, 438.6);
     let fg = color_spring(ui, id.with("thumb_color"), thumb, 1., 1500.);
     Squircle::of(ui).fill_with_overlay(ui.painter(), rect, 14., bg, overlay);

@@ -234,6 +234,7 @@ fn frame(
     gpu.readback(size, &ctx, output)
 }
 
+#[cfg(feature = "demo")]
 #[test]
 fn clipped_mask_keeps_faint_texels_and_fractional_resolve_neighbours() {
     let mut mask = egui::ColorImage::filled([41, 31], Color32::TRANSPARENT);
@@ -255,6 +256,7 @@ fn clipped_mask_keeps_faint_texels_and_fractional_resolve_neighbours() {
     assert_eq!(mask_crop(&step, [-300., 200.], ink), [39, 0, 1, 1]);
 }
 
+#[cfg(feature = "demo")]
 #[test]
 #[ignore = "requires a wgpu adapter"]
 fn masked_gaussian_scissors_match_full_replay_and_reduce_work() -> crate::gpu::Result<()> {

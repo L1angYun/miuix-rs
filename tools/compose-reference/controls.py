@@ -150,6 +150,55 @@ DENSE_PICKERS = (
 )
 
 
+@dataclass(frozen=True)
+class Boundary:
+    name: str
+    page: int | str
+    bounds: tuple[int, int, int, int]
+    events: tuple[tuple[int, str, tuple[int, int]], ...]
+    samples: tuple[tuple[int, str], ...]
+
+
+def _switch_return(stop):
+    # Go past the right endpoint first. 21 dp * 1.75 / 2 = 18.375 px.
+    path = ((6, "Move", 0), (7, "Press", 0), (9, "Move", 4), (12, "Move", 16),
+            (15, "Move", 53), (18, "Move", 46), (21, "Move", stop), (24, "Release", stop))
+    return Boundary(
+        f"switch-back{stop}", 0, (30, 745, 154, 843),
+        tuple((frame, action, (73 + dx, 794)) for frame, action, dx in path),
+        ((5, "idle"), (8, "pressed"), (11, "small"), (14, "following"), (17, "over"),
+         (20, "reverse"), (23, "held"), (24, "release"), (25, "first"), (27, "early"),
+         (33, "middle"), (72, "settled")),
+    )
+
+
+def _locked_sheet():
+    def tap(frame, point, hold=1):
+        return ((frame, "Move", point), (frame + 1, "Press", point),
+                (frame + 1 + hold, "Release", point))
+
+    launch, switch, cancel = (350, 311), (608, 951), (77, 772)
+    # Disable outside dismissal, test it, then explicitly close and reopen.
+    # The saved switch must remain off until it is enabled again.
+    return Boundary(
+        "sheet-lock", "BottomSheet", OVERLAY,
+        (*tap(6, launch, 2), *tap(58, switch), (63, "Move", OUTSIDE),
+         *tap(103, OUTSIDE), *tap(154, cancel), *tap(207, launch, 2),
+         *tap(259, switch), (264, "Move", OUTSIDE), *tap(304, OUTSIDE)),
+        ((5, "idle"), (57, "settled"), (102, "locked"), (153, "blocked"),
+         (204, "cancelled"), (258, "reopened"), (303, "unlocked"), (354, "dismissed")),
+    )
+
+
+BOUNDARIES = (
+    Case("color-hue", "ColorPicker", (38, 222, 682, 885),
+         ((419, 258), (370, 258), (300, 258), (240, 258))),
+    _switch_return(18),
+    _switch_return(19),
+    _locked_sheet(),
+)
+
+
 def trace(case):
     rows, stages = [], {}
 
@@ -162,6 +211,14 @@ def trace(case):
 
     def result():
         return "".join("\t".join(map(str, row)) + "\n" for row in rows), stages
+
+    if isinstance(case, Boundary):
+        for event in case.events:
+            pointer(*event)
+        for sample in case.samples:
+            capture(*sample)
+        rows.sort(key=lambda row: row[1])  # Input precedes capture at equal times.
+        return result()
 
     if isinstance(case, PickerRun):
         for event in case.events:
@@ -468,6 +525,8 @@ def main(argv=None):
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--rust", type=Path)
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--boundary", action="store_true",
+                           help="replay hue, switch reversals and a locked sheet as a separate suite")
     selection.add_argument("--cases", nargs="+", choices=[c.name for c in CASES])
     selection.add_argument("--picker-dense", nargs="*",
                            choices=[c.name.removeprefix("picker-") for c in DENSE_PICKERS],
@@ -475,7 +534,10 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--html", type=Path)
     args = parser.parse_args(argv)
-    if args.picker_dense is not None:
+    if args.boundary:
+        selected = BOUNDARIES
+        default_output = TARGET / "boundary-controls"
+    elif args.picker_dense is not None:
         selected = [c for c in DENSE_PICKERS
                     if not args.picker_dense or c.name.removeprefix("picker-") in args.picker_dense]
         default_output = TARGET / "picker-dense"

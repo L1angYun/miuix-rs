@@ -498,6 +498,7 @@ impl Progressive {
         self.last = Some((params, density));
     }
 
+    #[cfg(any(feature = "demo", test))]
     pub(super) fn image_pixels(&self) -> u64 {
         self.images
             .iter()

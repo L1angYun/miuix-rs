@@ -72,6 +72,7 @@ pub mod text;
 pub mod theme;
 pub mod toolbar;
 pub mod typography;
+mod velocity;
 pub mod window;
 pub use window::*;
 

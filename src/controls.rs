@@ -72,6 +72,7 @@ impl<'a> CheckValue<'a> {
 #[must_use = "add the switch to a Ui"]
 pub struct Switch<'a> {
     checked: CheckValue<'a>,
+    enabled: Option<bool>,
     reverse: Option<bool>,
     colors: Option<SwitchColors>,
 }
@@ -80,6 +81,7 @@ impl<'a> Switch<'a> {
     pub fn new(checked: &'a mut bool) -> Self {
         Self {
             checked: CheckValue::Editable(checked),
+            enabled: None,
             reverse: None,
             colors: None,
         }
@@ -90,9 +92,18 @@ impl<'a> Switch<'a> {
     pub fn read_only(checked: bool) -> Self {
         Self {
             checked: CheckValue::ReadOnly(checked),
+            enabled: None,
             reverse: None,
             colors: None,
         }
+    }
+
+    /// Set the switch's own enabled state. Prefer this to `ui.add_enabled`
+    /// if the page can first appear behind a navigation or search overlay.
+    /// An ancestor that blocks input still takes precedence.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = Some(enabled);
+        self
     }
 
     /// Override this switch's track and thumb colors.
@@ -110,8 +121,11 @@ impl<'a> Switch<'a> {
 
 impl Widget for Switch<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
+        if self.enabled == Some(false) && ui.is_enabled() {
+            return ui.add_enabled(false, self);
+        }
         let reverse = self.reverse.unwrap_or_else(|| reading_rtl(ui));
-        selection::show_switch(ui, self.checked, reverse, self.colors)
+        selection::show_switch(ui, self.checked, reverse, self.colors, self.enabled)
     }
 }
 

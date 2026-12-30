@@ -17,7 +17,7 @@ use crate::{
     DropdownEntry, DropdownItem, DropdownResponse, GlassDropdownPopup, GlassSurface, Palette,
     Preference, Symbol,
     glass_popup::MenuOptions,
-    list_popup::viewport_key,
+    list_popup::{store_popup_state, viewport_key},
     typography::{TextStyles, platform_dp},
 };
 use egui::{
@@ -281,7 +281,9 @@ impl<'a> GlassDropdownPreference<'a> {
             Cow::Borrowed("")
         };
         let mounted_id = viewport_key(ui.ctx(), ui.auto_id_with("glass.preference.mounted"));
-        let mounted = ui.data(|d| d.get_temp::<bool>(mounted_id)).unwrap_or(false);
+        let mounted = ui
+            .data_mut(|d| d.remove_temp::<bool>(mounted_id))
+            .unwrap_or(false);
         let held = self.options.open == Some(true)
             || (mounted && (self.options.open.is_none() || ui.ctx().style().animation_time > 0.));
         let mut bottom = self.bottom;
@@ -409,8 +411,12 @@ impl<'a> GlassDropdownPreference<'a> {
         // The row is held from expansion through dismissal. Only its value
         // waits for the popup's first transition sample before fading.
         let hold = expanded || preview.is_some();
+        // A window or its row can disappear without a closing pass. Keep
+        // live anchor state on the same lifecycle as the popup recording.
+        if hold {
+            store_popup_state(ctx, mounted_id, true, [None; 2]);
+        }
         if mounted != hold {
-            ctx.data_mut(|d| d.insert_temp(mounted_id, hold));
             ctx.request_repaint();
         }
         let alpha = value_alpha(ui, id, preview);
@@ -470,13 +476,12 @@ impl<'a> GlassDropdownPreference<'a> {
             ctx.request_repaint();
         }
         let key = viewport_key(ctx, id.with("glass.preference.expanded"));
-        let previous = ctx.data_mut(|data| {
-            let previous = data.get_temp::<bool>(key).unwrap_or(false);
-            if previous != expanded {
-                data.insert_temp(key, expanded);
-            }
-            previous
-        });
+        let previous = ctx
+            .data_mut(|d| d.remove_temp::<bool>(key))
+            .unwrap_or(false);
+        if expanded {
+            store_popup_state(ctx, key, true, [None; 2]);
+        }
         if previous != expanded
             && let Some(notify) = self.on_expanded_change
         {
@@ -540,7 +545,7 @@ fn value_alpha(ui: &Ui, id: egui::Id, preview: Option<f32>) -> f32 {
         ui.ctx().request_repaint();
     }
     if moving || preview.is_some() {
-        ui.data_mut(|d| d.insert_temp(key, fade));
+        store_popup_state(ui.ctx(), key, fade, [None; 2]);
     }
     fade.alpha.max(fade.preview).clamp(0., 1.)
 }
@@ -694,6 +699,62 @@ mod tests {
         }]);
         assert!(!closed.expanded);
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn recreating_a_child_viewport_resets_the_glass_preference_anchor() {
+        use egui::{Context, Id, Pos2, RawInput, UiBuilder, ViewportId, vec2};
+        let ctx = Context::default();
+        ctx.set_embed_viewports(false);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let child = ViewportId::from_hash_of("settings");
+        let input = |viewport_id| {
+            let mut raw = RawInput {
+                viewport_id,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 600.))),
+                ..Default::default()
+            };
+            raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+            raw
+        };
+        let create = || {
+            let _ = ctx.run(input(ViewportId::ROOT), |ctx| {
+                ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+            });
+        };
+        let render = |open| {
+            let mut events = Vec::new();
+            let mut keys = None;
+            let mut index = 0;
+            let _ = ctx.run(input(child), |ctx| {
+                let mut ui = Ui::new(ctx.clone(), Id::new("panel"), UiBuilder::new());
+                let mounted = viewport_key(ctx, ui.auto_id_with("glass.preference.mounted"));
+                let row = GlassDropdownPreference::new("Theme", &mut index, &["Day", "Night"])
+                    .open(open)
+                    .on_expanded_change(|v| events.push(v))
+                    .show(&mut ui);
+                assert_eq!(row.expanded, open);
+                let id = Popup::default_response_id(&row.response);
+                keys = Some((mounted, viewport_key(ctx, id.with("miuix.glass.value"))));
+            });
+            (events, keys.unwrap())
+        };
+
+        create();
+        assert_eq!(render(true).0, [true]);
+        let (events, (mounted, value)) = render(true);
+        assert!(events.is_empty());
+        assert_eq!(ctx.data(|d| d.get_temp::<bool>(mounted)), Some(true));
+        assert!(ctx.data(|d| d.get_temp::<ValueFade>(value).is_some()));
+
+        // Close the whole window without giving its menu a dismissal frame.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert_eq!(ctx.cumulative_pass_nr_for(child), 0);
+        assert!(ctx.data(|d| d.get_temp::<bool>(mounted).is_none()));
+        assert!(ctx.data(|d| d.get_temp::<ValueFade>(value).is_none()));
+        create();
+        assert!(render(false).0.is_empty());
+        assert_eq!(render(true).0, [true]);
     }
 
     #[test]

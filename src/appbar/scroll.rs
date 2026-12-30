@@ -25,10 +25,13 @@ enum Motion {
     #[default]
     Idle,
     Active,
-    Waiting(f64),
+    Waiting(f64, Option<egui::Id>),
+    PendingPadding(u64),
     Spring {
         start: f64,
         from: f32,
+        padded: bool,
+        reversing: Option<egui::Id>,
     },
     ScrollBar {
         start: f64,
@@ -36,6 +39,13 @@ enum Motion {
         body: f32,
         release_at_top: Option<bool>,
     },
+}
+
+#[derive(Clone, Copy)]
+struct TitlePadding {
+    frame: u64,
+    from: f32,
+    target: f32,
 }
 
 /// Hoisted title and content positions for [super::TopAppBar] and
@@ -111,7 +121,7 @@ impl TopAppBarState {
         };
         self.collapse_to(collapsed);
         if let Motion::Spring { start, .. } = self.motion {
-            self.motion = Motion::Waiting(start);
+            self.motion = Motion::Waiting(start, None);
         }
         if (self.collapsed == 0. || self.collapsed == travel) && !self.is_scrolling() {
             self.motion = Motion::Idle;
@@ -181,7 +191,7 @@ impl TopAppBarState {
 
     /// Absolute egui input time for a pending snap, if any.
     pub fn settle_deadline(&self) -> Option<f64> {
-        if let Motion::Waiting(at) = self.motion {
+        if let Motion::Waiting(at, _) = self.motion {
             Some(at)
         } else {
             None
@@ -284,7 +294,31 @@ impl TopAppBarState {
         } else {
             TopAppBarScroll::Idle
         };
-        self.record(ui, area.scroll.state.offset.y, input);
+        let offset = area.scroll.state.offset.y;
+        let returning =
+            self.is_scrolling() && input == TopAppBarScroll::Idle && self.scroll > offset;
+        self.record(ui, offset, input);
+        if returning
+            && let Motion::Waiting(at, _) = self.motion
+            && ui.style().animation_time > 0.
+        {
+            self.motion = if offset < self.travel * 0.5 {
+                // Let the list display the final downward padding before expanding.
+                Motion::PendingPadding(ui.ctx().cumulative_frame_nr())
+            } else {
+                // The snap reverses direction. The title clock starts normally,
+                // while the list must still measure the turning point.
+                Motion::Waiting(at, Some(area.scroll.id))
+            };
+        }
+    }
+
+    pub(crate) fn measured_padding(ui: &Ui, area: egui::Id, target: f32) -> f32 {
+        let key = crate::list_popup::viewport_key(ui.ctx(), area);
+        let frame = ui.ctx().cumulative_frame_nr();
+        ui.data(|data| data.get_temp::<TitlePadding>(key))
+            .filter(|p| p.frame == frame && p.target == target)
+            .map_or(target, |p| p.from)
     }
 
     /// For independent nested scrolling, call before dispatching to the body.
@@ -355,10 +389,10 @@ impl TopAppBarState {
         }
         let now = ui.input(|i| i.time);
         if wheel {
-            self.motion = Motion::Waiting(now + Self::WHEEL_SETTLE_DELAY.as_secs_f64());
+            self.motion = Motion::Waiting(now + Self::WHEEL_SETTLE_DELAY.as_secs_f64(), None);
             wake_after(ui, Self::WHEEL_SETTLE_DELAY);
         } else {
-            self.motion = Motion::Waiting(now);
+            self.motion = Motion::Waiting(now, None);
             ui.ctx().request_repaint();
         }
     }
@@ -366,17 +400,30 @@ impl TopAppBarState {
     /// Return the list position for this layout. The spring uses absolute
     /// time, so additional layout passes cannot integrate a second step.
     pub fn advance(&mut self, ui: &Ui) -> f32 {
-        let (start, from, now) = match self.motion {
+        let (start, from, now, padded, mut reversing) = match self.motion {
             Motion::Idle | Motion::Active => return self.scroll_offset(),
-            Motion::Waiting(at) => {
+            Motion::PendingPadding(frame) => {
+                if ui.ctx().cumulative_frame_nr().wrapping_sub(frame) <= 1 {
+                    ui.ctx().request_repaint();
+                    return self.scroll_offset();
+                }
+                let now = ui.input(|i| i.time);
+                (now, self.collapsed, now, true, None)
+            }
+            Motion::Waiting(at, area) => {
                 let now = ui.input(|i| i.time);
                 if now < at {
                     wake_after(ui, Duration::from_secs_f64(at - now));
                     return self.scroll_offset();
                 }
-                (now, self.collapsed, now)
+                (now, self.collapsed, now, false, area)
             }
-            Motion::Spring { start, from } => (start, from, ui.input(|i| i.time)),
+            Motion::Spring {
+                start,
+                from,
+                padded,
+                reversing,
+            } => (start, from, ui.input(|i| i.time), padded, reversing),
             Motion::ScrollBar {
                 start,
                 from,
@@ -403,13 +450,43 @@ impl TopAppBarState {
             self.travel
         };
         // Unit mass, critical damping and stiffness 2500 from MiuixScrollBehavior.
-        let t = 50. * (now - start).max(0.) as f32;
+        let elapsed = if padded {
+            // Match the animation's elapsed whole milliseconds. Subtract
+            // frame timestamps before truncating the interval.
+            ((now * 1e9).round() - (start * 1e9).round())
+                .max(0.)
+                .div_euclid(1e6)
+                / 1e3
+        } else {
+            (now - start).max(0.)
+        };
+        let t = 50. * elapsed as f32;
         let position = spring(ui, from, target, t);
+        if now > start
+            && let Some(area) = reversing.take()
+            && position > from
+            && position < target
+        {
+            // Scaffold measures the body with its last padding on the first
+            // upward step. Keep the spring and the scrollbar on the new value.
+            let key = crate::list_popup::viewport_key(ui.ctx(), area);
+            let padding = TitlePadding {
+                frame: ui.ctx().cumulative_frame_nr(),
+                from,
+                target: position,
+            };
+            ui.data_mut(|data| data.insert_temp(key, padding));
+        }
         self.collapse_to(position);
         self.motion = if position == target {
             Motion::Idle
         } else {
-            Motion::Spring { start, from }
+            Motion::Spring {
+                start,
+                from,
+                padded,
+                reversing,
+            }
         };
         self.scroll_offset()
     }

@@ -246,7 +246,9 @@ impl ProgressIndicator {
         let segments = (sweep * radius * ui.pixels_per_point() / 2.)
             .ceil()
             .clamp(2., 512.) as usize;
-        if fg.a() < 255 {
+        // A fading or disabled Ui applies opacity to each shape separately.
+        // Keep the caps and body in one stroke even for an opaque theme color.
+        if fg.a() < 255 || ui.opacity() < 1. {
             translucent_arc(
                 ui.painter(),
                 center,

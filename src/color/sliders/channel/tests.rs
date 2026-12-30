@@ -51,6 +51,28 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 }
 
 #[test]
+fn a_pointer_updates_the_hue_without_leaving_a_keyboard_outline() {
+    let ctx = Context::default();
+    let mut tint = Hsv::new(120., 90., 90.);
+    let mut draw = |events| {
+        let (hit, out) = frame(&ctx, events, |ui| {
+            ui.add(ColorSlider::hsv(&mut tint, HsvChannel::Hue))
+        });
+        let outline = out.shapes.iter().any(|p| {
+            matches!(&p.shape, Shape::Rect(r) if r.rect == hit.rect.expand(2.) && r.stroke.width > 0.)
+        });
+        (hit, outline)
+    };
+    let (base, _) = draw(vec![]);
+    let (click, ring) = draw(click(base.rect, 0.75));
+    assert!(click.has_focus() && click.changed() && !ring);
+    let (idle, ring) = draw(vec![]);
+    assert!(idle.has_focus() && !ring);
+    let (keyboard, ring) = draw(vec![key(Key::ArrowLeft, Modifiers::NONE)]);
+    assert!(keyboard.has_focus() && keyboard.changed() && ring);
+}
+
+#[test]
 fn picker_and_palette_alpha_tracks_share_the_standalone_edge_feedback() {
     use crate::haptic::{HapticFeedbackType::GestureThresholdActivate, take_haptic_events};
     for kind in 0..3 {

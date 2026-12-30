@@ -148,20 +148,29 @@ impl Default for GlassPage {
     }
 }
 
+// GlassPage pads each side before widthIn and BottomCenter. An odd
+// spare pixel is resolved here, outside GlassNavigationLayout.
+fn bottom_bar_span(screen: Rect, density: f32, min_width: f32, max_width: f32) -> (f32, f32) {
+    let screen_px = (screen.width() * density).round();
+    let available_px = screen_px - 2. * (BAR_MARGIN * density).round();
+    let width_px = available_px.clamp((min_width * density).round(), (max_width * density).round());
+    let left = screen.left() + ((screen_px - width_px) * 0.5).round() / density;
+    (left, width_px / density)
+}
+
 // NavigationBarInsets applies the desktop gap independently of the glass
 // body's minimum height. Rounding their sum can move both controls a pixel.
 fn bottom_bar_rect(screen: Rect, density: f32) -> Rect {
     let height = BAR_HEIGHT.round_to_pixels(density);
     let gap = 21_f32.round_to_pixels(density);
-    let width = (screen.width() - 2. * BAR_MARGIN).clamp(
+    let (left, width) = bottom_bar_span(
+        screen,
+        density,
         1.,
         GlassNavigationBar::max_width(NAV.len()) + BAR_HEIGHT + 12.,
     );
     let top = screen.bottom().round_to_pixels(density) - gap - height;
-    Rect::from_min_size(
-        pos2(screen.center().x - width / 2., top),
-        vec2(width, height),
-    )
+    Rect::from_min_size(pos2(left, top), vec2(width, height))
 }
 
 #[derive(Clone, Copy)]
@@ -451,16 +460,13 @@ impl GlassPage {
             Some(crate::gpu::bar_filter),
             |ui| self.navigation_bar(ui, rect),
         );
-        // GlassPage pads each side before the action Box applies widthIn
-        // and BottomCenter. Resolve the odd spare pixel in that outer Box.
-        let screen_px = (screen.width() * density).round();
-        let limit_px = (GlassNavigationBar::max_width(ACTIONS.len()) * density).round();
-        let width_px = (screen_px - 2. * (BAR_MARGIN * density).round()).clamp(0., limit_px);
-        let left = screen.left() + ((screen_px - width_px) * 0.5).round() / density;
-        let actions = Rect::from_min_size(
-            pos2(left, rect.top()),
-            vec2(width_px / density, rect.height()),
+        let (left, width) = bottom_bar_span(
+            screen,
+            density,
+            0.,
+            GlassNavigationBar::max_width(ACTIONS.len()),
         );
+        let actions = Rect::from_min_size(pos2(left, rect.top()), vec2(width, rect.height()));
         // heightIn is a minimum. Let wrapped captions grow upward without
         // a second measurement or changing the navigation inset.
         let mut bar = ui.new_child(
@@ -1066,6 +1072,22 @@ mod tests {
                 }),
                 "missing grouped value {value:?}"
             );
+        }
+    }
+
+    #[test]
+    fn navigation_centers_the_measured_bar_in_physical_pixels() {
+        for (density, origin, available, left, width) in [
+            (1., 81., 519., 136., 410.),
+            (1.25, 0., 1024., 256., 513.),
+            (1., 0., 660., 125., 410.),
+            (1.75, 0., 720., 42., 636.),
+        ] {
+            let screen =
+                Rect::from_min_size(pos2(origin / density, 0.), vec2(available / density, 720.));
+            let rect = bottom_bar_rect(screen, density);
+            assert!((rect.left() * density - left).abs() < 0.001);
+            assert!((rect.width() * density - width).abs() < 0.001);
         }
     }
 

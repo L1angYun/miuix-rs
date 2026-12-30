@@ -77,6 +77,14 @@ pub fn font_from_bytes(bytes: Vec<u8>, index: u32) -> Option<egui::FontData> {
     Some(data)
 }
 
+/// Check one Unicode scalar in the selected face, before installing a font
+/// stack. This does not test shaping, fallback faces or multi-scalar clusters.
+pub fn font_has_glyph(data: &egui::FontData, ch: char) -> bool {
+    use ab_glyph::{Font, FontRef};
+    FontRef::try_from_slice_and_index(&data.font, data.index)
+        .is_ok_and(|face| face.glyph_id(ch).0 != 0)
+}
+
 /// Use the host font's own ascender, descender and advances for desktop
 /// text. Mobile layouts default to the more compact Miuix line boxes.
 /// Explicit line heights (for example, badge labels) keep their own metrics.
@@ -956,6 +964,11 @@ mod tests {
         let loaded = font_from_bytes(bytes, 0).unwrap();
         assert_eq!(loaded.index, 0);
         assert_eq!(loaded.font.as_ptr(), ptr);
+        assert!(font_has_glyph(&loaded, 'A'));
+        assert!(!font_has_glyph(&loaded, '设'));
+        let mut invalid = loaded;
+        invalid.index = 1;
+        assert!(!font_has_glyph(&invalid, 'A'));
     }
 
     #[test]

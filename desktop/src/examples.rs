@@ -772,7 +772,7 @@ impl Preferences {
                         .end_actions(|ui| preference_value(ui, checked, styles.main)),
                 );
             }
-            ui.add_enabled(false, SwitchPreference::new("Disabled Switch", &mut true));
+            ui.add(SwitchPreference::new("Disabled Switch", &mut true).enabled(false));
         });
         group(ui, "CheckboxPreference", 0, |ui| {
             let checked = self.check[0];

@@ -184,18 +184,41 @@ pub struct WindowNavigationEventBridge {
 }
 
 impl WindowNavigationEventBridge {
+    // The owner can skip a frame while a separate window has focus. Once
+    // that window observes a disabled stack, a late completion must not pop
+    // a subsequently restored route, even if all the keys match again.
+    fn check_source<K: Clone + PartialEq>(
+        &mut self,
+        display: &mut NavDisplay<K>,
+        nav: &NavController<K>,
+    ) -> Option<f32> {
+        if display.accepts_system_back()
+            && nav.back_stack.len() > 1
+            && let Some(density) = self.source.native_density()
+        {
+            return Some(density);
+        }
+        if let Some((stream, _)) = &self.active
+            && stream.session.is_active(display)
+        {
+            self.active = None;
+            let now = self.target.time();
+            display.reconcile(&nav.back_stack, now);
+            display.cancel_prediction(now);
+            self.target.repaint();
+        }
+        None
+    }
+
     /// Forward only an unconsumed physical Back action in the source window.
     pub fn forward_input<K: Clone + PartialEq>(
         &mut self,
         display: &mut NavDisplay<K>,
         nav: &mut NavController<K>,
     ) -> bool {
-        if let Some((stream, _)) = &self.active
-            && (!display.accepts_system_back() || !self.source.accepts_native_back())
-        {
-            // Losing focus ends the old preview, even when a new discrete
-            // Back arrives after refocus in the same batch.
-            self.finish(stream.session, display, nav, false);
+        if self.active.is_some() {
+            // A fresh press after refocus in the same batch is still valid.
+            let _ = self.check_source(display, nav);
         }
         if !self.source.take_input(display, nav) {
             return false;
@@ -211,10 +234,7 @@ impl WindowNavigationEventBridge {
         display: &mut NavDisplay<K>,
         nav: &mut NavController<K>,
     ) -> bool {
-        if !display.accepts_system_back()
-            || nav.back_stack.len() <= 1
-            || !self.source.accepts_native_back()
-        {
+        if self.check_source(display, nav).is_none() {
             return false;
         }
         self.active = None;
@@ -241,10 +261,7 @@ impl WindowNavigationEventBridge {
         sample: NavBackSample,
     ) -> Option<NavPredictiveBackSession> {
         let sample = sample.normalized()?;
-        if !display.accepts_system_back() || nav.back_stack.len() <= 1 {
-            return None;
-        }
-        let density = self.source.native_density()?;
+        let density = self.check_source(display, nav)?;
         if !display.begin_back_at(nav, self.target.time()) {
             return None;
         }

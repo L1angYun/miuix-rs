@@ -590,7 +590,22 @@ mod tests {
         for glass in [false, true] {
             let mut editor = Editor::new("X", glass);
             editor.frame([Edit::Begin, Edit::Preedit("ni".into())]);
-            for (native, zoom) in [(1.75, 1.1), (1.25, 0.8), (1.75, 1.)] {
+            for (native, zoom) in [
+                (1.25_f32, 0.8),
+                (1.75, 1.1),
+                (2., 1.),
+                (1.75, 1.),
+                (1.25, 0.8),
+            ] {
+                let mut size =
+                    tauri::LogicalSize::new(420., 840.).to_physical::<u32>(native.into());
+                assert!(editor.input.handle(
+                    &WindowEvent::ScaleFactorChanged {
+                        scale_factor: native.into(),
+                        new_inner_size: &mut size,
+                    },
+                    native
+                ));
                 for _ in 0..3 {
                     let out = editor.zoomed_frame(native, zoom, []);
                     let rect = rendered(&out, "Xni", 1..3);

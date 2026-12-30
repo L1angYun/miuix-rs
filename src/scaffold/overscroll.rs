@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from utils/{Overscroll,OverscrollFactory,SpringUtils}.kt (Apache-2.0).
 
-use super::{PullToRefreshState, RefreshState, ScrollBar, scroll_area, viewport};
+use super::{LineWheel, PullToRefreshState, RefreshState, ScrollBar, scroll_area, viewport};
 use egui::{
     Align, Id, Layout, Rect, Response, Sense, Ui, UiBuilder, UiKind, Vec2,
     scroll_area::{ScrollAreaOutput, ScrollSource},
 };
 use std::hash::Hash;
+
+mod observer;
+pub use observer::OverscrollObserver;
 
 const STATE_TAG: &str = "miuix.overscroll.state";
 
@@ -132,6 +135,7 @@ pub struct OverscrollArea<const HORIZONTAL: bool> {
     offset: Option<f32>,
     touch_slop: Option<f32>,
     header: f32,
+    line_wheel: bool,
     allow_cross_axis_overflow: bool,
 }
 
@@ -160,6 +164,23 @@ impl OverscrollArea<true> {
 impl OverscrollArea<false> {
     pub fn vertical() -> Self {
         Self::default()
+    }
+
+    /// Use Compose Desktop's Windows wheel motion on a plain vertical list.
+    /// One line moves 1/20 of this list's viewport, including fractional lines.
+    /// Other platforms, point events and mixed input batches keep egui's units.
+    /// For a coordinated title, use [LineWheel] directly instead of this option.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// miuix::OverscrollArea::vertical().line_wheel().show(ui, |list| {
+    ///     for i in 0..100 { list.label(format!("Row {i}")); }
+    /// });
+    /// # }
+    /// ```
+    pub fn line_wheel(mut self) -> Self {
+        self.line_wheel = cfg!(target_os = "windows");
+        self
     }
 
     /// Reserve the leading `travel` points of scroll for a collapsing
@@ -224,13 +245,22 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
             .map_or(response.id, |key| ui.make_persistent_id(key))
             .with(("overscroll", HORIZONTAL));
         let (mut state, _) = PullToRefreshState::load(ui, id);
+        let mut wheel = self
+            .line_wheel
+            .then(|| ui.data(|d| d.get_temp::<LineWheel>(id)).unwrap_or_default());
         if let Some(offset) = self.offset {
+            if offset != state.offset
+                && let Some(wheel) = &mut wheel
+            {
+                wheel.stop_for_jump();
+            }
             state.set_offset(offset);
         }
         let mut input = ScrollInput::new::<HORIZONTAL>(ui, id, rect, false);
         input.allow_cross_axis_overflow = self.allow_cross_axis_overflow;
         input.touch_slop = self.touch_slop;
         input.header = self.header;
+        input.line_wheel = wheel;
         let range = ui.ctx().screen_rect().size()[usize::from(!HORIZONTAL)].max(1.);
         let scroll_to = state
             .update_scroll::<HORIZONTAL>(ui, &input, range, None)
@@ -273,6 +303,7 @@ pub(super) struct ScrollInput {
     pub(super) drag: Response,
     pub(super) direction: f32,
     scope: ScrollScope,
+    line_wheel: Option<LineWheel>,
     allow_cross_axis_overflow: bool,
 }
 
@@ -322,6 +353,7 @@ impl ScrollInput {
             free_pan: false,
             direction,
             scope,
+            line_wheel: None,
             allow_cross_axis_overflow: false,
             touch_slop: None,
             header: 0.,
@@ -421,6 +453,25 @@ impl PullToRefreshState {
         // and thumb stay in place, including while rows are being appended.
         let axis = usize::from(!HORIZONTAL);
         let id = input.id;
+        let mut wheel = input.line_wheel;
+        let scroll_to = if let Some(wheel) = &mut wheel {
+            let from = scroll_to.unwrap_or(self.offset);
+            if input.locked() || !ui.is_enabled() || from != self.offset || self.is_dragging() {
+                wheel.stop_for_jump();
+            }
+            let next = wheel.before(ui, from, 0., false);
+            if next != from {
+                let max = (self.content_extent - view.height()).max(0.);
+                if next == 0. || next >= max {
+                    wheel.stop_for_jump();
+                }
+                Some(next.min(max))
+            } else {
+                scroll_to
+            }
+        } else {
+            scroll_to
+        };
         let density = ui.pixels_per_point();
         let mut shift = Vec2::ZERO;
         shift[axis] = self.translation(density) * input.direction;
@@ -428,9 +479,17 @@ impl PullToRefreshState {
         // title padding and pixel alignment to content coordinates only.
         // Translating the entire viewport would crop its lower edge while
         // expanding the title. Keep the full precision for the next move.
-        let paint_to = scroll_to.map(|target| {
+        let mut paint_to = scroll_to.map(|target| {
             let previous = (target - self.pending_header).max(0.);
-            if self.spline.is_some() && self.velocity != 0. {
+            // A settled LazyColumn still places its first visible item at
+            // an integer pixel. Otherwise the final fractional offset can
+            // put later rows across a glyph rounding boundary. Keep the
+            // original target for the next gesture and the scrollbar.
+            let settled_body = input.header > 0.
+                && previous > input.header
+                && self.gesture.is_none()
+                && self.velocity == 0.;
+            if (self.spline.is_some() && self.velocity != 0.) || settled_body {
                 (previous * density).round() / density
             } else {
                 previous
@@ -460,6 +519,19 @@ impl PullToRefreshState {
         let mut area = scroll_area(id, HORIZONTAL)
             .scroll_source(ScrollSource::NONE)
             .animated(ui.style().animation_time > 0.);
+        if !HORIZONTAL
+            && let Some(target) = &mut paint_to
+            && *target > input.header * 0.5
+            && *target < input.header
+            && self.pending_header == 0.
+            && self.gesture.is_none()
+            && self.velocity == 0.
+        {
+            // ScrollArea::id_salt wraps the salt in Id before combining it
+            // with its parent. Match the ID handed to record_overscroll.
+            let area_id = slot.make_persistent_id(Id::new(id));
+            *target = crate::TopAppBarState::measured_padding(ui, area_id, *target);
+        }
         if let Some(offset) = paint_to {
             area = if HORIZONTAL {
                 area.horizontal_scroll_offset(offset)
@@ -504,6 +576,17 @@ impl PullToRefreshState {
             let offset = scroll.state.offset[axis];
             let max = (scroll.content_size[axis] - view.size()[axis]).max(0.);
             wheel_delta = self.take_wheel(ui, axis, view, input.direction, offset, max);
+            if wheel_delta != 0.
+                && let Some(wheel) = &mut wheel
+            {
+                let next = wheel.after(ui, true, offset, offset + wheel_delta, 0., view.height());
+                if next == 0. || next >= max {
+                    wheel.stop_for_jump();
+                }
+                if next != offset + wheel_delta {
+                    wheel_delta = next.min(max) - offset;
+                }
+            }
             if wheel_delta != 0. {
                 scroll.state.offset[axis] = offset + wheel_delta;
                 scroll.state.store(ui.ctx(), scroll.id);
@@ -521,6 +604,9 @@ impl PullToRefreshState {
         ui.data_mut(|d| {
             *d.get_temp_mut_or_default(layer) = parent;
             *d.get_temp_mut_or_default(id) = *self;
+            if let Some(wheel) = wheel {
+                d.insert_temp(id, wheel);
+            }
         });
         OverscrollAreaOutput {
             scroll,
@@ -591,6 +677,7 @@ impl OverscrollEffect {
             drag: drag.clone(),
             direction: 1.,
             scope: ScrollScope::current(ui),
+            line_wheel: None,
             allow_cross_axis_overflow: false,
             touch_slop: None,
             header: 0.,

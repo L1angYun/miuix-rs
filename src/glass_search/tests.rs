@@ -85,7 +85,11 @@ impl Scene {
 }
 
 fn escape_up() -> Event {
-    let mut up = key(Key::Escape);
+    key_up(Key::Escape)
+}
+
+fn key_up(code: Key) -> Event {
+    let mut up = key(code);
     if let Event::Key { pressed, .. } = &mut up {
         *pressed = false;
     }
@@ -324,6 +328,10 @@ fn keyboard_and_ime_commit_do_not_accidentally_close_search() {
     assert!(!commit.submitted);
     assert!(commit.field.has_focus());
     assert_eq!(scene.query, "米");
+    let held = scene
+        .frame(vec![key(Key::Enter), key_up(Key::Enter)])
+        .unwrap();
+    assert!(!held.submitted && scene.ime);
     let done = scene.frame(vec![key(Key::Enter)]).unwrap();
     assert!(done.submitted && done.field.has_focus());
     assert!(!scene.ime);

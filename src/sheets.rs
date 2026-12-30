@@ -528,7 +528,7 @@ impl<'a> BottomSheet<'a> {
         // the previous frame had to scroll. No second layout on every IME step.
         let predicted = state.content_height.min(max_h);
         let travel = if self.motion == SheetMotion::Glass {
-            if self.insets.y == 0. && state.y >= 0. {
+            if self.insets.y == 0. && !state.overscrolling() {
                 predicted
             } else {
                 state.natural_height.unwrap_or(viewport)
@@ -549,6 +549,40 @@ impl<'a> BottomSheet<'a> {
         let body_id = self.id.with("body");
         let mut corner_tap = false;
         let frame = ctx.cumulative_frame_nr();
+        // A click-only child may never start a drag. The press origin has
+        // already been cleared on a same-pass release, so use the down event.
+        if state.frame != frame
+            && let Some(clip) = &mask
+            && let Some(origin) = ctx.input(|i| {
+                if !i.pointer.primary_pressed() {
+                    return None;
+                }
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            })
+        {
+            state.corner_press = !clip.contains(origin);
+        }
+        // egui can give the clipped part of a rectangular row its click.
+        // Use the same mask as the mesh, and leave higher layers alone.
+        let clipped_hit = mask.as_ref().is_some_and(|clip| {
+            ctx.input(|i| {
+                i.pointer.button_clicked(egui::PointerButton::Primary)
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        screen.contains(p) && (state.corner_press || !clip.contains(p))
+                    })
+            }) && ctx
+                .interaction_snapshot(|s| s.clicked)
+                .and_then(|id| ctx.read_response(id))
+                .is_some_and(|hit| hit.layer_id == layer)
+        });
         if state.frame != frame {
             state.frame = frame;
             state.body_offset = None;
@@ -556,7 +590,7 @@ impl<'a> BottomSheet<'a> {
                 || Popup::is_any_open(ctx)
                 || (state.drag.is_some() && self.host.sheet_covered(ctx, layer));
             if let Some(clip) = mask.as_ref().filter(|_| *open && !blocked) {
-                corner_tap = state.frame_input(ctx, handle_id, body_id, clip);
+                corner_tap = state.frame_input(ctx, handle_id, body_id, clip, clipped_hit);
             } else {
                 state.corner_press = false;
             }
@@ -577,7 +611,7 @@ impl<'a> BottomSheet<'a> {
                 && (pane.is_none() || Host::owns_back(ctx, layer))
             {
                 if state.phase != Phase::Back {
-                    state.begin(Phase::Back);
+                    state.begin_interaction(Phase::Back);
                 }
                 state.y = self.back * state.height() * if self.dismissible { 1. } else { 0.1 };
                 state.velocity = 0.;
@@ -619,7 +653,10 @@ impl<'a> BottomSheet<'a> {
             + (outer_width - width) * 0.5;
         // BottomSheetContentLayout rounds the combined slide and drag only
         // for placement. Keep fractional progress for velocity and dimming.
-        let offset = state.y.round_to_pixels(density).max(predicted - window_h);
+        let offset = state
+            .placement_y()
+            .round_to_pixels(density)
+            .max(predicted - window_h);
         let dim = if self.dim_enabled {
             self.dim
                 .unwrap_or_else(|| {
@@ -653,6 +690,7 @@ impl<'a> BottomSheet<'a> {
             .fade_in(false)
             .default_size(vec2(width, max_h))
             .show_overlay(ctx, pane, backdrop, |ui| {
+                let _guard = clipped_hit.then(|| crate::list_popup::isolate_input(ctx));
                 if framed {
                     ui.shrink_clip_rect(screen);
                     if dim.a() > 0 {
@@ -739,7 +777,7 @@ impl<'a> BottomSheet<'a> {
                 }
                 let available = column.available_rect_before_wrap();
                 let height = (available.height() - bottom).max(1.);
-                if self.nested && (self.dismissible || state.y > 0.) {
+                if self.nested && (self.dismissible || state.drag_y() > 0.) {
                     // Register first so the body's own controls have priority.
                     // Gesture targets without keyboard actions must not take Tab.
                     column.interact(available, body_id, Sense::DRAG);
@@ -929,7 +967,7 @@ impl<'a> BottomSheet<'a> {
         state.measured = rect.height().max(1.);
         // Changing the IME inset or stretching past the top does not redefine
         // the distance used for predictive back, dimming and drag dismissal.
-        if self.insets.y == 0. && state.y >= 0. {
+        if self.insets.y == 0. && !state.overscrolling() {
             state.natural_height = Some(state.measured);
         }
         let tolerance = 0.5 / ctx.pixels_per_point();
@@ -1268,9 +1306,21 @@ impl Drag {
     }
 }
 
+// BottomSheetContentLayout adds slideOffsetPx and dragOffsetY only at layout.
+// Keep the unfinished slide on its own clock when input starts during entry.
+#[derive(Clone, Copy)]
+struct EntrySlide {
+    y: f32,
+    velocity: f32,
+    start: Option<f64>,
+    elapsed: f32,
+    dim_start: f32,
+}
+
 #[derive(Clone, Copy)]
 struct State {
     phase: Phase,
+    entry: Option<EntrySlide>,
     previous_focus: Option<Id>,
     frame: u64,
     y: f32,
@@ -1307,6 +1357,7 @@ impl State {
     fn new(height: f32) -> Self {
         Self {
             phase: Phase::Opening,
+            entry: None,
             previous_focus: None,
             frame: u64::MAX,
             y: height,
@@ -1336,13 +1387,47 @@ impl State {
         self.natural_height.unwrap_or(self.measured)
     }
 
+    fn drag_y(&self) -> f32 {
+        if self.phase == Phase::Opening {
+            0.
+        } else {
+            self.y
+        }
+    }
+
+    fn placement_y(&self) -> f32 {
+        self.y + self.entry.map_or(0., |slide| slide.y)
+    }
+
+    fn overscrolling(&self) -> bool {
+        self.y < 0. || self.entry.is_some_and(|slide| slide.y < 0.)
+    }
+
+    fn begin_interaction(&mut self, phase: Phase) {
+        if self.phase == Phase::Opening && (self.y != 0. || self.velocity != 0. || self.dim < 1.) {
+            self.entry = Some(EntrySlide {
+                y: std::mem::take(&mut self.y),
+                velocity: std::mem::take(&mut self.velocity),
+                start: self.animation_start,
+                elapsed: self.elapsed,
+                dim_start: self.dim_start,
+            });
+        }
+        self.begin(phase);
+    }
+
     // SheetMotion.slideOffset uses normalized progress. A host change
     // rescales the current entry and its velocity, never a user's drag.
     fn resize_entry(&mut self, travel: f32) {
-        if self.phase == Phase::Opening && self.travel != travel {
+        if self.travel != travel {
             let ratio = travel / self.travel;
-            self.y *= ratio;
-            self.velocity *= ratio;
+            if self.phase == Phase::Opening {
+                self.y *= ratio;
+                self.velocity *= ratio;
+            } else if let Some(entry) = &mut self.entry {
+                entry.y *= ratio;
+                entry.velocity *= ratio;
+            }
         }
         self.travel = travel;
     }
@@ -1365,6 +1450,11 @@ impl State {
             };
             self.y.max(0.)
         };
+        if let Some(entry) = self.entry.take() {
+            // Reverse the slide while retaining only the user's downward drag.
+            self.y += entry.y;
+            self.velocity = entry.velocity;
+        }
         self.exit = Exit::new(held);
         self.begin(Phase::Closing);
     }
@@ -1389,6 +1479,18 @@ impl State {
     }
 
     fn frame_delta(&mut self, input: &egui::InputState, previous: Option<Phase>) -> f32 {
+        // Compose samples whole play-time milliseconds. Quantize the
+        // absolute clock, never each frame's delta (which would drift).
+        let play_time = |start: f64| {
+            let nanos = ((input.time - start) * 1e9).round() as u64;
+            (nanos / 1_000_000) as f32 / 1000.
+        };
+        if let Some(entry) = &mut self.entry {
+            let elapsed = play_time(*entry.start.get_or_insert(input.time));
+            let dt = (elapsed - entry.elapsed).max(0.);
+            (entry.y, entry.velocity) = Spring::slide().step(entry.y, entry.velocity, 0., dt);
+            entry.elapsed = elapsed;
+        }
         if !self.moving() {
             return input.stable_dt;
         }
@@ -1419,11 +1521,7 @@ impl State {
             }
             _ => return input.stable_dt,
         };
-        // Compose samples whole play-time milliseconds. Quantize the
-        // absolute clock, never each frame's delta (which would drift).
-        let nanos = ((input.time - start) * 1e9).round() as u64;
-        let play_time = (nanos / 1_000_000) as f32 / 1000.;
-        (play_time - self.elapsed).max(0.)
+        (play_time(start) - self.elapsed).max(0.)
     }
 
     fn opacity(&self, dismissible: bool) -> f32 {
@@ -1440,7 +1538,8 @@ impl State {
     }
 
     fn moving(&self) -> bool {
-        self.phase.closing()
+        self.entry.is_some()
+            || self.phase.closing()
             || self.dim < 1.
             || (self.phase != Phase::Back
                 && self.drag.is_none_or(|d| d.pending)
@@ -1455,6 +1554,7 @@ impl State {
         handle: Id,
         body: Id,
         clip: &crate::material::clip::PreparedClip,
+        clipped_hit: bool,
     ) -> bool {
         if let Some(id) = ctx.drag_started_id()
             && (id == handle || id == body || Some(id) == self.scroll_drag())
@@ -1467,7 +1567,6 @@ impl State {
                 // stop_dragging emits drag_stopped. Suppress its list fling.
                 self.body_offset = Some(self.scroll_y);
             }
-            self.corner_press = ctx.input(|i| i.pointer.primary_pressed());
         }
         if !self.corner_press {
             return false;
@@ -1480,7 +1579,7 @@ impl State {
                 && p.button_clicked(egui::PointerButton::Primary)
                 && p.interact_pos().is_some_and(|p| !clip.contains(p))
         });
-        tapped && ctx.interaction_snapshot(|s| s.clicked.is_none())
+        tapped && (clipped_hit || ctx.interaction_snapshot(|s| s.clicked.is_none()))
     }
 
     fn gesture(&mut self, ctx: &Context, handle: Id, body: Id, allow: bool, nested: bool) -> bool {
@@ -1531,7 +1630,7 @@ impl State {
             && down
         {
             let from_body = id == body || Some(id) == self.scroll_drag();
-            if id == handle || (from_body && nested && (allow || self.y > 0.)) {
+            if id == handle || (from_body && nested && (allow || self.drag_y() > 0.)) {
                 self.drag = Some(Drag {
                     last: start,
                     body: from_body,
@@ -1630,12 +1729,22 @@ impl State {
                 && self.y > 0.
                 && matches!(self.phase, Phase::Settling | Phase::Fling);
             if drag.body && delta != 0. {
-                let sheet = drag.nested_delta(delta, self.y, self.scroll_y, ctx.pixels_per_point());
+                let sheet =
+                    drag.nested_delta(delta, self.drag_y(), self.scroll_y, ctx.pixels_per_point());
                 if sheet != 0. || catch_settle {
                     self.body_offset = Some((self.scroll_y - (delta - sheet)).max(0.));
                 } else if drag.pending {
-                    // A drag that started by scrolling the list stays there
-                    // even if a later motion reaches its upper boundary.
+                    // While the panel is moving the pointer can land between
+                    // the previous viewport and the body's current hit area.
+                    // If our nested target won the press, transfer capture to
+                    // the list before it processes this frame's movement.
+                    if down
+                        && active == Some(body)
+                        && let Some(list) = self.scroll_drag()
+                    {
+                        ctx.set_dragged_id(list);
+                    }
+                    // The list keeps this drag even on a later reversal.
                     return false;
                 }
                 delta = sheet;
@@ -1644,7 +1753,7 @@ impl State {
                 // Catching a rebound restarts its clock even though the
                 // phase stays Settling. A stationary press keeps it running.
                 if drag.pending {
-                    self.begin(Phase::Settling);
+                    self.begin_interaction(Phase::Settling);
                 }
                 drag.pending = false;
                 self.velocity = 0.;
@@ -1719,16 +1828,26 @@ impl State {
             _ => 0.,
         };
         self.elapsed += dt;
-        self.dim = match self.phase {
-            Phase::Fling => self.dim_start,
-            Phase::Closing => self.dim_start * self.exit.alpha(self.elapsed),
-            _ => {
-                let t = if animate {
-                    (self.elapsed / 0.30).min(1.)
-                } else {
-                    1.
-                };
-                self.dim_start + (1. - self.dim_start) * (1. - (1. - t).powi(3))
+        let fade_in = |from: f32, elapsed: f32| {
+            let t = if animate {
+                (elapsed / 0.30).min(1.)
+            } else {
+                1.
+            };
+            from + (1. - from) * (1. - (1. - t).powi(3))
+        };
+        self.dim = if let Some(entry) = self.entry {
+            let dim = fade_in(entry.dim_start, entry.elapsed);
+            if !animate || (entry.y == 0. && entry.velocity == 0. && dim == 1.) {
+                self.entry = None;
+                self.dim_start = 1.;
+            }
+            dim
+        } else {
+            match self.phase {
+                Phase::Fling => self.dim_start,
+                Phase::Closing => self.dim_start * self.exit.alpha(self.elapsed),
+                _ => fade_in(self.dim_start, self.elapsed),
             }
         };
         if self.phase == Phase::Back || self.drag.is_some_and(|d| !d.pending) {

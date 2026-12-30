@@ -31,7 +31,38 @@ CASES = (
 )
 
 
-def validate_case(folder, scene, steps, pause, tail, distance=108):
+def paths():
+    """Physical upward travel from the DOWN point, including a second contact."""
+    steady = [(4, "Press", 0), *((4+i, "Move", 9*i) for i in range(1, 13))]
+    fast = [(4, "Press", 0), *((4+i, "Move", 12*i) for i in range(1, 10)), (14, "Release", 108)]
+
+    def finish(*pos):
+        return [*steady, *((17+i, "Move", y) for i, y in enumerate(pos)),
+                (17+len(pos), "Release", pos[-1])]
+
+    return {
+        "brake": finish(148, 188, 189, 190, 191, 192),
+        # Same end position and UP frame. Only the final three MOVE samples differ.
+        "turn": finish(96, 93, 92),
+        "edge": finish(132, 116, 92),
+        "catch": [*fast, (17, "Press", 0), (21, "Release", 0)],
+        "redrag": [*fast, (17, "Press", 0), (20, "Move", -12), (21, "Move", -24),
+                   (22, "Move", -36), (23, "Release", -36)],
+    }
+
+
+PATHS = paths()
+
+
+def path_cases():
+    # Fit the existing index and comparison schedule. Its fourth column is
+    # elapsed frames through the last MOVE, including any intervening coast.
+    for name, events in PATHS.items():
+        last = max(frame for frame, kind, _ in events if kind == "Move")
+        yield name, last-4, events[-1][0]-last-1, events[-1][2]
+
+
+def validate_case(folder, scene, steps, pause, tail, distance=108, path_events=None):
     up = 5 + steps + pause
     stages = {3: "idle", 4 + steps: "lastmove", up: "release", up + tail: "end"}
     trace = folder / "trace.tsv"
@@ -40,10 +71,12 @@ def validate_case(folder, scene, steps, pause, tail, distance=108):
     if [r for r in records if r.startswith("capture\t")] != captures:
         raise ValueError(f"Wrong capture schedule in {trace}")
     events = [r.split("\t") for r in records if r.startswith("event\t")]
-    expected = [(4, "Press"), *((5 + i, "Move") for i in range(steps)), (up, "Release")]
-    for event, (frame, kind) in zip(events, expected, strict=True):
+    expected = path_events or [(4, "Press", 0),
+                               *((4+i, "Move", distance*i/steps) for i in range(1, steps+1)),
+                               (up, "Release", distance)]
+    for event, (frame, kind, travel) in zip(events, expected, strict=True):
         _, index, ms, actual, x, y, dx, dy = event
-        target = SIZE[1] * .45 - distance * min(frame - 4, steps) / steps
+        target = SIZE[1] * .45 - travel
         if (int(index) != frame or int(ms) != nanos(frame) // 1_000_000 or kind != actual
                 or (float(x), float(dx), float(dy)) != (SIZE[0] / 2, 0, 0)
                 or not abs(float(y) - target) <= .001):
@@ -72,17 +105,19 @@ def validate_case(folder, scene, steps, pause, tail, distance=108):
     return files
 
 
-def validate(folder, theme, mode, tail):
+def validate(folder, theme, mode, tail, extended=False):
+    cases = tuple(path_cases()) if extended else CASES
     index, timer = folder / "cases.tsv", folder / "timer.txt"
-    expected = [f"{name}\t{theme}\t{mode}\t{n}\t{hold}\t{tail}\t{distance}" for name, n, hold, distance in CASES]
+    expected = [f"{name}\t{theme}\t{mode}\t{n}\t{hold}\t{tail}\t{distance}" for name, n, hold, distance in cases]
     if index.read_text("utf-8-sig").splitlines() != expected:
         raise ValueError(f"Unexpected cases in {index}")
     check = re.fullmatch(r"press=100 timeout=(\d+) fired=(\d+) withTimeoutAt=500", timer.read_text().strip())
     if not check or int(check[1]) <= 0 or int(check[2]) - int(check[1]) not in (100, 101):
         raise ValueError(f"Invalid virtual clock in {timer}")
     files = [timer, index]
-    for name, steps, pause, distance in CASES:
-        files.extend(validate_case(folder / name / "compose", f"{theme}-{mode}-scroll", steps, pause, tail, distance))
+    for name, steps, pause, distance in cases:
+        files.extend(validate_case(folder / name / "compose", f"{theme}-{mode}-scroll", steps, pause,
+                                   tail, distance, PATHS[name] if extended else None))
     return {p.relative_to(folder).as_posix(): capture.digest(p) for p in files}
 
 
@@ -120,7 +155,7 @@ def compare_case(source, replay, scene, steps, pause, tail):
                 compose=ref, rust=actual, imageMae=images)
 
 
-def replay_cases(source, rust, dest):
+def reference(source):
     manifest = json.loads((source / "manifest.json").read_text("utf-8"))
     head = (source / "cases.tsv").read_text("utf-8-sig").splitlines()
     if not head or len(head[0].split("\t")) != 7:
@@ -130,26 +165,39 @@ def replay_cases(source, rust, dest):
     if (theme not in ("light", "dark") or mode not in ("glass", "original", "docked")
             or not 30 <= tail <= 1200):
         raise ValueError("Unexpected touch viewport or timing")
-    expected = dict(engine="compose", action="touch-fling", fps=60, size=list(SIZE[:2]),
+    extended = manifest.get("action") == "touch-paths"
+    expected = dict(engine="compose", action="touch-paths" if extended else "touch-fling", fps=60, size=list(SIZE[:2]),
                     density=SIZE[2], revision=capture.REVISION, harness=capture.FINGERPRINT.hexdigest())
+    if extended:
+        expected["driver"] = capture.digest(Path(__file__).with_name("TouchPaths.java"))
+        seed = manifest.get("seed")
+        if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{64}", seed):
+            raise ValueError("Missing or invalid touch-paths seed digest")
     if any(manifest.get(k) != v for k, v in expected.items()):
         raise ValueError("Reference harness, upstream revision or viewport changed")
-    if validate(source, theme, mode, tail) != manifest.get("sha256"):
+    if validate(source, theme, mode, tail, extended) != manifest.get("sha256"):
         raise ValueError("Reference samples changed after capture")
+    return manifest, theme, mode, tail, extended
+
+
+def replay_cases(source, rust, dest):
+    reference_id = capture.digest(source / "manifest.json")
+    manifest, theme, mode, tail, extended = reference(source)
     binary = capture.digest(rust)
     with TemporaryDirectory(dir=dest.parent) as tmp:
         fresh = Path(tmp) / "rust"
         capture.run(rust, "--replay-touch", source, fresh)
         scene = f"{theme}-{mode}-scroll"
         cases = {name: compare_case(source / name / "compose", fresh / name, scene, steps, pause, tail)
-                 for name, steps, pause, _ in CASES}
-        if binary != capture.digest(rust) or validate(source, theme, mode, tail) != manifest["sha256"]:
+                 for name, steps, pause, _ in (path_cases() if extended else CASES)}
+        if (binary != capture.digest(rust) or validate(source, theme, mode, tail, extended) != manifest["sha256"]
+                or capture.digest(source / "manifest.json") != reference_id):
             raise ValueError("Executable or inputs changed during replay")
         matches = sum(c["matches"] for c in cases.values())
         frames = sum(c["frames"] for c in cases.values())
         peak = max(c["maxAbsErrorPx"] for c in cases.values())
         total_mae = sum(sum(c["imageMae"].values()) for c in cases.values()) / (len(cases) * 4)
-        info = dict(engine="rust", binary=binary, reference=capture.digest(source / "manifest.json"),
+        info = dict(engine="rust", binary=binary, reference=reference_id,
                     scene=scene, revision=capture.REVISION, fps=60, frames=frames, matches=matches,
                     maxAbsErrorPx=peak, meanImageMae=total_mae, cases=cases)
         write_json(fresh / "metrics.json", info)
@@ -159,12 +207,65 @@ def replay_cases(source, rust, dest):
     return info
 
 
+def prefix_events(folder):
+    # The seed and supplemental tracks have different capture stages, but identical inputs through frame 16.
+    lines = (folder / "trace.tsv").read_text("utf-8-sig").splitlines()
+    return [s for s in lines if s.startswith("event\t") and int(s.split("\t", 2)[1]) <= 16]
+
+
+def record_paths(source, dest):
+    """A verified linear recording supplies a prefix check, never inferred observations."""
+    seed_id = capture.digest(source / "manifest.json")
+    seed, theme, mode, tail, extended = reference(source)
+    if extended:
+        raise ValueError("Use a standard touch-fling recording as the seed")
+    app = capture.BUILD / "example/shared"
+    capture.check_prepared(capture.BUILD)
+    command = (app / "gestures.args").read_text("utf-8-sig").splitlines()
+    if command[-1:] != ["GestureProbeKt"]:
+        raise ValueError("Expected prepared GestureProbeKt runtime")
+    java = Path(os.environ["JAVA_HOME"]) / "bin/java.exe" if "JAVA_HOME" in os.environ else "java"
+    driver = Path(__file__).resolve().with_name("TouchPaths.java")
+    driver_id = capture.digest(driver)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest.parent) as tmp:
+        fresh = Path(tmp) / "capture"
+        fresh.mkdir()
+        (fresh / "cases.tsv").write_text("".join(
+            f"{name}\t{theme}\t{mode}\t{n}\t{hold}\t{tail}\t{dy}\n"
+            for name, n, hold, dy in path_cases()), encoding="utf-8")
+        plan = Path(tmp) / "events.tsv"
+        plan.write_text("".join(f"{name}\t{i}\t{kind}\t{dy}\n"
+                                for name, events in PATHS.items() for i, kind, dy in events), encoding="utf-8")
+        runtime = Path(tmp) / "runtime.args"
+        runtime.write_text("\n".join(command[:-1]) + "\n", encoding="utf-8")
+        capture.run(java, "@" + str(runtime), "--source", "21", driver, fresh, plan, cwd=app)
+        hashes = validate(fresh, theme, mode, tail, True)
+        scene = f"{theme}-{mode}-scroll"
+        for name, steps, pause, _ in path_cases():
+            old = "fast" if name in ("catch", "redrag") else "steady"
+            length = next(n+h+tail+3 for key, n, h, _ in CASES if key == old)
+            baseline = read_displacement(source / old / "compose/timeline.tsv", scene, length)
+            actual = read_displacement(fresh / name / "compose/timeline.tsv", scene, steps+pause+tail+3)
+            if (actual[:14] != baseline[:14] or
+                    prefix_events(source / old / "compose") != prefix_events(fresh / name / "compose")):
+                raise ValueError(f"Different Compose prefix in {name}")
+        if (reference(source)[0] != seed or capture.digest(source / "manifest.json") != seed_id
+                or capture.digest(driver) != driver_id):
+            raise ValueError("Seed or driver changed during capture")
+        write_json(fresh / "manifest.json", dict(seed, action="touch-paths", sha256=hashes,
+                   driver=driver_id, seed=seed_id))
+        fresh.rename(dest)
+    print(f"Recorded {len(PATHS)} supplemental Home touch paths in {dest}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--source", type=Path, help="pinned upstream checkout")
     source.add_argument("--reuse", action="store_true", help="reuse the prepared reference")
     source.add_argument("--recorded", type=Path, help="verified touch capture to replay")
+    source.add_argument("--paths-from", type=Path, help="verify linear captures and record five new paths with the same prepared Kotlin scene")
     parser.add_argument("--rust", type=Path, help="miuix-desktop executable for --recorded")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--gradle", type=Path)
@@ -178,6 +279,9 @@ def main(argv=None):
         parser.error("Use a new output directory and 30..1200 tail frames")
     if bool(args.recorded) != bool(args.rust):
         parser.error("--recorded and --rust must be used together")
+    if args.paths_from:
+        record_paths(args.paths_from.resolve(), dest)
+        return
     if args.recorded:
         dest.parent.mkdir(parents=True, exist_ok=True)
         replay_cases(args.recorded.resolve(), args.rust.resolve(), dest)

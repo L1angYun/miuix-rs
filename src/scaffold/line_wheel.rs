@@ -6,11 +6,17 @@
 
 use egui::{Event, MouseWheelUnit, Ui};
 
+/// Windows wheel state for a custom list and its optional collapsing title.
+/// Keep one instance per viewport. Call [Self::before] before laying out
+/// children and [Self::after] once the list reports actual wheel consumption.
+/// Plain lists can opt in with [super::OverscrollArea::line_wheel] instead.
 #[derive(Clone, Copy, Default, Debug)]
-pub(super) struct Wheel {
+pub struct LineWheel {
     motion: Option<Travel>,
     deferred: Option<Padding>,
-    smoothing: bool,
+    tail: f32,
+    packet: Option<(f32, f32)>,
+    last_pass: Option<u64>,
     last_event: Option<u64>,
 }
 
@@ -56,23 +62,31 @@ fn title_step(previous: f32, proposed: f32, travel: f32) -> f32 {
     }
 }
 
-fn lines(ui: &Ui) -> f32 {
-    ui.input(|i| {
-        i.events
-            .iter()
-            .filter_map(|e| match e {
-                Event::MouseWheel {
-                    unit: MouseWheelUnit::Line,
-                    delta,
-                    modifiers,
-                } if modifiers.is_none() && delta.x == 0. && delta.y.is_finite() => Some(-delta.y),
-                _ => None,
-            })
-            .sum()
-    })
+fn lines(events: &[Event]) -> f32 {
+    let mut amount = 0.;
+    for event in events {
+        if let Event::MouseWheel {
+            unit,
+            delta,
+            modifiers,
+        } = event
+        {
+            // egui dispatches one combined delta. Never replace a point,
+            // modified or diagonal packet with just its line component.
+            if *unit != MouseWheelUnit::Line
+                || !modifiers.is_none()
+                || delta.x != 0.
+                || !delta.y.is_finite()
+            {
+                return 0.;
+            }
+            amount -= delta.y;
+        }
+    }
+    amount
 }
 
-impl Wheel {
+impl LineWheel {
     fn start(&mut self, now: f64, delta: f32, animate: bool) -> f32 {
         let remaining = self.motion.map_or(0., |m| m.total - m.applied);
         let distance = if remaining.signum() == delta.signum() {
@@ -83,7 +97,6 @@ impl Wheel {
         let impulse = distance.clamp(-6., 6.);
         let rest = distance - impulse;
         let duration = f64::from(rest.abs().round().min(100.)) / 1000.;
-        self.smoothing = true;
         self.motion = (animate && duration > 0.).then_some(Travel {
             start: now,
             total: rest,
@@ -125,40 +138,70 @@ impl Wheel {
         self.deferred.map_or(logical, |p| p.visible)
     }
 
-    pub(super) fn stop_for_jump(&mut self) {
+    /// Cancel pending travel on a programmatic jump.
+    pub fn stop_for_jump(&mut self) {
         // Keep suppressing egui's residual from a line we already consumed.
         self.motion = None;
         self.deferred = None;
     }
 
-    pub(super) fn padding_pending(&self) -> bool {
+    /// Whether this pass still paints the preceding title padding.
+    pub fn padding_pending(&self) -> bool {
         self.deferred.is_some()
     }
 
-    pub(super) fn pending_offset(&self) -> Option<f32> {
+    /// The logical offset when the title measurement is one frame behind.
+    pub fn pending_offset(&self) -> Option<f32> {
         self.deferred.map(|padding| padding.logical)
     }
 
-    pub(super) fn before(&mut self, ui: &Ui, offset: f32, travel: f32, glass: bool) -> f32 {
-        if !self.smoothing && self.motion.is_none() && self.deferred.is_none() {
-            return offset;
+    fn prepare(&mut self, ui: &Ui) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        if self.last_pass.is_some_and(|p| pass.wrapping_sub(p) > 1) {
+            // A detached list cannot account for intervening input.
+            *self = Self::default();
         }
-        if self.smoothing {
-            let fresh =
-                ui.input(|i| i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed());
-            if fresh {
-                if lines(ui) == 0. {
-                    *self = Self::default();
-                }
+        self.last_pass = Some(pass);
+        self.packet = None;
+        ui.input_mut(|i| {
+            let amount = lines(&i.events);
+            let raw = if amount != 0. {
+                i.raw_scroll_delta.y
             } else {
-                // Suppress only the residual from a line event this list
-                // actually consumed. Nested controls see new events first.
-                // An extra layout can have zero elapsed time and therefore
-                // no residual yet, even with more due on the next frame.
-                self.smoothing = ui
-                    .input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y) != 0.)
-                    || ui.ctx().current_pass_index() > 0;
+                0.
+            };
+            // Match egui 0.32 InputState::begin_pass. Only remove the
+            // outstanding share of a previously claimed line. A fresh
+            // touchpad event can arrive while that share is still decaying.
+            let factor = if (self.tail + raw).abs() < 1. {
+                1.
+            } else {
+                egui::emath::exponential_smooth_factor(0.9, 0.1, i.stable_dt.min(0.1))
+            };
+            let due = self.tail * factor;
+            self.tail -= due;
+            let delta = &mut i.smooth_scroll_delta.y;
+            if due != 0. && (*delta != 0. || i.raw_scroll_delta.y != 0.) {
+                *delta -= due;
+                if delta.abs() < 0.0001 {
+                    *delta = 0.;
+                }
             }
+            // If a previous native scroll is mixed in, keep the whole
+            // batch native. A child still gets first refusal in either case.
+            if amount != 0. && (*delta - raw * factor).abs() < 0.0001 {
+                self.packet = Some((amount, raw - *delta));
+            } else if i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed() {
+                self.stop_for_jump();
+            }
+        });
+    }
+
+    /// Return the offset to lay out now. Use zero title travel and
+    /// `glass = false` for an ordinary list.
+    pub fn before(&mut self, ui: &Ui, offset: f32, travel: f32, glass: bool) -> f32 {
+        if cfg!(target_os = "windows") {
+            self.prepare(ui);
         }
         let frame = ui.ctx().cumulative_frame_nr();
         if let Some(p) = self.deferred
@@ -181,7 +224,10 @@ impl Wheel {
             .map_or(visible, |p| p.measured(ui.pixels_per_point()))
     }
 
-    pub(super) fn after(
+    /// Return the logical offset after layout. Pass the measured viewport
+    /// height as `extent` in points and set `consumed` only when this list
+    /// spent vertical wheel input left over by its children.
+    pub fn after(
         &mut self,
         ui: &Ui,
         consumed: bool,
@@ -199,14 +245,14 @@ impl Wheel {
         if self.last_event == Some(frame) {
             return offset;
         }
-        let amount = if cfg!(target_os = "windows") {
-            lines(ui)
-        } else {
-            0.
-        };
-        if amount == 0. {
+        let Some((amount, remaining)) = self.packet.take() else {
             return title_step(previous, offset, travel);
-        }
+        };
+        // A partial step at the end of a list must not make its parent
+        // restart the entire raw line. An already blocked list, on the
+        // other hand, leaves the input untouched for its parent.
+        ui.input_mut(|i| i.smooth_scroll_delta.y = 0.);
+        self.tail += remaining;
         self.last_event = Some(frame);
         let animated = ui.style().animation_time > 0.;
         // Compose computes a line from the integral viewport in pixels.
@@ -243,7 +289,7 @@ mod tests {
 
     #[test]
     fn delayed_title_padding_rounds_half_pixels_without_drifting() {
-        let mut motion = Wheel::default();
+        let mut motion = LineWheel::default();
         motion.advance(5, 6., 42., 21.3, true);
         let padding = motion.deferred.unwrap();
         assert_eq!(padding.measured(1.75), 11. / 1.75);
@@ -260,7 +306,7 @@ mod tests {
             for _ in 0..3 {
                 let _ = ctx.run(Default::default(), |_| {});
             }
-            let mut wheel = Wheel::default();
+            let mut wheel = LineWheel::default();
             let first = wheel.start(0., 20., true);
             let input = RawInput {
                 time: Some(1.),
@@ -285,7 +331,7 @@ mod tests {
             (1563., 1.75, 1., [0, 11, 39, 68, 74, 74, 74, 74]),
             (800., 1., 3., [0, 6, 25, 61, 80, 99, 118, 118]),
         ] {
-            let mut wheel = Wheel::default();
+            let mut wheel = LineWheel::default();
             let travel = (42_f32 * scale).round() / scale;
             let mut last = 0.;
             for (frame, want) in y.into_iter().enumerate() {
@@ -330,7 +376,7 @@ mod tests {
                 [0, 0, 0, 37, 75, 112, 149, 149],
             )
         };
-        let mut wheel = Wheel::default();
+        let mut wheel = LineWheel::default();
         for (step, want) in body.into_iter().enumerate() {
             let frame = first + step as u64;
             let now = frame as f64 / 60.;
@@ -385,7 +431,7 @@ mod tests {
             (0., -3., 0., 6.),   // title alone collapses
         ] {
             let ctx = Context::default();
-            let mut wheel = Wheel::default();
+            let mut wheel = LineWheel::default();
             let mut offset = initial;
             let mut positions = Vec::new();
             let raw = RawInput {
@@ -408,13 +454,13 @@ mod tests {
                 }
             });
             assert_eq!(positions, [(initial, logical), (visible, logical)]);
-            assert!(wheel.smoothing);
+            assert_ne!(wheel.tail, 0.);
         }
     }
 
     #[test]
     fn opposing_input_cancels_pending_travel_without_losing_short_ticks() {
-        let mut wheel = Wheel::default();
+        let mut wheel = LineWheel::default();
         assert_eq!(wheel.start(0., 120., true), 6.);
         assert_eq!(wheel.tick(0.05), 57.);
         assert_eq!(wheel.tick(0.05), 0.);

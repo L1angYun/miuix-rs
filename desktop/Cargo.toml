@@ -5,6 +5,28 @@ edition = "2024"
 publish = false
 license = "GPL-3.0-only"
 
+[lib]
+name = "miuix_tauri"
+
+[[bin]]
+name = "miuix-desktop"
+path = "src/main.rs"
+required-features = ["demo"]
+
+[[example]]
+name = "native"
+path = "examples/native.rs"
+required-features = ["demo"]
+
+[[example]]
+name = "glass"
+path = "examples/glass.rs"
+required-features = ["demo"]
+
+[features]
+default = ["demo"]
+demo = ["dep:tauri-build", "dep:png", "dep:image-webp", "dep:open"]
+
 [dependencies]
 miuix = { path = ".." }
 egui = "0.32.3"
@@ -13,14 +35,14 @@ wgpu = "25"
 tauri = { version = "=2.13.1", features = ["unstable"] }
 tauri-runtime-wry = "=2.14.0"
 pollster = "0.4"
-png = "0.17"
+png = { version = "0.17", optional = true }
 arboard = { version = "3", default-features = false }
-image-webp = "0.2"
-open = "=5.4.5"
+image-webp = { version = "0.2", optional = true }
+open = { version = "=5.4.5", optional = true }
 tauri-runtime = "=2.13.1"
 
 [target.'cfg(windows)'.dependencies]
 miuix-ime-win32 = { path = "ime-win32" }
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", optional = true }

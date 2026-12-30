@@ -1,6 +1,8 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Rust adaptation of ComponentDemo.kt and the component destinations.
+#[cfg(test)]
+mod caption_tests;
 pub(crate) mod dialog_snapshots;
 mod expansion;
 pub(crate) mod header;
@@ -414,6 +416,16 @@ impl Routes {
     /// sees the live placement after scrolling, resizing or filtering.
     pub fn present(&mut self, ctx: &Context, p: Palette, shell: impl FnOnce(&mut Self)) -> bool {
         let viewport = ctx.available_rect();
+        // The caption has already reserved its physical-pixel-aligned strip.
+        // Capture it before the shell or the navigation rail takes any space.
+        // Keep the same scope across fullscreen changes so open popup ids survive.
+        let frame = miuix::WindowComponentFrame {
+            insets: miuix::SafeInsets {
+                top: (viewport.top() - ctx.screen_rect().top()).max(0.),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let mut screen = viewport;
         screen.min.x += self.start_inset.max(0.).min(screen.width());
         let previous = self.display.current_id();
@@ -624,7 +636,7 @@ impl Routes {
                 layer.interactive = false;
             }
             transition.show(&mut host, &mut self.lifecycle, layer, |ui, layer| {
-                page.show(ui, p, layer, &mut self.nav)
+                frame.scope(ui, |ui| page.show(ui, p, layer, &mut self.nav));
             });
             if let Some(origin) = page.selected.take() {
                 self.pending = Some(origin);

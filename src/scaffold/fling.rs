@@ -49,6 +49,7 @@ pub(super) struct Spline {
     duration_ms: u32,
     distance: f32,
     position: f32,
+    body_handoff: bool,
 }
 
 impl Spline {
@@ -68,6 +69,7 @@ impl Spline {
             duration_ms,
             distance: distance.copysign(velocity),
             position: 0.,
+            body_handoff: false,
         })
     }
 
@@ -91,6 +93,21 @@ impl Spline {
 }
 
 impl PullToRefreshState {
+    pub(super) fn launch_touch(&mut self, now: f64, header: f32, previous_padding: f32) {
+        self.spline = Spline::launch(now, self.velocity);
+        if let Some(fling) = &mut self.spline {
+            // UP can carry the last MOVE or follow it in a separate frame.
+            let change = if self.pending_header != 0. {
+                self.pending_header
+            } else {
+                previous_padding
+            };
+            fling.body_handoff = change < 0. && self.offset - change >= header;
+        } else {
+            self.velocity = 0.;
+        }
+    }
+
     pub(super) fn coast_touch(
         &mut self,
         now: f64,
@@ -112,6 +129,14 @@ impl PullToRefreshState {
         };
         self.offset = (start - consumed).clamp(0., max);
         self.pending_header = self.offset.min(header) - start.min(header);
+        // A LazyColumn returning to its first item uses the previous
+        // padding for the handoff, then measures the expanding bar in
+        // the same frame. A drag already inside the bar keeps its lag.
+        if start >= header && self.offset < header {
+            fling.body_handoff = true;
+        } else if fling.body_handoff && fling.position > 0. && speed > 0. {
+            self.pending_header = 0.;
+        }
         if consumed > start || consumed < start - max {
             // Transfer speed at contact, even if a delayed frame sampled
             // the end of the curve. Search only when an edge is hit.
@@ -120,7 +145,12 @@ impl PullToRefreshState {
                 .partition_point(|&d| d <= progress)
                 .saturating_sub(1);
             let impact = fling.speed(segment.min(STEPS - 1));
-            self.edge.start(impact / 1.53333, density);
+            // Nested post-fling observes the decay velocity on the frame
+            // that bounced, rather than the earlier subframe contact.
+            // Keep contact speed as the fallback after a skipped decay.
+            let remaining = if speed == 0. { impact } else { speed };
+            self.edge
+                .start_after_touch_fling(remaining / 1.53333, density);
             self.velocity = 0.;
             self.spline = None;
             return Some(impact);
@@ -141,6 +171,63 @@ impl PullToRefreshState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversing_touch_uses_the_desktop_tangent_before_title_measurement() {
+        // Last 100 ms of the Home turn trace. The last three moves are
+        // +12, +3 and +1 px. A stationary UP must not extend the fit.
+        let density = 1.75;
+        let mut tracker = crate::nav::GestureVelocity::default();
+        for (ms, y) in [
+            (216, 622.35),
+            (233, 613.35),
+            (250, 604.35),
+            (266, 595.35),
+            (283, 607.35),
+            (300, 610.35),
+            (316, 611.35),
+        ] {
+            tracker.add(f64::from(ms) / 1000., y / density);
+        }
+        let velocity = tracker.touch_release(0.333, 611.35 / density, density);
+        assert!((velocity * density - 573.5643).abs() < 0.001);
+        let mut state = PullToRefreshState {
+            offset: 67. / density,
+            velocity,
+            ..Default::default()
+        };
+        let header = 74. / density;
+        state.launch_touch(20. / 60., header, -1. / density);
+        for (frame, expected) in (21..).zip([67., 58., 49., 42., 37., 32., 29., 26., 23., 22.]) {
+            let _ = state.coast_touch(f64::from(frame) / 60., 600., density, header);
+            let painted = (state.offset - state.pending_header) * density;
+            assert_eq!(painted.round(), expected, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn returning_from_the_body_and_releasing_inside_the_title_differ() {
+        // Same 67px release at frame 20 in both Home traces. The
+        // preceding painted title was 74px in edge and 68px in turn.
+        let density = 1.75;
+        let header = 74. / density;
+        for (previous, speed, expected) in [
+            (74., 841.85, [67., 40., 29., 19., 10., 3., 0.]),
+            (68., 573.532, [67., 58., 49., 42., 37., 32., 29.]),
+        ] {
+            let mut state = PullToRefreshState {
+                offset: 67. / density,
+                velocity: speed / density,
+                ..Default::default()
+            };
+            state.launch_touch(20. / 60., header, state.offset - previous / density);
+            for (frame, px) in (21..).zip(expected) {
+                let _ = state.coast_touch(frame as f64 / 60., 600., density, header);
+                let painted = (state.offset - state.pending_header) * density;
+                assert_eq!(painted.round(), px, "frame {frame}");
+            }
+        }
+    }
 
     #[test]
     fn desktop_release_lengths_and_millisecond_samples() {

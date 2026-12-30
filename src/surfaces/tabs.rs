@@ -646,6 +646,13 @@ impl Widget for TabRow<'_> {
         let density = layout.density;
         let surface = surface_bounds(rect, density, platform);
         let corners = Squircle::of(ui);
+        // The static 1dp squircleBorder delegates to Foundation's border
+        // only for circular corners. It rounds up after converting to pixels.
+        let outline_width = if corners.enabled() {
+            1.
+        } else {
+            density.ceil() / density
+        };
         let paint = Colors::of(ui);
         let colors = self
             .colors
@@ -863,12 +870,19 @@ impl Widget for TabRow<'_> {
                 }
                 let bounds = painted(tab.rect);
                 if !self.contour && !selected {
-                    outline(
-                        list,
-                        bounds.shrink(0.5),
-                        layout.radius,
-                        Stroke::new(1_f32, paint.outline),
-                    );
+                    if !corners.enabled() && 2. * outline_width > bounds.size().min_elem() {
+                        // Foundation fills a collapsed border. The smooth
+                        // primitive instead skips strokes wider than the tab.
+                        corners.fill(list.painter(), bounds, layout.radius, paint.outline);
+                    } else {
+                        crate::geometry::squircle_border_with_extension(
+                            list.painter(),
+                            bounds,
+                            layout.radius,
+                            corners.extension(),
+                            Stroke::new(outline_width, paint.outline),
+                        );
+                    }
                 }
                 if self.indication {
                     paint_feedback(list, &tab, bounds, layout.radius);

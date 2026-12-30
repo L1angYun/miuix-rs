@@ -138,6 +138,48 @@ mod tests {
     }
 
     #[test]
+    fn covered_switch_preference_keeps_its_own_label_and_thumb_colors() {
+        for enabled in [false, true] {
+            let output = draw(|ui| {
+                let mut page = ui.new_child(
+                    egui::UiBuilder::new().ui_stack_info(crate::nav::page_stack_info(ui, false)),
+                );
+                page.disable();
+                page.set_opacity(ui.opacity());
+                let label = BasicComponentColors::new(Color32::RED, Color32::BLUE);
+                let colors = SwitchColors {
+                    checked_thumb: Color32::GREEN,
+                    disabled_checked_thumb: Color32::YELLOW,
+                    ..SwitchColors::of(ui)
+                };
+                let hit = page.add(
+                    SwitchPreference::new("Power", &mut true)
+                        .enabled(enabled)
+                        .summary("Hint")
+                        .title_color(label)
+                        .summary_color(label)
+                        .switch_colors(colors),
+                );
+                assert!(!hit.enabled());
+            });
+            let text = if enabled { Color32::RED } else { Color32::BLUE };
+            let thumb = if enabled {
+                Color32::GREEN
+            } else {
+                Color32::YELLOW
+            };
+            assert_eq!(ink(&output, "Power"), text);
+            assert_eq!(ink(&output, "Hint"), text);
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == thumb))
+            );
+        }
+    }
+
+    #[test]
     fn preference_colors_reach_the_embedded_widgets_and_the_action_slot() {
         use Color32 as C;
         for enabled in [true, false] {

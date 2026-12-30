@@ -1,6 +1,6 @@
 # 偏好设置与菜单
 
-本文对照 Miuix [`miuix-preference` 的 commonMain 源码](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain)（`2cbbe81`），列出[文本输入](../src/lib.rs#L130)、[菜单](../src/lib.rs#L137)与[偏好行](../src/lib.rs#L145)的公开接口。偏好行和菜单的两张源码对照表覆盖该模块的 20 个 Kotlin 文件，其中 `StartActionSlot` 和 `DropdownEntriesContent` 是内部实现。基础行与选项来自 `miuix-ui`，玻璃下拉来自 `miuix-glass`。B20 所用的 `abf5e6d` 和后续的 `fd21be9` 都只有 19 个文件。两版的截图与回放不包含在 `bc8c16f` 加入对照的 `TextFieldPreference`。
+本文对照 Miuix [`miuix-preference` 的 commonMain 源码](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain)（`2cbbe81`），列出[文本输入](../src/lib.rs#L131)、[菜单](../src/lib.rs#L138)与[偏好行](../src/lib.rs#L146)的公开接口。偏好行和菜单的两张源码对照表覆盖该模块的 20 个 Kotlin 文件，其中 `StartActionSlot` 和 `DropdownEntriesContent` 是内部实现。基础行与选项来自 `miuix-ui`，玻璃下拉来自 `miuix-glass`。B20 所用的 `abf5e6d` 和后续的 `fd21be9` 都只有 19 个文件。两版的截图与回放不包含在 `bc8c16f` 加入对照的 `TextFieldPreference`。
 
 修改布尔值用 `SwitchPreference` 或 `CheckboxPreference`。在行内编辑单行文字用 `TextFieldPreference`。显示当前值用 `DropdownPreference`，只显示下拉箭头用 `DropdownMenu`。需要选择对话框时用 `SpinnerPreference::dialog`。已有触发器时，直接把它的 `Response` 交给 `DropdownPopup`。
 
@@ -9,16 +9,16 @@
 | 上游文件 | Rust 入口 | 用法 |
 | --- | --- | --- |
 | [SwitchPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SwitchPreference.kt#L44) | [SwitchPreference](../src/preferences.rs#L112) | 绑定 `&mut bool`。点击行或开关会切换一次，拖动开关的圆钮在松开时提交。通过 `changed()` 判断值是否改变。 |
-| [CheckboxPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/CheckboxPreference.kt#L46) | [CheckboxPreference](../src/preferences.rs#L292) | 绑定 `&mut bool`，也可用 `read_only(title, checked)`。`.indeterminate(true)` 显示混合状态，值改变后由调用方清除该标志。三态受控选择用 `controlled(title, state)`，根据 `clicked()` 更新外部状态。 |
-| [RadioButtonPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/RadioButtonPreference.kt#L50) | [RadioButtonPreference](../src/preferences.rs#L398) | 传入当前是否选中，在 `clicked()` 时由调用方更新选择。可用 `.clickable(false)` 保留选中配色并关闭行点击。 |
-| [ArrowPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/ArrowPreference.kt#L50) | [ArrowPreference](../src/preferences.rs#L486) | 可添加 `.value_text(...)`。默认可点击，`.clickable(false)` 保留箭头。`.show(ui, actions)` 的 `response` 表示行响应，`inner` 是尾部闭包返回值。 |
+| [CheckboxPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/CheckboxPreference.kt#L46) | [CheckboxPreference](../src/preferences.rs#L306) | 绑定 `&mut bool`，也可用 `read_only(title, checked)`。`.indeterminate(true)` 显示混合状态，值改变后由调用方清除该标志。三态受控选择用 `controlled(title, state)`，根据 `clicked()` 更新外部状态。 |
+| [RadioButtonPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/RadioButtonPreference.kt#L50) | [RadioButtonPreference](../src/preferences.rs#L412) | 传入当前是否选中，在 `clicked()` 时由调用方更新选择。可用 `.clickable(false)` 保留选中配色并关闭行点击。 |
+| [ArrowPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/ArrowPreference.kt#L50) | [ArrowPreference](../src/preferences.rs#L500) | 可添加 `.value_text(...)`。默认可点击，`.clickable(false)` 保留箭头。`.show(ui, actions)` 的 `response` 表示行响应，`inner` 是尾部闭包返回值。 |
 | [TextFieldPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/TextFieldPreference.kt#L58) | [TextFieldPreference](../src/input/preference.rs#L134) | 绑定 `&mut String`。点击标题或留白可聚焦输入框，`response.id` 是编辑器 ID，`response.rect` 覆盖整行。用 `changed()` 观察文本修改。 |
-| [SliderPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SliderPreference.kt#L84) | [SliderPreference](../src/preferences.rs#L556) 和 [RangeSliderPreference](../src/preferences.rs#L579) | [范围滑块](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SliderPreference.kt#L231)绑定 `&mut [f32; 2]`，单值滑块绑定 `&mut f32`。`.clickable()` 单独启用标题点击。 |
+| [SliderPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SliderPreference.kt#L84) | [SliderPreference](../src/preferences.rs#L570) 和 [RangeSliderPreference](../src/preferences.rs#L593) | [范围滑块](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/SliderPreference.kt#L231)绑定 `&mut [f32; 2]`，单值滑块绑定 `&mut f32`。`.clickable()` 单独启用标题点击。 |
 | [OverlayDropdownPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/OverlayDropdownPreference.kt#L58) | [DropdownPreference](../src/preferences/dropdown.rs#L41) | `new` 和 `from_items` 绑定索引。`from_entry` 取首个选中项，`from_entries` 合并各组选中值。`.show_value(false)` 只隐藏行尾的值。 |
 | [WindowDropdownPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/WindowDropdownPreference.kt#L56) | [DropdownPreference::window](../src/preferences/dropdown.rs#L149) | 在上述构造器后加 `.window(true)`，请求宿主提供窗口。 |
 | [OverlaySpinnerPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/OverlaySpinnerPreference.kt#L60) | [SpinnerPreference](../src/menus.rs#L607) 和 [SpinnerPreference::from_entry](../src/preferences/dropdown.rs#L217) | 支持图标、摘要和分组。默认弹出列表，`.dialog("完成")` 改为选择对话框。 |
 | [WindowSpinnerPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/WindowSpinnerPreference.kt#L57) | [SpinnerPreference::window](../src/menus.rs#L686) | `.window(true)` 适用于弹出列表，也能与 `.dialog(...)` 组合。 |
-| [internal/StartActionSlot.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/internal/StartActionSlot.kt#L16) | [choice_row](../src/preferences.rs#L230) | 前置控件和非空自定义前置内容各自带 5 个逻辑点的尾间距。空插槽不增加间距。 |
+| [internal/StartActionSlot.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/internal/StartActionSlot.kt#L16) | [choice_row](../src/preferences.rs#L244) | 前置控件和非空自定义前置内容各自带 5 个逻辑点的尾间距。空插槽不增加间距。 |
 
 ### 插槽、只读状态和 RTL
 
@@ -30,7 +30,7 @@
 
 开关、复选框、单选钮、箭头和两种滑块偏好行共享[行设置](../src/preferences.rs#L53)，尾部内容使用 `.end_actions(...)`。`.hold_down_state(true)` 保持按下效果，不触发点击。只读行保留正常配色。`ui.add_enabled(false, row)` 禁用整行及其子控件。
 
-开关行会[合并行与开关的响应](../src/preferences.rs#L179)。指针经过开关时整行有悬停反馈，点尾部的独立按钮不会切换开关。开关偏好行只提供可写绑定。显示只读开关可用下面的组合。
+开关行会[合并行与开关的响应](../src/preferences.rs#L193)。指针经过开关时整行有悬停反馈，点尾部的独立按钮不会切换开关。开关偏好行只提供可写绑定。显示只读开关可用下面的组合。
 
 ```rust
 use miuix::{egui, Preference, Switch};
@@ -44,7 +44,7 @@ fn sync_status(ui: &mut egui::Ui, synced: bool) {
 
 [行布局](../src/surfaces/measured.rs#L30)先测前置内容，再分配尾部与标题区。默认在非空插槽与标题之间留 8 个逻辑点。尾部从逻辑末端向标题排列，宽度上限是扣除前置区域和间距后可用宽度的 60%。[多行值和箭头](../src/preferences/end_actions.rs#L92)随内容一起测量。内置尾部值采用 `body2` 的字号，字重和行高继承 `main`。下拉值按逻辑末端对齐，导航箭头在 RTL 中镜像。箭头行和带箭头的滑块行在没有附加数值时，会把[较矮的自定义尾部控件](../src/preferences/end_actions/tests.rs#L474)与箭头垂直居中对齐。
 
-使用 `ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| { … })` 可验证从右到左的布局。`CheckboxLocation`、`RadioButtonLocation` 都是 [ChoiceLocation](../src/preferences.rs#L191) 的别名，默认 `Start` 在 RTL 下为右侧，`.location(ChoiceLocation::End)` 改到左侧。开关默认遵循阅读方向，`.reverse_direction(true)` 固定左侧为选中端，`false` 固定右侧。布局镜像不保证双向文字的字形和排版与 Compose 完全相同。
+使用 `ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| { … })` 可验证从右到左的布局。`CheckboxLocation`、`RadioButtonLocation` 都是 [ChoiceLocation](../src/preferences.rs#L205) 的别名，默认 `Start` 在 RTL 下为右侧，`.location(ChoiceLocation::End)` 改到左侧。开关默认遵循阅读方向，`.reverse_direction(true)` 固定左侧为选中端，`false` 固定右侧。布局镜像不保证双向文字的字形和排版与 Compose 完全相同。
 
 ### 单行输入与键盘
 
@@ -111,9 +111,9 @@ fn network_fields(
 
 单值与范围偏好行都接受 `.thickness(points)`、`.steps(n)`、`.key_points(&values)`、`.show_key_points(true)` 和 `.magnet_threshold(fraction)`。默认轨道厚度为 28 个逻辑点。`steps` 统计两端之间的停靠点，`0` 为连续调节。连续模式的指针操作可吸附到自定义关键值，默认阈值是整个范围的 2%。`.haptic_effect(...)` 选择轨道的触觉反馈，`.value_text(...)` 显示调用方提供的字符串，`.bottom_action(...)` 插在标题与轨道之间。
 
-- [单值滑块](../src/controls.rs#L1245)的 `.reverse_direction(true)` 会反转当前水平阅读方向。在 RTL 下开启反转后，值由左向右增加。
+- [单值滑块](../src/controls.rs#L1259)的 `.reverse_direction(true)` 会反转当前水平阅读方向。在 RTL 下开启反转后，值由左向右增加。
 - [范围滑块](../src/ranges.rs#L72)需要有限且严格递增的区间，两端点按下限、上限排列。两个滑块可重合，显示时会约束越界值，单纯绘制不会改写数组。它跟随阅读方向，没有单独的反转选项。
-- `.clickable()` 在标题区增加箭头。用 [`.show(ui)`](../src/preferences.rs#L739) 区分 `response.clicked()` 和 `inner.changed()`。要处理编辑结束，对[单值](../src/preferences.rs#L636)或[范围](../src/preferences.rs#L691)调用 `.show_with_finished(ui)`，读取 [SliderResponse](../src/controls.rs#L740)。点击当前值、已接受的拖动结束或被取消、键盘改变数值都可能报告 `finished`。它与数值是否改变是两件事。
+- `.clickable()` 在标题区增加箭头。用 [`.show(ui)`](../src/preferences.rs#L753) 区分 `response.clicked()` 和 `inner.changed()`。要处理编辑结束，对[单值](../src/preferences.rs#L650)或[范围](../src/preferences.rs#L705)调用 `.show_with_finished(ui)`，读取 [SliderResponse](../src/controls.rs#L754)。点击当前值、已接受的拖动结束或被取消、键盘改变数值都可能报告 `finished`。它与数值是否改变是两件事。
 
 ```rust
 use miuix::{egui, RangeSliderPreference};
@@ -130,7 +130,7 @@ fn price_range(ui: &mut egui::Ui, range: &mut [f32; 2]) -> bool {
 }
 ```
 
-只需要轨道时，直接使用 [Slider::show](../src/controls.rs#L1395) 或 [RangeSlider::show](../src/ranges.rs#L301)。此时直接读取 `result.response.changed()` 与 `result.finished`。
+只需要轨道时，直接使用 [Slider::show](../src/controls.rs#L1409) 或 [RangeSlider::show](../src/ranges.rs#L301)。此时直接读取 `result.response.changed()` 与 `result.finished`。
 
 ## 菜单、弹窗与对话框
 
@@ -195,7 +195,9 @@ fn columns(ui: &mut egui::Ui, visible: &mut [bool; 2]) {
 
 ### 键盘与两级菜单
 
-普通菜单打开时优先聚焦[首个已选且可用的选项](../src/menus.rs#L766)，没有时选择首个可用项。上下方向键循环移动焦点并跳过禁用项。按 Enter 或空格激活。[同一帧同时点击和确认](../src/menus/cascade/tests.rs#L695)时，级联菜单只激活点击的选项。级联菜单在从左到右的布局中按右方向键进入子菜单、左方向键返回，RTL 时左右键互换。子菜单展开时，按 Esc、返回键或点击面板外侧先[退回主菜单](../src/menus/cascade.rs#L630)。
+普通菜单打开时优先聚焦[首个已选且可用的选项](../src/menus.rs#L766)，没有时选择首个可用项。上下方向键循环移动焦点并跳过禁用项。按 Enter 或空格激活。[同一帧同时点击和确认](../src/menus/cascade/tests.rs#L695)时，级联菜单只激活点击的选项。级联菜单在从左到右的布局中按右方向键进入子菜单、左方向键返回，RTL 时左右键互换。子菜单展开时，按 Esc、返回键或点击面板外侧先[退回主菜单](../src/menus/cascade.rs#L633)。
+
+子菜单持有键盘焦点时，若父项被禁用，菜单会[退回主菜单并聚焦可用项](../src/menus/cascade/tests.rs#L1557)。若父项仍可用但子项已清空，焦点回到父项。此时同一帧的确认键不会选中新聚焦的选项。
 
 [CascadingDropdownResponse](../src/menus/icon.rs#L24) 的 `activated` 对一级叶子项返回 `Some((group, item, None))`，对子项返回 `Some((group, parent, Some(child)))`。`submenu` 记录当前展开子菜单的父项。级联菜单默认在激活叶子项后收起，即使有多组也如此。
 
@@ -288,12 +290,12 @@ fn sort_popup(ui: &mut egui::Ui, open: &mut bool, selected: &mut usize) {
 
 [Dialog::show_in_ui](../src/dialog/host.rs#L265) 和 [GlassDialog::show_in_ui](../src/glass_dialog.rs#L563) 配合 `.render_in_root_scaffold(false)` 可将遮罩限制在最近的 Scaffold，其他面板仍可交互。没有 Scaffold、只提供 `Context` 或启用独立窗口时使用整个视口。退场前保持调用方的界面标识稳定。
 
-默认 Overlay 由当前界面绘制。普通菜单、`ListPopup`、`BottomSheet` 和 `Dialog` 的 `.window(true)` 需要宿主配合。根视口在 `Context::run` 返回后立即读取一次 [`take_window_popup(&ctx)`](../src/menus.rs#L746)，其他视口各自调用 [`take_window_popup_for(&ctx, viewport_id)`](../src/menus.rs#L752)。请求按视口和绘制轮次隔离，读取会取走该帧标记。带动画的窗口对话框在退场过程中继续请求窗口。桌面示例由[宿主](../desktop/src/host.rs#L580)管理与主窗口客户区等大的 [Tauri 从属窗口](../desktop/src/host/dialog.rs#L38)。其他宿主需要自行实现窗口呈现。
+默认 Overlay 由当前界面绘制。普通菜单、`ListPopup`、`BottomSheet` 和 `Dialog` 的 `.window(true)` 需要宿主配合。根视口在 `Context::run` 返回后立即读取一次 [`take_window_popup(&ctx)`](../src/menus.rs#L746)，其他视口各自调用 [`take_window_popup_for(&ctx, viewport_id)`](../src/menus.rs#L752)。请求按视口和绘制轮次隔离，读取会取走该帧标记。带动画的窗口对话框在退场过程中继续请求窗口。桌面示例由[宿主](../desktop/src/host.rs#L639)管理与主窗口客户区等大的 [Tauri 从属窗口](../desktop/src/host/dialog.rs#L38)。其他宿主需要自行实现窗口呈现。
 
 ## 示例与验证范围
 
-- 在桌面示例的[组件分组](../desktop/src/routes.rs#L50)选择 **miuix-preference → Preferences**。上方是[偏好行](../desktop/src/examples.rs#L738)，下方是[菜单示例](../desktop/src/examples/preference_menus.rs#L169)。焦点移出输入框和滑块后按 End 到底部，在 **Cascading Menus** 中点击更多按钮，选择 **Sort by → Newest**。也可在子菜单中按 Esc 检查是否先返回一级。
-- 玻璃示例见 **miuix-glass → [Glass Component](../desktop/src/glass_page.rs#L680)**。独立[对话框示例](../desktop/src/examples/dialog.rs#L60)位于 **miuix-ui → Dialog**，可用 **GlassDialog → Show Another Dialog** 检查嵌套。
+- 在桌面示例的[组件分组](../desktop/src/routes.rs#L52)选择 **miuix-preference → Preferences**。上方是[偏好行](../desktop/src/examples.rs#L738)，下方是[菜单示例](../desktop/src/examples/preference_menus.rs#L169)。焦点移出输入框和滑块后按 End 到底部，在 **Cascading Menus** 中点击更多按钮，选择 **Sort by → Newest**。也可在子菜单中按 Esc 检查是否先返回一级。
+- 玻璃示例见 **miuix-glass → [Glass Component](../desktop/src/glass_page.rs#L686)**。独立[对话框示例](../desktop/src/examples/dialog.rs#L60)位于 **miuix-ui → Dialog**，可用 **GlassDialog → Show Another Dialog** 检查嵌套。
 - 输入行回归覆盖[编辑与菜单定位](../desktop/src/examples/preference_menu_tests.rs#L109)、[只读复制和禁用](../src/input/preference/tests_edit.rs#L312)、[RTL 数字与占位符](../src/input/preference/tests_visual.rs#L225)、[窄输入框内的数字](../src/input/preference/tests_visual.rs#L317)、[长标题换行](../src/input/preference/tests_visual.rs#L285)和 [AltGr 组合输入](../src/input/preference/tests_edit.rs#L529)。
 - 源码中的回归用例覆盖[只读与禁用](../src/preferences/interaction_tests.rs#L472)、[多行值与 RTL](../src/preferences/end_actions/tests.rs#L285)、[滑块结束事件](../src/preferences/interaction_tests.rs#L1345)、[开关拖动只提交一次](../src/preferences/interaction_tests.rs#L971)、[键盘切换和禁用](../src/preferences/interaction_tests.rs#L1112)、[触摸关闭不穿透](../src/menus/touch_tests.rs#L282)和[局部玻璃弹层的外围点击](../src/preferences/interaction_tests.rs#L416)。
 
@@ -306,7 +308,7 @@ cargo run --locked -p miuix-desktop -- --dialog-snapshots target/dialogs
 
 [菜单截图流程](../desktop/src/routes/menu_snapshots.rs#L128)通过指针事件操作普通和级联图标菜单，并检查窗口请求。[离线浏览工具](../tools/menu-gallery.py#L171)可将结果汇总为 HTML。[对话框截图流程](../desktop/src/routes/dialog_snapshots.rs#L316)覆盖 Preferences 的分组选项和独立长列表。两者采集的都是 Rust 离屏画面，无法单独验证与上游的像素差异、原生窗口焦点、层级或跨屏定位。
 
-[输入行离屏用例](../tools/compose-reference/controls.py#L104)覆盖两种主题。`preference-field` 点击 **Router**，提交“米”再按退格键删除。`preference-disabled` 点击 **Disabled**，检查它没有取得焦点。[Rust 回放](../desktop/src/demo/bar_snapshots/replay/controls.rs#L95)核对目标行与焦点，[Compose 探针](../tools/compose-reference/ControlProbe.kt#L65)通过语义操作在光标处插入已提交的文字。它们不验证系统候选窗或软键盘布局。Windows 桌面端另有[输入法事件处理](../desktop/src/events.rs#L220)和[候选窗定位](../desktop/src/host/ime.rs#L97)。
+[输入行离屏用例](../tools/compose-reference/controls.py#L104)覆盖两种主题。`preference-field` 点击 **Router**，提交“米”再按退格键删除。`preference-disabled` 点击 **Disabled**，检查它没有取得焦点。[Rust 回放](../desktop/src/demo/bar_snapshots/replay/controls.rs#L95)核对目标行与焦点，[Compose 探针](../tools/compose-reference/ControlProbe.kt#L65)通过语义操作在光标处插入已提交的文字。它们不验证系统候选窗或软键盘布局。Windows 桌面端另有[输入法事件处理](../desktop/src/events.rs#L244)和[候选窗定位](../desktop/src/host/ime.rs#L97)。
 
 在 B22 的 30 对输入偏好截图中，每对等权的整页平均绝对误差为 0.082，控件区域为 0.014。跳转到行时保留展开的标题，避免列表随标题额外上移。占位文字和已输入文字的比较见[字体测量](FONTS.md#玻璃底栏与输入文字)，全部操作见[控件回放](CONTROLS.md)。
 

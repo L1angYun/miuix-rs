@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::preview;
-use egui::{
-    Align, Color32 as C, Context, FontDefinitions, FontFamily, Frame, Layout, RichText, Ui, vec2,
-};
+use egui::{Align, Color32 as C, Context, FontFamily, Frame, Layout, RichText, Ui, vec2};
 use miuix::*;
 use std::path::Path;
 
@@ -72,105 +70,36 @@ fn fonts(ctx: &Context) {
 }
 
 fn install_fonts(ctx: &Context, chosen: Option<&Path>, read: impl Fn(&Path) -> Option<Vec<u8>>) {
-    use miuix::typography::{FontWeight, font_from_bytes};
-    // egui parses every registered face on first use, including optional
-    // weights. Skip damaged files before handing it the definitions.
-    let load = |path: &Path| font_from_bytes(read(path)?, 0);
-    let paths = [
-        "C:/Windows/Fonts/MiSans-Medium.ttf",
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    ];
-    if let Some((path, data, explicit)) = chosen
-        .into_iter()
-        .map(|p| (p, true))
-        .chain(paths.into_iter().map(|s| (Path::new(s), false)))
-        .find_map(|(p, explicit)| load(p).map(|data| (p, data, explicit)))
-    {
-        let mut fonts = FontDefinitions::default();
-        fonts.font_data.insert("CJK".into(), data.into());
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            let stack = fonts.families.entry(family.clone()).or_default();
-            if family == FontFamily::Proportional {
-                stack.insert(0, "CJK".into());
-            } else {
-                stack.push("CJK".into());
-            }
+    let Some((mut fonts, explicit)) = crate::fonts::load(chosen, &read) else {
+        return;
+    };
+    let load = |path: &Path| miuix::typography::font_from_bytes(read(path)?, 0);
+    if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Demibold.ttf")) {
+        fonts
+            .font_data
+            .insert("MiSans-Demibold".into(), data.into());
+        let mut subtitle = vec!["MiSans-Demibold".into(), "CJK".into()];
+        if fonts.font_data.contains_key(crate::fonts::CJK_FALLBACK) {
+            subtitle.push(crate::fonts::CJK_FALLBACK.into());
         }
-        if let Some(data) = load(Path::new("C:/Windows/Fonts/seguisym.ttf")) {
-            fonts.font_data.insert("Symbols".into(), data.into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push("Symbols".into());
-        }
-        if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Demibold.ttf")) {
-            fonts
-                .font_data
-                .insert("MiSans-Demibold".into(), data.into());
-            fonts.families.insert(
-                FontFamily::Name("Miuix Subtitle".into()),
-                vec!["MiSans-Demibold".into(), "CJK".into()],
-            );
-        }
-        let mut text = fonts.families[&FontFamily::Proportional].clone();
-        // ForegroundBlurDemo alone requests Black. Use an explicit MIUIX_FONT
-        // as-is, otherwise prefer Heavy if installed. Leaving the family
-        // unregistered falls back to the ordinary bold typography stack.
-        let foreground = crate::effects::foreground_family();
-        if explicit {
-            fonts.families.insert(foreground, text.clone());
-        } else if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Heavy.ttf")) {
-            fonts.font_data.insert("MiSans-Heavy".into(), data.into());
-            let mut stack = text.clone();
-            stack.insert(0, "MiSans-Heavy".into());
-            fonts.families.insert(foreground, stack);
-        }
-        if path.ends_with("MiSans-Medium.ttf") {
-            fonts
-                .families
-                .insert(miuix::typography::navigation_family(), text.clone());
-            fonts
-                .families
-                .insert(FontWeight::Medium.family(), text.clone());
-            fonts
-                .families
-                .insert(FontWeight::Normal.family(), text.clone());
-            // A single explicit font also overrides the control face. Keep
-            // the text scale and navigation captions on the system stack.
-            if !explicit && let Some(data) = load(&path.with_file_name("MiSans-Regular.ttf")) {
-                fonts.font_data.insert("MiSans-Regular".into(), data.into());
-                let mut regular = text.clone();
-                regular.insert(0, "MiSans-Regular".into());
-                fonts
-                    .families
-                    .insert(miuix::typography::control_family(), regular);
-            }
-        }
-        if path.ends_with("MiSans-Medium.ttf")
-            && !explicit
-            && let Some(data) = load(&path.with_file_name("MiSans-Semibold.ttf"))
-        {
-            fonts
-                .font_data
-                .insert("MiSans-Semibold".into(), data.into());
-            let mut stack = text.clone();
-            stack.insert(0, "MiSans-Semibold".into());
-            fonts.families.insert(FontWeight::Semibold.family(), stack);
-        }
-        if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Bold.ttf")) {
-            fonts.font_data.insert("MiSans-Bold".into(), data.into());
-            text.insert(0, "MiSans-Bold".into());
-            fonts.families.insert(FontWeight::Bold.family(), text);
-        }
-        ctx.set_fonts(fonts);
+        fonts
+            .families
+            .insert(FontFamily::Name("Miuix Subtitle".into()), subtitle);
     }
+    let text = fonts.families[&FontFamily::Proportional].clone();
+    // ForegroundBlurDemo alone requests Black. Use an explicit MIUIX_FONT
+    // as-is, otherwise prefer Heavy if installed. Leaving the family
+    // unregistered falls back to the ordinary bold typography stack.
+    let foreground = crate::effects::foreground_family();
+    if explicit {
+        fonts.families.insert(foreground, text);
+    } else if let Some(data) = load(Path::new("C:/Windows/Fonts/MiSans-Heavy.ttf")) {
+        fonts.font_data.insert("MiSans-Heavy".into(), data.into());
+        let mut stack = text;
+        stack.insert(0, "MiSans-Heavy".into());
+        fonts.families.insert(foreground, stack);
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn title(ui: &mut Ui, s: &str) {
@@ -651,7 +580,7 @@ mod tests {
     #[test]
     fn only_a_usable_font_override_disables_the_system_weight_search() {
         use miuix::typography::{FontWeight, control_family};
-        let defaults = FontDefinitions::default();
+        let defaults = egui::FontDefinitions::default();
         let valid = &defaults.font_data["Hack"].font;
         for available in [false, true] {
             let ctx = Context::default();

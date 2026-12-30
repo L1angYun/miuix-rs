@@ -636,6 +636,68 @@ fn corner_button(pos: egui::Pos2, pressed: bool) -> Event {
 }
 
 #[test]
+fn clipped_window_sheet_row_does_not_activate_behind_the_frame() {
+    let window = input(420., None).screen_rect.unwrap();
+    let frame = crate::WindowComponentFrame {
+        bottom_corner_radius: 40.,
+        ..Default::default()
+    };
+    let corner = window.left_bottom() + vec2(3., -3.);
+    let visible = window.left_bottom() + vec2(60., -3.);
+    assert!(frame.clipped_corner(window, corner));
+    assert!(!frame.clipped_corner(window, visible));
+    for (pos, allow, split, cancel) in [
+        (corner, true, false, false),
+        (corner, true, true, false),
+        (corner, false, true, false),
+        (corner, true, true, true),
+        (visible, true, true, false),
+    ] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let mut draw = |events| {
+            let mut raw = input(420., None);
+            raw.events = events;
+            let mut result = None;
+            let _ = ctx.run(raw, |ctx| {
+                let sheet = BottomSheet::new("corner row")
+                    .window(true)
+                    .window_frame(frame)
+                    .allow_dismiss(allow)
+                    .inside_margin(Vec2::ZERO)
+                    .show(ctx, &mut open, |ui| {
+                        ui.allocate_response(vec2(ui.available_width(), 80.), Sense::click())
+                    });
+                result = Some((sheet.dismiss_requested, sheet.inner.unwrap()));
+            });
+            result.unwrap()
+        };
+        for _ in 0..3 {
+            draw(vec![]);
+        }
+        assert!(draw(vec![]).1.interact_rect.contains(pos));
+        let mut events = vec![Event::PointerMoved(pos), corner_button(pos, true)];
+        if split {
+            draw(std::mem::take(&mut events));
+        }
+        if cancel {
+            draw(vec![Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase: egui::TouchPhase::Cancel,
+                pos,
+                force: None,
+            }]);
+        }
+        events.push(corner_button(pos, false));
+        let (dismissed, row) = draw(events);
+        assert_eq!(row.clicked(), pos == visible);
+        assert_eq!(dismissed, pos == corner && allow && !cancel);
+    }
+}
+
+#[test]
 fn rounded_window_frame_filters_handle_and_list_grabs_but_not_an_inside_drag() {
     let outer = input(420., None).screen_rect.unwrap();
     let corner = outer.left_top() + vec2(3., 3.);

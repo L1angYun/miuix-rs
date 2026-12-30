@@ -283,6 +283,7 @@ fn indication_settled(x: f32, v: f32, damping: f32, stiffness: f32) -> bool {
 pub(crate) struct Indication {
     motion: Motion,
     active: [bool; 4],
+    pointer_origin: Option<egui::Pos2>,
     release: Option<f64>,
     spring: (f32, f32),
 }
@@ -401,6 +402,8 @@ impl Indication {
         } else {
             PressInput::read(response)
         };
+        let held_release = matches!(source, IndicationSource::Button { .. })
+            && input.held_release(response, &mut s.pointer_origin);
         let down = s.motion.pressed(input, response.rect, frame);
         // A completed press stays visible for 200 ms. Cancellations, including
         // drags away from the button, do not start a release timer.
@@ -408,7 +411,8 @@ impl Indication {
             s.release = None;
         }
         if response.enabled()
-            && (response.clicked_by(egui::PointerButton::Primary)
+            && (held_release
+                || response.clicked_by(egui::PointerButton::Primary)
                 || s.motion.tap_frame == Some(frame)
                 || (key_up && response.has_focus() && s.active[0] && !down && s.release.is_none()))
         {

@@ -14,7 +14,9 @@ fn covers(ui: &Ui, rect: Rect) -> bool {
     px(bounds.min) == px(screen.min) && px(bounds.max) == px(screen.max)
 }
 
-pub(crate) fn begin_search_fade(ui: &Ui, bounds: Rect, opacity: f32) -> bool {
+/// Mark the start of a full-window search fade. Pair a successful start with
+/// [`end_search_fade`] after painting the search surface.
+pub fn begin_search_fade(ui: &Ui, bounds: Rect, opacity: f32) -> bool {
     if opacity <= 0. || !ui.is_enabled() || ui.opacity() != 1. || !covers(ui, bounds) {
         return false;
     }
@@ -24,7 +26,8 @@ pub(crate) fn begin_search_fade(ui: &Ui, bounds: Rect, opacity: f32) -> bool {
     true
 }
 
-pub(crate) fn end_search_fade(ui: &Ui) {
+/// Complete a search fade started by [`begin_search_fade`].
+pub fn end_search_fade(ui: &Ui) {
     let rect = ui.max_rect();
     if covers(ui, rect) && ui.opacity() > 0. && ui.opacity() < 1. {
         let surface = miuix::Colors::of(ui).surface;

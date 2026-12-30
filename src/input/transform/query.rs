@@ -90,6 +90,14 @@ pub fn edit_query(
             i.events.iter().any(|event| match event {
                 Event::Ime(_) => true,
                 Event::Text(s) => s.contains(['\r', '\n']),
+                // An Enter held after accepting a candidate can repeat in
+                // a batch without IME events. Let the same filter distinguish
+                // a fresh Search action from repeats and app shortcuts.
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                } => true,
                 Event::Key {
                     key: Key::ArrowLeft | Key::ArrowRight,
                     pressed: true,
@@ -152,8 +160,6 @@ pub fn edit_query(
     } else if out.response.has_focus() {
         remember_offset(ui, id, out.galley_pos.x - out.text_clip_rect.left());
     }
-    let submitted = enabled
-        && out.response.has_focus()
-        && (submitted || ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)));
+    let submitted = enabled && out.response.has_focus() && submitted;
     (out.response, submitted, pending)
 }

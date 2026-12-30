@@ -127,7 +127,9 @@ impl Pressable {
                 i.pointer.primary_released(),
             )
         });
-        let up = released && !input.pointer_cancelled && self.valid_release(hit);
+        let up = released
+            && !input.pointer_cancelled
+            && Self::valid_release(hit, self.active.as_ref().and_then(|s| s.down));
         if hit.dragged()
             || hit.drag_stopped()
             || (!up && (!hit.contains_pointer() || !input.pointer_down))
@@ -167,8 +169,7 @@ impl Pressable {
     // A hold may outlive egui's click timeout. Conversely, egui may report
     // a click if the first large displacement arrives in the up event.
     // Evaluate the gesture up to that event, not the end of the frame.
-    fn valid_release(&self, hit: &Response) -> bool {
-        let mut start = self.active.as_ref().and_then(|s| s.down);
+    fn valid_release(hit: &Response, mut start: Option<Pos2>) -> bool {
         let ctx = &hit.ctx;
         let limit = ctx.options(|o| o.input_options.max_click_dist);
         let release = ctx.input(|i| {
@@ -208,6 +209,31 @@ impl Pressable {
             .layer_transform_from_global(hit.layer_id)
             .map_or(pos, |t| t * pos);
         hit.interact_rect.contains(local)
+    }
+}
+
+impl PressInput {
+    // egui stops reporting clicks after max_click_duration. A stationary
+    // press still emits a visual Release in Miuix, without a new activation.
+    pub(crate) fn held_release(&self, hit: &Response, origin: &mut Option<Pos2>) -> bool {
+        if self.pointer_down {
+            if self.pointer_start.is_some() {
+                *origin = hit.ctx.input(|i| i.pointer.press_origin());
+            }
+            return false;
+        }
+        let Some(start) = origin.take() else {
+            return false;
+        };
+        !self.pointer_cancelled
+            && hit.sense.senses_click()
+            && !hit.dragged()
+            && !hit.drag_stopped()
+            && hit
+                .ctx
+                .input(|i| i.pointer.primary_released() && !i.pointer.primary_clicked())
+            && hit.ctx.memory(|m| m.allows_interaction(hit.layer_id))
+            && Pressable::valid_release(hit, Some(start))
     }
 }
 

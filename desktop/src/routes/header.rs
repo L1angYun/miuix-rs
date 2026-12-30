@@ -6,8 +6,8 @@ use super::{Destination, NESTED_ROUTE};
 use egui::{Id, Rect, ScrollArea, Sense, TextureId, Ui, UiBuilder, Vec2, vec2};
 use miuix::appbar::{TopAppBarScroll, TopAppBarState};
 use miuix::{
-    Colors, GlassTopAppBar, IconButton, LazyListScrollAdapter, ScrollEndHaptic, Symbol, TopAppBar,
-    VerticalScrollAdapter, VerticalScrollBar,
+    Colors, GlassTopAppBar, IconButton, LazyListScrollAdapter, LineWheel, ScrollEndHaptic, Symbol,
+    TopAppBar, VerticalScrollAdapter, VerticalScrollBar,
 };
 
 #[cfg(test)]
@@ -17,12 +17,11 @@ mod input_tests;
 mod measure;
 #[cfg(test)]
 mod tests;
-mod wheel;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TitleMotion {
     state: TopAppBarState,
-    wheel: wheel::Wheel,
+    wheel: LineWheel,
     boundary: ScrollEndHaptic,
     corrected_velocity: f32,
     // scrollToItem moves just the list. Keep its displacement out of the

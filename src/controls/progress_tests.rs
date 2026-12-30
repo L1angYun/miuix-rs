@@ -187,6 +187,48 @@ fn indeterminate_ring_rotation_and_sweep_have_separate_periods() {
 }
 
 #[test]
+fn faded_indeterminate_ring_matches_a_single_translucent_stroke() {
+    let inherited = Context::default();
+    let explicit = Context::default();
+    let arc = |ctx: &Context, time, opacity, color| {
+        let (_, shapes) = frame(ctx, time, || {
+            move |ui: &mut Ui| {
+                ui.multiply_opacity(opacity);
+                ui.add(
+                    ProgressIndicator::indeterminate()
+                        .circular()
+                        .background_color(Color32::TRANSPARENT)
+                        .foreground_color(color),
+                )
+            }
+        });
+        assert!(!shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Circle(c) if c.fill != Color32::TRANSPARENT)));
+        shapes
+            .into_iter()
+            .find_map(|s| match s.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            })
+            .expect("the arc and its caps must share a mesh")
+    };
+    // Follow both sweep extremes and a rotation wrap while the parent fades.
+    for (time, opacity) in [(0., 0.25), (0.8, 0.5), (1., 0.75), (1.6, 0.5)] {
+        let color = Color32::RED.gamma_multiply(opacity);
+        let a = arc(&inherited, time, opacity, Color32::RED);
+        let b = arc(&explicit, time, 1., color);
+        assert_eq!(a.indices, b.indices);
+        assert_eq!(a.vertices.len(), b.vertices.len());
+        assert!(a.vertices.iter().any(|v| v.color == color));
+        for (a, b) in a.vertices.iter().zip(&b.vertices) {
+            assert_eq!(a.pos, b.pos);
+            // Opacity and feather coverage can round in opposite orders.
+            assert!(a.color.a().abs_diff(b.color.a()) <= 1);
+        }
+    }
+}
+
+#[test]
 fn transparent_motion_keeps_its_phase_without_scheduling_invisible_frames() {
     let ctx = Context::default();
     let bar = |color| {

@@ -279,6 +279,7 @@ impl egui::cache::CacheTrait for Wheels {
 #[derive(Default)]
 struct PickerState {
     sync: ValueSync,
+    bounds: (i32, i32),
     drag: f64,
     // Keep the unrounded remainder in points across physical input packets.
     // Only animation and painting use a fractional number of rows.
@@ -602,10 +603,12 @@ impl Widget for NumberPicker<'_> {
         let width = self.width.min(ui.available_width().max(0.0));
         let width = if width.is_finite() { width } else { 112. };
         let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), sense);
-        // A date picker can change its range every time the month changes.
-        // Keep one state slot per wheel, invalidating its preview in place.
+        // Compose reads the latest bounds at onDragStarted. A controlled
+        // date column can change its last day after DOWN but before slop.
+        // Preserve the pointer in that case, never the old scroll position.
         let id = response.id.with("number_picker");
-        let config = id.with((lo, hi, wheel.wrap, pitch.to_bits(), half, self.controlled));
+        let fixed_bounds = (!self.controlled).then_some((lo, hi));
+        let config = id.with((fixed_bounds, wheel.wrap, pitch.to_bits(), half));
         if self.controlled {
             self.binding.set_controlled();
         }
@@ -613,9 +616,9 @@ impl Widget for NumberPicker<'_> {
         let frame = ui.ctx().cumulative_frame_nr();
         let now = ui.input(|i| i.time);
         let animate = ui.style().animation_time > 0.;
-        let mut state = ui
-            .memory_mut(|m| m.caches.cache::<Wheels>().take(id, config))
-            .unwrap_or_else(|| PickerState::new(bound));
+        let cached = ui.memory_mut(|m| m.caches.cache::<Wheels>().take(id, config));
+        let range_changed = cached.as_ref().is_some_and(|s| s.bounds != (lo, hi));
+        let mut state = cached.unwrap_or_else(|| PickerState::new(bound));
         // As with Modifier.draggable(Vertical), capture the gesture on the
         // first vertical movement past slop. The helper also preserves the
         // last movement when it and pointer-up arrive in the same packet.
@@ -662,12 +665,17 @@ impl Widget for NumberPicker<'_> {
         // Only abort an accepted drag. A cancelled touch elsewhere or below
         // slop must not roll back a fling that was already in progress.
         let cancelled = cancelled || (state.last_y.is_some() && drag.is_none());
-        if !active || cancelled || frame.wrapping_sub(state.frame) > 1 {
-            state = PickerState::new(bound);
-        } else if state
-            .sync
-            .cancels_motion(bound, self.controlled && state.last_y.is_some(), false)
+        if !active
+            || cancelled
+            || frame.wrapping_sub(state.frame) > 1
+            || (range_changed && state.last_y.is_some())
         {
+            state = PickerState::new(bound);
+        } else if state.sync.cancels_motion(
+            bound,
+            self.controlled && state.last_y.is_some(),
+            range_changed,
+        ) {
             // A correction can end the previous fling while the next
             // touch is still below slop. Compose's onDragStarted then
             // takes the new model as its origin without another DOWN.
@@ -679,6 +687,7 @@ impl Widget for NumberPicker<'_> {
             };
         }
         state.frame = frame;
+        state.bounds = (lo, hi);
         let owns_press = state.held || (pressed && response.is_pointer_button_down_on());
         let drag = drag.filter(|_| owns_press);
         let dragging = drag.is_some_and(|p| !p.released);

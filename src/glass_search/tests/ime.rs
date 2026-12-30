@@ -21,7 +21,7 @@ fn results_see_only_commits_and_cancelling_restores_a_backward_selection() {
             Event::Ime(ImeEvent::Preedit("ni".into())),
         ],
         vec![Event::Ime(ImeEvent::Preedit("nin".into()))],
-        vec![key(Key::Enter)],
+        vec![key(Key::Enter), key_up(Key::Enter)],
         vec![
             Event::Ime(ImeEvent::Preedit(String::new())),
             Event::Ime(ImeEvent::Disabled),
@@ -45,6 +45,7 @@ fn results_see_only_commits_and_cancelling_restores_a_backward_selection() {
             Event::Ime(ImeEvent::Commit("你".into())),
             Event::Ime(ImeEvent::Disabled),
             key(Key::Enter),
+            key_up(Key::Enter),
         ])
         .unwrap();
     assert_eq!(r.inner, "A你B");
@@ -65,7 +66,12 @@ fn a_mark_does_not_cross_escape_focus_loss_or_reopening() {
     let blurred = scene.frame(vec![]).unwrap();
     assert!(!blurred.field.has_focus() && blurred.inner.is_empty());
     blurred.field.request_focus();
-    assert!(scene.frame(vec![key(Key::Enter)]).unwrap().submitted);
+    assert!(
+        scene
+            .frame(vec![key(Key::Enter), key_up(Key::Enter)])
+            .unwrap()
+            .submitted
+    );
     scene.frame(mark());
     scene.open = false;
     assert!(scene.frame(vec![]).is_none());

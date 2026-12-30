@@ -50,6 +50,11 @@ use egui::{
 ///   from top left in pixels, and a blend factor in 0–1.
 /// * `miuix_edge_curve(depth, power)` and `miuix_edge_slope(depth, power)`
 ///   take normalized depth and positive power.
+/// * `miuix_glass_shadow(local, profile, shadow_params, color)` returns
+///   premultiplied RGBA for source-over blending behind the panel. Pass
+///   the two rows of [crate::GlassShadow::shader_uniforms] after `profile`.
+///   Translate the drawing bounds by `shadow_params.xy` and expand them
+///   by `shadow_params.z`. Keep `local` relative to the original panel.
 /// * `miuix_glass_rim(local, profile, edge, light, intensities, surface)`
 ///   returns premultiplied RGBA for additive blending. Supply `edge` as
 ///   (width in layer pixels, power, opacity), `light` as (direction.xyz,

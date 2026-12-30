@@ -583,7 +583,15 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     }
     let mut state = stored.unwrap_or_default();
     let was_visible = state.motion.open;
-    let allowed = response.enabled() && host.bounds.is_positive();
+    // Match ListPopup: use the client for both measured panels and the
+    // frozen exit. Keep the title strip inside the window's input barrier.
+    let mut screen = host.bounds;
+    if host.window
+        && let Some(frame) = crate::WindowComponentFrame::of(ui)
+    {
+        screen = screen.intersect(frame.bounds(ctx.screen_rect()));
+    }
+    let allowed = response.enabled() && screen.is_positive();
     let external_close = requested == Some(false) && !clicked;
     let opening = !was_open && (clicked || (requested == Some(true) && !state.motion.open));
     let rows = if allowed && !external_close && (opening || was_open) {
@@ -606,6 +614,11 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     };
     let morph_back = if child_back { back } else { 0. };
     let back_requested = std::mem::take(&mut state.back_requested);
+    let displayed_parent = state
+        .displayed
+        .and_then(|index| rows.iter().find(|r| r.index == index && r.item.enabled));
+    let invalid_child = state.displayed.is_some()
+        && displayed_parent.is_none_or(|row| row.item.children.is_empty());
     if rows.is_empty() || (was_open && clicked) {
         dismiss_requested = was_open && clicked && !rows.is_empty();
         if was_open || state.motion.open {
@@ -624,10 +637,20 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
                     || (has_child && i.consume_key(Modifiers::NONE, reverse))
             });
         // A release belongs to the previous frame's visible hit map.
-        let outside = host
-            .tap_on(ctx, Some(input))
-            .is_some_and(|p| state.input_bounds.is_some_and(|bounds| !bounds.contains(p)));
-        if dismiss || outside {
+        let outside = host.tap_on(ctx, Some(input)).is_some_and(|p| {
+            !screen.contains(p) || state.input_bounds.is_some_and(|bounds| !bounds.contains(p))
+        });
+        // A live data update can remove the focused submenu. Treat this like
+        // Back only while this menu owns focus, so a pending confirmation
+        // cannot activate the row that replaces the child.
+        let restore_focus = has_child
+            && invalid_child
+            && host.takes_back(ctx)
+            && ctx
+                .memory(|m| m.focused())
+                .and_then(|focused| ctx.read_response(focused))
+                .is_some_and(|hit| hit.layer_id == input);
+        if dismiss || outside || restore_focus {
             if has_child || controlled {
                 // Both a restored parent and a controlled menu still draw live
                 // rows. Do not activate a row while requesting dismissal.
@@ -640,7 +663,10 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
                     }
                 });
             }
-            if has_child {
+            if has_child && displayed_parent.is_none() {
+                // The old parent is disabled or gone. Focus a live primary row.
+                state.focus_pending = true;
+            } else if has_child {
                 state.collapse(ctx, id);
             } else {
                 dismiss_requested = true;
@@ -649,7 +675,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             // Release the live hit targets on this pass, before registering
             // the fading picture. The next tap must reach the underlying UI.
             if let Some(parent) = state.open {
-                if let Some(row) = rows.iter().find(|r| r.index == parent && r.item.enabled) {
+                if let Some(row) = displayed_parent {
                     let children = Items::Single(row.item.children).rows(None);
                     activated = popup_activation(ui, id.with("children"), children)
                         .map(|child| (parent.0, parent.1, Some(child.index.1)));
@@ -672,13 +698,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     }
 
     let mut expanded = host.is_open(ctx);
-    if expanded
-        && state.displayed.is_some_and(|key| {
-            !rows
-                .iter()
-                .any(|r| r.index == key && r.item.enabled && !r.item.children.is_empty())
-        })
-    {
+    if expanded && invalid_child {
         state.displayed = None;
         state.open = None;
         state.release_child(ctx);
@@ -694,7 +714,6 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         state.displayed = None;
         state.release_child(ctx);
     }
-    let screen = host.bounds;
     let entering_back = if child_back { 0. } else { back };
     if expanded {
         host.keep_open(ctx);
@@ -715,19 +734,20 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         let selected = Area::new(layer.id)
             .order(Order::Foreground)
             .movable(false)
-            .fixed_pos(screen.min)
+            .fixed_pos(host.bounds.min)
             .constrain(false)
             .fade_in(false)
-            .default_size(screen.size())
+            .default_size(host.bounds.size())
             .sense(Sense::click())
             .show(ctx, |area| {
-                area.set_min_size(screen.size());
-                area.set_clip_rect(screen);
-                super::block_popup_background(area, id, screen);
+                area.set_min_size(host.bounds.size());
+                area.set_clip_rect(host.bounds);
+                super::block_popup_background(area, id, host.bounds);
                 let mut content = area.new_child(
                     crate::Squircle::of(ui)
                         .attach(UiBuilder::new().layer_id(input).max_rect(screen)),
                 );
+                content.shrink_clip_rect(screen);
                 super::with_owner_text_styles(ui, &mut content, |panel| {
                     state.layout(panel, &response, placement, popup.provider, rows, items)
                 })
@@ -813,7 +833,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
     }
     let submenu = state.open.filter(|_| expanded);
     if !state.motion.finished() {
-        if host.window {
+        if host.window && screen.is_positive() {
             request_window(ctx);
         }
         let colors = Colors::of(ui);

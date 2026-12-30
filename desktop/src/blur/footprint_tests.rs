@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use crate::events::Input;
 use crate::gpu::Gpu;
 use egui::{Color32, Mesh, Pos2, pos2, vec2};
 
@@ -102,7 +103,7 @@ fn final_shared_capture_matches_full_replay_with_a_halo_only_extension() -> crat
         gpu.blur
             .get_or_insert_with(|| Blur::new(&gpu.device))
             .full_region = full;
-        let frame = ctx.run(crate::Input::default().take(size, density, 0.), |ctx| {
+        let frame = ctx.run(Input::default().take(size, density, 0.), |ctx| {
             let p = ctx.layer_painter(egui::LayerId::background());
             p.rect_filled(screen, 0., Color32::BLACK);
             if extend {
@@ -166,7 +167,7 @@ fn retained_progressive_and_shared_captures_match_fresh_targets_after_resize()
                 blur.release(&mut gpu.renderer);
             }
             blur.full_region = fresh;
-            let output = ctx.run(crate::Input::default().take(size, density, 0.), |ctx| {
+            let output = ctx.run(Input::default().take(size, density, 0.), |ctx| {
                 let p = ctx.layer_painter(egui::LayerId::background());
                 let mut stripes = Mesh::default();
                 for x in 0..w {

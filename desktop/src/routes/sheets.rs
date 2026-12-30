@@ -148,7 +148,7 @@ impl Classic {
         if !window {
             panel = panel.dim_color(colors.window_dimming.to_opaque().gamma_multiply(0.2));
         }
-        let result = panel.show(ui.ctx(), &mut self.open, |ui| {
+        let result = panel.show_in_ui(ui, &mut self.open, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             ui.add(SmallTitle::new("Settings").inset(16.));
             settings_card(ui, |ui| {

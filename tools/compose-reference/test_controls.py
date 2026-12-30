@@ -15,6 +15,23 @@ import controls as c
 
 
 class ControlTests(unittest.TestCase):
+    def test_boundary_inputs_are_independent_of_the_standard_scenes(self):
+        files, regions, frames = c.batch(c.BOUNDARIES)
+        self.assertEqual(set(regions), set(frames))
+        self.assertEqual(len(frames), 2 * (6 + 2 * 12 + 8))
+        self.assertTrue({s.name for s in c.BOUNDARIES}.isdisjoint(s.name for s in c.CASES))
+        for case in c.BOUNDARIES:
+            self.assertEqual(files[f"light-{case.name}.tsv"], files[f"dark-{case.name}.tsv"])
+        switch = [files[f"light-switch-back{n}.tsv"].splitlines() for n in (18, 19)]
+        diffs = [(a.split("\t"), b.split("\t")) for a, b in zip(*switch, strict=True) if a != b]
+        self.assertEqual([row[0][3] for row in diffs], ["Move", "Release"])
+        for a, b in diffs:
+            self.assertEqual(a[:4] + a[5:], b[:4] + b[5:])
+            self.assertEqual(int(b[4]) - int(a[4]), 1)
+        self.assertEqual(frames["dark-sheet-lock-blocked"], 153)
+        self.assertEqual(frames["light-sheet-lock-reopened"], 258)
+        self.assertEqual(frames["dark-color-hue-settled"], 60)
+
     def test_batch_has_one_capture_per_name_and_shared_clock(self):
         files, regions, frames = c.batch(c.CASES)
         scenes = files.pop("scenes.tsv").splitlines()

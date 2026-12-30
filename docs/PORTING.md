@@ -1,8 +1,8 @@
 # 迁移范围与实测记录
 
-B23 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B24 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
-从 B22 升级时，先核对[默认行为变化](#从-b22-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
+从 B23 升级时，先核对[接入和默认行为变化](#从-b23-升级)。[组件对照表](COVERAGE.md)列出 Kotlin 组件与 Rust 入口，[基础接口与平台差异](FOUNDATIONS.md)和[补充清单](ADDITIONAL.md)说明需要宿主接入的功能。[文本输入偏好行](#文本输入偏好行)提供表单焦点与键盘操作示例。
 
 [手机截图比较](#截图比较)保留 B22 的测量结果。[桌面对照](DESKTOP.md)、[控件关键帧](CONTROLS.md)、[手势回放](GESTURES.md)和[性能记录](PERFORMANCE.md)分别说明各自的采样条件。复测时请核对上游提交、程序摘要和输入轨迹。版本变更见[迭代记录](ITERATIONS.md)。
 
@@ -72,6 +72,14 @@ B23 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix
 | 嵌入 egui 应用 | [工作区](../Cargo.toml)默认构建 `miuix`。组件库采用 Rust 2024，直接使用[重新导出的 `miuix::egui`](../src/lib.rs) 即可。另行依赖 egui 时请与本库的 0.32.3 保持一致，避免不同版本的 `Ui` 和 `Response` 混用。宿主需在首帧前设置含目标语言字形的字体 |
 | 启动桌面示例 | 安装 Rust stable 和 [Tauri 桌面构建依赖](https://v2.tauri.app/start/prerequisites/)，用 `cargo run --release --locked -p miuix-desktop`。原生窗口通过 [`wry_plugin`](../desktop/src/host.rs) 接入渲染器。[桌面清单](../desktop/Cargo.toml)启用 `unstable` 接口并固定 `tauri` 与 `tauri-runtime` 为 2.13.1，`tauri-runtime-wry` 为 2.14.0。升级时一起核对这三项和锁文件 |
 | 检查移植 | [Windows CI](../.github/workflows/check.yml)单独构建库，用仅显式链接 `miuix` 的 rustdoc 检查库首页与 README 示例，再运行工作区测试和 Clippy。离屏 GPU 检查和 Compose 对照的命令见[复现](#复现) |
+
+### 从 B23 升级
+
+- 已有 Tauri 2 应用可以把 `miuix-desktop` 作为库依赖，关闭默认 `demo` 功能。在原有的 `setup` 中用 `miuix_tauri::NativeWindow::attach` 挂载原生窗口。窗口内容使用同一份 `miuix_tauri::miuix`，无需移植示例路由。接口、保留标签、生命周期和限制见[接入指南](TAURI.md)。
+- 后台线程可持有 `NativeWake` 请求重绘。隐藏或最小化后若由宿主重新显示窗口，调用 `visibility_changed`。弹层与主表面共用窗口内的 egui 上下文。隐藏预热不会要求弹层获取焦点。
+- 需要上游 Windows 行滚轮效果时使用 `line_wheel`。触摸板的点位移保留原来的单位。自绘滚动容器可用 `OverscrollObserver` 观察偏移变化，详见[滚动接口](../src/scaffold/overscroll.rs)。
+- 搜索展开或转场时，暂时冻结输入与显示禁用色分开处理。用鼠标回拖开关时，轻微位移更早跟手，触摸仍有独立阈值。跨显示器缩放会中断当前指针序列。
+- [上游声明索引](API_INDEX.md)列出纳入核对的源码文件与表格入口。能在表里找到一个文件，只说明已定位它的实现范围。视觉和交互的实测范围另见[同帧对照](DESKTOP.md)、[边界测试](CONTROLS.md#b24-关键帧与边界)和[单指回放](GESTURES.md#b24-单指回放结果)。
 
 ### 从 B22 升级
 

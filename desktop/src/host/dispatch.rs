@@ -2,7 +2,7 @@
 
 //! Resolve native events and Wry requests through the same owner table.
 
-use super::{AppEvent, Event, LABELS, Message, WindowEvent, WindowMessage, caption, dialog};
+use super::{AppEvent, Event, LABELS, Message, WindowEvent, WindowMessage, dialog};
 use tauri_runtime::window::WindowId;
 use tauri_runtime_wry::TaoWindowId;
 
@@ -13,6 +13,7 @@ pub(super) enum Signal<'a> {
     Destroy,
     Destroyed,
     Visibility,
+    #[cfg(feature = "demo")]
     Caption,
 }
 
@@ -44,7 +45,8 @@ impl<'a> Signal<'a> {
                     | WindowMessage::Hide
                     | WindowMessage::Minimize
                     | WindowMessage::Unminimize => Self::Visibility,
-                    _ if caption::changes_mode(message) => Self::Caption,
+                    #[cfg(feature = "demo")]
+                    _ if crate::caption::changes_mode(message) => Self::Caption,
                     _ => return None,
                 };
                 Some((*id, signal))

@@ -85,17 +85,20 @@ fn group(ctx: &Context) -> Id {
     Id::new(("miuix_active_tooltip", ctx.viewport_id()))
 }
 
+fn stored_owner(ctx: &Context, key: Id) -> Option<Owner> {
+    ctx.data(|d| d.get_temp::<Option<Owner>>(key).flatten())
+}
+
 fn owner(ctx: &Context) -> Option<Owner> {
     let key = group(ctx);
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<Owner>(key))
-        .filter(|o| pass.wrapping_sub(o.pass) <= 1)
+    stored_owner(ctx, key).filter(|o| pass.wrapping_sub(o.pass) <= 1)
 }
 
 fn claim(ctx: &Context, id: Id, input: bool) -> bool {
     let pass = ctx.cumulative_pass_nr();
     let key = group(ctx);
-    if let Some(previous) = ctx.data(|d| d.get_temp::<Owner>(key)) {
+    if let Some(previous) = stored_owner(ctx, key) {
         // User input has priority over programmatic requests. Resolve
         // simultaneous equal requests in layout order.
         if pass.wrapping_sub(previous.pass) <= 1
@@ -131,12 +134,12 @@ fn claim(ctx: &Context, id: Id, input: bool) -> bool {
     ctx.data_mut(|d| {
         d.insert_temp(
             key,
-            Owner {
+            Some(Owner {
                 id,
                 pass,
                 acquired: pass,
                 input,
-            },
+            }),
         )
     });
     true
@@ -291,7 +294,7 @@ impl Runtime {
                     LayerId::new(Order::Tooltip, id),
                     egui::emath::TSTransform::IDENTITY,
                 );
-                ctx.data_mut(|d| d.remove::<Owner>(key));
+                ctx.data_mut(|d| d.remove::<Option<Owner>>(key));
             }
             if !self.hover
                 && !self.focus
@@ -305,7 +308,9 @@ impl Runtime {
         if let Some(mut o) = active {
             o.pass = self.pass;
             o.input &= self.open();
-            ctx.data_mut(|d| d.insert_temp(key, o));
+            // A recreated viewport restarts its pass counter. Retire ownership
+            // with the runtime so a previous hover cannot veto a new request.
+            store_popup_state(ctx, key, Some(o), [None; 2]);
         }
         // A page can unmount without ever calling the exit path.
         store_popup_with_input(

@@ -724,9 +724,10 @@ fn catalog_label(ui: &Ui, id: egui::Id, rect: Rect, label: &str) {
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, response.enabled(), label));
 }
 
-fn catalog_title(ui: &mut Ui, title: &str) {
+fn catalog_title(ui: &mut Ui, title: &str) -> Option<Vec2> {
     let header = ui.add(SmallTitle::new(title));
     catalog_label(ui, ui.id().with(title), header.rect, title);
+    header.intrinsic_size
 }
 
 fn color(value: u32) -> C {
@@ -849,7 +850,7 @@ fn colors(ui: &mut Ui, retained: miuix::Colors) {
     .into_iter()
     .enumerate()
     {
-        catalog_title(ui, title);
+        let _ = catalog_title(ui, title);
         let (_, mut card) = ui.allocate_space(vec2(ui.available_width(), height));
         ui.add_space(inset);
         if native {

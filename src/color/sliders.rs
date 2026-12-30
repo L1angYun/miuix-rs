@@ -254,10 +254,10 @@ pub(super) fn show(
         selection.base = space.color(selection.channels);
         *color = with_alpha(selection.base, before.a());
     }
-    for (i, (hit, dragging)) in tracks.into_iter().enumerate() {
+    for (i, (hit, state)) in tracks.into_iter().enumerate() {
         if ui.is_rect_visible(hit.rect) {
             let stops = space.stops(ui.ctx(), i, selection.channels);
-            paint(ui, &hit, &stops, selection.channels[i], dragging);
+            paint(ui, &hit, &stops, selection.channels[i], state);
         }
         response |= hit;
     }
@@ -341,14 +341,14 @@ pub(super) fn alpha_slider(
     rect.min.y = rect.bottom() - platform_dp(ui, HEIGHT);
     let old = f32::from(color.a()) / 255.;
     let mut alpha = old;
-    let (hit, dragging) = interact(ui, id, rect, &mut alpha, haptic_effect);
+    let (hit, state) = interact(ui, id, rect, &mut alpha, haptic_effect);
     describe(&hit, alpha, "Alpha");
     if alpha != old {
         *color = with_alpha(base, (255. * alpha).round() as u8);
     }
     if ui.is_rect_visible(rect) {
         checkerboard(ui, rect, extension);
-        paint(ui, &hit, &[Color32::TRANSPARENT, base], alpha, dragging);
+        paint(ui, &hit, &[Color32::TRANSPARENT, base], alpha, state);
     }
     hit
 }
@@ -396,13 +396,18 @@ fn describe(hit: &Response, value: f32, name: &str) {
     hit.widget_info(|| WidgetInfo::slider(hit.enabled(), f64::from(value), name));
 }
 
+struct TrackPaint {
+    dragging: bool,
+    focus_visible: bool,
+}
+
 fn interact(
     ui: &Ui,
     id: Id,
     rect: Rect,
     value: &mut f32,
     haptic_effect: SliderHapticEffect,
-) -> (Response, bool) {
+) -> (Response, TrackPaint) {
     let mut hit = if rect.is_positive() {
         ui.interact(rect, id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -491,7 +496,16 @@ fn interact(
         }
     }
     gesture.clear_values::<Option<f32>>(ui, id);
-    (hit, dragging)
+    // A pointer gesture still owns the arrow keys. Only keyboard focus
+    // should draw an additional outline around the colored track.
+    let focus_visible = gesture.focus_visible(ui, &hit);
+    (
+        hit,
+        TrackPaint {
+            dragging,
+            focus_visible,
+        },
+    )
 }
 
 fn keyboard(ui: &Ui, rtl: bool, value: &mut f32) {
@@ -585,7 +599,7 @@ fn paint_gradient(ui: &Ui, rect: Rect, stops: &[Color32], rtl: bool) {
     }
 }
 
-fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool) {
+fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, state: TrackPaint) {
     let rect = hit.rect;
     let rtl = reading_rtl(ui);
     let travel = (rect.width() - HEIGHT).max(0.);
@@ -598,7 +612,7 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool)
         StrokeKind::Inside,
     );
     let target = value.clamp(0., 1.);
-    let progress = slider_fraction(ui, hit.id.with("indicator"), target, dragging);
+    let progress = slider_fraction(ui, hit.id.with("indicator"), target, state.dragging);
     ui.data_mut(|d| d.insert_temp(hit.id.with("painted_progress"), progress));
     let (x, y) = if crate::typography::uses_platform_metrics(ui) {
         let scale = ui.pixels_per_point();
@@ -623,7 +637,7 @@ fn paint(ui: &Ui, hit: &Response, stops: &[Color32], value: f32, dragging: bool)
             false,
         );
     }
-    if hit.has_focus() {
+    if state.focus_visible {
         ui.painter().rect_stroke(
             rect.expand(2.),
             15,

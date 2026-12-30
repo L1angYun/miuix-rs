@@ -204,11 +204,9 @@ impl<'a, const F: bool> Navigation<'a, false, F> {
 ///     ..Default::default()
 /// };
 /// let id = ui.make_persistent_id("footer");
-/// let gap = insets.floating_bottom_padding(ui, id);
-/// ui.horizontal(|ui| {
+/// insets.with_bottom_padding(ui, id, |ui| {
 ///     ui.label("Custom footer");
 /// });
-/// ui.add_space(gap);
 /// # }
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -250,6 +248,34 @@ impl NavigationBarInsets {
     pub fn floating_bottom_padding(self, ui: &Ui, id: Id) -> f32 {
         self.values()
             .floating_bottom_padding(ui, Self::caption_id(id), points(self.bottom_cutout))
+    }
+
+    /// Lay out a custom footer with the floating bar's bottom gap.
+    ///
+    /// Reserves the gap before measuring the content, including in bottom-up
+    /// layouts. The response covers both the content and the gap, up to the
+    /// available height. The child keeps its width and receives no side insets.
+    /// Set [disabled](Self::disabled) if the parent already supplies the gap.
+    /// Built-in navigation bars already include their own padding.
+    pub fn with_bottom_padding<R>(
+        self,
+        ui: &mut Ui,
+        id: Id,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let gap = self.floating_bottom_padding(ui, id);
+        let available = ui.available_rect_before_wrap();
+        let mut bounds = available;
+        bounds.max.y = (bounds.max.y - gap).max(bounds.min.y);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(bounds));
+        let inner = content(&mut child);
+        let mut outer = child.min_rect();
+        if !self.disabled {
+            // egui children may request more than their available height.
+            outer.min.y = outer.min.y.clamp(available.top(), available.bottom());
+            outer.max.y = (outer.max.y + gap).clamp(outer.min.y, available.bottom());
+        }
+        egui::InnerResponse::new(inner, ui.allocate_rect(outer, Sense::hover()))
     }
 
     /// Gap below a docked row. Excludes the row's own height and label padding.
@@ -1421,6 +1447,69 @@ mod tests {
     }
 
     #[test]
+    fn custom_footer_reserves_only_the_bottom_before_layout() {
+        let ctx = Context::default();
+        let ppp = 1.75;
+        ctx.set_pixels_per_point(ppp);
+        frame(&ctx, 0., |ui| {
+            let bounds = Rect::from_min_size(pos2(20., 50.), vec2(220., 100.));
+            for (layout, bottom_up) in [
+                (egui::Layout::top_down(Align::Min), false),
+                (egui::Layout::bottom_up(Align::Max), true),
+            ] {
+                let mut parent = ui.new_child(UiBuilder::new().max_rect(bounds).layout(layout));
+                let insets = NavigationBarInsets {
+                    start: 16.,
+                    end: 24.,
+                    bottom: 22.,
+                    bottom_cutout: 25.4,
+                    ..Default::default()
+                };
+                let footer = insets.with_bottom_padding(&mut parent, Id::new(bottom_up), |ui| {
+                    assert_eq!(ui.available_width(), bounds.width());
+                    assert_eq!(
+                        ((bounds.height() - ui.available_height()) * ppp).round(),
+                        44.
+                    );
+                    ui.allocate_exact_size(vec2(80., 32.), Sense::hover()).0
+                });
+                let rect = footer.response.rect;
+                assert_eq!(rect.min, footer.inner.min);
+                assert_eq!(rect.width(), 80.);
+                assert_eq!(((rect.bottom() - footer.inner.bottom()) * ppp).round(), 44.);
+                if bottom_up {
+                    assert_eq!(rect.right_bottom(), bounds.right_bottom());
+                } else {
+                    assert_eq!(rect.min, bounds.min);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn custom_footer_constrains_the_gap_and_can_disable_it() {
+        let ctx = Context::default();
+        frame(&ctx, 0., |ui| {
+            let bounds = Rect::from_min_size(pos2(20., 30.), vec2(80., 10.));
+            for disabled in [false, true] {
+                let mut parent = ui.new_child(UiBuilder::new().max_rect(bounds));
+                let insets = NavigationBarInsets {
+                    disabled,
+                    ..Default::default()
+                };
+                let footer = insets.with_bottom_padding(&mut parent, Id::new("footer"), |ui| {
+                    assert_eq!(ui.available_height(), if disabled { 10. } else { 0. });
+                    ui.allocate_exact_size(vec2(60., 6.), Sense::hover()).0
+                });
+                let rect = footer.response.rect;
+                assert_eq!(rect.min, bounds.min);
+                assert_eq!(rect.width(), 60.);
+                assert_eq!(rect.height(), if disabled { 6. } else { 10. });
+            }
+        });
+    }
+
+    #[test]
     fn custom_footer_and_both_bars_share_one_physical_caption_clock() {
         let ctx = Context::default();
         let ppp = 1.75;
@@ -1444,7 +1533,9 @@ mod tests {
                     ..Default::default()
                 };
                 assert_eq!(insets.floating_bottom_padding(ui, id), floating / ppp);
-                ui.label("Pager");
+                let footer = insets.with_bottom_padding(ui, id, |ui| ui.label("Pager"));
+                let gap = footer.response.rect.bottom() - footer.inner.rect.bottom();
+                assert_eq!((gap * ppp).round(), floating);
                 ui.push_id("different scope", |ui| {
                     let mut selected = 0;
                     let bar = FloatingNavigationBar::new(&mut selected, &["Home"])

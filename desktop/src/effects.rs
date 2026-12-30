@@ -1,10 +1,9 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
 // Native equivalents of the example BlurSection.kt controls.
+pub(crate) use crate::gpu::{Config, Preview};
 use crate::settings::about::effect::{Clock, Field};
-use egui::{
-    Align, Color32, Context, Id, Rect, Sense, TextureHandle, TextureId, Ui, Vec2, pos2, vec2,
-};
+use egui::{Align, Color32, Context, Rect, Sense, TextureHandle, TextureId, Ui, Vec2, pos2, vec2};
 use miuix::{
     Card, EdgeLightSource, EdgePeak, EdgeStroke, GlassDropdownPreference, GlassEffect, GlassShape,
     SliderPreference, SmallTitle, SwitchPreference,
@@ -12,42 +11,6 @@ use miuix::{
     typography::{TextStyle, TextStyles, paint_galley},
 };
 use std::sync::{Arc, OnceLock};
-
-#[derive(Clone, Copy, Debug)]
-pub struct Config {
-    pub radius: f32,
-    pub direction: usize,
-    pub start: f32,
-    pub end: f32,
-    pub curve: f32,
-    pub noise: f32,
-    pub brightness: f32,
-    pub contrast: f32,
-    pub saturation: f32,
-}
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            radius: 20.,
-            direction: 1,
-            start: 0.,
-            end: 1.,
-            curve: 1.,
-            noise: 0.,
-            brightness: 0.,
-            contrast: 1.,
-            saturation: 1.,
-        }
-    }
-}
-impl Config {
-    pub fn get(ctx: &Context) -> Self {
-        ctx.data(|d| {
-            d.get_temp::<Self>(Id::new("blur-configuration"))
-                .unwrap_or_default()
-        })
-    }
-}
 
 // ColorBlendToken.kt order for the two backdrop examples. The foreground
 // example has its own subset, plus Logo Blend and Info Colored.
@@ -239,25 +202,6 @@ fn expand_coverage(ink: &[u8], [w, h]: [usize; 2], radius: f32) -> egui::ColorIm
         }
     }
     pixels
-}
-
-/// A draw-list marker scopes settings to this preview, even while two pages
-/// are visible during a route transition. Foreground text follows the marker.
-#[derive(Clone, Copy)]
-pub(crate) struct Preview {
-    pub config: Config,
-    pub blend: usize,
-    pub dark: bool,
-    pub texture: TextureId,
-}
-
-impl Preview {
-    pub(crate) fn begin(self, painter: &egui::Painter, rect: Rect) {
-        painter.add(egui::Shape::Callback(egui::PaintCallback {
-            rect,
-            callback: std::sync::Arc::new(self),
-        }));
-    }
 }
 
 // EdgeStrokes (bloom), distinct from the glass surface's GlassEdgeStrokes.

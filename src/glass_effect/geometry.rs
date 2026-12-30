@@ -132,6 +132,31 @@ impl GlassShadow {
         }
     }
 
+    /// Two rows for `miuix_glass_shadow` in [crate::MATERIAL_WGSL]. The first
+    /// packs the offset and reach in layer pixels, followed by dispersion.
+    /// The second contains straight sRGB and the effective opacity. Supply
+    /// the same scale as [GlassShape::silhouette]. A nonpositive scale,
+    /// nonfinite input or overflow returns `None`.
+    pub fn shader_uniforms(self, pixels_per_point: f32, alpha: f32) -> Option<[[f32; 4]; 2]> {
+        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 || !alpha.is_finite() {
+            return None;
+        }
+        let scale = pixels_per_point / crate::GlassDefaults::SOURCE_DENSITY;
+        let offset = self.offset * scale;
+        let reach = self.radius * scale;
+        if !offset.is_finite() || !reach.is_finite() || !self.dispersion.is_finite() {
+            return None;
+        }
+        let [r, g, b, a] = self
+            .color
+            .to_srgba_unmultiplied()
+            .map(|v| f32::from(v) / 255.);
+        Some([
+            [offset.x, offset.y, reach.max(1.0), self.dispersion],
+            [r, g, b, a * alpha.clamp(0.0, 1.0)],
+        ])
+    }
+
     pub(crate) fn mesh(self, points: &[Pos2], density: f32, alpha: f32) -> Mesh {
         self.build_mesh(points, density, alpha, true)
     }
