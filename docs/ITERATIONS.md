@@ -389,7 +389,7 @@ Windows 工作区常规测试 2,777 项通过，GPU 测试单独运行 66 项通
 
 ## B24 原生 Tauri 接入与交互边界
 
-本轮发布版 SHA-256 为 `4f219c363742ffc82be8ef3e829fd5c4165af9764bf7044dacc42fbc2a0f4730`。测量对应 [2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。后续[上游的玻璃混合和弹层更新](https://github.com/compose-miuix-ui/miuix/compare/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb...41c857342915a4e418bf5b10509eb60c661af080)需要独立复测。
+本轮发布版 SHA-256 为 `4f219c363742ffc82be8ef3e829fd5c4165af9764bf7044dacc42fbc2a0f4730`。测量对应 [2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。后续[上游的玻璃混合和弹层更新](https://github.com/compose-miuix-ui/miuix/compare/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb...41c857342915a4e418bf5b10509eb60c661af080)见下文 B25 复测。
 
 | 序号 | 核对项 | 结果 |
 | --- | --- | --- |
@@ -409,6 +409,22 @@ Windows 工作区常规测试 2,777 项通过，GPU 测试单独运行 66 项通
 | 274 | [源码索引](API_INDEX.md) | 按文件列出 586 项公开顶层声明，不把文件覆盖数换算成行为一致率 |
 
 常规工作区通过 3,060 项测试，另跑 75 项 GPU 检查。关闭示例功能的独立配置通过 117 项测试。26 个快速接入示例、两个材质示例、152 项 Python 和 3 项 Node.js 测试也已通过。不同配置间存在重叠。
+
+## B25 原生画刷与输入
+
+源码以 [41c8573](https://github.com/compose-miuix-ui/miuix/tree/41c857342915a4e418bf5b10509eb60c661af080) 为准，Rust 程序为 `26d2fc324d01`。
+
+| 序号 | 核对项 | 结果 |
+| --- | --- | --- |
+| 275 | [原生着色器](SHADERS.md) | 支持图像、嵌套画刷、向量和数组。用 Vulkan 验证数据绑定、缓存回收和资源限制 |
+| 276 | 图标与文字 | 自绘可变图标支持用户提供的绘制器。MiSans 字形复用图集，文字选择和字体回退分别复测 |
+| 277 | [浮层首帧](../tools/compose-reference/OVERLAY_OPENING.md) | 检查浮层首次显示和重新打开时的遮罩、定位和内容可见性 |
+| 278 | [桌面对照](DESKTOP.md#b25-静态结果) | 重新采集 274 对。与 B24 的共同参照中，42 对整页误差下降、208 对不变、2 对上升 |
+| 279 | [控件](CONTROLS.md#b25-关键帧与边界) | 默认组 478 帧，另测 76 帧边界和 770 帧数字选择器。开关回拖轨道颜色峰值差降至 2 |
+| 280 | [手势](GESTURES.md#b25-底栏回放) | 常规触摸的 9,024 个位置一致。补充手势仍有 107 帧位置不同，滚轮纵向有 12 帧不同 |
+| 281 | [接入](TAURI.md) | 无 WebView 的外部应用测试动态缩放、双窗口和按需唤醒。三个 10 秒空闲期没有额外提交 |
+
+工作区通过 3,201 项测试，另有 80 项 GPU 检查。关闭示例功能后通过 128 项测试。158 项 Python、3 项 Node.js 测试通过。不同配置有重叠。
 
 ## 如何复测
 
