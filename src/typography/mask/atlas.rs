@@ -209,9 +209,15 @@ impl Atlas {
     }
 
     fn finish_pass(&mut self) {
-        for page in &mut self.pages {
+        // A fallback-only run may open this pool without touching a tile.
+        // Also let a page from an old density expire while another stays hot.
+        self.pages.retain_mut(|page| {
+            if self.pass.wrapping_sub(page.last_use) >= u64::from(GRACE_PASSES) {
+                return false;
+            }
             page.flush();
-        }
+            true
+        });
         self.lines.retain(|_, line| {
             if line
                 .translated
@@ -240,12 +246,10 @@ struct Pool {
 
 impl egui::cache::CacheTrait for Pool {
     fn update(&mut self) {
-        // Age out CPU meshes even when drawing stops. Texture pages retain
-        // their longer grace period for scrolling back into view.
-        if self.idle <= LINE_PASSES {
-            let mut atlas = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
-            atlas.finish_pass();
-        }
+        // Advance the same clock even across passes with no text. Dropping
+        // a page here queues its free before egui collects texture deltas.
+        let mut atlas = self.atlas.lock().unwrap_or_else(|e| e.into_inner());
+        atlas.finish_pass();
         self.idle = self.idle.saturating_add(1);
     }
 
@@ -588,6 +592,26 @@ pub(in crate::typography) fn paint(
     line: &Arc<Galley>,
     fallback: Color32,
 ) -> Option<()> {
+    paint_at(painter, origin, line, fallback, None)
+}
+
+// A native editor has already painted its caret over a text command.
+// Replace that command in place only after the complete mask is available.
+pub(super) fn paint_at(
+    painter: &Painter,
+    origin: Pos2,
+    line: &Arc<Galley>,
+    fallback: Color32,
+    replace: Option<egui::layers::ShapeIdx>,
+) -> Option<()> {
+    let emit = |mesh| {
+        let shape = egui::Shape::Mesh(mesh);
+        if let Some(index) = replace {
+            painter.set(index, shape);
+        } else {
+            painter.add(shape);
+        }
+    };
     let clip = painter.clip_rect();
     if painter.opacity() == 0. || !clip.is_positive() || !painter.is_visible() {
         return Some(());
@@ -649,7 +673,7 @@ pub(in crate::typography) fn paint(
             .reuse(line, &metrics.data, color, at, painter.opacity());
         if let Some(mesh) = prepared {
             crate::typography::labels::record(&mesh, line);
-            painter.add(egui::Shape::Mesh(mesh));
+            emit(mesh);
             return Some(());
         }
     }
@@ -718,7 +742,7 @@ pub(in crate::typography) fn paint(
             glyphs.next()?;
         }
     }
-    if glyphs.next().is_some() {
+    if glyphs.next().is_some() || (replace.is_some() && meshes.len() != 1) {
         return None;
     }
     if let Some(baseline) = anchor
@@ -744,7 +768,7 @@ pub(in crate::typography) fn paint(
         );
         drop(cache);
         crate::typography::labels::record(&mesh, line);
-        painter.add(egui::Shape::Mesh(mesh));
+        emit(mesh);
         return Some(());
     }
     drop(cache);
@@ -753,7 +777,7 @@ pub(in crate::typography) fn paint(
         if index == 0 {
             crate::typography::labels::record(&mesh, line);
         }
-        painter.add(egui::Shape::Mesh(mesh));
+        emit(mesh);
     }
     Some(())
 }

@@ -598,12 +598,25 @@ fn fast_boundary_handoff_and_reverse_use_the_factory_velocities_once() {
 }
 
 #[test]
+fn only_stretch_above_one_physical_pixel_consumes_a_reversal() {
+    for (density, consumed) in [(1., 0.), (2., 0.75)] {
+        let mut motion = Motion::default();
+        motion.shift(0.75, 120., 560., density);
+        motion.shift(-8., 120., 560., density);
+        assert_eq!(motion.scroll, 8. - consumed);
+        motion.release(0., density);
+        assert_eq!(motion.over, 0.);
+        assert_eq!(motion.velocity, 0.);
+    }
+}
+
+#[test]
 fn fractional_scroll_well_inside_a_long_list_never_starts_a_spring() {
     let mut motion = Motion {
         scroll: 1_000_000.,
         ..Default::default()
     };
-    motion.shift(-0.1, 2_000_000., 560.);
+    motion.shift(-0.1, 2_000_000., 560., 1.);
     assert_eq!(motion.over, 0.);
     assert_eq!(motion.raw_drag, Some(0.));
 }

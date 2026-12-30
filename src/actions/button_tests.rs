@@ -299,6 +299,124 @@ fn held_indication_uses_theme_ink_without_scaling_the_face_or_triggering_a_click
 }
 
 #[test]
+fn indication_uses_linear_background_luminance_and_keeps_focus_across_holds() {
+    let mut colors = crate::Colors::fixed(false);
+    colors.background = Color32::from_gray(187);
+    colors.on_background = Color32::from_rgba_unmultiplied(40, 180, 240, 180);
+    let dark = MiuixIndication::from_colors(colors);
+    assert_eq!(
+        dark.alpha([true, false, true, true]),
+        36. / 255. + 0.06 + 0.12
+    );
+    let light = MiuixIndication::from_palette(Palette {
+        surface: Color32::from_gray(188),
+        ..Palette::DARK
+    });
+    assert_eq!(
+        light.alpha([true, false, true, true]),
+        20. / 255. + 0.08 + 0.08
+    );
+
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let holds = crate::press_feedback::HoldDownState::default();
+    let frame = |alpha| {
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                colors.scope(ui, |ui| {
+                    let (_, hit) = ui.allocate_exact_size(vec2(60., 40.), Sense::click());
+                    hit.request_focus();
+                    let tint = Indication::overlay(ui, &hit, holds.is_held(), Palette::of(ui));
+                    assert_eq!(tint, colors.on_background.gamma_multiply(alpha));
+                });
+            });
+        });
+    };
+    let menu = holds.hold();
+    let nested = holds.hold();
+    frame(20. / 255. + 0.12);
+    drop(menu);
+    frame(20. / 255. + 0.12);
+    drop(nested);
+    frame(0.12);
+}
+
+#[test]
+fn custom_indication_combines_hover_and_focus_but_hold_replaces_press() {
+    let style = MiuixIndication {
+        color: Color32::RED,
+        press_alpha: 0.75,
+        hover_alpha: 0.25,
+        focus_alpha: 0.125,
+    };
+    assert_eq!(style.alpha([true, false, true, true]), 1.);
+    assert_eq!(style.alpha([true, true, true, false]), 0.25 + 20. / 255.);
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let _ = ctx.run(Default::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let (_, hit) = ui.allocate_exact_size(vec2(60., 40.), Sense::click());
+            assert_eq!(
+                style.overlay(ui, &hit, true),
+                Color32::RED.gamma_multiply(20. / 255.)
+            );
+        });
+    });
+}
+
+#[test]
+fn ordinary_cards_use_themed_hold_and_release_tints() {
+    let ctx = Context::default();
+    Palette::DARK.apply(&ctx);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let pos = pos2(20., 20.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let frame = |time, events, held| {
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    crate::Card::new()
+                        .clickable(true)
+                        .show_indication(true)
+                        .hold_down(held)
+                        .show(ui, |ui| {
+                            ui.allocate_space(vec2(80., 60.));
+                        });
+                });
+            },
+        );
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Vec(layers) => match layers.as_slice() {
+                [_, Shape::Path(tint)] => Some(tint.fill),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let held = Some(Palette::DARK.on_background.gamma_multiply(20. / 255.));
+    let pressed = Some(Palette::DARK.on_background.gamma_multiply(36. / 255.));
+    assert_eq!(frame(0., vec![], true), held);
+    let _ = frame(0.1, vec![Event::PointerMoved(pos), button(true)], false);
+    assert_eq!(
+        frame(0.2, vec![button(false), Event::PointerGone], false),
+        pressed
+    );
+    assert_eq!(frame(0.3, vec![], true), held);
+    assert_eq!(frame(0.35, vec![], false), pressed);
+    assert_eq!(frame(0.41, vec![], false), None);
+}
+
+#[test]
 fn press_survives_release_for_200_ms_but_external_hold_takes_precedence() {
     let ctx = Context::default();
     Palette::DARK.apply(&ctx);

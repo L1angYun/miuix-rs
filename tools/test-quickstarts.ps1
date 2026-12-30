@@ -27,11 +27,15 @@ debug = 0
     # Cargo prunes the copy to this smaller dependency graph.
     Copy-Item -LiteralPath Cargo.lock -Destination (Join-Path $consumer 'Cargo.lock')
     $doc = (Get-Content -LiteralPath src/lib.rs -Encoding utf8) -match '^//!'
+    $guides = @('README.md', 'docs/NUMBER_PICKER.md', 'docs/NAVIGATION.md', 'docs/OVERLAYS.md')
     @(
         $doc
-        '#![doc = include_str!("README.md")]'
+        foreach ($path in $guides) {
+            $file = Split-Path -Leaf $path
+            Copy-Item -LiteralPath $path -Destination (Join-Path $consumer $file)
+            '#![doc = include_str!("{0}")]' -f $file
+        }
     ) | Set-Content -LiteralPath (Join-Path $consumer 'lib.rs') -Encoding utf8
-    Copy-Item -LiteralPath README.md -Destination (Join-Path $consumer 'README.md')
     cargo test --doc --manifest-path $manifest --target-dir $workspace.target_directory
     if ($LASTEXITCODE -ne 0) { throw 'Library-only quickstarts failed' }
 } finally {

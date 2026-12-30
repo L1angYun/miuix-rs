@@ -126,6 +126,61 @@ fn cold_tiles_preserve_outline_bounds_and_coverage_at_all_phases() {
 }
 
 #[test]
+fn rebuilding_curved_glyphs_after_expiry_preserves_all_phases() {
+    let ctx = Context::default();
+    let fonts = egui::FontDefinitions::default();
+    let face = &fonts.font_data["Hack"];
+    let id = FontRef::try_from_slice_and_index(&face.font, face.index)
+        .unwrap()
+        .glyph_id('g')
+        .0;
+    let mut atlas = Atlas::default();
+    let mut draw = |cold: bool| {
+        let mut tiles = Vec::new();
+        for density in [1.25, 1.75] {
+            let mut request = Request::new(&ctx, face, 13. * density, 1);
+            for phase in 0..4 {
+                let at = Placement {
+                    pen: pos2(30., 40.),
+                    density,
+                    clip: Rect::EVERYTHING,
+                };
+                let Some(Lookup::Ready { texture, rect, .. }) =
+                    atlas.tile(&mut request, id, phase, at)
+                else {
+                    panic!("missing tile for {density}, phase {phase}");
+                };
+                let page = atlas
+                    .pages
+                    .iter()
+                    .find(|page| page.image.id() == texture)
+                    .unwrap();
+                let pixels = cold.then(|| page.pending.last().unwrap().bitmap.pixels.clone());
+                tiles.push((texture, rect, pixels));
+            }
+            assert_eq!(request.rasterizer.is_some(), cold);
+        }
+        atlas.finish_pass();
+        if !cold {
+            for _ in 0..GRACE_PASSES {
+                atlas.finish_pass();
+            }
+            assert!(atlas.pages.is_empty());
+        }
+        tiles
+    };
+    let first = draw(true);
+    let cached = draw(false);
+    let rebuilt = draw(true);
+    for ((old, hit), new) in first.iter().zip(&cached).zip(&rebuilt) {
+        assert_eq!((old.0, old.1), (hit.0, hit.1));
+        assert_ne!(old.0, new.0);
+        assert_eq!(old.1, new.1);
+        assert_eq!(old.2, new.2);
+    }
+}
+
+#[test]
 fn hidden_glyphs_neither_allocate_nor_pin_pages() {
     let ctx = Context::default();
     let defs = egui::FontDefinitions::default();
@@ -360,6 +415,82 @@ fn invisible_painters_leave_the_atlas_idle() {
         }
         assert_eq!(ctx.memory_mut(|m| m.caches.cache::<Pool>().idle), 1);
     });
+}
+
+#[test]
+fn old_density_pages_expire_during_reuse_and_fallback() {
+    let ctx = Context::default();
+    let fonts = egui::FontDefinitions::default();
+    let face = &fonts.font_data["Hack"];
+    let id = FontRef::try_from_slice_and_index(&face.font, face.index)
+        .unwrap()
+        .glyph_id('A')
+        .0;
+    let draw = |ctx: &Context, density: f32, fill: bool| {
+        let mut request = Request::new(ctx, face, 16. * density, 1);
+        let pages = shared(ctx);
+        let mut atlas = pages.lock().unwrap();
+        let at = Placement {
+            pen: pos2(32., 48.),
+            density,
+            clip: Rect::EVERYTHING,
+        };
+        let Some(Lookup::Ready { texture, .. }) = atlas.tile(&mut request, id, 0, at) else {
+            panic!("visible glyph must have a texture")
+        };
+        if fill {
+            // Reserve the remaining rows to model a full page without
+            // relying on a particular installed CJK font.
+            let shelf = &mut atlas.pages.last_mut().unwrap().shelf;
+            let remaining = PAGE - shelf.height - 2 * PAD;
+            assert!(shelf.allocate([PAGE - 2 * PAD, remaining]).is_some());
+        }
+        texture
+    };
+    let mut ids = Vec::new();
+    let initial = ctx.run(Default::default(), |ctx| {
+        ids = [1.25, 1.75, 2.]
+            .map(|density| draw(ctx, density, true))
+            .to_vec();
+    });
+    for id in &ids {
+        assert!(
+            initial
+                .textures_delta
+                .set
+                .iter()
+                .any(|(t, d)| t == id && d.image.size() == [PAGE; 2])
+        );
+    }
+    for pass in 1..=GRACE_PASSES {
+        let out = ctx.run(Default::default(), |ctx| {
+            if pass > LINE_PASSES + 2 {
+                assert_eq!(draw(ctx, 2., false), ids[2]);
+            }
+        });
+        for old in &ids[..2] {
+            assert_eq!(out.textures_delta.free.contains(old), pass == GRACE_PASSES);
+        }
+        assert!(!out.textures_delta.free.contains(&ids[2]));
+        assert!(
+            !out.textures_delta
+                .set
+                .iter()
+                .any(|(id, _)| ids.contains(id))
+        );
+    }
+    for pass in 1..=GRACE_PASSES {
+        let out = ctx.run(Default::default(), |ctx| {
+            // paint_at probes the mesh cache before discovering that the
+            // primary face cannot shape the requested script.
+            let _atlas = shared(ctx);
+            assert!(advances::cached(ctx, face, "\u{7c73}\u{1f642}").is_none());
+        });
+        assert_eq!(
+            out.textures_delta.free.contains(&ids[2]),
+            pass == GRACE_PASSES
+        );
+    }
 }
 
 #[test]

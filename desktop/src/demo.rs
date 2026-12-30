@@ -135,9 +135,15 @@ impl Demo {
         // A pointer side button is still readable after the outer display
         // has popped. Take the owner before dispatch, not during repaint.
         let home_owns_back = routes.home_active();
-        routes.present(ctx, p, |routes| {
+        let home_skipped = routes.present(ctx, p, |routes| {
             self.shell(ctx, routes, colors, p, home_owns_back, layout)
         });
+        if home_skipped {
+            // Even on a deep link, remember the palette when Home enters
+            // the composition window, before a pop first exposes its pixels.
+            let position = routes.retains_home().then_some(self.pager.position());
+            self.catalog.retain_color_page(position, colors);
+        }
         self.glass_sidebar(ctx, layout, &mut routes);
         self.fps.show(ctx, self.settings.fps, layout.safe_top);
         self.routes = routes;

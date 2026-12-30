@@ -187,6 +187,66 @@ fn local_dialog_blocks_its_own_toolbar_but_not_the_caption_or_sibling() {
 }
 
 #[test]
+fn a_recorded_exit_blocks_only_the_visible_scrim_without_reopening_the_modal() {
+    for glass in [false, true] {
+        for root in [false, true] {
+            let mut s = Scene::new(glass);
+            s.root = root;
+            s.idle();
+            let live = s.idle();
+            let covered = live.covered_bar.rect.center();
+            let sibling = live.left.rect.center();
+            s.ctx.style_mut(|style| style.animation_time = 0.2);
+            s.open = false;
+            // egui hit-tests the previous pass. Let every live target expire.
+            s.idle();
+            s.idle();
+            let hit = s.tap(covered);
+            assert!(hit.dialog.rect.is_some() && hit.dialog.inner.is_none());
+            assert!(!hit.covered_bar.clicked() && !hit.dialog.dismiss_requested);
+            assert!(s.ctx.memory(|m| m.top_modal_layer().is_none()));
+            let left = s.tap(sibling);
+            assert!(left.dialog.rect.is_some());
+            assert_eq!(left.left.clicked(), !root);
+
+            s.ctx.style_mut(|style| style.animation_time = 0.);
+            assert!(s.idle().dialog.finished);
+            assert!(s.tap(covered).covered_bar.clicked());
+        }
+    }
+}
+
+#[test]
+fn a_scrim_press_cannot_survive_focus_loss_even_if_the_release_is_delayed() {
+    for root in [false, true] {
+        for delayed in [false, true] {
+            let mut s = Scene::new(false);
+            s.root = root;
+            s.idle();
+            let pos = s.idle().covered_bar.rect.center();
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            s.frame(
+                vec![Event::PointerMoved(pos), button(true)],
+                Focus::Unchanged,
+            );
+            let mut interruption = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+            if delayed {
+                s.frame(std::mem::take(&mut interruption), Focus::Unchanged);
+            }
+            interruption.push(button(false));
+            let hit = s.frame(interruption, Focus::Unchanged);
+            assert!(s.open && !hit.dialog.dismiss_requested && !hit.covered_bar.clicked());
+            assert!(s.tap(pos).dialog.dismiss_requested);
+        }
+    }
+}
+
+#[test]
 fn back_returns_focus_only_to_the_local_opener() {
     for target in [Focus::Left, Focus::Opener] {
         let mut s = Scene::new(false);
@@ -227,6 +287,68 @@ fn back_returns_focus_only_to_the_local_opener() {
 }
 
 #[test]
+fn the_scrim_intercepts_wheels_before_a_background_list_but_preserves_live_content() {
+    for root in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let screen = Scene::screen();
+        let pane = Rect::from_min_max(screen.min + vec2(570., 40.), screen.max);
+        let covered = pane.min + vec2(100., 32.);
+        let sibling = screen.min + vec2(100., 140.);
+        let draw = |mut open: bool, wheel: Option<Pos2>| {
+            let mut input = RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            if let Some(pos) = wheel {
+                input.events.extend([
+                    Event::PointerMoved(pos),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., -6.),
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            let mut sample = None;
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let background = egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| ui.add_space(1800.));
+                    let mut right = ui.new_child(UiBuilder::new().id_salt("right").max_rect(pane));
+                    Scaffold::new().show(&mut right, |ui| {
+                        let dialog = Dialog::new("Wheel")
+                            .render_in_root_scaffold(root)
+                            .show_in_ui(ui, &mut open, |ui| {
+                                ui.add_space(120.);
+                                ui.input(|i| i.smooth_scroll_delta.y)
+                            });
+                        sample = Some((background.state.offset.y, dialog));
+                    });
+                });
+            });
+            sample.unwrap()
+        };
+        draw(true, None);
+        let panel = draw(true, None).1.rect.unwrap();
+        assert!(draw(true, Some(panel.center())).1.inner.unwrap() < 0.);
+        assert_eq!(draw(true, Some(covered)).0, 0.);
+        ctx.style_mut(|style| style.animation_time = 0.2);
+        draw(false, None);
+        draw(false, None);
+        let (offset, frozen) = draw(false, Some(covered));
+        assert!(frozen.rect.is_some() && frozen.inner.is_none());
+        assert_eq!(offset, 0.);
+        let sibling_offset = draw(false, Some(sibling)).0;
+        assert_eq!(sibling_offset > 0., !root);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        assert!(draw(false, None).1.finished);
+        assert!(draw(false, Some(covered)).0 > sibling_offset);
+    }
+}
+
+#[test]
 fn frozen_glass_follows_a_resized_pane_and_keeps_window_uvs() {
     let mut s = Scene::new(true);
     s.idle();
@@ -254,6 +376,79 @@ fn frozen_glass_follows_a_resized_pane_and_keeps_window_uvs() {
         }
     }
     assert!(found);
+}
+
+#[test]
+fn a_nested_dialog_cancels_a_pending_scrim_tap_but_an_adjacent_dialog_does_not() {
+    let screen = Scene::screen();
+    let pos = screen.min + vec2(150., 44.);
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    for nested in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let (mut parent, mut child) = (true, false);
+        let mut draw = |mount, events| {
+            child |= mount;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        for i in 0..2 {
+                            let pane = Rect::from_min_size(
+                                screen.min + vec2(i as f32 * 480., 0.),
+                                vec2(480., screen.height()),
+                            );
+                            let mut owner =
+                                ui.new_child(UiBuilder::new().id_salt(i).max_rect(pane));
+                            Scaffold::new().show(&mut owner, |ui| {
+                                let mut show_child = |ui: &mut Ui| {
+                                    Dialog::new("nested")
+                                        .render_in_root_scaffold(false)
+                                        .show_in_ui(ui, &mut child, |ui| ui.add_space(60.));
+                                };
+                                if i == 0 {
+                                    Dialog::new("parent")
+                                        .render_in_root_scaffold(false)
+                                        .show_in_ui(ui, &mut parent, |ui| {
+                                            ui.add_space(100.);
+                                            if nested {
+                                                show_child(ui);
+                                            }
+                                        });
+                                } else if !nested {
+                                    show_child(ui);
+                                }
+                            });
+                        }
+                    });
+                },
+            );
+            (parent, child)
+        };
+        draw(false, vec![]);
+        draw(false, vec![]);
+        draw(false, vec![Event::PointerMoved(pos), pointer(true)]);
+        assert_eq!(draw(true, vec![]), (true, true));
+        let mut release = vec![pointer(false)];
+        release.extend([true, false].map(|pressed| Event::Key {
+            key: Key::BrowserBack,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }));
+        // Only a covering child invalidates the initial press.
+        assert_eq!(draw(false, release), (nested, false));
+    }
 }
 
 #[test]

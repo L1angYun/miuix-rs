@@ -244,6 +244,8 @@ struct State {
     scope: Option<Rect>,
     custom_editor: Option<Id>,
     visibility: Visibility,
+    clear_visibility: Option<Visibility>,
+    clear_pressed: bool,
 }
 
 // On the first frame of focus egui may clear focus on Escape before it
@@ -444,6 +446,8 @@ impl SearchBar<'_> {
                 });
                 state.had_focus = false;
                 state.closing = None;
+                state.clear_visibility = None;
+                state.clear_pressed = false;
                 state.escape = SearchEscape::default();
                 reset_query(ui.ctx(), edit_id);
             }
@@ -465,20 +469,20 @@ impl SearchBar<'_> {
         if custom && state.closing.take().is_some() {
             ui.memory_mut(|m| m.surrender_focus(edit_id));
         }
-        let active = state.expanded
-            && enabled
-            && ui.memory(|m| m.top_modal_layer().is_none_or(|l| l == ui.layer_id()))
+        let uncovered = ui.memory(|m| m.top_modal_layer().is_none_or(|l| l == ui.layer_id()))
             && !Popup::is_any_open(ui.ctx());
-        // A bar hosted inside a popup can still edit. The popup owns Back.
+        let active = state.expanded && enabled && uncovered;
+        // During InputField's delayed exit the editor can still own focus.
+        // A covering popup owns its whole input batch, including Enter.
+        // A bar hosted inside the popup can still edit. The popup owns Back.
         let interactive = enabled
-            && (!state.expanded
-                || active
+            && (uncovered
                 || ui.stack().contained_in(egui::UiKind::Popup)
                 || ui.stack().contained_in(egui::UiKind::Menu));
         if enabled && !interactive {
             // TextEdit's interactive flag alone does not cover keyboard
             // activation of Clear, the outside action or a suggestion.
-            state.focus_pending |= focused;
+            state.focus_pending |= state.expanded && focused;
             let opacity = ui.opacity();
             ui.disable();
             ui.set_opacity(opacity);
@@ -627,14 +631,18 @@ impl SearchBar<'_> {
 
         let colors = Colors::of(ui);
         let rtl = layout.rtl;
-        let ctx = ui.ctx().clone();
-        let fade = |id: Id, show: bool| {
-            ctx.animate_bool_with_time(id, show, if animate { 0.22 } else { 0. })
-        };
+        // SearchCleanupEnterTransition / ExitTransition use fadeIn and
+        // fadeOut with the same default spring as the expanding slots.
         let default_clear = self.trailing.is_none();
         let clear_opacity = if default_clear {
-            fade(clear_id.with("visibility"), !empty)
+            let moving = animate && state.clear_visibility.is_some();
+            state
+                .clear_visibility
+                .get_or_insert_default()
+                .sample(ui, now, !empty, moving)
         } else {
+            state.clear_visibility = None;
+            state.clear_pressed = false;
             0.
         };
         let reserve_clear = default_clear && (!empty || clear_opacity > 0.);
@@ -771,7 +779,9 @@ impl SearchBar<'_> {
         let (leading, trailing, clear_opacity) = if default_clear && empty && !self.query.is_empty()
         {
             let (leading, _, trailing) = geometry(field, start.x, CLEAR_WIDTH, rtl);
-            (leading, trailing, fade(clear_id.with("visibility"), true))
+            // The action is immediately interactive. The first clock tick
+            // after this edit starts the fade, matching an external change.
+            (leading, trailing, if animate { clear_opacity } else { 1. })
         } else {
             (leading, trailing, clear_opacity)
         };
@@ -790,9 +800,15 @@ impl SearchBar<'_> {
             if !enabled {
                 button_ui.disable();
             }
-            let clear = SearchClearButton::new()
-                .content_description("Search Cleanup")
-                .show_at(&button_ui, clear_id, target, target.center(), clear_opacity);
+            let clear = SearchClearButton {
+                content_description: "Search Cleanup",
+                capture_pressed: state.clear_pressed,
+            }
+            .show_at(&button_ui, clear_id, target, target.center(), clear_opacity);
+            // CapturedAnimatedVisibility fades the last visible icon. Retain
+            // the pressed tint on dismissal without retaining the hit target.
+            state.clear_pressed =
+                clear.is_pointer_button_down_on() || (clear.clicked() && state.clear_pressed);
             if clear.clicked() {
                 // Remove only the previous editor ink. Leading content
                 // and the clear button's own exit animation stay visible.
@@ -829,7 +845,9 @@ impl SearchBar<'_> {
             ui.skip_ahead_auto_ids(1);
             ui.memory_mut(|m| m.surrender_focus(clear_id));
             if reserve_clear {
-                paint_clear(ui, target, false, clear_opacity);
+                paint_clear(ui, target, state.clear_pressed, clear_opacity);
+            } else {
+                state.clear_pressed = false;
             }
             None
         };
@@ -905,19 +923,34 @@ impl SearchBar<'_> {
             rect.min.x = row.left();
             rect.max.x = row.right();
             rect.min.y = row.bottom();
-            let mut body = ui.new_child(UiBuilder::new().max_rect(rect));
+            // ColumnScope.AnimatedVisibility expands from the bottom. Move
+            // the full layout (including hit targets) behind a stationary
+            // clip so the last results appear first. The zero-opacity frame
+            // measures the body before the transition starts.
+            let height = state.content_height;
+            let mut bounds = rect;
+            if progress < 1. {
+                let visible = progress * height;
+                bounds = rect.translate(vec2(0., visible - height));
+                rect.set_height(visible);
+            }
+            let mut body = ui.new_child(UiBuilder::new().max_rect(bounds));
             body.multiply_opacity(progress);
             if !enabled || !state.expanded || progress <= 0. {
                 let opacity = body.opacity();
                 body.disable();
                 body.set_opacity(opacity);
             }
-            if progress < 1. {
-                rect.set_height(progress * state.content_height);
-            }
             body.shrink_clip_rect(rect);
             content(&mut body);
             state.content_height = body.min_rect().height();
+            if progress > 0.
+                && progress < 1.
+                && (state.content_height - height).abs() * ui.pixels_per_point() >= 0.5
+            {
+                // Results may change while typing during the transition.
+                ui.ctx().request_discard("Align resized search results");
+            }
             rect.set_height(progress * state.content_height);
             ui.advance_cursor_after_rect(rect);
         }

@@ -8,10 +8,10 @@ use egui::{Mesh, Pos2, Rect, Shape, TextureId, Ui, cache::ComputerMut};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Effects {
+pub(crate) struct Effects {
     // Omitted uses the theme. An explicit None removes the edge.
-    pub(super) stroke: Option<Option<EdgeStroke>>,
-    pub(super) shadow: Option<GlassShadow>,
+    pub(crate) stroke: Option<Option<EdgeStroke>>,
+    pub(crate) shadow: Option<GlassShadow>,
     pub(super) alpha: f32,
 }
 
@@ -26,7 +26,30 @@ impl Default for Effects {
 }
 
 impl Effects {
-    fn key(self) -> Option<egui::Id> {
+    // GlassSearchOverlayDefaults inherits the rail's Middle lights.
+    pub(crate) fn meshes(self, path: &[Pos2], rect: Rect, scale: f32, dark: bool) -> (Mesh, Mesh) {
+        let stroke = self
+            .stroke
+            .unwrap_or_else(|| Some(EdgeStroke::middle(dark)));
+        let edge = stroke
+            .filter(|s| self.alpha > 0. && s.width.is_finite() && s.width > 0.)
+            .map_or_else(Mesh::default, |s| {
+                crate::glass_effect::lighting(path, rect, scale, self.alpha, Some(s), None)
+            });
+        let shadow = self
+            .shadow
+            .filter(|_| self.alpha > 0.)
+            .map_or_else(Mesh::default, |s| {
+                if s.offset == egui::Vec2::ZERO {
+                    s.hollow_mesh(path, scale, self.alpha)
+                } else {
+                    s.mesh(path, scale, self.alpha)
+                }
+            });
+        (edge, shadow)
+    }
+
+    pub(crate) fn key(self) -> Option<egui::Id> {
         // The default edge depends only on the theme bit already in Key.
         // Hash the complete custom lights, including their hue and direction.
         if self == Self::default() {
@@ -83,25 +106,7 @@ fn rings(ui: &Ui, rect: Rect, radius: f32, rtl: bool, dark: bool, effects: Effec
     let scale = ui.pixels_per_point();
     let build = || {
         let path = GlassShape::new(radius).contour(rect, rtl);
-        let stroke = effects
-            .stroke
-            .unwrap_or_else(|| Some(EdgeStroke::middle(dark)));
-        let edge = stroke
-            .filter(|s| effects.alpha > 0. && s.width.is_finite() && s.width > 0.)
-            .map_or_else(Mesh::default, |s| {
-                crate::glass_effect::lighting(&path, rect, scale, effects.alpha, Some(s), None)
-            });
-        let shadow =
-            effects
-                .shadow
-                .filter(|_| effects.alpha > 0.)
-                .map_or_else(Mesh::default, |s| {
-                    if s.offset == egui::Vec2::ZERO {
-                        s.hollow_mesh(&path, scale, effects.alpha)
-                    } else {
-                        s.mesh(&path, scale, effects.alpha)
-                    }
-                });
+        let (edge, shadow) = effects.meshes(&path, rect, scale, dark);
         Rings {
             path: Arc::new(path),
             edge: Arc::new(edge),

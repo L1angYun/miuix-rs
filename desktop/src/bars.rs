@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Rust counterpart of docs/demo/src/commonMain/kotlin/NavigationBarDemo.kt.
 //! The 632×300 viewport is also usable as a standalone visual regression fixture.
-use egui::{Align, Color32, Layout, Mesh, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use egui::{
+    Align, Color32, Layout, Mesh, Rect, Sense, Ui, UiBuilder, emath::GuiRounding, pos2, vec2,
+};
 use miuix::{
     Badge, FloatingNavigationBar, NavigationBar, Palette, Symbol, geometry::fill_squircle,
-    typography::TextStyle,
+    typography::TextStyles,
 };
 
 const LABELS: [&str; 3] = ["Home", "Profile", "Settings"];
@@ -16,6 +18,30 @@ const SYMBOLS: [Symbol; 3] = [Symbol::VerticalSplit, Symbol::Contacts, Symbol::S
 pub struct Bars {
     pub docked: usize,
     pub floating: usize,
+}
+
+// NavigationBarDemo.kt lays out two equal weights inside a centered,
+// padded, width-limited Row. Its first logical child absorbs rounding.
+fn panels(viewport: Rect, density: f32, rtl: bool) -> [Rect; 2] {
+    let size = (viewport.size() * density).round();
+    let pad = (16. * density).round();
+    let width = (size.x - 2. * pad).clamp(0., (600. * density).round());
+    let left = ((size.x - width) * 0.5).round();
+    let usable = (width - pad).max(0.);
+    let second = (usable * 0.5).round();
+    let origin = viewport.min.round_to_pixels(density);
+    let card = |w, at_start| {
+        let x = if at_start != rtl {
+            left
+        } else {
+            left + width - w
+        };
+        Rect::from_min_size(
+            origin + vec2(x, pad) / density,
+            vec2(w, (size.y - 2. * pad).max(0.)) / density,
+        )
+    };
+    [card(usable - second, true), card(second, false)]
 }
 
 impl Bars {
@@ -44,19 +70,23 @@ impl Bars {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         ui.painter().add(mesh);
-        let w = ((width - 48.) * 0.5).clamp(1., 292.);
-        let left = r.center().x - w - 8.;
+        let rtl = ui.layout().prefer_right_to_left();
+        let cards = panels(r, ui.pixels_per_point(), rtl);
+        let align = if rtl { Align::Max } else { Align::Min };
+        let title = TextStyles::of(ui).title1;
         for (i, index) in [&mut self.docked, &mut self.floating]
             .into_iter()
             .enumerate()
         {
-            let origin = pos2(left + (w + 16.) * i as f32, r.top() + 16.);
-            let panel = Rect::from_min_size(origin, vec2(w, r.height() - 32.));
+            let panel = cards[i];
+            if !panel.is_positive() {
+                continue;
+            }
             fill_squircle(ui.painter(), panel, 16., palette.page_surface);
             let mut bar = ui.new_child(
                 UiBuilder::new()
                     .id_salt(("bars", i))
-                    .layout(Layout::bottom_up(Align::Center))
+                    .layout(Layout::bottom_up(align))
                     .max_rect(panel),
             );
             bar.shrink_clip_rect(panel);
@@ -79,7 +109,6 @@ impl Bars {
                 )
             };
             let center = pos2(panel.center().x, (panel.top() + response.rect.top()) * 0.5);
-            let title = TextStyle::new(32.);
             let mut job = title.layout_job(
                 ui,
                 &format!("Current: {}", LABELS[*index]),
@@ -91,6 +120,105 @@ impl Bars {
             let caption = painter.layout_job(job);
             let at = center - caption.rect.center().to_vec2() + title.galley_offset(ui, &caption);
             painter.galley(at, caption, palette.on_background);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{CentralPanel, Context, Event, Frame, Modifiers, PointerButton, Pos2, RawInput};
+
+    #[test]
+    fn cards_share_physical_pixels_before_mirroring_their_order() {
+        for (density, width, left, first, second) in [
+            (1., 632., 16., 292., 292.),
+            (1.25, 761., 20., 350., 351.),
+            (2., 1299., 50., 584., 584.),
+        ] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width / density, 300.));
+            for rtl in [false, true] {
+                let [docked, floating] = panels(screen, density, rtl);
+                let px = |x: f32| (x * density).round();
+                assert_eq!(px(docked.width()), first);
+                assert_eq!(px(floating.width()), second);
+                let (a, b) = if rtl {
+                    (floating, docked)
+                } else {
+                    (docked, floating)
+                };
+                assert_eq!(px(a.left()), left);
+                assert_eq!(px(b.left() - a.right()), px(16.));
+            }
+        }
+    }
+
+    #[test]
+    fn both_panel_headings_follow_the_active_title_style() {
+        let ctx = Context::default();
+        let mut bars = Bars::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(632., 300.))),
+            ..Default::default()
+        };
+        let frame = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                TextStyles {
+                    title1: miuix::typography::TextStyle::new(22.),
+                    ..TextStyles::of(ui)
+                }
+                .scope(ui, |ui| bars.show(ui));
+            });
+        });
+        let sizes = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Current: Home" => {
+                    Some(t.galley.job.sections[0].format.font_id.size)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [22., 22.]);
+    }
+
+    #[test]
+    fn each_card_keeps_its_own_selection_and_logical_reading_order() {
+        for rtl in [false, true] {
+            let ctx = Context::default();
+            let mut bars = Bars {
+                docked: 1,
+                floating: 1,
+            };
+            let mut draw = |events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(632., 300.))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let align = if rtl { Align::Max } else { Align::Min };
+                        ui.with_layout(Layout::top_down(align), |ui| bars.show(ui));
+                    });
+                });
+                (bars.docked, bars.floating)
+            };
+            draw(vec![]);
+            let mut tap = |x| {
+                let pos = pos2(x, 240.);
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                draw(vec![Event::PointerMoved(pos), button(true)]);
+                draw(vec![button(false)])
+            };
+            assert_eq!(tap(102.), if rtl { (1, 2) } else { (0, 1) });
+            assert_eq!(tap(530.), (0, 2));
         }
     }
 }

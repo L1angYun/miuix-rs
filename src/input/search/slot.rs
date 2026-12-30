@@ -106,13 +106,19 @@ pub(super) struct Visibility {
     value: f32,
     velocity: f32,
     target: f32,
+    remainder_ns: u32,
 }
 
 impl Visibility {
     pub fn sample(&mut self, ui: &Ui, now: f64, expanded: bool, animate: bool) -> f32 {
         let target = f32::from(expanded);
         if animate && (self.value != self.target || self.velocity != 0.) {
-            let dt = (now - self.at).max(0.) as f32;
+            // Compose samples the cumulative play time in whole milliseconds.
+            // Keep the sub-millisecond remainder across successive frames.
+            let elapsed = (now * 1e9).round() - (self.at * 1e9).round();
+            let ns = elapsed.min(2e9) as u32 + self.remainder_ns;
+            self.remainder_ns = ns % 1_000_000;
+            let dt = (ns / 1_000_000) as f32 * 0.001;
             let x = self.value - self.target;
             let b = self.velocity + 20. * x;
             let decay = (-20. * dt).exp();
@@ -120,6 +126,9 @@ impl Visibility {
             self.velocity = (self.velocity - 20. * b * dt) * decay;
         }
         self.at = now;
+        if self.target != target || !animate {
+            self.remainder_ns = 0;
+        }
         self.target = target;
         // VisibilityThreshold for a normalized Float spring.
         if !animate || ((self.value - target).abs() < 0.01 && self.velocity.abs() < 0.01 * 20.) {

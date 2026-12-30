@@ -20,6 +20,7 @@ use egui::{Painter, Rect, Shape, Stroke, Ui};
 mod field;
 mod tabs;
 pub use field::GlassTextField;
+pub(crate) use field::{awaiting_focus_tap, desktop_caret};
 pub use tabs::{GlassTabColors, GlassTabRow};
 
 #[cfg(test)]

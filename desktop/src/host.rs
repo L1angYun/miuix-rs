@@ -43,9 +43,13 @@ pub fn run(
     ctx: egui::Context,
     ui: Gallery,
     smoke: bool,
+    observe_idle: bool,
     two_windows: bool,
     custom_caption: bool,
+    surface_csv: Option<&std::path::Path>,
 ) -> Result<()> {
+    let destination = surface_csv.map(std::fs::File::create_new).transpose()?;
+    let _watchdog = observe_idle.then(smoke::watchdog);
     // Input comes from WindowEvent and the native IME bridge. On Windows
     // subscribing to raw DeviceEvent would also wake Tao for every mouse report.
     let mut app = tauri::Builder::default()
@@ -132,14 +136,30 @@ pub fn run(
     };
     let main = View::new(MAIN, main, ctx, ui, smoke, custom_caption)?;
     let completed = smoke.then(|| Arc::new(AtomicBool::new(false)));
+    let mut views = [Some(main), child];
+    let capture = destination.map(|file| {
+        let timing = crate::gpu::surface_timing::Capture::new();
+        for (view, label) in views.iter_mut().zip(LABELS) {
+            if let Some(view) = view {
+                view.gpu.surface_timing = Some(timing.stream(label));
+            }
+        }
+        (timing, file)
+    });
     app.wry_plugin(Host {
-        views: [Some(main), child],
+        views,
         wake: FrameWake::default(),
-        smoke: completed
-            .as_ref()
-            .map(|done| (Smoke::new(two_windows), Arc::clone(done))),
+        smoke: completed.as_ref().map(|done| {
+            (
+                Smoke::new(two_windows).with_idle(observe_idle),
+                Arc::clone(done),
+            )
+        }),
     });
     let status = app.run_return(|_, _| {});
+    if let Some((timing, file)) = capture {
+        timing.write(std::io::BufWriter::new(file), smoke)?;
+    }
     if status != 0 {
         return Err(format!("Window exited with status {status}").into());
     }
@@ -283,6 +303,12 @@ impl Repaint {
         if let Some(pending) = &mut self.pending {
             pending.stale = true;
         }
+    }
+
+    // A future timer is real idle work to measure. Never wait for it to
+    // disappear before starting the sample, or a periodic repaint can hide.
+    fn can_observe_idle(&self, now: Instant) -> bool {
+        self.pending.is_none() && self.next.is_none_or(|at| at > now)
     }
 
     fn deadline(started: Instant, delay: Duration) -> Option<Instant> {
@@ -587,7 +613,7 @@ impl View {
         }
     }
 
-    fn render(&mut self) -> Result<()> {
+    fn render(&mut self, slot: usize, mut counts: Option<&mut smoke::Idle>) -> Result<()> {
         let smoke = self.smoke;
         let started = Instant::now();
         self.repaint.next = None;
@@ -644,6 +670,9 @@ impl View {
                     frame = saved.refresh(frame);
                 }
                 let delay = frame.0.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                if let Some(counts) = counts.as_mut() {
+                    counts.request(delay);
+                }
                 (frame, Repaint::deadline(started, delay))
             }
         };
@@ -707,6 +736,9 @@ impl View {
             self.cursor = cursor;
         }
         self.gpu.present(frame, self.size, &self.ctx, out);
+        if let Some(counts) = counts {
+            counts.submits[slot] += 1;
+        }
         if popup != was_dialog {
             self.input.invalidate_cursor();
         }
@@ -865,9 +897,18 @@ impl Host {
             if view.repaint.next.is_some_and(|t| t <= Instant::now()) {
                 let before = view.frames;
                 let suspended = view.visibility.suspended;
-                view.render()?;
+                let counts = self
+                    .smoke
+                    .as_mut()
+                    .and_then(|(test, _)| test.counts(Instant::now()));
+                view.render(slot, counts)?;
                 owner_visibility_changed = cfg!(windows) && view.visibility.suspended != suspended;
-                if self.smoke.is_some() && view.frames != before {
+                if view.frames != before
+                    && self
+                        .smoke
+                        .as_ref()
+                        .is_some_and(|(test, _)| test.force_pacing(view.frames))
+                {
                     view.repaint.next = (view.frames < target).then(Instant::now);
                 }
             } else if view.repaint.pending.is_none()
@@ -890,16 +931,29 @@ impl Host {
                 .views
                 .each_ref()
                 .map(|v| v.as_ref().map_or(0, |view| view.frames));
-            if let Some(slot) = test.after_present(frames) {
+            let close = test.after_present(frames).or_else(|| {
+                let now = Instant::now();
+                let sleeping = self.views.each_ref().map(|view| {
+                    view.as_deref().is_some_and(|v| {
+                        !v.closing && !v.visibility.suspended && v.repaint.can_observe_idle(now)
+                    })
+                });
+                test.observe(now, sleeping, frames[MAIN])
+            });
+            if let Some(slot) = close {
                 let view = self.views[slot]
                     .as_mut()
                     .ok_or("Missing smoke test window")?;
                 view.stop();
                 view.window.close()?;
                 match slot {
+                    COLORS if test.observing_idle() => println!(
+                        "Tauri native smoke test: closing Color after paired idle observation"
+                    ),
                     COLORS => println!(
                         "Tauri native smoke test: both windows presented 3 frames, closing Color"
                     ),
+                    _ if test.observing_idle() => (),
                     _ if view.frames == 4 => println!(
                         "Tauri native smoke test: main presented frame 4 after Color was destroyed"
                     ),
@@ -915,7 +969,7 @@ impl Host {
             .iter()
             .flatten()
             .filter_map(|view| view.repaint.next)
-            .chain(self.smoke.as_ref().map(|(test, _)| test.deadline))
+            .chain(self.smoke.as_ref().map(|(test, _)| test.next_deadline()))
             .min())
     }
 
@@ -980,10 +1034,17 @@ impl Plugin<AppEvent> for Host {
         if matches!(flow, ControlFlow::ExitWithCode(_)) {
             return false;
         }
-        if let Event::NewEvents(cause) = event
-            && self.wake.consume_poll(cause, flow)
-        {
-            return true;
+        if let Event::NewEvents(cause) = event {
+            if let Some(counts) = self
+                .smoke
+                .as_mut()
+                .and_then(|(test, _)| test.counts(Instant::now()))
+            {
+                counts.wakes += 1;
+            }
+            if self.wake.consume_poll(cause, flow) {
+                return true;
+            }
         }
         if matches!(event, Event::RedrawEventsCleared) {
             // Wry resets ControlFlow to Wait in its default handler. Let it
@@ -1067,7 +1128,13 @@ impl Plugin<AppEvent> for Host {
             Signal::Input(event) => view.handle(event, dialog),
             Signal::Expose if !view.closing => {
                 let popup_shown = view.dialog.as_ref().is_some_and(|d| d.shown);
-                view.repaint.expose(Instant::now(), dialog, popup_shown);
+                let now = Instant::now();
+                if dialog == popup_shown
+                    && let Some(counts) = self.smoke.as_mut().and_then(|(test, _)| test.counts(now))
+                {
+                    counts.exposes += 1;
+                }
+                view.repaint.expose(now, dialog, popup_shown);
             }
             _ => {}
         }

@@ -1,6 +1,7 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from MiuixWindowInfo.kt, MiuixWindowProperties.kt,
+// Adapted from WindowComponentHost.kt, MiuixWindowContentDecoration.kt,
+// MiuixWindowInfo.kt, MiuixWindowProperties.kt,
 // UndecoratedWindowResizer.kt, LinuxWindowResizeOperation.kt and
 // LinuxFallbackWindowMover.kt (Apache-2.0).
 
@@ -88,6 +89,69 @@ impl Default for MiuixWindowInfo {
     }
 }
 
+/// Client area used by components presented in a custom window.
+/// Insets are physical sides in logical points, including any caption.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowComponentFrame {
+    pub insets: crate::SafeInsets,
+    pub top_corner_radius: f32,
+    pub bottom_corner_radius: f32,
+}
+
+impl WindowComponentFrame {
+    const TAG: &'static str = "miuix.window.component_frame";
+
+    /// Resolve the client rectangle against this frame's current viewport.
+    pub fn bounds(self, window: Rect) -> Rect {
+        self.insets.apply(window)
+    }
+
+    /// Clockwise squircle contour, empty when the padding consumes the window.
+    pub fn outline(self, window: Rect) -> Vec<Pos2> {
+        let top = self.top_corner_radius;
+        let bottom = self.bottom_corner_radius;
+        crate::geometry::squircle_points_with_corners(
+            self.bounds(window),
+            [top, top, bottom, bottom],
+            crate::geometry::DEFAULT_EXTENSION,
+        )
+    }
+
+    /// Nearest frame supplied by [Self::scope] in this owner UI.
+    pub fn of(ui: &egui::Ui) -> Option<Self> {
+        ui.stack()
+            .iter()
+            .find_map(|node| node.tags().get_downcast::<Self>(Self::TAG).copied())
+    }
+
+    pub(crate) fn attach(self, info: egui::UiStackInfo) -> egui::UiStackInfo {
+        info.with_tag_value(Self::TAG, self)
+    }
+
+    /// Provide custom window geometry to descendant window sheets without
+    /// changing the caption's own clipping or other viewports.
+    ///
+    /// ```
+    /// # fn show(ui: &mut egui::Ui, open: &mut bool) {
+    /// let frame = miuix::MiuixWindowInfo::default()
+    ///     .component_frame(miuix::SafeInsets::default(), 12.);
+    /// frame.scope(ui, |ui| {
+    ///     miuix::BottomSheet::new("downloads")
+    ///         .window(true)
+    ///         .show_in_ui(ui, open, |ui| ui.label("Downloads"));
+    /// });
+    /// # }
+    /// ```
+    pub fn scope<R>(
+        self,
+        ui: &mut egui::Ui,
+        content: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let info = self.attach(egui::UiStackInfo::default());
+        ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), content)
+    }
+}
+
 /// Resolved geometry of a caption bar.
 ///
 /// Paint the background over `rect`, center or align title content inside
@@ -100,6 +164,23 @@ pub struct CaptionBarLayout {
 }
 
 impl MiuixWindowInfo {
+    /// Add the caption to the host's client insets. A visible caption owns
+    /// the upper corners, so the layer immediately below it has a flat top.
+    pub fn component_frame(
+        self,
+        mut client_insets: crate::SafeInsets,
+        corner_radius: f32,
+    ) -> WindowComponentFrame {
+        let caption = self.caption_bar_height.max(0.);
+        client_insets.top = client_insets.top.max(0.) + caption;
+        let radius = corner_radius.max(0.);
+        WindowComponentFrame {
+            insets: client_insets,
+            top_corner_radius: if caption == 0. { radius } else { 0. },
+            bottom_corner_radius: radius,
+        }
+    }
+
     /// Reject a hidden or unmeasurable caption.
     pub fn caption_rect(self, bounds: Rect) -> Option<Rect> {
         if !self.caption_bar_height.is_finite()

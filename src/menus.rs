@@ -34,6 +34,7 @@ use egui::{
     Color32, Id, Key, Modifiers, Popup, Rect, Response, ScrollArea, Sense, Ui, Widget, vec2,
 };
 pub use icon::{CascadingDropdownResponse, IconCascadingDropdownMenu, IconDropdownMenu};
+pub use morph::CascadingPopupDefaults;
 pub use placement::*;
 pub use preference::DropdownPreference;
 pub use rows::{DropdownArrowEndAction, DropdownColors, DropdownRow};
@@ -741,14 +742,15 @@ pub fn take_window_popup(ctx: &egui::Context) -> bool {
 pub fn take_window_popup_for(ctx: &egui::Context, viewport: egui::ViewportId) -> bool {
     let pass = ctx.cumulative_pass_nr_for(viewport);
     let key = Id::new(("miuix.window.popup", viewport));
-    ctx.data_mut(|d| d.remove_temp::<u64>(key))
+    crate::list_popup::take_window_pass(ctx, key)
         .is_some_and(|recorded| recorded.wrapping_add(1) == pass)
 }
 
 pub(crate) fn request_window(ctx: &egui::Context) {
     let key = Id::new(("miuix.window.popup", ctx.viewport_id()));
-    // A viewport can disappear before its host takes the pending request.
-    crate::list_popup::store_popup_state(ctx, key, ctx.cumulative_pass_nr(), [None; 2]);
+    // The lifecycle entry already records the viewport and pass. No separate
+    // boxed payload is needed, even when several windows share a context.
+    crate::list_popup::store_popup_with_input::<()>(ctx, key, None, [None; 2], None);
 }
 
 fn focus_start(ctx: &egui::Context, id: Id, rows: &[Row<'_>]) {
@@ -845,10 +847,8 @@ fn show_options(
     let id = Popup::default_response_id(response);
     let rtl = menu_rtl(ui);
     let mut popup = popup.align(ListPopupAlign::End).rtl(rtl);
-    let mut visible = ctx.screen_rect();
-    if !root_scaffold && let Some(bounds) = scaffold_bounds(ui) {
-        visible = bounds;
-        popup = popup.bounds(visible);
+    if !root_scaffold {
+        popup = popup.in_scaffold(ui);
     }
     let host = popup.host();
     let open = host.is_open(ctx);
@@ -874,7 +874,8 @@ fn show_options(
     } else if !open {
         ctx.data_mut(|d| d.insert_temp(pending, true));
     }
-    let mut list = (!rows.is_empty()).then(|| RowList::popup(ui, &rows, visible.width().max(0.)));
+    let mut list =
+        (!rows.is_empty()).then(|| RowList::popup(ui, &rows, host.bounds.width().max(0.)));
     if let Some(list) = &list {
         popup = popup.measured_size(list.size);
     }

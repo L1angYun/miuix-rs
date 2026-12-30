@@ -272,6 +272,66 @@ fn uniform_icon_overflow_tracks_the_current_radius_even_on_a_transparent_face() 
 }
 
 #[test]
+fn narrow_end_indicators_clip_only_when_their_contour_protrudes() {
+    for (width, density, expect_native) in [
+        (96., 1.75, false),
+        (96., 3., false),
+        (180., 1.75, true),
+        (320., 3., true),
+    ] {
+        for selected in [0, 4] {
+            let ctx = Context::default();
+            ctx.tessellation_options_mut(|o| o.feathering = false);
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 120.))),
+                ..Default::default()
+            };
+            raw.viewports
+                .entry(raw.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(density);
+            let mut bounds = Rect::NOTHING;
+            let out = ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let mut active = selected;
+                    let bar = GlassNavigationBar::new(&mut active, &[""; 5])
+                        .horizontal_margin(0.)
+                        .default_window_insets_padding(false)
+                        .indicator_color(Color32::RED)
+                        .indicator_pressed_color(Color32::RED);
+                    bounds = ui.add(bar).rect;
+                });
+            });
+            let native = out
+                .shapes
+                .iter()
+                .any(|entry| matches!(&entry.shape,Shape::Path(p) if p.fill==Color32::RED));
+            assert_eq!(native, expect_native, "{width} {density} {selected}");
+            let outline =
+                squircle_points_with_extension(bounds, bounds.height() * 0.5, DEFAULT_EXTENSION);
+            let mut seen = false;
+            for job in ctx.tessellate(out.shapes, out.pixels_per_point) {
+                if let Primitive::Mesh(mesh) = job.primitive {
+                    for v in mesh.vertices.iter().filter(|v| v.color == Color32::RED) {
+                        seen = true;
+                        for (&a, &b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+                            let edge = b - a;
+                            let point = v.pos - a;
+                            assert!(
+                                edge.x * point.y - edge.y * point.x >= -0.001 * edge.length(),
+                                "{width} {density} {selected} {:?}",
+                                v.pos
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(seen);
+        }
+    }
+}
+
+#[test]
 fn a_cut_corner_rejects_down_but_does_not_cancel_an_inside_drag() {
     let ctx = Context::default();
     let mut selected = 0;

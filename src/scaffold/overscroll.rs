@@ -1,6 +1,6 @@
 // Copyright 2025-2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from utils/Overscroll.kt and utils/SpringUtils.kt (Apache-2.0).
+// Adapted from utils/{Overscroll,OverscrollFactory,SpringUtils}.kt (Apache-2.0).
 
 use super::{PullToRefreshState, RefreshState, ScrollBar, scroll_area, viewport};
 use egui::{
@@ -34,6 +34,7 @@ pub struct OverscrollArea<const HORIZONTAL: bool> {
     salt: Option<Id>,
     bar: Option<ScrollBar<HORIZONTAL>>,
     offset: Option<f32>,
+    allow_cross_axis_overflow: bool,
 }
 
 /// The logical viewport and its separately animated content displacement.
@@ -78,6 +79,14 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
         self
     }
 
+    /// Clip the translated layer to its bounds (the default). Disable this
+    /// to let shadows and other decorations extend across the non-scrolling
+    /// axis. The scrolling axis and any ancestor clip still apply.
+    pub fn clip_to_bounds(mut self, clip: bool) -> Self {
+        self.allow_cross_axis_overflow = !clip;
+        self
+    }
+
     /// Overlay a matching scrollbar in the stationary viewport.
     pub fn scroll_bar(mut self, bar: ScrollBar<HORIZONTAL>) -> Self {
         self.bar = Some(bar);
@@ -105,7 +114,8 @@ impl<const HORIZONTAL: bool> OverscrollArea<HORIZONTAL> {
                 state.edge = Default::default();
             }
         }
-        let input = ScrollInput::new::<HORIZONTAL>(ui, id, rect, false);
+        let mut input = ScrollInput::new::<HORIZONTAL>(ui, id, rect, false);
+        input.allow_cross_axis_overflow = self.allow_cross_axis_overflow;
         let range = ui.ctx().screen_rect().size()[usize::from(!HORIZONTAL)].max(1.);
         let scroll_to = state
             .update_scroll::<HORIZONTAL>(ui, &input, range, None)
@@ -130,6 +140,7 @@ pub(super) struct ScrollInput {
     pub(super) drag: Response,
     pub(super) direction: f32,
     scope: ScrollScope,
+    allow_cross_axis_overflow: bool,
 }
 
 impl ScrollInput {
@@ -184,6 +195,7 @@ impl ScrollInput {
             drag,
             direction,
             scope,
+            allow_cross_axis_overflow: false,
         }
     }
 
@@ -252,7 +264,15 @@ impl PullToRefreshState {
                 .max_rect(view.translate(shift))
                 .layout(layout),
         );
-        slot.shrink_clip_rect(view.intersect(view.translate(shift)));
+        // The scrollable itself still clips the leading and trailing edges
+        // when the overscroll layer permits cross-axis decorations.
+        let mut clip = view.intersect(view.translate(shift));
+        if input.allow_cross_axis_overflow {
+            let cross = 1 - axis;
+            clip.min[cross] = ui.clip_rect().min[cross];
+            clip.max[cross] = ui.clip_rect().max[cross];
+        }
+        slot.shrink_clip_rect(clip);
         let mut area = scroll_area(id, HORIZONTAL)
             .scroll_source(ScrollSource::NONE)
             .animated(ui.style().animation_time > 0.);
@@ -326,7 +346,7 @@ impl PullToRefreshState {
             scrolling: self.is_dragging() || self.velocity != 0.,
             wheel_delta,
             overscroll_offset: self.edge.offset * input.direction,
-            rebounding: self.gesture.is_none() && self.edge.active(),
+            rebounding: !self.is_dragging() && self.edge.active(),
         }
     }
 }

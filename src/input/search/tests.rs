@@ -248,6 +248,63 @@ fn the_first_keystroke_exposes_the_clear_action_without_a_stale_frame() {
 }
 
 #[test]
+fn clear_fades_with_the_default_spring_and_retains_pressed_ink_only_on_exit() {
+    let ctx = Context::default();
+    let mut query = String::new();
+    let mut show = |time, events| {
+        frame(&ctx, time, events, |ui| {
+            SearchBar::new(&mut query)
+                .width(280.)
+                .expanded(true)
+                .show(ui)
+        })
+    };
+    let _ = show(0., vec![]);
+    let (typed, _) = show(0.01, vec![Event::Text("x".into())]);
+    let pos = typed.clear.unwrap().rect.center();
+    let opacity = |out: &FullOutput| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Mesh(mesh)
+                    if mesh.texture_id != egui::TextureId::default()
+                        && mesh.calc_bounds().contains(pos) =>
+                {
+                    Some(mesh.vertices[0].color.a())
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(opacity(&show(0.02, vec![]).1), 0);
+    // A critically damped spring of stiffness 400 reaches 1 - 2/e at 50 ms.
+    let enter = 1. - 2. / std::f32::consts::E;
+    assert_eq!(opacity(&show(0.07, vec![]).1), (77. * enter).round() as u8);
+    assert_eq!(opacity(&show(0.5, vec![]).1), 77);
+    assert_eq!(
+        opacity(&show(0.6, vec![Event::PointerMoved(pos), button(true)]).1),
+        102
+    );
+    let (clicked, release) = show(0.61, vec![button(false)]);
+    assert!(clicked.response.changed());
+    assert_eq!(opacity(&release), 102);
+    let (gone, start) = show(0.62, vec![]);
+    assert!(gone.clear.is_none());
+    assert_eq!(opacity(&start), 102);
+    assert_eq!(
+        opacity(&show(0.67, vec![]).1),
+        (102. * (1. - enter)).round() as u8
+    );
+    assert_eq!(opacity(&show(1.2, vec![]).1), 0);
+}
+
+#[test]
 fn clearing_with_touch_keeps_the_keyboard_available() {
     let ctx = Context::default();
     let mut query = String::from("米");

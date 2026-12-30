@@ -200,6 +200,63 @@ fn none_has_identity_geometry_but_still_accepts_system_back() {
 }
 
 #[test]
+fn stack_changes_use_live_content_identities_and_survive_redraws() {
+    let mut display = NavDisplay::<u8>::new_with_content_identity("edits", |a, b| a / 10 == b / 10);
+    assert_eq!(display.change(), NavChange::None);
+    for (i, (keys, expected)) in [
+        (&[10][..], NavChange::Push),
+        (&[20][..], NavChange::Replace),
+        (&[20, 30, 40][..], NavChange::MultiPush(2)),
+        // Refresh payloads during the push without restarting it.
+        (&[21, 31, 41][..], NavChange::MultiPush(2)),
+        (&[21][..], NavChange::MultiPop(2)),
+        // The two exiting entries are still presented but no longer live.
+        (&[21, 50][..], NavChange::Push),
+        (&[21, 60][..], NavChange::Replace),
+        (&[70][..], NavChange::ReplaceAll),
+        (&[][..], NavChange::Pop),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let now = i as f64 * 0.01;
+        display.reconcile(keys, now);
+        display.reconcile(keys, now);
+        assert_eq!(display.change(), expected);
+        for entry in &display.entries {
+            assert_eq!(display.layer_scope(entry, 0.).change, expected);
+        }
+    }
+}
+
+#[test]
+fn predictive_direction_and_committed_change_are_independent() {
+    let mut display = stack(&[0, 1]);
+    let mut nav = NavController {
+        back_stack: vec![0, 1],
+    };
+    for (now, commit) in [(0., false), (1., true)] {
+        assert!(display.driver.begin_back(now));
+        display.driver.predict_back(0.4);
+        let scope = display.layer_scope(&display.entries[1], -0.4);
+        assert!(scope.pop);
+        assert_eq!(scope.change, NavChange::MultiPush(2));
+        assert_eq!(display.release(&mut nav, now, commit, 0.), commit);
+        display.reconcile(&nav.back_stack, now);
+        let expected = if commit {
+            NavChange::Pop
+        } else {
+            NavChange::MultiPush(2)
+        };
+        assert_eq!(
+            display.layer_scope(&display.entries[1], -0.4).change,
+            expected
+        );
+        display.driver.advance(now + 0.8);
+    }
+}
+
+#[test]
 fn directional_policy_selects_pure_pop_and_keeps_gesture_branch_through_release() {
     let mut display = NavDisplay::new("directional");
     let spec = NavTransitionSpec::directional(
@@ -428,4 +485,118 @@ fn back_on_the_unload_frame_uses_the_new_tops_motion() {
     }
     assert_eq!(d.driver().phase(), NavPhase::Idle);
     assert_eq!(nav.back_stack, [0]);
+}
+
+#[test]
+fn transition_roles_use_the_inclusive_top_band_and_removal_not_pop_direction() {
+    use crate::nav::NavRole;
+    let mut display = stack(&[0, 1]);
+    let id = display.current_id().unwrap();
+    let mut scope = display.transition_scope(id).unwrap();
+    assert!(!scope.is_running());
+    for removing in [true, false] {
+        scope.removing = removing;
+        for depth in [-0.001, 0., 0.001] {
+            scope.relative_depth = depth;
+            assert_eq!(scope.role(), NavRole::Top);
+        }
+        scope.relative_depth = 0.0011;
+        assert_eq!(scope.role(), NavRole::Covered);
+        scope.relative_depth = -0.0011;
+        assert_eq!(
+            scope.role(),
+            if removing {
+                NavRole::Outgoing
+            } else {
+                NavRole::Incoming
+            }
+        );
+    }
+
+    let mut nav = NavController {
+        back_stack: vec![0, 1],
+    };
+    assert!(display.driver.begin_back(0.));
+    display.driver.predict_back(0.25);
+    let held = display.transition_scope(id).unwrap();
+    assert!(held.pop && held.is_running());
+    assert_eq!(held.role(), NavRole::Incoming);
+    assert!(display.release(&mut nav, 0.1, true, 0.));
+    let leaving = display.transition_scope(id).unwrap();
+    assert!(leaving.is_running() && leaving.removing);
+    assert_eq!(leaving.role(), NavRole::Outgoing);
+}
+
+#[test]
+fn scoped_pages_keep_duplicate_keys_distinct_through_exit_and_unload() {
+    use crate::nav::NavRole;
+    let ctx = Context::default();
+    let mut display = NavDisplay::new("scoped-pages");
+    let mut nav = NavController {
+        back_stack: vec![4_u8, 4],
+    };
+    let mut host = NavExpansionHost::new(|_, _, _, _| {}, true);
+    let mut frame = |time: f64, display: &mut NavDisplay<u8>, nav: &mut NavController<u8>| {
+        let mut pages = Vec::new();
+        let _ = ctx.run(
+            RawInput {
+                time: Some(time),
+                ..Default::default()
+            },
+            |ctx| {
+                pages.clear();
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    Id::new("scoped"),
+                    UiBuilder::new().max_rect(screen()),
+                );
+                if time == 0. {
+                    display.show_scoped(&mut ui, nav, Color32::WHITE, |_, key, _, scope| {
+                        pages.push((*key, scope));
+                    });
+                } else {
+                    display.show_with_expansion_scoped(
+                        &mut ui,
+                        nav,
+                        Color32::WHITE,
+                        &mut host,
+                        |_, key, _, scope| {
+                            pages.push((*key, scope));
+                            None
+                        },
+                    );
+                }
+            },
+        );
+        pages
+    };
+    let pages = frame(0., &mut display, &mut nav);
+    let &[(4, root), (4, top)] = pages.as_slice() else {
+        panic!("missing duplicate entry")
+    };
+    assert_ne!(root.id, top.id);
+    assert_eq!(root.change, NavChange::MultiPush(2));
+    assert_eq!(root.change, top.change);
+    assert_eq!(root.role(), NavRole::Covered);
+    assert_eq!(top.role(), NavRole::Top);
+    assert!(nav.pop());
+    let _ = frame(1., &mut display, &mut nav);
+    let leaving = frame(1.1, &mut display, &mut nav);
+    let &[(4, below), (4, exit)] = leaving.as_slice() else {
+        panic!("missing exit")
+    };
+    assert_eq!((below.id, exit.id), (root.id, top.id));
+    assert_eq!(exit.role(), NavRole::Outgoing);
+    assert_eq!(exit.change, NavChange::Pop);
+    assert_eq!(below.change, exit.change);
+    assert!(exit.is_running());
+    assert_eq!(
+        display.transition_scope(exit.id).unwrap().relative_depth,
+        exit.relative_depth
+    );
+    let settled = frame(2., &mut display, &mut nav);
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].1.id, root.id);
+    assert!(!settled[0].1.is_running());
+    assert!(display.transition_scope(exit.id).is_none());
 }

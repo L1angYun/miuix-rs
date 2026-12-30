@@ -144,6 +144,39 @@ fn identical_list_anchors_keep_independent_hit_transforms_in_each_viewport() {
 }
 
 #[test]
+fn native_requests_reuse_the_pass_entry_and_only_the_final_pass_counts() {
+    let ctx = Context::default();
+    let key = Id::new(("miuix.window.popup", ViewportId::ROOT));
+    let slots = || {
+        ctx.data_mut(|data| {
+            let entries = &data.get_temp_mut_or_default::<Registry>(Id::NULL).entries;
+            (entries.len(), entries.capacity())
+        })
+    };
+    for requested in [0, 1] {
+        let output = ctx.run(RawInput::default(), |ctx| {
+            if ctx.current_pass_index() == requested {
+                crate::menus::request_window(ctx);
+                crate::menus::request_window(ctx);
+            }
+            if ctx.current_pass_index() == 0 {
+                ctx.request_discard("measure popup");
+            }
+        });
+        assert_eq!(output.platform_output.num_completed_passes, 2);
+        assert_eq!(slots().0, 1);
+        assert!(ctx.data(|data| data.get_temp::<u64>(key)).is_none());
+        assert_eq!(crate::take_window_popup(&ctx), requested == 1);
+        assert!(!crate::take_window_popup(&ctx));
+        let (len, capacity) = slots();
+        assert_eq!(len, 0);
+        assert!(capacity > 0);
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert_eq!(slots(), (0, capacity));
+    }
+}
+
+#[test]
 fn window_and_overlay_switches_are_local_to_the_rendered_viewport() {
     use crate::{take_window_popup, take_window_popup_for};
 

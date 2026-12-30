@@ -277,14 +277,21 @@ impl Reveal {
             return;
         }
         if self.open != open {
-            // A mounted preference closes without recreating its Scaffold
-            // host. A running arc can reverse immediately with its velocity.
+            // PopupLayout publishes the preference's new content to its
+            // mounted Scaffold in a SideEffect. Let the host compose that
+            // target before sampling transition time zero. A moving arc
+            // still reverses immediately with its current velocity.
             if let Some(clock) = &mut self.preference_clock
-                && !open
                 && self.speed == 0.
                 && self.travel == 0.
             {
-                *clock = transform::ButtonClock::Composed;
+                if !open {
+                    *clock = transform::ButtonClock::Input;
+                } else if *clock != transform::ButtonClock::Mount {
+                    // A cancelled exit keeps the mounted host. Its value
+                    // must stay hidden even before the first closing sample.
+                    *clock = transform::ButtonClock::Running;
+                }
             }
             self.from = self.alpha;
             self.from_sharpness = self.sharpness;
@@ -692,6 +699,20 @@ impl<'a> GlassPopup<'a> {
         let margin = self.sizing.safe_margin;
         move |size| transform::place(origin, host, size, edge, false, margin)
     }
+    // GlassPopupSurface records the foreground in pixel-aligned coordinates,
+    // then translates the whole layer by the fractional part of its position.
+    // Otherwise text and icons snap independently before the row is scaled.
+    fn row_layout(&self, host: Rect, bounds: Rect) -> Rect {
+        if self.transform.is_none() {
+            return bounds;
+        }
+        let ppp = self.anchor.ctx.pixels_per_point();
+        let snapped = host.min + (bounds.min - host.min).round_to_pixels(ppp);
+        // Area rounds its origin to egui's layout grid. Use that same grid
+        // for the shift so aligned rows still replay their shared meshes.
+        bounds.translate(snapped.round_ui() - bounds.min.round_ui())
+    }
+
     fn frame(&self, area: Rect, motion: &Reveal) -> Rect {
         if !area.is_positive() {
             return area;
@@ -875,12 +896,13 @@ impl<'a> GlassPopup<'a> {
             let placement = self.placement(host);
             let bounds = placement(vec2(width, expected.y.min(height)));
             let visible = self.frame(bounds, &state);
-            let transform = row_transform(bounds, visible);
+            let layout_bounds = self.row_layout(host, bounds);
+            let transform = row_transform(layout_bounds, visible);
             ctx.set_transform_layer(layer, transform);
             // All glass menus overlap the anchor at the chosen edge. egui's
             // default alternatives would instead move the panel beside it.
             panel = panel
-                .anchor(bounds.min)
+                .anchor(layout_bounds.min)
                 .align(RectAlign::BOTTOM_START)
                 .align_alternatives(&[])
                 .gap(0.);
@@ -952,7 +974,7 @@ impl<'a> GlassPopup<'a> {
                 // Rebuild even when only its bottom or trailing edge moved,
                 // so the old hit map cannot cover a newly exposed control.
                 let settled = placement(r.response.rect.size());
-                let mut replay = r.response.rect;
+                let mut replay = r.response.rect.translate(bounds.min - layout_bounds.min);
                 let tolerance = 0.5 / ctx.pixels_per_point();
                 if bounds.min.distance(settled.min) > tolerance
                     || (expected - settled.size()).abs().max_elem() > tolerance
@@ -1022,9 +1044,11 @@ impl<'a> GlassPopup<'a> {
         // Controlled dismissal may only become visible on the next pass.
         state.restore_focus = live && back;
         if !live && state.collapsed() {
-            if animate && let Some(transform) = &self.transform {
-                transform.start_rebound(memory, &state);
-            }
+            let pending = self
+                .transform
+                .as_ref()
+                .filter(|_| animate)
+                .and_then(|transform| transform.prepare_rebound(&state));
             if let Some(picture) = state.picture.take() {
                 ctx.data_mut(|d| d.remove::<egui::scroll_area::State>(picture.scroll));
             }
@@ -1042,6 +1066,13 @@ impl<'a> GlassPopup<'a> {
                 if options.open.is_some() && !Popup::is_id_open(ctx, id) {
                     refresh_visibility(ctx);
                 }
+            }
+            // A completion handler may open a replacement on the same
+            // anchor in this pass. Let it capture the untouched button.
+            if let Some((anchor, rebound)) = pending
+                && !Popup::is_id_open(ctx, id)
+            {
+                rebound.paint(anchor, memory);
             }
             return response;
         }

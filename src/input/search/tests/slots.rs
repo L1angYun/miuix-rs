@@ -109,3 +109,57 @@ fn custom_slots_are_clipped_and_cannot_overlap_in_a_narrow_capsule() {
         }
     }
 }
+
+#[test]
+fn results_reveal_the_last_row_first_and_keep_hit_targets_inside_the_clip() {
+    let ctx = Context::default();
+    let mut query = String::new();
+    let mut show = |time, expanded, count| {
+        let mut clip = Rect::NOTHING;
+        let mut rows = Vec::new();
+        let _ = frame(&ctx, time, vec![], |ui| {
+            SearchBar::new(&mut query)
+                .inside_margin(Vec2::ZERO)
+                .expanded(expanded)
+                .content(|ui| {
+                    clip = ui.clip_rect();
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    rows.clear();
+                    for _ in 0..count {
+                        rows.push(ui.allocate_exact_size(vec2(120., 56.), Sense::click()).1);
+                    }
+                })
+                .show(ui)
+        });
+        (clip, rows)
+    };
+    let progress = |ms: f32| 1. - (1. + 0.02 * ms) * (-0.02 * ms).exp();
+    let close = |a: f32, b: f32| assert!((a - b).abs() <= egui::emath::GUI_ROUNDING);
+    show(0., false, 4);
+    show(0.1, true, 4);
+    show(0.1 + 1. / 60., true, 4);
+    let (early, rows) = show(0.1 + 2. / 60., true, 4);
+    close(early.height(), 224. * progress(33.));
+    close(rows[3].rect.bottom(), early.bottom());
+    assert!(rows[..3].iter().all(|r| !r.interact_rect.is_positive()));
+    assert!(rows[3].interact_rect.is_positive());
+    close(rows[3].interact_rect.top(), early.top());
+
+    let (middle, rows) = show(0.1 + 8. / 60., true, 4);
+    close(middle.top(), early.top());
+    close(middle.height(), 224. * progress(133.));
+    close(rows[3].rect.bottom(), middle.bottom());
+    assert!(!rows[0].interact_rect.is_positive());
+    assert!(rows[1..].iter().all(|r| r.interact_rect.is_positive()));
+
+    // A changed row count must be aligned on the same displayed frame.
+    let (resized, rows) = show(0.25, true, 2);
+    close(resized.height(), 112. * progress(150.));
+    close(rows[1].rect.bottom(), resized.bottom());
+    show(1., true, 2);
+    show(1.1, false, 2);
+    let (closing, rows) = show(1.2, false, 2);
+    close(closing.top(), early.top());
+    close(rows[1].rect.bottom(), closing.bottom());
+    assert!(rows.iter().all(|r| !r.enabled()));
+}

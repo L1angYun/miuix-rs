@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import zlib
 
 from PIL import Image
 
-from control_compare import evaluate
+from control_compare import evaluate, read_frame
 
 
 class ControlCompareTest(unittest.TestCase):
@@ -57,6 +58,33 @@ class ControlCompareTest(unittest.TestCase):
                 encoded = row.pop(key).removeprefix("data:image/png;base64,")
                 self.assertEqual(base64.b64decode(encoded), (directory / (scores["name"] + ".png")).read_bytes())
             self.assertEqual(row, scores)
+
+    def test_identical_png_pairs_share_only_the_images_and_keep_the_first_peak(self):
+        left = Image.new("RGB", (720, 1563))
+        right = Image.new("RGBA", left.size)
+        right.putpixel((719, 10), (0, 255, 0, 0))
+        right.putpixel((0, 11), (255, 0, 0, 0))
+        regions = {}
+        for stage, x in (("idle", 0), ("t1", 719), ("t2", 0), ("t3", 0)):
+            name = f"dark-picker-test-{stage}"
+            regions[name] = [x, 10, x + 1, 11]
+            if stage == "t3":
+                right.putalpha(127)  # Same scores, different PNG.
+            left.save(self.compose / (name + ".png"))
+            right.save(self.rust / (name + ".png"))
+        report = evaluate(self.compose, self.rust, regions, self.html)
+        view = self.html.read_text(encoding="utf-8")
+        rows = json.loads(view.split("const items=", 1)[1].split(";\nconst $", 1)[0])
+        self.assertEqual([row.get("imagesAt") for row in rows], [None, 0, 0, None])
+        self.assertEqual([row["regionChangedPixels"] for row in rows], [0, 1, 0, 0])
+        for row, item in zip(rows, report["items"], strict=True):
+            self.assertEqual(item["maxAt"], [719, 10])
+            self.assertEqual({k: row[k] for k in row if k not in ("a", "b", "imagesAt")}, item)
+            pair = rows[row["imagesAt"]] if "imagesAt" in row else row
+            for key, folder in (("a", self.compose), ("b", self.rust)):
+                self.assertEqual(key in row, "imagesAt" not in row)
+                data = base64.b64decode(pair[key].removeprefix("data:image/png;base64,"))
+                self.assertEqual(data, (folder / (item["name"] + ".png")).read_bytes())
 
     def test_region_activity_separates_opposite_changes_and_silent_replay(self):
         # The unsigned difference between engines is identical at both
@@ -111,6 +139,21 @@ class ControlCompareTest(unittest.TestCase):
                        [0, 0, 721, 1563], [0, 0, 720, 1564], [0, 0, 1.5, 2], [False, 0, 1, 2]):
             with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "region"):
                 evaluate(self.compose, self.rust, {self.name: bounds})
+
+    def test_recording_validation_decodes_even_with_valid_chunk_checksums(self):
+        path = self.compose / self.path
+        Image.new("RGBA", (720, 1563)).save(path)
+        self.assertIsNone(read_frame(path, validate_only=True))
+        data = bytearray(path.read_bytes())
+        start = data.index(b"IDAT")
+        end = start + 4 + int.from_bytes(data[start - 4:start], "big")
+        data[start + 4] = 0  # Invalid zlib header, but valid chunk CRC.
+        data[end:end + 4] = zlib.crc32(data[start:end]).to_bytes(4, "big")
+        path.write_bytes(data)
+        with Image.open(path) as image:
+            image.verify()
+        with self.assertRaisesRegex(ValueError, "PNG"):
+            read_frame(path, validate_only=True)
 
     def test_invalid_png_does_not_replace_report(self):
         Image.new("RGB", (720, 1563)).save(self.compose / self.path)

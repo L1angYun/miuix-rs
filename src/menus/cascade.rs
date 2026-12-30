@@ -215,6 +215,30 @@ impl Panel {
     }
 }
 
+// egui resolves wheel hover against registered Areas. The transformed row
+// layer is a sublayer of the host Area, so ScrollArea's direct layer check
+// misses it. Route only wheel input over the exposed, interactive panel.
+fn panel_wheel(panel: &Ui) -> f32 {
+    if !panel.is_enabled() || panel.input(|i| i.smooth_scroll_delta == Vec2::ZERO) {
+        return 0.;
+    }
+    let layer = panel.layer_id();
+    let Some(host) = panel.memory(|m| m.areas().parent_layer(layer)) else {
+        return 0.;
+    };
+    let ctx = panel.ctx();
+    let transform = ctx.layer_transform_to_global(layer).unwrap_or_default();
+    if !ctx.rect_contains_pointer(host, transform * panel.clip_rect()) {
+        return 0.;
+    }
+    let delta = panel.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta));
+    if panel.style().always_scroll_the_only_direction {
+        delta.x + delta.y
+    } else {
+        delta.y
+    }
+}
+
 /// A measured list may be taller than the animated viewport. Lay out once at
 /// its final width, then clip the recording instead of reflowing the labels.
 fn panel<R>(
@@ -240,8 +264,10 @@ fn panel<R>(
         panel.set_opacity(1.);
     }
     panel.spacing_mut().item_spacing = Vec2::ZERO;
+    let wheel = panel_wheel(&panel);
     let scroll = ScrollArea::vertical()
-        .animated(panel.style().animation_time > 0.)
+        // Wheel packets have already been smoothed by egui.
+        .animated(wheel == 0. && panel.style().animation_time > 0.)
         .id_salt(viewport_key(root.ctx(), id))
         .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
         .scroll_source(if active {
@@ -255,10 +281,38 @@ fn panel<R>(
         .show(&mut panel, |ui| {
             ui.set_width(rect.width());
             ui.shrink_clip_rect(clip);
+            if wheel != 0. {
+                ui.scroll_with_delta(vec2(0., wheel));
+            }
             content(ui)
         });
     paint_thumb(&panel, &scroll, Colors::of(&panel).on_surface, rtl);
     (scroll.inner, scroll.id)
+}
+
+// A smaller viewport can clip a focused row without changing focus. Only
+// follow a row that was visible, so resizing does not undo manual scrolling.
+fn keep_child_focus_visible(ui: &Ui) {
+    let Some(id) = ui.memory(|m| m.focused()) else {
+        return;
+    };
+    let layer = ui.layer_id();
+    let target = ui.ctx().viewport(|vp| {
+        let old = vp.prev_pass.widgets.get(id)?;
+        let row = vp.this_pass.widgets.get(id)?;
+        (row.enabled
+            && row.layer_id == layer
+            && old.interact_rect.contains(old.rect.center())
+            && !row.interact_rect.contains_rect(row.rect))
+        .then_some(row.rect)
+    });
+    if let Some(rect) = target {
+        ui.scroll_to_rect(rect, None);
+        if ui.style().animation_time <= 0. {
+            ui.ctx()
+                .request_discard("Show focused submenu row after resize");
+        }
+    }
 }
 
 fn start(ui: &Ui) -> ShapeIdx {
@@ -331,7 +385,12 @@ impl State {
         let layout = position.resolve(provider);
         let rect = layout.rect;
         let primary_clip = if self.open.is_none() {
-            self.input_clip(ui, layout, rect, 1. - 0.05 * t)
+            self.input_clip(
+                ui,
+                layout,
+                rect,
+                super::CascadingPopupDefaults::primary_scale(t),
+            )
         } else {
             rect
         };
@@ -421,6 +480,9 @@ impl State {
             let data = placement.secondary(rect, anchor, vec2(width, height));
             let first = i == 0;
             let last = i + 1 == rows.len();
+            let shrank = self
+                .child_geometry
+                .is_some_and(|(old, _, _)| data.secondary.height() < old.secondary.height());
             self.child_geometry = Some((data, first, last));
             let (t, arrow) = self.morph.values();
             let frame = data.morph(t, first, last);
@@ -453,7 +515,11 @@ impl State {
                         colors,
                     );
                     draw_divider(ui);
-                    (header, draw_list(ui, sub, &mut child_list, colors))
+                    let picked = draw_list(ui, sub, &mut child_list, colors);
+                    if shrank && ui.is_enabled() && !header.clicked() && picked.is_none() {
+                        keep_child_focus_visible(ui);
+                    }
+                    (header, picked)
                 },
             );
             self.child_scroll = Some(scroll);
@@ -736,15 +802,7 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
         }
     }
     if !expanded && was_visible {
-        if allowed && response.sense.is_focusable() && !Popup::is_any_open(ctx) {
-            response.request_focus();
-        } else if let Some(focused) = ctx.memory(|m| m.focused())
-            && ctx
-                .read_response(focused)
-                .is_some_and(|r| r.layer_id == input || r.layer_id == layer)
-        {
-            ctx.memory_mut(|m| m.surrender_focus(focused));
-        }
+        host.release_focus(&response, Some(input), allowed);
     }
     if !expanded {
         if state.input_transform != TSTransform::IDENTITY {
@@ -782,7 +840,8 @@ fn run(ui: &Ui, popup: CascadingListPopup<'_>, host: Host) -> CascadingDropdownR
             } else {
                 Color32::TRANSPARENT
             };
-            panel.paint(&painter, motion, 1. - 0.05 * fraction, Some(mask), surface);
+            let scale = super::CascadingPopupDefaults::primary_scale(fraction);
+            panel.paint(&painter, motion, scale, Some(mask), surface);
         }
         if let Some(panel) = &state.child {
             panel.paint(&painter, motion, 1., None, surface);

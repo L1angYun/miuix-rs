@@ -12,6 +12,7 @@ use crate::{
     geometry::{fill_squircle, squircle_shape},
     nav::GestureVelocity,
 };
+use egui::emath::GuiRounding as _;
 use egui::{
     Align, Align2, Color32, Context, CursorIcon, Id, LayerId, Layout, Modal, Order, Popup, Rect,
     ScrollArea, Sense, Shape, Ui, UiBuilder, Vec2, vec2,
@@ -45,6 +46,20 @@ pub struct BottomSheetResponse<R> {
     pub dismiss_requested: bool,
     /// True once, when the sheet leaves the screen. Reopening cancels this event.
     pub finished: bool,
+}
+
+/// Geometry and current window tint for [BottomSheet::surface].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct BottomSheetSurfaceScope {
+    /// Bounds of this part in screen coordinates, before viewport clipping.
+    pub rect: Rect,
+    /// Top-corner radius in points. The bottom corners are square.
+    pub corner_radius: f32,
+    /// Actual window tint, transparent when dimming is disabled.
+    pub scrim_color: Color32,
+    /// The extra strip exposed below an upward pull. Its radius is zero.
+    pub is_overscroll: bool,
 }
 
 type Action<'a> = Box<dyn FnOnce(&mut Ui) + 'a>;
@@ -113,6 +128,8 @@ pub(crate) fn sheet_background(colors: Colors) -> Color32 {
 pub struct BottomSheet<'a> {
     id: Id,
     window: bool,
+    rtl: bool,
+    window_frame: Option<crate::WindowComponentFrame>,
     host: Host,
     bounds: Rect,
     body_scroll_id: Option<Id>,
@@ -122,6 +139,7 @@ pub struct BottomSheet<'a> {
     end: Option<Action<'a>>,
     below: Option<Action<'a>>,
     background: Option<Color32>,
+    surface: Option<Box<dyn FnMut(BottomSheetSurfaceScope) -> Shape + 'a>>,
     handle: Option<Color32>,
     dim: Option<Color32>,
     dim_enabled: bool,
@@ -145,6 +163,8 @@ impl<'a> BottomSheet<'a> {
         Self {
             id: Id::new(("miuix_sheet", id)),
             window: false,
+            rtl: false,
+            window_frame: None,
             host: Host::Root,
             bounds: Rect::EVERYTHING,
             body_scroll_id: None,
@@ -154,6 +174,7 @@ impl<'a> BottomSheet<'a> {
             end: None,
             below: None,
             background: None,
+            surface: None,
             handle: None,
             dim: None,
             dim_enabled: true,
@@ -190,6 +211,16 @@ impl<'a> BottomSheet<'a> {
         self
     }
 
+    /// Supply the client frame of a [Self::window] presentation. This
+    /// overrides an inherited [crate::WindowComponentFrame]. Explicit
+    /// [Self::window_bounds] may further restrict the visible area.
+    /// Rounded clipping applies to the scrim and same-layer egui meshes.
+    /// Custom GPU callbacks remain responsible for their own curved edges.
+    pub fn window_frame(mut self, frame: crate::WindowComponentFrame) -> Self {
+        self.window_frame = Some(frame);
+        self
+    }
+
     /// Use the viewport (default) or the nearest scaffold for [Self::show_in_ui].
     /// Context-only calls and native windows keep their viewport input barrier.
     pub fn render_in_root_scaffold(mut self, root: bool) -> Self {
@@ -198,6 +229,11 @@ impl<'a> BottomSheet<'a> {
     }
 
     pub(crate) fn in_owner(mut self, ui: &Ui) -> Self {
+        // The detached modal cannot inherit its owner's layout or direction tag.
+        self.rtl = crate::controls::reading_rtl(ui);
+        if self.window && self.window_frame.is_none() {
+            self.window_frame = crate::WindowComponentFrame::of(ui);
+        }
         if !self.window
             && let Some(pane) = self.host.resolve(ui, &mut self.id)
         {
@@ -285,6 +321,15 @@ impl<'a> BottomSheet<'a> {
         if fraction.is_finite() {
             self.back = fraction.clamp(0., 1.);
         }
+        self
+    }
+
+    /// Replace the background with a shape behind the header and body.
+    /// Return a shape in screen coordinates. An upward pull can request a
+    /// second shape for the exposed strip. Omit edge strokes on that strip.
+    /// Each shape is clipped to its own `scope.rect`.
+    pub fn surface(mut self, paint: impl FnMut(BottomSheetSurfaceScope) -> Shape + 'a) -> Self {
+        self.surface = Some(Box::new(paint));
         self
     }
 
@@ -381,13 +426,16 @@ impl<'a> BottomSheet<'a> {
         // Do not create a state entry until the caller opens the sheet.
         let (previous, pending_focus) = ctx.data(|d| match d.get_temp::<State>(key) {
             Some(state) => (Some(state), None),
-            None => (None, d.get_temp::<(u64, Id)>(key.with("focus"))),
+            None => (
+                None,
+                d.get_temp::<Option<(u64, Id)>>(key.with("focus")).flatten(),
+            ),
         });
         if previous.is_none() {
             // A synchronous dismissal still drew the modal on its final
             // pass. egui drops focus behind that layer on the next pass.
             if let Some((pass, target)) = pending_focus {
-                ctx.data_mut(|d| d.remove::<(u64, Id)>(key.with("focus")));
+                ctx.data_mut(|d| d.remove::<Option<(u64, Id)>>(key.with("focus")));
                 if pass == ctx.cumulative_pass_nr() {
                     restore_focus(ctx, layer, target);
                 }
@@ -397,9 +445,16 @@ impl<'a> BottomSheet<'a> {
             }
         }
         let window = ctx.screen_rect();
-        let screen = window.intersect(self.bounds);
+        let client_frame = self.window_frame.filter(|_| self.window);
+        let screen = client_frame
+            .map_or(window, |f| f.bounds(window))
+            .intersect(self.bounds);
         let pane = self.host.pane();
         if !screen.is_positive() {
+            if *open && let Some(state) = previous {
+                // A temporarily clipped pane is still mounted.
+                self.watch_session(ctx, key, &state);
+            }
             if pane.is_some()
                 && *open
                 && let Some(mut state) = previous
@@ -516,9 +571,16 @@ impl<'a> BottomSheet<'a> {
         if self.window {
             crate::menus::request_window(ctx);
         }
-        let outer_width = screen.width().min(self.max_width);
-        let width = (outer_width - 2. * self.outside.x).max(1.);
-        let offset = state.y.max(predicted - window_h);
+        // Compose centers the widthIn box on whole pixels before applying
+        // horizontal padding. A single spare pixel goes to the leading gap.
+        let density = ctx.pixels_per_point();
+        let outer_width = screen.width().min(self.max_width.round_to_pixels(density));
+        let width = (outer_width - 2. * self.outside.x.round_to_pixels(density)).max(1.);
+        let left = crate::navigation::centered(screen.width() - outer_width, density)
+            + (outer_width - width) * 0.5;
+        // BottomSheetContentLayout rounds the combined slide and drag only
+        // for placement. Keep fractional progress for velocity and dimming.
+        let offset = state.y.round_to_pixels(density).max(predicted - window_h);
         let dim = if self.dim_enabled {
             self.dim
                 .unwrap_or_else(|| {
@@ -533,7 +595,15 @@ impl<'a> BottomSheet<'a> {
         let mut header_resized = false;
         // Only a framed viewport modal keeps a wider input barrier than
         // its visible scrim. Local overlays anchor and hit-test in the pane.
-        let framed = pane.is_none() && screen != window;
+        // Only a rounded native frame needs a convex clip. Form the contour
+        // before applying any additional rectangular bounds from the caller.
+        let path = client_frame
+            .filter(|f| f.top_corner_radius > 0. || f.bottom_corner_radius > 0.)
+            .map(|f| f.outline(window));
+        let mask = path
+            .as_deref()
+            .map(crate::material::clip::PreparedClip::new);
+        let framed = pane.is_none() && (screen != window || mask.is_some());
         let backdrop = if framed { Color32::TRANSPARENT } else { dim };
         // A nested pane may unregister on Back during the content callback.
         // Its scrim still covered this release, even if we now own Back.
@@ -546,10 +616,7 @@ impl<'a> BottomSheet<'a> {
             .anchor(
                 Align2::LEFT_TOP,
                 (screen.min - pane.unwrap_or(window).min)
-                    + vec2(
-                        (screen.width() - width) * 0.5,
-                        window_h - predicted + offset,
-                    ),
+                    + vec2(left, window_h - predicted + offset),
             )
             .constrain(false)
             .fade_in(false)
@@ -558,7 +625,12 @@ impl<'a> BottomSheet<'a> {
                 if framed {
                     ui.shrink_clip_rect(screen);
                     if dim.a() > 0 {
-                        ui.painter().rect_filled(screen, 0., dim);
+                        if let Some(path) = path {
+                            ui.painter()
+                                .add(Shape::convex_polygon(path, dim, egui::Stroke::NONE));
+                        } else {
+                            ui.painter().rect_filled(screen, 0., dim);
+                        }
                     }
                 }
                 let mut clip = ui.clip_rect();
@@ -575,7 +647,10 @@ impl<'a> BottomSheet<'a> {
                 let closing = state.phase == Phase::Closing;
                 // A slide out does not switch the content to disabled colors.
                 // Both header layouts share this paint scope with the body.
-                let paint = crate::nav::page_stack_info(ui, !closing);
+                let mut paint = crate::nav::page_stack_info(ui, !closing);
+                if let Some(frame) = client_frame {
+                    paint = frame.attach(paint);
+                }
                 if closing {
                     ui.visuals_mut().disabled_alpha = 1.;
                     ui.disable();
@@ -585,11 +660,23 @@ impl<'a> BottomSheet<'a> {
                 ui.set_width(width);
                 ui.set_max_height(max_h);
                 let shape = ui.is_visible().then(|| ui.painter().add(Shape::Noop));
+                let tail_slot = (shape.is_some() && self.surface.is_some() && offset < 0.)
+                    .then(|| ui.painter().add(Shape::Noop));
                 let x = self.inside.x.min((width - 1.) * 0.5);
                 let bottom = self.inside.y.min((max_h - 24.).max(0.));
                 let bounds = ui.available_rect_before_wrap().shrink2(vec2(x, 0.));
-                let mut column =
-                    ui.new_child(UiBuilder::new().max_rect(bounds).ui_stack_info(paint));
+                // Mirror content, keeping the pixel-aligned panel and IME
+                // anchor in physical screen coordinates.
+                let mut column = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(bounds)
+                        .layout(Layout::top_down(if self.rtl {
+                            Align::Max
+                        } else {
+                            Align::Min
+                        }))
+                        .ui_stack_info(paint),
+                );
                 column.set_width(bounds.width());
                 let has_slots = self.start.is_some() || self.end.is_some() || self.below.is_some();
                 let header_builder = |alpha| {
@@ -701,13 +788,14 @@ impl<'a> BottomSheet<'a> {
                 let mut surface = ui.min_rect();
                 let radius = self.radius.min(width * 0.5).min(h);
                 let bottom = screen.bottom() - keyboard;
-                if offset < 0. && surface.bottom() < bottom {
+                let tail = (offset < 0. && surface.bottom() < bottom).then(|| {
                     // Compose adds the overscroll extension to the sheet's
                     // hit area. Don't let clicks on that visible strip reach
                     // the scrim or inflate the cached natural measurement.
                     let tail = Rect::from_x_y_ranges(surface.x_range(), surface.bottom()..=bottom);
                     ui.interact(tail, self.id.with("overscroll"), Sense::click_and_drag());
-                }
+                    tail
+                });
                 if let Some(decoration) = decoration {
                     decoration.panel(
                         ui,
@@ -719,11 +807,39 @@ impl<'a> BottomSheet<'a> {
                             scrim: dim,
                         },
                     );
+                } else if let Some(paint) = &mut self.surface {
+                    if ui.is_rect_visible(surface) {
+                        ui.painter_at(surface).set(
+                            shape,
+                            paint(BottomSheetSurfaceScope {
+                                rect: surface,
+                                corner_radius: radius,
+                                scrim_color: dim,
+                                is_overscroll: false,
+                            }),
+                        );
+                    }
+                    if let Some((slot, rect)) = tail_slot.zip(tail)
+                        && ui.is_rect_visible(rect)
+                    {
+                        ui.painter_at(rect).set(
+                            slot,
+                            paint(BottomSheetSurfaceScope {
+                                rect,
+                                corner_radius: 0.,
+                                scrim_color: dim,
+                                is_overscroll: true,
+                            }),
+                        );
+                    }
                 } else if surface.top() < ui.clip_rect().bottom() {
                     // Extend the bottom corners past the viewport, including overscroll.
                     surface.max.y = bottom.max(surface.bottom()) + radius * 2.;
                     let bg = self.background.unwrap_or_else(|| sheet_background(p));
                     ui.painter().set(shape, squircle_shape(surface, radius, bg));
+                }
+                if let Some(mask) = &mask {
+                    mask.children(ui, shape, screen);
                 }
                 scroll.inner
             });
@@ -753,7 +869,9 @@ impl<'a> BottomSheet<'a> {
                 .backdrop_response
                 .interact_pointer_pos()
                 .is_none_or(|pos| {
-                    if !screen.contains(pos) {
+                    if !screen.contains(pos)
+                        || mask.as_ref().is_some_and(|clip| !clip.contains(pos))
+                    {
                         return self.window;
                     }
                     // The Compose tap consumer wraps both outsideMargin and
@@ -780,7 +898,12 @@ impl<'a> BottomSheet<'a> {
             result.finished = true;
             if let Some(target) = self.clear_session(ctx, key, &state) {
                 let pass = ctx.cumulative_pass_nr().wrapping_add(1);
-                ctx.data_mut(|d| d.insert_temp(key.with("focus"), (pass, target)));
+                crate::list_popup::store_popup_state(
+                    ctx,
+                    key.with("focus"),
+                    Some((pass, target)),
+                    [None; 2],
+                );
             }
             ctx.request_repaint();
         } else {
@@ -804,8 +927,29 @@ impl<'a> BottomSheet<'a> {
                 }
                 *d.get_temp_mut_or(key, state) = state;
             });
+            self.watch_session(ctx, key, &state);
         }
         result
+    }
+
+    fn watch_session(&self, ctx: &Context, key: Id, state: &State) {
+        // Keep the in-place animation slot above. A removed route or viewport
+        // cannot call clear_session, so register only its transient resources.
+        let scroll = if self.body_scroll_id.is_none() {
+            state.scroll_area
+        } else {
+            None
+        };
+        crate::list_popup::store_popup_with_input::<State>(ctx, key, None, [scroll, None], None);
+        if state.drag.is_some() {
+            crate::list_popup::store_popup_with_input::<GestureVelocity>(
+                ctx,
+                self.id.with("handle"),
+                None,
+                [None; 2],
+                None,
+            );
+        }
     }
 
     // Only viewport modals must wait for egui's focus barrier to clear.
@@ -887,26 +1031,52 @@ impl<'a> BottomSheet<'a> {
             return;
         }
         ui.add_space(dp(6.));
-        let height = if self.start.is_some() || self.end.is_some() {
+        let styles = TextStyles::of(ui);
+        // TitleAndActionsRow supplies title4's size and Medium weight.
+        // The remaining text properties come from the main text style.
+        let style = crate::typography::TextStyle {
+            font_size: styles.title4.font_size,
+            ..styles.main
+        }
+        .medium();
+        // A standalone title determines the height of its own row. Measure
+        // all lines before laying out the content below the pinned header.
+        // With actions the available width is known only after the slots run.
+        let standalone = self
+            .title
+            .filter(|_| self.start.is_none() && self.end.is_none())
+            .map(|title| {
+                let mut job = style.layout_job(ui, title, p.on_surface, ui.available_width());
+                job.halign = Align::Center;
+                crate::typography::layout_paragraph(ui, job)
+            });
+        let height = if let Some(text) = &standalone {
+            pixels(text.size().y)
+        } else {
             dp(if glass {
                 crate::GlassBottomSheetDefaults::BUTTON_SIZE
             } else {
                 40.
             })
-        } else {
-            pixels(TextStyles::of(ui).title4.medium().line_height_for(ui))
         };
         let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
         let mut inset = 0.0_f32;
-        for (right, action) in [(false, self.start.take()), (true, self.end.take())] {
+        for (end, action) in [(false, self.start.take()), (true, self.end.take())] {
             if let Some(action) = action {
-                let layout = if right {
+                // CenterStart and CenterEnd swap physical sides in RTL. Keep
+                // each action's identity and reading direction independent of packing.
+                let layout = if end != self.rtl {
                     Layout::right_to_left(Align::Center)
                 } else {
                     Layout::left_to_right(Align::Center)
                 };
-                let mut slot =
-                    ui.new_child(UiBuilder::new().id_salt(right).max_rect(row).layout(layout));
+                let mut slot = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(end)
+                        .max_rect(row)
+                        .ui_stack_info(crate::menus::direction_info(self.rtl))
+                        .layout(layout),
+                );
                 action(&mut slot);
                 inset = inset.max(slot.min_size().x + dp(6.));
             }
@@ -914,12 +1084,36 @@ impl<'a> BottomSheet<'a> {
         if let Some(title) = self.title {
             let text_rect = row.shrink2(vec2(inset, 0.));
             if text_rect.is_positive() && ui.is_rect_visible(text_rect) {
-                let style = TextStyles::of(ui).title4.medium();
-                let mut job = style.layout_job(ui, title, p.on_surface, text_rect.width());
-                job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
-                let text = ui.painter().layout_job(job);
-                let at = align(text_rect, text.size()) + style.galley_offset(ui, &text);
-                crate::typography::paint_galley(&ui.painter_at(text_rect), at, text, p.on_surface);
+                let text = standalone.unwrap_or_else(|| {
+                    let mut job = style.layout_job(ui, title, p.on_surface, text_rect.width());
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width());
+                    if native {
+                        job.halign = Align::Center;
+                    }
+                    ui.painter().layout_job(job)
+                });
+                let offset = style.galley_offset(ui, &text);
+                let painter = ui.painter_at(text_rect);
+                if text.job.halign == Align::Center {
+                    // TitleAndActionsRow centers an integer-pixel Text box,
+                    // then TextAlign.Center centers the fractional run inside it.
+                    let width = if text.elided
+                        || text.rows.windows(2).any(|rows| !rows[0].ends_with_newline)
+                    {
+                        text_rect.width()
+                    } else {
+                        style
+                            .single_line_width(ui, title)
+                            .unwrap_or_else(|| text.size().x)
+                            .min(text_rect.width())
+                    };
+                    let size = vec2(width, text.size().y);
+                    let center = align(row, size) + size * 0.5 + offset;
+                    crate::typography::paint_centered_galley(&painter, center, text, p.on_surface);
+                } else {
+                    let at = align(text_rect, text.size()) + offset;
+                    crate::typography::paint_galley(&painter, at, text, p.on_surface);
+                }
             }
         }
         ui.add_space(dp(12.));
@@ -965,7 +1159,7 @@ impl Phase {
 
 #[derive(Clone, Copy)]
 struct Drag {
-    last: f32,
+    last: egui::Pos2,
     body: bool,
     pending: bool,
     can_pull: Option<bool>,
@@ -1011,6 +1205,14 @@ struct State {
     dim: f32,
     elapsed: f32,
     animation_start: Option<f64>,
+}
+
+// IdTypeMap::remove_temp takes the retired value via mem::take.
+// A live sheet always starts with the actual viewport height in show_with.
+impl Default for State {
+    fn default() -> Self {
+        Self::new(1.)
+    }
 }
 
 impl State {
@@ -1206,7 +1408,7 @@ impl State {
             let from_body = id == body || Some(id) == self.scroll_drag();
             if id == handle || (from_body && nested && (allow || self.y > 0.)) {
                 self.drag = Some(Drag {
-                    last: start.y,
+                    last: start,
                     body: from_body,
                     // Sense::drag reports a press immediately. A stationary
                     // finger must not freeze or restart the running spring.
@@ -1244,15 +1446,34 @@ impl State {
             drag.can_pull = Some(false);
         }
         let first = drag.pending;
-        let moved = position.is_some_and(|pos| pos.y != drag.last);
+        let moved = position.is_some_and(|pos| pos.y != drag.last.y);
         if let Some(pos) = position {
-            if drag.body
-                && drag.pending
-                && let Some(start) = origin
-            {
-                let movement = (pos - start).abs();
+            if drag.body && drag.pending {
                 let slop = ctx.options(|o| o.input_options.max_click_dist);
-                if movement.x.max(movement.y) <= slop {
+                // The first post-scroll locks the direction for the whole
+                // gesture. A frame can contain several moves and even UP,
+                // when egui no longer exposes the original press position.
+                let movement = ctx.input(|i| {
+                    let mut first = pos - drag.last;
+                    for event in i.events.iter().rev() {
+                        match event {
+                            egui::Event::PointerButton {
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                ..
+                            } => break,
+                            egui::Event::PointerMoved(p) => {
+                                let delta = *p - drag.last;
+                                if delta.abs().max_elem() > slop {
+                                    first = delta;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    first
+                });
+                if movement.abs().max_elem() <= slop {
                     // A drag-only ScrollArea can take the press immediately.
                     // Wait for the axis before handing any delta to the sheet.
                     self.body_offset = Some(self.scroll_y);
@@ -1261,15 +1482,20 @@ impl State {
                     }
                     return false;
                 }
-                if movement.x > movement.y {
+                if movement.x.abs() > movement.y.abs() {
                     // The pager handles this swipe after the sheet has laid
                     // out the body. Do not apply the first vertical wobble.
                     self.body_offset = Some(self.scroll_y);
                     return false;
                 }
+                if movement.y < 0. {
+                    // A downward reversal within this frame cannot turn an
+                    // upward list scroll into a pull on the sheet.
+                    drag.can_pull = Some(false);
+                }
             }
-            let mut delta = pos.y - drag.last;
-            drag.last = pos.y;
+            let mut delta = pos.y - drag.last.y;
+            drag.last = pos;
             // onPreScroll cancels a running settle before the list consumes
             // its delta. Keep tracking the gesture for reversal and pre-fling
             // even when this first move goes entirely to the scrolled body.
@@ -1326,7 +1552,7 @@ impl State {
                         history.add(stamp(time), start.y);
                     }
                 }
-                history.add(stamp(now), drag.last);
+                history.add(stamp(now), drag.last.y);
                 if released {
                     velocity = history.draggable_velocity().unwrap_or_default();
                 }

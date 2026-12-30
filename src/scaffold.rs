@@ -528,13 +528,10 @@ impl<'a> PullToRefresh<'a> {
         let trigger = full * self.threshold;
         let animation = ui.style().animation_time > 0.;
         let mut requested = false;
-        // A programmatic request waits for an in-flight pull to resolve.
-        // An armed release joins an existing refresh without re-emitting it.
-        if *self.refreshing
-            && !matches!(
-                state.phase,
-                RefreshState::Pulling | RefreshState::ThresholdReached
-            )
+        // PullToRefresh.kt samples a new programmatic request only at Idle.
+        // Finish any pull or completion first. A short request that ends
+        // while the header is closing must not restart the indicator.
+        if *self.refreshing && matches!(state.phase, RefreshState::Idle | RefreshState::Refreshing)
         {
             if state.phase != RefreshState::Refreshing {
                 state.spring_velocity = 0.;
@@ -1029,9 +1026,18 @@ mod tests {
         assert_eq!(done.drag_offset, partial.drag_offset);
         let fading = draw(false);
         assert!(fading.drag_offset < partial.drag_offset);
+        let pending = draw(true);
+        assert_eq!(pending.phase, RefreshState::RefreshComplete);
+        assert!(pending.drag_offset < fading.drag_offset);
+        let idle = (0..20)
+            .map(|_| draw(true))
+            .find(|s| s.phase != RefreshState::RefreshComplete)
+            .expect("completion must end while the new request is pending");
+        assert_eq!(idle.phase, RefreshState::Idle);
+        assert_eq!(idle.drag_offset, 0.);
         let again = draw(true);
         assert_eq!(again.phase, RefreshState::Refreshing);
-        assert_eq!(again.drag_offset, fading.drag_offset);
+        assert_eq!(again.drag_offset, 0.);
         for _ in 0..50 {
             draw(true);
         }

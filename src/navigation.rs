@@ -328,7 +328,11 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         response.widget_info(|| WidgetInfo::new(WidgetType::RadioGroup));
         for (index, rect) in rects.enumerate() {
             let id = response.id.with(index);
-            let hit = if self.item(index).disabled {
+            let hit = if !V && !ui.clip_rect().intersect(rect).is_positive() {
+                // Keep the destination's animation id, but surrender focus
+                // while a reveal hides it. Rails can scroll into view.
+                ui.interact(rect, id, Sense::hover())
+            } else if self.item(index).disabled {
                 if !V && !F {
                     // There is no parent row gesture behind docked items.
                     consume_background(ui, id, rect);
@@ -356,6 +360,9 @@ impl<'a, const V: bool, const F: bool> Navigation<'a, V, F> {
         move_focus(ui, &tabs, V);
         for tab in &mut tabs {
             tab.selected = tab.index == active;
+            if !tab.hit.sense.is_focusable() {
+                continue;
+            }
             tab.hit.widget_info(|| {
                 WidgetInfo::selected(
                     WidgetType::RadioButton,
@@ -378,8 +385,12 @@ struct Tab {
 }
 
 impl Tab {
+    fn focusable(&self) -> bool {
+        self.hit.enabled() && self.hit.sense.is_focusable()
+    }
+
     fn focus(&self, ui: &Ui, rect: Rect) {
-        if self.hit.enabled() && self.hit.has_focus() {
+        if self.focusable() && self.hit.has_focus() {
             ui.painter_at(self.hit.rect).rect_stroke(
                 rect.shrink(2.),
                 12.,
@@ -406,7 +417,7 @@ fn move_focus(ui: &Ui, tabs: &[Tab], vertical: bool) {
     let Some(focused) = ui.memory(|m| m.focused()) else {
         return;
     };
-    let Some(current) = tabs.iter().find(|t| t.hit.enabled() && t.hit.id == focused) else {
+    let Some(current) = tabs.iter().find(|t| t.focusable() && t.hit.id == focused) else {
         return;
     };
     if !ui.input(|i| i.focused) {
@@ -431,13 +442,13 @@ fn move_focus(ui: &Ui, tabs: &[Tab], vertical: bool) {
     };
     let target = ui.input(|input| {
         if input.key_pressed(Key::Home) {
-            tabs.iter().find(|t| t.hit.enabled())
+            tabs.iter().find(|t| t.focusable())
         } else if input.key_pressed(Key::End) {
-            tabs.iter().rev().find(|t| t.hit.enabled())
+            tabs.iter().rev().find(|t| t.focusable())
         } else if input.key_pressed(prev) {
-            tabs[..current.index].iter().rev().find(|t| t.hit.enabled())
+            tabs[..current.index].iter().rev().find(|t| t.focusable())
         } else if input.key_pressed(next) {
-            tabs[current.index + 1..].iter().find(|t| t.hit.enabled())
+            tabs[current.index + 1..].iter().find(|t| t.focusable())
         } else {
             None
         }

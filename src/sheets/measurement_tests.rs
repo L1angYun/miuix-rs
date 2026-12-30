@@ -142,6 +142,70 @@ fn entry_uses_the_window_until_glass_has_an_unrestricted_measurement() {
 }
 
 #[test]
+fn half_sheet_entry_rounds_the_offset_without_rounding_the_spring() {
+    // 24a light/dark-half-sheet-early, 33 ms after the first animation frame.
+    // Compose places the 904 px panel at y=1466 and the grip at y=1487.5.
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.spacing.item_spacing.y = 0.);
+    let density = 1.75;
+    let mut open = true;
+    let mut top = 0.;
+    for frame in 0..=3 {
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0., 0.),
+                vec2(720., 1563.) / density,
+            )),
+            time: Some(f64::from(frame) / 60.),
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(density);
+        let _ = ctx.run(raw, |ctx| {
+            let response = GlassBottomSheet::new("pixel entry")
+                .show(ctx, &mut open, |ui| ui.add_space(904. / density - 24.));
+            top = response.rect.unwrap().top() * density;
+        });
+    }
+    let key = BottomSheet::new(("glass", "pixel entry")).id.with("motion");
+    let state = ctx.data(|d| d.get_temp::<State>(key)).unwrap();
+    let expected = Spring::slide().step(904., 0., 0., 0.033).0;
+    let tolerance = 2. * egui::emath::GUI_ROUNDING * density;
+    assert!((state.y * density - expected).abs() < tolerance);
+    assert!((top - 1466.).abs() < tolerance);
+}
+
+#[test]
+fn capped_width_centers_on_an_odd_pixel_before_padding_and_keyboard_insets() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut open = true;
+    for (width, keyboard, left) in [
+        (661., 0., 23.),
+        (661., 220., 23.),
+        (639., 220., 12.),
+        (663., 0., 24.),
+    ] {
+        let mut raw = screen(800.);
+        raw.screen_rect = Some(Rect::from_min_size(pos2(10., 8.), vec2(width, 800.)));
+        let mut panel = Rect::NOTHING;
+        let _ = ctx.run(raw, |ctx| {
+            panel = BottomSheet::new("pixel center")
+                .window_insets(40., keyboard)
+                .outside_margin(vec2(12., 0.))
+                .show(ctx, &mut open, |ui| ui.add_space(120.))
+                .rect
+                .unwrap();
+        });
+        assert_eq!(panel.left(), 10. + left);
+        assert_eq!(panel.width(), width.min(640.) - 24.);
+        assert_eq!(panel.bottom(), 808. - keyboard);
+    }
+}
+
+#[test]
 fn resizing_scales_entry_velocity_and_preserves_drag_position() {
     let mut state = State::new(800.);
     state.advance(0.1, 800., SheetMotion::Default, true);

@@ -288,6 +288,69 @@ mod tests {
     }
 
     #[test]
+    fn picker_replay_keeps_dense_captures_on_input_frames() -> Result<()> {
+        use egui::{Event, pos2};
+        use std::fmt::Write;
+
+        // Press, drag and release each wheel on the same scene clock.
+        let mut trace = String::new();
+        for i in 5_u64..=109 {
+            let ns = (i * 1_000_000_000 + 30) / 60;
+            let pointer = match i {
+                6 => Some(("Move", 188, 553)),
+                7 => Some(("Press", 188, 553)),
+                9 => Some(("Move", 188, 486)),
+                10 => Some(("Move", 188, 419)),
+                11 => Some(("Move", 188, 352)),
+                12 => Some(("Move", 188, 285)),
+                13 => Some(("Release", 188, 285)),
+                17 => Some(("Move", 532, 277)),
+                18 => Some(("Press", 532, 277)),
+                20 => Some(("Move", 532, 333)),
+                21 => Some(("Move", 532, 396)),
+                22 => Some(("Move", 532, 462)),
+                23 => Some(("Move", 532, 529)),
+                24 => Some(("Release", 532, 529)),
+                _ => None,
+            };
+            if let Some((kind, x, y)) = pointer {
+                writeln!(
+                    trace,
+                    "event\t{i}\t{}\t{kind}\t{x}\t{y}\t0\t0",
+                    ns / 1_000_000
+                )?;
+            }
+            let stage = match i {
+                5 => "idle".to_owned(),
+                109 => "settled".to_owned(),
+                _ => format!("t{i}"),
+            };
+            writeln!(trace, "capture\t{i}\t{ns}\t{stage}")?;
+        }
+        let mut batch = recordings(
+            "scene\tpage\troute\nlight-picker-both\t0\tNumberPicker\n",
+            |_| Ok(trace.clone()),
+        )?;
+        let recording = batch.pop().unwrap();
+        let frames = &recording.frames;
+        assert_eq!(frames.len(), 110);
+        assert!(frames[..5].iter().all(|f| f.capture.is_none()));
+        assert!(frames[5..].iter().all(|f| f.capture.is_some()));
+        assert_eq!(frames[109].capture.as_deref(), Some("settled"));
+        for (index, x, y) in [(12_usize, 188., 285.), (23, 532., 529.)] {
+            let stage = format!("t{index}");
+            assert_eq!(frames[index].capture.as_deref(), Some(stage.as_str()));
+            let point = pos2(x / 1.75, y / 1.75);
+            assert!(
+                matches!(frames[index].events.as_slice(), [Event::PointerMoved(pos)] if *pos == point)
+            );
+            assert!(matches!(frames[index + 1].events.as_slice(),
+                [Event::PointerButton { pos, pressed: false, .. }] if *pos == point));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reject_bad_manifest_and_output_collisions_before_rendering() {
         let load = |_: &str| Ok(IDLE.to_owned());
         assert!(recordings("page\tscene\troute\nlight-a\t0\t-", load).is_err());

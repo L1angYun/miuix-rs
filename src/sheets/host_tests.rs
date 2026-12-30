@@ -370,6 +370,174 @@ fn framed_sheets_follow_rotation_keyboard_and_asymmetric_client_insets() {
 }
 
 #[test]
+fn explicit_window_frame_overrides_the_owner_only_for_native_presentations() {
+    let outer = input(420., None).screen_rect.unwrap();
+    let owner = crate::WindowComponentFrame {
+        insets: crate::SafeInsets {
+            left: 90.,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let frame = crate::WindowComponentFrame {
+        insets: crate::SafeInsets {
+            left: 20.,
+            bottom: 14.,
+            ..Default::default()
+        },
+        top_corner_radius: 10.,
+        bottom_corner_radius: 24.,
+    };
+    let limit = Rect::from_min_max(outer.min, outer.max - vec2(16., 4.));
+    for window in [true, false] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut open = true;
+        let mut panel = None;
+        let _ = ctx.run(input(420., None), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                owner.scope(ui, |ui| {
+                    panel = BottomSheet::new("override-frame")
+                        .window_frame(frame)
+                        .window_bounds(limit)
+                        .window(window)
+                        .show_in_ui(ui, &mut open, |ui| {
+                            assert_eq!(
+                                crate::WindowComponentFrame::of(ui),
+                                window.then_some(frame)
+                            );
+                            ui.add_space(900.);
+                        })
+                        .rect;
+                });
+            });
+        });
+        let expected = if window {
+            frame.bounds(outer).intersect(limit)
+        } else {
+            limit
+        };
+        assert_eq!(panel.unwrap(), expected);
+        assert_eq!(take_window_popup(&ctx), window);
+    }
+}
+
+#[test]
+fn window_frame_clips_the_scrim_sheet_and_body_without_remapping_the_texture() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let outer = input(420., None).screen_rect.unwrap();
+    let frame = crate::MiuixWindowInfo::default().component_frame(
+        crate::SafeInsets {
+            left: 8.,
+            top: 2.,
+            right: 12.,
+            bottom: 6.,
+        },
+        34.,
+    );
+    let bounds = frame.bounds(outer);
+    let dim = Color32::from_black_alpha(97);
+    let texture = egui::TextureId::User(125);
+    let draw = || {
+        let mut rect = None;
+        let mut open = true;
+        let output = ctx.run(input(420., None), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                frame.scope(ui, |ui| {
+                    rect = BottomSheet::new("client-frame")
+                        .window(true)
+                        .dim_color(dim)
+                        .inside_margin(Vec2::ZERO)
+                        .show_in_ui(ui, &mut open, |ui| {
+                            assert_eq!(crate::WindowComponentFrame::of(ui), Some(frame));
+                            ui.add_space(240.);
+                            ui.painter().image(
+                                texture,
+                                bounds,
+                                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                                Color32::WHITE,
+                            );
+                        })
+                        .rect;
+                });
+            });
+        });
+        assert!(take_window_popup(&ctx));
+        (output, rect.unwrap())
+    };
+    let _ = draw();
+    let _ = draw();
+    let (output, panel) = draw();
+    assert_eq!(panel.x_range(), bounds.x_range());
+    assert_eq!(panel.bottom(), bounds.bottom());
+    let outline = frame.outline(outer);
+    assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+        Shape::Path(path) if path.fill == dim && path.points == outline
+    )));
+    let mut vertices = 0;
+    for draw in ctx.tessellate(output.shapes, output.pixels_per_point) {
+        let egui::epaint::Primitive::Mesh(mesh) = draw.primitive else {
+            continue;
+        };
+        if mesh.texture_id != texture {
+            continue;
+        }
+        for vertex in &mesh.vertices {
+            let original = bounds.min + vertex.uv.to_vec2() * bounds.size();
+            assert!(vertex.pos.distance(original) < 0.001);
+            for (a, b) in outline.iter().zip(outline.iter().cycle().skip(1)) {
+                assert!((vertex.pos - *a).dot((*b - *a).rot90().normalized()) < 0.001);
+            }
+        }
+        vertices += mesh.vertices.len();
+    }
+    assert!(vertices > 4);
+}
+
+#[test]
+fn a_cancelled_touch_in_the_window_caption_cannot_dismiss_a_framed_sheet() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let frame =
+        crate::MiuixWindowInfo::default().component_frame(crate::SafeInsets::default(), 24.);
+    let mut open = true;
+    let mut draw = |events| {
+        let mut raw = input(420., None);
+        raw.events = events;
+        let mut dismissed = false;
+        let _ = ctx.run(raw, |ctx| {
+            dismissed = BottomSheet::new("cancel-caption")
+                .window(true)
+                .window_frame(frame)
+                .show(ctx, &mut open, |ui| ui.add_space(180.))
+                .dismiss_requested;
+        });
+        (open, dismissed)
+    };
+    let pos = pos2(100., 15.);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    draw(vec![]);
+    draw(vec![]);
+    draw(vec![Event::PointerMoved(pos), button(true)]);
+    draw(vec![Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(1),
+        phase: egui::TouchPhase::Cancel,
+        pos,
+        force: None,
+    }]);
+    assert_eq!(draw(vec![button(false)]), (true, false));
+    draw(vec![Event::PointerMoved(pos), button(true)]);
+    assert_eq!(draw(vec![button(false)]), (false, true));
+}
+
+#[test]
 fn sheet_padding_consumes_taps_but_only_window_frame_taps_request_dismissal() {
     for window in [false, true] {
         let ctx = Context::default();
@@ -411,6 +579,54 @@ fn sheet_padding_consumes_taps_but_only_window_frame_taps_request_dismissal() {
         if !window {
             assert!(click(panel.left_center() - vec2(36., 0.)));
         }
+    }
+}
+
+#[test]
+fn a_recreated_viewport_does_not_dismiss_an_abandoned_sheet() {
+    use egui::ViewportId;
+    for (glass, paged) in [(false, false), (true, false), (false, true)] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let child = ViewportId::from_hash_of("temporary");
+        let _ = ctx.run(input(420., None), |_| {});
+        let frame = |mut open| {
+            let mut raw = input(420., None);
+            raw.viewport_id = child;
+            raw.viewports.entry(child).or_default().parent = Some(ViewportId::ROOT);
+            let mut response = None;
+            let _ = ctx.run(raw, |ctx| {
+                let body = |ui: &mut Ui| {
+                    ui.add_space(1200.);
+                    ui.layer_id()
+                };
+                response = Some(if glass {
+                    GlassBottomSheet::new("same").show(ctx, &mut open, body)
+                } else {
+                    let mut sheet = BottomSheet::new("same").window(true);
+                    if paged {
+                        sheet = sheet.body_scroll_id("page");
+                    }
+                    sheet.show(ctx, &mut open, body)
+                });
+            });
+            response.unwrap()
+        };
+        let layer = frame(true).inner.unwrap();
+        let key = layer.id.with("motion");
+        let session = || ctx.data(|d| d.get_temp::<State>(key));
+        let scroll = session().unwrap().scroll_area.unwrap();
+        assert!(egui::scroll_area::State::load(&ctx, scroll).is_some());
+        let _ = ctx.run(input(420., None), |_| {});
+        assert!(session().is_none());
+        assert_eq!(
+            egui::scroll_area::State::load(&ctx, scroll).is_some(),
+            paged
+        );
+        let hidden = frame(false);
+        assert!(!hidden.finished && hidden.rect.is_none());
+        assert_eq!(frame(true).inner, Some(layer));
+        assert!(frame(false).finished);
     }
 }
 

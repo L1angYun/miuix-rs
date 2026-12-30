@@ -454,12 +454,23 @@ fn themed_sliders_sample_before_applying_each_new_target() {
 #[test]
 fn settling_knob_reenters_the_mouse_after_release_but_not_a_touch() {
     for range in [false, true] {
-        for touch in [false, true] {
+        // No header, a header that settles before release, and a live header.
+        for (initial, active, touch) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let refresh = std::cell::Cell::new(initial);
             let ctx = Context::default();
             Colors::fixed(false).apply(&ctx);
             let mut values = [0.25, 0.875];
             let mut draw = |events| {
                 let output = frame(&ctx, events, |ui| {
+                    if refresh.get() {
+                        schedule_pointer_refresh(ui);
+                    }
                     if range {
                         ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
                     } else {
@@ -472,6 +483,7 @@ fn settling_knob_reenters_the_mouse_after_release_but_not_a_touch() {
                     .unwrap()
             };
             let (start, rest) = draw(vec![]);
+            refresh.set(active);
             let end = pos2(139., start.y);
             let with_touch = |mut events: Vec<Event>, pos, phase| {
                 if touch {
@@ -502,8 +514,40 @@ fn settling_knob_reenters_the_mouse_after_release_but_not_a_touch() {
             }
             let (center, radius) = draw(vec![]);
             assert_eq!(center, end);
-            assert!((radius / rest - if touch { 1. } else { 1.127 }).abs() < 1e-4);
-            // Releasing on an already stationary knob must still clear hover.
+            let expected = if active && !touch { 1.127 } else { 1. };
+            assert!((radius / rest - expected).abs() < 1e-4);
+
+            if touch {
+                // A stationary touch over the settled thumb is not a mouse.
+                draw(with_touch(press(end), end, egui::TouchPhase::Start));
+                draw(vec![]);
+                draw(with_touch(
+                    vec![button(end, false)],
+                    end,
+                    egui::TouchPhase::End,
+                ));
+                for _ in 0..45 {
+                    draw(vec![]);
+                }
+                assert_eq!(draw(vec![]).1, rest);
+            }
+            // A real mouse sample can reuse the exact last touch location.
+            draw(vec![Event::PointerMoved(end)]);
+            for _ in 0..45 {
+                draw(vec![]);
+            }
+            assert!((draw(vec![]).1 / rest - 1.127).abs() < 1e-4);
+            // A layout Move after release may already hit the settled thumb.
+            if active {
+                draw(press(end));
+                draw(vec![button(end, false)]);
+                for _ in 0..45 {
+                    draw(vec![]);
+                }
+                assert!((draw(vec![]).1 / rest - 1.127).abs() < 1e-4);
+            }
+            // The same release must clear hover once layout is idle.
+            refresh.set(false);
             draw(press(end));
             draw(vec![button(end, false)]);
             for _ in 0..45 {
@@ -512,6 +556,84 @@ fn settling_knob_reenters_the_mouse_after_release_but_not_a_touch() {
             assert_eq!(draw(vec![]).1, rest);
         }
     }
+}
+
+#[test]
+fn last_post_release_mouse_sample_controls_settling_hover() {
+    for kind in 0..3 {
+        for early_only in [true, false] {
+            let ctx = Context::default();
+            Colors::fixed(false).apply(&ctx);
+            let mut values = [0.25, 0.875];
+            let mut draw = |events| {
+                let output = frame(&ctx, events, |ui| {
+                    if kind == 2 {
+                        ui.add(RangeSlider::new(&mut values, 0.0..=1.).width(228.));
+                    } else {
+                        let slider = Slider::new(&mut values[0], 0.0..=1.).width(228.);
+                        ui.add(if kind == 1 { slider.vertical() } else { slider });
+                    }
+                });
+                drawn_thumbs(output)
+                    .into_iter()
+                    .min_by(|a, b| a.0.x.total_cmp(&b.0.x))
+                    .unwrap()
+            };
+            let (start, rest) = draw(vec![]);
+            let end = start
+                + if kind == 1 {
+                    vec2(0., -75.)
+                } else {
+                    vec2(75., 0.)
+                };
+            draw(press(start));
+            draw(vec![Event::PointerMoved(end)]);
+            let up = draw(vec![button(end, false), Event::PointerMoved(end)]);
+            assert!(end.distance(up.0) > 14. * 1.22);
+            for step in 1..=45 {
+                let refresh = step <= 2 || (!early_only && step < 18);
+                let (pos, _) = draw(if refresh {
+                    vec![Event::PointerMoved(end)]
+                } else {
+                    vec![]
+                });
+                if step == 2 {
+                    assert!(end.distance(pos) > 14. * 1.22);
+                }
+            }
+            let (center, radius) = draw(vec![]);
+            assert_eq!(center, end);
+            assert!((radius / rest - if early_only { 1. } else { 1.127 }).abs() < 1e-4);
+            // A later refresh can hit the stationary knob at exactly the same point.
+            draw(vec![Event::PointerMoved(end)]);
+            for _ in 0..45 {
+                draw(vec![]);
+            }
+            assert!((draw(vec![]).1 / rest - 1.127).abs() < 1e-4);
+        }
+    }
+}
+
+#[test]
+fn release_and_stationary_mouse_refresh_preserve_event_order() {
+    let ctx = Context::default();
+    Colors::fixed(false).apply(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let draw = |events| {
+        let mut value = 0.25;
+        let output = frame(&ctx, events, |ui| {
+            ui.add(Slider::new(&mut value, 0.0..=1.).width(228.));
+        });
+        drawn_thumbs(output)[0]
+    };
+    let (point, rest) = draw(vec![]);
+    draw(press(point));
+    assert_eq!(
+        draw(vec![Event::PointerMoved(point), button(point, false)]).1,
+        rest
+    );
+    draw(press(point));
+    assert!(draw(vec![button(point, false), Event::PointerMoved(point)]).1 > rest);
 }
 
 #[test]

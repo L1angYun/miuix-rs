@@ -527,36 +527,33 @@ impl Numbers {
     fn show(&mut self, ui: &mut Ui) {
         use miuix::typography::{TextStyles, platform_dp};
 
+        const WEEKDAYS: [&str; 7] = [
+            "星期一",
+            "星期二",
+            "星期三",
+            "星期四",
+            "星期五",
+            "星期六",
+            "星期日",
+        ];
+        let mark = if self.demo == 0 { "∶" } else { "/" };
         ui.add_space(12.);
         group(ui, "", 12, |ui| {
             ui.add_enabled_ui(self.enabled, |ui| {
                 let pick = |ui: &mut Ui, value: &mut i32, range, width: f32| {
-                    ui.add(
-                        NumberPicker::new(value, range)
-                            .click_to_select(false)
-                            .width(width)
-                            .visible_item_count(self.count as usize)
-                            .item_height(self.height)
-                            .wrap_around(self.wrap)
-                            .label(|n| {
-                                if self.demo == 2 {
-                                    [
-                                        "星期一",
-                                        "星期二",
-                                        "星期三",
-                                        "星期四",
-                                        "星期五",
-                                        "星期六",
-                                        "星期日",
-                                    ][(n - 1) as usize]
-                                        .to_owned()
-                                } else if self.leading_zero {
-                                    format!("{n:02}")
-                                } else {
-                                    n.to_string()
-                                }
-                            }),
-                    );
+                    let picker = NumberPicker::new(value, range)
+                        .click_to_select(false)
+                        .width(width)
+                        .visible_item_count(self.count as usize)
+                        .item_height(self.height)
+                        .wrap_around(self.wrap);
+                    ui.add(if self.demo == 2 {
+                        picker.labels(&WEEKDAYS)
+                    } else if self.leading_zero {
+                        picker.label(|n| format!("{n:02}"))
+                    } else {
+                        picker
+                    });
                 };
                 let width = ui.available_width();
                 let size = vec2(
@@ -570,7 +567,6 @@ impl Numbers {
                         ui.spacing_mut().item_spacing.x = 0.;
                         let scale = ui.pixels_per_point();
                         let separator_style = TextStyles::of(ui).title1;
-                        let mark = if self.demo == 0 { "∶" } else { "/" };
                         let ink = miuix::Colors::of(ui).on_surface_container;
                         let glyph = separator_style.layout_galley(ui, mark, ink, f32::INFINITY);
                         let gap = separator_style
@@ -594,9 +590,32 @@ impl Numbers {
                             1 => {
                                 let [year, month, day] =
                                     demo_widths(width - 2. * gap, [1.4, 1., 1.], scale);
-                                pick(ui, &mut self.year, 1900..=2100, year);
+                                let column = |ui: &mut Ui, wheel: NumberPicker<'_>, width| {
+                                    ui.add(
+                                        wheel
+                                            .click_to_select(false)
+                                            .width(width)
+                                            .visible_item_count(self.count as usize)
+                                            .item_height(self.height)
+                                            .wrap_around(self.wrap),
+                                    );
+                                };
+                                // A single frame can contain a drag through February
+                                // and into March. Clamp at each reported selection.
+                                let years = NumberPicker::new(&mut self.year, 1900..=2100)
+                                    .on_value_change(|y| {
+                                        self.day = self.day.min(last_day(y, self.month));
+                                    });
+                                column(ui, years, year);
                                 separator(ui);
-                                pick(ui, &mut self.month, 1..=12, month);
+                                let mut months = NumberPicker::new(&mut self.month, 1..=12)
+                                    .on_value_change(|m| {
+                                        self.day = self.day.min(last_day(self.year, m));
+                                    });
+                                if self.leading_zero {
+                                    months = months.label(|m| format!("{m:02}"));
+                                }
+                                column(ui, months, month);
                                 separator(ui);
                                 let last = last_day(self.year, self.month);
                                 self.day = self.day.min(last);
@@ -608,7 +627,32 @@ impl Numbers {
                 );
             });
         });
+        // Read the committed values after all wheels, including any day clamp.
+        group(ui, "Value", 0, |ui| {
+            Preference::new("Selected").show(ui, |ui| {
+                let pad = if self.leading_zero { 2 } else { 1 };
+                let value = match self.demo {
+                    0 => {
+                        miuix::Text::new(format!("{:0pad$}{mark}{:0pad$}", self.hour, self.minute))
+                    }
+                    1 => miuix::Text::new(format!(
+                        "{}{mark}{:0pad$}{mark}{:0pad$}",
+                        self.year, self.month, self.day
+                    )),
+                    _ => miuix::Text::new(WEEKDAYS[(self.weekday - 1) as usize]),
+                };
+                ui.add(
+                    value
+                        .style(TextStyles::of(ui).body2)
+                        .text_align(egui::Align::Max)
+                        .color(miuix::Colors::of(ui).on_surface_variant_actions),
+                );
+            });
+        });
         group(ui, "Settings", 0, |ui| {
+            // GroupedCardItems captures visibility before the dropdown can
+            // change the demo. Keep the two sliders in stable slots.
+            let show_leading_zero = self.demo != 2;
             ui.add(
                 miuix::GlassDropdownPreference::new(
                     "Demo",
@@ -619,12 +663,12 @@ impl Numbers {
             );
             ui.add(SwitchPreference::new("Enabled", &mut self.enabled));
             ui.add(SwitchPreference::new("Wrap Around", &mut self.wrap));
-            if self.demo < 2 {
+            crate::settings::navigation_item(ui, "leadingZero", show_leading_zero, |ui| {
                 ui.add(SwitchPreference::new(
                     "Leading Zero",
                     &mut self.leading_zero,
                 ));
-            }
+            });
             Frame::NONE
                 .inner_margin(Margin::symmetric(16, 0))
                 .show(ui, |ui| {
@@ -1017,12 +1061,14 @@ mod tests {
     #[test]
     fn picker_demos_keep_native_labels_and_clamp_the_day_after_a_month_change() {
         let ctx = egui::Context::default();
+        // Check the final labels on the first pass with motion disabled.
+        ctx.style_mut(|style| style.animation_time = 0.);
         let mut picker = Numbers {
             month: 2,
             day: 31,
             ..Default::default()
         };
-        for (demo, expected) in [(0, "∶"), (1, "/"), (2, "星期一")] {
+        let check = |picker: &mut Numbers, demo, expected: &str, selected: &str| {
             picker.demo = demo;
             let out = ctx.run(
                 egui::RawInput {
@@ -1044,10 +1090,79 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
-            assert!(labels.contains(&expected), "{labels:?}");
+            let value = labels.iter().position(|&s| s == "Value").unwrap();
+            let settings = labels.iter().position(|&s| s == "Settings").unwrap();
+            assert!(labels[..value].contains(&expected), "{labels:?}");
+            let readout = &labels[value + 1..settings];
+            assert!(
+                readout.contains(&"Selected") && readout.contains(&selected),
+                "{labels:?}"
+            );
             assert_eq!(labels.contains(&"Leading Zero"), demo != 2);
-        }
+        };
+        check(&mut picker, 0, "∶", "16∶30");
+        check(&mut picker, 1, "/", "2026/02/28");
+        check(&mut picker, 2, "星期一", "星期一");
         assert_eq!(picker.day, 28);
+
+        picker.hour = 7;
+        picker.minute = 5;
+        picker.weekday = 7;
+        check(&mut picker, 0, "∶", "07∶05");
+        picker.leading_zero = false;
+        check(&mut picker, 0, "∶", "7∶5");
+        check(&mut picker, 1, "/", "2026/2/28");
+        check(&mut picker, 2, "星期日", "星期日");
+    }
+
+    #[test]
+    fn picker_custom_demo_animates_the_leading_zero_row_and_keeps_its_setting() {
+        let ctx = egui::Context::default();
+        let mut examples = Examples::default();
+        examples.numbers.leading_zero = false;
+        examples.numbers.month = 2;
+        let mut frame = |demo, time| {
+            examples.numbers.demo = demo;
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 1100.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = examples.show_content(ui, "NumberPicker");
+                    });
+                },
+            );
+            let top = |label: &str| {
+                out.shapes.iter().find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                    _ => None,
+                })
+            };
+            let wrap = top("Wrap Around").unwrap();
+            let rows = top("Visible Items").unwrap() - wrap;
+            let height = top("Item Height").unwrap() - wrap;
+            if demo == 1 {
+                assert!(top("2026/2/1").is_some());
+            }
+            (rows, height, top("Leading Zero").is_some())
+        };
+
+        let shown = frame(0, 0.);
+        assert!(shown.2);
+        assert_eq!(frame(2, 0.05), shown);
+        let exiting = frame(2, 0.10);
+        let hidden = frame(2, 1.);
+        assert!(!hidden.2);
+        assert!(hidden.0 < exiting.0 && exiting.0 < shown.0);
+        assert!(hidden.1 < exiting.1 && exiting.1 < shown.1);
+        assert_eq!(frame(1, 1.05), hidden);
+        let entering = frame(1, 1.10);
+        assert!(hidden.0 < entering.0 && entering.0 < shown.0);
+        assert!(hidden.1 < entering.1 && entering.1 < shown.1);
+        assert_eq!(frame(1, 2.), shown);
     }
 
     #[test]
@@ -1057,6 +1172,71 @@ mod tests {
         assert_eq!(last_day(2024, 2), 29);
         assert_eq!(last_day(2026, 4), 30);
         assert_eq!(last_day(2026, 12), 31);
+    }
+
+    #[test]
+    fn date_demo_clamps_at_each_reported_selection_in_one_frame() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+
+        for ((year, month, day), label, rows, expected) in [
+            ((1900, 1, 31), "01", [1., 2.].as_slice(), (1900, 3, 28)),
+            ((2000, 1, 31), "01", [1., 2.].as_slice(), (2000, 3, 29)),
+            // A single jump straight to March never selects February.
+            ((2024, 1, 31), "01", [2.].as_slice(), (2024, 3, 31)),
+            // Leave the leap year and return to it in the same frame.
+            ((2024, 2, 29), "2024", [1., 0.].as_slice(), (2024, 2, 28)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut picker = Numbers {
+                demo: 1,
+                year,
+                month,
+                day,
+                wrap: false,
+                ..Default::default()
+            };
+            let frame = |picker: &mut Numbers, events| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 840.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| picker.show(ui));
+                    },
+                )
+            };
+            let center = frame(&mut picker, vec![])
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    _ => None,
+                })
+                .expect("selected date column");
+            frame(
+                &mut picker,
+                vec![
+                    Event::PointerMoved(center),
+                    Event::PointerButton {
+                        pos: center,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            let pitch = picker.height;
+            let moves = rows
+                .iter()
+                .map(|&n| Event::PointerMoved(center - vec2(0., n * pitch)))
+                .collect();
+            frame(&mut picker, moves);
+            assert_eq!((picker.year, picker.month, picker.day), expected);
+        }
     }
 
     #[test]

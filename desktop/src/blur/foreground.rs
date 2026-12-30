@@ -208,6 +208,23 @@ fn glass_crop(
     (crop, centers)
 }
 
+// The DstIn resolve reads only the scissored ink, using the nominal
+// reduction scale. Round the screen scissor out first and keep a texel
+// on both sides for bilinear interpolation, including clamp-to-edge.
+fn mask_crop(last: &Step, origin: [f32; 2], ink: egui::Rect) -> [u32; 4] {
+    let mut crop = [0; 4];
+    for i in 0..2 {
+        let extent = last.size[i];
+        let lo = ((ink.min[i].floor() - origin[i]) / last.scale).floor() as u32;
+        let hi = ((ink.max[i].ceil() - origin[i]) / last.scale).ceil() as u32;
+        let start = lo.saturating_sub(1).min(extent - 1);
+        let end = hi.saturating_add(1).clamp(start + 1, extent);
+        crop[i] = start;
+        crop[i + 2] = end - start;
+    }
+    crop
+}
+
 // The vertical shader never offsets X. Keep one neighbour on either side
 // for normalized-coordinate rounding. Pair k samples between Y offsets
 // 2k-1 and 2k, so 2 * pairs includes both endpoints of every bilinear read.
@@ -294,8 +311,21 @@ impl Foreground {
         self.plan = Some(plan);
     }
 
-    pub fn prepare(&mut self, rec: Recording<'_>, mut params: Params, full_region: bool) {
+    pub fn prepare(
+        &mut self,
+        rec: Recording<'_>,
+        mut params: Params,
+        ink: Option<egui::Rect>,
+        full_region: bool,
+    ) {
         let screen = rec.screen.map(|n| n as f32);
+        // A dialog's SrcAtop color occupies the recording bounds slots.
+        // Save it before navigation_bounds replaces them with texel centers.
+        let scrim = if matches!(params[3], 5. | 6.) && params[9] == 1. {
+            [params[20], params[21], params[22], params[23]]
+        } else {
+            [0.; 4]
+        };
         // The texture preview has no coverage mask, but its marker still
         // supplies the only valid sampling bounds (demo.w = 1).
         if rec.mask.is_none() && params[19] == 0. {
@@ -348,7 +378,9 @@ impl Foreground {
                 let mut p = Params::default();
                 p[axis] = 1. / last.size[axis] as f32;
                 p[3] = 2. + axis as f32;
-                if axis == 1 {
+                if axis == 0 {
+                    p[24..].copy_from_slice(&scrim);
+                } else {
                     p[15] = inline;
                     p[16..18].copy_from_slice(&params[16..18]);
                     if clipped_material {
@@ -367,12 +399,17 @@ impl Foreground {
             let inset = params[3] == 2. && params[19] == 1.;
             resolve[3] = if clipped_material || inset {
                 let (crop, centers) = glass_crop(last, &params, screen, origin);
-                if clipped_material {
+                // Both resolves clamp to these same texel centers. Keep both
+                // inset axes unscissored in the benchmark reference path.
+                if clipped_material || !full_region {
                     self.output_crop = Some((crop, full_region));
                 }
                 resolve[20..24].copy_from_slice(&centers);
                 6.
             } else {
+                if let Some(ink) = ink.filter(|_| rec.mask.is_some() && !full_region) {
+                    self.output_crop = Some((mask_crop(last, origin, ink), false));
+                }
                 4.
             };
             resolve[12..15].copy_from_slice(&[0., 1., 1.]);
@@ -421,7 +458,7 @@ impl Foreground {
         for (n, (pass, (view, [w, h]))) in self.passes.iter().zip(&self.images).enumerate() {
             let area = match (self.output_crop, self.images.len() - n) {
                 (Some((crop, false)), 2) => {
-                    let plan = self.plan.as_ref().expect("glass blur plan");
+                    let plan = self.plan.as_ref().expect("fixed blur plan");
                     horizontal_scissor(crop, [*w, *h], plan.weights[15] as u32)
                 }
                 (Some((crop, _)), 1) => crop,

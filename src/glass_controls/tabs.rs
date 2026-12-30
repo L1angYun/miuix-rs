@@ -470,7 +470,7 @@ fn keyboard(
     ui: &Ui,
     hits: &[Response],
     rtl: bool,
-    armed: &mut Option<(usize, Key)>,
+    armed: &mut Option<(Id, Key)>,
     activations: &mut Vec<(usize, usize)>,
 ) -> Option<usize> {
     let focused = ui.memory(|memory| memory.focused());
@@ -488,7 +488,7 @@ fn keyboard(
             },
         )
     });
-    if armed.is_some_and(|(owner, _)| owner != index) {
+    if armed.is_some_and(|(owner, _)| owner != hits[index].id) {
         *armed = None;
     }
     let mut focus = index;
@@ -507,8 +507,8 @@ fn keyboard(
             };
             if matches!(key, Key::Enter | Key::Space) {
                 if pressed && !repeat {
-                    *armed = Some((focus, key));
-                } else if !pressed && *armed == Some((focus, key)) {
+                    *armed = Some((hits[focus].id, key));
+                } else if !pressed && *armed == Some((hits[focus].id, key)) {
                     *armed = None;
                     activations.push((order, focus));
                 }
@@ -553,7 +553,7 @@ struct Widths {
 // GlassScrollableTabRow measures both the visible face and a hidden subtitle.
 // Keep scalar widths across scrolling, selections and changes to the viewport.
 // A font reload can replace either fallback chain without changing its name.
-fn intrinsic_widths(ui: &Ui, id: Id, labels: &[&str]) -> Arc<Widths> {
+fn intrinsic_widths(ui: &Ui, labels: &[&str], previous: Option<&Arc<Widths>>) -> Arc<Widths> {
     let styles = TextStyles::of(ui);
     let styles = [styles.body2, styles.subtitle];
     let fonts = styles.map(|s| s.font_id(ui));
@@ -564,7 +564,7 @@ fn intrinsic_widths(ui: &Ui, id: Id, labels: &[&str]) -> Arc<Widths> {
         ui.pixels_per_point().to_bits(),
         uses_platform_metrics(ui),
     ));
-    let previous = previous_frame::<Arc<Widths>>(ui, id).filter(|w| w.key == key);
+    let previous = previous.filter(|w| w.key == key);
     let cached = ui.fonts(|all| {
         let lock = all.lock();
         let defs = lock.fonts.definitions();
@@ -582,11 +582,11 @@ fn intrinsic_widths(ui: &Ui, id: Id, labels: &[&str]) -> Arc<Widths> {
                     .eq(current.clone().map(Arc::as_ptr))
             })
         {
-            return Ok(previous);
+            return Ok(Arc::clone(previous));
         }
         Err(chains.map(|chain| chain.map(Arc::downgrade).collect()))
     });
-    let widths = cached.unwrap_or_else(|faces| {
+    cached.unwrap_or_else(|faces| {
         let values = labels
             .iter()
             .map(|text| {
@@ -599,9 +599,57 @@ fn intrinsic_widths(ui: &Ui, id: Id, labels: &[&str]) -> Arc<Widths> {
             })
             .collect();
         Arc::new(Widths { key, faces, values })
-    });
-    publish(ui, id, widths.clone());
-    widths
+    })
+}
+
+// Like Row.horizontalScroll, keep all tabs in the focus and accessibility
+// order. Their logical positions only depend on measured text and spacing,
+// not on the scroll position, selection or viewport.
+struct ScrollSlots {
+    widths: Arc<Widths>,
+    metrics: [f32; 4],
+    keys: Vec<Id>,
+    rows: Vec<Rect>,
+    total: f32,
+}
+
+impl ScrollSlots {
+    fn get(ui: &Ui, id: Id, labels: &[&str], metrics: [f32; 4]) -> Arc<Self> {
+        let previous = previous_frame::<Arc<Self>>(ui, id);
+        let widths = intrinsic_widths(ui, labels, previous.as_ref().map(|s| &s.widths));
+        let slots = previous
+            .filter(|s| Arc::ptr_eq(&s.widths, &widths) && s.metrics == metrics)
+            .unwrap_or_else(|| {
+                let [gap, padding, min_width, height] = metrics;
+                let mut rows = Vec::with_capacity(widths.values.len());
+                // GlassScrollableTabRow uses key(label) around each selectable.
+                // Keep focus with its label when reordered. Equal labels use
+                // their occurrence in source order, even in RTL.
+                let mut occurrences = std::collections::HashMap::new();
+                let mut keys = Vec::with_capacity(labels.len());
+                let mut total = 0.;
+                for (&intrinsic, &label) in widths.values.iter().zip(labels) {
+                    let rank = occurrences.entry(label).or_insert(0_usize);
+                    keys.push(id.with((label, *rank)));
+                    *rank += 1;
+                    let width = min_width.max(intrinsic + padding);
+                    if !rows.is_empty() {
+                        total += gap;
+                    }
+                    rows.push(Rect::from_min_size(pos2(total, 0.), vec2(width, height)));
+                    total += width;
+                }
+                Arc::new(Self {
+                    widths,
+                    metrics,
+                    keys,
+                    rows,
+                    total,
+                })
+            });
+        publish(ui, id, slots.clone());
+        slots
+    }
 }
 
 #[test]
@@ -611,7 +659,9 @@ fn scroll_measurements_expire_on_text_font_and_composition_changes() {
         let mut value = None;
         let _ = ctx.run(Default::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                value = Some(intrinsic_widths(ui, Id::new("widths"), &[label, "B"]));
+                let slots =
+                    ScrollSlots::get(ui, Id::new("widths"), &[label, "B"], [12., 32., 76., 40.]);
+                value = Some(slots.widths.clone());
             });
         });
         value.unwrap()
@@ -632,16 +682,105 @@ fn scroll_measurements_expire_on_text_font_and_composition_changes() {
     assert!(!Arc::ptr_eq(&replaced, &read("iiiiiiiiiiii")));
 }
 
+#[test]
+fn long_scroll_rows_keep_their_logical_slots_during_input_and_selection() {
+    use egui::{CentralPanel, Context, Event, Frame, PointerButton, RawInput, Shape};
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let mut labels = ["Tab"; 128];
+        labels[127] = "End";
+        let draw = |events, mut selected: usize, width, gap| {
+            let mut result = None;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 120.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let align = if rtl { Align::Max } else { Align::Min };
+                        ui.with_layout(Layout::top_down(align), |ui| {
+                            let response = ui.add(
+                                GlassTabRow::new(&mut selected, &labels)
+                                    .scrollable(true)
+                                    .width(width)
+                                    .tab_gap(gap)
+                                    .shadow(false)
+                                    .stroke(false),
+                            );
+                            assert!(!response.changed());
+                            let slots = previous_frame::<Arc<ScrollSlots>>(
+                                ui,
+                                response.id.with("glass_scroll"),
+                            )
+                            .unwrap();
+                            assert_ne!(slots.keys[0], slots.keys[1]);
+                            let second = ctx.read_response(slots.keys[1]).unwrap();
+                            let last = ctx.read_response(slots.keys[127]).unwrap();
+                            assert!(!last.interact_rect.is_positive());
+                            result = Some((slots, second.rect));
+                        });
+                    });
+                },
+            );
+            let captions = out
+                .shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, Shape::Text(_)))
+                .count();
+            assert!((1..=4).contains(&captions));
+            result.unwrap()
+        };
+        let (slots, initial) = draw(vec![], 0, 160., 12.);
+        let (after, second) = draw(vec![], 127, 160., 12.);
+        assert!(Arc::ptr_eq(&slots, &after));
+        assert_eq!(second, initial);
+        let start = initial.center();
+        let direction = if rtl { 1. } else { -1. };
+        let end = start + vec2(direction * 78., 0.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for events in [
+            vec![Event::PointerMoved(start), button(start, true)],
+            vec![Event::PointerMoved(start + vec2(direction * 28., 0.))],
+            vec![Event::PointerMoved(end)],
+        ] {
+            assert!(Arc::ptr_eq(&slots, &draw(events, 127, 160., 12.).0));
+        }
+        let (released, shifted) = draw(vec![button(end, false)], 127, 160., 12.);
+        assert!(Arc::ptr_eq(&slots, &released));
+        assert!((shifted.center().x - start.x) * direction > 20.);
+        assert!(Arc::ptr_eq(&slots, &draw(vec![], 127, 200., 12.).0));
+        let (changed, _) = draw(vec![], 127, 200., 14.);
+        assert!(!Arc::ptr_eq(&slots, &changed));
+        assert!(Arc::ptr_eq(&slots.widths, &changed.widths));
+        assert_eq!(slots.keys, changed.keys);
+        assert_eq!(changed.rows[1].left() - slots.rows[1].left(), 2.);
+    }
+}
+
 // Slots are kept in increasing logical X. Apply placeRelative only at the
 // boundary between these coordinates and egui's hit boxes and painter.
 #[derive(Clone, Copy)]
 struct Track {
     rect: Rect,
     rtl: bool,
+    offset: Vec2,
 }
 
 impl Track {
+    fn new(rows: &[Rect], rtl: bool, offset: Vec2) -> Self {
+        let rect = rows[0].union(rows[rows.len() - 1]).translate(offset);
+        Self { rect, rtl, offset }
+    }
+
     fn place(self, rect: Rect) -> Rect {
+        let rect = rect.translate(self.offset);
         if self.rtl {
             rect.translate(vec2((self.rect.center().x - rect.center().x) * 2., 0.))
         } else {
@@ -720,9 +859,13 @@ impl Widget for GlassTabRow<'_> {
                     .iter()
                     .any(|e| matches!(e, egui::Event::Key { .. }))
             })
-            && !ui.memory(|m| {
-                m.focused()
-                    .is_some_and(|focus| (0..n).any(|i| focus == id.with(i)))
+            && !ui.memory(|m| m.focused()).is_some_and(|focus| {
+                if self.mode == LayoutMode::Scroll {
+                    previous_frame::<Arc<ScrollSlots>>(ui, scroll_id)
+                        .is_some_and(|s| s.keys.contains(&focus))
+                } else {
+                    (0..n).any(|i| focus == id.with(i))
+                }
             })
         {
             if self.mode == LayoutMode::Scroll {
@@ -754,20 +897,16 @@ impl Widget for GlassTabRow<'_> {
             let pad = if self.shadow { SHADOW_PADDING } else { 0. };
             child.visuals_mut().clip_rect_margin = pad;
             child.set_clip_rect(ui.clip_rect().intersect(rect.expand2(vec2(pad, 20.))));
-            let widths = intrinsic_widths(ui, scroll_id, self.labels);
             let gap = platform_dp(ui, gap);
             let padding = 2. * platform_dp(ui, SIDE);
             let min_width = platform_dp(ui, self.min_tab_width);
-            let mut rows = Vec::with_capacity(n);
-            let mut total = 0.;
-            for &intrinsic in &widths.values {
-                let width = min_width.max(intrinsic + padding);
-                if !rows.is_empty() {
-                    total += gap;
-                }
-                rows.push(Rect::from_min_size(pos2(total, 0.), vec2(width, height)));
-                total += width;
-            }
+            let slots = ScrollSlots::get(
+                ui,
+                scroll_id,
+                self.labels,
+                [gap, padding, min_width, height],
+            );
+            let total = slots.total;
             let max_scroll = (total - width).max(0.);
             // rememberScrollState stores distance from logical start, even
             // when the viewport, labels or number of tabs change. Clamp it
@@ -798,11 +937,16 @@ impl Widget for GlassTabRow<'_> {
                 if rtl {
                     shift.x += (width - total).max(0.);
                 }
-                for row in &mut rows {
-                    *row = row.translate(shift);
-                }
                 ui.allocate_space(vec2(total.max(width), height));
-                self.draw(ui, id, rect, &rows, rtl, &mut response);
+                let track = Track::new(&slots.rows, rtl, shift);
+                self.draw(
+                    ui,
+                    (id, Some(&slots.keys)),
+                    rect,
+                    &slots.rows,
+                    track,
+                    &mut response,
+                );
             });
             ui.data_mut(|d| d.remove::<ScrollState>(out.id));
             if max_scroll > 0. {
@@ -813,7 +957,7 @@ impl Widget for GlassTabRow<'_> {
             if ui.is_enabled() && ui.input(|i| i.key_pressed(Key::Tab) && !i.modifiers.shift) {
                 ui.memory_mut(|m| {
                     if m.has_focus(out.id.with("area")) {
-                        m.request_focus(id.with((*self.selected).min(n - 1)));
+                        m.request_focus(slots.keys[(*self.selected).min(n - 1)]);
                     }
                 });
             }
@@ -843,7 +987,8 @@ impl Widget for GlassTabRow<'_> {
                     )
                 })
                 .collect();
-            self.draw(ui, id, rect, &rows, rtl, &mut response);
+            let track = Track::new(&rows, rtl, Vec2::ZERO);
+            self.draw(ui, (id, None), rect, &rows, track, &mut response);
         }
         response.rect = rect;
         response.interact_rect = rect.intersect(ui.clip_rect());
@@ -858,7 +1003,7 @@ struct Gesture {
     // Single-pointer rows allocate no contact list.
     others: Option<Arc<Vec<Contact>>>,
     cancelled: bool,
-    armed: Option<(usize, Key)>,
+    armed: Option<(Id, Key)>,
     feedback: Option<(usize, bool)>,
     frame: u64,
 }
@@ -1123,17 +1268,15 @@ impl GlassTabRow<'_> {
     fn draw(
         &mut self,
         ui: &mut Ui,
-        id: Id,
+        (id, keys): (Id, Option<&[Id]>),
         rect: Rect,
         rows: &[Rect],
-        rtl: bool,
+        track: Track,
         response: &mut Response,
     ) {
         let count = rows.len();
-        let track = Track {
-            rect: rows[0].union(rows[count - 1]),
-            rtl,
-        };
+        let rtl = track.rtl;
+        let density = ui.pixels_per_point();
         let segmented = self.mode == LayoutMode::Segmented;
         let scroll = self.mode == LayoutMode::Scroll;
         let draggable = segmented || (!scroll && self.drag_to_select);
@@ -1144,7 +1287,7 @@ impl GlassTabRow<'_> {
         // The segmented pointerInput key includes the gap in physical
         // pixels. A density change cancels the old press, a resize does not.
         let gap_key = if segmented {
-            Some((self.gap.unwrap_or(8.) * ui.pixels_per_point()).to_bits())
+            Some((self.gap.unwrap_or(8.) * density).to_bits())
         } else {
             self.gap.map(f32::to_bits)
         };
@@ -1153,9 +1296,10 @@ impl GlassTabRow<'_> {
         let mounted = previous.is_some();
         let fresh = previous.as_ref().is_none_or(|g| g.frame != frame);
         let mut gesture = previous.unwrap_or_default();
-        let (press, release, cancel, key_down) = ui.input(|input| {
+        let (press, held, release, cancel, key_down) = ui.input(|input| {
             (
                 input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
                 input.pointer.primary_released(),
                 input.key_pressed(Key::Escape)
                     || !input.focused
@@ -1200,7 +1344,7 @@ impl GlassTabRow<'_> {
             let mut area = if segmented || scroll {
                 row
             } else {
-                track.weighted(rows, i, ui.pixels_per_point())
+                track.weighted(rows, i, density)
             };
             if segmented && i + 1 < count {
                 area.max.x = rows[i + 1].left();
@@ -1210,7 +1354,8 @@ impl GlassTabRow<'_> {
             } else {
                 Sense::click()
             };
-            let mut hit = ui.interact(track.place(area), id.with(i), sense);
+            let item = keys.map_or_else(|| id.with(i), |keys| keys[i]);
+            let mut hit = ui.interact(track.place(area), item, sense);
             if hit
                 .hover_pos()
                 .is_some_and(|pos| !hit.interact_rect.contains(pos))
@@ -1245,6 +1390,11 @@ impl GlassTabRow<'_> {
         }
         if scroll {
             ui.set_clip_rect(paint_clip);
+            // egui may retain a click candidate across a missing widget.
+            // Re-inserting the same key must not revive an old press.
+            if fresh && held && !hits.iter().any(Response::is_pointer_button_down_on) {
+                gesture.cancelled = true;
+            }
         }
         if cancel {
             gesture.cancelled = true;
@@ -1377,7 +1527,7 @@ impl GlassTabRow<'_> {
             platform_dp(ui, SIDE),
             if segmented { 0. } else { platform_dp(ui, 6.) },
         );
-        for (i, (mut hit, &row)) in hits.into_iter().zip(rows).enumerate() {
+        for (i, mut hit) in hits.into_iter().enumerate() {
             if activations.iter().any(|&(_, index)| i == index) {
                 if !hit.clicked() {
                     hit.flags.insert(Flags::FAKE_PRIMARY_CLICKED);
@@ -1386,11 +1536,13 @@ impl GlassTabRow<'_> {
                 hit.flags
                     .remove(Flags::CLICKED | Flags::FAKE_PRIMARY_CLICKED);
             }
-            let row = track.place(if scroll {
-                row
+            // Pills already registered their final, unclipped paint bounds.
+            // Segments alone include the adjacent gap in the hit area.
+            let row = if segmented {
+                track.place(track.weighted(rows, i, density))
             } else {
-                track.weighted(rows, i, ui.pixels_per_point())
-            });
+                hit.rect
+            };
             let active = i == selected;
             hit.widget_info(|| {
                 WidgetInfo::selected(
@@ -1438,7 +1590,7 @@ impl GlassTabRow<'_> {
                     motion_id,
                     &hit,
                     [
-                        held || gesture.armed.is_some_and(|(owner, _)| owner == i),
+                        held || gesture.armed.is_some_and(|(owner, _)| owner == hit.id),
                         hit.hovered() && gesture.drag.is_none(),
                         hit.has_focus(),
                     ],
@@ -1491,7 +1643,6 @@ impl GlassTabRow<'_> {
                 let text = label(ui, self.labels[i], style, inner.width());
                 let h = style.line_height_for(ui);
                 let pos = if platform {
-                    let ppp = ui.pixels_per_point();
                     // Compose measures the paragraph in whole pixels and
                     // rounds its placement before centering the ink. An
                     // ellipsized line already fills its constrained box.
@@ -1505,8 +1656,8 @@ impl GlassTabRow<'_> {
                     };
                     row.min
                         + vec2(
-                            centered(row.width() - width, ppp) + width * 0.5,
-                            centered(row.height() - h, ppp),
+                            centered(row.width() - width, density) + width * 0.5,
+                            centered(row.height() - h, density),
                         )
                 } else {
                     row.center() - vec2(0., h * 0.5)

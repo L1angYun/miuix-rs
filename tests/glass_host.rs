@@ -15,7 +15,11 @@ use miuix::{
 const BLUR: TextureId = TextureId::User(1);
 const SHADED: TextureId = TextureId::User(2);
 
-fn frame(mut show: impl FnMut(&mut Ui)) -> Vec<Shape> {
+fn frame(show: impl FnMut(&mut Ui)) -> Vec<Shape> {
+    frame_at(&Context::default(), None, show)
+}
+
+fn frame_at(ctx: &Context, time: Option<f64>, mut show: impl FnMut(&mut Ui)) -> Vec<Shape> {
     fn collect(shape: Shape, commands: &mut Vec<Shape>) {
         match shape {
             Shape::Vec(parts) => {
@@ -28,10 +32,11 @@ fn frame(mut show: impl FnMut(&mut Ui)) -> Vec<Shape> {
         }
     }
     let input = RawInput {
+        time,
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 120.))),
         ..Default::default()
     };
-    let out = Context::default().run(input, |ctx| {
+    let out = ctx.run(input, |ctx| {
         CentralPanel::default()
             .frame(Frame::NONE)
             .show(ctx, &mut show);
@@ -78,6 +83,61 @@ fn rendered_actions_use_one_texture_one_stroke_and_one_rim() {
     assert_eq!(rim.texture_id, TextureId::default());
     assert!(rim.vertices.iter().all(|v| v.color.a() == 0));
     assert!(rim.vertices.iter().any(|v| v.color != Color32::TRANSPARENT));
+}
+
+#[test]
+fn a_wide_action_edge_covers_the_icon_and_disabling_glass_leaves_the_icon_alone() {
+    let icon = TextureId::User(3);
+    for (dark, enabled) in [(false, true), (true, true), (false, false)] {
+        let commands = frame(|ui| {
+            let material = miuix::GlassMaterial::pured_thin_glass(dark);
+            let mut style = GlassDefaults::style(dark);
+            style.background.un_shade = 0.;
+            let effect = GlassEffect::new()
+                .enabled(enabled)
+                .style(style)
+                .stroke_blend_mode(EdgeBlendMode::SrcOver)
+                .styled_material_with(material, |_, request| {
+                    assert!(enabled);
+                    assert_eq!(request.request.material, material);
+                    assert_eq!(request.style, style);
+                    Some(SHADED)
+                });
+            let _ = GlassActionBar::new(&[""])
+                .icon_painter(|p, _, rect, _| {
+                    // Extend the icon up to the top of the lit band.
+                    let dest = Rect::from_center_size(rect.center(), vec2(24., 48.));
+                    let uv = Rect::from_min_size(Pos2::ZERO, vec2(1., 1.));
+                    p.image(icon, dest, uv, Color32::WHITE);
+                })
+                .edge_stroke(EdgeStroke {
+                    width: 10.,
+                    ..EdgeStroke::middle(dark)
+                })
+                .shadow_style(None)
+                .effect(effect)
+                .show(ui);
+        });
+        if !enabled {
+            assert!(
+                matches!(commands.as_slice(), [Shape::Mesh(child)] if child.texture_id == icon)
+            );
+            continue;
+        }
+        let [
+            Shape::Mesh(body),
+            Shape::Mesh(child),
+            Shape::Mesh(stroke),
+            Shape::Mesh(rim),
+        ] = commands.as_slice()
+        else {
+            panic!("expected the body, icon, source-over edge and additive rim");
+        };
+        assert_eq!(body.texture_id, SHADED);
+        assert_eq!(child.texture_id, icon);
+        assert!(stroke.vertices.iter().any(|v| v.color.a() > 0));
+        assert!(rim.vertices.iter().all(|v| v.color.a() == 0));
+    }
 }
 
 #[test]
@@ -155,4 +215,54 @@ fn toolbar_and_action_layers_fade_once_over_the_same_unshaded_blur() {
             assert_eq!(light.fill, Color32::BLUE.additive().gamma_multiply(opacity));
         }
     }
+}
+
+#[test]
+fn a_retained_action_keeps_the_full_sample_and_front_order_during_exit() {
+    let ctx = Context::default();
+    let icon = TextureId::User(3);
+    let sample = |time, visible: bool| {
+        let commands = frame_at(&ctx, Some(time), |ui| {
+            let rect = Rect::from_min_size(egui::pos2(10., 25.), vec2(300., 54.));
+            miuix::GlassNavigationLayout::new("controls", vec2(72., 54.))
+                .layer_backdrop_texture(BLUR)
+                .show_retained_at(
+                    ui,
+                    rect,
+                    visible.then_some(()),
+                    |_| {},
+                    |ui, _| {
+                        let _ = GlassActionBar::new(&[""])
+                            .horizontal_margin(0.)
+                            .default_window_insets_padding(false)
+                            .icon_painter(|p, _, dest, _| {
+                                let uv = Rect::from_min_size(Pos2::ZERO, vec2(1., 1.));
+                                p.image(icon, dest, uv, Color32::WHITE);
+                            })
+                            .shadow_style(None)
+                            .edge_stroke(EdgeStroke::middle(false))
+                            .backdrop_texture(BLUR)
+                            .effect(GlassEffect::new().shading(false))
+                            .show(ui);
+                    },
+                );
+        });
+        let [Shape::Mesh(body), Shape::Mesh(child), Shape::Mesh(edge)] = commands.as_slice() else {
+            panic!("expected a single face, icon and front edge");
+        };
+        assert_eq!(body.texture_id, BLUR);
+        assert_eq!(child.texture_id, icon);
+        assert_eq!(edge.texture_id, TextureId::default());
+        let uv = |mesh: &egui::Mesh| {
+            let points: Vec<_> = mesh.vertices.iter().map(|v| v.uv).collect();
+            Rect::from_points(&points).width()
+        };
+        assert_eq!(uv(child), 1.);
+        (body.calc_bounds().width(), uv(body))
+    };
+    let (width, span) = sample(0., true);
+    sample(0.01, false);
+    let (scaled, sampled) = sample(0.06, false);
+    assert!(scaled > 0. && scaled < width);
+    assert!(span > 0. && (sampled - span).abs() < 1e-5);
 }

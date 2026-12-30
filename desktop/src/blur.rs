@@ -2,7 +2,8 @@
 
 //! Inline glass shares one half-resolution backdrop. Ordinary navigation and
 //! inset texture previews reduce their own padded draw-list prefixes before blur.
-//! Overlays and isolated transitions still share full-resolution scratch.
+//! Wide overlay kernels use the same reduced path. Isolated transitions and
+//! small direct filters still share full-resolution scratch.
 
 use crate::effects::{Config, Preview};
 use egui::{ClippedPrimitive, Rect, TextureId, epaint::Primitive};
@@ -17,6 +18,8 @@ mod foreground;
 mod levels;
 #[path = "blur/progressive.rs"]
 mod progressive;
+#[path = "blur/search_fade.rs"]
+pub(super) mod search_fade;
 #[path = "blur/work.rs"]
 pub(super) mod work;
 use bands::GlassBands;
@@ -86,6 +89,8 @@ impl FrameEffects {
 pub(super) enum Boundary {
     BeforeScrim(egui::Color32),
     Search,
+    FadeStart(egui::Color32, f32),
+    FadeEnd(egui::Color32, f32),
     Bar { sigma_px: f32 },
     Preview(Preview, Rect),
     NavStart,
@@ -376,8 +381,9 @@ fn separate_regions(jobs: &mut Vec<ClippedPrimitive>) {
 pub(super) struct Capture {
     pub index: usize,
     pub isolated_from: Option<usize>,
-    // Native navigation masks draw straight into this full-resolution target.
-    // No Gaussian passes, texture downsampling, or framebuffer copy.
+    // Navigation masks draw straight into their own target. A final search
+    // capture leaves the scene ready for the presentation shader. Neither
+    // requires another Gaussian pass or framebuffer copy.
     pub direct: Option<TextureView>,
     layer: Option<LayerPass>,
 }
@@ -473,6 +479,8 @@ impl FilterPass {
 
 pub(super) struct Blur {
     pipeline: wgpu::RenderPipeline,
+    search_pipeline: Option<(TextureFormat, wgpu::RenderPipeline)>,
+    search_fade: Option<search_fade::Fade>,
     shader: wgpu::ShaderModule,
     foreground_pipeline: Option<wgpu::RenderPipeline>,
     progressive_pipeline: Option<wgpu::RenderPipeline>,
@@ -483,8 +491,35 @@ pub(super) struct Blur {
     pub(super) full_region: bool,
 }
 
+// The three marker stacks hold only frame-local values. Reuse their
+// allocations with the scene, including when a nested layer disappears.
+type NavigationParent = (
+    usize,
+    Option<usize>,
+    Option<(usize, egui::Color32)>,
+    Option<(usize, Rect)>,
+);
+
+#[derive(Default)]
+struct FrameMarkers {
+    bar_layers: Vec<(usize, f32)>,
+    previews: Vec<(usize, Preview, Rect)>,
+    navigation: Vec<NavigationParent>,
+}
+
+impl FrameMarkers {
+    fn begin(&mut self) -> &mut Self {
+        self.bar_layers.clear();
+        self.previews.clear();
+        self.navigation.clear();
+        self
+    }
+}
+
 pub(super) struct Targets {
+    markers: FrameMarkers,
     pub scene: TextureView,
+    search_pass: Option<FilterPass>,
     source: TextureView,
     scratch: Option<TextureView>,
     layers: Vec<Layer>,
@@ -600,19 +635,32 @@ impl Blur {
         shader: &wgpu::ShaderModule,
         fragment: &str,
     ) -> wgpu::RenderPipeline {
+        Self::pipeline_for(device, shader, fragment, TextureFormat::Rgba8Unorm)
+    }
+
+    fn pipeline_for(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        fragment: &str,
+        format: TextureFormat,
+    ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(fragment),
             layout: None,
             vertex: wgpu::VertexState {
                 module: shader,
-                entry_point: None,
+                entry_point: Some(if fragment == "search_fade" {
+                    "search_vertex"
+                } else {
+                    "fullscreen"
+                }),
                 buffers: &[],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: shader,
                 entry_point: Some(fragment),
-                targets: &[Some(TextureFormat::Rgba8Unorm.into())],
+                targets: &[Some(format.into())],
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -634,6 +682,8 @@ impl Blur {
         Self {
             pipeline,
             shader,
+            search_pipeline: None,
+            search_fade: None,
             foreground_pipeline: None,
             progressive_pipeline: None,
             sampler,
@@ -681,7 +731,9 @@ impl Blur {
                 ..Default::default()
             });
             Targets {
+                markers: FrameMarkers::default(),
                 scene: scene.create_view(&Default::default()),
+                search_pass: None,
                 source,
                 scratch: None,
                 layers: Vec::new(),
@@ -720,11 +772,15 @@ impl Blur {
         let mut page_end = None;
         let mut before_scrim = None;
         let mut results = None;
+        let mut search_start = None;
+        self.search_fade = None;
         // A trailing action and its enclosing navigation bar can both
         // disappear in one frame. Pair the inner marker before its parent.
-        let mut bar_layers = Vec::new();
-        let mut previews = Vec::new();
-        let mut navigation = Vec::new();
+        let FrameMarkers {
+            bar_layers,
+            previews,
+            navigation,
+        } = t.markers.begin();
         let mut groups = 0;
         let mut cursor = 0;
         while cursor < jobs.len() {
@@ -742,6 +798,23 @@ impl Blur {
                         if let Primitive::Callback(callback) = removed.primitive {
                             let rect = callback.rect.intersect(removed.clip_rect);
                             results = rect.is_positive().then_some((index, rect));
+                        }
+                    }
+                    Boundary::FadeStart(page, alpha) => {
+                        search_start = navigation.is_empty().then_some((index, page, alpha));
+                    }
+                    Boundary::FadeEnd(surface, progress) => {
+                        if let Some((start, page, alpha)) = search_start.take()
+                            && navigation.is_empty()
+                        {
+                            self.search_fade = search_fade::Fade::new(
+                                &jobs[start..index],
+                                start,
+                                page,
+                                surface,
+                                alpha,
+                                progress,
+                            );
                         }
                     }
                     Boundary::Bar { sigma_px } => bar_layers.push((index, sigma_px)),
@@ -883,7 +956,8 @@ impl Blur {
                     radius: 25.,
                     ..Default::default()
                 }
-            } else if isolated.is_some() {
+            } else if isolated.is_some() || popup || inline {
+                // Overlay materials supply their own blur and color operations.
                 Config::default()
             } else {
                 config
@@ -929,8 +1003,13 @@ impl Blur {
             } else {
                 None
             };
+            // Direct wide Gaussians space their taps apart. At 2x a 60 dp
+            // popup samples every third source pixel, preserving stripes.
+            // Use the same prefiltered grid as glass bars whenever an initial
+            // half-size recording fits the requested blur.
+            let reduced_glass = (popup || inline) && foreground::level(sigma, 0.) >= 2.;
             let mut region = Rect::NOTHING;
-            if nav {
+            if nav || reduced_glass {
                 region = navigation_region(mesh, t.size);
             } else if let Some(inset) = inset {
                 region = inset;
@@ -979,7 +1058,7 @@ impl Blur {
                 ((size[i] * t.size[i] as f32).round() as u32).clamp(1, t.size[i])
             });
             let tiered = progressive && progressive::exponent(sigma) != 0;
-            let fixed = nav || mask_start.is_some() || inset.is_some();
+            let fixed = nav || reduced_glass || mask_start.is_some() || inset.is_some();
             needs_scratch |= !fixed && !tiered;
             // The header can gain a progressive band and temporary title layers
             // ahead of a stable bar. Reorder only the as-yet unclaimed suffix.
@@ -1181,6 +1260,7 @@ impl Blur {
                             screen: t.size,
                         },
                         params,
+                        ink,
                         self.full_region,
                     );
                 }
@@ -1392,13 +1472,25 @@ fn coverage_bounds(prefix: &[ClippedPrimitive], start: usize, density: f32) -> O
         let Primitive::Mesh(mesh) = &job.primitive else {
             return None;
         };
-        // Include complete triangles even when the scissor cuts a glyph.
+        // Keep whole triangle bounds, then intersect with the scissor
+        // used when drawing this mesh into the transparent coverage target.
+        let mut bounds = Rect::NOTHING;
         for v in &mesh.vertices {
             let p = v.pos * density;
             if !p.is_finite() {
                 return None;
             }
-            ink.extend_with(p);
+            bounds.extend_with(p);
+        }
+        if job.clip_rect.is_finite() {
+            let pixel = |v: egui::Pos2| (v.to_vec2() * density).round().to_pos2();
+            bounds = bounds.intersect(Rect::from_min_max(
+                pixel(job.clip_rect.min),
+                pixel(job.clip_rect.max),
+            ));
+        }
+        if bounds.is_positive() {
+            ink = ink.union(bounds);
         }
     }
     // Rasterization and linear filtering each get one physical pixel.
@@ -1823,6 +1915,170 @@ mod tests {
 
     #[test]
     #[ignore = "requires a wgpu adapter"]
+    fn disappearing_markers_reuse_storage_without_affecting_the_next_frame()
+    -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let size = [97, 65];
+        let plain = |p: &egui::Painter, rect: Rect| {
+            p.rect_filled(rect, 0., Color32::BLACK);
+            backdrop(p, TEXTURE, rect);
+        };
+        let expected = snapshot(&mut gpu, size, plain)?;
+        let buffers = |gpu: &Gpu| {
+            let m = &gpu.blur.as_ref().unwrap().targets.as_ref().unwrap().markers;
+            [
+                (m.bar_layers.capacity(), m.bar_layers.as_ptr().cast::<()>()),
+                (m.previews.capacity(), m.previews.as_ptr().cast::<()>()),
+                (m.navigation.capacity(), m.navigation.as_ptr().cast::<()>()),
+            ]
+        };
+        let mut allocated = None;
+        for depth in [5, 1, 3] {
+            // The final controls were culled after their markers were recorded.
+            let marked = snapshot(&mut gpu, size, |p, rect| {
+                plain(p, rect);
+                for _ in 0..depth {
+                    p.add(crate::gpu::marker(rect, Boundary::NavStart));
+                    p.add(crate::gpu::marker(rect, Boundary::Bar { sigma_px: 3. }));
+                    Preview {
+                        config: Config {
+                            radius: 0.,
+                            brightness: 1.,
+                            ..Default::default()
+                        },
+                        blend: 0,
+                        dark: false,
+                        texture: TEXTURE,
+                    }
+                    .begin(p, rect);
+                }
+            })?;
+            assert!(marked == expected);
+            let current = buffers(&gpu);
+            assert!(current.iter().all(|(cap, _)| *cap >= depth));
+            assert_eq!(*allocated.get_or_insert(current), current);
+            let next = snapshot(&mut gpu, size, plain)?;
+            assert!(next == expected, "stale marker at depth {depth}");
+            assert_eq!(buffers(&gpu), current);
+            let m = &gpu.blur.as_ref().unwrap().targets.as_ref().unwrap().markers;
+            assert!(m.bar_layers.is_empty() && m.previews.is_empty() && m.navigation.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn cached_exports_retire_overlay_ids_and_restore_clean_frames() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        // All three padded buffers have 52,224 bytes. The last extent
+        // switches from a 768-byte row pitch to a 512-byte pitch.
+        let [a, b, c] = [[129, 68], [130, 68], [127, 102]];
+        let paint = |gpu: &mut Gpu, size: [u32; 2], density: f32, texture, dim| {
+            let screen =
+                Rect::from_min_size(Pos2::ZERO, vec2(size[0] as f32, size[1] as f32) / density);
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let out = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                p.rect_filled(screen.expand(1.), 0., Color32::from_gray(170));
+                p.rect_filled(screen.shrink(9.), 0., Color32::from_rgb(89, 147, 221));
+                if dim {
+                    p.add(crate::gpu::marker(
+                        screen,
+                        Boundary::BeforeScrim(Color32::from_black_alpha(102)),
+                    ));
+                    p.rect_filled(screen, 0., Color32::RED);
+                }
+                backdrop(&p, texture, screen);
+                if dim {
+                    // A closing preview may lose its consumer to clipping.
+                    Preview {
+                        config: Config {
+                            brightness: 1.,
+                            ..Default::default()
+                        },
+                        blend: 0,
+                        dark: false,
+                        texture: TEXTURE,
+                    }
+                    .begin(&p, screen);
+                }
+            });
+            gpu.readback(size, &ctx, out)
+        };
+        let active = |gpu: &Gpu| {
+            let t = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            assert_eq!(t.layers.len(), 1);
+            let layer = &t.layers[0];
+            assert_eq!(
+                t.scratch.is_some(),
+                matches!(layer.passes, LayerFilters::Screen(_))
+            );
+            assert!(gpu.renderer.texture(&layer.id).is_some());
+            layer.id
+        };
+        // Establish independent references without changing adapters or
+        // reinitializing the renderer's managed textures.
+        let mut cold = |size| {
+            gpu.png_targets = None;
+            if let Some(blur) = &mut gpu.blur {
+                blur.release(&mut gpu.renderer);
+            }
+            paint(&mut gpu, size, 1.75, OVERLAY, false)
+        };
+        let expected_b = cold(b)?;
+        let expected_c = cold(c)?;
+        let reference = cold(a)?;
+        let id = active(&gpu);
+        let direct = paint(&mut gpu, a, 1.75, TEXTURE, false)?;
+        let dimmed = paint(&mut gpu, a, 1.75, OVERLAY, true)?;
+        assert!(dimmed != reference);
+        assert!(paint(&mut gpu, a, 1.75, OVERLAY, false)? == reference);
+        assert!(paint(&mut gpu, a, 1.75, OVERLAY, true)? == dimmed);
+        assert!(paint(&mut gpu, a, 1.75, TEXTURE, false)? == direct);
+        let _ = paint(&mut gpu, a, 1.25, GLASS_NAV, false)?;
+        assert_eq!(active(&gpu), id);
+        assert!(
+            gpu.blur
+                .as_ref()
+                .unwrap()
+                .targets
+                .as_ref()
+                .unwrap()
+                .scratch
+                .is_none()
+        );
+        assert!(paint(&mut gpu, a, 1.75, OVERLAY, false)? == reference);
+        let mut old = active(&gpu);
+        for (size, expected) in [(b, &expected_b), (c, &expected_c), (a, &reference)] {
+            let frame = paint(&mut gpu, size, 1.75, OVERLAY, false)?;
+            assert_eq!(frame.len(), 4 * size[0] as usize * size[1] as usize);
+            assert!(gpu.renderer.texture(&old).is_none());
+            old = active(&gpu);
+            assert!(&frame == expected, "stale image at {size:?}");
+        }
+        // The PNG target survives a plain frame, but the filter tree and
+        // all its registered texture IDs must be gone.
+        let blank = snapshot(&mut gpu, a, |_, _| {})?;
+        assert!(blank.iter().all(|&v| v == 255));
+        assert!(gpu.renderer.texture(&old).is_none());
+        assert!(gpu.blur.as_ref().unwrap().targets.is_none());
+        assert!(gpu.png_targets.is_some());
+        assert!(paint(&mut gpu, a, 1.75, OVERLAY, false)? == reference);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
     fn nested_previews_keep_their_own_controls() -> crate::gpu::Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
         let pixels = snapshot(&mut gpu, [96, 64], |p, screen| {
@@ -1925,6 +2181,161 @@ mod tests {
             }
             assert!(hi - lo > 30);
             assert!(error < n, "sum {error} for {size}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn popup_samples_composited_dialog_without_reusing_its_scrim() -> crate::gpu::Result<()> {
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let size = [193, 129];
+        let center = |image: &[u8]| -> [u8; 4] {
+            let i = (64 * 193 + 96) * 4;
+            image[i..i + 4].try_into().unwrap()
+        };
+        let wash = Color32::from_black_alpha(51);
+        for preset in [3, 4] {
+            let dialog = |p: &egui::Painter, screen: Rect| {
+                crate::gpu::glass_preview(p.ctx(), preset);
+                let area = screen.expand(2.);
+                p.rect_filled(area, 0., Color32::BLACK);
+                p.rect_filled(area, 0., Color32::from_white_alpha(170));
+                let scrim = Color32::from_rgba_premultiplied(64, 32, 16, 102);
+                p.add(crate::gpu::marker(screen, Boundary::BeforeScrim(scrim)));
+                // The dialog samples the gray page, then blends its own
+                // translucent material over the intervening red layer.
+                p.rect_filled(area, 0., Color32::RED);
+                p.image(
+                    OVERLAY,
+                    screen,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::from_white_alpha(128),
+                );
+            };
+            let opaque = center(&snapshot(&mut gpu, size, |p, screen| {
+                crate::gpu::glass_preview(p.ctx(), preset);
+                // SrcAtop on opaque gray gives 170 * (1 - 102/255) + premultiplied RGB.
+                p.rect_filled(screen.expand(2.), 0., Color32::from_rgb(166, 134, 118));
+                backdrop(p, OVERLAY, screen);
+            })?);
+            let visible = center(&snapshot(&mut gpu, size, dialog)?);
+            assert_eq!(visible[3], 255);
+            for i in 0..3 {
+                let above_red = (u32::from(opaque[i]) * 128
+                    + u32::from(Color32::RED.to_array()[i]) * 127
+                    + 127)
+                    / 255;
+                assert!(
+                    visible[i].abs_diff(above_red as u8) <= 1,
+                    "preset={preset}, {visible:?} vs {opaque:?}"
+                );
+            }
+
+            // A later popup has no BeforeScrim marker. It must see the
+            // actually displayed dialog and the new wash, each exactly once.
+            let isolated = |p: &egui::Painter, screen: Rect| {
+                crate::gpu::glass_preview(p.ctx(), preset);
+                p.rect_filled(
+                    screen.expand(2.),
+                    0.,
+                    Color32::from_rgb(visible[0], visible[1], visible[2]),
+                );
+                p.rect_filled(screen.expand(2.), 0., wash);
+                backdrop(p, OVERLAY, screen);
+            };
+            let expected = center(&snapshot(&mut gpu, size, isolated)?);
+            let stacked = center(&snapshot(&mut gpu, size, |p, screen| {
+                dialog(p, screen);
+                p.rect_filled(screen.expand(2.), 0., wash);
+                backdrop(p, OVERLAY, screen);
+            })?);
+            assert!(
+                stacked
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.abs_diff(b) <= 1),
+                "preset={preset}, {stacked:?} vs {expected:?}"
+            );
+            let targets = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            assert_eq!(targets.layers.len(), 2);
+            let second = targets.layers[1].id;
+            assert_ne!(targets.layers[0].id, second);
+            assert!(gpu.renderer.texture(&second).is_some());
+            assert_eq!(center(&snapshot(&mut gpu, size, isolated)?), expected);
+            assert!(gpu.renderer.texture(&second).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn high_dpi_overlay_prefilters_periodic_ink_before_applying_glass() -> crate::gpu::Result<()> {
+        // A 60 dp popup at 2x has sigma 54. With 54 taps over three
+        // sigmas the old direct path sampled only every third pixel.
+        let mut gpu = pollster::block_on(Gpu::new(None))?;
+        let ctx = egui::Context::default();
+        ctx.set_visuals(egui::Visuals::light());
+        for vertical in [true, false] {
+            let [w, h] = if vertical { [576, 96] } else { [96, 576] };
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32) / 2.);
+            let mut paint = |stripes: bool, dim: bool| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&input.viewport_id)
+                    .unwrap()
+                    .native_pixels_per_point = Some(2.);
+                let out = ctx.run(input, |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    if stripes {
+                        let mut ink = egui::Mesh::default();
+                        ink.add_colored_rect(screen, Color32::WHITE);
+                        for i in (0..576).step_by(3) {
+                            let t = i as f32 / 2.;
+                            let stripe = if vertical {
+                                Rect::from_min_size(pos2(t, 0.), vec2(0.5, screen.height()))
+                            } else {
+                                Rect::from_min_size(pos2(0., t), vec2(screen.width(), 0.5))
+                            };
+                            ink.add_colored_rect(stripe, Color32::BLACK);
+                        }
+                        p.add(ink);
+                        if dim {
+                            p.add(crate::gpu::marker(
+                                screen,
+                                Boundary::BeforeScrim(Color32::from_black_alpha(102)),
+                            ));
+                            p.rect_filled(screen, 0., Color32::RED);
+                        }
+                    } else {
+                        // Mean of [0, 255, 255], optionally dimmed exactly once.
+                        p.rect_filled(screen, 0., Color32::from_gray(if dim { 102 } else { 170 }));
+                    }
+                    backdrop(&p, OVERLAY, screen);
+                });
+                gpu.readback([w, h], &ctx, out)
+            };
+            for dim in [false, true] {
+                let flat = paint(false, dim)?;
+                let stripes = paint(true, dim)?;
+                for x in 240..336 {
+                    let pixel = if vertical { 48 * 576 + x } else { x * 96 + 48 };
+                    for i in 4 * pixel..4 * pixel + 4 {
+                        assert!(
+                            stripes[i].abs_diff(flat[i]) <= 2,
+                            "vertical={vertical}, dim={dim}, at {x}: {} vs {}",
+                            stripes[i],
+                            flat[i]
+                        );
+                    }
+                }
+            }
+            let targets = gpu.blur.as_ref().unwrap().targets.as_ref().unwrap();
+            assert!(targets.scratch.is_none());
         }
         Ok(())
     }

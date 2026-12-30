@@ -232,6 +232,7 @@ fn glass_filter_composites_predictive_back_once_and_skips_resting_panels() {
 #[test]
 fn opening_preference_holds_the_row_before_the_value_fades() {
     let ctx = Context::default();
+    let popup = Cell::new(Id::NULL);
     let frame = |time, events| {
         let mut result = None;
         run(&ctx, time, events, |ui| {
@@ -239,6 +240,7 @@ fn opening_preference_holds_the_row_before_the_value_fades() {
             // the popup's context clock animated.
             ui.style_mut().animation_time = 0.;
             let row = GlassDropdownPreference::new("Log", &mut 0, &["Debug", "Info"]).show(ui);
+            popup.set(Popup::default_response_id(&row.response));
             row.response.surrender_focus();
             let rect = row.response.rect;
             let paint = ctx.graphics(|g| {
@@ -264,6 +266,20 @@ fn opening_preference_holds_the_row_before_the_value_fades() {
     assert_eq!(frame(0.25, vec![Event::PointerGone]).2, (true, true));
     assert_eq!(frame(0.26, vec![]).2, (true, true));
     assert_eq!(frame(0.27, vec![]).2, (true, false));
+
+    // Reverse the close both immediately and one clock sample later.
+    // Neither case has unmounted the host or exposed the trailing label.
+    assert_eq!(frame(1., vec![]).2, (true, false));
+    for (time, wait_one_sample) in [(1.01, false), (1.1, true)] {
+        assert!(!frame(time, key(Key::Escape)).1);
+        if wait_one_sample {
+            assert!(!frame(time + 0.01, vec![]).1);
+        }
+        Popup::open_id(&ctx, popup.get());
+        let (_, expanded, paint) = frame(time + 0.02, vec![]);
+        assert!(expanded);
+        assert_eq!(paint, (true, false));
+    }
 }
 
 #[test]
@@ -369,7 +385,11 @@ fn clicked_transform_and_preference_start_at_their_first_transition_sample() {
         frame(0.97, mouse(outside, true));
         frame(1., mouse(outside, false));
         check(&frame(1.02, vec![]).1.unwrap(), false, 0.);
-        check(&frame(1.11, vec![]).1.unwrap(), false, 0.09);
+        // Only the hosted preference forwards its new show flag through
+        // PopupLayout. Repeated layout passes must not consume that frame.
+        let delay = if preference { 0.02 } else { 0. };
+        check(&frame(1.04, vec![]).1.unwrap(), false, 0.02 - delay);
+        check(&frame(1.11, vec![]).1.unwrap(), false, 0.09 - delay);
         assert!(frame(2., vec![]).1.is_none());
     }
 }
@@ -673,6 +693,53 @@ fn returning_from_a_submenu_keeps_its_layer_until_collapse_finishes() {
 }
 
 #[test]
+fn centered_transform_records_aligned_rows_and_replays_the_fractional_origin() {
+    use super::{GlassTransformPopup, MenuOptions};
+    use egui::emath::RectAlign;
+
+    for width in [44., 45.] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let trigger = Rect::from_min_size(pos2(160., 112.), vec2(width, 44.));
+        let frame = |time| {
+            let mut row = None;
+            let mut id = Id::NULL;
+            run(&ctx, time, vec![], |ui| {
+                let anchor = ui.interact(trigger, Id::new("center"), Sense::click());
+                id = Popup::default_response_id(&anchor);
+                GlassTransformPopup::new(&anchor)
+                    .align(RectAlign::BOTTOM)
+                    .width(200.)
+                    .show_with(
+                        MenuOptions {
+                            open: Some(true),
+                            ..Default::default()
+                        },
+                        |_, _| vec2(200., 64.),
+                        |ui| {
+                            row = Some(ui.allocate_response(vec2(200., 64.), Sense::click()));
+                        },
+                    );
+            });
+            (id, row)
+        };
+        frame(0.);
+        let (id, row) = frame(1.);
+        let row = row.unwrap();
+        let key = super::reveal_key(&ctx, id);
+        let state = ctx.data(|d| d.get_temp::<Reveal>(key)).unwrap();
+        let picture = state.picture.unwrap();
+        assert_eq!(picture.area.left().fract(), 0.);
+        assert_eq!(picture.replay.center().x, trigger.center().x);
+        let transform = ctx.layer_transform_to_global(row.layer_id);
+        assert_eq!(transform.is_some(), width == 45.);
+        let drawn = super::row_transform(picture.area, picture.replay) * row.rect;
+        assert_eq!(drawn.center().x, trigger.center().x);
+        assert_eq!(transform.unwrap_or_default() * row.rect, drawn);
+    }
+}
+
+#[test]
 fn frozen_transform_follows_a_moving_button_to_the_opposite_window_edge() {
     use super::{GlassTransformPopup, MenuOptions};
     for stacked in [false, true] {
@@ -761,7 +828,9 @@ fn versioned_stacked_content_redraws_once_without_input_focus_or_output_events()
                         ui.interact(ui.max_rect(), focus, Sense::focusable_noninteractive())
                             .request_focus();
                     }
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
                     let old_events = ctx.output(|o| o.events.len());
+                    let old_commands = ctx.output(|o| o.commands.len());
                     let result = GlassTransformPopup::new(&anchor)
                         .stacked(stacked)
                         .content_version(revision)
@@ -783,6 +852,8 @@ fn versioned_stacked_content_redraws_once_without_input_focus_or_output_events()
                                         |i| i.consume_key(Modifiers::NONE, Key::ArrowDown)
                                     )
                                 );
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                ui.ctx().copy_text("covered".to_owned());
                                 hit.request_focus();
                                 hit.mark_changed();
                                 hit.widget_info(|| {
@@ -801,6 +872,8 @@ fn versioned_stacked_content_redraws_once_without_input_focus_or_output_events()
                         assert!(result.is_none());
                         assert_eq!(ctx.memory(|m| m.focused()), Some(focus));
                         assert_eq!(ctx.output(|o| o.events.len()), old_events);
+                        assert_eq!(ctx.output(|o| o.commands.len()), old_commands);
+                        assert_eq!(ctx.output(|o| o.cursor_icon), egui::CursorIcon::Text);
                         assert_eq!(Popup::is_id_open(ctx, id), open);
                     }
                     if change && ctx.current_pass_index() == 0 {

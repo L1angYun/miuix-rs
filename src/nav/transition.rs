@@ -13,6 +13,9 @@ pub struct NavTransitionScope {
     /// Animated top minus this index. Negative on entry, positive when covered.
     pub relative_depth: f32,
     pub removing: bool,
+    /// Last logical stack edit. A predictive gesture only changes it on commit.
+    pub change: super::NavChange,
+    /// Backward visual direction, including an uncommitted gesture.
     pub pop: bool,
     pub phase: NavPhase,
     pub bounds: egui::Rect,
@@ -89,6 +92,58 @@ impl NavGraphicsTransition {
     }
 }
 
+/// Route-bound expansion settings, shared like [NavGraphicsTransition].
+/// The first opaque color wins: preset, display backdrop, page background,
+/// then captured source. Without an opaque fill the display uses a slide.
+/// The host's clip radius still controls the final moving outline.
+///
+/// ~~~
+/// use miuix::nav::{NavExpansionPreset, NavMotion, NavTransition, NavTransitionSpec};
+/// static TILE: NavExpansionPreset = NavExpansionPreset::new(
+///     Some(egui::Color32::WHITE), 32., NavMotion::DEFAULT,
+/// );
+/// let route = NavTransitionSpec::new(NavTransition::ExpansionWith(&TILE));
+/// assert!(route.needs_source());
+/// ~~~
+#[derive(Debug)]
+pub struct NavExpansionPreset {
+    container_color: Option<egui::Color32>,
+    corner_radius: f32,
+    motion: NavMotion,
+}
+
+impl NavExpansionPreset {
+    /// Panics for negative or non-finite radii.
+    pub const fn new(
+        container_color: Option<egui::Color32>,
+        corner_radius: f32,
+        motion: NavMotion,
+    ) -> Self {
+        assert!(corner_radius.is_finite() && corner_radius >= 0.);
+        Self {
+            container_color,
+            corner_radius,
+            motion,
+        }
+    }
+
+    pub(super) fn background(
+        &self,
+        backdrop: Option<egui::Color32>,
+        page: egui::Color32,
+    ) -> egui::Color32 {
+        super::nav_expansion_container_color(self.container_color, backdrop).unwrap_or(page)
+    }
+
+    pub(super) fn options(&self, target_radius: f32) -> super::NavExpandOptions {
+        super::NavExpandOptions {
+            target_radius,
+            corner_radius: self.corner_radius,
+            ..Default::default()
+        }
+    }
+}
+
 /// Visual treatment of a destination and of the page it covers.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum NavTransition {
@@ -100,6 +155,9 @@ pub enum NavTransition {
     /// Use the host's component expansion, or MiuixDefault without a bound
     /// source and an opaque container. See [super::NavDisplay::layers_with_expansion].
     Expansion,
+    /// The same source binding and fallback rules as [Self::Expansion],
+    /// with independent surface, corner and motion settings for this branch.
+    ExpansionWith(&'static NavExpansionPreset),
     /// Identity transform. The depth driver still owns presentation lifetime.
     None,
     /// Compare policies by descriptor identity, never by callback address.
@@ -110,6 +168,7 @@ impl PartialEq for NavTransition {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Custom(a), Self::Custom(b)) => std::ptr::eq(*a, *b),
+            (Self::ExpansionWith(a), Self::ExpansionWith(b)) => std::ptr::eq(*a, *b),
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
@@ -118,6 +177,15 @@ impl PartialEq for NavTransition {
 impl Eq for NavTransition {}
 
 impl NavTransition {
+    pub(super) fn expansion_preset(self) -> Option<&'static NavExpansionPreset> {
+        static DEFAULT: NavExpansionPreset = NavExpansionPreset::new(None, 28., NavMotion::DEFAULT);
+        match self {
+            Self::Expansion => Some(&DEFAULT),
+            Self::ExpansionWith(preset) => Some(preset),
+            _ => None,
+        }
+    }
+
     pub const fn opaque_depth(self) -> usize {
         match self {
             Self::Modal => 2,
@@ -144,7 +212,7 @@ impl NavTransition {
             Self::MiuixDefault if depth <= 0. => (entering, 0., 1.),
             Self::MiuixDefault => (-0.25 * covered, 0., 1. - 0.1 * covered),
             Self::Modal => (0., entering, 1.),
-            Self::Expansion | Self::None => (0., 0., 1.),
+            Self::Expansion | Self::ExpansionWith(_) | Self::None => (0., 0., 1.),
             Self::Custom(spec) => {
                 let transform = (spec.transform)(scope());
                 let offset = |v: f32| if v.is_finite() { v } else { 0. };
@@ -225,7 +293,9 @@ impl NavTransitionSpec {
     }
 
     pub fn needs_source(self) -> bool {
-        [self.push, self.pop, self.predictive_pop].contains(&NavTransition::Expansion)
+        [self.push, self.pop, self.predictive_pop]
+            .into_iter()
+            .any(|b| b.expansion_preset().is_some())
     }
 
     // NavDirectionalTransition takes its full-step motion from pop, even
@@ -233,6 +303,7 @@ impl NavTransitionSpec {
     pub(super) fn custom_motion(self, cross_activity: bool) -> Option<NavMotion> {
         let motion = |branch| match branch {
             NavTransition::Custom(spec) => Some(spec.motion),
+            NavTransition::ExpansionWith(preset) => Some(preset.motion),
             _ => None,
         };
         let programmatic = motion(self.pop);

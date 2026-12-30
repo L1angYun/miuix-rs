@@ -6,7 +6,7 @@ use super::super::GlassShape;
 use egui::{Vec2, vec2};
 use std::f32::consts::{FRAC_1_SQRT_2, LN_2};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Corner {
     radius: f32,
     span: Vec2,
@@ -61,14 +61,44 @@ impl Corner {
     }
 }
 
-pub(super) struct Silhouette {
-    pub size: Vec2,
+/// Resolved glass silhouette shared with the software refraction pass.
+/// Coordinates are measured in layer pixels from the panel's top-left.
+/// Create once per panel with [GlassShape::silhouette].
+#[derive(Clone, Debug)]
+pub struct GlassSilhouette {
+    pub(super) size: Vec2,
     corners: [Corner; 4],
     smooth: bool,
 }
 
-impl Silhouette {
-    pub fn new(shape: GlassShape, size: Vec2, rtl: bool, density: f32) -> Self {
+impl GlassShape {
+    /// Resolve this shape for a custom material renderer or hit test.
+    /// Pass the panel size in points and the layer's texels per point.
+    /// Returns `None` for a nonpositive or nonfinite size or scale.
+    ///
+    /// ```
+    /// use egui::vec2;
+    /// use miuix::GlassShape;
+    /// let field = GlassShape::CAPSULE.silhouette(vec2(80., 32.), false, 1.5).unwrap();
+    /// assert!(field.distance(vec2(60., 24.)) < 0.);
+    /// assert!(field.distance(vec2(0., 0.)) > 0.);
+    /// ```
+    pub fn silhouette(
+        self,
+        size: Vec2,
+        rtl: bool,
+        pixels_per_point: f32,
+    ) -> Option<GlassSilhouette> {
+        let pixels = size * pixels_per_point;
+        if !pixels.is_finite() || pixels.min_elem() <= 0.0 || pixels_per_point <= 0.0 {
+            return None;
+        }
+        Some(GlassSilhouette::new(self, size, rtl, pixels_per_point))
+    }
+}
+
+impl GlassSilhouette {
+    pub(super) fn new(shape: GlassShape, size: Vec2, rtl: bool, density: f32) -> Self {
         let radii = shape.radii(size, rtl);
         let smooth =
             shape.extension > 1.0 && radii.iter().any(|&r| r > 0.0 && r < size.max_elem() * 0.5);
@@ -80,6 +110,37 @@ impl Silhouette {
         }
     }
 
+    /// The panel size in layer pixels.
+    pub fn size(&self) -> Vec2 {
+        self.size
+    }
+
+    /// Uniforms for the glass profile in `MaterialAgsl.GlassSilhouetteSdf`.
+    /// Row 0 packs `in_size.xy`, `in_smoothing` and zero. Row 1 holds
+    /// `in_radii` in clockwise order from the physical top left.
+    /// Rows 2–5 use that same order, each with the corner's width, height
+    /// and two exponent excesses. The shader halves those excesses.
+    /// Circular profiles ignore the last four rows, which are zeroed.
+    pub fn shader_uniforms(&self) -> [[f32; 4]; 6] {
+        let mut rows = [[0.0; 4]; 6];
+        rows[0] = [
+            self.size.x,
+            self.size.y,
+            if self.smooth { 1.0 } else { 0.0 },
+            0.0,
+        ];
+        rows[1] = self.corners.map(|corner| corner.radius);
+        if self.smooth {
+            for (row, corner) in rows[2..].iter_mut().zip(self.corners) {
+                let excess = corner.half_excess * 2.0;
+                *row = [corner.span.x, corner.span.y, excess.x, excess.y];
+            }
+        }
+        rows
+    }
+
+    /// Signed distance in layer pixels. Negative inside, positive outside.
+    /// Smoothed corners use the same approximation as the refraction pass.
     pub fn distance(&self, local: Vec2) -> f32 {
         let edge = local.min(self.size - local);
         let right = local.x >= self.size.x * 0.5;
@@ -96,6 +157,8 @@ impl Silhouette {
         q.max_elem().min(0.0) + q.max(Vec2::ZERO).length() - corner.radius
     }
 
+    /// Outward normal using samples half a pixel on either side of each
+    /// axis. Returns the zero vector where the gradient vanishes.
     pub fn gradient(&self, local: Vec2) -> Vec2 {
         let diff = |axis| self.distance(local + axis) - self.distance(local - axis);
         let gradient = vec2(diff(vec2(0.5, 0.0)), diff(vec2(0.0, 0.5)));

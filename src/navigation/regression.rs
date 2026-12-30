@@ -809,6 +809,82 @@ fn measure_reports_the_same_wrapped_height_as_paint() {
 }
 
 #[test]
+fn a_clipped_bottom_destination_cannot_keep_focus_or_finish_a_press() {
+    use egui::output::OutputEvent;
+
+    fn check<const FLOAT: bool>(activation: Key) {
+        let ctx = Context::default();
+        let mut selected = 0;
+        let mut draw = |clipped: bool, events, focus: Option<usize>| {
+            let mut reports = Vec::new();
+            let mut result = (false, false, Vec::new());
+            frame(&ctx, events, |ui| {
+                if clipped {
+                    ui.shrink_clip_rect(Rect::from_min_size(ui.min_rect().min, vec2(160., 100.)));
+                }
+                let response = ui.add(
+                    Navigation::<false, FLOAT>::new(&mut selected, &["Home", "Search"])
+                        .width(320.)
+                        .icons(&["H", "S"])
+                        .on_select(|i| reports.push(i)),
+                );
+                if let Some(index) = focus {
+                    ui.memory_mut(|m| m.request_focus(response.id.with(index)));
+                }
+                let second = ui.ctx().read_response(response.id.with(1usize)).unwrap();
+                assert_eq!(second.interact_rect.is_positive(), !clipped);
+                assert_eq!(second.sense.is_focusable(), !clipped);
+                result = (
+                    second.has_focus(),
+                    response.clicked(),
+                    ui.output(|o| o.events.clone()),
+                );
+            });
+            (selected, reports, result)
+        };
+
+        draw(false, vec![], Some(1));
+        assert!(draw(false, vec![key(activation, true)], None).2.0);
+        assert!(!draw(true, vec![], None).2.0);
+        let (index, reports, (_, clicked, events)) =
+            draw(false, vec![key(activation, false)], None);
+        assert_eq!(index, 0);
+        assert!(reports.is_empty() && !clicked && events.is_empty());
+
+        // Clipping cancels a touch as well, even if the same tab is
+        // uncovered again before the contact ends.
+        let touch = |phase| touch_events(1, phase, pos2(190., 25.), Echo::TouchOnly);
+        draw(false, touch(egui::TouchPhase::Start), None);
+        draw(true, vec![], None);
+        let (index, reports, (_, clicked, events)) =
+            draw(false, touch(egui::TouchPhase::End), None);
+        assert_eq!(index, 0);
+        assert!(reports.is_empty() && !clicked && events.is_empty());
+
+        draw(true, vec![], Some(0));
+        assert!(!draw(true, vec![key(Key::End, true)], None).2.0);
+        draw(true, vec![key(Key::End, false)], None);
+        let (_, _, (focused, _, events)) = draw(false, vec![key(Key::End, true)], None);
+        assert!(focused);
+        assert!(matches!(&events[..], [OutputEvent::FocusGained(info)]
+            if info.label.as_deref() == Some("Search") && info.selected == Some(false)));
+        draw(false, vec![key(Key::End, false)], None);
+        draw(false, vec![key(activation, true)], None);
+        let (index, reports, (_, clicked, events)) =
+            draw(false, vec![key(activation, false)], None);
+        assert_eq!(index, 1);
+        assert_eq!(reports, [1]);
+        assert!(clicked);
+        assert!(matches!(&events[..], [OutputEvent::Clicked(info)]
+            if info.label.as_deref() == Some("Search") && info.selected == Some(true)));
+    }
+    for key in [Key::Space, Key::Enter] {
+        check::<false>(key);
+        check::<true>(key);
+    }
+}
+
+#[test]
 fn a_reveal_clip_skips_hidden_icons_in_both_bottom_bars() {
     fn draw<const FLOAT: bool>(visible_width: f32) -> u32 {
         let drawn = Cell::new(0);

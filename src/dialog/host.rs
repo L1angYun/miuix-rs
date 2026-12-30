@@ -10,8 +10,86 @@ use egui::{
     Ui, UiBuilder, UiStackInfo, Vec2, vec2,
 };
 
+use std::sync::Arc;
+
 #[cfg(test)]
 mod tests;
+
+// ScrollArea asks layer_id_at, which only knows the panel Area. Outside
+// a local panel (and everywhere on a frozen exit), the scrim is a widget.
+// Filter its wheel events before an earlier scroll area can consume them.
+struct WheelScrim {
+    owner: egui::ViewportId,
+    id: Id,
+    live_panel: Option<LayerId>,
+}
+
+type WheelQueue = egui::mutex::Mutex<Vec<WheelScrim>>;
+
+#[derive(Default)]
+struct WheelFilter(Option<Arc<WheelQueue>>);
+
+// A pass callback belongs to its original Context.
+impl Clone for WheelFilter {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl WheelFilter {
+    fn watch(ctx: &Context, id: Id, live_panel: Option<LayerId>) {
+        let (queue, install) = ctx.data_mut(|data| {
+            let slot = &mut data.get_temp_mut_or_default::<Self>(Id::NULL).0;
+            let first = slot.is_none();
+            (slot.get_or_insert_default().clone(), first)
+        });
+        let owner = ctx.viewport_id();
+        queue.lock().push(WheelScrim {
+            owner,
+            id,
+            live_panel,
+        });
+        if install {
+            ctx.on_begin_pass(
+                "miuix::dialog::wheel",
+                Arc::new(move |ctx| Self::begin(ctx, &queue)),
+            );
+        }
+    }
+
+    fn begin(ctx: &Context, queue: &WheelQueue) {
+        let mut pending = queue.lock();
+        if pending.is_empty() {
+            return;
+        }
+        let owner = ctx.viewport_id();
+        let check_children = owner == egui::ViewportId::ROOT && ctx.current_pass_index() == 0;
+        let position = ctx.input(|input| {
+            if check_children {
+                pending.retain(|s| s.owner == owner || input.raw.viewports.contains_key(&s.owner));
+            }
+            input
+                .pointer
+                .hover_pos()
+                .filter(|_| input.smooth_scroll_delta != Vec2::ZERO)
+        });
+        if let Some(pos) = position {
+            let layer = ctx.layer_id_at(pos);
+            // The previous hit map already excludes sibling panes and higher
+            // popups. Leave the live panel's own scroll area in control.
+            if ctx.interaction_snapshot(|hits| {
+                pending.iter().any(|s| {
+                    s.owner == owner
+                        && (s.live_panel.is_none() || s.live_panel != layer)
+                        && hits.contains_pointer.contains(&s.id)
+                })
+            }) {
+                ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            }
+        }
+        pending.retain(|s| s.owner != owner);
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Host {
@@ -35,6 +113,23 @@ impl Host {
             Self::Pane(rect) => Some(rect),
             _ => None,
         }
+    }
+
+    // DialogContentLayout retains the full dismiss surface until internalVisible
+    // clears. The frozen picture needs a hit target too, without recreating the
+    // live Area, claiming Back or trapping keyboard focus during the fade.
+    pub(super) fn block_exit_input(self, ctx: &Context, layer: LayerId) {
+        let bounds = self.pane().unwrap_or_else(|| ctx.screen_rect());
+        let mut scrim = Ui::new(
+            ctx.clone(),
+            layer.id.with("closing scrim"),
+            UiBuilder::new()
+                .layer_id(layer)
+                .max_rect(bounds)
+                .sense(Sense::CLICK | Sense::DRAG),
+        );
+        scrim.set_min_size(bounds.size());
+        WheelFilter::watch(ctx, scrim.id(), None);
     }
 
     pub(super) fn scrim_clicked(self, response: &Response) -> bool {
@@ -198,7 +293,7 @@ impl Dialog<'_> {
             }
             .register(ctx);
             if open {
-                ctx.data_mut(|data| data.insert_temp(key, state));
+                state.store(ctx, key);
             } else if let Some(id) = state.scroll {
                 ctx.data_mut(|data| data.remove::<egui::scroll_area::State>(id));
             }
@@ -246,11 +341,13 @@ impl OverlayArea for Area {
     ) -> ModalResponse<R> {
         let layer = self.layer();
         let Some(pane) = pane else {
-            return Modal::new(layer.id)
+            let mut modal = Modal::new(layer.id)
                 .area(self)
                 .frame(Frame::NONE)
                 .backdrop_color(backdrop)
                 .show(ctx, content);
+            crate::controls::cancel_press_ctx(ctx, &mut modal.backdrop_response);
+            return modal;
         };
 
         let any_popup_open = Popup::is_any_open(ctx);
@@ -261,12 +358,14 @@ impl OverlayArea for Area {
                 ui.painter().rect_filled(pane, 0., backdrop);
             }
             let sense = Sense::CLICK | Sense::DRAG;
-            let backdrop = ui.interact(pane, layer.id.with("scrim"), sense);
+            let mut backdrop = ui.interact(pane, layer.id.with("scrim"), sense);
+            crate::controls::cancel_press(ui, &mut backdrop);
             let info = UiStackInfo::default().with_tag_value("miuix.scaffold.bounds", pane);
             let panel =
                 ui.scope_builder(UiBuilder::new().sense(sense).ui_stack_info(info), content);
             (panel.inner, backdrop)
         });
+        WheelFilter::watch(ctx, output.inner.1.id, Some(layer));
         ModalResponse {
             response: output.response,
             backdrop_response: output.inner.1,

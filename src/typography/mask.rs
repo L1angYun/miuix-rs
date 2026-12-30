@@ -293,6 +293,56 @@ fn shaped_ink(
     coverage(outlines, bounds)
 }
 
+// TextEdit lays out a left-aligned galley even when it positions the box
+// against the right edge. Rasterize at the original alignment point, like
+// the placeholder. Do not replace selection meshes, scrolling runs, or
+// meaningful edge spaces that a static label would trim when aligning.
+pub(crate) fn editor_line(
+    ui: &egui::Ui,
+    first: usize,
+    out: &egui::text_edit::TextEditOutput,
+    style: super::TextStyle,
+    ink: Color32,
+    align: egui::Align,
+) {
+    let text = out.galley.text();
+    let rect = out.text_clip_rect;
+    if text.is_empty()
+        || text.len() > 4096
+        || out.cursor_range.is_some_and(|range| !range.is_empty())
+        || out.galley.size().x > rect.width()
+        || text.trim() != text
+        || !super::uses_platform_metrics(ui)
+        || super::face_metrics(ui.ctx(), &style.font_id(ui)).is_none_or(|face| !face.subpixel_masks)
+    {
+        return;
+    }
+    let command = ui.ctx().graphics(|g| {
+        g.get(ui.layer_id())?
+            .all_entries()
+            .enumerate()
+            .skip(first)
+            .find_map(|(index, entry)| {
+                let egui::Shape::Text(t) = &entry.shape else {
+                    return None;
+                };
+                Arc::ptr_eq(&t.galley, &out.galley)
+                    .then_some((egui::layers::ShapeIdx(index), entry.clip_rect))
+            })
+    });
+    let Some((index, clip)) = command else { return };
+    let line = super::aligned_label(ui, text, style, ink, rect.width(), false, align);
+    if !line.elided {
+        let x = if align == egui::Align::Max {
+            rect.right()
+        } else {
+            rect.left()
+        };
+        let origin = pos2(x, out.galley_pos.y) + style.galley_offset(ui, &line);
+        let _ = atlas::paint_at(&ui.painter_at(clip), origin, &line, ink, Some(index));
+    }
+}
+
 fn plain_run(g: &Galley) -> bool {
     let Some(first) = g.job.sections.first() else {
         return false;

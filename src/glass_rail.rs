@@ -30,6 +30,7 @@ mod label;
 mod panel;
 mod resize;
 use interaction::{Edge, Gesture, PressTargets};
+pub(crate) use panel::Effects as PillEffects;
 
 type IconPainter<'a> = dyn Fn(&egui::Painter, usize, Rect, Color32, bool) + 'a;
 

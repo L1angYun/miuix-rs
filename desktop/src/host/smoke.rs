@@ -253,8 +253,9 @@ impl Probe {
 enum Phase {
     Single,
     Pair,
-    ClosingColors,
-    AfterColors,
+    ClosingColors { next: u64 },
+    AfterColors { next: u64 },
+    Idle { pair: bool },
     ClosingMain,
     Complete,
 }
@@ -306,9 +307,49 @@ impl Resize {
     }
 }
 
+const TIMEOUT: Duration = Duration::from_secs(60);
+const SAMPLE: Duration = Duration::from_secs(10);
+
+/// Last resort if a driver or native dispatch blocks the event-loop deadline.
+/// Dropping the sender cancels this thread without posting a Tao event.
+pub(super) fn watchdog() -> std::sync::mpsc::Sender<()> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(TIMEOUT + Duration::from_secs(5)) {
+            std::process::exit(1);
+        }
+    });
+    tx
+}
+
+#[derive(Default)]
+pub(super) struct Idle {
+    until: Option<Instant>,
+    pub submits: [u64; 2],
+    pub wakes: u64,
+    pub exposes: u64,
+    immediate: u64,
+    delayed: u64,
+    asleep: u64,
+}
+
+impl Idle {
+    // Count the merged root request once per newly generated output, even
+    // when the host needs more than one acquire attempt to present it.
+    pub fn request(&mut self, delay: Duration) {
+        match delay {
+            Duration::ZERO => self.immediate += 1,
+            Duration::MAX => self.asleep += 1,
+            _ => self.delayed += 1,
+        }
+    }
+}
+
 pub(super) struct Smoke {
     phase: Phase,
     resize: Option<Resize>,
+    idle: Option<Idle>,
     pub deadline: Instant,
 }
 
@@ -317,7 +358,88 @@ impl Smoke {
         Self {
             phase: if pair { Phase::Pair } else { Phase::Single },
             resize: None,
-            deadline: Instant::now() + Duration::from_secs(60),
+            idle: None,
+            deadline: Instant::now() + TIMEOUT,
+        }
+    }
+
+    pub fn with_idle(mut self, enabled: bool) -> Self {
+        self.idle = enabled.then(Idle::default);
+        self
+    }
+
+    pub fn observing_idle(&self) -> bool {
+        self.idle.is_some()
+    }
+
+    // Preserve each final scripted frame's real egui deadline, including
+    // the first owner to finish while its peer is still animating.
+    pub fn force_pacing(&self, frames: u64) -> bool {
+        match self.phase {
+            Phase::Idle { .. } => false,
+            Phase::Pair if self.observing_idle() => frames < 3,
+            Phase::Single | Phase::AfterColors { .. } if self.observing_idle() => {
+                frames < self.target()
+            }
+            _ => true,
+        }
+    }
+
+    pub fn counts(&mut self, now: Instant) -> Option<&mut Idle> {
+        self.idle
+            .as_mut()
+            .filter(|idle| idle.until.is_some_and(|end| now < end))
+    }
+
+    pub fn next_deadline(&self) -> Instant {
+        self.idle
+            .as_ref()
+            .and_then(|idle| idle.until)
+            .map_or(self.deadline, |end| self.deadline.min(end))
+    }
+
+    // Arm one host timeout at the first natural sleep. Never change the
+    // view's repaint state or restart the interval after a wake.
+    pub fn observe(
+        &mut self,
+        now: Instant,
+        sleeping: [bool; 2],
+        main_frames: u64,
+    ) -> Option<usize> {
+        let Phase::Idle { pair } = self.phase else {
+            return None;
+        };
+        let idle = self.idle.as_mut()?;
+        if sleeping[MAIN] && (!pair || sleeping[COLORS]) && idle.until.is_none() {
+            idle.until = Some(now + SAMPLE);
+        }
+        if now < idle.until? {
+            return None;
+        }
+        println!(
+            "Tauri native idle window_ms={} submits={} egui_immediate={} egui_delayed={} egui_no_request={} exposes={} tao_wakes={} hidden_owners={} main_submits={} color_submits={}",
+            SAMPLE.as_millis(),
+            idle.submits.iter().sum::<u64>(),
+            idle.immediate,
+            idle.delayed,
+            idle.asleep,
+            idle.exposes,
+            idle.wakes,
+            if pair { 2 } else { 1 },
+            idle.submits[MAIN],
+            idle.submits[COLORS],
+        );
+        *idle = Idle::default();
+        if pair {
+            // More than three frames may have been presented by now. Still
+            // require a fresh owner presentation after Color's destruction.
+            self.phase = Phase::ClosingColors {
+                next: main_frames + 1,
+            };
+            Some(COLORS)
+        } else {
+            self.phase = Phase::ClosingMain;
+            Some(MAIN)
         }
     }
 
@@ -365,11 +487,14 @@ impl Smoke {
         Ok(())
     }
 
-    /// A view that finishes first must not present again while its peer catches up.
+    /// Ordinary smoke synchronizes at three frames. Idle probes let both
+    /// views keep their own deadlines until the shared sample is complete.
     pub fn target(&self) -> u64 {
         match self.phase {
+            Phase::Pair if self.observing_idle() => u64::MAX,
             Phase::Single | Phase::Pair => 3,
-            Phase::AfterColors => 4,
+            Phase::AfterColors { next } => next,
+            Phase::Idle { .. } => u64::MAX,
             _ => 0,
         }
     }
@@ -377,11 +502,19 @@ impl Smoke {
     /// Which window should be closed at this checkpoint, if any?
     pub fn after_present(&mut self, frames: [u64; 2]) -> Option<usize> {
         match (self.phase, frames) {
+            (Phase::Pair, [main, colors]) if self.observing_idle() && main >= 3 && colors >= 3 => {
+                self.phase = Phase::Idle { pair: true };
+                None
+            }
             (Phase::Pair, [3, 3]) => {
-                self.phase = Phase::ClosingColors;
+                self.phase = Phase::ClosingColors { next: 4 };
                 Some(COLORS)
             }
-            (Phase::Single, [3, 0]) | (Phase::AfterColors, [4, 0]) => {
+            (Phase::Single | Phase::AfterColors { .. }, [main, 0]) if main == self.target() => {
+                if self.observing_idle() {
+                    self.phase = Phase::Idle { pair: false };
+                    return None;
+                }
                 self.phase = Phase::ClosingMain;
                 Some(MAIN)
             }
@@ -391,7 +524,7 @@ impl Smoke {
 
     pub fn destroyed(&mut self, slot: usize) {
         self.phase = match (self.phase, slot) {
-            (Phase::ClosingColors, COLORS) => Phase::AfterColors,
+            (Phase::ClosingColors { next }, COLORS) => Phase::AfterColors { next },
             (Phase::ClosingMain, MAIN) => Phase::Complete,
             // An unexpected destruction cannot lead to a successful test.
             _ => {
@@ -619,6 +752,101 @@ mod tests {
         assert!(!test.complete());
         test.destroyed(MAIN);
         assert!(test.complete());
+    }
+
+    #[test]
+    fn idle_observation_preserves_natural_pacing_and_excludes_its_own_wake() {
+        let mut test = Smoke::new(false).with_idle(true);
+        assert!(test.force_pacing(2));
+        assert!(!test.force_pacing(3));
+        assert_eq!(test.after_present([3, 0]), None);
+        assert_eq!(test.target(), u64::MAX);
+        assert!(!test.force_pacing(4));
+        let start = Instant::now();
+        assert_eq!(test.observe(start, [false; 2], 3), None);
+        assert_eq!(test.next_deadline(), test.deadline);
+        assert!(test.counts(start).is_none());
+
+        assert_eq!(test.observe(start, [true, false], 3), None);
+        let end = start + SAMPLE;
+        assert_eq!(test.next_deadline(), end);
+        let counts = test.counts(start).unwrap();
+        counts.request(Duration::ZERO);
+        counts.request(Duration::from_millis(16));
+        counts.request(Duration::MAX);
+        assert_eq!((counts.immediate, counts.delayed, counts.asleep), (1, 1, 1));
+        assert_eq!(
+            (counts.submits, counts.wakes, counts.exposes),
+            ([0; 2], 0, 0)
+        );
+        assert_eq!(
+            test.observe(start + Duration::from_secs(1), [true, false], 3),
+            None
+        );
+        assert_eq!(test.next_deadline(), end);
+        assert!(test.counts(end).is_none());
+        assert_eq!(test.observe(end, [false; 2], 4), Some(MAIN));
+        assert_eq!(test.next_deadline(), test.deadline);
+        assert!(!test.complete());
+        test.destroyed(MAIN);
+        assert!(test.complete());
+    }
+
+    #[test]
+    fn live_pair_uses_both_deadlines_and_resets_before_observing_the_survivor() {
+        let mut test = Smoke::new(true).with_idle(true);
+        let now = Instant::now();
+        assert!(test.force_pacing(2));
+        assert!(!test.force_pacing(3));
+        assert_eq!(test.target(), u64::MAX);
+        assert_eq!(test.after_present([3, 2]), None);
+        assert_eq!(test.observe(now, [true; 2], 3), None);
+        assert!(test.counts(now).is_none());
+        assert_eq!(test.after_present([4, 3]), None);
+        for waiting in [[true, false], [false, true]] {
+            assert_eq!(test.observe(now, waiting, 4), None);
+            assert!(test.counts(now).is_none());
+        }
+        assert_eq!(test.observe(now, [true; 2], 4), None);
+        let counts = test.counts(now).unwrap();
+        counts.submits = [1, 2];
+        counts.wakes = 3;
+        counts.request(Duration::ZERO);
+        let end = now + SAMPLE;
+        assert_eq!(test.next_deadline(), end);
+        assert_eq!(test.after_present([5, 5]), None);
+        assert!(test.counts(end).is_none());
+        assert_eq!(test.observe(end, [false; 2], 5), Some(COLORS));
+        assert_eq!(test.target(), 0);
+        test.destroyed(COLORS);
+        assert_eq!(test.target(), 6);
+        assert!(!test.force_pacing(6));
+        assert_eq!(test.after_present([5, 0]), None);
+        assert_eq!(test.observe(end, [true, false], 5), None);
+        assert!(test.counts(end).is_none());
+        assert_eq!(test.after_present([6, 0]), None);
+        assert_eq!(test.observe(end, [true, false], 6), None);
+        let counts = test.counts(end).unwrap();
+        assert_eq!(
+            (counts.submits, counts.wakes, counts.immediate),
+            ([0; 2], 0, 0)
+        );
+        assert_eq!(test.next_deadline(), end + SAMPLE);
+        assert_eq!(test.observe(end + SAMPLE, [true, false], 6), Some(MAIN));
+        test.destroyed(MAIN);
+        assert!(test.complete());
+    }
+
+    #[test]
+    fn idle_observation_cannot_extend_smoke_deadline() {
+        let mut test = Smoke::new(true).with_idle(true);
+        let now = Instant::now();
+        assert_eq!(test.after_present([3, 3]), None);
+        test.deadline = now + Duration::from_secs(1);
+        assert_eq!(test.observe(now, [true; 2], 3), None);
+        assert_eq!(test.next_deadline(), test.deadline);
+        test.destroyed(MAIN);
+        assert!(!test.complete());
     }
 
     #[test]

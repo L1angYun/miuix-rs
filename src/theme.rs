@@ -8,10 +8,13 @@ use egui::{Color32, Context, Id, Ui, Visuals};
 mod scheme;
 mod scope;
 mod squircle;
+mod squircle_surface;
+pub use crate::text::{content_color, with_content_color};
 pub use crate::typography::TextStyles;
 pub use scheme::*;
 use scope::Scheme;
 pub use squircle::Squircle;
+pub use squircle_surface::SquircleSurface;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {

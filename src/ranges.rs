@@ -529,12 +529,10 @@ impl RangeSlider<'_> {
                 thumbs.iter().find_map(Response::hover_pos),
                 gesture.cancelled,
                 |p| {
-                    gesture.finished
-                        && (0..2).any(|i| {
-                            let hit = radius * 1.22;
-                            (p.x - mirror(locate(values[i]))).abs() <= hit
-                                && (p.x - physical[i]).abs() > hit
-                        })
+                    let near = |x: f32| (p.x - x).abs() <= radius * 1.22;
+                    // Do not suppress a hit on the other thumb when targets overlap.
+                    (0..2).any(|i| near(mirror(locate(values[i]))))
+                        && !physical.iter().any(|&x| near(x))
                 },
             );
             for i in [1 - top, top] {

@@ -2,7 +2,7 @@ miuix-rs
 An independent Rust adaptation of Miuix for Compose Multiplatform.
 Original work copyright 2025-2026, compose-miuix-ui contributors.
 https://github.com/compose-miuix-ui/miuix
-Reference revision 45e8c6bcea4263327036d525492ff8d17d427ece
+Reference revision 2cbbe8106ba3213f2bbd5d23015d24f99b8599cb
 
 The theme, controls, motion and geometry have been adapted for Rust and egui.
 This project is not affiliated with Xiaomi or the upstream maintainers.

@@ -537,6 +537,46 @@ fn navigation_items_fade_and_clip_from_the_bottom_at_physical_pixel_boundaries()
 }
 
 #[test]
+fn monet_rows_reveal_the_key_color_then_the_palette_and_spec_without_jumping() {
+    let ctx = platform_context();
+    let mut settings = Settings::new(false);
+    let render = |settings: &mut Settings| {
+        let out = frame(&ctx, 720., 1.75, vec![], |ui| {
+            settings.theme(ui);
+        });
+        out.shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                Shape::Text(text) if text.galley.text() == "Appearance & Interaction" => {
+                    Some(text.visual_bounding_rect().center().y)
+                }
+                _ => None,
+            })
+            .expect("first heading below the dynamic color group")
+    };
+    let closed = render(&mut settings);
+    settings.monet = true;
+    assert_eq!(render(&mut settings), closed);
+    let entering = render(&mut settings);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let key_only = render(&mut settings);
+    assert!(closed < entering && entering < key_only);
+
+    settings.seed = 1;
+    let full = render(&mut settings);
+    assert!(key_only < full);
+    ctx.style_mut(|s| s.animation_time = 0.3);
+    settings.seed = 0;
+    assert_eq!(render(&mut settings), full);
+    let exiting = render(&mut settings);
+    assert!(key_only < exiting && exiting < full);
+    ctx.style_mut(|s| s.animation_time = 0.);
+    assert_eq!(render(&mut settings), key_only);
+    settings.monet = false;
+    assert_eq!(render(&mut settings), closed);
+}
+
+#[test]
 fn navigation_visibility_keeps_following_rows_in_place_until_the_exit_starts() {
     let ctx = platform_context();
     let mut settings = Settings::new(false);

@@ -111,7 +111,7 @@ pub use text::*;
 
 pub use actions::{
     BreadcrumbBar, BreadcrumbBarColors, BreadcrumbBarState, BreadcrumbItem, ButtonIcon,
-    FloatingActionButton, IconButton, join_to_path,
+    FloatingActionButton, IconButton, MiuixIndication, join_to_path,
 };
 pub use color::{ColorPalette, ColorPicker, ColorSlider, HsvChannel, OkLabChannel, OkLchChannel};
 pub use color_space::*;
@@ -120,7 +120,7 @@ pub use controls::{
     RadioButtonColors, Slider, SliderColors, SliderHapticEffect, SliderResponse, Switch,
     SwitchColors, ToggleableState,
 };
-pub use dialog::DialogResponse;
+pub use dialog::{DialogMotion, DialogResponse};
 pub use dismiss::*;
 pub use easing::*;
 pub use egui;
@@ -142,14 +142,15 @@ pub use navigation::{
 pub use pager::*;
 pub use pickers::{NumberPicker, NumberPickerColors};
 pub use preferences::*;
-pub use press_feedback::PressFeedbackType;
+pub use press_feedback::{PressFeedbackType, PressInteraction, PressOrigin, Pressable};
 pub use ranges::*;
 pub use scaffold::*;
 pub use sheets::*;
 pub use surfaces::{
-    Badge, BasicComponentColors, Button, ButtonColors, Card, Dialog, Divider, HorizontalDivider,
-    Preference, SmallTitle, Snackbar, SnackbarColors, SnackbarData, SnackbarEvent,
-    SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow, TabRowColors, VerticalDivider,
+    Badge, BasicComponentColors, Button, ButtonColors, Card, Dialog, DialogSurfaceScope, Divider,
+    HorizontalDivider, Preference, SmallTitle, Snackbar, SnackbarColors, SnackbarData,
+    SnackbarEvent, SnackbarHostState, SnackbarResponse, SnackbarResult, TabRow, TabRowColors,
+    VerticalDivider,
 };
 pub use theme::*;
 pub use toolbar::*;

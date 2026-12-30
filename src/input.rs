@@ -39,6 +39,7 @@ const CLEAR_WIDTH: f32 = CLEAR_START + CLEAR_DIAMETER + CLEAR_END;
 #[must_use = "Add the clear button to a Ui and handle its clicked() response"]
 pub struct SearchClearButton<'a> {
     content_description: &'a str,
+    capture_pressed: bool,
 }
 
 impl Default for SearchClearButton<'_> {
@@ -52,6 +53,7 @@ impl<'a> SearchClearButton<'a> {
     pub const fn new() -> Self {
         Self {
             content_description: "Clear",
+            capture_pressed: false,
         }
     }
 
@@ -81,7 +83,9 @@ impl<'a> SearchClearButton<'a> {
         });
         let side = CLEAR_DIAMETER.min(target.width()).min(target.height());
         let icon = Rect::from_center_size(center, Vec2::splat(side));
-        paint_clear(ui, icon, response.is_pointer_button_down_on(), opacity);
+        let pressed =
+            response.is_pointer_button_down_on() || (self.capture_pressed && response.clicked());
+        paint_clear(ui, icon, pressed, opacity);
         if response.enabled() && response.has_focus() && side > 0.0 {
             ui.painter()
                 .circle_stroke(center, side * 0.5 + 1.5, (1.0, Palette::of(ui).primary));

@@ -24,14 +24,21 @@ impl NavTransitionSource {
         returning: bool,
         live: Option<&Self>,
     ) -> Option<NavExpandFrame> {
-        self.frame_for_surface(lifecycle, entry, (host, 0.), progress, returning, live)
+        self.frame_for_surface(
+            lifecycle,
+            entry,
+            (host, NavExpandOptions::default()),
+            progress,
+            returning,
+            live,
+        )
     }
 
     pub(super) fn frame_for_surface(
         &self,
         lifecycle: &mut NavLifecycle,
         entry: egui::Id,
-        (host, target_radius): (Rect, f32),
+        (host, mut options): (Rect, NavExpandOptions),
         progress: f32,
         returning: bool,
         live: Option<&Self>,
@@ -46,11 +53,10 @@ impl NavTransitionSource {
                     .with_live_visibility(live.is_some_and(|s| s.bounds.is_live_visible)),
             )
         };
-        let mut options = NavExpandOptions {
-            target_radius,
-            ..Default::default()
-        };
-        if let NavSourceShape::Corners(corners) = self.shape {
+        // NavTransitionAnchor.corners follows the live source even when
+        // the opening bounds still refer to the originally pressed card.
+        // Use the same shape as the outline drawn by NavExpansion.
+        if let NavSourceShape::Corners(corners) = live.unwrap_or(self).shape {
             options.source_corners = Some(corners);
             options.source_radius = corners.into_iter().fold(0., f32::max);
         }

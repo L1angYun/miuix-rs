@@ -84,6 +84,55 @@ fn a_covering_menu_owns_enter_even_when_a_search_action_kept_focus() {
 }
 
 #[test]
+fn a_menu_owns_text_enter_and_clear_during_the_delayed_search_exit() {
+    for focus_clear in [false, true] {
+        let ctx = Context::default();
+        let menu = Id::new("exit-menu");
+        let mut query = String::from("keep");
+        let mut show = |time, expanded, covered, events| {
+            frame(&ctx, time, events, |ui| {
+                if covered {
+                    Popup::open_id(ui.ctx(), menu);
+                } else {
+                    Popup::close_id(ui.ctx(), menu);
+                }
+                let bar = SearchBar::new(&mut query).expanded(expanded).show(ui);
+                if covered {
+                    assert!(
+                        ui.input(|i| i.key_pressed(Key::Enter) && i.key_pressed(Key::BrowserBack))
+                    );
+                    assert!(ui.input(|i| {
+                        i.events
+                            .iter()
+                            .any(|e| matches!(e, Event::Text(t) if t == "menu"))
+                    }));
+                }
+                bar
+            })
+        };
+        let (initial, _) = show(0., true, false, vec![]);
+        let editor = initial.response.id;
+        if focus_clear {
+            initial.clear.unwrap().request_focus();
+        }
+        let mut events = vec![Event::Text("menu".into())];
+        events.extend(key(Key::Enter));
+        events.extend(key(Key::BrowserBack));
+        let (exit, out) = show(0.01, false, true, events);
+        assert!(!exit.submitted && !exit.response.changed());
+        assert!(!exit.clear.unwrap().enabled() && out.platform_output.ime.is_none());
+        // The covered, already collapsed field must not take focus back
+        // merely because the menu goes away before the 100 ms delay ends.
+        let owner = Id::new("another-editor");
+        ctx.memory_mut(|m| m.request_focus(owner));
+        let (uncovered, _) = show(0.04, false, false, vec![]);
+        assert_ne!(ctx.memory(|m| m.focused()), Some(editor));
+        assert_eq!(uncovered.expanded_change, None);
+        assert_eq!(query, "keep");
+    }
+}
+
+#[test]
 fn opening_behind_a_popup_defers_focus_until_it_leaves() {
     let ctx = Context::default();
     let menu = Id::new("menu");

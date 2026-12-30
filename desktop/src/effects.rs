@@ -109,6 +109,31 @@ struct BlackMask {
     phase_x: f32,
     texture: TextureHandle,
     offset: egui::Vec2,
+    clip: Rect,
+}
+
+// The synthetic outline's miter padding belongs to the rasterizer. Retain
+// the original quad and UVs, but scissor away the transparent margin.
+// A whole texel around every nonzero alpha protects bilinear reads under
+// translation and scaling. Scan once per mask, never per animation frame.
+pub(crate) fn foreground_mask_clip(image: &egui::ColorImage) -> Rect {
+    let full = Rect::from_min_max(
+        egui::Pos2::ZERO,
+        pos2(image.width() as f32, image.height() as f32),
+    );
+    let mut ink = Rect::NOTHING;
+    for (y, row) in image.pixels.chunks_exact(image.width().max(1)).enumerate() {
+        if let Some(left) = row.iter().position(|p| p.a() != 0) {
+            let right = row.iter().rposition(|p| p.a() != 0).unwrap();
+            ink.extend_with(pos2(left as f32, y as f32));
+            ink.extend_with(pos2((right + 1) as f32, (y + 1) as f32));
+        }
+    }
+    if ink.is_positive() {
+        ink.expand(1.).intersect(full)
+    } else {
+        full
+    }
 }
 
 impl BlackMask {
@@ -116,6 +141,7 @@ impl BlackMask {
         let (pixels, offset) =
             miuix::typography::synthetic_bold_mask_with_phase(ui.ctx(), &source, ink, phase_x)
                 .or_else(|| Self::atlas_mask(ui, &source))?;
+        let clip = foreground_mask_clip(&pixels);
         let texture =
             ui.ctx()
                 .load_texture("Foreground Black", pixels, egui::TextureOptions::LINEAR);
@@ -125,6 +151,7 @@ impl BlackMask {
             phase_x,
             texture,
             offset,
+            clip,
         })
     }
 
@@ -578,7 +605,11 @@ impl Effects {
                 if let Some(mask) = &self.black {
                     let scale = galley.pixels_per_point;
                     let min = ((pos.to_vec2() * scale).round() + mask.offset) / scale;
-                    painter.image(
+                    let clip = Rect::from_min_max(
+                        (min + mask.clip.min.to_vec2() / scale).to_pos2(),
+                        (min + mask.clip.max.to_vec2() / scale).to_pos2(),
+                    );
+                    painter.with_clip_rect(clip).image(
                         mask.texture.id(),
                         Rect::from_min_size(min.to_pos2(), mask.texture.size_vec2() / scale),
                         Rect::from_min_max(egui::Pos2::ZERO, pos2(1., 1.)),

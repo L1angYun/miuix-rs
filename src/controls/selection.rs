@@ -17,10 +17,15 @@ struct Grab {
 // Only a primary press that stayed interactive until release can click.
 // A native Touch::Cancel may precede the synthesized release by a frame.
 pub(crate) fn cancel_press(ui: &Ui, hit: &mut Response) -> bool {
+    cancel_press_ctx(ui.ctx(), hit)
+}
+
+// A viewport modal exposes its backdrop after the content Ui has been dropped.
+pub(crate) fn cancel_press_ctx(ctx: &egui::Context, hit: &mut Response) -> bool {
     use egui::response::Flags;
     if hit.flags.contains(Flags::FAKE_PRIMARY_CLICKED) {
         // Keep one activation per key press, preserving accessibility actions.
-        let invalid = ui.input(|i| {
+        let invalid = ctx.input(|i| {
             let mut keys = i
                 .events
                 .iter()
@@ -50,8 +55,8 @@ pub(crate) fn cancel_press(ui: &Ui, hit: &mut Response) -> bool {
         return false;
     }
     let id = hit.id.with("selection-press");
-    let frame = ui.ctx().cumulative_frame_nr();
-    let (cancel, pressed, primary) = ui.input(|i| {
+    let frame = ctx.cumulative_frame_nr();
+    let (cancel, pressed, primary) = ctx.input(|i| {
         (
             pointer_cancelled(i),
             i.pointer.primary_pressed(),
@@ -63,8 +68,8 @@ pub(crate) fn cancel_press(ui: &Ui, hit: &mut Response) -> bool {
     }
     let interactive = hit.enabled()
         && hit.sense.senses_click()
-        && ui.memory(|m| m.allows_interaction(hit.layer_id));
-    let cancelled = ui.data_mut(|data| {
+        && ctx.memory(|m| m.allows_interaction(hit.layer_id));
+    let cancelled = ctx.data_mut(|data| {
         let held = data
             .get_temp::<u64>(id)
             .is_some_and(|last| frame.saturating_sub(last) <= 1);

@@ -93,6 +93,25 @@ impl Host {
         }
     }
 
+    // The owner can move focus to another control while accepting dismissal,
+    // for example a rename field opened by a menu command. Only hand back
+    // focus that still belongs to the closing popup, or is now vacant.
+    pub fn release_focus(self, anchor: &egui::Response, input: Option<LayerId>, restore: bool) {
+        let ctx = &anchor.ctx;
+        if let Some(focused) = ctx.memory(|m| m.focused()) {
+            if !ctx
+                .read_response(focused)
+                .is_some_and(|r| r.layer_id == self.layer || Some(r.layer_id) == input)
+            {
+                return;
+            }
+            ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        if restore && anchor.sense.is_focusable() && !Popup::is_any_open(ctx) {
+            anchor.request_focus();
+        }
+    }
+
     pub fn takes_back(self, ctx: &Context) -> bool {
         Popup::is_id_open(ctx, self.id) && ctx.memory(|m| m.allows_interaction(self.layer))
     }

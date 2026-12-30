@@ -98,6 +98,35 @@ impl BackdropClip {
         })
     }
 
+    /// Mask an isolated image in place, like GlassOverlays.drawGlassMask.
+    /// The image spans the whole shape at the supplied physical pixels per
+    /// logical point. Only edge coverage is cached, so each call should
+    /// receive a fresh, unmasked image. Invalid dimensions are ignored.
+    pub fn mask_image(&mut self, image: &mut ColorImage, pixels_per_point: f32, rtl: bool) {
+        let [width, height] = image.size;
+        if width == 0
+            || height == 0
+            || width.checked_mul(height) != Some(image.pixels.len())
+            || !pixels_per_point.is_finite()
+            || pixels_per_point <= 0.
+        {
+            return;
+        }
+        let points = Vec2::new(width as f32, height as f32) / pixels_per_point;
+        if !points.is_finite() {
+            return;
+        }
+        let key = Key {
+            shape: self.shape,
+            rtl,
+            points,
+            density: pixels_per_point,
+            offset: Vec2::ZERO,
+            size: image.size,
+        };
+        self.apply(key, image);
+    }
+
     fn apply(&mut self, key: Key, image: &mut ColorImage) {
         if self.key != Some(key) {
             self.spans.clear();
@@ -218,6 +247,34 @@ fn distribute(
 mod tests {
     use super::*;
     use egui::vec2;
+
+    #[test]
+    fn isolated_glass_mask_tracks_density_direction_and_fresh_premultiplied_colors() {
+        let mut clip = BackdropClip::new(GlassShape::corners(6., 0., 0., 0.).extension(1.));
+        let mut white = ColorImage::filled([32, 24], Color32::WHITE);
+        clip.mask_image(&mut white, 2., false);
+        assert_eq!(white[(2, 2)], Color32::TRANSPARENT);
+        assert_eq!(white[(31, 0)], Color32::WHITE);
+        assert!(white.pixels.iter().any(|p| (1..255).contains(&p.a())));
+
+        let tint = Color32::from_rgba_unmultiplied(90, 157, 220, 129);
+        let mut image = ColorImage::filled(white.size, tint);
+        clip.mask_image(&mut image, 2., false);
+        for (actual, mask) in image.pixels.iter().zip(white.pixels) {
+            assert_eq!(*actual, tint.gamma_multiply_u8(mask.a()));
+        }
+        image.pixels.fill(tint);
+        clip.mask_image(&mut image, 1., false);
+        assert_eq!(image[(2, 2)], tint);
+        assert_eq!(image[(0, 0)], Color32::TRANSPARENT);
+        image.pixels.fill(tint);
+        clip.mask_image(&mut image, 1., true);
+        assert_eq!(image[(0, 0)], tint);
+        assert_eq!(image[(31, 0)], Color32::TRANSPARENT);
+        image.pixels.fill(tint);
+        clip.mask_image(&mut image, 0., true);
+        assert!(image.pixels.iter().all(|c| *c == tint));
+    }
 
     #[test]
     fn subpixel_coverage_integrates_clipped_rows_and_modulates_all_channels() {

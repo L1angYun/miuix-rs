@@ -4,7 +4,7 @@
 
 use super::{Pages, icon_catalog, inset};
 use egui::{Context, Id, ScrollArea, TextEdit, TextureId, Ui, emath::GuiRounding};
-use miuix::{Card, GlassSearchOverlay, Icon, Palette, Preference, Symbol};
+use miuix::{Card, GlassSearchOverlay, Palette, Preference, Symbol};
 
 const SUGGESTIONS: [&str; 3] = ["Alarm", "Search", "Settings"];
 const MATERIAL_THRESHOLD: f32 = GlassSearchOverlay::VERTICAL_PADDING + 4.;
@@ -199,11 +199,22 @@ impl Pages {
         self.icon_header_transition(ctx).0
     }
 
+    // AppPager retains one neighbor. Only an actual eviction drops
+    // active_frame and the editor's query together.
+    fn resuming_search(&self, ctx: &Context) -> bool {
+        self.searching
+            && self
+                .search_rows
+                .active_frame
+                .is_some_and(|frame| ctx.cumulative_frame_nr().wrapping_sub(frame) > 1)
+    }
+
     // Sample the same transition as the grid after the search layer has
     // processed this frame's input, including an interrupted dismissal.
     pub(crate) fn icon_header_transition(&self, ctx: &Context) -> (f32, f32, f32) {
         if self.glass_top {
             GlassSearchOverlay::new("icon.search")
+                .retain_session(self.resuming_search(ctx))
                 .blur_enabled(self.blur_icons)
                 .page_transition(ctx)
         } else {
@@ -216,7 +227,7 @@ impl Pages {
         let overlay = if self.glass_top {
             self.glass_search(ctx)
         } else {
-            self.plain_search(ctx)
+            self.plain_search(ctx, self.resuming_search(ctx))
         };
         if overlay {
             self.search_rows.active_frame = Some(ctx.cumulative_frame_nr());
@@ -232,6 +243,7 @@ impl Pages {
         let (bounds, safe_top, search_top) = self.search_pager.area(screen);
         let previous_offset = self.search_offset;
         let overlay = GlassSearchOverlay::new("icon.search")
+            .retain_session(self.resuming_search(ctx))
             .label("Search icons")
             .top_inset(safe_top)
             .search_top_padding(search_top)
@@ -249,36 +261,16 @@ impl Pages {
             .blur_enabled(self.blur_icons);
         let top = overlay.content_top();
         let mut open = self.searching;
-        // The pager retains its neighbor, but egui skips its invisible frames.
-        // GlassSearchOverlay treats that gap as a fresh mount and clears the
-        // editor. Keep the retained query and list until its editor is ready.
-        let resumed = open
-            && !self.query.is_empty()
-            && self
-                .search_rows
-                .active_frame
-                .is_some_and(|frame| ctx.cumulative_frame_nr().wrapping_sub(frame) > 1);
-        let mut retained = resumed.then(|| std::mem::take(&mut self.query));
         let mut query = std::mem::take(&mut self.query);
         let result = overlay.show(ctx, &mut open, &mut query, |ui, text| {
             self.search_pager.layer = Some((ctx.cumulative_pass_nr(), ui.layer_id()));
             let area = bounds.intersect(ui.max_rect());
             let mut results = ui.new_child(egui::UiBuilder::new().max_rect(area));
             results.shrink_clip_rect(area);
-            let text = if let Some(saved) = retained.as_mut() {
-                saved.push_str(text);
-                saved.as_str()
-            } else {
-                text
-            };
             self.search_results(&mut results, text, top)
         });
         self.searching = open;
-        self.query = if open {
-            retained.unwrap_or(query)
-        } else {
-            query
-        };
+        self.query = query;
         let Some(response) = result else {
             return false;
         };
@@ -296,10 +288,8 @@ impl Pages {
                 ctx.request_repaint();
             }
         }
-        if open && (resumed || response.inner.is_some()) {
-            if let Some(word) = response.inner {
-                word.clone_into(&mut self.query);
-            }
+        if open && let Some(word) = response.inner {
+            word.clone_into(&mut self.query);
             let id = response.field.id;
             let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
             state
@@ -309,9 +299,6 @@ impl Pages {
                 )));
             TextEdit::store_state(ctx, id, state);
             response.field.request_focus();
-            if resumed {
-                ctx.request_discard("Restore the retained icon query in the remounted editor");
-            }
             if !ctx.will_discard() {
                 ctx.request_repaint();
             }
@@ -452,8 +439,11 @@ fn row(
             if let Some(symbol) = icon {
                 row = row.start_action(move |ui| {
                     let tint = symbol.default_color().unwrap_or(fallback);
+                    // IconPage draws Symbol in a square at the current weight.
+                    // An intrinsic painter would fit the regular advance first.
                     ui.add(
-                        Icon::new(symbol)
+                        symbol
+                            .widget()
                             .size(24.)
                             .weight(weight)
                             .tint(tint)
@@ -472,6 +462,38 @@ fn row(
 mod tests {
     use super::*;
     use egui::{CentralPanel, Frame, Pos2, RawInput, Rect, scroll_area::ScrollBarVisibility, vec2};
+
+    #[test]
+    fn results_use_the_same_square_mask_as_a_direct_symbol() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.75);
+        for (symbol, weight) in [(Symbol::Next, 330.), (Symbol::SpeedPlayback0Point5x, 700.)] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 280.))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let tint = egui::Color32::BLACK;
+                    row(ui, symbol.name(), Some(symbol), weight, tint, true);
+                    let (_, rect) = ui.allocate_space(vec2(24., 24.));
+                    symbol.paint_weighted(ui.painter(), rect, tint, weight);
+                });
+            });
+            let masks: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.texture_id != TextureId::default() => {
+                        Some(m.texture_id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(masks.len(), 2);
+            assert_eq!(masks[0], masks[1], "{symbol:?} at {weight}");
+        }
+    }
 
     fn pager_frame(ctx: &Context, pages: &mut Pages, position: f32) {
         let input = RawInput {
@@ -520,6 +542,68 @@ mod tests {
             assert_eq!(pages.pending_icon, Some(Symbol::Search));
             pager_frame(&ctx, &mut pages, 3.);
             assert!(pages.pending_icon.is_none());
+        }
+    }
+
+    #[test]
+    fn retained_icon_search_applies_the_first_edit_to_the_existing_selection() {
+        use egui::{
+            Event, ImeEvent, Key, Modifiers,
+            text::{CCursor, CCursorRange},
+        };
+        for glass in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut pages = Pages::default();
+            pages.icon_options(glass, false);
+            pages.toggle_search();
+            pager_frame(&ctx, &mut pages, 1.);
+            let input = |pages: &mut Pages, event| {
+                let out = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 640.))),
+                        events: vec![event],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        pages.retain_pager_resources(1., miuix::Colors::fixed(false));
+                        assert!(pages.show_icon_search(ctx));
+                        if glass {
+                            assert_eq!(pages.search_page_alpha(ctx), 0.);
+                        }
+                    },
+                );
+                assert!(out.platform_output.ime.is_some());
+                ctx.memory(|m| m.focused()).unwrap()
+            };
+            let id = input(&mut pages, Event::Text("ss".into()));
+            assert_eq!(pages.query, "ss");
+            pager_frame(&ctx, &mut pages, 2.);
+            pager_frame(&ctx, &mut pages, 2.);
+            let backspace = Event::Key {
+                key: Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(input(&mut pages, backspace), id);
+            assert_eq!(pages.query, "s");
+            assert_eq!(pages.last_query, pages.query);
+            assert_eq!(pages.matches, icon_catalog::search("s"));
+
+            let mut state = TextEdit::load_state(&ctx, id).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(1), CCursor::new(0))));
+            TextEdit::store_state(&ctx, id, state);
+            pager_frame(&ctx, &mut pages, 0.);
+            ctx.style_mut(|s| s.animation_time = 0.2);
+            let commit = Event::Ime(ImeEvent::Commit("Search".into()));
+            assert_eq!(input(&mut pages, commit), id);
+            assert_eq!(pages.query, "Search");
+            assert_eq!(pages.last_query, pages.query);
+            assert_eq!(pages.matches.first(), Some(&Symbol::Search));
         }
     }
 

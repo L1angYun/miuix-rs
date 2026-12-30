@@ -368,7 +368,7 @@ impl<'a> TopAppBar<'a> {
             // Trailing controls pack inward, opposite the reading direction.
             .ui_stack_info(crate::menus::direction_info(rtl))
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
-            .sense(Sense::click());
+            .sense(background_sense(ui));
         let response = ui
             .scope_builder(builder, |ui| {
                 let surface = self.resolve_colors(ui);
@@ -548,6 +548,16 @@ impl<'a> TopAppBar<'a> {
                 large_alpha,
             );
         }
+    }
+}
+
+// TopAppBarLayout consumes taps with pointerInput. Its title is a label,
+// so only screen-reader navigation should stop before the slot controls.
+pub(crate) fn background_sense(ui: &Ui) -> Sense {
+    if ui.memory(|m| m.options.screen_reader) {
+        Sense::click()
+    } else {
+        Sense::click() - Sense::focusable_noninteractive()
     }
 }
 

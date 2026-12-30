@@ -1,10 +1,177 @@
 # 底栏手势回放
 
-本轮严格比对以 [Compose Desktop 45e8c6b](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece) 的 Home 页为参照。玻璃悬浮栏、普通悬浮栏和贴底导航栏各测浅色、深色两种主题，每种组合各跑四个动作。共 24 条轨迹，逐帧比较 3,000 组状态，另存 174 对关键帧截图。
+本轮严格比对以 [Compose Desktop 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb) 的 Home 页为参照。玻璃悬浮栏、普通悬浮栏和贴底导航栏各测浅色、深色两种主题，每种组合各跑四个动作。共 24 条轨迹，逐帧比较 3,000 组状态，另存 174 对关键帧截图。
 
 两端使用 720 × 1563 物理像素、1.75 倍显示密度、本机 MiSans 和 60 Hz 虚拟帧时钟。每条轨迹从新的 Home 场景开始，不留手机状态栏和手势区。
 
-## B21 实测结果
+## B22 实测结果
+
+**首次严格比对未通过。** 3,000 帧的选中项和横向像素位移全部匹配。滚轮纵向位移匹配 730/738 帧，最大相差 37 个物理像素。首轮差异出现在浅色玻璃悬浮栏、浅色普通悬浮栏的第 5、6、70、71 帧。
+
+各轮沿用同一次 Rust 回放，程序 SHA-256 为 `810a3d302c787ff0c47c2f18c23b8ae70321edfba2186688c302a6d5ed7314b5`。
+
+### 滚轮位移的六轮复核
+
+第 1 轮来自首次完整录制，第 2 至 6 轮各用一个独立 JVM 复录 Compose 滚轮轨迹。每轮 6 个场景，每个场景 123 帧。复测不改变首次严格比对结论。
+
+| 录制轮次 | 纵向位移匹配帧数 | 状态差异帧数 | 出现差异的场景 |
+| --- | ---: | ---: | --- |
+| 1 | 730/738 | 8 | 浅色玻璃悬浮栏、浅色普通悬浮栏 |
+| 2 | 722/738 | 16 | 深色玻璃悬浮栏、深色普通悬浮栏、浅色贴底导航栏、深色贴底导航栏 |
+| 3 | 722/738 | 16 | 深色玻璃悬浮栏、深色普通悬浮栏、浅色贴底导航栏、深色贴底导航栏 |
+| 4 | 722/738 | 16 | 深色玻璃悬浮栏、深色普通悬浮栏、浅色贴底导航栏、深色贴底导航栏 |
+| 5 | 722/738 | 16 | 深色玻璃悬浮栏、深色普通悬浮栏、浅色贴底导航栏、深色贴底导航栏 |
+| 6 | 722/738 | 16 | 深色玻璃悬浮栏、深色普通悬浮栏、浅色贴底导航栏、深色贴底导航栏 |
+
+36 条轨迹均完成往返。其中 14 条从头到尾与 Rust 匹配。下表列出各场景完整匹配的轮次。
+
+| 底栏 | 浅色 | 深色 |
+| --- | --- | --- |
+| 玻璃悬浮栏 | 2、3、4、5、6 | 1 |
+| 普通悬浮栏 | 2、3、4、5、6 | 1 |
+| 贴底导航栏 | 1 | 1 |
+
+**没有一轮同时匹配全部 6 个场景。**
+
+按场景和帧号对齐有效记录，选中项、横向位移和纵向位移均一致才算稳定。738 个位置中有 714 个稳定，全部与 Rust 匹配。另有 24 个位置只有纵向位移随录制变化。每个位置都至少有一轮与 Rust 匹配。
+
+以下列出出现过纵向差异的帧。数值为正文相对第 3 帧的上移量，单位为物理像素。每行统计采用同一组位移的有效轨迹。
+
+| 来源 | 轨迹数 | 第 5 帧 | 第 6 帧 | 第 70 帧 | 第 71 帧 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 6 | 48 | 74 | 26 | 0 |
+| Compose | 22 | 11 | 48 | 63 | 26 |
+| Compose | 14 | 48 | 74 | 26 | 0 |
+
+与上移量不同的 22 条 Compose 轨迹相比，Rust 减 Compose 依次为 +37、+26、−37、−26 像素。
+
+各次复测的 6 份 `*-scroll.tsv` 和 36 张滚轮关键帧 PNG 均与首轮逐文件相同。滚轮截图只覆盖第 3、4、9、16、64、125 帧。第 5、6、70、71 帧的差异见 `timeline.tsv`，没有这些帧的原图可逐像素比较。
+
+### 额外图像验证
+
+另起一次录制，给两端设置 `MIUIX_SCROLL_IMAGES`，指向同一个独立的绝对路径。每端多保存 24 张第 5、6、70、71 帧的 PNG，没有更改正式轨迹和采样点。Rust 仍用原来的可执行程序。额外读回会影响实际调度，不能把这次录制当作首轮原图。
+
+以每个场景第 3 帧的标题为基准，在同端其他帧查找相同像素块。两个引擎各自的标题位移均与各自的日志相符。这次录制的浅色玻璃悬浮、浅色贴底、深色普通悬浮和深色贴底场景中，Rust 向上位移减 Compose 向上位移分别为 +37、+26、−37、−26 个物理像素。另两个场景在这四帧均相同。这里确实有短暂的视觉差距，出现在哪些场景随上游独立录制变化。
+
+### 关键帧的图像差异
+
+174 对关键帧都有像素差异。表中数值为 8 位 RGB 平均绝对误差。四个动作列只统计底栏，最后一列取单帧底栏误差的最大值。
+
+| 样式 | 图片对数 | 全图 | 底栏 | 短按 | 持续按压 | 横拖 | 滚轮 | 单帧最大底栏差异 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 玻璃悬浮栏 | 58 | 0.070 | 0.250 | 0.234 | 0.236 | 0.295 | 0.228 | 0.488 |
+| 普通悬浮栏 | 58 | 0.065 | 0.164 | 0.164 | 0.163 | 0.157 | 0.173 | 0.249 |
+| 贴底导航栏 | 58 | 0.061 | 0.130 | 0.143 | 0.140 | 0.114 | 0.122 | 0.265 |
+| 合计 | 174 | 0.065 | 0.181 | 0.180 | 0.180 | 0.189 | 0.174 | 0.488 |
+
+底栏误差最大的是深色玻璃悬浮栏横拖的第 82 帧 `dark-glass-drag-settled`。两端都选中了 Color。
+
+## 输入与帧号
+
+[Compose 录制器](../tools/compose-reference/GestureProbe.kt)用 `EventQueue.invokeAndWait` 将每个场景的创建、输入、布局、绘制和关闭放在 Swing 事件派发线程的同一次任务中。第 0 帧时间为零，第 0 至 2 帧用于初始化。第 3 帧从语义树读取五个底栏项的可点击区域，以区域中心为目标。
+
+| 动作 | 鼠标输入帧 | 单条统计帧数 | 截图帧号 |
+| --- | --- | ---: | --- |
+| 短按 | 4 按下 Icon，10 松开，71 按下 Home，72 松开 | 130 | 3、9、10、15、22、70、132 |
+| 持续按压 | 4 按下 Icon，47 松开，108 按下 Home，109 松开 | 167 | 3、9、46、47、52、59、107、169 |
+| 横拖 | 4 按下 Home，10 至 21 分 12 步移到 Color，22 松开 | 80 | 3、9、15、21、22、27、34、82 |
+| 滚轮 | 4 在正文区域滚动 +3，65 反向滚动 −3 | 123 | 3、4、9、16、64、125 |
+
+输入发生在当帧绘制前。第 `n` 帧的绘制时间为 `n / 60` 秒，四舍五入到纳秒。事件时间截取整毫秒。按下 Icon 的时间是 66 ms，短按在 166 ms 松开，持续按压在 783 ms 松开。横拖在 366 ms 松开，滚轮两次输入分别在 66 和 1083 ms。[虚拟时钟](../tools/compose-reference/ReferenceClock.kt)同时驱动延迟任务。录制前用独立场景检查长按超时，保证第 46 帧已达到长按阈值。
+
+[上游玻璃栏](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L441-L506)和 [Rust 玻璃栏](../src/glass.rs)在按下时确定各项的命中范围。拖动时指示器预览目标，松开才提交选择。按这条轨迹横拖后，玻璃栏应选中 Color，另两种栏应留在 Home。短按和持续按压均应从 Home 切到 Icon 再返回。
+
+## 比较口径
+
+[Rust 回放器](../desktop/src/demo/bar_snapshots/replay.rs)通过 `--replay-bars` 读取轨迹。它校验时间戳，按原顺序注入同帧事件，将物理坐标换成逻辑坐标，滚轮转成符号相反的行增量。没有事件的帧也照常执行[桌面示例](../desktop/src/demo/bar_snapshots.rs)的布局和动画。选中项和页面位置由应用计算。
+
+[比较脚本](../tools/compose-reference/gestures.py)从第 3 帧连续检查到各轨迹的最后一张截图，包含首尾两帧。
+
+- **选中项**取 Compose 语义树中标记为选中的底栏项，与 Rust 的 `Demo.page` 比较。
+- **横向位移**取 Compose 全屏分页器的滚动位置。Rust 将页内偏移乘以 720，按绘制时的单精度规则取整后加上整页距离。整数像素匹配仍可能存在浮点进度差异。
+- **纵向位移**只检查 6 条滚轮轨迹的 738 帧。Compose 读取 `Basic Component` 标题的语义边界，Rust 读取绘制边界。各端以自身第 3 帧的顶边为原点，上移为正。反向滚动的终点按实测值比较。
+
+严格比对始终以首次录制为准。选中项、横向位移或纵向位移只要有一帧不同就会失败。图片另计 8 位 RGB 平均绝对误差，不参与状态判定。每张图分别测全图和[底栏矩形](DESKTOP.md#三种底栏)，保留圆角背景、文字和动画差异，再对同组图片取算术平均。
+
+## 复现常规比对
+
+按[桌面环境说明](DESKTOP.md#windows-上复现)准备 Kotlin 副本和 Rust 发布版，在仓库根目录运行。若尚未准备副本或副本仍基于旧提交，将首条命令的 `--reuse` 换成 `--source ../miuix-upstream`，并确认上游已检出 `2cbbe8106ba3213f2bbd5d23015d24f99b8599cb`。
+
+```powershell
+python -B tools/compose-reference/gestures.py --reuse --rust target/release/miuix-desktop.exe --output target/gestures --html target/gesture-report
+python -B tools/compose-reference/test_gestures.py
+python -B tools/compose-reference/test_gesture_variants.py
+```
+
+`--reuse` 会从准备好的副本重新录制。只更新 Rust 时去掉 `--reuse` 并保留原输出目录。脚本核对上游提交号、坐标和事件顺序。参考清单记录原图和轨迹的 SHA-256，Rust 回放清单记录可执行文件及参考清单的摘要。
+
+比较完成后，`target/gestures/metrics.json` 的 `summary` 汇总 174 对关键帧，`timeline.mismatches` 列出连续轨迹中的全部差异帧。严格比对失败时，首条命令仍会写入报告并返回退出码 1。打开 `target/gesture-report` 下的 `click.html`、`hold.html`、`drag.html` 或 `scroll.html` 可逐帧查看状态。没有截图的帧可跳转到最近的关键帧，报告会标明实际图片帧号。
+
+### 独立复测滚轮
+
+保留首次录制和 Rust 回放，配置 `JAVA_HOME`，用 5 个独立 JVM 只录滚轮。下列命令使用全新的复测目录。
+
+```powershell
+$base = python -B -c "import sys;sys.path.insert(0,'tools/compose-reference');import capture;print(capture.BUILD)"
+$copies = 2..6 | ForEach-Object {
+    $dest = Join-Path $PWD "target/scroll-repeat-$_"
+    New-Item -ItemType Directory -Path $dest -ErrorAction Stop | Out-Null
+    Push-Location (Join-Path $base "example/shared")
+    try {
+        & "$env:JAVA_HOME/bin/java.exe" "@gestures.args" $dest 720 1563 1.75 all all scroll | Out-Host
+        if ($LASTEXITCODE) { throw "JVM exited with $LASTEXITCODE" }
+    } finally { Pop-Location }
+    $dest
+}
+python -B tools/compose-reference/gesture_variants.py --output target/gestures --repeat $copies
+```
+
+[复测脚本](../tools/compose-reference/gesture_variants.py)将结果另存为 `target/gestures/gesture-variants.json`。单条轨迹须在同一轮逐帧匹配，整轮匹配还要求 6 个场景在同一轮全部匹配。未发生正向或反向移动的场景保留在 `observed` 中，从 `eligible` 中排除。退出码仍按首次完整轨迹判定，复测不会改写 `metrics.json`。
+
+这些离屏鼠标输入无法衡量系统合成时延。不同刷新率、实体触摸惯性、多点触控和系统手势还需在设备上验证。
+
+## 旧上游 fd21be9 的独立滚轮实验
+
+本节只分析 [Compose Desktop fd21be9](https://github.com/compose-miuix-ui/miuix/tree/fd21be92e00c385788c02f24e6f3eb75209f5a6f) 和当时的 Rust 回放。实验使用独立的录制器副本，额外采样不计入本轮的 3,000 帧、738 个滚轮位置或 174 对关键帧。上文的复现命令不会生成实验用的额外截图或布局日志。
+
+在 `fd21be9` 的六轮常规录制中，六个场景都只有第 **5、6、70、71** 帧的正文位置随轮次变化。常规滚轮截图采自第 3、4、9、16、64、125 帧，均未覆盖这些差异。
+
+### 首帧的 5 像素
+
+在六个场景的第 3 帧，`Basic Component` 的 Compose 语义框从 y=360 开始，Rust 绘制边界从 y=365 开始。直接检查两端原图，字形都从 **y=365** 开始。在标题区域内，所有与背景色不同的 2,422 个像素的位置逐点相同，部分像素的 RGB 值不同。5 像素来自语义框顶部的空白。
+
+分别从两端首帧提取 219 × 27 像素的字形原图，在同一端各关键帧中逐行查找完全相同的 RGB 区块。36 对滚轮关键帧的字形顶边均对齐，六个采样时刻依次为 365、365、179、142、142、365 像素。
+
+### 同一帧内的读写顺序
+
+另做六轮 Compose 录制，每轮六个滚轮场景，从当次绘制结果中额外保存四个变化帧。每轮的事件和语义记录、36 张常规截图都与首次常规录制逐字节相同。36 条实验轨迹的顶栏高度和列表滚动量逐帧一致，正文所在的位置却有两种。
+
+[Scaffold](https://github.com/compose-miuix-ui/miuix/blob/fd21be92e00c385788c02f24e6f3eb75209f5a6f/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Scaffold.kt#L332-L356) 在测量顶栏后写入内容边距。列表在测量时读取[顶部留白](https://github.com/compose-miuix-ui/miuix/blob/fd21be92e00c385788c02f24e6f3eb75209f5a6f/example/shared/src/commonMain/kotlin/utils/PageUtils.kt#L242-L247)。这四帧恰逢顶栏高度连续变化，列表在前一帧和当前帧都位于起点。表中各组位置按第 5、6、70、71 帧排列，单位为物理像素。
+
+| 列表采用的留白 | 正文上移量 | 画面中字形顶边 y | 记录读写顺序的轨迹 | 未记录顺序的对照轨迹 |
+| --- | --- | --- | ---: | ---: |
+| 前帧高度 | 11、48、63、26 | 354、317、302、339 | 13 条，先读后写 | 9 条 |
+| 当帧高度 | 48、74、26、0 | 317、291、339、365 | 11 条，先写后读 | 3 条 |
+
+前四轮直接记录了 24 条轨迹的读写顺序。以每条轨迹的首帧为基准，按列表最近一次读取的留白和当前滚动量推算正文顶边，后续 2,928 个位置全部吻合。顶栏和列表的候选布局节点深度相同。按节点哈希值推测的先后与四个变化帧的 96 次读写记录相符。
+
+后两轮不监听读写，仅按实测画面分组。六轮新增的 144 张原图均能唯一定位完整的标题区块，位置与各自时间线一致。两组轨迹确有可见的正文位移差。该次 Rust 回放只保存了常规关键帧，无法用这四帧的原图做跨端像素对照。
+
+### 调整布局深度
+
+在另一份 `fd21be9` 实验副本中，分别保持原布局、仅给顶栏分支增加一层 `Box`、仅给列表分支增加一层 `Box`。新增容器传递最小尺寸约束。每种布局录制一轮，每轮检查六个场景的上述四帧，共 24 个位置。三次的事件和语义记录、常规关键帧都与原录制逐字节相同。
+
+| 布局 | 列表先读，采用前帧留白 | Scaffold 先写，采用当帧留白 |
+| --- | ---: | ---: |
+| 原深度 | 12 | 12 |
+| 顶栏分支加深一层 | 24 | 0 |
+| 列表分支加深一层 | 0 | 24 |
+
+三个条件下的位移都与实际读写顺序吻合，支持布局深度会影响读写先后的解释。实验没有直接记录布局节点的出队顺序，也没有单独改变节点哈希值，无法确认同深时哈希值是否决定了读写顺序。
+
+## B21 历史实测
+
+B21 使用 [Compose Desktop 45e8c6b](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece)。
 
 **首次严格比对未通过。** 3,000 帧的选中项和横向像素位移全部匹配。滚轮纵向位移有 734/738 帧匹配，差异只出现在浅色玻璃悬浮栏的第 5、6、70、71 帧，最大相差 37 个物理像素。以下各轮沿用同一次 Rust 回放，可执行文件的 SHA-256 前 12 位为 `016f3a782964`。
 
@@ -45,109 +212,6 @@
 | 合计 | 174 | 0.067 | 0.186 | 0.184 | 0.184 | 0.193 | 0.179 | 0.497 |
 
 底栏误差最大的是深色玻璃悬浮栏横拖后的第 82 帧 `dark-glass-drag-settled`。两端都选中了 Color。
-
-## 输入与帧号
-
-[Compose 录制器](../tools/compose-reference/GestureProbe.kt)用 `EventQueue.invokeAndWait` 将每个场景的创建、输入、布局、绘制和关闭放在 Swing 事件派发线程的同一次任务中。第 0 帧时间为零，第 0 至 2 帧用于初始化。第 3 帧从语义树读取五个底栏项的可点击区域，以区域中心为目标。
-
-| 动作 | 鼠标输入帧 | 单条统计帧数 | 截图帧号 |
-| --- | --- | ---: | --- |
-| 短按 | 4 按下 Icon，10 松开，71 按下 Home，72 松开 | 130 | 3、9、10、15、22、70、132 |
-| 持续按压 | 4 按下 Icon，47 松开，108 按下 Home，109 松开 | 167 | 3、9、46、47、52、59、107、169 |
-| 横拖 | 4 按下 Home，10 至 21 分 12 步移到 Color，22 松开 | 80 | 3、9、15、21、22、27、34、82 |
-| 滚轮 | 4 在正文区域滚动 +3，65 反向滚动 −3 | 123 | 3、4、9、16、64、125 |
-
-输入发生在当帧绘制前。第 `n` 帧的绘制时间为 `n / 60` 秒，四舍五入到纳秒。事件时间截取整毫秒。按下 Icon 的时间是 66 ms，短按在 166 ms 松开，持续按压在 783 ms 松开。横拖在 366 ms 松开，滚轮两次输入分别在 66 和 1083 ms。[虚拟时钟](../tools/compose-reference/ReferenceClock.kt)同时驱动延迟任务。录制前用独立场景检查长按超时，保证第 46 帧已达到长按阈值。
-
-[上游玻璃栏](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassNavigationBar.kt#L441-L506)和 [Rust 玻璃栏](../src/glass.rs)在按下时确定各项的命中范围。拖动时指示器预览目标，松开才提交选择。按这条轨迹横拖后，玻璃栏应选中 Color，另两种栏应留在 Home。短按和持续按压均应从 Home 切到 Icon 再返回。
-
-## 比较口径
-
-[Rust 回放器](../desktop/src/demo/bar_snapshots/replay.rs)通过 `--replay-bars` 读取轨迹。它校验时间戳，按原顺序注入同帧事件，将物理坐标换成逻辑坐标，滚轮转成符号相反的行增量。没有事件的帧也照常执行[桌面示例](../desktop/src/demo/bar_snapshots.rs)的布局和动画。选中项和页面位置由应用计算。
-
-[比较脚本](../tools/compose-reference/gestures.py)从第 3 帧连续检查到各轨迹的最后一张截图，包含首尾两帧。
-
-- **选中项**取 Compose 语义树中标记为选中的底栏项，与 Rust 的 `Demo.page` 比较。
-- **横向位移**取 Compose 全屏分页器的滚动位置。Rust 将页内偏移乘以 720，按绘制时的单精度规则取整后加上整页距离。整数像素匹配仍可能存在浮点进度差异。
-- **纵向位移**只检查 6 条滚轮轨迹的 738 帧。Compose 读取 `Basic Component` 标题的语义边界，Rust 读取绘制边界。各端以自身第 3 帧的顶边为原点，上移为正。反向滚动的终点按实测值比较。
-
-严格比对始终以首次录制为准。选中项、横向位移或纵向位移只要有一帧不同就会失败。图片另计 8 位 RGB 平均绝对误差，不参与状态判定。每张图分别测全图和[底栏矩形](DESKTOP.md#三种底栏)，保留圆角背景、文字和动画差异，再对同组图片取算术平均。
-
-## 复现常规比对
-
-按[桌面环境说明](DESKTOP.md#windows-上复现)准备 Kotlin 副本和 Rust 发布版，在仓库根目录运行。若尚未准备副本或副本仍基于旧提交，将首条命令的 `--reuse` 换成 `--source ../miuix-upstream`，并确认上游已检出 `45e8c6bcea4263327036d525492ff8d17d427ece`。
-
-```powershell
-python -B tools/compose-reference/gestures.py --reuse --rust target/release/miuix-desktop.exe --output target/gestures --html target/gesture-report
-python -B tools/compose-reference/test_gestures.py
-python -B tools/compose-reference/test_gesture_variants.py
-```
-
-`--reuse` 会从准备好的副本重新录制。只更新 Rust 时去掉 `--reuse` 并保留原输出目录。脚本核对上游提交号、坐标和事件顺序。参考清单记录原图和轨迹的 SHA-256，Rust 回放清单记录可执行文件及参考清单的摘要。
-
-比较完成后，`target/gestures/metrics.json` 的 `summary` 汇总 174 对关键帧，`timeline.mismatches` 列出连续轨迹中的全部差异帧。严格比对失败时，首条命令仍会写入报告并返回退出码 1。打开 `target/gesture-report` 下的 `click.html`、`hold.html`、`drag.html` 或 `scroll.html` 可逐帧查看状态。没有截图的帧可跳转到最近的关键帧，报告会标明实际图片帧号。
-
-### 独立复测滚轮
-
-保留首次录制和 Rust 回放，配置 `JAVA_HOME`，用 5 个独立 JVM 只录滚轮。下列命令使用全新的复测目录。
-
-```powershell
-$base = python -B -c "import sys;sys.path.insert(0,'tools/compose-reference');import capture;print(capture.BUILD)"
-$copies = 2..6 | ForEach-Object {
-    $dest = Join-Path $PWD "target/scroll-repeat-$_"
-    New-Item -ItemType Directory -Path $dest -ErrorAction Stop | Out-Null
-    Push-Location (Join-Path $base "example/shared")
-    try {
-        & "$env:JAVA_HOME/bin/java.exe" "@gestures.args" $dest 720 1563 1.75 all all scroll | Out-Host
-        if ($LASTEXITCODE) { throw "JVM exited with $LASTEXITCODE" }
-    } finally { Pop-Location }
-    $dest
-}
-python -B tools/compose-reference/gesture_variants.py --output target/gestures --repeat $copies
-```
-
-[复测脚本](../tools/compose-reference/gesture_variants.py)将结果另存为 `target/gestures/gesture-variants.json`。单条轨迹须在同一轮逐帧匹配，整轮匹配还要求 6 个场景在同一轮全部匹配。未发生正向或反向移动的场景保留在 `observed` 中，从 `eligible` 中排除。退出码仍按首次完整轨迹判定，复测不会改写 `metrics.json`。
-
-这些离屏鼠标输入无法衡量系统合成时延。不同刷新率、实体触摸惯性、多点触控和系统手势还需在设备上验证。
-
-## 旧上游 fd21be9 的独立滚轮实验
-
-本节只分析 [Compose Desktop fd21be9](https://github.com/compose-miuix-ui/miuix/tree/fd21be92e00c385788c02f24e6f3eb75209f5a6f) 和当时的 Rust 回放。实验使用独立的录制器副本，额外采样不计入 `45e8c6b` 的 3,000 帧、738 个滚轮位置或 174 对关键帧。上文的复现命令不会生成实验用的额外截图或布局日志。
-
-在 `fd21be9` 的六轮常规录制中，六个场景都只有第 **5、6、70、71** 帧的正文位置随轮次变化。常规滚轮截图采自第 3、4、9、16、64、125 帧，均未覆盖这些差异。
-
-### 首帧的 5 像素
-
-在六个场景的第 3 帧，`Basic Component` 的 Compose 语义框从 y=360 开始，Rust 绘制边界从 y=365 开始。直接检查两端原图，字形都从 **y=365** 开始。在标题区域内，所有与背景色不同的 2,422 个像素的位置逐点相同，部分像素的 RGB 值不同。5 像素来自语义框顶部的空白。
-
-分别从两端首帧提取 219 × 27 像素的字形原图，在同一端各关键帧中逐行查找完全相同的 RGB 区块。36 对滚轮关键帧的字形顶边均对齐，六个采样时刻依次为 365、365、179、142、142、365 像素。
-
-### 同一帧内的读写顺序
-
-另做六轮 Compose 录制，每轮六个滚轮场景，从当次绘制结果中额外保存四个变化帧。每轮的事件和语义记录、36 张常规截图都与首次常规录制逐字节相同。36 条实验轨迹的顶栏高度和列表滚动量逐帧一致，正文所在的位置却有两种。
-
-[Scaffold](https://github.com/compose-miuix-ui/miuix/blob/fd21be92e00c385788c02f24e6f3eb75209f5a6f/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/basic/Scaffold.kt#L332-L356) 在测量顶栏后写入内容边距。列表在测量时读取[顶部留白](https://github.com/compose-miuix-ui/miuix/blob/fd21be92e00c385788c02f24e6f3eb75209f5a6f/example/shared/src/commonMain/kotlin/utils/PageUtils.kt#L242-L247)。这四帧恰逢顶栏高度连续变化，列表在前一帧和当前帧都位于起点。表中各组位置按第 5、6、70、71 帧排列，单位为物理像素。
-
-| 列表采用的留白 | 正文上移量 | 画面中字形顶边 y | 记录读写顺序的轨迹 | 未记录顺序的对照轨迹 |
-| --- | --- | --- | ---: | ---: |
-| 前帧高度 | 11、48、63、26 | 354、317、302、339 | 13 条，先读后写 | 9 条 |
-| 当帧高度 | 48、74、26、0 | 317、291、339、365 | 11 条，先写后读 | 3 条 |
-
-前四轮直接记录了 24 条轨迹的读写顺序。以每条轨迹的首帧为基准，按列表最近一次读取的留白和当前滚动量推算正文顶边，后续 2,928 个位置全部吻合。顶栏和列表的候选布局节点深度相同。按节点哈希值推测的先后与四个变化帧的 96 次读写记录相符。
-
-后两轮不监听读写，仅按实测画面分组。六轮新增的 144 张原图均能唯一定位完整的标题区块，位置与各自时间线一致。两组轨迹确有可见的正文位移差。该次 Rust 回放只保存了常规关键帧，无法用这四帧的原图做跨端像素对照。
-
-### 调整布局深度
-
-在另一份 `fd21be9` 实验副本中，分别保持原布局、仅给顶栏分支增加一层 `Box`、仅给列表分支增加一层 `Box`。新增容器传递最小尺寸约束。每种布局录制一轮，每轮检查六个场景的上述四帧，共 24 个位置。三次的事件和语义记录、常规关键帧都与原录制逐字节相同。
-
-| 布局 | 列表先读，采用前帧留白 | Scaffold 先写，采用当帧留白 |
-| --- | ---: | ---: |
-| 原深度 | 12 | 12 |
-| 顶栏分支加深一层 | 24 | 0 |
-| 列表分支加深一层 | 0 | 24 |
-
-三个条件下的位移都与实际读写顺序吻合，支持布局深度会影响读写先后的解释。实验没有直接记录布局节点的出队顺序，也没有单独改变节点哈希值，无法确认同深时哈希值是否决定了读写顺序。
 
 ## B20 历史实测
 

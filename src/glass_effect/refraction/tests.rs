@@ -140,10 +140,10 @@ fn continuous_and_round_corners_keep_their_diagonal_and_resolve_rtl() {
     let size = vec2(80.0, 32.0);
     let shape = GlassShape::corners(12.0, 0.0, 1.0, 4.0);
     let diagonal = Vec2::splat(12.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2));
-    let round = Silhouette::new(shape.extension(1.0), size, false, 1.0);
-    let smooth = Silhouette::new(shape, size, false, 1.0);
-    let rtl = Silhouette::new(shape, size, true, 1.0);
-    let absolute = Silhouette::new(shape.absolute(), size, true, 1.0);
+    let round = GlassSilhouette::new(shape.extension(1.0), size, false, 1.0);
+    let smooth = GlassSilhouette::new(shape, size, false, 1.0);
+    let rtl = GlassSilhouette::new(shape, size, true, 1.0);
+    let absolute = GlassSilhouette::new(shape.absolute(), size, true, 1.0);
     close(round.distance(diagonal), 0.0);
     close(smooth.distance(diagonal), 0.0);
     let p = vec2(0.0, 12.0);
@@ -152,9 +152,52 @@ fn continuous_and_round_corners_keep_their_diagonal_and_resolve_rtl() {
     close(rtl.distance(p), 0.0);
     close(absolute.distance(p), smooth.distance(p));
     close(rtl.distance(vec2(80.0, 12.0)), smooth.distance(p));
-    let capsule = Silhouette::new(GlassShape::CAPSULE, size, false, 1.0);
+    let capsule = GlassSilhouette::new(GlassShape::CAPSULE, size, false, 1.0);
     assert_eq!(capsule.gradient(vec2(40.0, 0.0)), vec2(0.0, -1.0));
     assert_eq!(capsule.gradient(size * 0.5), Vec2::ZERO);
+}
+
+#[test]
+fn custom_renderer_receives_the_same_scaled_corners_as_refraction() {
+    let shape = GlassShape::corners(8.0, 2.0, 3.0, 1.0).extension(1.5);
+    let size = vec2(44.0, 20.0);
+    let field: crate::GlassSilhouette = shape.silhouette(size, true, 1.5).unwrap();
+    assert_eq!(field.size(), vec2(66.0, 30.0));
+    let rows = field.shader_uniforms();
+    assert_eq!(rows[0], [66.0, 30.0, 1.0, 0.0]);
+    assert_eq!(rows[1], [3.0, 12.0, 1.5, 4.5]);
+
+    // RTL places the largest corner at the top right. Its vertical
+    // span is limited by the short axis. Each term at 45 degrees
+    // contributes one half to the implicit contour.
+    let [width, height, x, y] = rows[3];
+    assert_eq!([width, height], [18.0, 13.5]);
+    assert!(x > y && y > 0.0);
+    let inset = 12.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+    close((1.0 - inset / width).powf(2.0 + x), 0.5);
+    close((1.0 - inset / height).powf(2.0 + y), 0.5);
+    close(field.distance(vec2(66.0 - inset, inset)), 0.0);
+    assert_eq!(field.gradient(vec2(33.0, 0.0)), vec2(0.0, -1.0));
+
+    let circular = shape
+        .absolute()
+        .extension(1.0)
+        .silhouette(size, true, 1.5)
+        .unwrap();
+    let rows = circular.shader_uniforms();
+    assert_eq!(rows[0], [66.0, 30.0, 0.0, 0.0]);
+    assert_eq!(rows[1], [12.0, 3.0, 4.5, 1.5]);
+    assert_eq!(&rows[2..], &[[0.0; 4]; 4]);
+}
+
+#[test]
+fn invalid_layer_dimensions_do_not_create_glass_fields() {
+    let shape = GlassShape::CAPSULE;
+    for invalid in [0.0, -1.0, f32::INFINITY, f32::NAN] {
+        assert!(shape.silhouette(vec2(invalid, 10.0), false, 1.0).is_none());
+        assert!(shape.silhouette(vec2(8.0, 10.0), true, invalid).is_none());
+    }
+    assert!(shape.silhouette(vec2(f32::MAX, 10.0), false, 2.0).is_none());
 }
 
 #[test]

@@ -356,3 +356,231 @@ fn steady_pills_reuse_float_shadows_and_middle_strokes_without_stale_uvs_or_tint
         assert!(weak.upgrade().is_none());
     }
 }
+
+#[test]
+fn search_pill_overrides_invalidate_the_mesh_cache_and_keep_boolean_defaults() {
+    use crate::{EdgeBlendMode, EdgeStroke, GlassShadow, GlassShape};
+    let ctx = Context::default();
+    Palette::LIGHT.apply(&ctx);
+    let rect = Rect::from_min_size(pos2(20., 32.), vec2(182., 44.));
+    let texture = TextureId::User(925);
+    let draw = |overlay: GlassSearchOverlay<'_>| {
+        let out = ctx.run(raw(vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                overlay.pill(ui, rect, 1., Color32::WHITE);
+            });
+        });
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Mesh(m) => Some(m),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let pill = || GlassSearchOverlay::new("search-styles").backdrop_texture(texture);
+    let path = GlassShape::CAPSULE.contour(rect, false);
+    let mut light = EdgeStroke::middle(false);
+    light.primary.color = Color32::RED;
+    let raised = GlassShadow {
+        offset: vec2(6., 15.),
+        dispersion: 0.8,
+        ..GlassShadow::REGULAR
+    };
+    let custom = |light, shadow| {
+        pill()
+            .stroke(false)
+            .shadow(false)
+            .edge_stroke(light)
+            .shadow_style(shadow)
+    };
+    let first = draw(custom(light, raised));
+    assert_eq!(first.len(), 3);
+    assert_eq!(*first[0], raised.mesh(&path, 1., 1.));
+    assert_eq!(first[1].texture_id, texture);
+    assert_eq!(
+        *first[2],
+        crate::glass_effect::lighting(&path, rect, 1., 1., Some(light), None)
+    );
+    let same = draw(custom(light, raised));
+    assert!(first.iter().zip(&same).all(|(a, b)| Arc::ptr_eq(a, b)));
+    light.primary.x = 0.9;
+    let moved = draw(custom(light, raised));
+    assert_ne!(first[2].vertices, moved[2].vertices);
+    let soft = draw(custom(
+        light,
+        GlassShadow {
+            dispersion: 0.35,
+            ..raised
+        },
+    ));
+    assert_ne!(moved[0].vertices, soft[0].vertices);
+    let over = draw(custom(light, raised).stroke_blend_mode(EdgeBlendMode::SrcOver));
+    assert!(moved[2].vertices.iter().all(|v| v.color.a() == 0));
+    assert!(over[2].vertices.iter().any(|v| v.color.a() > 0));
+    assert_eq!(
+        draw(custom(light, raised).stroke(false).shadow(false)).len(),
+        1
+    );
+    assert_eq!(draw(pill().edge_stroke(None).shadow_style(None)).len(), 1);
+    assert_eq!(
+        draw(custom(light, raised).stroke(true).shadow(true)),
+        draw(pill())
+    );
+}
+
+#[test]
+fn displaced_search_shadows_sit_behind_both_scroll_fills_and_the_glass() {
+    use egui::Shape;
+    let ctx = Context::default();
+    ctx.style_mut(|s| s.animation_time = 0.);
+    let texture = TextureId::User(926);
+    let style = crate::GlassShadow {
+        color: Color32::GREEN,
+        ..crate::GlassShadow::HIGH
+    };
+    let mut open = true;
+    let mut query = String::new();
+    let mut draw = || {
+        ctx.run(raw(vec![]), |ctx| {
+            let _ = GlassSearchOverlay::new("both-pills")
+                .backdrop_texture(texture)
+                .scroll_material_threshold(5.)
+                .scroll_offset(20.)
+                .shadow_style(style)
+                .edge_stroke(crate::EdgeStroke::big(false))
+                .show(ctx, &mut open, &mut query, |_, _| ());
+        })
+    };
+    draw();
+    let out = draw();
+    let mut count = 0;
+    for (i, entry) in out.shapes.iter().enumerate() {
+        if matches!(&entry.shape, Shape::Mesh(m) if m.texture_id == texture) {
+            count += 1;
+            assert!(matches!(&out.shapes[i - 2].shape, Shape::Mesh(m)
+                if m.vertices.iter().any(|v| v.color == Color32::GREEN)));
+            assert!(matches!(&out.shapes[i - 1].shape, Shape::Path(_)));
+            assert!(matches!(&out.shapes[i + 1].shape, Shape::Mesh(m)
+                if m.vertices.iter().any(|v| v.color.r() > 0 && v.color.a() == 0)));
+        }
+    }
+    assert_eq!(count, 2);
+}
+
+#[test]
+fn cancel_filter_covers_the_scaled_custom_shadow_without_expanding_input() {
+    let ctx = Context::default();
+    let shadow = crate::GlassShadow {
+        offset: vec2(36., -18.),
+        radius: 45.,
+        ..crate::GlassShadow::FLOAT
+    };
+    let target = Rect::from_min_size(pos2(80., 100.), Vec2::splat(22.));
+    let out = ctx.run(raw(vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let hit = ui.interact(target, Id::new("hit"), Sense::click());
+            let colors = Colors::of(ui);
+            GlassSearchOverlay::new("filter-bounds")
+                .backdrop_texture(TextureId::User(927))
+                .shadow_style(shadow)
+                .foreground_filter(|p, _, rect, _, _| {
+                    p.ctx().data_mut(|d| d.insert_temp(Id::new("bounds"), rect));
+                })
+                .paint_cancel(
+                    ui,
+                    &hit,
+                    Sample {
+                        progress: 0.5,
+                        cancel: 0.4,
+                        ..Sample::default()
+                    },
+                    1.,
+                    &colors,
+                );
+            assert_eq!(hit.interact_rect, target);
+        });
+    });
+    let expanded = target.translate(vec2(6., -3.)).expand(7.5);
+    assert_eq!(
+        ctx.data(|d| d.get_temp::<Rect>(Id::new("bounds"))),
+        Some(expanded)
+    );
+    let full = Rect::from_center_size(target.center(), Vec2::splat(44.));
+    let path = crate::GlassShape::CAPSULE.contour(full, false);
+    let mut expected = shadow.mesh(&path, 1., 1.);
+    for v in &mut expected.vertices {
+        v.pos = target.center() + (v.pos - target.center()) * 0.5;
+    }
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Mesh(m) if **m == expected))
+    );
+}
+
+#[test]
+fn both_scrolled_search_pills_reuse_the_themed_default_edges_at_fractional_density() {
+    use crate::{EdgeStroke, GlassShadow};
+    let ctx = Context::default();
+    let texture = TextureId::User(936);
+    let mut query = String::new();
+    let mut open = true;
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        palette.apply(&ctx);
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut render = |offset, explicit| {
+            let mut input = raw(vec![]);
+            input
+                .viewports
+                .entry(input.viewport_id)
+                .or_default()
+                .native_pixels_per_point = Some(1.75);
+            let output = ctx.run(input, |ctx| {
+                let mut overlay = GlassSearchOverlay::new("scroll lights")
+                    .backdrop_texture(texture)
+                    .scroll_material_threshold(0.)
+                    .scroll_offset(offset);
+                if explicit {
+                    overlay = overlay
+                        .edge_stroke(EdgeStroke::middle(palette.dark))
+                        .shadow_style(GlassShadow::FLOAT);
+                }
+                overlay.show(ctx, &mut open, &mut query, |_, _| ()).unwrap();
+            });
+            output
+                .shapes
+                .windows(3)
+                .filter_map(|items| {
+                    let egui::Shape::Mesh(face) = &items[0].shape else {
+                        return None;
+                    };
+                    if face.texture_id != texture {
+                        return None;
+                    }
+                    let egui::Shape::Mesh(shadow) = &items[1].shape else {
+                        panic!("missing Float shadow")
+                    };
+                    let egui::Shape::Mesh(edge) = &items[2].shape else {
+                        panic!("missing Middle stroke")
+                    };
+                    assert!(shadow.vertices.iter().any(|v| v.color.a() > 0));
+                    assert!(edge.vertices.iter().all(|v| v.color.a() == 0));
+                    assert!(edge.vertices.iter().any(|v| v.color.r() > 0));
+                    Some([face.clone(), shadow.clone(), edge.clone()])
+                })
+                .collect::<Vec<_>>()
+        };
+        // GlassPage's empty results never cross the threshold.
+        assert!(render(0., false).is_empty());
+        let first = render(12., false);
+        assert_eq!(first.len(), 2);
+        let next = render(24., false);
+        assert_eq!(next.len(), 2);
+        for (a, b) in first.iter().flatten().zip(next.iter().flatten()) {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        assert_eq!(first, render(24., true));
+        assert!(render(0., false).is_empty());
+    }
+}

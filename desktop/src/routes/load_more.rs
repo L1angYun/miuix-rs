@@ -368,14 +368,17 @@ impl Motion {
         }
     }
 
-    fn shift(&mut self, mut delta: f32, max: f32, range: f32) {
+    fn shift(&mut self, mut delta: f32, max: f32, range: f32, density: f32) {
         // Invert damping only when taking over a running rebound. Near full
         // stretch several distinct finger positions share one f32 offset.
         let mut raw = self.raw_drag.unwrap_or_else(|| {
             let t = (1. - 3. * f64::from(self.over.abs()) / f64::from(range)).max(0.);
             self.over.signum() * range * (1. - t.cbrt()) as f32
         });
-        if delta * raw < 0. {
+        // OverscrollFactory.applyToScroll lets the list take a reversal
+        // while the damped offset is at most one physical pixel.
+        let active = self.over.abs() * density > 1.;
+        if active && delta * raw < 0. {
             let undo = delta.signum() * delta.abs().min(raw.abs());
             raw += undo;
             delta -= undo;
@@ -386,7 +389,7 @@ impl Motion {
         self.scroll = next;
         // The content can grow during a rebound. A fresh drag into the
         // appended rows must unwind stale overscroll, not get stuck there.
-        if used * raw > 0. {
+        if active && used * raw > 0. {
             raw -= used.signum() * used.abs().min(raw.abs());
         }
         // No fractional residual from subtracting two large scroll offsets
@@ -542,7 +545,7 @@ impl Motion {
                     };
                     let delta = (next - y) * scale;
                     if delta.is_finite() && delta != 0. {
-                        self.shift(delta, max, range);
+                        self.shift(delta, max, range, density);
                         y = next;
                     }
                     if up {
@@ -569,7 +572,7 @@ impl Motion {
         if drag || wheel != 0. {
             self.fling = 0.;
             if wheel != 0. && wheel.is_finite() {
-                self.shift(wheel, max, range);
+                self.shift(wheel, max, range, density);
             }
             self.rebound(0., density);
         } else if animate {

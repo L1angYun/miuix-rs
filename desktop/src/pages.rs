@@ -91,13 +91,17 @@ impl Pages {
             self.icon_labels.clear();
             self.dispose_icon_search();
         }
-        if (position - 2.).abs() < 2. {
+        self.retain_color_page(Some(position), colors);
+        if (position - 3.).abs() >= 2. {
+            self.sample_sizes = Default::default();
+        }
+    }
+
+    pub(crate) fn retain_color_page(&mut self, position: Option<f32>, colors: miuix::Colors) {
+        if position.is_some_and(|p| (p - 2.).abs() < 2.) {
             self.retained_colors.get_or_insert(colors);
         } else {
             self.retained_colors = None;
-        }
-        if (position - 3.).abs() >= 2. {
-            self.sample_sizes = Default::default();
         }
     }
 
@@ -222,7 +226,7 @@ impl Pages {
                 && ui.is_rect_visible(rect)
                 && !covered.is_some_and(|r| r.contains_rect(rect.intersect(ui.clip_rect())))
         };
-        let mut grid_layout = None;
+        let mut grid_layout: Option<IconGrid> = None;
         let mut heading = None;
         for group in &self.icon_sections {
             let section = &self.icons[group.range.clone()];
@@ -233,6 +237,17 @@ impl Pages {
                 ui.allocate_space(size);
             } else {
                 heading = Some(ui.add(SmallTitle::new(&group.label)).rect.size());
+            }
+            // After measuring the first card, avoid creating a child Ui for
+            // fully hidden sections. A pending jump still needs its card.
+            if let Some(layout) = &grid_layout
+                && target.is_none()
+            {
+                let height = layout.height(section.len());
+                if !visible(ui, vec2(ui.available_width(), height)) && reserve_grid(ui, height) {
+                    ui.add_space(12.0);
+                    continue;
+                }
             }
             inset(ui, |ui| {
                 let layout = grid_layout.get_or_insert_with(|| IconGrid::measure(ui, label_style));
@@ -671,10 +686,26 @@ fn icon_action(ui: &Ui, rect: Rect, id: egui::Id, name: &str) -> egui::Response 
     response
 }
 
+const PAGE_MARGIN: Margin = Margin::symmetric(12, 0);
+
 fn inset(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
-    Frame::NONE
-        .inner_margin(Margin::symmetric(12, 0))
-        .show(ui, content);
+    // Frame::show boxes its closure, including on each visible search row.
+    let mut frame = Frame::NONE.inner_margin(PAGE_MARGIN).begin(ui);
+    content(&mut frame.content_ui);
+    frame.end(ui);
+}
+
+fn reserve_grid(ui: &mut Ui, height: f32) -> bool {
+    let inner = ui.available_rect_before_wrap() - PAGE_MARGIN;
+    if *ui.layout() != egui::Layout::top_down(Align::Min) || inner.width() <= 0. {
+        return false;
+    }
+    // Match the child allocation's rounded bounds before restoring the
+    // margins. Frame::begin and Frame::end each consume one parent auto ID.
+    let content = Rect::from_min_size(inner.min, vec2(inner.width(), height)).round_ui();
+    ui.skip_ahead_auto_ids(1);
+    ui.advance_cursor_after_rect(content + PAGE_MARGIN);
+    true
 }
 
 // The two reference pages use plain Text, including the sample strings.
@@ -914,6 +945,43 @@ mod icon_tests {
             start = section.range.end;
         }
         assert_eq!(start, expected.len());
+    }
+
+    #[test]
+    fn hidden_grid_reservations_keep_extent_and_following_widget_ids() {
+        let pages = Pages::default();
+        let draw = |skip: bool| {
+            let mut samples = Vec::new();
+            let _ = Context::default().run(RawInput::default(), |ctx| {
+                samples.clear();
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    for (width, density) in [(360., 1.), (420.25, 1.75), (900., 1.25)] {
+                        let rect = Rect::from_min_size(egui::pos2(2.3, -317.6), vec2(width, 640.));
+                        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                        list.spacing_mut().item_spacing.y = 0.;
+                        let grid = IconGrid::new(width - 24., density, 13.);
+                        for section in &pages.icon_sections {
+                            let height = grid.height(section.range.len());
+                            if skip {
+                                assert!(reserve_grid(&mut list, height));
+                            } else {
+                                inset(&mut list, |ui| {
+                                    ui.allocate_space(vec2(ui.available_width(), height));
+                                });
+                            }
+                            samples.push((
+                                list.min_rect(),
+                                list.cursor().top(),
+                                list.next_auto_id(),
+                            ));
+                            list.add_space(12.);
+                        }
+                    }
+                });
+            });
+            samples
+        };
+        assert_eq!(draw(true), draw(false));
     }
 
     #[test]

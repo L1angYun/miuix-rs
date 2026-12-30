@@ -4,8 +4,8 @@
 // NavSwipeArbitrator, NavReconciler and NavTransitions (Apache-2.0).
 
 use super::{
-    CrossActivityEdge, GestureVelocity, NavController, NavDriver, NavEntryLifecycle, NavPhase,
-    NavTransition, NavTransitionSource, NavTransitionSpec, nav_back_commit_decision,
+    CrossActivityEdge, GestureVelocity, NavChange, NavController, NavDriver, NavEntryLifecycle,
+    NavPhase, NavTransition, NavTransitionSource, NavTransitionSpec, nav_back_commit_decision,
 };
 use egui::{
     Color32, Context, Event, Id, Key, Modifiers, PointerButton, Pos2, Rect, Sense, TouchPhase, Ui,
@@ -22,7 +22,9 @@ mod expansion;
 mod window;
 pub use effects::{NavCornerClipMode, NavDisplayEffects};
 pub use expansion::NavExpansionHost;
-pub use window::{WindowNavigationEventBridge, WindowNavigationEventScope};
+pub use window::{
+    NavBackAction, PredictiveBackHandler, WindowNavigationEventBridge, WindowNavigationEventScope,
+};
 
 #[cfg(test)]
 mod presentation_tests;
@@ -273,6 +275,16 @@ pub struct NavPredictiveBackSession {
 }
 
 impl NavPredictiveBackSession {
+    // A restored stack or a new handler can reuse its original host ID.
+    // Never give its predecessor's pending callbacks a valid token.
+    fn new(display: Id) -> Self {
+        static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
+        Self {
+            display,
+            generation: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
     /// Only the current owner may advance or resolve a platform stream.
     pub fn is_active<K: Clone + PartialEq>(self, display: &NavDisplay<K>) -> bool {
         display.predictive_session() == Some(self)
@@ -374,7 +386,7 @@ pub struct NavDisplay<K> {
     indices: HashMap<Id, usize>,
     same_content: Option<fn(&K, &K) -> bool>,
     live: usize,
-    popping: bool,
+    change: NavChange,
     // Only focus acquired inside this display belongs to its current entry.
     focus_owner: Option<(Id, Id)>,
     /// Display-wide effects, independent of the selected transition.
@@ -417,7 +429,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             indices: HashMap::new(),
             same_content: None,
             live: 0,
-            popping: false,
+            change: NavChange::None,
             focus_owner: None,
             effects: NavDisplayEffects::default(),
             driver: NavDriver::new(0),
@@ -478,6 +490,13 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         &self.driver
     }
 
+    /// Last nonempty edit of the logical stack. The first update compares
+    /// against an empty stack. Repainting or updating route payloads alone
+    /// keeps the edit available to an ongoing transition.
+    pub fn change(&self) -> NavChange {
+        self.change
+    }
+
     /// Lifecycle ceiling of a live or exiting instance. Duplicate keys have independent IDs.
     pub fn lifecycle(&self, id: Id) -> Option<super::NavEntryLifecycle> {
         // Platform callbacks can begin, move and finish a gesture between
@@ -502,6 +521,24 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         Some(self.resolve(self.entry_for(id)?.transition))
     }
 
+    /// Read this frame's transition data for a retained route instance.
+    /// Use the [NavLayer] instance ID to distinguish repeated keys and outgoing pages.
+    /// After the exit completes and the instance unloads, this returns None.
+    pub fn transition_scope(&self, id: Id) -> Option<super::NavTransitionScope> {
+        Some(self.entry_scope(self.entry_for(id)?))
+    }
+
+    fn entry_scope(&self, entry: &Entry<K>) -> super::NavTransitionScope {
+        self.layer_scope(entry, self.paint_depth() - entry.index as f32)
+    }
+
+    // Match the depth used by the entry's transform and scrim callbacks.
+    fn paint_depth(&self) -> f32 {
+        self.driver
+            .depth()
+            .min(self.entries.last().map_or(0., |e| e.index as f32))
+    }
+
     fn entry_for(&self, id: Id) -> Option<&Entry<K>> {
         let &index = self.indices.get(&id)?;
         if index < self.live {
@@ -518,7 +555,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         policy
             .or(self.transition)
             .unwrap_or_default()
-            .resolve(self.driver.phase(), self.popping)
+            .resolve(self.driver.phase(), self.change.is_pop())
     }
 
     /// Gesture ownership follows the logical top, even when a popped entry
@@ -553,14 +590,14 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
     ) -> impl Iterator<Item = NavLayer<'_, K>> {
         let window = self.window(keep_covered);
         (window.start..window.end)
-            .map(move |at| self.layer_at(window, at, |id| Some(id) == expansion))
+            .map(move |at| self.layer_at(window, at, |id, _| Some(id) == expansion))
     }
 
     fn window(&self, keep_covered: bool) -> Window {
         let depth = self.driver.depth();
         // Reordering can move the old top down without leaving any surface
         // above it. Avoid parallax against a page that no longer exists.
-        let paint_depth = depth.min(self.entries.last().map_or(0., |e| e.index as f32));
+        let paint_depth = self.paint_depth();
         let end = self
             .entries
             .partition_point(|e| depth - e.index as f32 > -1.);
@@ -609,7 +646,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             index: entry.index,
             relative_depth,
             removing: entry.index >= self.live,
-            pop: self.popping || sample.gesture.is_some(),
+            change: self.change,
+            pop: self.change.is_pop() || sample.gesture.is_some(),
             phase: sample.phase,
             bounds: self.bounds,
             pixels_per_point: sample.pixels_per_point,
@@ -647,7 +685,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         &self,
         window: Window,
         at: usize,
-        bound: impl FnOnce(Id) -> bool,
+        bound: impl FnOnce(Id, &super::NavExpansionPreset) -> bool,
     ) -> NavLayer<'_, K> {
         let entry = &self.entries[at];
         let index = entry.index;
@@ -660,7 +698,9 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             self.entries.get(at + 1).filter(|e| e.index == index + 1)
         };
         let mut transition = self.resolve(owner.and_then(|e| e.transition));
-        if transition == NavTransition::Expansion && owner.is_none_or(|e| !bound(e.id)) {
+        if let Some(preset) = transition.expansion_preset()
+            && owner.is_none_or(|e| !bound(e.id, preset))
+        {
             transition = NavTransition::MiuixDefault;
         }
         let (translation, translation_y, opacity) =
@@ -716,12 +756,13 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             refresh(entry, key);
             common += 1;
         }
-        if self.live == stack.len() && common == self.live {
+        let edit = NavChange::from_suffixes(self.live - common, stack.len() - common);
+        if edit == NavChange::None {
             self.sync_motion();
             return;
         }
         let first = self.live == 0;
-        self.popping = common == stack.len() && self.live > common;
+        self.change = edit;
         let replacing = self.live == stack.len();
         self.swipe = None;
         if stack.is_empty() {
@@ -843,10 +884,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         if !self.driver.begin_back(now) {
             return false;
         }
-        // A restored display can reuse its salt and first stack position.
-        // A callback from the destroyed host must still be distinguishable.
-        static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
-        self.predictive_generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+        self.predictive_generation = NavPredictiveBackSession::new(self.id).generation;
         self.predictive_progress = Some(0.);
         self.window_gesture = None;
         self.swipe = None;
@@ -1000,7 +1038,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         } else if popped {
             // The default pop never changes the retained prefix.
             self.live -= 1;
-            self.popping = true;
+            self.change = NavChange::Pop;
             if !gesture {
                 self.driver.animate_to(self.live - 1, now);
             }
@@ -1073,8 +1111,31 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                 self.release(nav, now, false, 0.0);
                 return;
             }
+            // multi_touch() only sees the contacts still down at frame end.
+            // A second finger can arrive and leave before this pass. Accept
+            // the first touch Start on either side of its pointer-button echo.
+            let mut contact_down = self.swipe.is_some();
+            let mut lifted_at = None;
             for event in &i.events {
                 match *event {
+                    Event::Touch {
+                        phase: TouchPhase::Start,
+                        ..
+                    } => {
+                        if contact_down {
+                            self.release(nav, now, false, 0.);
+                            return;
+                        }
+                        contact_down = true;
+                    }
+                    Event::Touch {
+                        phase: TouchPhase::End,
+                        pos,
+                        ..
+                    } => {
+                        contact_down = false;
+                        lifted_at = Some(pos);
+                    }
                     Event::PointerButton {
                         pos,
                         button: PointerButton::Primary,
@@ -1093,6 +1154,12 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         });
                     }
                     Event::PointerMoved(pos) => {
+                        // The desktop adapter echoes a displaced touch UP as a
+                        // move to suppress clicks. Only pressed moves drive
+                        // NavSwipeDismiss. UP still contributes to velocity.
+                        if lifted_at.take() == Some(pos) {
+                            continue;
+                        }
                         let Some(swipe) = &mut self.swipe else {
                             continue;
                         };
@@ -1122,6 +1189,8 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                         pressed: false,
                         ..
                     } => {
+                        contact_down = false;
+                        lifted_at = None;
                         let Some(mut swipe) = self.swipe.take() else {
                             continue;
                         };
@@ -1303,8 +1372,25 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         background: Color32,
         mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>),
     ) {
-        self.show_impl(ui, nav, background, None, |ui, key, nav| {
-            content(ui, key, nav);
+        self.show_impl(ui, nav, background, None, |ui, _, entry, nav| {
+            content(ui, &entry.key, nav);
+            None
+        });
+    }
+
+    /// Like [Self::show], also passing this entry's transition scope.
+    /// Pass the snapshot to descendants during this frame. The route and
+    /// scope remain paired during an exit, even after the controller pops.
+    /// Reading a scope does not require a custom graphics transition.
+    pub fn show_scoped(
+        &mut self,
+        ui: &mut Ui,
+        nav: &mut NavController<K>,
+        background: Color32,
+        mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>, super::NavTransitionScope),
+    ) {
+        self.show_impl(ui, nav, background, None, |ui, display, entry, nav| {
+            content(ui, &entry.key, nav, display.entry_scope(entry));
             None
         });
     }
@@ -1321,9 +1407,35 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         nav: &mut NavController<K>,
         background: Color32,
         host: &mut NavExpansionHost<K>,
-        content: impl FnMut(&mut Ui, &K, &mut NavController<K>) -> Option<NavTransitionSource>,
+        mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>) -> Option<NavTransitionSource>,
     ) {
-        self.show_impl(ui, nav, background, Some(host), content);
+        self.show_impl(ui, nav, background, Some(host), |ui, _, entry, nav| {
+            content(ui, &entry.key, nav)
+        });
+    }
+
+    /// Like [Self::show_with_expansion] with the same per-entry snapshot
+    /// as [Self::show_scoped], including when no source could be bound.
+    pub fn show_with_expansion_scoped(
+        &mut self,
+        ui: &mut Ui,
+        nav: &mut NavController<K>,
+        background: Color32,
+        host: &mut NavExpansionHost<K>,
+        mut content: impl FnMut(
+            &mut Ui,
+            &K,
+            &mut NavController<K>,
+            super::NavTransitionScope,
+        ) -> Option<NavTransitionSource>,
+    ) {
+        self.show_impl(
+            ui,
+            nav,
+            background,
+            Some(host),
+            |ui, display, entry, nav| content(ui, &entry.key, nav, display.entry_scope(entry)),
+        );
     }
 
     fn show_impl(
@@ -1332,7 +1444,12 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         nav: &mut NavController<K>,
         background: Color32,
         mut host: Option<&mut NavExpansionHost<K>>,
-        mut content: impl FnMut(&mut Ui, &K, &mut NavController<K>) -> Option<NavTransitionSource>,
+        mut content: impl FnMut(
+            &mut Ui,
+            &Self,
+            &Entry<K>,
+            &mut NavController<K>,
+        ) -> Option<NavTransitionSource>,
     ) {
         let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         // Clip only new pointer starts. Travel and custom transforms still
@@ -1364,8 +1481,13 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             .and_then(|h| h.prepare(self, window, background));
         self.effects.paint_backdrop(ui, bounds);
         for at in window.start..window.end {
-            let layer = self.layer_at(window, at, |id| {
-                host.as_deref().is_some_and(|h| h.is_bound(id, background))
+            let layer = self.layer_at(window, at, |id, preset| {
+                host.as_deref().is_some_and(|h| {
+                    h.is_bound(
+                        id,
+                        preset.background(self.effects.backdrop_color, background),
+                    )
+                })
             });
             // Multiple covered pages may reuse a trigger ID. Only the page
             // directly beneath the expanding one can answer its live request.
@@ -1376,15 +1498,14 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
             {
                 host.request_live(ui.ctx(), id, 1. + window.depth - index as f32);
             }
+            let draw = |ui: &mut Ui| content(ui, self, &self.entries[at], nav);
             let source = if expansion == Some((layer.index, layer.id))
                 && let Some(host) = host.as_deref_mut()
             {
-                host.show(&layer, self, ui, bounds, background, |ui| {
-                    content(ui, layer.key, nav)
-                })
+                host.show(&layer, self, ui, bounds, background, draw)
             } else if expansion.is_some_and(|(index, _)| layer.index + 1 == index) {
                 // The bound transition owns both sides of this boundary.
-                layer.show(ui, bounds, background, |ui| content(ui, layer.key, nav))
+                layer.show(ui, bounds, background, draw)
             } else {
                 self.show_layer(
                     ui,
@@ -1392,7 +1513,7 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
                     background,
                     &layer,
                     host.as_deref().map(|h| h.filter),
-                    |ui| content(ui, layer.key, nav),
+                    draw,
                 )
             };
             if let (Some(host), Some(source)) = (host.as_deref_mut(), source)
@@ -1422,6 +1543,11 @@ impl<K: Clone + PartialEq> NavDisplay<K> {
         // A handler that already changed the stack has resolved this press.
         // Never apply a second pop to its replacement route.
         let handled = pending.is_some_and(|now| {
+            // The page can open a popup or a pane dialog while drawing.
+            // Give the new overlay first refusal before consuming the press.
+            if !changed && !window::unobstructed(ui.ctx()) {
+                return false;
+            }
             ui.ctx().input_mut(take_discrete_back) && !changed && self.discrete_back(nav, now)
         });
         if changed || handled {

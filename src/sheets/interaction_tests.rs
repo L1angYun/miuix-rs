@@ -279,7 +279,7 @@ fn upward_body_drag_restores_an_interrupted_sheet_before_scrolling_the_remainder
 #[test]
 fn first_post_scroll_locks_eligibility_using_a_half_physical_pixel() {
     let drag = || Drag {
-        last: 0.,
+        last: Pos2::ZERO,
         body: true,
         pending: true,
         can_pull: None,
@@ -293,6 +293,101 @@ fn first_post_scroll_locks_eligibility_using_a_half_physical_pixel() {
     let mut upward = drag();
     assert_eq!(upward.nested_delta(-10., 0., 0., 1.), 0.);
     assert_eq!(upward.nested_delta(40., 0., 0., 1.), 0.);
+}
+
+#[test]
+fn standalone_title_uses_the_main_line_height_and_keeps_all_lines() {
+    let ctx = crate::typography::test_metrics_context(true);
+    let mut styles = TextStyles::default();
+    styles.main = styles.main.line_height(1.5);
+    styles.title4 = crate::typography::TextStyle::new(16.5).line_height(2.);
+    styles.apply(&ctx);
+    for label in ["First\nSecond", "A longer title that needs several lines"] {
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(120., 480.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let colors = Colors::of(ui);
+                        BottomSheet::new("wrapped title")
+                            .title(label)
+                            .title_and_handle(
+                                ui,
+                                Id::new("handle"),
+                                colors,
+                                &mut HeaderMotion::default(),
+                                false,
+                            );
+                    });
+            },
+        );
+        let (text, clip) = output
+            .shapes
+            .into_iter()
+            .find_map(|command| match command.shape {
+                Shape::Text(t) if t.galley.text() == label => Some((t, command.clip_rect)),
+                _ => None,
+            })
+            .unwrap();
+        let format = &text.galley.job.sections[0].format;
+        assert_eq!(format.font_id.size, 16.5);
+        assert_eq!(format.line_height, Some(16.5 * 1.5));
+        assert_eq!(text.galley.job.halign, Align::Center);
+        assert!(!text.galley.elided);
+        assert!(text.galley.rows.len() >= 2);
+        assert!(clip.height() + 0.5 >= text.galley.size().y);
+    }
+}
+
+#[test]
+fn platform_title_centers_the_ink_inside_the_measured_box() {
+    let ctx = crate::typography::test_metrics_context(true);
+    for width in [360., 361.] {
+        let mut expected = 0.;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 160.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let title = "Panel";
+                        let measured = TextStyles::of(ui)
+                            .title4
+                            .medium()
+                            .single_line_width(ui, title)
+                            .unwrap();
+                        expected = ((width - measured) * 0.5).round() + measured * 0.5;
+                        let colors = Colors::of(ui);
+                        BottomSheet::new("centered title")
+                            .title(title)
+                            .title_and_handle(
+                                ui,
+                                Id::new("handle"),
+                                colors,
+                                &mut HeaderMotion::default(),
+                                true,
+                            );
+                    });
+            },
+        );
+        let title = output
+            .shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                Shape::Text(t) if t.galley.text() == "Panel" => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(title.galley.job.halign, Align::Center);
+        assert!((title.pos.x + title.galley.rect.center().x - expected).abs() < 0.01);
+    }
 }
 
 #[test]
@@ -339,6 +434,78 @@ fn a_short_entering_sheet_measures_offscreen_without_painting() {
         }
     }
     assert!(hidden_passes > 0 && visible_passes > 0);
+}
+
+#[test]
+fn surface_receives_separate_clipped_overscroll_and_the_active_scrim() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut open = true;
+    let mut frame = |events, dim, back| {
+        let mut seen = Vec::new();
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                seen.clear();
+                BottomSheet::new("custom sheet")
+                    .corner_radius(21.)
+                    .dim_color(Color32::from_black_alpha(160))
+                    .enable_window_dim(dim)
+                    .back_progress(back)
+                    .surface(|scope| {
+                        seen.push(scope);
+                        let fill = if scope.is_overscroll {
+                            Color32::BLUE
+                        } else {
+                            Color32::RED
+                        };
+                        Shape::rect_filled(scope.rect, 0., fill)
+                    })
+                    .show(ctx, &mut open, |ui| ui.add_space(160.));
+            },
+        );
+        for s in &seen {
+            let fill = if s.is_overscroll {
+                Color32::BLUE
+            } else {
+                Color32::RED
+            };
+            assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,
+                Shape::Rect(r) if r.rect == s.rect && r.fill == fill && entry.clip_rect.bottom() <= s.rect.bottom())));
+        }
+        seen
+    };
+    frame(vec![], true, 0.);
+    let rest = frame(vec![], true, 0.);
+    assert_eq!(rest.len(), 1);
+    assert!(!rest[0].is_overscroll);
+    assert_eq!(rest[0].corner_radius, 21.);
+    assert_eq!(rest[0].scrim_color.a(), 160);
+    let start = rest[0].rect.center_top() + vec2(0., 12.);
+    let end = start - vec2(0., 160.);
+    frame(
+        vec![Event::PointerMoved(start), button(start, true)],
+        true,
+        0.,
+    );
+    let held = frame(vec![Event::PointerMoved(end)], true, 0.);
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].rect.height(), rest[0].rect.height());
+    assert!(!held[0].is_overscroll && held[1].is_overscroll);
+    assert_eq!(held[1].corner_radius, 0.);
+    assert_eq!(held[1].scrim_color, held[0].scrim_color);
+    assert_eq!(held[1].rect.top(), held[0].rect.bottom());
+    assert_eq!(held[1].rect.bottom(), rest[0].rect.bottom());
+    let released = frame(vec![button(end, false)], false, 0.);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].scrim_color, Color32::TRANSPARENT);
+    let back = frame(vec![], true, 0.5);
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].scrim_color.a(), 80);
 }
 
 #[test]
@@ -427,6 +594,37 @@ fn horizontal_drag_does_not_pull_the_sheet_on_the_first_diagonal_move() {
 }
 
 #[test]
+fn nested_direction_survives_batched_moves_and_release() {
+    for (first, dismiss) in [
+        (vec2(0., -40.), false),
+        (vec2(-90., 28.), false),
+        (vec2(0., -1.), true), // below slop, so the downward pull wins
+    ] {
+        for (batch_moves, batch_up) in [(false, false), (true, false), (true, true)] {
+            let mut s = Scene::new(1200.);
+            let start = pos2(160., 320.);
+            let end = start + vec2(0., 180.);
+            s.frame(vec![Event::PointerMoved(start), button(start, true)]);
+            let mut events = vec![Event::PointerMoved(start + first)];
+            if !batch_moves {
+                s.frame(std::mem::take(&mut events));
+            }
+            events.push(Event::PointerMoved(end));
+            if batch_up {
+                events.push(button(end, false));
+            }
+            let mut result = s.frame(events);
+            if !batch_up {
+                assert_eq!(s.state().y, if dismiss { 180. } else { 0. });
+                result = s.frame(vec![button(end, false)]);
+            }
+            assert_eq!(result.dismiss_requested, dismiss);
+            assert_eq!(s.open, !dismiss);
+        }
+    }
+}
+
+#[test]
 fn nested_pull_past_the_window_dismisses_without_waiting_for_release() {
     let mut s = Scene::new(1200.);
     let start = pos2(160., 300.);
@@ -436,4 +634,129 @@ fn nested_pull_past_the_window_dismisses_without_waiting_for_release() {
     assert!(dismissed.dismiss_requested && dismissed.finished && !s.open);
     let release = s.frame(vec![button(end, false)]);
     assert!(!release.dismiss_requested && !release.finished);
+}
+
+// NumberPicker.kt owns a vertical draggable even when clamping to the end of
+// its range. The surrounding scroll area participates only on a fresh press.
+struct PickerPanel {
+    ctx: Context,
+    glass: bool,
+    open: bool,
+    value: i32,
+}
+
+impl PickerPanel {
+    fn new(glass: bool, value: i32) -> Self {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut panel = Self {
+            ctx,
+            glass,
+            open: true,
+            value,
+        };
+        panel.frame(vec![]);
+        panel
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> BottomSheetResponse<Rect> {
+        let mut output = None;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 800.))),
+            time: Some(self.ctx.cumulative_frame_nr() as f64 / 60.),
+            events,
+            ..Default::default()
+        };
+        let _ = self.ctx.run(input, |ctx| {
+            let content = |ui: &mut Ui| {
+                let wheel = ui.add(
+                    crate::NumberPicker::new(&mut self.value, 0..=50)
+                        .item_height(42.)
+                        .click_to_select(false),
+                );
+                ui.add_space(1200.);
+                wheel.rect
+            };
+            output = Some(if self.glass {
+                crate::GlassBottomSheet::new("picker").show(ctx, &mut self.open, content)
+            } else {
+                BottomSheet::new("picker").show(ctx, &mut self.open, content)
+            });
+        });
+        output.unwrap()
+    }
+}
+
+#[test]
+fn a_picker_at_its_limit_does_not_transfer_a_held_drag_to_the_sheet() {
+    for glass in [false, true] {
+        let mut panel = PickerPanel::new(glass, 2);
+        let initial = panel.frame(vec![]);
+        let wheel = initial.inner.unwrap();
+        let start = wheel.center();
+        panel.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        // Cross two rows, then keep pulling beyond both the wheel's bounds
+        // and the sheet's dismissal threshold without starting a new press.
+        for (dy, selected) in [(42., 1), (84., 0), (210., 0)] {
+            let row = panel.frame(vec![Event::PointerMoved(start + vec2(0., dy))]);
+            assert_eq!(panel.value, selected);
+            assert_eq!(row.rect, initial.rect);
+            assert_eq!(row.inner.unwrap().top(), wheel.top());
+            assert!(!row.dismiss_requested && panel.open);
+        }
+        let released = panel.frame(vec![button(start + vec2(0., 210.), false)]);
+        assert_eq!(released.rect, initial.rect);
+        assert!(!released.dismiss_requested && panel.open);
+        // The next press on the body must still reach nested scrolling.
+        let body = wheel.center_bottom() + vec2(0., 40.);
+        let end = body + vec2(0., 180.);
+        panel.frame(vec![Event::PointerMoved(body), button(body, true)]);
+        let pulled = panel.frame(vec![Event::PointerMoved(end)]);
+        assert_eq!(
+            pulled.rect.unwrap().top(),
+            initial.rect.unwrap().top() + 180.
+        );
+        let closed = panel.frame(vec![button(end, false)]);
+        assert!(closed.dismiss_requested && closed.finished && !panel.open);
+        assert_eq!(panel.value, 0);
+    }
+}
+
+#[test]
+fn a_picker_fling_commits_before_back_closes_its_sheet_in_the_same_frame() {
+    for glass in [false, true] {
+        let mut panel = PickerPanel::new(glass, 0);
+        let initial = panel.frame(vec![]);
+        let wheel = initial.inner.unwrap();
+        let start = wheel.center();
+        panel.ctx.style_mut(|style| style.animation_time = 0.2);
+        panel.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        for dy in [21., 42., 63., 84.] {
+            let moved = panel.frame(vec![Event::PointerMoved(start - vec2(0., dy))]);
+            assert_eq!(moved.rect, initial.rect);
+            assert_eq!(moved.inner.unwrap().top(), wheel.top());
+        }
+        let dragged = panel.value;
+        assert!(dragged > 0);
+        let closed = panel.frame(vec![
+            button(start - vec2(0., 84.), false),
+            Event::Key {
+                key: egui::Key::BrowserBack,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(closed.dismiss_requested && !closed.finished && !panel.open);
+        let target = panel.value;
+        assert!(target > dragged);
+        // Input is locked while the outgoing sheet is still being drawn.
+        // Its disabled picker must not publish an older preview.
+        assert!(!panel.frame(vec![]).finished);
+        assert_eq!(panel.value, target);
+        panel.ctx.style_mut(|style| style.animation_time = 0.);
+        assert!(panel.frame(vec![]).finished);
+        assert_eq!(panel.value, target);
+    }
 }

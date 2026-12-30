@@ -22,6 +22,66 @@ fn frame(ctx: &Context, events: Vec<Event>, mut draw: impl FnMut(&mut Ui)) -> eg
     )
 }
 
+#[test]
+fn opening_search_keeps_the_release_tint_under_an_undimmed_header_symbol() {
+    for palette in [Palette::LIGHT, Palette::DARK] {
+        let ctx = Context::default();
+        let draw = |covered: bool, events| {
+            let mut response = None;
+            let out = frame(&ctx, events, |ui| {
+                ui.visuals_mut().dark_mode = palette.dark;
+                let mut page = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("page")
+                        .ui_stack_info(crate::nav::page_stack_info(ui, !covered)),
+                );
+                if covered {
+                    page.disable();
+                    page.set_opacity(1.);
+                }
+                let mut slot = GlassTopAppBarSlot {
+                    ui: page,
+                    buttons: GlassTopAppBar::new("").surface_alpha(0.).buttons,
+                    progress: 1.,
+                };
+                response = Some(slot.icon_button(Symbol::Search, "Search"));
+            });
+            let mut tint = 0;
+            let mut icon = None;
+            for command in out.shapes {
+                match command.shape {
+                    Shape::Path(path) => tint = path.fill.a(),
+                    Shape::Mesh(mesh) if mesh.texture_id != TextureId::default() => {
+                        icon = Some(mesh.vertices[0].color);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(icon, Some(palette.on_surface));
+            (response.unwrap(), tint)
+        };
+        let pos = draw(false, vec![]).0.rect.center();
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        assert_eq!(draw(false, vec![Event::PointerMoved(pos)]).1, 0);
+        assert_eq!(draw(false, vec![pointer(true)]).1, 0);
+        let pressed = draw(false, vec![]).1;
+        assert!((3..=7).contains(&pressed), "{pressed}");
+        let (released, on_release) = draw(false, vec![pointer(false)]);
+        assert!(released.clicked() && on_release > pressed);
+        let (behind, held) = draw(true, vec![]);
+        assert!(!behind.enabled() && held > on_release);
+        for _ in 0..44 {
+            let _ = draw(true, vec![]);
+        }
+        assert_eq!(draw(true, vec![]).1, 0);
+    }
+}
+
 fn pinned_frame(
     ctx: &Context,
     t: f64,
@@ -867,6 +927,49 @@ fn collapsed_glass_actions_never_steal_a_back_press_or_keyboard_focus() {
             assert_eq!(tiny.id, restored.id);
             assert_eq!(click(240., restored.rect.center()), [false, false, true]);
         }
+    }
+}
+
+#[test]
+fn tab_reaches_the_first_custom_control_before_and_after_title_collapse() {
+    for variant in 0..3 {
+        let ctx = Context::default();
+        let draw = |key: Option<egui::Key>, fraction| {
+            let mut result = None;
+            let events = key
+                .into_iter()
+                .map(|key| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect();
+            let _ = frame(&ctx, events, |ui| {
+                let mut back = None;
+                let mut nav = |slot: &mut Ui| back = Some(slot.button("Back"));
+                let bar = crate::TopAppBar::new("Page").collapsed_fraction(fraction);
+                let header = match variant {
+                    0 => bar.show(ui, nav, |_| {}),
+                    1 => bar.small().show(ui, nav, |_| {}),
+                    _ => GlassTopAppBar::new("Page")
+                        .collapsed_fraction(fraction)
+                        .show(ui, |slot| nav(slot), |_| {}),
+                };
+                result = Some((header, back.unwrap()));
+            });
+            result.unwrap()
+        };
+        let (header, back) = draw(Some(egui::Key::Tab), 0.);
+        assert!(back.has_focus());
+        assert!(header.sense.senses_click() && !header.sense.is_focusable());
+        let (header, back) = draw(Some(egui::Key::Enter), 1.);
+        assert!(back.clicked() && !header.clicked());
+
+        ctx.options_mut(|opts| opts.screen_reader = true);
+        let (header, _) = draw(None, 1.);
+        assert!(header.sense.is_focusable());
     }
 }
 

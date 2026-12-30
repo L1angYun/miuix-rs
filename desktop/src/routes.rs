@@ -316,6 +316,12 @@ impl Routes {
         self.nav.current() == Some(&"Home")
     }
 
+    // AppNavHost's opaque transitions compose the covered neighbour at
+    // depth one. The desktop shell skips painting it when fully occluded.
+    pub(crate) fn retains_home(&self) -> bool {
+        self.display.driver().depth() <= 1.
+    }
+
     fn transition_shield(&self) -> bool {
         self.block_input && self.display.driver().depth().fract() != 0.
     }

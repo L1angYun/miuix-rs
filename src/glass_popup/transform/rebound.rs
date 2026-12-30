@@ -22,7 +22,7 @@ pub(in crate::glass_popup) struct Rebound {
     value: Vec2,
     velocity: Vec2,
     last: f64,
-    running: bool,
+    started: Option<f64>,
 }
 
 fn key(memory: Id) -> Id {
@@ -38,16 +38,16 @@ impl<'a> Options<'a> {
         Some((self.anchor?, data.remove_temp(key(memory))?))
     }
 
-    pub(in crate::glass_popup) fn start_rebound(&self, memory: Id, state: &Reveal) {
-        let (Some(anchor), Some(motion), Some(picture), Some(last)) =
-            (self.anchor, &state.transform, &state.picture, state.last)
-        else {
-            return;
-        };
+    pub(in crate::glass_popup) fn prepare_rebound(
+        &self,
+        state: &Reveal,
+    ) -> Option<(&'a GlassPopupAnchor, Rebound)> {
+        let anchor = self.anchor?;
+        let motion = state.transform.as_ref()?;
         let start = origin(&anchor.response);
-        let end = picture.replay;
+        let end = state.picture.as_ref()?.replay;
         if !start.is_positive() || !end.is_positive() || !start.is_finite() || !end.is_finite() {
-            return;
+            return None;
         }
         let mut rebound = Rebound {
             factors: (end.size() / start.size() - Vec2::splat(1.)).max(Vec2::ZERO),
@@ -57,8 +57,8 @@ impl<'a> Options<'a> {
                 state.back.popup_fraction(motion.center),
             ),
             velocity: motion.close_velocity * state.back.rebound_momentum(),
-            last,
-            running: false,
+            last: state.last?,
+            started: None,
         };
         // Each axis of motion starts only if the spring has crossed its
         // resting point or still carries closing momentum.
@@ -69,21 +69,21 @@ impl<'a> Options<'a> {
                 rebound.velocity[axis] = 0.;
             }
         }
-        rebound.paint(anchor, memory);
+        Some((anchor, rebound))
     }
 }
 
 impl Rebound {
     fn advance(&mut self, now: f64) {
-        let dt = (now - self.last).clamp(0., 1.) as f32;
-        if dt <= 0. {
+        if now <= self.last {
             return;
         }
-        self.last = now;
         // Animatable's first distinct frame after snapTo is play time zero.
-        if !std::mem::replace(&mut self.running, true) {
-            return;
-        }
+        // As in the panel spring, truncate total play time, not each delta.
+        let start = *self.started.get_or_insert(now);
+        let millis = |time: f64| ((time - start).max(0.) * 1e9).round() as u64 / 1_000_000;
+        let dt = (millis(now) - millis(self.last)).min(1000) as f32 * 0.001;
+        self.last = now;
         spring(&mut self.value.x, &mut self.velocity.x, dt, 0., 0.8, 0.28);
         spring(&mut self.value.y, &mut self.velocity.y, dt, 0., 0.8, 0.4);
     }
@@ -213,6 +213,98 @@ mod tests {
     use crate::glass_popup::{GlassTransformPopup, MenuOptions, reveal_key};
     use egui::{CentralPanel, Color32, Context, Mesh, Popup, Pos2, RawInput, Sense};
     use std::cell::Cell;
+
+    #[test]
+    fn a_reentrant_open_uses_the_original_button_and_rebounds_stay_in_their_viewport() {
+        use crate::{DropdownEntry, DropdownItem, GlassIconDropdownMenu};
+        use egui::ViewportId;
+        const INK: Color32 = Color32::from_rgb(41, 173, 117);
+
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let root = ViewportId::ROOT;
+        let child = ViewportId::from_hash_of("second menu");
+        let finished = Cell::new(0);
+        let frame = |viewport_id, time, open, child_present| {
+            let mut input = RawInput {
+                viewport_id,
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 720.))),
+                ..Default::default()
+            };
+            if child_present {
+                input.viewports.entry(child).or_default().parent = Some(root);
+            }
+            let mut memory = Id::NULL;
+            let mut button = Rect::NOTHING;
+            let output = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = GlassPopupAnchor::show(ui, |ui| {
+                        let hit = ui.allocate_response(vec2(40., 40.), Sense::click());
+                        let mut mesh = Mesh::default();
+                        mesh.add_colored_rect(hit.rect, INK);
+                        ui.painter().add(Shape::mesh(mesh));
+                        hit
+                    });
+                    button = anchor.response.rect;
+                    memory = reveal_key(ctx, Popup::default_response_id(&anchor.response));
+                    let items = [DropdownItem::new("One"), DropdownItem::new("Two")];
+                    let entry = DropdownEntry::new(&items);
+                    GlassIconDropdownMenu::from_entry("...", "Actions", &entry)
+                        .open(open)
+                        .on_dismiss_finished(|| {
+                            finished.set(finished.get() + 1);
+                            if finished.get() == 1 {
+                                let replacement =
+                                    GlassIconDropdownMenu::from_entry("...", "Actions", &entry)
+                                        .open(true)
+                                        .show_anchored(&anchor);
+                                assert!(replacement.expanded);
+                            }
+                        })
+                        .show_anchored(&anchor);
+                });
+            });
+            let mut ink = Rect::NOTHING;
+            for job in ctx.tessellate(output.shapes, output.pixels_per_point) {
+                if let Primitive::Mesh(mesh) = job.primitive {
+                    for v in mesh.vertices {
+                        if v.color == INK {
+                            ink.extend_with(v.pos);
+                        }
+                    }
+                }
+            }
+            (memory, button, ink)
+        };
+        let retained = |memory| ctx.data(|d| d.get_temp::<Rebound>(key(memory)).is_some());
+        let cycle = |viewport, start: f64| {
+            frame(viewport, start, true, true);
+            frame(viewport, start + 1., true, true);
+            frame(viewport, start + 2., false, true);
+            frame(viewport, start + 2.25, false, true);
+            frame(viewport, start + 2.266_666_667, false, true)
+        };
+        let (first, original, copy) = cycle(root, 0.);
+        assert_eq!(finished.get(), 1);
+        assert_eq!(
+            copy, original,
+            "the new menu cannot inherit the previous recoil"
+        );
+        assert!(!retained(first));
+        let (other, _, _) = cycle(child, 3.);
+        let (again, button, painted) = cycle(root, 6.);
+        assert_eq!(finished.get(), 3);
+        assert_eq!(again, first);
+        assert_ne!(other, first);
+        assert_ne!(button, painted);
+        assert!(retained(other) && retained(again));
+        frame(root, 8.28, false, false);
+        assert!(!retained(other) && retained(again));
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert!(!retained(again));
+        assert_eq!(finished.get(), 3);
+    }
 
     #[test]
     fn anchor_inherits_visible_motion_without_retaining_the_popup() {
@@ -351,9 +443,15 @@ mod tests {
             };
             check(painted, value);
             check(frame(2. + 17. * tick, false, 0.).1, value);
-            spring(&mut value.x, &mut velocity.x, tick as f32, 0., 0.8, 0.28);
-            spring(&mut value.y, &mut velocity.y, tick as f32, 0., 0.8, 0.4);
+            spring(&mut value.x, &mut velocity.x, 0.016, 0., 0.8, 0.28);
+            spring(&mut value.y, &mut velocity.y, 0.016, 0., 0.8, 0.4);
             check(frame(2. + 18. * tick, false, 0.).1, value);
+            if preview == 0.75 {
+                // The second interval completes 33 ms of play, not 32 ms.
+                spring(&mut value.x, &mut velocity.x, 0.017, 0., 0.8, 0.28);
+                spring(&mut value.y, &mut velocity.y, 0.017, 0., 0.8, 0.4);
+                check(frame(2. + 19. * tick, false, 0.).1, value);
+            }
             let reopen = preview == 0.;
             if preview == 0.5 {
                 ctx.style_mut(|style| style.animation_time = 0.);

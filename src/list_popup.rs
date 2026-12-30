@@ -20,6 +20,7 @@
 //! }
 //! ```
 
+mod inert;
 mod layout;
 mod lifecycle;
 mod motion;
@@ -27,9 +28,13 @@ mod recording;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use inert::inert_popup_ui;
+pub use inert::paint_inert_popup;
 pub use layout::{ListPopupAlign, PopupPosition, PopupPositionProvider};
 pub(crate) use layout::{pivot, safe_bounds, valid_margins};
-pub(crate) use lifecycle::{store_popup_state, store_popup_with_input, viewport_key};
+pub(crate) use lifecycle::{
+    store_popup_state, store_popup_with_input, take_window_pass, viewport_key,
+};
 pub(crate) use motion::{Motion, fade};
 pub(crate) use recording::{RecordedRows, fit_recording, replay_rows};
 
@@ -209,7 +214,30 @@ impl<'a> ListPopup<'a> {
         self
     }
 
-    /// Constrain the overlay to a nested scaffold or a safe area in screen coordinates.
+    /// Limit the popup and the overlay dismiss area to the nearest [crate::Scaffold].
+    /// The default host is the whole viewport. Passing the trigger's UI here
+    /// accounts for translated and scaled panes. Any explicit [Self::bounds]
+    /// still apply. Without a scaffold the current bounds stay unchanged.
+    ///
+    /// ```
+    /// fn local_actions(ui: &mut egui::Ui) {
+    ///     let anchor = ui.button("Actions");
+    ///     miuix::OverlayListPopup::new_in(ui, &anchor)
+    ///         .in_scaffold(ui)
+    ///         .show(|ui| { ui.label("Local actions"); });
+    /// }
+    /// ```
+    pub fn in_scaffold(self, ui: &Ui) -> Self {
+        if let Some(bounds) = crate::menus::scaffold_bounds(ui) {
+            self.bounds(bounds)
+        } else {
+            self
+        }
+    }
+
+    /// Constrain the popup and dimming to a scaffold or safe area in screen coordinates.
+    /// In [Self::window] mode a tap in the surrounding frame still dismisses
+    /// the popup, even with dimming disabled.
     pub fn bounds(mut self, rect: Rect) -> Self {
         self.bounds = self.bounds.intersect(rect);
         self
@@ -219,7 +247,13 @@ impl<'a> ListPopup<'a> {
         Host::new(
             &self.anchor.ctx,
             Popup::default_response_id(self.anchor),
-            self.bounds,
+            // WindowComponentHost catches frame padding outside its clipped
+            // content. A local overlay only owns its own scaffold.
+            if self.window {
+                self.anchor.ctx.screen_rect()
+            } else {
+                self.bounds
+            },
             self.window,
         )
     }
@@ -337,7 +371,8 @@ impl<'a> ListPopup<'a> {
             // click in another scaffold never reached this popup's backdrop.
             let outside = host.tap(ctx).is_some_and(|p| {
                 state.picture.as_ref().is_some_and(|picture| {
-                    !picture.layout.reveal(state.motion.values().0).1.contains(p)
+                    !self.bounds.contains(p)
+                        || !picture.layout.reveal(state.motion.values().0).1.contains(p)
                 })
             });
             if back || outside {
@@ -367,7 +402,7 @@ impl<'a> ListPopup<'a> {
             state.motion.update(now, true, self.back, animate);
             let mut measured = state.first_eight.take().filter(|_| limit_rows);
             if let Some((out, close)) =
-                self.layout(id, layer, &mut state, measured.map(|size| size.y), |ui| {
+                self.layout(host, &mut state, measured.map(|size| size.y), |ui| {
                     content(ui, &mut measured)
                 })
             {
@@ -410,20 +445,7 @@ impl<'a> ListPopup<'a> {
                 ctx.set_transform_layer(layer, TSTransform::IDENTITY);
             }
             state.picture.as_ref()?;
-            if controlled
-                && was_visible
-                && allowed
-                && self.anchor.sense.is_focusable()
-                && !Popup::is_any_open(ctx)
-            {
-                self.anchor.request_focus();
-            } else if let Some(focused) = ctx.memory(|m| m.focused())
-                && ctx
-                    .read_response(focused)
-                    .is_some_and(|r| r.layer_id == layer)
-            {
-                ctx.memory_mut(|m| m.surrender_focus(focused));
-            }
+            host.release_focus(self.anchor, None, controlled && was_visible && allowed);
             if (was_open || response.is_some())
                 && allowed
                 && !external_close
@@ -469,13 +491,13 @@ impl<'a> ListPopup<'a> {
 
     fn layout<R>(
         &self,
-        id: Id,
-        layer: LayerId,
+        host: Host,
         state: &mut State,
         row_height_limit: Option<f32>,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> Option<(InnerResponse<R>, bool)> {
         let ctx = &self.anchor.ctx;
+        let Host { id, layer, .. } = host;
         let popup = Popup::from_response(self.anchor).id(layer.id);
         let anchor = popup.get_anchor_rect()?;
         let placement = MenuPlacement::new(anchor, self.bounds)
@@ -528,12 +550,12 @@ impl<'a> ListPopup<'a> {
                 let (transform, visible) = layout.reveal(progress);
                 ctx.set_transform_layer(layer, transform);
                 let local = transform.inverse();
-                let host = local * self.bounds;
-                ui.set_clip_rect(host);
-                crate::menus::block_popup_background(ui, id, host);
+                let backdrop = local * host.bounds;
+                ui.set_clip_rect(backdrop);
+                crate::menus::block_popup_background(ui, id, backdrop);
                 // Scale the pointer coordinates with the drawing, and clip the
                 // row hit rectangles to the same directional reveal band.
-                ui.shrink_clip_rect(local * visible);
+                ui.shrink_clip_rect(local * visible.intersect(self.bounds));
                 // The surface and rows share the same alpha track.
                 ui.set_opacity(1.);
                 ui.spacing_mut().item_spacing.y = 0.;

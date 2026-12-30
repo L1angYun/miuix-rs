@@ -1,12 +1,12 @@
 # 迁移范围与实测记录
 
-B21 的源码基准是 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
+B22 的源码基准是 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。组件库用 Rust 和 egui 实现交互与布局，桌面示例用 Tauri 2 创建原生窗口，wgpu 和 WGSL 负责绘制。运行时不创建 WebView，无需 JVM 或 Node.js。Rust 移植采用 [GPL-3.0-only](../LICENSE)，上游版权与改写说明见 [NOTICE](../NOTICE) 和 [Apache-2.0 原文](../licenses/Apache-2.0.txt)。
 
-[组件对照表](COVERAGE.md)列出入口与缺口，[桌面对照](DESKTOP.md)和[手势回放](GESTURES.md)记录两端实测，[迭代记录](ITERATIONS.md)和[性能记录](PERFORMANCE.md)说明验证条件。[手机截图数据](#截图比较)同样来自 B21。新增的 [TextFieldPreference](#文本输入偏好行) 已纳入[控件关键帧](CONTROLS.md)。复测时请核对上游提交、渲染程序摘要和输入轨迹。
+[组件对照表](COVERAGE.md)列出入口与缺口，[桌面对照](DESKTOP.md)和[手势回放](GESTURES.md)记录两端实测，[迭代记录](ITERATIONS.md)和[性能记录](PERFORMANCE.md)说明验证条件。[手机截图数据](#截图比较)同样来自 B22。新增的 [TextFieldPreference](#文本输入偏好行) 已纳入[控件关键帧](CONTROLS.md)。复测时请核对上游提交、渲染程序摘要和输入轨迹。
 
 ## 默认导航
 
-[上游 AppContent.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/example/shared/src/commonMain/kotlin/AppContent.kt#L794-L833)和[桌面底栏](../desktop/src/demo/bottom.rs)在窄屏默认使用 [GlassNavigationBar](../src/glass.rs)。Home、Icon、Color、TextStyle 和 Settings 依次使用 HomeFill、Photos、DecorationMaintenance、Book 和 SettingsFill 图标。胶囊左右各留 24 个逻辑像素，最小高度 54，桌面默认底距 21。长标签可折成两行。
+[上游 AppContent.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/AppContent.kt#L794-L833)和[桌面底栏](../desktop/src/demo/bottom.rs)在窄屏默认使用 [GlassNavigationBar](../src/glass.rs)。Home、Icon、Color、TextStyle 和 Settings 依次使用 HomeFill、Photos、DecorationMaintenance、Book 和 SettingsFill 图标。胶囊左右各留 24 个逻辑像素，最小高度 54，桌面默认底距 21。长标签可折成两行。
 
 [槽位布局](../src/glass/layout.rs)让绘制和命中测试共用物理像素边界。图标和标签各自在图文列中居中，标签累加字形前进宽度后统一取整。1.75 倍缩放时，若列宽和槽宽奇偶不同，直接在槽内居中会差 1 个物理像素。贴底栏也按物理像素分配槽宽和安全区。
 
@@ -55,7 +55,7 @@ B21 的源码基准是 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix
 | 上游 | Rust 代码和可操作内容 | 仍有差异 |
 | --- | --- | --- |
 | miuix-ui | [控件](../src/controls.rs)、[输入和独立搜索清除按钮](../src/input.rs)、[基础组件](../src/surfaces.rs)、[并发消息](../src/surfaces/snackbar.rs)、[文本](../src/text.rs)、[图标](../src/icon.rs)、[列表弹窗](../src/list_popup.rs)、[横纵滚动条](../src/scaffold/scrollbar.rs)、[布局和下拉刷新](../src/scaffold.rs)、[滚轮](../src/pickers.rs)、[底部弹层](../src/sheets.rs)、[14 个文字样式](../src/typography.rs)、[色彩转换](../src/color_space.rs)、[颜色选择器和调色板](../src/color.rs)、[下沉和倾斜反馈](../src/press_feedback.rs) | 字体塑形、触控惯性和部分提示框仍需对照。倾斜变换只处理网格顶点，不变换自定义绘制回调 |
-| miuix-icons-symbol | [919 个轮廓](../src/symbols/outlines.rs)、[光栅化及字重插值](../src/symbols.rs)，支持 150–700 字重。[示例](../desktop/src/demo.rs)在桌面模式启用矢量覆盖，`--readme` 保留面积覆盖 | 字重主节点有遍历测试，中间字重未逐个做像素对照 |
+| miuix-icons-symbol | [920 个轮廓](../src/symbols/outlines.rs)、[光栅化及字重插值](../src/symbols.rs)，支持 150–700 字重。[示例](../desktop/src/demo.rs)在桌面模式启用矢量覆盖，`--readme` 保留面积覆盖 | 字重主节点有遍历测试，中间字重未逐个做像素对照 |
 | miuix-core / miuix-squircle | [几何](../src/geometry.rs)、[圆角作用域](../src/theme/squircle.rs)、[主题](../src/theme.rs)、[53 个颜色角色及动态配色](../src/theme/scheme.rs)、[动画](../src/motion.rs)、[缓动和弹簧](../src/easing.rs) | 圆角偏好只作用于读取该偏好的组件。独立绘制的纹理和 GPU 回调由宿主管理 |
 | miuix-blur / miuix-material | [wgpu 渲染](../desktop/src/gpu.rs)、[背景捕获](../desktop/src/blur.rs)、[WGSL](../desktop/src/blur.wgsl)、[示例参数](../desktop/src/effects.rs)、[软件背景裁剪](../src/backdrop/clip.rs) | GPU 示例有六种预设，软件材质提供 [35 组预设](../src/glass_style/presets.rs)。两条路径的折射、抗锯齿及前景隔离仍有差异，未接入设备倾斜传感器 |
 | miuix-glass | [底栏](../src/glass.rs)、[尾部按钮布局](../src/glass_actions/navigation_layout.rs)、[可折叠侧栏](../src/glass_rail.rs)、[表面、卡片和图标按钮](../src/material.rs)、[标签和输入框](../src/glass_controls.rs)、[操作栏与工具栏](../src/glass_actions.rs)、[对话框](../src/glass_dialog.rs)、[搜索栏](../src/glass_search.rs)、[顶栏](../src/glass_top_app_bar.rs)、[底部面板](../src/glass_bottom_sheet.rs)、[形变弹窗](../src/glass_popup/transform.rs)、[二级菜单](../src/glass_secondary_popup.rs)、[按压效果](../src/glass_press.rs)、[交互示例](../desktop/src/glass_page.rs) | 底部面板与普通面板共用手势和动画状态。形变弹窗已分离位置、尺寸、图标与菜单内容的透明度和模糊。锚点回弹和多级菜单转场仍需逐帧对照 |
@@ -81,14 +81,14 @@ B21 的源码基准是 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix
 | [导航栏](../src/navigation.rs)、[普通标签](../src/surfaces/tabs.rs)和[玻璃标签](../src/glass_controls/tabs.rs) | 仍可传入可变选中索引。启用 `controlled(true)` 后，应用自行更新索引。`on_select` 报告用户激活，包括再次点击。程序改写索引不触发回调。`TabRowState` 单独保存普通标签的滚动位置 |
 | [列表弹窗](../src/list_popup.rs)和[独立下拉菜单](../src/menus/dropdown_popup.rs) | `open(&mut bool)` 保留锚点切换。`visible(bool)` 由调用方触发并决定是否接受关闭请求。`ListPopup` 保留 `margins(Vec2)`，新增 `margin_sides` 与 `position_provider`。自定义位置仍受宿主范围约束 |
 | [玻璃按钮](../src/material.rs) | 图标按钮与浮动操作按钮的内容类型有默认值。原构造方式仍可用。`custom` 接收可访问名称和闭包，闭包类型由编译器推断。`clip_content(true)` 将前景网格也裁到材质轮廓内，GPU 回调仍使用矩形裁剪 |
-| [圆角设置](../src/theme/squircle.rs) | 对照 [LocalSquircleEnabled.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-squircle/src/commonMain/kotlin/top/yukonga/miuix/kmp/squircle/LocalSquircleEnabled.kt#L22)，`Squircle::new(false).scope` 可在子树内改用圆弧角。最近一层生效，控件显式设置优先。独立列表弹窗用 `ListPopup::new_in` 继承所属 UI 的偏好 |
+| [圆角设置](../src/theme/squircle.rs) | 对照 [LocalSquircleEnabled.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-squircle/src/commonMain/kotlin/top/yukonga/miuix/kmp/squircle/LocalSquircleEnabled.kt#L22)，`Squircle::new(false).scope` 可在子树内改用圆弧角。最近一层生效，控件显式设置优先。独立列表弹窗用 `ListPopup::new_in` 继承所属 UI 的偏好 |
 | [普通输入框](../src/input/field.rs)与[玻璃输入框](../src/glass_controls/field.rs) | 切换明文显示用 `password_with_visibility(visible)`，明文状态仍限单行，禁止复制和剪切。`password(false)` 会退出密码模式。切换可见性保留撤销记录，密码历史不随外部 `TextEditState` 迁移，见[编辑测试](../src/input/field/tests/clipboard_history.rs) |
 
 ### 背景采样和玻璃面板
 
-对照 [DrawBackdropModifier.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-blur/src/commonMain/kotlin/top/yukonga/miuix/kmp/blur/DrawBackdropModifier.kt#L1267-L1319)，滤镜输入范围与最终可见区域分开计算。底栏转场时以完整轮廓确定采样网格。[共享背景](../desktop/src/blur/bands.rs)合并相邻采样区并保留滤镜边界。[桌面渲染器](../desktop/src/blur.rs)按绘制次序处理独立背景、导航裁剪和弹层重新采样。降采样时跳过细微防色带噪声，预算允许时在放大后添加较强颗粒。[软件玻璃](../src/glass_effect.rs)在模糊分辨率计算调色与折射，再双线性还原。
+对照 [DrawBackdropModifier.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-blur/src/commonMain/kotlin/top/yukonga/miuix/kmp/blur/DrawBackdropModifier.kt#L1267-L1319)，滤镜输入范围与最终可见区域分开计算。底栏转场时以完整轮廓确定采样网格。[共享背景](../desktop/src/blur/bands.rs)合并相邻采样区并保留滤镜边界。[桌面渲染器](../desktop/src/blur.rs)按绘制次序处理独立背景、导航裁剪和弹层重新采样。降采样时跳过细微防色带噪声，预算允许时在放大后添加较强颗粒。[软件玻璃](../src/glass_effect.rs)在模糊分辨率计算调色与折射，再双线性还原。
 
-对照 [GlassBottomSheet.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassBottomSheet.kt#L184-L204)，[半屏和全屏示例](../desktop/src/routes/sheets.rs)均用 `GlassIconButton`。静态标题栏只保留图标，滚动标题栏随内容滚动显示按钮材质。[渐进模糊](../src/glass_bottom_sheet/header.rs)先采集面板与正文，再叠加从 36% 渐隐到透明的 `surfaceContainer`。缺少渐进纹理时用面板底色渐变。
+对照 [GlassBottomSheet.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-glass/src/commonMain/kotlin/top/yukonga/miuix/kmp/glass/GlassBottomSheet.kt#L184-L204)，[半屏和全屏示例](../desktop/src/routes/sheets.rs)均用 `GlassIconButton`。静态标题栏只保留图标，滚动标题栏随内容滚动显示按钮材质。[渐进模糊](../src/glass_bottom_sheet/header.rs)先采集面板与正文，再叠加从 36% 渐隐到透明的 `surfaceContainer`。缺少渐进纹理时用面板底色渐变。
 
 ### 输入和基础控件
 
@@ -102,7 +102,7 @@ B21 的源码基准是 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix
 
 ### 文本输入偏好行
 
-打开 Home → Preferences 或用 `--route=Preferences` 启动。按[上游分组顺序](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/example/shared/src/commonMain/kotlin/ComponentPage.kt#L115-L128)，在 Arrow 和 Dropdown 之间找到 TextFieldPreference 卡片。[网络设置示例](../desktop/src/examples.rs)与 [TextFieldSection.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/example/shared/src/commonMain/kotlin/component/TextFieldSection.kt#L74-L123) 用同一组标题和占位符。前四行的初值均为空。
+打开 Home → Preferences 或用 `--route=Preferences` 启动。按[上游分组顺序](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/ComponentPage.kt#L115-L128)，在 Arrow 和 Dropdown 之间找到 TextFieldPreference 卡片。[网络设置示例](../desktop/src/examples.rs)与 [TextFieldSection.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/component/TextFieldSection.kt#L74-L123) 用同一组标题和占位符。前四行的初值均为空。
 
 | 行 | 占位符或初值 | 操作 |
 | --- | --- | --- |
@@ -112,7 +112,7 @@ B21 的源码基准是 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix
 | DNS 1 (unless overridden by Private DNS) | `8.8.8.8` | 标题可换行，Enter 结束编辑 |
 | Disabled | 初值 `Text` | 点击后不获取焦点，不能编辑 |
 
-[上游 TextFieldPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/TextFieldPreference.kt#L58-L174) 把标题宽度限制为整行宽度的一半。[Rust 控件](../src/input/preference.rs)将剩余宽度留给单行编辑器。文字和占位符按布局方向靠末端，数字也遵循这个规则。点击标题或内边距会聚焦同一个编辑器。`ui.add(TextFieldPreference::new(title, &mut value))` 返回 `Response`，其 `id` 对应编辑器，`rect` 覆盖整行。动态列表应使用稳定的 `id`，可用 `state` 传入 `TextEditState`。
+[上游 TextFieldPreference.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-preference/src/commonMain/kotlin/top/yukonga/miuix/kmp/preference/TextFieldPreference.kt#L58-L174) 把标题宽度限制为整行宽度的一半。[Rust 控件](../src/input/preference.rs)将剩余宽度留给单行编辑器。文字和占位符按布局方向靠末端，数字也遵循这个规则。点击标题或内边距会聚焦同一个编辑器。`ui.add(TextFieldPreference::new(title, &mut value))` 返回 `Response`，其 `id` 对应编辑器，`rect` 覆盖整行。动态列表应使用稳定的 `id`，可用 `state` 传入 `TextEditState`。
 
 - [编辑器](../src/input/preference/editor.rs)支持 `read_only(true)` 下选中和复制，`enabled(false)` 会释放焦点。`input_transformation` 处理插入内容，包含粘贴和输入法提交。`PreferenceKeyboardType::Number` 只向宿主提示键盘类型，示例不校验网络地址或数字。
 - `PreferenceImeAction::Next` 默认移到同一视口、同一图层内随后绘制的可编辑偏好行。`next_focus` 可指定其他目标。`Default` 和 `Done` 结束编辑。`on_keyboard_action` 先执行，若回调已经移动焦点，控件保留该选择。宿主在绘完表单后可调用 `PreferenceKeyboardOptions::focused(ctx)`。在顶层 `Context::run` 返回后立即使用 `PreferenceKeyboardOptions::after_run(ctx, viewport)` 读取最后一轮布局的设置，光标位置取自同一帧的 `platform_output.ime`。
@@ -149,11 +149,11 @@ Home → Dialog 可试用[普通、宽版、居中和玻璃对话框](../desktop
 
 ### 局部遮罩和底部面板
 
-对照 [OverlayDialog.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/overlay/OverlayDialog.kt#L55-L96) 和 [BottomSheetContentLayout.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L118-L161)，对话框和底部面板的普通、玻璃两种样式都可用 `render_in_root_scaffold(false)` 配合 `show_in_ui`。默认覆盖根视口。仅传 `Context` 或找不到所属 Scaffold 时仍按视口处理。支持独立窗口的组件在窗口模式下也使用视口。
+对照 [OverlayDialog.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/overlay/OverlayDialog.kt#L55-L96) 和 [BottomSheetContentLayout.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/BottomSheetContentLayout.kt#L118-L161)，对话框和底部面板的普通、玻璃两种样式都可用 `render_in_root_scaffold(false)` 配合 `show_in_ui`。默认覆盖根视口。仅传 `Context` 或找不到所属 Scaffold 时仍按视口处理。支持独立窗口的组件在窗口模式下也使用视口。
 
 - [对话框宿主](../src/dialog/host.rs)将遮罩与点击范围限制在最近的 Scaffold，包括该面板自己的工具栏。相邻面板仍可点击，外部标题栏和键盘占位不会重复扣除。局部面板完全被裁掉时不会提升到根视口。打开和退场期间保持所属 UI 标识稳定，见[局部焦点和遮罩测试](../src/dialog/host/tests.rs)。
 - [BottomSheet](../src/sheets.rs) 的 `window_bounds` 按屏幕坐标进一步限制客户区。[GlassBottomSheet](../src/glass_bottom_sheet.rs) 复用该宿主，背景纹理仍按屏幕坐标采样。`scroll_bar_visibility` 只控制滚动条显示。测试覆盖[局部面板移动、覆盖区与焦点](../src/sheets/pane_tests.rs)，以及[拖动被打断后重新接管](../src/sheets/interaction_tests.rs)。
-- Home → BottomSheet 可比较普通、全屏玻璃、半屏玻璃和独立窗口。手柄与正文滚动交接后按末段速度和位移决定关闭或回弹。[松手测试](../src/sheets/velocity_tests.rs)分别检查加速、反向、停顿和释放采样。弹簧以松手帧为零，按累计整毫秒采样，普通与玻璃面板沿用各自的[运动参数](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/SheetMotion.kt#L62-L80)。
+- Home → BottomSheet 可比较普通、全屏玻璃、半屏玻璃和独立窗口。手柄与正文滚动交接后按末段速度和位移决定关闭或回弹。[松手测试](../src/sheets/velocity_tests.rs)分别检查加速、反向、停顿和释放采样。弹簧以松手帧为零，按累计整毫秒采样，普通与玻璃面板沿用各自的[运动参数](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/layout/SheetMotion.kt#L62-L80)。
 
 `--dialog-snapshots` 在 735 × 1470、840 × 480 和 1024 × 720 三种尺寸下使用明暗两套主题。Preferences 分组和独立页面的 24 项长列表各记录进入、中间、展开、选中、退出和恢复六帧，共 72 张离屏 GPU 图。检查包含末项位置、Done 按钮和窗口请求。
 
@@ -172,9 +172,9 @@ Home → Dialog 可试用[普通、宽版、居中和玻璃对话框](../desktop
 - [来源录制](../src/nav/source.rs)为[形变转场](../src/nav/renderer.rs)保留图形，返回终点取当前可见位置。返回开始时来源已在屏外则从中心收缩，途中离开则保留最近位置并淡出。[GPU 合成](../desktop/src/gpu.rs)分别裁剪上层与来源，支持凹轮廓。动态宽高比、多个来源竞争和变换中点击仍需核对。
 - [NavDisplay](../src/nav/display.rs) 在退场途中重新推入唯一键时复用页面状态，重复键仍有独立实例。`set_on_back` 接管离散返回、预测返回提交和滑动提交。回调可保留栈或弹出多项，根页与取消手势不触发回调。`clear_on_back` 恢复单次出栈。
 - [NavDisplayEffects](../src/nav/display/effects.rs) 分别控制圆角、遮罩、底色与转场中输入。自行遍历 `layers` 的宿主需绘制背景并处理各层裁剪。默认裁剪当前层的 egui 网格，含自定义 GPU 回调的页面需先将同一层合成后再裁剪。
-- [NavMotion](../src/nav/motion.rs) 分开配置提交、取消与程序切页。默认提交和取消的弹簧刚度为 300，见[NavDriver.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-nav/src/commonMain/kotlin/top/yukonga/miuix/kmp/nav/runtime/NavDriver.kt#L73-L82)。[跨窗事件桥](../src/nav/display/window.rs)按来源窗口焦点和缩放处理返回，失焦时取消。嵌套栈优先由活动页内层处理返回，见[手势测试](../src/nav/gesture_tests.rs)。
+- [NavMotion](../src/nav/motion.rs) 分开配置提交、取消与程序切页。默认提交和取消的弹簧刚度为 300，见[NavDriver.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-nav/src/commonMain/kotlin/top/yukonga/miuix/kmp/nav/runtime/NavDriver.kt#L73-L82)。[跨窗事件桥](../src/nav/display/window.rs)按来源窗口焦点和缩放处理返回，失焦时取消。嵌套栈优先由活动页内层处理返回，见[手势测试](../src/nav/gesture_tests.rs)。
 - `NavController::try_save_state_with` 和 `try_restore_state_with` 使用应用传入的编解码函数[保存和恢复有序路由](../src/nav/snapshot.rs)。解码失败保留原栈。示例不会自动写入用户目录。
-- 对照 [NavTransition.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-nav/src/commonMain/kotlin/top/yukonga/miuix/kmp/nav/transition/NavTransition.kt#L56-L86)，[自定义转场](../src/nav/transition.rs)按页面深度、视口、手势和速度返回横纵位移比例与透明度。可另配遮罩、运动参数和下层保留深度。`NavTransitionSpec` 区分入栈、出栈和预测返回。手势取消和松手后的动画沿用预测返回策略。[连续返回测试](../src/nav/display/transition_tests.rs)检查上一页退出完成的同帧再次返回时，采用新栈顶的运动参数。
+- 对照 [NavTransition.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-nav/src/commonMain/kotlin/top/yukonga/miuix/kmp/nav/transition/NavTransition.kt#L56-L86)，[自定义转场](../src/nav/transition.rs)按页面深度、视口、手势和速度返回横纵位移比例与透明度。可另配遮罩、运动参数和下层保留深度。`NavTransitionSpec` 区分入栈、出栈和预测返回。手势取消和松手后的动画沿用预测返回策略。[连续返回测试](../src/nav/display/transition_tests.rs)检查上一页退出完成的同帧再次返回时，采用新栈顶的运动参数。
 - 嵌套页面的[手势起点](../src/nav/display/presentation_tests.rs)必须在可见裁剪区，进度按完整页面行程计算。[跨窗返回测试](../src/nav/display/window/tests.rs)覆盖一次绘制间隔内失焦后立即恢复的情况。原手势已取消，随后到达的松手不会提交返回。
 
 ## 示例页面
@@ -201,7 +201,7 @@ Settings → About 显示本项目名称与 Cargo 版本。Theme Settings、Abou
 | Third Party Licenses → Miuix | 在[可独立滚动的对话框](../desktop/src/settings/licenses.rs)中显示 NOTICE 与 Apache-2.0 全文 |
 | Third Party Licenses → 任意依赖卡片 | 单击或聚焦后按 Enter 打开 crates.io 对应名称和版本的页面。松开鼠标时按住 Shift 可复制同一链接。若系统启动外部应用失败，[事件分发器](../desktop/src/events.rs)会尝试把链接写入剪贴板 |
 
-[上游 LicensePage.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/example/shared/src/commonMain/kotlin/LicensePage.kt#L124-L130) 读取上游依赖的项目网站。Rust 示例内置 [Windows x64 MSVC 默认特性的 Cargo 清单](../desktop/src/settings/licenses/windows.tsv)，按仅常规依赖、常规与构建共用、仅构建依赖分组，构建依赖含过程宏。每项显示版本和声明的许可证表达式。示例只打开两个固定地址和与清单精确匹配的版本链接。[点击与键盘测试](../desktop/src/settings/licenses/tests.rs)覆盖分组、换行、滚动后定位和复制。
+[上游 LicensePage.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/LicensePage.kt#L124-L130) 读取上游依赖的项目网站。Rust 示例内置 [Windows x64 MSVC 默认特性的 Cargo 清单](../desktop/src/settings/licenses/windows.tsv)，按仅常规依赖、常规与构建共用、仅构建依赖分组，构建依赖含过程宏。每项显示版本和声明的许可证表达式。示例只打开两个固定地址和与清单精确匹配的版本链接。[点击与键盘测试](../desktop/src/settings/licenses/tests.rs)覆盖分组、换行、滚动后定位和复制。
 
 更新 Cargo.lock 后可在 Windows x64 MSVC 上用 [generate-licenses.py](../tools/generate-licenses.py) 离线刷新清单。`python tools/generate-licenses.py --check` 只核对差异，需 Python 3.11 以上、`nightly-2026-11-03` 和已缓存的依赖。常规构建直接读取随仓库提交的清单。
 
@@ -215,9 +215,9 @@ Settings → About 显示本项目名称与 Cargo 版本。Theme Settings、Abou
 
 ## 截图比较
 
-以下是 **B21 实测**，程序 SHA-256 前缀 `016f3a78`，当时的[上游版本为 45e8c6b](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece)。上游 README 的[浅色](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece/assets/light)和[深色](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece/assets/dark)手机参考图从 `b461048` 到 `45e8c6b` 未变。手机安全区和采样时刻与[桌面基准](DESKTOP.md)不同。
+以下是 **B22 实测**，程序 SHA-256 前缀 `810a3d30`，当时的[上游版本为 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。上游 README 的[浅色](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/assets/light)和[深色](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/assets/dark)手机参考图从 `b461048` 到 `2cbbe81` 未变。手机安全区和采样时刻与[桌面基准](DESKTOP.md)不同。
 
-[参考图更新](https://github.com/compose-miuix-ui/miuix/commit/302bd32e811edee44f91095d6d8b87d26f68294b)后，上游调整了[高层容器颜色](https://github.com/compose-miuix-ui/miuix/commit/801c18a53e2039c50bf4b17c658635aaa763113a)，又将[主题设置顶距](https://github.com/compose-miuix-ui/miuix/commit/2e2ca71445b5114385e08d4f8f104937ca8c361f)从 12 dp 改为 8 dp。1.75 倍下预览因此上移 7 个像素。B21 跟随源码，保留与旧图的差异。
+[参考图更新](https://github.com/compose-miuix-ui/miuix/commit/302bd32e811edee44f91095d6d8b87d26f68294b)后，上游调整了[高层容器颜色](https://github.com/compose-miuix-ui/miuix/commit/801c18a53e2039c50bf4b17c658635aaa763113a)，又将[主题设置顶距](https://github.com/compose-miuix-ui/miuix/commit/2e2ca71445b5114385e08d4f8f104937ca8c361f)从 12 dp 改为 8 dp。1.75 倍下预览因此上移 7 个像素。B22 跟随源码，保留与旧图的差异。
 
 Windows x64 安装了 MiSans Regular、Medium、Demibold、Semibold 和 Bold，见[字重与测量](FONTS.md)。发布版 wgpu 离屏输出 720 × 1563、缩放 1.75 的图像，预留手机上下安全区，省略系统时钟、电池、信号和手势条。
 
@@ -235,15 +235,15 @@ Windows x64 安装了 MiSans Regular、Medium、Demibold、Semibold 和 Bold，�
 
 ### 关于页的采样时刻
 
-B21 的 [About](../desktop/src/settings/about.rs) 从零时刻启动，根据时间和滚动位置更新背景。主表采样于启动后 0.05 秒。更早版本固定配色并按主题偏移动画起点，所得 3.41 和 3.15 无法直接比较。
+B22 的 [About](../desktop/src/settings/about.rs) 从零时刻启动，根据时间和滚动位置更新背景。主表采样于启动后 0.05 秒。更早版本固定配色并按主题偏移动画起点，所得 3.41 和 3.15 无法直接比较。
 
 历史构建 B20 另用 `--snapshot-time=2.55` 截取浅色、`--snapshot-time=0.9333333333333333` 截取深色，主体误差为 7.10 和 5.08。上游未提供拍摄时刻，无法确认相位一致。
 
 ### 切换主题的对照实验
 
-[ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/example/shared/src/commonMain/kotlin/ColorPage.kt#L72-L77) 按颜色对象记住色块列表，[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/45e8c6bcea4263327036d525492ff8d17d427ece/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt#L29-L34) 原地更新这个对象。相邻页保留期间，切换系统主题立即更新卡片底色，色块列表等页面卸载后才重建。
+[ColorPage.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/example/shared/src/commonMain/kotlin/ColorPage.kt#L72-L77) 按颜色对象记住色块列表，[MiuixTheme.kt](https://github.com/compose-miuix-ui/miuix/blob/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-ui/src/commonMain/kotlin/top/yukonga/miuix/kmp/theme/MiuixTheme.kt#L29-L34) 原地更新这个对象。相邻页保留期间，切换系统主题立即更新卡片底色，色块列表等页面卸载后才重建。
 
-B21 切换后 50 ms 的 Color 页主体与底栏误差分别为浅入深 **4.80 / 22.80**、深入浅 **49.51 / 59.17**。取样时颜色仍在过渡，参考图没有操作记录，故与上表冷启动数据分开列出。
+B22 切换后 50 ms 的 Color 页主体与底栏误差分别为浅入深 **4.80 / 22.80**、深入浅 **49.51 / 59.17**。取样时颜色仍在过渡。再次以 `--switch-theme --snapshot-time=1` 从两种初始主题分别切换，1 秒后两组结果为 **3.75 / 4.86** 和 **48.70 / 45.20**。这些读数表明底栏下的内容和切换顺序会显著影响透出来的背景。上游手机图没有操作记录，无法确认是哪种路径，故与上表冷启动数据分开列出。
 
 Icon 页按符号名排序，包含参考图首屏未展示的 Abstract 和 Ac。TextStyle 页的行高、字距和换行与 Compose 有差异。合成触控板事件不能替代实体设备逐帧对照。
 
@@ -253,7 +253,7 @@ Icon 页按符号名排序，包含参考图首屏未展示的 Abstract 和 Ac�
 
 ```sh
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout 45e8c6bcea4263327036d525492ff8d17d427ece
+git -C ../miuix-upstream checkout 2cbbe8106ba3213f2bbd5d23015d24f99b8599cb
 cargo run --release --locked -p miuix-desktop -- --bar-snapshots target/bar-frames
 python tools/bar-gallery.py target/bar-frames --html target/bars.html
 cargo run --release --locked -p miuix-desktop -- --bar-visibility target/visibility

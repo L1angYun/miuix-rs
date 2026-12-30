@@ -20,6 +20,9 @@ use egui::{
     epaint::Primitive, layers::ShapeIdx, pos2, vec2,
 };
 
+mod pressable;
+pub use pressable::{PressInteraction, PressOrigin, Pressable};
+
 /// Visual feedback on press. The default leaves the paint layer unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PressFeedbackType {
@@ -29,6 +32,50 @@ pub enum PressFeedbackType {
     Sink,
     /// Tilt toward the initial press with the opposite corner anchored.
     Tilt,
+}
+
+/// Combines independently owned holds into one widget's `hold_down` flag.
+/// Keep this state alongside the widget and each guard alongside its owner.
+/// Dropping the last guard releases the hold, including on an early return.
+///
+/// ```
+/// # fn example(ui: &mut egui::Ui) {
+/// use miuix::{Card, press_feedback::HoldDownState};
+/// let holds = HoldDownState::default();
+/// let menu = holds.hold();
+/// let submenu = holds.hold();
+/// drop(menu);
+/// assert!(holds.is_held());
+/// Card::new().clickable(true).show_indication(true)
+///     .hold_down(holds.is_held()).show(ui, |ui| ui.label("Options"));
+/// drop(submenu);
+/// assert!(!holds.is_held());
+/// # }
+/// ```
+#[derive(Debug, Default)]
+pub struct HoldDownState(std::sync::Arc<()>);
+
+/// One active hold. Drop this guard to end just this interaction.
+#[must_use = "the interaction ends when the guard is dropped"]
+#[derive(Debug)]
+pub struct HoldDown {
+    _owner: std::sync::Arc<()>,
+}
+
+impl HoldDownState {
+    /// Start a hold without generating a click or claiming pointer input.
+    pub fn hold(&self) -> HoldDown {
+        HoldDown {
+            _owner: self.0.clone(),
+        }
+    }
+
+    /// Read this during layout. Request a repaint if changing holds outside
+    /// the UI's normal input cycle.
+    pub fn is_held(&self) -> bool {
+        // The state owns one strong reference. Only live guards own others.
+        std::sync::Arc::strong_count(&self.0) > 1
+    }
 }
 
 fn size_ratio(rect: Rect) -> f32 {
@@ -214,15 +261,21 @@ impl PressFeedbackType {
         let animate = ui.style().animation_time > 0.;
         let (state, target) = ui.data_mut(|data| {
             let state = data.get_temp_mut_or_default::<Motion>(id);
+            // A remounted surface has no previous press or retained pivot.
+            if state
+                .frame
+                .is_some_and(|last| frame.saturating_sub(last) > 1)
+            {
+                *state = Motion::default();
+            }
             let pressed = state.pressed(input, rect, frame);
             let target = if !pressed && !held {
                 Vec2::ZERO
             } else if self == Self::Sink {
                 Vec2::X
             } else {
-                if state.direction == Vec2::ZERO {
-                    state.direction = direction(rect, rect.center());
-                }
+                // HoldDown keeps an established tilt. It cannot choose a
+                // corner before the first pointer or keyboard interaction.
                 state.direction
             };
             if !animate {
@@ -415,6 +468,49 @@ mod tests {
     }
 
     #[test]
+    fn external_hold_retains_only_a_live_tilt_direction() {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let draw = |events| {
+            let mut result = None;
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let kind = PressFeedbackType::Tilt;
+                        let hit = Card::new()
+                            .press_feedback(kind)
+                            .hold_down(true)
+                            .show(ui, |ui| {
+                                ui.allocate_space(vec2(120., 80.));
+                            })
+                            .response;
+                        let id = hit.id.with(("press_feedback", kind));
+                        let state = ui.data(|d| d.get_temp::<Motion>(id)).unwrap();
+                        result = Some((hit.rect, state.position));
+                    });
+                },
+            );
+            result.unwrap()
+        };
+        let (rect, initial) = draw(vec![]);
+        assert_eq!(initial, Vec2::ZERO);
+        let pos = rect.left_top() + vec2(20., 20.);
+        let tilt = vec2(1., -1.);
+        assert_eq!(
+            draw(vec![Event::PointerMoved(pos), pointer(pos, true)]).1,
+            tilt
+        );
+        assert_eq!(draw(vec![pointer(pos, false)]).1, tilt);
+        assert_eq!(draw(vec![]).1, tilt);
+        let _ = ctx.run(Default::default(), |_| {});
+        assert_eq!(draw(vec![]).1, Vec2::ZERO);
+    }
+
+    #[test]
     fn focused_enter_and_space_hold_then_release_without_moving_hit_bounds() {
         for (kind, target) in [
             (PressFeedbackType::Sink, Vec2::X),
@@ -511,6 +607,26 @@ mod tests {
             assert_eq!(run(vec![]).1.position, Vec2::ZERO);
             assert_eq!(run(vec![pointer(pos, false)]).1.position, Vec2::ZERO);
         }
+    }
+
+    #[test]
+    fn independent_holds_release_on_drop_in_any_order() {
+        let row = HoldDownState::default();
+        let other = HoldDownState::default();
+        assert!(!row.is_held());
+        let first = row.hold();
+        {
+            let _second = row.hold();
+            drop(first);
+            assert!(row.is_held());
+            assert!(!other.is_held());
+        }
+        assert!(!row.is_held());
+        let replacement = row.hold();
+        drop(row.hold());
+        assert!(row.is_held());
+        drop(replacement);
+        assert!(!row.is_held());
     }
 
     #[test]

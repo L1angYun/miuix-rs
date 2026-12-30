@@ -105,7 +105,7 @@ fn inset_preview_clamps_to_the_recording_and_keeps_full_resolution_noise_phase()
     let LayerFilters::Foreground(f) = &targets.layers[0].passes else {
         panic!("expected the fixed Gaussian");
     };
-    assert!(f.output_crop.is_none());
+    assert_eq!(f.output_crop, Some(([1, 3, 28, 14], false)));
     assert_eq!(f.plan.as_ref().unwrap().size, [201, 133]);
     let n = f.plan.as_ref().unwrap().steps.len();
     // Exactly one color adjustment, blend on the vertical axis, then
@@ -172,6 +172,91 @@ fn inset_upsampling_stops_at_the_first_visible_texel() -> crate::gpu::Result<()>
 
 #[test]
 #[ignore = "requires a wgpu adapter"]
+fn inset_scissors_reduce_filter_work_without_changing_pixels() -> crate::gpu::Result<()> {
+    use super::super::{target_texture, work::Counts};
+
+    let mut gpu = pollster::block_on(Gpu::new(None))?;
+    gpu.blur = Some(Blur::new(&gpu.device));
+    let size = [661, 321];
+    let target = target_texture(
+        &gpu.device,
+        "Inset filter counts",
+        size,
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let ctx = Context::default();
+    let screen = rect(0., 0., 661., 321.);
+    let page = rect(12., 20., 636., 280.);
+    let uv = egui::emath::RectTransform::from_to(screen, rect(0., 0., 1., 1.));
+    let mut draw = |full, inset: Rect, radius| -> crate::gpu::Result<(Vec<u8>, u64)> {
+        let frame = || {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let p = ctx.layer_painter(egui::LayerId::background());
+                    let mut stripes = Mesh::default();
+                    for i in 0..280 {
+                        let v = (i * 73) as u8;
+                        stripes.add_colored_rect(
+                            rect(page.left(), page.top() + i as f32, page.width(), 1.),
+                            Color32::from_rgb(v, !v, v.rotate_left(3)),
+                        );
+                    }
+                    stripes.add_colored_rect(inset.shrink(8.), Color32::from_white_alpha(129));
+                    p.add(stripes);
+                    Preview {
+                        config: Config {
+                            radius,
+                            noise: 0.04,
+                            ..Default::default()
+                        },
+                        texture: TEXTURE,
+                        dark: true,
+                        blend: 5,
+                    }
+                    .begin(&p, page);
+                    p.image(TEXTURE, inset, uv.transform_rect(inset), Color32::WHITE);
+                },
+            )
+        };
+        gpu.blur.as_mut().unwrap().full_region = full;
+        let mut counts = Counts::default();
+        gpu.paint_with(&target, size, &ctx, frame(), &mut counts);
+        let pixels = gpu.readback(size, &ctx, frame())?;
+        let (_, work) = counts
+            .fields()
+            .into_iter()
+            .find(|(key, _)| *key == "fixed_pixels")
+            .unwrap();
+        Ok((pixels, work))
+    };
+    for (inset, radius) in [
+        (rect(76., 90., 509., 140.), 40.),
+        (rect(12., 20., 509., 140.), 20.),
+        (rect(139., 160., 509., 140.), 100.),
+    ] {
+        let (expected, before) = draw(true, inset, radius)?;
+        let (actual, after) = draw(false, inset, radius)?;
+        assert!(expected == actual, "radius={radius}");
+        assert!(
+            after < before,
+            "radius={radius} before={before} after={after}"
+        );
+        if radius == 40. {
+            // The fractional 2^2.75 level is 94x39 with four paired taps.
+            // The vertical pass uses 76x21. The horizontal pass retains a
+            // one-texel X guard and eight neighbours above and below.
+            assert_eq!(before - after, 2 * 94 * 39 - 78 * 37 - 76 * 21);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
 fn inset_slot_releases_scratch_and_never_inherits_glass_scissors() -> crate::gpu::Result<()> {
     let mut gpu = pollster::block_on(Gpu::new(None))?;
     let ctx = Context::default();
@@ -223,7 +308,10 @@ fn inset_slot_releases_scratch_and_never_inherits_glass_scissors() -> crate::gpu
         match &layer.passes {
             LayerFilters::Foreground(f) => {
                 assert!(reduced);
-                assert_eq!(f.output_crop.is_none(), texture == TEXTURE);
+                let (crop, full) = f.output_crop.unwrap();
+                assert!(!full);
+                // Relative bounds [24,24]..[201,137] at 2^2.75.
+                assert_eq!(crop == [3, 3, 27, 18], texture == TEXTURE);
                 let image_pixels: u32 = f.images.iter().map(|(_, [w, h])| w * h).sum();
                 assert!(image_pixels < 241 * 177);
             }

@@ -1,6 +1,6 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from GlassShape.kt, GlassShadow.kt and GlassShaderCore.kt (Apache-2.0).
+// Adapted from GlassShape.kt, GlassShadow.kt, GlassOverlays.kt and GlassShaderCore.kt (Apache-2.0).
 
 use crate::geometry::{DEFAULT_EXTENSION, squircle_points_with_corners};
 use egui::{Color32, Mesh, Pos2, Rect, Ui, Vec2, vec2};
@@ -206,5 +206,116 @@ pub fn glass_shadow(
     let mesh = shadow.mesh(&points, ui.pixels_per_point(), alpha.min(1.0));
     if !mesh.vertices.is_empty() {
         ui.painter().add(mesh);
+    }
+}
+
+impl GlassShape {
+    /// Draw just the additive light over an already painted surface.
+    /// Pass `None` for a rim alone, or combine it with a bloom stroke in
+    /// one mesh. A fully unshaded style suppresses the rim but keeps the
+    /// stroke. The surface color controls rim lighting and is never filled.
+    ///
+    /// ```
+    /// # fn finish(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
+    /// use miuix::{EdgeStroke, GlassDefaults, GlassShape};
+    /// let dark = ui.visuals().dark_mode;
+    /// GlassShape::CAPSULE.draw_glass_edge(
+    ///     ui, rect, EdgeStroke::middle(dark), GlassDefaults::style(dark), color, 1.,
+    /// );
+    /// # }
+    /// ```
+    pub fn draw_glass_edge(
+        self,
+        ui: &Ui,
+        rect: Rect,
+        stroke: impl Into<Option<super::EdgeStroke>>,
+        style: crate::GlassStyle,
+        surface: Color32,
+        alpha: f32,
+    ) {
+        if !alpha.is_finite()
+            || alpha <= 0.
+            || !rect.is_finite()
+            || !rect.is_positive()
+            || !ui.is_rect_visible(rect)
+        {
+            return;
+        }
+        let stroke = stroke
+            .into()
+            .filter(|s| s.width.is_finite() && s.width > 0.);
+        let rim = (style.background.un_shade < 0.999).then(|| (style.into(), surface));
+        if stroke.is_none() && rim.is_none() {
+            return;
+        }
+        let path = self.contour(rect, crate::controls::reading_rtl(ui));
+        if path.len() < 3 {
+            return;
+        }
+        let mesh = super::lighting(
+            &path,
+            rect,
+            ui.pixels_per_point(),
+            alpha.min(1.),
+            stroke,
+            rim,
+        );
+        if !mesh.vertices.is_empty() {
+            ui.painter().add(mesh);
+        }
+    }
+}
+
+#[test]
+fn standalone_glass_light_emits_only_the_requested_front_pass() {
+    use egui::{CentralPanel, Context, Frame, Shape, UiBuilder, pos2};
+    let shape = GlassShape::corners(5., 14., 10., 8.);
+    let rect = Rect::from_min_size(pos2(10., 15.), vec2(96., 48.));
+    let surface = Color32::from_rgb(155, 212, 242);
+    let stroke = super::EdgeStroke::middle(true);
+    let ctx = Context::default();
+    for (edge, shaded, alpha) in [
+        (None, true, 0.5),
+        (Some(stroke), true, 0.75),
+        (Some(stroke), false, 1.),
+        (None, false, 1.),
+        (Some(stroke), true, 0.),
+    ] {
+        let mut style = crate::GlassDefaults::style(true);
+        style.background.un_shade = if shaded { 0. } else { 1. };
+        let out = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let rtl = ui
+                    .new_child(UiBuilder::new().ui_stack_info(crate::menus::direction_info(true)));
+                shape.draw_glass_edge(&rtl, rect, edge, style, surface, alpha);
+            });
+        });
+        let mut commands = out.shapes.iter().filter_map(|entry| match &entry.shape {
+            Shape::Noop => None,
+            Shape::Rect(rect) if rect.fill == Color32::TRANSPARENT => None,
+            Shape::Mesh(mesh) => Some(mesh),
+            _ => panic!("standalone lighting must not repaint the body"),
+        });
+        if alpha == 0. || (edge.is_none() && !shaded) {
+            assert!(commands.next().is_none());
+            continue;
+        }
+        let expected = super::lighting(
+            &shape.contour(rect, true),
+            rect,
+            1.,
+            alpha,
+            edge,
+            shaded.then(|| (style.into(), surface)),
+        );
+        let mesh = commands.next().unwrap();
+        assert_eq!(**mesh, expected);
+        assert!(mesh.vertices.iter().all(|v| v.color.a() == 0));
+        assert!(
+            mesh.vertices
+                .iter()
+                .any(|v| v.color != Color32::TRANSPARENT)
+        );
+        assert!(commands.next().is_none());
     }
 }

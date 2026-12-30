@@ -313,9 +313,13 @@ impl UniformClip {
             }
             (list.next_idx() != end).then_some(end)
         });
-        if let Some(first) = overflow
-            && let Some(clip) = clip_only(ui.ctx(), self.bar, [self.radius; 4], self.extension)
-        {
+        if let Some(first) = overflow {
+            self.clip_from(ui, first);
+        }
+    }
+
+    pub fn clip_from(self, ui: &egui::Ui, first: egui::layers::ShapeIdx) {
+        if let Some(clip) = clip_only(ui.ctx(), self.bar, [self.radius; 4], self.extension) {
             clip.children(ui, first, self.bar);
         }
     }

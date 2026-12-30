@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
-# B21 符号迁移表
+# 可变符号与改名表
 
-[上游 45e8c6b](https://github.com/compose-miuix-ui/miuix/commit/45e8c6bcea4263327036d525492ff8d17d427ece) 调整了符号名。[Rust 的 `Symbol`](../src/symbols.rs) 和[图标目录](../src/symbols/outlines.rs)使用同一套 919 个名字。图形按字重插值。图标页的英文搜索忽略大小写，Rust 枚举名区分大小写。
+[上游 45e8c6b](https://github.com/compose-miuix-ui/miuix/commit/45e8c6bcea4263327036d525492ff8d17d427ece) 调整了符号名。[Rust 的 `Symbol`](../src/symbols.rs) 和[图标目录](../src/symbols/outlines.rs)在 B21 使用同一套 919 个名字。图形按字重插值。图标页的英文搜索忽略大小写，Rust 枚举名区分大小写。
 
 升级时，先按旧名查表，再一次性替换。连做两次全局替换会让互换的两个名字指向同一图形。以 [B20](https://github.com/L1angYun/miuix-rs/tree/a6af743a5feded9fcb3a436b7480db78167fea50) 为起点，720 个名字和图形保持不变，199 个原图形换了名字，`Recent` 已移除。对照每个保留符号时，已逐段核对轮廓、字重增量、前进宽度、分类和默认颜色。
 
@@ -222,3 +222,20 @@
 | `Waiting` | `Clock` |
 | `WaterLeakSensorCategory` | `WaterLeakSensor` |
 | `WorldClock` | `ClockFill` |
+
+## B22 新增
+
+[上游 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb/miuix-icons-symbol) 增加 `Font`，Rust 以 `Symbol::Font` 访问。现有 920 个名称，原 919 个条目的轮廓记录没有变化。重新导入这批源码得到的二进制与目录均和仓库文件逐字节相同。图标示例与上游示例均按符号名检索，文档站点的别名只用于文档搜索。
+
+## 本地核对
+
+[上游 c27bc93](https://github.com/compose-miuix-ui/miuix/tree/c27bc93ba7b25a4d4e8d75529585e10c2276db52/miuix-icons-symbol) 沿用这 919 个名字。`Battery40Charging` 和 `Battery50Charging` 的轮廓数据相同，导入时保留两个名字。
+
+在仓库根目录运行以下命令。第一条使用 Node.js 在临时目录测试同图异名、无效输入和替换 `outlines.rs` 失败后恢复 `outlines.bin` 的行为。第二条检查仓库内的 920 个符号在 150、330 和 700 三个字重下都能绘出非透明像素。
+
+```sh
+node --test tools/test-import-symbols.mjs
+cargo test --locked -p miuix --lib symbols::tests::the_entire_catalog_rasterizes_at_each_master -- --exact
+```
+
+两项测试都不读取上游源码。要复核生成结果，请在干净的工作副本中按[导入说明](PORTING.md#复现)用对应版本的本地上游源码重新生成，再运行 `git diff --exit-code HEAD -- src/symbols/outlines.rs src/symbols/outlines.bin`。导入命令会覆盖这两个文件。

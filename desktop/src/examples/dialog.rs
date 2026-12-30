@@ -57,6 +57,19 @@ pub(super) struct DialogPage {
 }
 
 impl DialogPage {
+    // An owner may request a new host during dismissal. The current
+    // scrim still blocks direct interaction with the underlying rows.
+    fn present(&mut self, example: (Kind, bool)) {
+        if self.active.is_some_and(|active| active != example) {
+            self.pending = Some(example);
+            self.open = false;
+        } else {
+            self.pending = None;
+            self.active = Some(example);
+            self.open = true;
+        }
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
         for window in [false, true] {
             group(ui, if window { "Window" } else { "Overlay" }, 0, |ui| {
@@ -69,16 +82,7 @@ impl DialogPage {
                         .summary(kind.description(window))
                         .hold_down_state(self.open && self.active == Some(example));
                     if ui.add(row).clicked() {
-                        // Exiting panels release input before their final frame.
-                        // Reopening the same panel reverses its animation.
-                        if self.active.is_some_and(|active| active != example) {
-                            self.pending = Some(example);
-                            self.open = false;
-                        } else {
-                            self.pending = None;
-                            self.active = Some(example);
-                            self.open = true;
-                        }
+                        self.present(example);
                     }
                 }
             });
@@ -86,6 +90,7 @@ impl DialogPage {
         let Some((kind, window)) = self.active else {
             return;
         };
+        let was_open = self.open;
         let finished = if kind == Kind::Glass {
             glass_dialogs(
                 ui,
@@ -129,6 +134,13 @@ impl DialogPage {
                 })
                 .finished
         };
+        if was_open && !self.open && !finished {
+            // NavDisplay runs before the page and reads egui's previous modal.
+            // Publish the closing scrim now so a fresh Back on the next frame
+            // reaches the route. The exit clock still starts next frame.
+            ui.ctx()
+                .request_discard("Retire the dismissed example's modal layer");
+        }
         if finished {
             self.active = self.pending.take();
             self.open = self.active.is_some();

@@ -14,11 +14,12 @@ mod tests;
 use super::{GlassMaterialRequest, dither};
 use crate::glass_style::{GlassDefaults, GlassStyle};
 use color::{Rgb, Sample};
-use contour::{Silhouette, edge_curve, edge_slope};
+pub use contour::GlassSilhouette;
+use contour::{edge_curve, edge_slope};
 use egui::{Color32, ColorImage, Rect, Vec2, pos2, vec2};
 
 struct Shader {
-    shape: Silhouette,
+    shape: GlassSilhouette,
     origin: Vec2,
     style: GlassStyle,
     tint: Rgb,
@@ -37,7 +38,7 @@ impl Shader {
     ) -> Self {
         let density = request.pixels_per_point;
         let scale = density / GlassDefaults::SOURCE_DENSITY;
-        let shape = Silhouette::new(
+        let shape = GlassSilhouette::new(
             request.shape,
             request.rect.size(),
             request.right_to_left,

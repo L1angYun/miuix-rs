@@ -41,6 +41,59 @@ fn both_breakpoints_are_inclusive_and_an_explicit_mode_takes_priority() {
 }
 
 #[test]
+fn plain_dialog_samples_motion_only_at_each_visibility_change() {
+    use crate::DialogMotion::{Default as Classic, Glass};
+
+    for (window, close_inside) in [(false, true), (true, false)] {
+        let ctx = Context::default();
+        let id = Id::new("plain launcher motion");
+        let frame = |time, mut open, preset, close| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    Dialog::new("")
+                        .id(id)
+                        .window(window)
+                        .motion(preset)
+                        .show_open(ctx, &mut open, |ui| {
+                            ui.add_space(120.);
+                            if close {
+                                ui.close();
+                            }
+                        });
+                },
+            );
+            let state = ctx
+                .data(|d| d.get_temp::<State>(id.with("miuix.dialog")))
+                .unwrap();
+            assert!(state.picture.unwrap().glass.is_none());
+            state.motion
+        };
+
+        frame(0., true, Glass, false);
+        // A mid-entry rebuild does not replace the linear 100 ms fade.
+        near(frame(0.05, true, Classic, false).dim, 0.5);
+        near(frame(0.10, true, Classic, false).dim, 1.);
+        frame(1., true, Glass, false);
+
+        // Both a content request and an external flag sample the new preset.
+        let exiting = frame(1.1, close_inside, Classic, close_inside);
+        assert!(!exiting.is_open());
+        // A content request starts its animation clock on the next frame.
+        frame(1.12, false, Glass, false);
+        let sample = if close_inside { 1.17 } else { 1.15 };
+        near(
+            frame(sample, false, Glass, false).position,
+            0.75_f32.powi(3),
+        );
+    }
+}
+
+#[test]
 fn pointer_dialog_uses_the_first_render_frame_for_both_panel_and_scrim() {
     for glass in [false, true] {
         let ctx = Context::default();
@@ -400,6 +453,129 @@ fn cancelling_back_restores_the_panel_before_the_scrim() {
 }
 
 #[test]
+fn window_and_glass_recordings_live_through_the_last_exit_frame_at_60_hz() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        let id = Id::new("exit recording");
+        let key = id.with("miuix.dialog");
+        let frame = |tick, mut open| {
+            let mut response = None;
+            let _ = ctx.run(
+                RawInput {
+                    time: Some(f64::from(tick) / 60.),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let content = |ui: &mut Ui| ui.add_space(120.);
+                    response = Some(if glass {
+                        Dialog::glass("").id(id).show(ctx, &mut open, content)
+                    } else {
+                        Dialog::new("")
+                            .id(id)
+                            .window(true)
+                            .show_open(ctx, &mut open, content)
+                    });
+                },
+            );
+            let response = response.unwrap();
+            assert_eq!(
+                crate::take_window_popup(&ctx),
+                !glass && response.rect.is_some()
+            );
+            response
+        };
+        for tick in [0, 1, 30, 56, 57] {
+            frame(tick, true);
+        }
+        assert!(!ctx.has_requested_repaint());
+        let recording = ctx.data(|data| {
+            let picture = data.get_temp::<State>(key).unwrap().picture.unwrap();
+            Arc::downgrade(&picture.content)
+        });
+        let mut finished = false;
+        for tick in 60..=108 {
+            let response = frame(tick, false);
+            assert!(response.inner.is_none());
+            if response.finished {
+                assert!(!finished && tick > 60);
+                finished = true;
+            }
+            assert_eq!(response.rect.is_some(), !finished);
+            assert_eq!(recording.upgrade().is_some(), !finished);
+            if !finished {
+                assert!(ctx.has_requested_repaint());
+            }
+        }
+        assert!(finished && !ctx.has_requested_repaint());
+    }
+}
+
+#[test]
+fn identical_dialogs_release_only_the_disappearing_viewports_recording() {
+    use egui::ViewportId;
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let child = ViewportId::from_hash_of("second window");
+        let root = ViewportId::ROOT;
+        let draw = |viewport_id, child_present, mut open| {
+            let mut input = RawInput {
+                viewport_id,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                ..Default::default()
+            };
+            if child_present {
+                input.viewports.entry(child).or_default().parent = Some(root);
+            }
+            let mut response = None;
+            let _ = ctx.run(input, |ctx| {
+                let content = |ui: &mut Ui| {
+                    ui.add_space(1200.);
+                    ui.layer_id()
+                };
+                response = Some(if glass {
+                    Dialog::glass("Same").show(ctx, &mut open, content)
+                } else {
+                    Dialog::new("Same")
+                        .window(true)
+                        .show_open(ctx, &mut open, content)
+                });
+            });
+            response.unwrap()
+        };
+        let session = |layer: LayerId| {
+            let state = ctx
+                .data(|d| d.get_temp::<State>(layer.id.with("miuix.dialog")))
+                .unwrap();
+            (
+                Arc::downgrade(&state.picture.unwrap().content),
+                state.scroll.unwrap(),
+            )
+        };
+        let owner = draw(root, true, true).inner.unwrap();
+        let hidden = draw(child, true, false);
+        assert!(!hidden.finished && hidden.rect.is_none());
+        let peer = draw(child, true, true).inner.unwrap();
+        assert_ne!(owner, peer);
+        let (recording, scroll) = session(peer);
+        assert_ne!(scroll, session(owner).1);
+        assert_eq!(draw(root, true, true).inner, Some(owner));
+        assert!(recording.upgrade().is_some());
+        assert!(egui::scroll_area::State::load(&ctx, scroll).is_some());
+        // The child is destroyed without evaluating its dialog again.
+        assert_eq!(draw(root, false, true).inner, Some(owner));
+        assert!(recording.upgrade().is_none());
+        assert!(egui::scroll_area::State::load(&ctx, scroll).is_none());
+        let (recording, scroll) = session(owner);
+        // A route change can also unmount the owner on a live viewport.
+        let _ = ctx.run(RawInput::default(), |_| {});
+        assert!(recording.upgrade().is_none());
+        assert!(egui::scroll_area::State::load(&ctx, scroll).is_none());
+    }
+}
+
+#[test]
 fn exiting_window_replays_only_the_picture_and_finishes_once() {
     let mut s = Scene::new(DESKTOP);
     s.window = true;
@@ -707,6 +883,68 @@ fn consecutive_back_events_visit_only_the_live_top_dialog() {
         let key = BackLayer::registry(&ctx);
         assert!(ctx.data(|data| data.get_temp::<BackLayers>(key).is_none()));
     }
+}
+
+#[test]
+fn externally_reopened_windows_keep_their_layer_and_retire_abandoned_back_handlers() {
+    use egui::ViewportId;
+
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.2);
+    let id = Id::new("details");
+    let child = ViewportId::from_hash_of("child");
+    let root = ViewportId::ROOT;
+    let frame = |viewport_id, time, mut open, has_child| {
+        let mut raw = RawInput {
+            viewport_id,
+            time: Some(time),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+            ..Default::default()
+        };
+        if has_child {
+            raw.viewports.entry(child).or_default().parent = Some(root);
+        }
+        let mut result = None;
+        let _ = ctx.run(raw, |ctx| {
+            let title = if time < 1. { "First" } else { "Updated" };
+            let response = Dialog::new(title)
+                .id(id)
+                .window(true)
+                .show_open(ctx, &mut open, |ui| ui.layer_id());
+            result = Some((response, BackLayer::registry(ctx)));
+        });
+        let (response, key) = result.unwrap();
+        assert!(!response.dismiss_requested);
+        assert_eq!(
+            crate::take_window_popup_for(&ctx, viewport_id),
+            response.rect.is_some()
+        );
+        (response, key)
+    };
+    let active = |key| ctx.data(|d| d.get_temp::<BackLayers>(key).is_some());
+    let (owner, owner_key) = frame(root, 0., true, true);
+    let owner = owner.inner.unwrap();
+    assert_eq!(owner.id, id);
+    let (peer, peer_key) = frame(child, 0., true, true);
+    let peer = peer.inner.unwrap();
+    assert_ne!(peer, owner);
+    assert_eq!(frame(child, 0.8, true, true).0.inner, Some(peer));
+    assert!(!frame(child, 0.9, false, true).0.finished);
+    let reversed = frame(child, 1., true, true).0;
+    assert!(!reversed.finished);
+    assert_eq!(reversed.inner, Some(peer));
+    assert!(!frame(child, 1.8, true, true).0.finished);
+    assert!(!frame(child, 1.9, false, true).0.finished);
+    assert!(frame(child, 2.3, false, true).0.finished);
+    assert!(!frame(child, 2.4, false, true).0.finished);
+    assert_eq!(frame(child, 2.5, true, true).0.inner, Some(peer));
+    assert!(active(peer_key) && active(owner_key));
+    // Removing the viewport skips the explicit close path.
+    assert_eq!(frame(root, 2.6, true, false).0.inner, Some(owner));
+    assert!(!active(peer_key) && active(owner_key));
+    // The owner can also navigate away without another modal pass.
+    let _ = ctx.run(RawInput::default(), |_| {});
+    assert!(!active(owner_key));
 }
 
 #[test]
@@ -1669,6 +1907,107 @@ fn glass_dialog_fades_one_opaque_group_and_honors_explicit_surface_alpha() {
     near(group.unwrap(), 0.125);
     assert_eq!(surface, Some(255));
     assert_eq!(frame(1.5, false, None), (None, None));
+}
+
+#[test]
+fn surface_observes_the_drawn_scale_and_scrim_even_during_recorded_exit() {
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, DESKTOP);
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let frame = |time, mut open, back| {
+        let mut panel = None;
+        let out = ctx.run(
+            RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                *seen.lock().unwrap() = None;
+                let mut dialog = Dialog::new("")
+                    .corner_radius(18.)
+                    .dim_color(Color32::from_black_alpha(200))
+                    .back_progress(back);
+                if open {
+                    let seen = seen.clone();
+                    dialog = dialog.surface(move |scope| {
+                        *seen.lock().unwrap() = Some(scope);
+                        Shape::rect_filled(scope.rect, 0., Color32::GREEN)
+                    });
+                }
+                let response = dialog.show_open(ctx, &mut open, |ui| {
+                    ui.allocate_space(vec2(240., 120.));
+                });
+                assert_eq!(response.inner.is_some(), open);
+                panel = response.rect;
+            },
+        );
+        let scope = seen.lock().unwrap().take();
+        if let Some(s) = scope {
+            assert_eq!(Some(s.rect), panel);
+            assert_eq!(s.corner_radius, 18.);
+            assert!(out.shapes.iter().any(|e| matches!(&e.shape,
+                Shape::Rect(r) if r.rect == screen && r.fill == s.scrim_color)));
+            assert!(out.shapes.iter().any(|e| matches!(&e.shape,
+                Shape::Rect(r) if r.rect == s.rect && r.fill.g() > 0 && r.fill.r() == 0)));
+        }
+        scope
+    };
+    frame(0., true, 0.);
+    let entering = frame(0.05, true, 0.).unwrap();
+    assert!((0.8..1.).contains(&entering.scale));
+    let shown = frame(1., true, 0.).unwrap();
+    near(shown.scale, 1.);
+    assert_eq!(shown.scrim_color.a(), 200);
+    let back = frame(1.05, true, 0.5).unwrap();
+    near(back.scale, 0.9);
+    assert_eq!(back.scrim_color.a(), 100);
+    // The caller omits the callback and the body is no longer live.
+    frame(1.1, false, 0.);
+    let exiting = frame(1.15, false, 0.).unwrap();
+    assert!(exiting.scale < back.scale);
+    assert!((1..100).contains(&exiting.scrim_color.a()));
+    assert!(frame(1.6, false, 0.).is_none());
+    assert_eq!(Arc::strong_count(&seen), 1);
+}
+
+#[test]
+fn synchronous_surface_replaces_the_default_fill_behind_live_content() {
+    let ctx = Context::default();
+    for pass in 0..2 {
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, PHONE)),
+                ..Default::default()
+            },
+            |ctx| {
+                Dialog::new("")
+                    .enable_window_dim(false)
+                    .surface(|s| {
+                        assert_eq!(s.scrim_color, Color32::TRANSPARENT);
+                        assert_eq!(s.scale, 1.);
+                        Shape::rect_filled(s.rect, 0., Color32::GREEN)
+                    })
+                    .show(ctx, |ui| {
+                        let (_, rect) = ui.allocate_space(vec2(160., 60.));
+                        ui.painter().rect_filled(rect, 0., Color32::RED);
+                    });
+            },
+        );
+        if pass == 1 {
+            let fills = out
+                .shapes
+                .iter()
+                .filter_map(|entry| match &entry.shape {
+                    Shape::Rect(r) if r.fill == Color32::GREEN || r.fill == Color32::RED => {
+                        Some(r.fill)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(fills, [Color32::GREEN, Color32::RED]);
+        }
+    }
 }
 
 #[test]

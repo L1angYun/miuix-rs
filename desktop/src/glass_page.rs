@@ -232,6 +232,9 @@ impl GlassPage {
         let was_searching = self.search;
         let back =
             opacity > 0. && page.opacity() > 0. && self.content(&mut page, effects, scale, blur);
+        // Only the full-window demo has a solid route and empty results.
+        // Keep the three regular fills for clipped or interrupted compositions.
+        let fading = scale < 1. && crate::gpu::begin_search_fade(ui, bounds, opacity);
         if opacity > 0. && opacity < 1. {
             // Scaffold fades as a single layer over the route's solid surface.
             // Fade the composed page once, including overlapping ink and glass.
@@ -247,6 +250,9 @@ impl GlassPage {
             self.search_layer = search
                 .defer_entry(!was_searching && self.search)
                 .show(ui.ctx(), &mut self.search, &mut self.query, |ui, _| {
+                    if fading {
+                        crate::gpu::end_search_fade(ui);
+                    }
                     ui.layer_id()
                 })
                 .map(|out| (ui.ctx().cumulative_pass_nr(), out.inner));
@@ -496,8 +502,8 @@ impl GlassPage {
                 .icon_painter(|p, i, r, c, _| NAV[i].paint(p, r, c));
         let (tabs, search) = GlassNavigationLayout::new("bottom", Vec2::splat(rect.height()))
             .capsule_max_width(GlassNavigationBar::max_width(NAV.len()))
-            .backdrop_texture(GLASS)
-            .foreground_filter(crate::gpu::bar_filter)
+            .layer_backdrop_texture(GLASS)
+            .foreground_filter(crate::gpu::trailing_action_filter)
             .show_retained_at(
                 ui,
                 rect,
@@ -547,6 +553,7 @@ impl Finish {
         content: impl FnOnce(&mut Ui),
     ) {
         miuix::GlassTransformPopup::anchored(anchor)
+            .transparent_anchor()
             .foreground_filter(crate::gpu::popup_filter)
             .align(align)
             .surface(self.surface(dark))

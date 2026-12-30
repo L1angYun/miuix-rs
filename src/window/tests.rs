@@ -3,6 +3,52 @@ use super::*;
 use egui::{Context, Event, Frame, RawInput, pos2};
 
 #[test]
+fn custom_client_frame_adds_the_caption_and_owns_only_the_remaining_corners() {
+    let outer = Rect::from_min_size(pos2(15., 20.), vec2(240., 160.));
+    let insets = crate::SafeInsets {
+        left: 3.,
+        top: 4.,
+        right: 5.,
+        bottom: 6.,
+    };
+    let mut info = MiuixWindowInfo {
+        caption_bar_height: 28.,
+        ..Default::default()
+    };
+    let frame = info.component_frame(insets, 18.);
+    let bounds = frame.bounds(outer);
+    assert_eq!(bounds, Rect::from_min_max(pos2(18., 52.), pos2(250., 174.)));
+    let path = frame.outline(outer);
+    assert!(path.contains(&bounds.left_top()) && path.contains(&bounds.right_top()));
+    assert!(!path.contains(&bounds.right_bottom()) && !path.contains(&bounds.left_bottom()));
+
+    info.caption_bar_height = 0.;
+    let full = info.component_frame(insets, 18.);
+    assert_eq!(full.top_corner_radius, full.bottom_corner_radius);
+    assert_eq!(full.bounds(outer).top(), 24.);
+    assert!(!full.outline(outer).contains(&full.bounds(outer).left_top()));
+    assert!(
+        frame
+            .outline(Rect::from_min_size(outer.min, vec2(1., 1.)))
+            .is_empty()
+    );
+
+    let ctx = Context::default();
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert_eq!(WindowComponentFrame::of(ui), None);
+            frame.scope(ui, |ui| {
+                full.scope(ui, |ui| {
+                    assert_eq!(WindowComponentFrame::of(ui), Some(full))
+                });
+                assert_eq!(WindowComponentFrame::of(ui), Some(frame));
+            });
+            assert_eq!(WindowComponentFrame::of(ui), None);
+        });
+    });
+}
+
+#[test]
 fn close_states_and_disabled_precedence() {
     assert_eq!(
         button_colors(false, true, true, true, false),

@@ -314,12 +314,13 @@ pub struct GlassSearchOverlay<'a> {
     foreground: Option<TextureId>,
     filter: Option<GlassPopupFilter>,
     blur: bool,
-    stroke: bool,
-    shadow: bool,
+    effects: crate::glass_rail::PillEffects,
+    stroke_blend: crate::EdgeBlendMode,
     rtl: bool,
     search_icon: Symbol,
     close_icon: Symbol,
     defer_entry: bool,
+    retain_session: bool,
 }
 
 impl<'a> GlassSearchOverlay<'a> {
@@ -346,12 +347,13 @@ impl<'a> GlassSearchOverlay<'a> {
             foreground: None,
             filter: None,
             blur: true,
-            stroke: true,
-            shadow: true,
+            effects: crate::glass_rail::PillEffects::default(),
+            stroke_blend: crate::EdgeBlendMode::Plus,
             rtl: false,
             search_icon: Symbol::Search,
             close_icon: Symbol::Close,
             defer_entry: false,
+            retain_session: false,
         }
     }
 
@@ -365,6 +367,14 @@ impl<'a> GlassSearchOverlay<'a> {
     /// mount immediately. This has no effect with reduced motion.
     pub fn defer_entry(mut self, defer: bool) -> Self {
         self.defer_entry = defer;
+        self
+    }
+
+    /// A pager may retain an expanded editor while skipping its offscreen
+    /// frames. Set this on return to keep the same query, selection and
+    /// transition. A new search should use the default fresh mount.
+    pub fn retain_session(mut self, retained: bool) -> Self {
+        self.retain_session = retained;
         self
     }
 
@@ -458,13 +468,34 @@ impl<'a> GlassSearchOverlay<'a> {
         self
     }
 
+    /// Restore the themed Middle stroke on both glass pills, or disable it.
     pub fn stroke(mut self, enabled: bool) -> Self {
-        self.stroke = enabled;
+        self.effects.stroke = (!enabled).then_some(None);
         self
     }
 
-    pub fn shadow(mut self, enabled: bool) -> Self {
-        self.shadow = enabled;
+    /// Override the input and Cancel strokes, or pass `None` to omit them.
+    /// The last call to this method or [Self::stroke] wins.
+    pub fn edge_stroke(mut self, stroke: impl Into<Option<crate::EdgeStroke>>) -> Self {
+        self.effects.stroke = Some(stroke.into());
+        self
+    }
+
+    /// Composite the stroke with additive light (default) or source-over.
+    pub fn stroke_blend_mode(mut self, blend: crate::EdgeBlendMode) -> Self {
+        self.stroke_blend = blend;
+        self
+    }
+
+    /// Restore the floating shadow on both glass pills, or disable it.
+    pub fn shadow(self, enabled: bool) -> Self {
+        self.shadow_style(enabled.then_some(crate::GlassShadow::FLOAT))
+    }
+
+    /// Override the shadow on both glass pills. Pass `None` to omit it.
+    /// The last call to this method or [Self::shadow] wins.
+    pub fn shadow_style(mut self, shadow: impl Into<Option<crate::GlassShadow>>) -> Self {
+        self.effects.shadow = shadow.into();
         self
     }
 
@@ -507,6 +538,16 @@ impl<'a> GlassSearchOverlay<'a> {
         let state = ctx.data(|d| d.get_temp::<Transition>(self.id))?;
         if ctx.cumulative_frame_nr().wrapping_sub(state.frame) <= 1 {
             return Some(state);
+        }
+        if self.retain_session && state.expanded {
+            // Reacquire focus before the next edit. A held Escape and cursor
+            // coordinates from the hidden page do not belong to this frame.
+            return Some(Transition {
+                focus_pending: true,
+                escape: SearchEscape::default(),
+                ime: None,
+                ..state
+            });
         }
         let editor = self.id.with("query");
         ctx.data_mut(|d| d.remove::<Transition>(self.id));
@@ -945,14 +986,14 @@ impl<'a> GlassSearchOverlay<'a> {
                         .max_rect(body),
                 );
                 header.shrink_clip_rect(body);
-                let visible = |rect: Rect| {
+                let visible = |rect: Rect, scale: f32| {
                     header.opacity() > 0.
                         && body.is_positive()
                         && rect.is_positive()
-                        && header.is_rect_visible(rect)
+                        && header.is_rect_visible(self.pill_bounds(&header, rect, glass, scale))
                 };
-                let paint_field = visible(field_rect);
-                let paint_cancel = sample.cancel > 0. && visible(cancel_rect);
+                let paint_field = visible(field_rect, 1.);
+                let paint_cancel = sample.cancel > 0. && visible(cancel_rect, sample.progress);
                 if glass > 0.001
                     && (paint_field || paint_cancel)
                     && let Some((capture, texture)) = self.backdrop_capture.zip(self.backdrop)
@@ -1029,7 +1070,13 @@ impl<'a> GlassSearchOverlay<'a> {
         if slot.is_none() {
             ui.multiply_opacity(sample.cancel);
         }
-        self.pill(ui, rect, glass, colors.surface_container_high);
+        self.scaled_pill(
+            ui,
+            rect,
+            glass,
+            colors.surface_container_high,
+            sample.progress,
+        );
         // Compose scales the 28 dp Icon's layer. Keep one fitted raster for
         // the entire transition instead of uploading a new size every frame.
         let first = (sample.progress < 1.).then(|| egui::layers::ShapeIdx(hint::next(ui)));
@@ -1055,7 +1102,7 @@ impl<'a> GlassSearchOverlay<'a> {
             filter(
                 ui.painter(),
                 slot,
-                rect,
+                self.pill_bounds(ui, rect, glass, sample.progress),
                 sample.cancel,
                 50. * (1. - sample.cancel),
             );
@@ -1063,7 +1110,8 @@ impl<'a> GlassSearchOverlay<'a> {
             blurred(
                 ui,
                 id,
-                rect.intersect(ui.ctx().screen_rect()),
+                self.pill_bounds(ui, rect, glass, sample.progress)
+                    .intersect(ui.ctx().screen_rect()),
                 1. - sample.cancel,
             );
         }

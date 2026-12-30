@@ -28,8 +28,11 @@ mod paint;
 mod tests;
 
 use crate::{
-    GlassBarFilter, GlassIcon, GlassPress, GlassSurface, Palette, appbar::Titles,
-    remember_visibility_press_guard, typography::platform_dp,
+    GlassBarFilter, GlassIcon, GlassSurface, Palette,
+    actions::{Indication, IndicationSource},
+    appbar::Titles,
+    remember_visibility_press_guard,
+    typography::platform_dp,
 };
 use egui::emath::GuiRounding;
 use egui::{
@@ -447,7 +450,7 @@ impl<'a> GlassTopAppBar<'a> {
                     .with_tag_value("miuix.reading.rtl", rtl),
             )
             .layout(Layout::top_down(if rtl { Align::Max } else { Align::Min }))
-            .sense(Sense::click());
+            .sense(crate::appbar::background_sense(ui));
         let result = ui.scope_builder(builder, |ui| {
             let start = ui.available_rect_before_wrap().min;
             let fraction = self
@@ -682,7 +685,7 @@ impl GlassTopAppBarSlot {
         let p = Palette::of(&self.ui);
         let scale = 0.6 + 0.4 * self.progress;
         let face = Rect::from_center_size(rect.center(), rect.size() * scale);
-        let pressed = GlassPress::new().progress(&self.ui, &response);
+        let overlay = Indication::sample(&self.ui, &response, p, IndicationSource::GlassHeader).0;
         // GlassIconButton skips BlurEffect once its radius falls below
         // half a physical pixel. Scale and opacity continue to the endpoint.
         let filter = buttons
@@ -698,21 +701,12 @@ impl GlassTopAppBarSlot {
             .fill(buttons.fill.unwrap_or(p.surface_container_high))
             .surface_alpha(buttons.alpha)
             .paint(&self.ui, face);
-        if pressed > 0. {
-            let tint = if p.dark {
-                Color32::from_white_alpha(36)
-            } else {
-                Color32::from_black_alpha(26)
-            };
-            crate::Squircle::of(&self.ui).fill(
-                self.ui.painter(),
-                face,
-                face.width() / 2.,
-                tint.gamma_multiply(pressed),
-            );
+        if overlay != Color32::TRANSPARENT {
+            crate::Squircle::of(&self.ui).fill(self.ui.painter(), face, face.width() / 2., overlay);
         }
         let size = buttons.icon_size.min(side) * scale;
-        let ink = p.on_surface.gamma_multiply(1. - 0.4 * pressed);
+        // GlassButtonSurface draws the indication under the icon.
+        let ink = p.on_surface;
         let painter = self.ui.painter_at(face);
         let area = Rect::from_center_size(face.center(), Vec2::splat(size));
         match icon.into() {

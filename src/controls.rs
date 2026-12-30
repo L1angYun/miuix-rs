@@ -43,7 +43,7 @@ mod haptics;
 pub(crate) use haptics::SliderFeedback;
 pub use haptics::SliderHapticEffect;
 mod selection;
-pub(crate) use selection::cancel_press;
+pub(crate) use selection::{cancel_press, cancel_press_ctx};
 
 // A right-aligned action slot can pack its children from right to left
 // even when the enclosing component reads left to right.
@@ -843,6 +843,27 @@ pub(crate) fn thumb_scale(ui: &Ui, id: egui::Id, expanded: bool) -> f32 {
     crate::motion::spring_with(ui, id, if expanded { 1.127 } else { 1. }, 0.6, 987.)
 }
 
+// Desktop Compose re-dispatches the last mouse sample on layout. Announce
+// the next placement while the animation is live, so content laid out
+// before its header still sees the final step. Multiple headers coalesce.
+// A plain repaint (e.g. the thumb spring itself) does not cause a move.
+fn refresh_id(ui: &Ui) -> Id {
+    Id::new(("miuix.pointer-layout", ui.ctx().viewport_id()))
+}
+
+pub(crate) fn schedule_pointer_refresh(ui: &Ui) {
+    let key = refresh_id(ui);
+    let next = ui.ctx().cumulative_frame_nr().wrapping_add(1);
+    ui.data_mut(|d| d.insert_temp(key, next));
+}
+
+pub(crate) fn pointer_refresh_due(ui: &Ui) -> bool {
+    let key = refresh_id(ui);
+    let frame = ui.ctx().cumulative_frame_nr();
+    ui.data(|d| d.get_temp::<u64>(key))
+        .is_some_and(|next| next.wrapping_sub(frame) <= 1)
+}
+
 // Slider.kt resets mouse hover on release and ignores touch locations.
 // egui retains a hover position after release, even on an idle frame.
 pub(crate) fn slider_hover(
@@ -850,55 +871,75 @@ pub(crate) fn slider_hover(
     id: Id,
     pos: Option<Pos2>,
     cancelled: bool,
-    entering: impl FnOnce(Pos2) -> bool,
+    approaching: impl FnOnce(Pos2) -> bool,
 ) -> Option<Pos2> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Pause {
+        Mouse(Pos2),
+        Touch,
+    }
+
     let pos = pos?;
     let key = id.with("slider-release");
-    if cancelled || ui.input(|i| i.pointer.any_released() || pointer_cancelled(i)) {
-        // Release itself clears hover. If the knob is still outside the
-        // mouse hit area, its spring can bring it under the stationary
-        // pointer later. A touch or cancellation never causes that entry.
-        let reenter = !cancelled
-            && entering(pos)
-            && ui.input(|i| {
-                i.pointer.primary_released()
-                    && !pointer_cancelled(i)
-                    && !i.any_touches()
-                    && !i
-                        .events
-                        .iter()
-                        .any(|e| matches!(e, egui::Event::Touch { .. }))
-            });
-        ui.data_mut(|d| {
-            if reenter {
-                d.remove::<Pos2>(key);
-            } else {
-                d.insert_temp(key, pos);
-            }
-        });
-        return None;
-    }
-    if ui.input(|i| i.any_touches()) {
-        return None;
-    }
-    if let Some(released) = ui.data(|d| d.get_temp::<Pos2>(key)) {
-        let moved = ui.input(|i| {
-            i.pointer.primary_pressed()
-                || (!i.pointer.primary_down()
-                    && (pos != released
-                        || i.events
-                            .iter()
-                            .any(|e| matches!(e, egui::Event::PointerMoved(_)))))
-        });
-        if !moved {
-            return None;
+    let paused = ui.data(|d| d.get_temp::<Pause>(key));
+    let pause = |why| {
+        if paused != Some(why) {
+            ui.data_mut(|d| d.insert_temp(key, why));
         }
-        ui.data_mut(|d| d.remove::<Pos2>(key));
+        None
+    };
+    let (released, cancelled, touch, moved, pressed, down) = ui.input(|i| {
+        // A Move before Release cannot restore hover in the same batch.
+        let moved = i
+            .events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerMoved(_) => Some(true),
+                egui::Event::PointerButton { .. } | egui::Event::PointerGone => Some(false),
+                _ => None,
+            })
+            .unwrap_or(false);
+        (
+            i.pointer.any_released(),
+            cancelled || pointer_cancelled(i),
+            i.any_touches()
+                || i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Touch { .. })),
+            moved,
+            i.pointer.primary_pressed(),
+            i.pointer.any_down(),
+        )
+    });
+    // Some egui hosts retain the last touch location after TouchEnd.
+    // Layout can replay a mouse sample, but cannot turn a touch into one.
+    if touch {
+        return pause(Pause::Touch);
+    }
+    if paused == Some(Pause::Touch) && !pressed && !moved {
+        return None;
+    }
+    let refresh = !down && (moved || pointer_refresh_due(ui));
+    // A settling thumb can cross the pointer on a paint-only frame. Wait
+    // for a real or layout-generated mouse sample before restoring hover.
+    if cancelled || (released && !refresh) || (refresh && approaching(pos)) {
+        return pause(Pause::Mouse(pos));
+    }
+    if let Some(Pause::Mouse(previous)) = paused
+        && !pressed
+        && !refresh
+        && (down || pos == previous)
+    {
+        return None;
+    }
+    if paused.is_some() {
+        ui.data_mut(|d| d.remove::<Pause>(key));
     }
     Some(pos)
 }
 
-fn pointer_cancelled(input: &egui::InputState) -> bool {
+pub(crate) fn pointer_cancelled(input: &egui::InputState) -> bool {
     !input.focused
         || input.key_pressed(Key::Escape)
         || input.events.iter().any(|e| {
@@ -919,6 +960,16 @@ pub(crate) fn slider_pointer(
     response: &Response,
     vertical: bool,
     key: impl FnOnce() -> Id,
+) -> SliderGesture {
+    slider_pointer_with_slop(ui, response, vertical, key, None)
+}
+
+pub(crate) fn slider_pointer_with_slop(
+    ui: &Ui,
+    response: &Response,
+    vertical: bool,
+    key: impl FnOnce() -> Id,
+    slop: Option<f32>,
 ) -> SliderGesture {
     let id = response.id.with("slider-press");
     let frame = ui.ctx().cumulative_frame_nr();
@@ -988,7 +1039,7 @@ pub(crate) fn slider_pointer(
     if press.key != key {
         return interrupt(Some(press));
     }
-    let slop = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let slop = slop.unwrap_or_else(|| ui.ctx().options(|o| o.input_options.max_click_dist));
     let first = origin.map_or(0, |(index, _)| index);
     let mut gesture = SliderGesture {
         pressed: down.is_some(),
@@ -1420,7 +1471,7 @@ impl Slider<'_> {
             response.id,
             response.hover_pos(),
             gesture.cancelled,
-            |p| gesture.finished && track.near(p, target) && !track.near(p, fraction),
+            |p| track.near(p, target) && !track.near(p, fraction),
         )
         .is_some_and(|pos| track.near(pos, fraction));
         let scale = motion.scale(

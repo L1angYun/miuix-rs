@@ -9,7 +9,9 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from capture import BUILD, REVISION, TARGET, check_prepared, compile_reference, digest, prepare, run
+from capture import (
+    BUILD, FINGERPRINT, REVISION, TARGET, check_prepared, compile_reference, digest, prepare, run,
+)
 from control_compare import evaluate, read_frame
 from gestures import nanos
 
@@ -44,6 +46,9 @@ OVERLAY = (0, 200, 720, 1563)
 OUTSIDE = (125, 174)
 # 21 px per frame at 1.75x = 720 dp/s, below the 800 dp/s fling threshold.
 SLOW_PULL = tuple(21 * i for i in range(1, 17))
+PICKER_BOUNDS = (20, 205, 345, 619)
+PICKER_TAP = ((188, 484),)
+PICKER_DRAG = ((188, 485), (188, 463), (188, 438), (188, 413), (188, 408), (188, 408))
 CASES = (
     Case("switch", 0, (30, 745, 154, 843), ((92, 794),)),
     Case("checkbox", 0, (32, 938, 112, 1018), ((72, 978),)),
@@ -63,9 +68,8 @@ CASES = (
     Case("visibility", 4, BAR, ((627, 786),)),
     Case("slider", "Slider", (20, 250, 700, 391), ((245, 351), (272, 351), (335, 351), (431, 351))),
     Case("range", "Slider", (20, 748, 700, 883), ((188, 850), (220, 850), (345, 850), (408, 850))),
-    Case("picker", "NumberPicker", (20, 205, 345, 619), ((188, 484),)),
-    Case("picker-drag", "NumberPicker", (20, 205, 345, 619),
-         ((188, 485), (188, 463), (188, 438), (188, 413), (188, 408), (188, 408))),
+    Case("picker", "NumberPicker", PICKER_BOUNDS, PICKER_TAP),
+    Case("picker-drag", "NumberPicker", PICKER_BOUNDS, PICKER_DRAG),
     Case("dialog", "Dialog", OVERLAY, ((350, 311),), OUTSIDE),
     Case("glass-dialog", "Dialog", OVERLAY, ((350, 438),), OUTSIDE),
     Case("sheet", "BottomSheet", OVERLAY, ((350, 311),), OUTSIDE),
@@ -100,6 +104,46 @@ CASES = (
 )
 
 
+@dataclass(frozen=True)
+class PickerRun:
+    name: str
+    last: int
+    events: tuple[tuple[int, str, tuple[int, int]], ...]
+    bounds: tuple[int, int, int, int] = PICKER_BOUNDS
+    page = "NumberPicker"
+
+
+def _stroke(press, points, hold=0):
+    # Keep the same pause after Press and one frame after the last Move
+    # as the regular controls. A hold adds stationary frames before release.
+    return ((press - 1, "Move", points[0]), (press, "Press", points[0]),
+            *((f, "Move", point) for f, point in enumerate(points[1:], press + 2)),
+            (press + 1 + len(points) + hold, "Release", points[-1]))
+
+
+def _vertical(press, x, y, *offsets, hold=0):
+    return _stroke(press, [(x, y)] + [(x, y + dy) for dy in offsets], hold)
+
+
+# Separate from CASES: these high-frequency experiments never replace the
+# default sparse evidence. A single primary pointer can start a second
+# gesture while the first wheel still coasts.
+MINUTE_PRESS = 18
+DENSE_PICKERS = (
+    PickerRun("picker-tap", 57, _stroke(7, PICKER_TAP)),
+    PickerRun("picker-drag", 62, _stroke(7, PICKER_DRAG)),
+    PickerRun("picker-boundary", 84, _vertical(
+        7, 188, 410, -25, -32, -35, -36, -37, -38, -39, -42, -39, -38, -37, -36,
+        -35, -32, -22, 0, 32, 35, 36, 37, 38, 39, 42, hold=10)),
+    PickerRun("picker-regrab", 93,
+              _vertical(7, 188, 535, -31, -70, -113, -159, -211)
+              + _vertical(20, 188, 325, 15, 34, 56, 75, 88, 90, hold=9)),
+    PickerRun("picker-both", 109,
+              _vertical(7, 188, 553, -67, -134, -201, -268)
+              + _vertical(MINUTE_PRESS, 532, 277, 56, 119, 185, 252), (20, 205, 700, 619)),
+)
+
+
 def trace(case):
     rows, stages = [], {}
 
@@ -109,6 +153,17 @@ def trace(case):
     def capture(frame, label):
         stages[label] = frame
         rows.append(("capture", frame, nanos(frame), label))
+
+    def result():
+        return "".join("\t".join(map(str, row)) + "\n" for row in rows), stages
+
+    if isinstance(case, PickerRun):
+        for event in case.events:
+            pointer(*event)
+        for frame in range(5, case.last + 1):
+            capture(frame, "idle" if frame == 5 else "settled" if frame == case.last else f"t{frame}")
+        rows.sort(key=lambda row: row[1])  # Stable: input first, then capture.
+        return result()
 
     # Both engines position the keyed Preferences section on frame 5.
     # Wait 48 frames before the first capture, then use normal input.
@@ -207,10 +262,21 @@ def trace(case):
     if close:
         pointer(release + 49, "Move", close)
         pointer(release + 50, "Press", close)
-        pointer(release + 51, "Release", close)
-        capture(release + 57, "leaving")
-        capture(release + 99, "restored")
-    return "".join("\t".join(map(str, row)) + "\n" for row in rows), stages
+        dismissed = release + 51
+        pointer(dismissed, "Release", close)
+        capture(dismissed + 6, "leaving")
+        if case.name in ("popup", "menu"):
+            # At 60 Hz the closing center spring crosses the visibility
+            # threshold on tick 16. The icon menu has one extra LaunchedEffect.
+            start = dismissed + (2 if case.name == "menu" else 1)
+            handoff = start + 16
+            capture(handoff, "handoff")
+            # The next tick starts the button spring. Sample its largest
+            # center excursion at 66 ms and its return at 200 ms.
+            capture(handoff + 5, "rebound")
+            capture(handoff + 13, "recenter")
+        capture(dismissed + 48, "restored")
+    return result()
 
 
 def batch(cases):
@@ -232,18 +298,69 @@ def batch(cases):
     return files, regions, frames
 
 
+PICKER_FILE = "picker-values.tsv"
+PICKER_HEADER = "capture\tselected\tleft\ttop\tright\tbottom"
+PICKER_IMAGE = re.compile(r"(?:light|dark)-(picker(?:-[a-z]+)?)-([a-zA-Z0-9]+)\.png")
+
+
+def reference_metadata(cases):
+    # The TSV already binds route, points and frame times. Also bind the
+    # recording to the Kotlin probe and the measured regions used to score it.
+    return dict(upstream=REVISION, harness=FINGERPRINT.hexdigest(), fps=60,
+                size=[720, 1563], density=1.75,
+                regions={case.name: list(case.bounds) for case in cases})
+
+
+def picker_values(folder, images):
+    expected = {name[:-4]: match.groups() for name in images
+                if (match := PICKER_IMAGE.fullmatch(name))}
+    if not expected:
+        return {}
+    lines = (folder / PICKER_FILE).read_text(encoding="utf8").splitlines()
+    if not lines or lines[0] != PICKER_HEADER:
+        raise ValueError("Invalid picker readout header")
+    values = {}
+    for line in lines[1:]:
+        name, selected, *coords = line.split("\t")
+        if name not in expected or name in values:
+            raise ValueError(f"Unexpected or duplicate picker readout: {name}")
+        scene, stage = expected[name]
+        minute_active = scene == "picker-both" and (
+            stage == "settled" or (stage.startswith("t") and int(stage[1:]) >= MINUTE_PRESS))
+        if (not re.fullmatch(r"([01][0-9]|2[0-3])∶[0-5][0-9]", selected)
+                or (not minute_active and not selected.endswith("∶30"))):
+            raise ValueError(f"Unexpected picker value: {name} {selected}")
+        left, top, right, bottom = map(int, coords)
+        if not (0 <= left < right <= 720 and 0 <= top < bottom <= 1563):
+            raise ValueError(f"Invalid picker readout bounds: {name}")
+        # The tap is a negative control. A drag must change the hour, but
+        # neither the animation nor its fling target is prescribed here.
+        if (scene in ("picker", "picker-tap") or stage in ("idle", "t6")) and selected != "16∶30":
+            raise ValueError(f"Unexpected picker start or tap result: {name} {selected}")
+        if name.endswith("-drag-settled") and selected == "16∶30":
+            raise ValueError(f"Picker drag did not change the hour: {name}")
+        values[name] = {"compose": selected, "region": [left, top, right, bottom]}
+    if expected.keys() != values.keys():
+        raise ValueError(f"Missing picker readouts: {sorted(expected.keys() - values.keys())}")
+    return values
+
+
 def fingerprints(folder, names):
     return {name: digest(folder / name) for name in names}
 
 
 def _check_files(folder, traces, images, *, fresh=False):
     expected = set(traces) | set(images)
+    if traces and any(PICKER_IMAGE.fullmatch(name) for name in images):
+        expected.add(PICKER_FILE)
     actual = {p.name for p in folder.iterdir() if fresh or p.suffix.lower() in (".png", ".tsv")}
     if actual != expected:
         raise ValueError(f"Missing or unexpected files in {folder}: {sorted(actual ^ expected)}")
     for name, text in traces.items():
         if (folder / name).read_bytes() != text.encode():
             raise ValueError(f"Changed pointer trace: {name}")
+    if PICKER_FILE in expected:
+        picker_values(folder, images)
     return expected
 
 
@@ -258,7 +375,7 @@ def record(dest, traces, images, draw, metadata):
         # A reference-only invocation returns immediately after recording.
         # Validate even the last PNG before replacing any previous evidence.
         for name in images:
-            read_frame(fresh / name)
+            read_frame(fresh / name, validate_only=True)
         old = {p.name for p in dest.iterdir() if p.suffix.lower() in (".png", ".tsv")}
         if old - expected:
             raise ValueError(f"Use a separate --output for this selection: {dest}")
@@ -273,10 +390,13 @@ def record(dest, traces, images, draw, metadata):
 
 
 def validate(folder, traces, images, meta):
-    expected = _check_files(folder, traces, images)
     previous = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
     if not isinstance(previous, dict):
         raise ValueError(f"Malformed recording manifest: {folder}")
+    for field in ("upstream", "harness", "regions"):
+        if field in meta and previous.get(field) != meta[field]:
+            raise ValueError(f"Stale recording {field}: {folder}")
+    expected = _check_files(folder, traces, images)
     if "reference" in meta:
         revision = previous.get("rust")
         if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision):
@@ -295,14 +415,24 @@ def main(argv=None):
     parser.add_argument("--gradle", type=Path)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--rust", type=Path)
-    parser.add_argument("--cases", nargs="+", choices=[c.name for c in CASES])
-    parser.add_argument("--output", type=Path, default=TARGET / "controls")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--cases", nargs="+", choices=[c.name for c in CASES])
+    selection.add_argument("--picker-dense", nargs="*",
+                           choices=[c.name.removeprefix("picker-") for c in DENSE_PICKERS],
+                           help="capture every frame of the optional picker experiments (default: all five)")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--html", type=Path)
     args = parser.parse_args(argv)
-    selected = [c for c in CASES if not args.cases or c.name in args.cases]
+    if args.picker_dense is not None:
+        selected = [c for c in DENSE_PICKERS
+                    if not args.picker_dense or c.name.removeprefix("picker-") in args.picker_dense]
+        default_output = TARGET / "picker-dense"
+    else:
+        selected = [c for c in CASES if not args.cases or c.name in args.cases]
+        default_output = TARGET / "controls"
     files, regions, frames = batch(selected)
     images = [name + ".png" for name in regions]
-    root = args.output.resolve()
+    root = (args.output or default_output).resolve()
     compose, rust = root / "compose", root / "rust"
     if compose.resolve() == rust.resolve():
         parser.error("Use separate reference and replay directories.")
@@ -315,7 +445,7 @@ def main(argv=None):
                 or html.parent in recordings and (
                     html.name.lower() == "manifest.json" or html.suffix.lower() == ".tsv")):
             parser.error("Keep HTML separate from programs, metrics and recording files.")
-    reference = dict(upstream=REVISION, fps=60, size=[720, 1563], density=1.75)
+    reference = reference_metadata(selected)
     if args.source or args.reuse:
         if args.source:
             prepare(args.source.resolve(), BUILD)
@@ -342,7 +472,7 @@ def main(argv=None):
 
         record(rust, {}, images, replay, meta)
     meta = validate(rust, {}, images, meta)
-    report = evaluate(compose, rust, regions, args.html)
+    report = evaluate(compose, rust, regions, args.html, readings=picker_values(compose, images))
     report.update(meta, frames=frames)
     with TemporaryDirectory(dir=root) as tmp:
         pending = Path(tmp) / "metrics.json"

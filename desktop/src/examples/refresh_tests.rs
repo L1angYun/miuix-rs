@@ -148,6 +148,34 @@ fn toolbar_refresh_is_single_flight_and_back_and_visibility_work() {
 }
 
 #[test]
+fn a_second_toolbar_load_can_finish_during_the_first_header_collapse() {
+    let mut page = Page::new(true);
+    let start = page.label("Pull Progress").y;
+    let refresh = pos2(386., 34.);
+    page.click(refresh);
+    for _ in 0..6 {
+        page.frame(0.016, vec![]);
+    }
+    page.frame(0.005, vec![]);
+    assert_eq!(page.examples.refresh.count, 12);
+    let expanded = page.label("Pull Progress").y;
+    assert!(expanded > start);
+
+    // PullToRefreshPage.kt completes a load in 100 ms. The original
+    // 200 ms completion continues even when a second load starts.
+    page.click(refresh);
+    assert!(page.examples.refresh.refreshing);
+    let closing = page.label("Pull Progress").y;
+    assert!(closing < expanded);
+    page.frame(0.101, vec![]);
+    assert_eq!(page.examples.refresh.count, 18);
+    assert!(!page.examples.refresh.refreshing);
+    assert!(page.label("Pull Progress").y < closing);
+    page.frame(0.070, vec![]);
+    assert_eq!(page.label("Pull Progress").y, start);
+}
+
+#[test]
 fn a_short_refresh_list_can_scroll_the_title_and_return_without_pulling() {
     for glass in [false, true] {
         let mut page = Page::new(false);

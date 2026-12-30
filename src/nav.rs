@@ -24,7 +24,8 @@ pub(crate) use renderer::mix as mix_oklab;
 pub use renderer::{NavExpansion, NavFilter, nav_transform_group};
 pub use source::NavTransitionSource;
 pub use transition::{
-    NavGraphicsTransition, NavTransform, NavTransition, NavTransitionScope, NavTransitionSpec,
+    NavExpansionPreset, NavGraphicsTransition, NavTransform, NavTransition, NavTransitionScope,
+    NavTransitionSpec,
 };
 pub(crate) use velocity::GestureVelocity;
 mod driver;
@@ -34,9 +35,9 @@ pub use motion::{NavMotion, NavSettleSpec};
 mod gesture_tests;
 mod snapshot;
 pub use display::{
-    NavCornerClipMode, NavDisplay, NavDisplayEffects, NavExpansionHost, NavLayer,
-    NavPredictiveBackSession, NavSwipeDirection, WindowNavigationEventBridge,
-    WindowNavigationEventScope,
+    NavBackAction, NavCornerClipMode, NavDisplay, NavDisplayEffects, NavExpansionHost, NavLayer,
+    NavPredictiveBackSession, NavSwipeDirection, PredictiveBackHandler,
+    WindowNavigationEventBridge, WindowNavigationEventScope,
 };
 pub use driver::{
     NavBackEvent, NavDriver, NavPhase, NavPredictiveBackStream, nav_back_commit_decision,
@@ -80,6 +81,40 @@ impl<K> NavController<K> {
     }
 }
 
+/// Logical stack edit since the previous reconciliation, classified by
+/// content identity as in NavChange.kt and NavReconciler.kt (Apache-2.0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NavChange {
+    #[default]
+    None,
+    Push,
+    Pop,
+    MultiPush(usize),
+    MultiPop(usize),
+    /// One top entry was exchanged, including a single root.
+    Replace,
+    /// A mixed removal and insertion other than a one-for-one top swap.
+    ReplaceAll,
+}
+
+impl NavChange {
+    fn from_suffixes(removed: usize, added: usize) -> Self {
+        match (removed, added) {
+            (0, 0) => Self::None,
+            (0, 1) => Self::Push,
+            (1, 0) => Self::Pop,
+            (0, n) => Self::MultiPush(n),
+            (n, 0) => Self::MultiPop(n),
+            (1, 1) => Self::Replace,
+            _ => Self::ReplaceAll,
+        }
+    }
+
+    fn is_pop(self) -> bool {
+        matches!(self, Self::Pop | Self::MultiPop(_))
+    }
+}
+
 const PAINT_ENABLED: &str = "miuix-nav-paint-enabled";
 
 /// Stack information for a page underneath a modal or navigation layer.
@@ -106,11 +141,14 @@ pub const NAV_DURATION: std::time::Duration = std::time::Duration::from_millis(5
 /// Programmatic 500 ms navigation uses the fixed response 0.8, damping 0.95
 /// underdamped step. The driver snaps to its final target at the deadline.
 pub fn nav_settle(fraction: f32) -> f32 {
-    settle_sample(fraction).0
+    nav_settle_sample(fraction).0
 }
 
-// The second component is the analytic derivative per unit of tween time.
-fn settle_sample(fraction: f32) -> (f32, f32) {
+/// Sample the default navigation curve and its derivative per unit of
+/// normalized time. Pass this function to [`NavSettleSpec::tween`] to
+/// reuse the same pacing and interruption velocity at another duration.
+/// The driver snaps the remaining distance at the tween deadline.
+pub fn nav_settle_sample(fraction: f32) -> (f32, f32) {
     let t = fraction.clamp(0., 1.) as f64;
     let omega = std::f64::consts::TAU / 0.8;
     let rate = -0.95 * omega;
@@ -139,6 +177,27 @@ mod tests {
         nav.pop_until(|_| false);
         assert_eq!(nav.back_stack, ["Home"]);
     }
+    #[test]
+    fn custom_duration_reuses_the_programmatic_curve_and_scales_its_velocity() {
+        let mut reference = NavDriver::new(0);
+        let mut shorter = NavDriver::new(0);
+        shorter.set_motion(Some(NavMotion {
+            programmatic: NavSettleSpec::tween(NAV_DURATION / 2, nav_settle_sample),
+            ..NavMotion::DEFAULT
+        }));
+        reference.animate_to(1, 0.);
+        shorter.animate_to(1, 0.);
+        for fraction in [0.125, 0.5, 0.875] {
+            reference.advance(fraction * 0.5);
+            shorter.advance(fraction * 0.25);
+            assert_eq!(shorter.depth(), nav_settle(fraction as f32));
+            assert!(shorter.velocity() > 0.);
+            assert_eq!(shorter.velocity(), 2. * reference.velocity());
+        }
+        shorter.advance(0.25);
+        assert_eq!((shorter.depth(), shorter.velocity()), (1., 0.));
+    }
+
     #[test]
     fn upstream_settle_is_monotone_before_snap() {
         assert_eq!(nav_settle(0.), 0.);

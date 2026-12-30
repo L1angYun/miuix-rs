@@ -28,6 +28,7 @@ struct Page {
     back: bool,
     dragged: bool,
     thumb: Option<Rect>,
+    cover: Option<Rect>,
     jump: Option<f32>,
     motion: TitleMotion,
 }
@@ -44,6 +45,7 @@ impl Page {
             back: false,
             dragged: false,
             thumb: None,
+            cover: None,
             jump: None,
             motion: TitleMotion::default(),
         };
@@ -91,6 +93,9 @@ impl Page {
                         }
                     },
                 );
+                let wide = crate::demo::Demo::is_wide_screen(ctx);
+                let header = child.id().with(Id::new(("component-header", wide)));
+                self.cover = ctx.read_response(header.with("cover")).map(|r| r.rect);
                 let key = child.make_persistent_id(("title-motion", route));
                 self.motion = ctx.data(|d| d.get_temp(key)).unwrap();
                 self.thumb = ctx
@@ -147,6 +152,108 @@ fn jumping_to_an_item_only_moves_the_list_until_a_real_scroll_collapses_the_head
         assert_eq!(page.motion.state.collapsed_fraction(), 1.);
         assert_eq!(page.motion.list_only, 0.);
         assert!(initial - page.origin > 440. + travel);
+    }
+}
+
+#[test]
+fn partial_title_keeps_its_painted_height_and_timer_on_the_jump_frame() {
+    for glass in [false, true] {
+        let mut page = Page::new(glass);
+        page.wheel(INSIDE, -6.);
+        page.wait(0.01);
+        let partial = page.cover.unwrap();
+        let deadline = page.motion.state.settle_deadline().unwrap();
+        page.jump = Some(440.);
+        page.wait(0.01);
+        page.wait(0.01);
+        assert_eq!(page.cover.unwrap(), partial);
+        assert_eq!(page.motion.state.height_offset(), -6.);
+        assert!((page.motion.list_only - 434.).abs() < 1.);
+        assert_eq!(page.motion.state.settle_deadline(), Some(deadline));
+        page.wheel(INSIDE, 6.);
+        assert_eq!(page.motion.state.height_offset(), -6.);
+        assert_eq!(page.motion.state.settle_deadline(), Some(deadline));
+    }
+}
+
+#[test]
+fn a_wheel_on_the_target_frame_only_charges_the_consumed_tick_to_the_title() {
+    for glass in [false, true] {
+        for (cursor, collapse) in [(INSIDE, 6.), (OUTSIDE, 0.)] {
+            let mut page = Page::new(glass);
+            let initial = page.origin;
+            page.jump = Some(440.);
+            page.wait(0.01);
+            page.wheel(cursor, -6.);
+            page.wait(0.01);
+            assert!((initial - page.origin - 440. - collapse).abs() < 1.);
+            assert_eq!(page.motion.state.height_offset(), -collapse);
+            assert!((page.motion.list_only - 440.).abs() < 1.);
+        }
+    }
+}
+
+#[test]
+fn releasing_an_unrelated_pointer_does_not_hide_a_jump() {
+    let mut page = Page::new(false);
+    page.jump = Some(440.);
+    page.frame(
+        0.01,
+        vec![Event::PointerMoved(OUTSIDE), button(OUTSIDE, true)],
+    );
+    page.frame(0.01, vec![button(OUTSIDE, false)]);
+    assert_eq!(page.motion.state.height_offset(), 0.);
+    assert!((page.motion.list_only - 440.).abs() < 1.);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn a_jump_supersedes_the_pending_line_wheel_trajectory() {
+    let mut page = Page::new(true);
+    let initial = page.origin;
+    page.frame(
+        0.01,
+        vec![
+            Event::PointerMoved(INSIDE),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0., -1.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    page.jump = Some(440.);
+    page.wait(0.01);
+    page.wait(0.01);
+    let title = page.motion.state.height_offset();
+    assert!(page.motion.list_only > 0.);
+    page.wait(0.02);
+    assert_eq!(page.motion.state.height_offset(), title);
+    assert!((initial - page.origin - 440.).abs() < 1.);
+}
+
+#[test]
+fn a_list_only_jump_survives_pinning_until_a_nested_scroll_moves_the_body() {
+    for glass in [false, true] {
+        for jump_while_pinned in [false, true] {
+            let mut page = Page::new(glass);
+            let expanded = page.origin;
+            if jump_while_pinned {
+                page.width = 900.;
+                page.wait(0.01);
+            }
+            page.jump = Some(440.);
+            page.wait(0.01);
+            page.wait(0.01);
+            page.width = 900.;
+            page.wait(0.01);
+            assert_eq!(page.motion.state.travel(), 0.);
+            assert_eq!(page.motion.state.content_offset(), 0.);
+            page.width = 420.;
+            page.wait(0.01);
+            assert_eq!(page.motion.state.collapsed_fraction(), 0.);
+            assert!((expanded - page.origin - 440.).abs() < 1.);
+        }
     }
 }
 

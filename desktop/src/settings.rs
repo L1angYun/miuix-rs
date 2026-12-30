@@ -294,8 +294,12 @@ impl Settings {
         });
         ui.add(SmallTitle::new("Dynamic Color"));
         group(ui, self.squircle, |ui| {
+            // GroupedCardItems samples these three visibility targets
+            // together, before either the switch or the dropdown can edit them.
+            let monet = self.monet;
+            let custom = monet && self.seed > 0;
             toggle(ui, "Monet Dynamic Color", &mut self.monet);
-            if self.monet {
+            navigation_item(ui, "keyColor", monet, |ui| {
                 dropdown(
                     ui,
                     "Key Color",
@@ -304,33 +308,35 @@ impl Settings {
                         "Default", "Blue", "Green", "Purple", "Yellow", "Orange", "Pink", "Teal",
                     ],
                 );
-                if self.seed > 0 {
-                    dropdown(
-                        ui,
-                        "Palette Style",
-                        &mut self.style,
-                        &[
-                            "TonalSpot",
-                            "Neutral",
-                            "Vibrant",
-                            "Expressive",
-                            "Rainbow",
-                            "FruitSalad",
-                            "Monochrome",
-                            "Fidelity",
-                            "Content",
-                            "Cmf",
-                        ],
-                    );
-                    let year = ThemeColorSpec::Spec2025.effective_year(PALETTE_STYLES[self.style]);
-                    if year == 2025 {
-                        dropdown(ui, "Color Spec", &mut self.spec, &["Spec2021", "Spec2025"]);
-                    } else {
-                        let label = if year == 2026 { "Spec2026" } else { "Spec2021" };
-                        ui.add_enabled_ui(false, |ui| dropdown(ui, "Color Spec", &mut 0, &[label]));
-                    }
+            });
+            navigation_item(ui, "paletteStyle", custom, |ui| {
+                dropdown(
+                    ui,
+                    "Palette Style",
+                    &mut self.style,
+                    &[
+                        "TonalSpot",
+                        "Neutral",
+                        "Vibrant",
+                        "Expressive",
+                        "Rainbow",
+                        "FruitSalad",
+                        "Monochrome",
+                        "Fidelity",
+                        "Content",
+                        "Cmf",
+                    ],
+                );
+            });
+            navigation_item(ui, "colorSpec", custom, |ui| {
+                let year = ThemeColorSpec::Spec2025.effective_year(PALETTE_STYLES[self.style]);
+                if year == 2025 {
+                    dropdown(ui, "Color Spec", &mut self.spec, &["Spec2021", "Spec2025"]);
+                } else {
+                    let label = if year == 2026 { "Spec2026" } else { "Spec2021" };
+                    ui.add_enabled_ui(false, |ui| dropdown(ui, "Color Spec", &mut 0, &[label]));
                 }
-            }
+            });
         });
         ui.add(SmallTitle::new("Appearance & Interaction"));
         group(ui, self.squircle, |ui| {
@@ -575,7 +581,12 @@ struct NavigationItem {
     frame: u64,
 }
 
-fn navigation_item(ui: &mut Ui, key: &'static str, visible: bool, body: impl FnOnce(&mut Ui)) {
+pub(crate) fn navigation_item(
+    ui: &mut Ui,
+    key: &'static str,
+    visible: bool,
+    body: impl FnOnce(&mut Ui),
+) {
     let id = ui.make_persistent_id(key);
     let frame = ui.ctx().cumulative_frame_nr();
     let mut item = ui

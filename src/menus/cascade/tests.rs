@@ -989,6 +989,155 @@ fn long_cascades_size_both_viewports_from_the_first_eight_children() {
 }
 
 #[test]
+fn wheel_and_keyboard_scroll_the_active_cascade_in_a_compact_window() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let children = [DropdownItem::new("Child"); 12];
+    let mut items = [DropdownItem::new("Choice"); 12];
+    items[0] = DropdownItem::new("Parent").children(&children);
+    let entries = [DropdownEntry::new(&items)];
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(264., 168.));
+    let draw = |events| {
+        let mut id = Id::NULL;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.button("Sort");
+                    id = Popup::default_response_id(&anchor);
+                    CascadingListPopup::new(&anchor, &entries)
+                        .visible(true)
+                        .max_height(112.)
+                        .window(true)
+                        .show(ui);
+                });
+            },
+        );
+        id
+    };
+    let id = draw(vec![]);
+    let state = || {
+        ctx.data(|d| d.get_temp::<State>(id.with("cascade")))
+            .unwrap()
+    };
+    let wheel = |pos| {
+        draw(vec![
+            Event::PointerMoved(pos),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -4.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    };
+    let offset = |id| egui::scroll_area::State::load(&ctx, id).unwrap().offset.y;
+    let key = |key| {
+        draw(vec![
+            Scene::key_event(key, true),
+            Scene::key_event(key, false),
+        ]);
+        draw(vec![]);
+    };
+    draw(vec![]);
+    let primary = state().primary_scroll.unwrap();
+    wheel(state().primary.unwrap().rect.center());
+    assert_eq!(offset(primary), 4.);
+    key(Key::ArrowRight);
+    let child = state().child_scroll.unwrap();
+    let panel = state().child.unwrap().rect;
+    assert!(screen.contains_rect(panel));
+    let before = offset(child);
+    wheel(panel.center());
+    assert_eq!(offset(child), before + 4.);
+    assert_eq!(offset(primary), 4.);
+    wheel(screen.right_bottom() - vec2(1., 1.));
+    assert_eq!(offset(child), before + 4.);
+    for (arrow, index) in [(Key::ArrowUp, children.len() - 1), (Key::ArrowDown, 0)] {
+        key(arrow);
+        let row = id.with("children").with((0usize, index));
+        let hit = ctx.read_response(row).unwrap();
+        assert!(hit.has_focus() && hit.interact_rect.contains(hit.rect.center()));
+    }
+}
+
+#[test]
+fn rtl_bottom_submenu_keeps_its_focused_child_visible_when_the_host_shrinks() {
+    let ctx = Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut children = [DropdownItem::new("Child"); 5];
+    children[4] = DropdownItem::new("Sort by the last modification date").selected(true);
+    let items = [DropdownItem::new("Sort").children(&children)];
+    let entries = [DropdownEntry::new(&items)];
+    let draw = |height, events| {
+        let mut id = Id::NULL;
+        let mut tail = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(512., height))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let anchor = ui.button("Menu");
+                    id = Popup::default_response_id(&anchor);
+                    CascadingListPopup::new(&anchor, &entries)
+                        .visible(true)
+                        .rtl(true)
+                        .margins(vec2(12., 12.))
+                        .position_provider(&|p| p.bounds.right_bottom() - p.size - vec2(120., 12.))
+                        .show(ui);
+                    tail = ctx.read_response(id.with("children").with((0usize, 4usize)));
+                });
+            },
+        );
+        let state = ctx
+            .data(|d| d.get_temp::<State>(id.with("cascade")))
+            .unwrap();
+        (id, state, tail)
+    };
+    let key = |key| vec![Scene::key_event(key, true), Scene::key_event(key, false)];
+    draw(600., vec![]);
+    draw(600., vec![]);
+    draw(600., key(Key::ArrowLeft));
+    let (_, before, tail) = draw(600., vec![]);
+    let tail = tail.unwrap();
+    assert!(tail.has_focus() && tail.interact_rect.contains(tail.rect.center()));
+    let (_, after, tail) = draw(148., vec![]);
+    let old = before.child_geometry.unwrap().0;
+    let new = after.child_geometry.unwrap().0;
+    assert!(new.secondary.height() < old.secondary.height());
+    assert!(new.secondary.width() > new.anchor.width());
+    assert_eq!(new.secondary.right_bottom(), new.anchor.right_bottom());
+    assert_eq!(new.secondary.bottom(), 136.);
+    let tail = tail.unwrap();
+    assert!(tail.has_focus() && tail.interact_rect.contains(tail.rect.center()));
+    // A deliberate scroll back to the top takes precedence over the
+    // existing focus if the host shrinks again.
+    let scroll = after.child_scroll.unwrap();
+    let mut view = egui::scroll_area::State::load(&ctx, scroll).unwrap();
+    assert!(view.offset.y > 0.);
+    view.offset.y = 0.;
+    view.store(&ctx, scroll);
+    assert!(!draw(148., vec![]).2.unwrap().interact_rect.is_positive());
+    draw(132., vec![]);
+    assert_eq!(
+        egui::scroll_area::State::load(&ctx, scroll)
+            .unwrap()
+            .offset
+            .y,
+        0.
+    );
+    let (id, back, _) = draw(132., key(Key::ArrowRight));
+    assert!(back.open.is_none() && back.motion.open);
+    assert_eq!(ctx.memory(|m| m.focused()), Some(id.with((0usize, 0usize))));
+}
+
+#[test]
 fn reduced_motion_keeps_both_keyboard_wrap_targets_visible() {
     let ctx = Context::default();
     ctx.style_mut(|style| style.animation_time = 0.);

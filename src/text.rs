@@ -38,7 +38,34 @@ pub(crate) fn content_scope() -> egui::UiStackInfo {
     egui::UiStackInfo::default().with_tag(CONTENT_SCOPE)
 }
 
-pub(crate) fn content_color(ui: &Ui) -> Color32 {
+/// Provide the default text and icon color for a subtree of custom content.
+/// The palette and parent visuals are preserved. An explicit text color or
+/// icon tint still takes priority.
+///
+/// ```
+/// # fn example(ui: &mut egui::Ui) {
+/// use miuix::{Icon, Symbol, text::Text, theme::with_content_color};
+/// with_content_color(ui, egui::Color32::LIGHT_BLUE, |ui| {
+///     ui.add(Icon::new(Symbol::Search));
+///     ui.add(Text::new("Search"));
+/// });
+/// # }
+/// ```
+pub fn with_content_color<R>(
+    ui: &mut Ui,
+    color: Color32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.scope_builder(UiBuilder::new().ui_stack_info(content_scope()), |ui| {
+        ui.visuals_mut().override_text_color = Some(color);
+        content(ui)
+    })
+}
+
+/// Read the inherited color used by Miuix text and icons. Outside an
+/// explicit content scope or local egui override, this follows the active
+/// palette's `on_background` color.
+pub fn content_color(ui: &Ui) -> Color32 {
     let palette = Palette::of(ui);
     let Some(ink) = ui.visuals().override_text_color else {
         return palette.on_background;

@@ -130,6 +130,13 @@ fn body_top(output: &FullOutput, labels: &MeshLabels) -> Result<i32> {
     Ok((top * output.pixels_per_point).round() as i32)
 }
 
+// Isolated from the recorded capture schedule and the official frame log.
+fn scroll_image(folder: Option<&Path>, stem: &str, frame: usize) -> Option<std::path::PathBuf> {
+    let folder = folder?;
+    (stem.ends_with("-scroll") && matches!(frame, 5 | 6 | 70 | 71))
+        .then(|| folder.join(format!("{stem}-{frame}.png")))
+}
+
 pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     if source.canonicalize()? == dest.canonicalize()? {
@@ -143,6 +150,15 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
         .join("timeline.tsv")
         .try_exists()?
         .then(|| String::from("scene\tframe\tpage\tposition\tbodyTopPx\n"));
+    let scroll_images =
+        std::env::var_os("MIUIX_SCROLL_IMAGES").map(|dir| Path::new(&dir).join("rust"));
+    if let Some(dir) = &scroll_images {
+        if !dir.is_absolute() || timeline.is_none() {
+            return Err("Scroll diagnostics require an absolute path and a source timeline".into());
+        }
+        // Never mix prior captures into a new diagnostic run.
+        std::fs::create_dir(dir)?;
+    }
     for (theme, dark) in [("light", false), ("dark", true)] {
         for kind in ["glass", "original", "docked"] {
             for suffix in ["", "-hold", "-drag", "-scroll"] {
@@ -167,11 +183,16 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
                     {
                         writeln!(rows, "{stem}\t{i}\t{page}\t{position}\t{top}")?;
                     }
-                    if let Some(stage) = frame.capture {
+                    let image = if let Some(stage) = frame.capture {
                         let name = format!("{stem}-{stage}");
                         writeln!(log, "{name}\t{i}\t{page}\t{position}")?;
+                        Some(dest.join(format!("{name}.png")))
+                    } else {
+                        scroll_image(scroll_images.as_deref(), &stem, i)
+                    };
+                    if let Some(path) = image {
                         gpu.snapshot(
-                            &dest.join(format!("{name}.png")),
+                            &path,
                             SnapshotViewport::README.size,
                             &scene.ctx,
                             std::mem::take(&mut scene.output),
@@ -191,6 +212,34 @@ pub(crate) fn replay(source: &Path, dest: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_scroll_images_only_use_intermediate_frames() -> Result<()> {
+        let dir = Path::new("diagnostic");
+        let stem = "dark-glass-scroll";
+        let frames = parse(concat!(
+            "capture\t3\t50000000\tidle\n",
+            "capture\t4\t66666667\twheel\n",
+            "capture\t9\t150000000\tearly\n",
+            "capture\t16\t266666667\tmiddle\n",
+            "capture\t64\t1066666667\tsettled\n",
+            "capture\t125\t2083333333\trestored\n"
+        ))?;
+        let mut extra = Vec::new();
+        for (i, frame) in frames.iter().enumerate() {
+            assert!(scroll_image(None, stem, i).is_none());
+            for other in ["light-glass", "light-original-drag", "dark-docked-hold"] {
+                assert!(scroll_image(Some(dir), other, i).is_none());
+            }
+            if let Some(path) = scroll_image(Some(dir), stem, i) {
+                assert!(frame.capture.is_none());
+                assert_eq!(path, dir.join(format!("{stem}-{i}.png")));
+                extra.push(i);
+            }
+        }
+        assert_eq!(extra, [5, 6, 70, 71]);
+        Ok(())
+    }
 
     #[cfg(target_os = "windows")]
     #[test]

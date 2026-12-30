@@ -6,9 +6,10 @@
 //! target. Only a new content version enters this path after the first drawing.
 
 use super::{GlassPopup, Picture, RecordedRows, Reveal, TextStyles, dark_background, popup_rows};
+use crate::list_popup::inert_popup_ui;
 use egui::{
-    Color32, Context, LayerId, Order, Rect, Ui, UiBuilder, UiStackInfo, Vec2, emath::TSTransform,
-    scroll_area::State, vec2,
+    Color32, LayerId, Order, Rect, Ui, UiStackInfo, Vec2, emath::TSTransform, scroll_area::State,
+    vec2,
 };
 
 const RECORDING: &str = "miuix.glass.stacked.recording";
@@ -20,54 +21,6 @@ pub(super) fn recording_offset(ui: &Ui) -> Option<Vec2> {
     ui.stack()
         .iter()
         .find_map(|s| s.tags().get_downcast::<Vec2>(RECORDING).copied())
-}
-
-// Disabled widgets ignore ordinary clicks. Custom rows can still consume keys,
-// emit value announcements or call request_focus directly. Keep those effects
-// local to the recording, including on an early return from the row closure.
-fn paint_only<R>(ctx: &Context, draw: impl FnOnce() -> R) -> R {
-    struct Restore<F: FnMut()>(F);
-    impl<F: FnMut()> Drop for Restore<F> {
-        fn drop(&mut self) {
-            (self.0)();
-        }
-    }
-
-    let focus = ctx.memory(|m| m.focused());
-    let mut output = Default::default();
-    let mut events = Default::default();
-    let mut raw = Default::default();
-    let mut pointer = Default::default();
-    let mut keys = Default::default();
-    let mut wheel = Vec2::ZERO;
-    let mut smooth = Vec2::ZERO;
-    let mut swap = || {
-        use std::mem::swap;
-        ctx.input_mut(|i| {
-            swap(&mut i.events, &mut events);
-            swap(&mut i.raw.events, &mut raw);
-            swap(&mut i.pointer, &mut pointer);
-            swap(&mut i.keys_down, &mut keys);
-            swap(&mut i.raw_scroll_delta, &mut wheel);
-            swap(&mut i.smooth_scroll_delta, &mut smooth);
-        });
-        ctx.output_mut(|o| swap(&mut o.events, &mut output));
-    };
-    swap();
-    let _restore = Restore(|| {
-        swap();
-        ctx.memory_mut(|m| {
-            if m.focused() != focus {
-                if let Some(next) = m.focused() {
-                    m.surrender_focus(next);
-                }
-                if let Some(previous) = focus {
-                    m.request_focus(previous);
-                }
-            }
-        });
-    });
-    draw()
 }
 
 impl GlassPopup<'_> {
@@ -91,7 +44,8 @@ impl GlassPopup<'_> {
                     .width
                     .unwrap_or(limits.min_width)
                     .clamp(limits.min_width, limits.max_width);
-                self.placement(host)(vec2(width, limits.max_height))
+                let bounds = self.placement(host)(vec2(width, limits.max_height));
+                self.row_layout(host, bounds)
             },
             |p| p.area,
         );
@@ -100,22 +54,11 @@ impl GlassPopup<'_> {
             .and_then(|p| State::load(ctx, p.scroll))
             .map_or(Vec2::ZERO, |s| s.offset);
         let start = ctx.graphics_mut(|g| g.entry(layer).next_idx());
-        let (area, scroll, palette, mask) = paint_only(ctx, || {
-            let info = UiStackInfo::default().with_tag_value(RECORDING, offset);
-            let mut ui = Ui::new(
-                ctx.clone(),
-                layer.id,
-                UiBuilder::new()
-                    .layer_id(layer)
-                    .max_rect(bounds)
-                    .ui_stack_info(info)
-                    .closable()
-                    .disabled(),
-            );
-            ui.set_opacity(1.);
+        let info = UiStackInfo::default().with_tag_value(RECORDING, offset);
+        let (area, scroll, palette, mask) = inert_popup_ui(ctx, layer, bounds, info, |ui| {
             ui.set_width(bounds.width());
-            let palette = crate::Palette::of(&ui);
-            let mask = if dark_background(crate::Colors::of(&ui).background) {
+            let palette = crate::Palette::of(ui);
+            let mask = if dark_background(crate::Colors::of(ui).background) {
                 Color32::BLACK
             } else {
                 Color32::WHITE
@@ -132,9 +75,9 @@ impl GlassPopup<'_> {
                 scroll
             };
             let temporary = if let Some(styles) = styles {
-                styles.scope(&mut ui, draw).inner
+                styles.scope(ui, draw).inner
             } else {
-                draw(&mut ui)
+                draw(ui)
             };
             ctx.data_mut(|d| d.remove::<State>(temporary));
             if let Some(p) = &previous {
@@ -143,6 +86,7 @@ impl GlassPopup<'_> {
                 // The caller can start in the stacked state. Capture once,
                 // then translate the measured rows without a live sizing pass.
                 let area = self.placement(host)(ui.min_rect().size().min(bounds.size()));
+                let area = self.row_layout(host, area);
                 let shift = TSTransform::from_translation(area.min - bounds.min);
                 ctx.graphics_mut(|g| {
                     let list = g.entry(layer);

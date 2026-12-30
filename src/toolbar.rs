@@ -15,7 +15,7 @@
 //! }
 //! ```
 
-use crate::{Palette, Squircle, motion, press_feedback::PressFeedbackType};
+use crate::{Palette, Squircle, press_feedback::PressFeedbackType};
 use egui::{
     Align2, Area, Color32, Context, CursorIcon, Frame, Id, InnerResponse, Margin, Order, Rect,
     Sense, Shape, Stroke, Ui, UiBuilder, Vec2, vec2,
@@ -208,29 +208,12 @@ impl Surface {
             self.color.unwrap_or(p.surface),
             Stroke::NONE,
         ));
-        if self.clickable && self.indication && out.response.enabled() {
-            let hover = out.response.hovered() || out.response.has_focus();
-            let active = self.held || out.response.is_pointer_button_down_on();
-            let alpha = motion::spring(
-                ui,
-                out.response.id.with("surface"),
-                if active {
-                    0.14
-                } else if hover {
-                    0.08
-                } else {
-                    0.
-                },
-            );
-            if alpha > 0. {
-                let tint = if p.dark {
-                    Color32::WHITE
-                } else {
-                    Color32::BLACK
-                };
+        if self.clickable && self.indication {
+            let tint = crate::actions::Indication::overlay(ui, &out.response, self.held, p);
+            if tint != Color32::TRANSPARENT {
                 layers.push(Shape::convex_polygon(
                     corners.points(rect, self.radius),
-                    tint.gamma_multiply(alpha),
+                    tint,
                     Stroke::NONE,
                 ));
             }

@@ -293,7 +293,6 @@ impl PullToRefreshState {
                 self.haptic.begin_fling(0.);
                 self.spring_time = None;
                 self.spring_velocity = 0.;
-                self.edge.velocity = 0.;
                 self.gesture = Some(Gesture {
                     last: local(pos),
                     claimed: None,
@@ -376,8 +375,16 @@ impl PullToRefreshState {
                 };
                 let claimed = gesture.claimed == Some(true);
                 if claimed {
+                    self.edge.velocity = 0.;
                     self.edge.offset = gesture.edge.signum() * damping(gesture.edge.abs(), range);
                     scroll_to = Some(self.offset);
+                } else if animate && self.edge.active() {
+                    // Overscroll.kt leaves a spring running until this axis
+                    // receives motion. A nested list may own the whole drag.
+                    self.edge.advance(dt, density);
+                    if gesture.claimed.is_none() {
+                        gesture.edge = touch(self.edge.offset, range);
+                    }
                 }
                 if claimed && let Some(trigger) = trigger {
                     self.drag_offset = gesture.pull.signum() * damping(gesture.pull.abs(), range);
@@ -435,7 +442,7 @@ impl PullToRefreshState {
                 }
             }
         }
-        if self.gesture.is_none() {
+        if !self.is_dragging() {
             self.drag_offset = self.drag_offset.max(0.);
             if cancelled || !animate {
                 self.velocity = 0.;

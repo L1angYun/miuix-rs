@@ -55,6 +55,7 @@ private class Probe(
     val out: File, val width: Int, val height: Int, val scale: Float,
     val theme: String, val mode: String, val action: String,
     val timeline: Appendable,
+    val scrollImages: File?,
 ) {
     val prefix = if (action == "click") "$theme-$mode" else "$theme-$mode-$action"
     val trace = StringBuilder()
@@ -159,6 +160,13 @@ private class Probe(
             }
             // The first three frames bootstrap the scene before idle.
             if (frame >= 3) inspect(stage)
+            // Optional physical evidence for the two padding updates in each
+            // direction. Never render twice or add stages to the input trace.
+            if (scrollImages != null && action == "scroll" &&
+                (frame == 5 || frame == 6 || frame == 70 || frame == 71)
+            ) {
+                image.encodeToData()!!.use { scrollImages.resolve("$prefix-$frame.png").writeBytes(it.bytes) }
+            }
         }
         frame++
     }
@@ -288,6 +296,12 @@ fun main(args: Array<String>) {
     }
     onSceneThread { checkTimer(folder) }
     if (args[6] == "timer") return
+    val scrollImages = System.getenv("MIUIX_SCROLL_IMAGES")?.let { root ->
+        require(File(root).isAbsolute) { "MIUIX_SCROLL_IMAGES must be absolute" }
+        File(root, "compose").apply {
+            check(mkdirs()) { "Use a fresh diagnostic directory: $this" }
+        }
+    }
     folder.resolve("timeline.tsv").bufferedWriter().use { timeline ->
         timeline.appendLine("scene\tframe\tpage\tposition\tbodyTopPx")
         for (theme in choices(args[4], "light", "dark")) {
@@ -296,7 +310,7 @@ fun main(args: Array<String>) {
                     onSceneThread {
                         Probe(
                             folder, args[1].toInt(), args[2].toInt(), args[3].toFloat(),
-                            theme, mode, action, timeline,
+                            theme, mode, action, timeline, scrollImages,
                         ).run()
                     }
                 }

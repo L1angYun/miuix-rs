@@ -17,7 +17,13 @@ use crate::{
     typography::{FontWeight, TextStyle, TextStyles},
 };
 
+mod fling;
 mod labels;
+mod value;
+mod velocity;
+
+use fling::Fling;
+use value::{Binding, ValueSync};
 
 const ROW: f32 = 42.0;
 
@@ -67,8 +73,10 @@ impl NumberPickerColors {
 /// With a mouse, you can also scroll or, by default, click a visible row.
 /// When focused, use ↑/↓ for single steps, Page Up/Down for ten steps,
 /// and Home/End to jump to the bounds.
-/// During a drag or its fling, changes of the nearest row request
-/// `TextHandleMove` feedback even before the selection is committed.
+/// Each drag sample updates the binding when its nearest row changes.
+/// Releasing a flick commits the predicted target immediately, even when
+/// the host closes the picker before another frame. Haptic feedback follows
+/// the visible rows as the wheel moves toward that target.
 ///
 /// Enabled pickers normalize out-of-range values. An empty range displays
 /// a dash and leaves the value untouched. Disabled pickers never mutate it.
@@ -83,7 +91,8 @@ impl NumberPickerColors {
 /// ```
 #[must_use = "Add the picker to a Ui with ui.add(...)"]
 pub struct NumberPicker<'a> {
-    value: &'a mut i32,
+    binding: Binding<'a>,
+    controlled: bool,
     range: RangeInclusive<i32>,
     width: f32,
     count: usize,
@@ -105,7 +114,8 @@ impl<'a> NumberPicker<'a> {
     /// Five visible rows and inclusive bounds. Fills the available width.
     pub fn new(value: &'a mut i32, range: RangeInclusive<i32>) -> Self {
         Self {
-            value,
+            binding: Binding::bound(value),
+            controlled: false,
             range,
             width: f32::INFINITY,
             count: 5,
@@ -116,6 +126,25 @@ impl<'a> NumberPicker<'a> {
             colors: None,
             style: None,
         }
+    }
+
+    /// Observe every distinct selection in order, including multiple
+    /// pointer samples in one frame and the release target. Coercing an
+    /// invalid initial value and changing the model externally are silent.
+    pub fn on_value_change(mut self, callback: impl FnMut(i32) + 'a) -> Self {
+        self.binding.observe(callback);
+        self
+    }
+
+    /// Let the caller own acceptance of changes via on_value_change.
+    ///
+    /// In this mode the supplied value is read-only for this pass. A delayed
+    /// acknowledgement leaves the current fling running. If the caller never
+    /// accepts an update, the wheel returns to its supplied value when idle.
+    /// Response::changed only reports actual writes to a mutable binding.
+    pub fn controlled(mut self, controlled: bool) -> Self {
+        self.controlled = controlled;
+        self
     }
 
     /// Override the four theme colors for enabled and disabled rows.
@@ -133,7 +162,9 @@ impl<'a> NumberPicker<'a> {
     /// Sets the requested width in logical points.
     pub fn width(mut self, width: f32) -> Self {
         if width.is_finite() {
-            self.width = width.max(32.0);
+            // A weighted row may assign less than 32 points to a column.
+            // Ellipsize within that share instead of taking its neighbor's space.
+            self.width = width.max(0.0);
         }
         self
     }
@@ -215,11 +246,39 @@ const WHEEL_TIMEOUT: f64 = 0.3;
 
 // A picker can disappear with a fling still in progress, e.g. when a
 // date/time dialog closes. Evict the preview if it isn't presented again.
-type Wheels = egui::cache::FramePublisher<egui::Id, Option<(egui::Id, PickerState)>>;
+// FramePublisher only lends shared references. Take ownership instead so
+// an unacknowledged drag keeps its queue allocation across layout passes.
+#[derive(Default)]
+struct Wheels(egui::IdMap<(egui::Id, PickerState, bool)>);
 
-#[derive(Clone, Copy, Default)]
+impl Wheels {
+    fn take(&mut self, id: egui::Id, config: egui::Id) -> Option<PickerState> {
+        let (key, state, _) = self.0.remove(&id)?;
+        (key == config).then_some(state)
+    }
+
+    fn publish(&mut self, id: egui::Id, config: egui::Id, state: PickerState) {
+        self.0.insert(id, (config, state, true));
+    }
+}
+
+impl egui::cache::CacheTrait for Wheels {
+    fn update(&mut self) {
+        self.0.retain(|_, (_, _, used)| std::mem::take(used));
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Default)]
 struct PickerState {
-    value: i32,
+    sync: ValueSync,
     drag: f64,
     // Keep the unrounded remainder in points across physical input packets.
     // Only animation and painting use a fractional number of rows.
@@ -231,41 +290,48 @@ struct PickerState {
     // egui may keep reporting the same drag after a touch cancellation.
     held: bool,
     drag_only: bool,
-    // Changes during touch drags belong to the wheel until fling and snap finish.
+    // The visible row can lag the already committed target during decay.
     preview: Option<i32>,
     from: f32,
     snap_start: f64,
+    waiting_for_snap_frame: bool,
     painted_offset: f32,
     frame: u64,
-    velocity: f64,
-    fling_frame: u64,
+    fling: Option<Fling>,
+    launch_time: f64,
 }
 
 impl PickerState {
+    fn new(bound: i32) -> Self {
+        Self {
+            sync: ValueSync::new(bound),
+            ..Default::default()
+        }
+    }
+
     fn snap(&mut self, from: f32, now: f64) {
         self.from = from;
         self.snap_start = now;
+        self.waiting_for_snap_frame = false;
         self.drag = 0.;
-        self.velocity = 0.;
+        self.fling = None;
     }
 
     fn settle(&mut self, now: f64) {
         self.snap(-(self.drag as f32), now);
     }
 
-    fn coast(&mut self, dt: f64) -> f64 {
-        // Match exponentialDecay(frictionMultiplier = 2). Integrate only up
-        // to its stopping speed so the last frame cannot change a half-row tie.
-        const FRICTION: f64 = 8.4;
-        let speed = self.velocity.abs();
-        let next = (speed * (-FRICTION * dt.max(0.)).exp()).max(FLING_STOP);
-        let rows = (speed - next).copysign(self.velocity) / FRICTION;
-        self.velocity = next.copysign(self.velocity);
-        rows
+    fn settle_after_decay(&mut self, now: f64) {
+        self.settle(now);
+        // NumberPicker.kt runs animateDecay then animateTo, even on a
+        // stationary lift. Animatable clears its last frame time between
+        // them, so the next distinct frame is the spring's zero sample.
+        self.waiting_for_snap_frame = true;
     }
 
     fn hold(&mut self) {
-        self.velocity = 0.;
+        self.waiting_for_snap_frame = false;
+        self.fling = None;
         self.drag = -f64::from(self.painted_offset);
         self.from = 0.;
         self.input_points = 0.;
@@ -276,11 +342,16 @@ impl PickerState {
         // Unit mass, critical damping and stiffness 400 give omega = 20/s.
         let mut remaining = 0.;
         if animate && self.from != 0. {
+            if self.waiting_for_snap_frame && now > self.snap_start {
+                self.snap_start = now;
+                self.waiting_for_snap_frame = false;
+            }
             let ns = ((now - self.snap_start) * 1e9).round() as u64;
             let t = (ns / 1_000_000) as f32 * 0.02;
             remaining = self.from * (1. + t) * (-t).exp();
         }
         if remaining.abs() <= SNAP_THRESHOLD {
+            self.waiting_for_snap_frame = false;
             self.from = 0.;
             remaining = 0.;
         }
@@ -309,60 +380,83 @@ fn nearest_row(position: f64) -> f64 {
     }
 }
 
-// Record actual pointer events for the release tangent. Repaint-only
-// frames and UP have no movement, even though slider_pointer still returns
-// a position. A real MOVE can repeat the previous coordinate while braking.
+// Compose begins tracking at DOWN, including motion before touch slop.
+// A changed row window causes a new placement in NumberPicker.kt. Compose
+// re-delivers the active mouse at most once per render, even if both the
+// labels and the header moved. UP and idle paints do not contribute.
 fn drag_velocity(
     ui: &Ui,
-    id: egui::Id,
+    response: &Response,
     pressed: bool,
-    y: f32,
-    drag: Option<&crate::controls::SliderPointer>,
+    released: bool,
+    placement_changed: bool,
 ) -> f64 {
     let frame = ui.ctx().cumulative_frame_nr();
-    let (now, moved) = ui.input(|i| {
-        let moved = drag.is_some_and(|p| {
-            matches!(
-                i.events.get(p.input_index),
-                Some(egui::Event::PointerMoved(_))
-            )
-        });
-        (i.time, moved)
+    let transform = ui.ctx().layer_transform_from_global(response.layer_id);
+    let scale = ui.ctx().pixels_per_point();
+    let physical = |p: egui::Pos2| transform.map_or(p, |t| t * p).y * scale;
+    let (stamp, down, moved, mouse) = ui.input(|i| {
+        let mut down = None;
+        let mut moved = None;
+        for event in &i.events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => {
+                    down = Some(physical(*pos));
+                    moved = None;
+                }
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => break,
+                egui::Event::PointerMoved(pos) => moved = Some(physical(*pos)),
+                _ => {}
+            }
+        }
+        let mouse = !i.any_touches()
+            && !i
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Touch { .. }));
+        (
+            ((i.time * 1e9).round() as u64) / 1_000_000,
+            down,
+            moved,
+            mouse,
+        )
     });
-    // PointerInputChange uses whole milliseconds, including at 60 Hz.
-    let stamp = ((now * 1e9).round() / 1e6).floor() / 1000.;
+    let refresh =
+        !released && mouse && (placement_changed || crate::controls::pointer_refresh_due(ui));
+    let id = response.id;
     let key = egui::Id::new(("miuix.number_picker.velocity", ui.ctx().viewport_id()));
     ui.data_mut(|data| {
-        let (owner, last_frame, history, motion) = data.get_temp_mut_or_insert_with(key, || {
-            (
-                id,
-                frame,
-                egui::util::History::<f32>::new(2..1000, 0.1),
-                crate::nav::GestureVelocity::default(),
-            )
+        let (owner, last_frame, tracker) = data.get_temp_mut_or_insert_with(key, || {
+            (id, None::<u64>, velocity::PickerVelocity::default())
         });
-        if pressed || *owner != id {
-            *owner = id;
-            history.clear();
-            *motion = Default::default();
-        }
-        if *last_frame != frame || history.is_empty() {
-            history.add(now, y);
-            if pressed || moved {
-                motion.add(stamp, y);
+        if *owner != id || *last_frame != Some(frame) {
+            if pressed || *owner != id {
+                *owner = id;
+                if let Some(y) = down {
+                    tracker.down(stamp, y);
+                } else {
+                    *tracker = Default::default();
+                }
             }
-            *last_frame = frame;
+            if let Some(y) = moved {
+                tracker.add(stamp, y);
+            }
+            if refresh {
+                tracker.layout_move();
+            }
+            *last_frame = Some(frame);
         }
-        if !drag.is_some_and(|p| p.released) {
-            return 0.;
-        }
-        if let Some(velocity) = motion.velocity_before_up(stamp) {
-            return f64::from(velocity);
-        }
-        // A backend may coalesce a flick into one move. Keep the bounded
-        // frame average for this case, including the short hold until UP.
-        if history.len() >= 3 && history.duration() > 0.01 {
-            f64::from(history.velocity().unwrap_or_default())
+        if released {
+            f64::from(tracker.velocity_before_up(stamp) / scale)
         } else {
             0.
         }
@@ -484,7 +578,7 @@ fn keyboard(ui: &Ui, value: i32, wheel: Wheel) -> Option<(i32, f32)> {
 }
 
 impl Widget for NumberPicker<'_> {
-    fn ui(self, ui: &mut Ui) -> Response {
+    fn ui(mut self, ui: &mut Ui) -> Response {
         let lo = *self.range.start();
         let hi = *self.range.end();
         let empty = self.range.is_empty();
@@ -511,24 +605,34 @@ impl Widget for NumberPicker<'_> {
         // A date picker can change its range every time the month changes.
         // Keep one state slot per wheel, invalidating its preview in place.
         let id = response.id.with("number_picker");
-        let config = id.with((lo, hi, wheel.wrap, pitch.to_bits(), half));
-        let mut value = if empty {
-            *self.value
-        } else {
-            (*self.value).clamp(lo, hi)
-        };
-        let bound = value;
+        let config = id.with((lo, hi, wheel.wrap, pitch.to_bits(), half, self.controlled));
+        if self.controlled {
+            self.binding.set_controlled();
+        }
+        let bound = self.binding.model(lo, hi, ui.is_enabled());
         let frame = ui.ctx().cumulative_frame_nr();
         let now = ui.input(|i| i.time);
         let animate = ui.style().animation_time > 0.;
-        let previous = ui.memory_mut(|m| m.caches.cache::<Wheels>().get(&id).copied().flatten());
-        let mut state = previous
-            .filter(|(key, _)| *key == config)
-            .map_or_else(PickerState::default, |(_, state)| state);
+        let mut state = ui
+            .memory_mut(|m| m.caches.cache::<Wheels>().take(id, config))
+            .unwrap_or_else(|| PickerState::new(bound));
         // As with Modifier.draggable(Vertical), capture the gesture on the
         // first vertical movement past slop. The helper also preserves the
         // last movement when it and pointer-up arrive in the same packet.
-        let gesture = crate::controls::slider_pointer(ui, &response, true, || config);
+        // Compose Desktop's vertical draggable consumes only the excess
+        // beyond 1/8 of a physical pixel. The optional click-to-select
+        // behavior keeps egui's larger click tolerance and full displacement.
+        let mouse_slop = (!self.click_to_select
+            && ui.input(|i| {
+                !i.any_touches()
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Touch { .. }))
+            }))
+        .then(|| 0.125 / ui.pixels_per_point());
+        let gesture =
+            crate::controls::slider_pointer_with_slop(ui, &response, true, || config, mouse_slop);
         gesture.filter_click(&mut response);
         let drag = gesture.edit.as_ref().filter(|p| !p.tap);
         let (pressed, down, cancelled, touch_start) = ui.input(|i| {
@@ -558,8 +662,21 @@ impl Widget for NumberPicker<'_> {
         // Only abort an accepted drag. A cancelled touch elsewhere or below
         // slop must not roll back a fling that was already in progress.
         let cancelled = cancelled || (state.last_y.is_some() && drag.is_none());
-        if !active || state.value != bound || cancelled || frame.wrapping_sub(state.frame) > 1 {
-            state = PickerState::default();
+        if !active || cancelled || frame.wrapping_sub(state.frame) > 1 {
+            state = PickerState::new(bound);
+        } else if state
+            .sync
+            .cancels_motion(bound, self.controlled && state.last_y.is_some(), false)
+        {
+            // A correction can end the previous fling while the next
+            // touch is still below slop. Compose's onDragStarted then
+            // takes the new model as its origin without another DOWN.
+            let waiting = self.controlled && state.held && state.drag_only;
+            state = PickerState {
+                held: waiting,
+                drag_only: waiting,
+                ..PickerState::new(bound)
+            };
         }
         state.frame = frame;
         let owns_press = state.held || (pressed && response.is_pointer_button_down_on());
@@ -580,9 +697,9 @@ impl Widget for NumberPicker<'_> {
         state.held =
             active && !cancelled && owns_press && down && (dragging || gesture.pending.is_some());
         state.drag_only = state.held && drag_only;
-        value = state.preview.unwrap_or(bound);
+        let mut value = state.preview.unwrap_or(bound);
         let before = value;
-        let mut defer = state.preview.is_some();
+        let mut scrolling = state.preview.is_some();
 
         // egui spreads a wheel notch over several frames. Moving from the
         // hour to the minute column must not redirect the remaining points.
@@ -618,18 +735,18 @@ impl Widget for NumberPicker<'_> {
                 });
             }
 
-            let velocity = drag
-                .map(|p| p.pos)
-                .or(gesture.pending.filter(|_| state.held))
-                .map_or(0., |pos| drag_velocity(ui, id, pressed, pos.y, drag));
             if let Some(pointer) = drag {
-                defer = true;
+                scrolling = true;
                 let pitch = f64::from(pitch);
                 for sample in gesture.samples() {
                     if sample.started || state.last_y.is_none() {
                         state.hold();
+                        // Take back the previous target when catching a
+                        // moving wheel even if the first delta is sub-row.
+                        state.sync.emit(&mut self.binding, value);
                         state.input_points = state.drag * pitch;
-                        state.last_y = Some(sample.origin.y);
+                        let direction = (sample.pos.y - sample.origin.y).signum();
+                        state.last_y = Some(sample.origin.y + direction * mouse_slop.unwrap_or(0.));
                     }
                     let previous = state
                         .last_y
@@ -645,9 +762,16 @@ impl Widget for NumberPicker<'_> {
                             sample.input_index,
                         );
                         value = next;
+                        state.sync.emit(&mut self.binding, value);
                     }
                 }
                 state.drag = state.input_points / pitch;
+                // On re-grab the visible row can stay put while the binding
+                // moves back from the predicted target. An observing label
+                // then reflows just like the wheel's own changed row window.
+                let placement_changed = value != before || self.binding.changed();
+                let velocity =
+                    drag_velocity(ui, &response, pressed, pointer.released, placement_changed);
                 if pointer.released {
                     state.input_points = 0.;
                     let velocity = -velocity / pitch;
@@ -656,20 +780,24 @@ impl Widget for NumberPicker<'_> {
                         && velocity.abs() > FLING_STOP
                         && !wheel.at_edge(value, state.drag, velocity)
                     {
-                        state.velocity = velocity;
-                        state.fling_frame = ui.ctx().cumulative_frame_nr();
-                        ui.ctx().request_repaint();
+                        let fling = Fling::new(value, state.drag, velocity);
+                        state.sync.emit(&mut self.binding, fling.target(wheel));
+                        state.fling = Some(fling);
+                        state.launch_time = now;
                     } else {
-                        state.settle(now);
+                        state.settle_after_decay(now);
                     }
                     state.last_y = None;
                 }
             } else {
+                if state.held && gesture.pending.is_some() {
+                    drag_velocity(ui, &response, pressed, false, false);
+                }
                 state.last_y = None;
                 let mut direction = 0.;
 
                 if clicked {
-                    defer = false;
+                    scrolling = false;
                     state.input_points = 0.;
                     if let Some(pos) = response.interact_pointer_pos() {
                         let dy = pos.y - rect.center().y;
@@ -701,13 +829,13 @@ impl Widget for NumberPicker<'_> {
                         if input.time - state.last_wheel > WHEEL_TIMEOUT {
                             state.input_points = 0.;
                         }
-                        if defer || state.velocity != 0. {
+                        if scrolling || state.fling.is_some() {
                             // Changing input source cancels the old fling even
                             // when this wheel event belongs to the parent.
                             state.input_points =
                                 -f64::from(state.painted_offset) * f64::from(pitch);
                             state.snap(0., now);
-                            defer = false;
+                            scrolling = false;
                         }
                         // Let an enclosing scroll area continue at the bounds.
                         if wheel.at_edge(value, state.input_points, -f64::from(delta)) {
@@ -736,7 +864,7 @@ impl Widget for NumberPicker<'_> {
                 }
 
                 if direction != 0. || clicked {
-                    defer = false;
+                    scrolling = false;
                     // An animated row moves with the text. A tap on it
                     // must not select the next row as though it were still.
                     // A trackpad packet below the next step leaves an
@@ -747,23 +875,18 @@ impl Widget for NumberPicker<'_> {
                         state.snap((state.painted_offset + step).clamp(-1., 1.), now);
                     }
                 } else if state.held && !drag_only {
-                    state.hold();
-                } else if state.velocity != 0. {
-                    // Integrate the exponential decay once per frame, even during
-                    // multiple egui layout passes. The final fraction springs home.
-                    let frame = ui.ctx().cumulative_frame_nr();
-                    if state.fling_frame != frame {
-                        state.fling_frame = frame;
-                        let rows = state.coast(f64::from(ui.input(|i| i.stable_dt)));
-                        value = wheel.advance(value, rows, &mut state.drag);
+                    // A mouse click can hold an animated row in place.
+                    // Touch drags wait until vertical slop is crossed.
+                    if scrolling {
+                        state.sync.emit(&mut self.binding, value);
                     }
-                    if state.velocity.abs() <= FLING_STOP
-                        || ui.style().animation_time <= 0.
-                        || wheel.at_edge(value, state.drag, state.velocity)
-                    {
-                        state.settle(now);
-                    } else {
-                        ui.ctx().request_repaint();
+                    state.hold();
+                } else if let Some(fling) = state.fling {
+                    // Absolute time makes layout retries idempotent.
+                    let finished;
+                    (value, state.drag, finished) = fling.sample(wheel, now - state.launch_time);
+                    if finished || !animate {
+                        state.settle_after_decay(now);
                     }
                 } else if state.drag != 0. {
                     // egui can receive motion and release in one frame
@@ -774,23 +897,33 @@ impl Widget for NumberPicker<'_> {
             }
         }
 
-        // NumberPicker.kt observes the distinct effective index during a
-        // user scroll. Only a drag and its fling own a deferred preview.
-        // Compare after clamping/wrapping and before the final snap commits.
-        if drag.is_none() && defer && value != before {
+        if drag.is_none() && scrolling && value != before {
             perform_haptic_feedback(ui.ctx(), response.id, HapticFeedbackType::TextHandleMove);
         }
+        if !scrolling && (value != before || state.preview.is_some()) {
+            // Desktop clicks, the wheel and keyboard supersede a fling.
+            state.sync.emit(&mut self.binding, value);
+        }
+        let committed = self.binding.model(lo, hi, ui.is_enabled());
+        if self.binding.changed() {
+            response.mark_changed();
+        }
+        // No future callback depends on a decay frame. A fully clipped wheel
+        // can be retired unless it still owns an active drag.
+        let visible = ui.is_rect_visible(rect) && rect.width() > 0.;
+        if !visible && !state.held {
+            state.snap(0., now);
+        }
         let offset = state.sample(now, animate);
-        let settling = state.from != 0. || state.velocity != 0.;
-        if settling {
+        let settling = state.from != 0. || state.fling.is_some();
+        if settling && visible {
             ui.ctx().request_repaint();
         }
-        let pending = defer && ((state.held && (!drag_only || dragging)) || settling);
+        let pending = scrolling && ((state.held && (!drag_only || dragging)) || settling);
         state.preview = pending.then_some(value);
-        let committed = if pending { bound } else { value };
-        if ui.is_enabled() && !empty && committed != *self.value {
-            *self.value = committed;
-            response.mark_changed();
+        if !pending {
+            value = committed;
+            state.sync = ValueSync::new(committed);
         }
         if !empty {
             response.widget_info(|| {
@@ -804,13 +937,10 @@ impl Widget for NumberPicker<'_> {
 
         let wheel_pending = state.input_points != 0. && now - state.last_wheel <= WHEEL_TIMEOUT;
         if state.held || settling || wheel_pending || state.wheel_tail {
-            state.value = committed;
-            ui.memory_mut(|m| m.caches.cache::<Wheels>().set(id, Some((config, state))));
-        } else if previous.is_some() {
-            ui.memory_mut(|m| m.caches.cache::<Wheels>().set(id, None));
+            ui.memory_mut(|m| m.caches.cache::<Wheels>().publish(id, config, state));
         }
 
-        if ui.is_rect_visible(rect) && rect.width() > 0.0 {
+        if visible {
             let colors = self.colors.unwrap_or_else(|| NumberPickerColors::of(ui));
             let painter = ui.painter_at(rect);
             let center = rect.center();
@@ -1124,6 +1254,40 @@ mod tests {
         assert_eq!((picker.count, picker.height), (5, 36.));
         assert_eq!(picker.text(7), "07");
         assert_eq!(picker.visible_item_count(0).item_height(f32::NAN).count, 3);
+    }
+
+    #[test]
+    fn resized_date_columns_respect_each_allocated_share() {
+        let ctx = Context::default();
+        let (mut year, mut month, mut day) = (2024, 2, 29);
+        // Date row after subtracting the separators' widths (1.4 : 1 : 1).
+        for (wide, narrow) in [(56., 40.), (42., 30.), (56., 40.)] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    vec2(wide + 2. * narrow, 240.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.;
+                            for (value, range, width) in [
+                                (&mut year, 1900..=2100, wide),
+                                (&mut month, 1..=12, narrow),
+                                (&mut day, 1..=29, narrow),
+                            ] {
+                                let wheel = ui.add(NumberPicker::new(value, range).width(width));
+                                assert_eq!(wheel.rect.width(), width);
+                            }
+                        });
+                    });
+            });
+        }
+        assert_eq!((year, month, day), (2024, 2, 29));
     }
 
     #[test]
@@ -1458,12 +1622,12 @@ mod tests {
         };
         let mut s = PickerState {
             drag: 0.4,
-            velocity: 2.,
+            fling: Some(Fling::new(5, 0.4, 2.)),
             ..Default::default()
         };
         assert_eq!(s.sample(0., true), -0.4);
         s.hold();
-        assert_eq!(s.velocity, 0.);
+        assert!(s.fling.is_none());
         assert_eq!(wheel.advance(5, 12. / 40., &mut s.drag), 6);
         s.snap(0.75, 1.);
         assert_eq!(s.sample(1., true), 0.75);
@@ -1478,29 +1642,53 @@ mod tests {
     }
 
     #[test]
+    fn spring_after_decay_uses_the_next_frame_clock_not_a_fixed_delay() {
+        for dt in [1. / 120., 1. / 60., 0.085] {
+            let mut state = PickerState {
+                drag: -0.4,
+                ..Default::default()
+            };
+            state.settle_after_decay(1.);
+            for at in [1., 1., 1. + dt, 1. + dt] {
+                assert_eq!(state.sample(at, true), 0.4);
+            }
+            let mid = state.sample(1. + dt + 0.05, true);
+            assert!((mid - 0.8 / std::f32::consts::E).abs() < 1e-5);
+
+            state.drag = 0.3;
+            state.settle_after_decay(2.);
+            assert_eq!(state.sample(2., false), 0.);
+            assert_eq!(state.sample(2. + dt, true), 0.);
+        }
+    }
+
+    #[test]
     fn decay_stops_at_the_same_fraction_after_a_slow_frame() {
         for velocity in [-4.25, 4.25] {
             for dt in [1. / 120., 1. / 30., 1.] {
-                let mut state = PickerState {
-                    velocity,
-                    ..Default::default()
+                let wheel = Wheel {
+                    lo: 0,
+                    hi: 10,
+                    wrap: false,
                 };
-                let mut distance = 0.;
-                for _ in 0..120 {
-                    if state.velocity.abs() <= FLING_STOP {
+                let fling = Fling::new(5, 0., velocity);
+                let (mut row, mut distance, mut done) = (5, 0., false);
+                for i in 1..=120 {
+                    (row, distance, done) = fling.sample(wheel, dt * f64::from(i));
+                    if done {
                         break;
                     }
-                    distance += state.coast(dt);
                 }
-                assert_eq!(state.velocity.abs(), FLING_STOP);
-                assert!((distance.abs() - 4.15 / 8.4).abs() < 1e-12);
+                assert!(done);
+                assert_eq!(row, 5);
+                assert!((distance.abs() - 4.15 / 8.4).abs() < 1e-6);
                 assert_eq!(nearest_row(distance), 0.);
             }
         }
     }
 
     #[test]
-    fn dragging_sends_only_the_final_selection_to_the_caller() {
+    fn dragging_updates_the_binding_before_release_even_when_returning_to_start() {
         let ctx = Context::default();
         let mut value = 12;
         let center = frame(&ctx, &mut value, vec![], 0., false).0.center();
@@ -1516,7 +1704,7 @@ mod tests {
             let end = center + vec2(0., 36. * end_rows);
             for pos in [center - vec2(0., 72.), end] {
                 frame(&ctx, &mut value, vec![Event::PointerMoved(pos)], 0., false);
-                assert_eq!(value, 12, "drag is still a preview");
+                assert_eq!(value, 12 - ((pos.y - center.y) / 36.) as i32);
             }
             frame(&ctx, &mut value, vec![button(end, false)], 0., false);
             assert_eq!(value, 12 - end_rows as i32);

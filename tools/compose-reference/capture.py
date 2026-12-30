@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = ROOT / "target"
-REVISION = "45e8c6bcea4263327036d525492ff8d17d427ece"
+REVISION = "2cbbe8106ba3213f2bbd5d23015d24f99b8599cb"
 HARNESS = ("DesktopReference.kt", "ReferenceClock.kt", "GestureProbe.kt", "ControlProbe.kt", "runtime.gradle.kts")
 FINGERPRINT = hashlib.sha256(b"\0".join((HERE / path).read_bytes() for path in HARNESS))
 BUILD = TARGET / ("kotlin-" + REVISION[:8] + "-" + FINGERPRINT.hexdigest()[:8])
@@ -129,8 +129,11 @@ def overlays(build):
 
     source = "src/commonMain/kotlin/AppContent.kt"
     code = original(source)
-    # Only seed page state. No composables, drawing code or timings are replaced.
+    # Seed page state and expose a default-empty input modifier on the existing root.
     for before, after in [
+        ("        Scaffold(\n            containerColor = Color.Transparent,\n            contentWindowInsets = WindowInsets(0),",
+         "        Scaffold(\n            modifier = LocalReferencePointerObserver.current,\n"
+         "            containerColor = Color.Transparent,\n            contentWindowInsets = WindowInsets(0),"),
         ("rememberPagerState(pageCount = { UIConstants.PAGE_COUNT })",
          "rememberPagerState(initialPage = referenceInitialPage.coerceIn(0, 4), "
          "pageCount = { UIConstants.PAGE_COUNT })"),
@@ -147,7 +150,8 @@ def overlays(build):
             raise ValueError(f"Upstream page initializer changed: {before}")
         code = code.replace(before, after)
     return {
-        source: code + "\ninternal var referenceInitialPage: Int = 0\ninternal var referenceRoute: Route? = null\n",
+        source: code + "\ninternal var referenceInitialPage: Int = 0\ninternal var referenceRoute: Route? = null\n"
+            "internal val LocalReferencePointerObserver = staticCompositionLocalOf<Modifier> { Modifier }\n",
         "build.gradle.kts": original("build.gradle.kts") + "\n" +
             (HERE / "runtime.gradle.kts").read_text(encoding="utf-8-sig"),
         **{"src/desktopMain/kotlin/" + name: (HERE / name).read_text(encoding="utf-8-sig")

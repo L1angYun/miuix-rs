@@ -81,6 +81,38 @@ impl PopupSide {
     }
 }
 
+/// Look up a dismiss request for the enclosing modal or popup, if present.
+///
+/// A nested closable layout can intercept [egui::Ui::close]. This request
+/// goes to the overlay itself, including native-window presentations. It
+/// also works inside egui's own modals and popups. Obtain it each pass and
+/// invoke it before the overlay's content closure returns.
+///
+/// ```
+/// # fn content(ui: &mut egui::Ui) {
+/// if let Some(dismiss) = miuix::local_dismiss(ui)
+///     && ui.button("Done").clicked()
+/// {
+///     dismiss();
+/// }
+/// # }
+/// ```
+pub fn local_dismiss(ui: &egui::Ui) -> Option<impl Fn() + use<>> {
+    use egui::{UiKind, containers::ClosableTag};
+
+    // Share the owner's existing per-pass close flag. Multiple requests
+    // coalesce without retaining the UI or a callback in Context memory.
+    let tag = ui
+        .stack()
+        .iter()
+        .filter(|node| matches!(node.kind(), Some(UiKind::Modal | UiKind::Popup)))
+        .find_map(|node| node.tags().get_any(ClosableTag::NAME))?
+        .clone()
+        .downcast::<ClosableTag>()
+        .ok()?;
+    Some(move || tag.set_close())
+}
+
 /// Origin of a dismiss request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DismissReason {
@@ -205,6 +237,19 @@ impl OverlayStack {
         self.get_mut(id)
     }
 
+    /// Set a controlled overlay's visibility to false, without a dismiss request.
+    /// During exit this cancels a queued [Self::open] without restarting the
+    /// animation. Returns true only when an exit should start. Call [Self::finish]
+    /// once that exit ends, or immediately when animations are disabled.
+    pub fn hide(&mut self, id: Id) -> bool {
+        let Some(overlay) = self.get_mut(id) else {
+            return false;
+        };
+        let start_exit = !matches!(overlay.dismiss, DismissState::Exiting { .. });
+        overlay.dismiss = DismissState::Exiting { reopen: false };
+        start_exit
+    }
+
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (Id, &Overlay)> {
         self.0.iter().map(|e| (e.id, &e.overlay))
     }
@@ -327,6 +372,70 @@ mod tests {
 
     const RECT: Rect = Rect::from_min_max(pos2(10.0, 10.0), pos2(90.0, 90.0));
 
+    fn dismiss_inside_child(ui: &mut egui::Ui) {
+        ui.scope_builder(egui::UiBuilder::new().closable(), |ui| {
+            let dismiss = local_dismiss(ui).expect("overlay dismissal");
+            ui.label("Nested");
+            dismiss();
+            dismiss();
+            assert!(!ui.should_close());
+            assert!(ui.will_parent_close());
+        });
+    }
+
+    #[test]
+    fn local_dismiss_ignores_nested_closable_content_in_dialogs_and_sheets() {
+        for window in [false, true] {
+            for sheet in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.style_mut(|style| style.animation_time = 0.);
+                let mut open = true;
+                let mut requested = false;
+                let _ = ctx.run(Default::default(), |ctx| {
+                    requested |= if sheet {
+                        crate::BottomSheet::new("sheet")
+                            .window(window)
+                            .allow_dismiss(false)
+                            .show(ctx, &mut open, dismiss_inside_child)
+                            .dismiss_requested
+                    } else {
+                        crate::Dialog::new("Dialog")
+                            .window(window)
+                            .allow_dismiss(false)
+                            .show_open(ctx, &mut open, dismiss_inside_child)
+                            .dismiss_requested
+                    };
+                });
+                assert!(requested && !open);
+            }
+        }
+    }
+
+    #[test]
+    fn local_dismiss_is_absent_outside_an_overlay_and_respects_controlled_visibility() {
+        for window in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.style_mut(|style| style.animation_time = 0.);
+            let mut requested = 0;
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().closable(), |ui| {
+                        assert!(local_dismiss(ui).is_none());
+                        let anchor = ui.button("List");
+                        crate::ListPopup::new(&anchor)
+                            .window(window)
+                            .visible(true)
+                            .on_dismiss_request(|| requested += 1)
+                            .show(dismiss_inside_child);
+                        assert!(!ui.should_close());
+                    });
+                });
+            });
+            assert_eq!(requested, 1);
+            assert!(egui::Popup::is_any_open(&ctx));
+        }
+    }
+
     #[test]
     fn placement_flips_and_respects_nonzero_safe_origin() {
         let bounds = Rect::from_min_max(pos2(10.0, 20.0), pos2(310.0, 220.0));
@@ -367,6 +476,31 @@ mod tests {
         assert!(stack.finish(id).is_empty());
         assert_eq!(stack.top().unwrap().1.dismiss, DismissState::Open);
         assert_eq!(stack.iter().count(), 1);
+    }
+
+    #[test]
+    fn hiding_again_during_exit_withdraws_only_the_queued_reopen() {
+        let mut stack = OverlayStack::default();
+        let [base, popup, child] = [1, 2, 3].map(Id::new);
+        stack.open(base, None, RECT).unwrap();
+        stack.open(popup, None, RECT).unwrap();
+        stack.open(child, Some(popup), RECT).unwrap();
+
+        // The last visibility change wins without starting a second exit.
+        assert!(stack.hide(popup));
+        stack.open(popup, None, RECT).unwrap();
+        assert!(!stack.hide(popup));
+        assert!(!stack.back());
+        assert_eq!(stack.finish(popup), vec![child, popup]);
+        assert!(!stack.hide(popup));
+        assert_eq!(stack.top().unwrap().0, base);
+
+        // The owner can accept a pending request and then change its mind.
+        assert!(stack.back());
+        assert!(stack.hide(base));
+        stack.open(base, None, RECT).unwrap();
+        assert!(stack.finish(base).is_empty());
+        assert_eq!(stack.top().unwrap().1.dismiss, DismissState::Open);
     }
 
     #[test]

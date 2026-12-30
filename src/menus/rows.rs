@@ -364,7 +364,9 @@ impl Ink {
 // trigger stays static while the cloned header turns toward the top edge.
 fn chevron(painter: &Painter, rect: Rect, tint: Color32, rtl: bool, arrow: f32) {
     let layer = painter.layer_id();
-    let angle = if rtl { 2. + arrow } else { -arrow } * std::f32::consts::FRAC_PI_2;
+    let base = if rtl { 180. } else { 0. };
+    let turn = super::CascadingPopupDefaults::arrow_rotation_degrees(rtl);
+    let angle = (base + turn * arrow).to_radians();
     if angle == 0. {
         Symbol::Next.paint(painter, rect, tint);
         return;

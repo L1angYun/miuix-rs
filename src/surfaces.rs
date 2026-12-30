@@ -492,7 +492,7 @@ fn preference_hover(row: &Response) -> bool {
 mod tabs;
 pub use tabs::{TabRow, TabRowColors, TabRowState};
 
-pub use crate::dialog::Dialog;
+pub use crate::dialog::{Dialog, DialogSurfaceScope};
 
 mod snackbar;
 pub use snackbar::*;

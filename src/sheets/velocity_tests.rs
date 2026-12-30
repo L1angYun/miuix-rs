@@ -201,7 +201,7 @@ fn released_springs_sample_whole_milliseconds_from_pointer_up() {
         state.y = y;
         state.begin(Phase::Settling);
         state.drag = Some(Drag {
-            last: y,
+            last: egui::pos2(0., y),
             body: false,
             pending: false,
             can_pull: None,

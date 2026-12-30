@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use crate::geometry::squircle_points_with_extension;
 use egui::{Context, LayerId, RawInput, Stroke, ViewportId, vec2};
 
 fn frame(ctx: &Context, density: f32, draw: impl Fn(&Painter)) -> Vec<Arc<Mesh>> {
@@ -204,6 +205,30 @@ fn moving_and_recoloring_never_reuses_an_already_translated_vertex() {
         assert!(actual.is_valid() && !actual.indices.is_empty());
         assert_eq!(actual.vertices, cold.vertices);
         assert_eq!(actual.indices, cold.indices);
+    }
+}
+
+#[test]
+fn animated_radius_rebuilds_faces_in_the_existing_ring_buffer() {
+    let mut builder = Builder::default();
+    let mut key = Key {
+        rect: rect(),
+        radius: 16.,
+        extension: 1.5,
+        width: 2.,
+        feather: 1.,
+        ink: Color32::WHITE,
+    };
+    let _ = builder.compute(key);
+    let storage = builder.offsets.as_ptr();
+    for radius in [12., 2., 8., 16.] {
+        key.radius = radius;
+        let actual = builder.compute(key);
+        let cold = Builder::default().compute(key);
+        assert_eq!(actual.indices, cold.indices);
+        assert_eq!(actual.vertices, cold.vertices);
+        assert!(!actual.vertices.is_empty());
+        assert_eq!(builder.offsets.as_ptr(), storage);
     }
 }
 

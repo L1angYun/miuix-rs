@@ -234,12 +234,21 @@ fn main() -> Result<()> {
         }
         return gpu.snapshot(Path::new(path), size, &ctx, output);
     }
+    let smoke = args.iter().any(|s| s == "--smoke-test");
+    let observe_idle = args.iter().any(|s| s == "--observe-idle");
+    if observe_idle && !smoke {
+        return Err("--observe-idle requires --smoke-test".into());
+    }
     host::run(
         ctx,
         ui,
-        args.iter().any(|s| s == "--smoke-test"),
+        smoke,
+        observe_idle,
         args.iter().any(|s| s == "--two-windows"),
         custom_caption,
+        args.iter()
+            .find_map(|a| a.strip_prefix("--surface-csv="))
+            .map(Path::new),
     )
 }
 

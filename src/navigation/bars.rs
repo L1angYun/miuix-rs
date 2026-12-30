@@ -23,6 +23,7 @@ pub(super) struct Options {
     pub(super) squircle: bool,
     colors: Option<[Color32; 2]>,
     blur: Option<BarBackdrop>,
+    bottom_cutout: f32,
     caption_motion: OnceCell<Id>,
 }
 
@@ -36,6 +37,7 @@ impl Default for Options {
             squircle: true,
             colors: None,
             blur: None,
+            bottom_cutout: 0.,
             caption_motion: OnceCell::new(),
         }
     }
@@ -117,6 +119,24 @@ impl<'a, const F: bool> Navigation<'a, false, F> {
         self
     }
 
+    /// Bottom display cutout in points. The largest of this, the system
+    /// navigation inset and the animated caption inset wins. Leave at zero
+    /// if the host has already combined its system insets.
+    pub fn bottom_cutout_inset(mut self, value: f32) -> Self {
+        self.bar.bottom_cutout = points(value);
+        self
+    }
+
+    /// The gap below the row, already included in [Self::height]. Hosts can
+    /// use it to align overlay content without measuring any icons or labels.
+    /// Returns zero for an empty bar or caller-managed insets.
+    pub fn bottom_padding(&self, ui: &Ui) -> f32 {
+        if self.labels.is_empty() {
+            return 0.;
+        }
+        self.bar_padding(ui).bottom
+    }
+
     /// A separately animated caption inset. The larger system inset wins.
     pub fn caption_inset(mut self, value: f32) -> Self {
         self.insets.caption = points(value);
@@ -149,15 +169,10 @@ impl Insets {
     /// corner minimum with GlassNavigationBar. The latter keeps the cutout
     /// separate from the navigation inset for its iOS-specific policy.
     pub(crate) fn floating_bottom_padding(&self, ui: &Ui, caption_id: Id, cutout: f32) -> f32 {
-        Self {
-            bottom: self.bottom.max(cutout),
-            ..*self
-        }
-        .padding(ui, true, caption_id)
-        .bottom
+        self.padding(ui, true, caption_id, cutout).bottom
     }
 
-    fn padding(&self, ui: &Ui, floating: bool, caption_id: Id) -> Padding {
+    fn padding(&self, ui: &Ui, floating: bool, caption_id: Id, cutout: f32) -> Padding {
         if self.disabled {
             // The caption animation leaves composition with the insets.
             ui.memory_mut(|m| m.caches.cache::<BarTweens>().0.remove(&caption_id));
@@ -171,7 +186,7 @@ impl Insets {
         let caption = BarTween::animated(ui, caption_id, self.caption.round_to_pixels(ppp), true);
         // WindowInsets reports integer pixels. Compose rounds the animated
         // caption before taking the union, then subtracts a pixel threshold.
-        let inset_px = (self.bottom.max(caption) * ppp).round() as i32;
+        let inset_px = (self.bottom.max(cutout).max(caption) * ppp).round() as i32;
         let minimum = if floating {
             if self.screen_radius > 0. {
                 (self.screen_radius * 0.38).clamp(12., 28.)
@@ -486,7 +501,16 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         if !platform {
             style = style.line_height(14. / 12.);
         }
-        let mut caption = Caption::layout(ui, self.labels[index], style, width, selected, F);
+        // GalleyCache rounds widths to whole points, then LayoutJob adds
+        // half a point of wrap tolerance. A half-point slot is represented
+        // exactly by the lower integer. Rounding up would admit two extra
+        // physical pixels at 2x. Keep the actual column width for alignment.
+        let wrap = if !F && width.fract() == 0.5 {
+            width.floor()
+        } else {
+            width
+        };
+        let mut caption = Caption::layout(ui, self.labels[index], style, wrap, selected, F);
         if caption.platform && !caption.galley.elided && caption.galley.rows.len() == 1 {
             // Column positions the whole Text composable at an integer
             // pixel before TextAlign.Center centers its fractional ink.
@@ -586,6 +610,17 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         self.divider_size().round_to_pixels(ui.pixels_per_point())
     }
 
+    fn bar_padding(&self, ui: &Ui) -> Padding {
+        // Hosts may reserve space and add other widgets before painting.
+        // Share the first measurement's tween even if the auto ID moves.
+        let caption_id = *self
+            .bar
+            .caption_motion
+            .get_or_init(|| ui.auto_id_with(("caption-inset", F)));
+        self.insets
+            .padding(ui, F, caption_id, self.bar.bottom_cutout)
+    }
+
     fn measure_bar(&self, ui: &Ui, height_only: bool) -> BarLayout {
         let count = self.labels.len() as f32;
         let available = ui.available_width();
@@ -596,13 +631,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
                 72. * count
             }
         });
-        // A pager can add widgets between height() and add(bar). Keep the
-        // animation tied to the first measurement even if the auto ID moves.
-        let caption_id = *self
-            .bar
-            .caption_motion
-            .get_or_init(|| ui.auto_id_with(("caption-inset", F)));
-        let padding = self.insets.padding(ui, F, caption_id);
+        let padding = self.bar_padding(ui);
         let ppp = ui.pixels_per_point();
         let width = width.round_to_pixels(ppp);
         let (start, end) = if self.insets.disabled {
@@ -815,7 +844,7 @@ impl<const V: bool, const F: bool> Navigation<'_, V, F> {
         }
         for tab in tabs {
             let cell = tab.hit.rect;
-            let visible = ui.is_visible() && ui.clip_rect().intersect(cell).is_positive();
+            let visible = ui.is_visible() && tab.hit.interact_rect.is_positive();
             let i = tab.index;
             let icon = cells.get(i).is_none_or(|c| c.icon);
             let mut caption = cells.get_mut(i).and_then(|c| c.caption.as_mut());
@@ -999,6 +1028,68 @@ mod tests {
                 0.
             );
         });
+    }
+
+    #[test]
+    fn odd_pixel_columns_wrap_large_cjk_labels_without_resizing_the_icons() {
+        for platform in [false, true] {
+            let ctx = crate::typography::test_metrics_context(platform);
+            ctx.set_pixels_per_point(2.);
+            frame(&ctx, 0., |ui| {
+                assert_eq!(ui.pixels_per_point(), 2.);
+                let labels = ["A", "推荐图集推荐图集"];
+                let mut selected = 0;
+                let probe = NavigationBar::new(&mut selected, &labels)
+                    .font_scale(2.)
+                    .bar_caption(ui, 1, 512., false, true, platform);
+                // Choose the last odd physical pixel before glyph four
+                // fits, even if the test host only has fallback glyphs.
+                let fourth = probe.galley.rows[0].glyphs[3].max_x();
+                let slot = (fourth - 0.5).ceil() - 0.5;
+                assert!(slot < fourth && fourth <= slot + 1.);
+                for mode in [
+                    NavigationBarDisplayMode::IconAndText,
+                    NavigationBarDisplayMode::IconWithSelectedLabel,
+                ] {
+                    let mut show = |width: f32, count: usize| {
+                        let icons = Cell::new(0);
+                        let bar = NavigationBar::new(&mut selected, &labels)
+                            .font_scale(2.)
+                            .mode(mode)
+                            .width(2. * width)
+                            .icon_painter(|_, _, bounds, _, _| {
+                                assert_eq!(bounds.size(), Vec2::splat(26.));
+                                icons.set(icons.get() + 1);
+                            });
+                        let height = bar.height(ui);
+                        ui.memory_mut(|m| {
+                            let cells = &m.caches.cache::<Measurement>().cells;
+                            let text = &cells[1].caption.as_ref().unwrap().galley;
+                            assert_eq!(text.rows[0].glyphs.len(), count);
+                            assert_eq!(text.rows.iter().map(|r| r.glyphs.len()).sum::<usize>(), 8);
+                            assert!(!text.elided);
+                        });
+                        assert_eq!(ui.add(bar).rect.height(), height);
+                        assert_eq!(icons.get(), 2);
+                        height
+                    };
+                    let wrapped = show(slot, 3);
+                    assert!(show(slot + 1., 4) < wrapped);
+                }
+                let icons = Cell::new(0);
+                let bar = FloatingNavigationBar::new(&mut selected, &labels)
+                    .font_scale(2.)
+                    .width(160.)
+                    .default_window_insets_padding(false)
+                    .icon_painter(|_, _, bounds, _, _| {
+                        assert_eq!(bounds.size(), Vec2::splat(28.));
+                        icons.set(icons.get() + 1);
+                    });
+                assert_eq!(bar.height(ui), 52.);
+                assert_eq!(ui.add(bar).rect.height(), 52.);
+                assert_eq!(icons.get(), 2);
+            });
+        }
     }
 
     #[test]
@@ -1196,6 +1287,58 @@ mod tests {
         let (top, alpha) = run(0.45, &["A", "B", "D"], 0).unwrap();
         assert!((8.0..15.).contains(&top) && (0.0..1.).contains(&alpha));
         assert_eq!(run(0.61, &["A", "B", "D"], 0), Some((15., 0.)));
+    }
+
+    #[test]
+    fn cutout_and_caption_use_the_same_bottom_gap_for_reservation_and_paint() {
+        fn check<const FLOAT: bool>() {
+            let ctx = Context::default();
+            let mut selected = 0;
+            let minimum = if FLOAT { 19. } else { 13. };
+            for (time, system, cutout, caption, expected) in [
+                (0., 5., 8., 0., minimum),
+                (0.02, 32., 12., 0., 32.),
+                (0.05, 12., 32., 0., 32.),
+                (0.1, 12., 32., 60., 32.),
+                (0.25, 12., 32., 60., 47.),
+                (0.41, 12., 32., 60., 60.),
+            ] {
+                frame(&ctx, time, |ui| {
+                    let bar = Navigation::<false, FLOAT>::new(&mut selected, &["A", "B"])
+                        .icons(&["X", "Y"])
+                        .show_divider(false)
+                        .screen_corner_radius(50.)
+                        .bottom_cutout_inset(cutout)
+                        .bottom_inset(system)
+                        .caption_inset(caption);
+                    assert_eq!(bar.bottom_padding(ui), expected);
+                    ui.label("Pager");
+                    let height = bar.height(ui);
+                    let row = if FLOAT {
+                        52.
+                    } else if expected >= 32. {
+                        48.
+                    } else {
+                        56.
+                    };
+                    assert_eq!(height, row + expected);
+                    assert_eq!(ui.add(bar).rect.height(), height);
+                });
+            }
+            frame(&ctx, 0.5, |ui| {
+                let empty =
+                    Navigation::<false, FLOAT>::new(&mut selected, &[]).bottom_cutout_inset(40.);
+                assert_eq!(empty.bottom_padding(ui), 0.);
+                drop(empty);
+                let managed = Navigation::<false, FLOAT>::new(&mut selected, &["A", "B"])
+                    .bottom_inset(16.)
+                    .bottom_cutout_inset(40.)
+                    .default_window_insets_padding(false);
+                assert_eq!(managed.bottom_padding(ui), 0.);
+            });
+        }
+        check::<false>();
+        check::<true>();
     }
 
     #[test]

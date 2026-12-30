@@ -457,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_entire_catalog_rasterizes_at_each_master() {
-        assert_eq!(Symbol::ALL.len(), 919);
+        assert_eq!(Symbol::ALL.len(), 920);
         for &symbol in Symbol::ALL {
             for weight in [150.0, REGULAR, 700.0] {
                 let image = symbol.rasterize([32; 2], weight);
@@ -467,6 +467,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hand_authored_font_is_a_variable_content_symbol() {
+        let glyph = Symbol::Font;
+        assert_eq!(glyph.name(), "Font");
+        assert_eq!(glyph.category(), "Content");
+        assert_eq!(glyph.default_color(), None);
+        let coverage = [150., 240., REGULAR, 500., 700.].map(|weight| {
+            glyph
+                .rasterize([96; 2], weight)
+                .pixels
+                .iter()
+                .map(|p| u32::from(p.a()))
+                .sum::<u32>()
+        });
+        assert!(coverage.windows(2).all(|p| p[0] < p[1]), "{coverage:?}");
     }
 
     #[test]

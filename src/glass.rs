@@ -10,7 +10,7 @@
 
 use crate::{
     Badge, EdgeStroke, GlassShadow, GlassShape, Palette,
-    geometry::{DEFAULT_EXTENSION, fill_squircle, squircle_points_with_extension},
+    geometry::{DEFAULT_EXTENSION, squircle_points_with_extension},
     navigation::{Insets, centered},
 };
 use egui::{
@@ -66,14 +66,46 @@ impl BarStroke {
 }
 
 pub(crate) fn fill_capsule(painter: &Painter, rect: Rect, color: Color32, squircle: bool) {
-    let radius = rect.height() * 0.5;
-    if squircle {
-        fill_squircle(painter, rect, radius, color);
-    } else if painter.is_visible() && painter.clip_rect().intersects(rect) {
-        let path = squircle_points_with_extension(rect, radius, 1.);
-        if path.len() >= 3 {
-            painter.add(Shape::convex_polygon(path, color, Stroke::NONE));
-        }
+    paint_capsule(painter, rect, color, Stroke::NONE, squircle, None);
+}
+
+fn paint_capsule(
+    painter: &Painter,
+    rect: Rect,
+    fill: Color32,
+    stroke: Stroke,
+    squircle: bool,
+    mask: Option<(&Ui, backdrop::UniformClip)>,
+) {
+    if (fill == Color32::TRANSPARENT && stroke.is_empty())
+        || !painter.is_visible()
+        || !painter.clip_rect().intersects(rect)
+    {
+        return;
+    }
+    let extension = if squircle { DEFAULT_EXTENSION } else { 1. };
+    let points = squircle_points_with_extension(rect, rect.height() * 0.5, extension);
+    if points.len() < 3 {
+        return;
+    }
+
+    // A narrow cell turns a horizontal pill into a vertical one. Its
+    // ends can now protrude even with the usual indicator insets. Check
+    // the actual contour before paying for tessellation or a clip cache.
+    let overflow = mask.filter(|(_, m)| {
+        rect.width() < rect.height()
+            && !m.contains(rect.expand(stroke.width * 0.5))
+            && points.iter().any(|&p| {
+                if stroke.is_empty() {
+                    !crate::geometry::contains_uniform(m.bar, p, m.radius, m.extension)
+                } else {
+                    !m.contains(Rect::from_center_size(p, Vec2::splat(stroke.width)))
+                }
+            })
+    });
+    let first = painter.add(Shape::convex_polygon(points, fill, stroke));
+    if let Some((ui, mask)) = overflow {
+        mask.clip_from(ui, first);
     }
 }
 
@@ -1200,12 +1232,15 @@ impl GlassNavigationBar<'_> {
             surface_rect.max.y = pixels(bar.bottom());
             surface_rect.min.y = surface_rect.max.y - pixels(height);
         }
-        let clip = if slot <= 0. {
-            None
+        let (clip, front) = if slot <= 0. {
+            Default::default()
         } else if let Some(effect) = self.effect.take() {
             self.effect_surface(ui, surface_rect, *effect, body, p.dark, rtl)
         } else {
-            surface(ui.painter(), surface_rect, body, p.dark, &self, rtl)
+            (
+                surface(ui.painter(), surface_rect, body, p.dark, &self, rtl),
+                Default::default(),
+            )
         };
         let contains_down = |pos| match self.corners {
             BarCorners::Custom(_) => clip.as_ref().is_none_or(|clip| clip.contains(pos)),
@@ -1532,6 +1567,19 @@ impl GlassNavigationBar<'_> {
             let first = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx());
             (clip, first)
         });
+        let uniform = if let BarCorners::Uniform(radius) = self.corners
+            && ui.is_visible()
+            && slot > 0.
+        {
+            Some(backdrop::UniformClip {
+                bar: surface_rect,
+                radius: radius.unwrap_or(surface_rect.height() * 0.5),
+                extension: if self.squircle { self.extension } else { 1. },
+            })
+        } else {
+            None
+        };
+        let mask = uniform.map(|m| (&*ui, m));
         let chip = indicator_rect(
             bar,
             state.edges.map(|edge| edge.value),
@@ -1548,22 +1596,8 @@ impl GlassNavigationBar<'_> {
             } else {
                 crate::nav::mix_oklab(rest, held, state.fill.value)
             };
-            fill_capsule(ui.painter(), chip, fill, self.squircle);
+            paint_capsule(ui.painter(), chip, fill, Stroke::NONE, self.squircle, mask);
         }
-        // Native press and focus capsules fit the bar, but their square
-        // bounds can cross the corners. Only inspect the extensible draws.
-        let uniform = if let BarCorners::Uniform(radius) = self.corners
-            && ui.is_visible()
-            && slot > 0.
-        {
-            Some(backdrop::UniformClip {
-                bar: surface_rect,
-                radius: radius.unwrap_or(surface_rect.height() * 0.5),
-                extension: if self.squircle { self.extension } else { 1. },
-            })
-        } else {
-            None
-        };
         let unselected_color = self.unselected_color.unwrap_or(p.on_background);
         let selected_color =
             self.selected_color
@@ -1617,7 +1651,7 @@ impl GlassNavigationBar<'_> {
                     // GlassActionBar rounds each modifier separately while
                     // keeping the button's hit box at the weighted cell.
                     let r = item.rect.expand2(vec2(pixels(OVERHANG), -pixels(EDGE)));
-                    fill_capsule(ui.painter(), r, fill, self.squircle);
+                    paint_capsule(ui.painter(), r, fill, Stroke::NONE, self.squircle, mask);
                 }
                 (unselected_color, strength)
             } else {
@@ -1712,20 +1746,22 @@ impl GlassNavigationBar<'_> {
             }
             if focus_ring == Some(item.id) && !item.hovered() {
                 let r = Rect::from_center_size(pos2(x, bar.center().y), vec2(slot, height - 10.));
-                painter.add(Shape::closed_line(
-                    squircle_points_with_extension(
-                        r,
-                        height / 2.,
-                        if self.squircle { DEFAULT_EXTENSION } else { 1. },
-                    ),
+                paint_capsule(
+                    &painter,
+                    r,
+                    Color32::TRANSPARENT,
                     Stroke::new(1_f32, p.primary),
-                ));
+                    self.squircle,
+                    mask,
+                );
             }
             response |= item;
         }
         if let Some((clip, first)) = clip {
             clip.children(ui, first, surface_rect);
         }
+        // DrawBackdropModifier calls drawFront after drawContent.
+        front.paint(ui.painter());
         session.save(ui.ctx(), key);
         if content.moving {
             ui.ctx().request_repaint();

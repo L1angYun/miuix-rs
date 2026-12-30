@@ -61,6 +61,8 @@ class ControlViewerTest(unittest.TestCase):
                      mae=i / 100, regionMae=i / 10, maxAt=[4, 5] if i else None,
                      changedPixels=i, regionChangedPixels=i, maxDelta=i, regionMaxDelta=i)
                 for i, name in enumerate(names)]
+        rows[3]["imagesAt"] = 0
+        del rows[3]["a"], rows[3]["b"]
         rows[2]["regionFromIdle"] = dict(composeChangedPixels=1, rustChangedPixels=0, mae=0.125, maxDelta=255)
         markup = Markup()
         js = _VIEWER.split("<script>", 1)[1].split("</script>", 1)[0]
@@ -122,6 +124,9 @@ key("4");assert.equal($("a").style.opacity,0);
 key("1");assert.equal($("b").parentNode,$("viewB"));
 assert.equal($("b").loads,loads);
 key("ArrowRight");assert.equal($("next").disabled,true);
+assert.equal($("a").attrs.href,"a0");
+assert.equal($("b").attrs.href,"b0");
+assert.equal($("fullMae").textContent,"0.0300");
 assert.equal($("activity").hidden,true);
 key("ArrowRight");assert.equal($("stage").value,"drag");
 key("ArrowLeft");select("scene",1);

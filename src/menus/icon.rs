@@ -248,29 +248,24 @@ impl<'a, const C: bool> IconMenu<'a, C> {
         if self.background.a() != 0 {
             face(self.background);
         }
-        // Hold the pressed indication while the anchored popup owns input.
+        // The physical press precedes expansion. Keep the menu hold until
+        // the exit animation finishes, then reveal any remaining release tint.
         let held = expanded
-            || hit.is_pointer_button_down_on()
             || if C {
                 cascade::present(hit)
             } else {
                 crate::list_popup::present(hit)
             };
-        if hit.enabled() && (held || hit.hovered() || hit.has_focus()) {
-            let alpha = if held { 26 } else { 14 };
-            let fill = if colors.dark {
-                Color32::from_white_alpha(alpha)
+        let overlay = crate::MiuixIndication::from_colors(colors).overlay(ui, hit, held);
+        if overlay.a() != 0 {
+            face(overlay);
+        }
+        if hit.enabled() && hit.has_focus() {
+            let stroke = (1.5, colors.primary);
+            if circle {
+                painter.circle_stroke(center, (radius - 1.).max(0.), stroke);
             } else {
-                Color32::from_black_alpha(alpha)
-            };
-            face(fill);
-            if hit.has_focus() {
-                let stroke = (1.5, colors.primary);
-                if circle {
-                    painter.circle_stroke(center, (radius - 1.).max(0.), stroke);
-                } else {
-                    painter.rect_stroke(hit.rect, radius, stroke, egui::StrokeKind::Inside);
-                }
+                painter.rect_stroke(hit.rect, radius, stroke, egui::StrokeKind::Inside);
             }
         }
         let tint = if hit.enabled() {
@@ -429,6 +424,85 @@ mod tests {
             matches!(&s.shape, Shape::Path(path)
                 if path.fill == Color32::RED && path.points == crate::geometry::squircle_points(rect, 8.))
         }));
+    }
+
+    #[test]
+    fn closing_an_icon_menu_early_restores_the_custom_press_tint_until_expiry() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, pos2};
+
+        let items = [DropdownItem::new("Edit")];
+        let entries = [DropdownEntry::new(&items)];
+        let pos = pos2(20., 20.);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        for cascading in [false, true] {
+            let ctx = Context::default();
+            let mut colors = Colors::fixed(false);
+            colors.background = Color32::BLACK;
+            colors.on_background = Color32::from_rgb(96, 160, 255);
+            colors.apply(&ctx);
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let draw = |time, events, press: f32| {
+                let mut expected = None;
+                let mut expanded = false;
+                let output = ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            let hit = if cascading {
+                                let menu =
+                                    IconCascadingDropdownMenu::new(Symbol::Settings, &entries)
+                                        .show(ui);
+                                expanded = menu.expanded;
+                                menu.response
+                            } else {
+                                let menu =
+                                    IconDropdownMenu::new(Symbol::Settings, &entries).show(ui);
+                                expanded = menu.expanded;
+                                menu.response
+                            };
+                            let alpha = press + if hit.has_focus() { 0.12 } else { 0. };
+                            expected =
+                                (alpha > 0.).then(|| colors.on_background.gamma_multiply(alpha));
+                        });
+                    },
+                );
+                let painted = output.shapes.iter().find_map(|entry| match &entry.shape {
+                    Shape::Circle(c) if c.center == pos && c.radius == 20. => Some(c.fill),
+                    _ => None,
+                });
+                assert_eq!(painted, expected, "cascading={cascading} at {time}");
+                expanded
+            };
+            assert!(!draw(0., vec![], 0.));
+            assert!(!draw(
+                0.1,
+                vec![Event::PointerMoved(pos), button(true)],
+                36. / 255. + 0.06
+            ));
+            assert!(draw(
+                0.2,
+                vec![button(false), Event::PointerGone],
+                20. / 255.
+            ));
+            let escape = Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            assert!(!draw(0.3, vec![escape], 36. / 255.));
+            assert!(!draw(0.41, vec![], 0.));
+        }
     }
 
     #[test]

@@ -312,11 +312,11 @@ impl Widget for TextFieldPreference<'_> {
             available
         } else {
             let sample = if self.text.is_empty() {
-                self.placeholder
+                self.placeholder.into()
             } else {
-                self.text.as_str()
+                single_line_value(self.text)
             };
-            let natural = style.layout_galley(ui, sample, colors.text_color, f32::INFINITY);
+            let natural = style.layout_galley(ui, &sample, colors.text_color, f32::INFINITY);
             (title_width + gap + (natural.size().x * scale).ceil() + padding).max(title_width * 2.)
         };
         let editor_width = (width - padding - gap - title_width).max(0.);
@@ -411,6 +411,17 @@ impl Widget for TextFieldPreference<'_> {
         response.rect = row;
         response.interact_rect = row.intersect(ui.clip_rect());
         response
+    }
+}
+
+// TextFieldLineLimits.SingleLine displays LF as a space. The owner can
+// supply a multiline value even when typing is disabled. Keep the source
+// and scalar indices intact for selection, copying and IME cancellation.
+fn single_line_value(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\n') {
+        text.replace('\n', " ").into()
+    } else {
+        text.into()
     }
 }
 

@@ -8,7 +8,7 @@
   <img src="docs/home-dark.png" alt="Rust 深色首页" width="31%">
 </p>
 
-以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 45e8c6b](https://github.com/compose-miuix-ui/miuix/tree/45e8c6bcea4263327036d525492ff8d17d427ece)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 466 对交互帧和 3,000 帧底栏轨迹。仍有像素与帧时序差异。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
+以上为 Rust 发布版实际渲染。组件源码对照 [Miuix 2cbbe81](https://github.com/compose-miuix-ui/miuix/tree/2cbbe8106ba3213f2bbd5d23015d24f99b8599cb)。本轮比较了 274 对桌面截图、32 个控件场景在两种主题下的 478 对交互帧、770 对选择器密集采样和 3,000 帧底栏轨迹。仍有像素与帧时序差异。详见 [Kotlin 与 Rust 同帧对照](docs/DESKTOP.md)、[三种底栏手势回放](docs/GESTURES.md)、[控件交互](docs/CONTROLS.md)、[组件清单](docs/COVERAGE.md)、[图标改名表](docs/SYMBOLS.md)、[模块差异](docs/PORTING.md)、[性能测量](docs/PERFORMANCE.md)和[逐项复查记录](docs/ITERATIONS.md)。
 
 ## 启动
 
@@ -86,6 +86,13 @@ fn settings(ctx: &egui::Context, enabled: &mut bool, name: &mut String) {
 
 [组件库](src/lib.rs)可在其他 egui 宿主中使用。[LayerBackdrop](src/backdrop.rs) 可以记录子树并在同帧采样，[GlassEffect](src/glass_effect.rs) 支持材质和内容混合回调。也可以通过 `backdrop_texture` 提供屏幕空间纹理。Tauri 示例的[渲染器](desktop/src/gpu.rs)提供实时背景捕获与模糊，相关纹理标识仅在这个宿主内有效。软件路径对外部纹理和自定义绘制回调有额外限制，见[移植范围](docs/COVERAGE.md)。
 
+以下示例可以在自己的 egui 宿主中使用。
+
+- [数字选择器](docs/NUMBER_PICKER.md)涵盖双向绑定、受控值与拒绝请求。
+- [导航](docs/NAVIGATION.md)展示转场与返回手势。
+- [弹层](docs/OVERLAYS.md)说明对话框、面板和菜单的生命周期。
+- [基础能力](docs/FOUNDATIONS.md)列出主题、材质和平台接口的宿主要求。
+
 ## 验证
 
 ```sh
@@ -98,6 +105,8 @@ cargo run --locked -p miuix-desktop -- --smoke-test --two-windows --custom-capti
 ```
 
 后三条需要本机图形适配器，窗口测试还需要图形桌面。双窗测试要求两个窗口分别渲染三帧，再关闭子窗口，主窗口渲染第四帧。Windows GitHub Actions 运行前三条。
+
+920 个符号已随仓库提供。维护[符号导入器](tools/import-symbols.mjs)时，可按[本地核对](docs/SYMBOLS.md#本地核对)单独运行 Node.js 测试。
 
 Windows 输入使用系统当前输入法。[独立适配层](desktop/ime-win32)处理预编辑、提交、取消及候选框定位。输入法不可用时保留窗口原有的文字提交路径。
 

@@ -113,6 +113,58 @@ fn title_and_row_padding_focus_the_same_single_line_editor() {
 }
 
 #[test]
+fn first_tap_and_desktop_caret_follow_the_end_aligned_editor() {
+    const INK: Color32 = Color32::from_rgb(31, 62, 99);
+    for scale in [1., 1.75, 2.5] {
+        let ctx = crate::typography::test_metrics_context(true);
+        ctx.set_pixels_per_point(scale);
+        ctx.style_mut(|s| s.visuals.text_cursor.blink = false);
+        let mut value = String::new();
+        let mut draw = |events| {
+            let ([row], out) = frame(&ctx, events, |ui| {
+                [ui.add(
+                    TextFieldPreference::new("Name", &mut value)
+                        .placeholder("Enter name")
+                        .cursor_color(INK),
+                )]
+            });
+            let line = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::LineSegment { points, stroke } if stroke.color == INK => {
+                    Some((*points, stroke.width))
+                }
+                _ => None,
+            });
+            (row, out.platform_output.ime, line)
+        };
+        let rect = draw(vec![]).0.rect;
+        let pos = rect.center() + vec2(rect.width() / 4., 0.);
+        for events in [pointer(pos, true), vec![]] {
+            let (row, ime, line) = draw(events);
+            assert!(row.has_focus() && ime.is_some());
+            assert!(line.is_none(), "the first tap has not finished");
+        }
+        for events in [
+            pointer(pos, false),
+            vec![Event::Ime(ImeEvent::Commit("Mi".into()))],
+            key(Key::ArrowLeft, Modifiers::NONE),
+            key(Key::Delete, Modifiers::NONE),
+            key(Key::Backspace, Modifiers::NONE),
+        ] {
+            let (_, ime, line) = draw(events);
+            let ime = ime.unwrap();
+            let ([top, bottom], width) = line.unwrap();
+            assert!((width * scale - scale.floor().max(1.)).abs() < 0.001);
+            let x = ime.cursor_rect.center().x.min(ime.rect.right() - width);
+            assert!((top.x - width * 0.5 - x).abs() < 0.001);
+            assert!(top.y > ime.cursor_rect.top() && bottom.y < ime.cursor_rect.bottom());
+        }
+        assert!(draw(vec![Event::Text("AB".into())]).2.is_some());
+        assert!(draw(key(Key::A, Modifiers::COMMAND)).2.is_none());
+        assert_eq!(value, "AB");
+    }
+}
+
+#[test]
 fn delete_at_the_start_of_end_aligned_text_works_on_the_first_pointer_press() {
     for same_batch in [false, true] {
         let ctx = Context::default();
@@ -480,4 +532,57 @@ fn altgr_text_does_not_select_all_or_delete_the_surrounding_value() {
             3
         );
     }
+}
+
+#[test]
+fn bound_newline_displays_as_a_space_across_read_only_copy_and_ime_cancel() {
+    let ctx = Context::default();
+    let mut value = "A😀\nB".to_owned();
+    let mut state = TextEditState::default();
+    let selection = CCursorRange::two(CCursor::new(3), CCursor::new(2));
+    state.cursor.set_char_range(Some(selection));
+    let mut draw = |events, read_only| {
+        let ([row], out) = frame(&ctx, events, |ui| {
+            [ui.add(
+                TextFieldPreference::new("Device", &mut value)
+                    .read_only(read_only)
+                    .state(&mut state),
+            )]
+        });
+        (row, out, value.clone(), state.cursor.char_range().unwrap())
+    };
+
+    draw(vec![], true).0.request_focus();
+    let (row, copied, model, range) = draw(vec![Event::Copy], true);
+    assert!(row.has_focus() && !row.changed());
+    assert_eq!(model, "A😀\nB");
+    assert_eq!(range, selection);
+    assert!(text_rect(&copied, "A😀 B").is_some());
+    assert!(
+        copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|command| matches!(command, OutputCommand::CopyText(s) if s == "\n"))
+    );
+
+    let (row, marked, _, _) = draw(
+        vec![
+            Event::Ime(ImeEvent::Enabled),
+            Event::Ime(ImeEvent::Preedit("mi".into())),
+        ],
+        false,
+    );
+    assert!(!row.changed());
+    assert!(text_rect(&marked, "A😀miB").is_some());
+    let (row, cancelled, model, range) = draw(vec![Event::Ime(ImeEvent::Disabled)], false);
+    assert!(row.has_focus() && !row.changed());
+    assert_eq!(model, "A😀\nB");
+    assert_eq!(range, selection);
+    assert!(text_rect(&cancelled, "A😀 B").is_some());
+
+    let (row, _, model, range) = draw(vec![Event::Text("米".into())], false);
+    assert!(row.changed());
+    assert_eq!(model, "A😀米B");
+    assert_eq!(range.single().unwrap().index, 3);
 }

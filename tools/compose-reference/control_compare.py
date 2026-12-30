@@ -2,6 +2,7 @@
 """Compare native control replay frames in the original physical pixel grid."""
 import base64
 from contextlib import contextmanager
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -9,8 +10,6 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import Image
-
-from diff_regions import locate
 
 SIZE = (720, 1563)
 
@@ -36,7 +35,7 @@ def _validate(compose, rust, regions):
         raise ValueError("Use separate reference and replay directories")
 
 
-def read_frame(path):
+def read_frame(path, *, validate_only=False):
     try:
         data = path.read_bytes()
         # Pillow's verify stops before checking the final IEND checksum.
@@ -54,6 +53,11 @@ def read_frame(path):
             if stream.tell() < len(data) - 4:
                 raise ValueError(f"Trailing data after PNG end marker: {path}")
         with Image.open(BytesIO(data), formats=["PNG"]) as image:
+            if validate_only:
+                # Still decode every scanline before publishing a recording.
+                # Only comparisons need Pillow's full-frame NumPy export.
+                image.load()
+                return
             return np.asarray(image)[..., :3], data
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError(f"Invalid PNG: {path}") from exc
@@ -81,28 +85,49 @@ def _activity(a, b, start_a, start_b):
             "mae": float(da.mean()), "maxDelta": int(da.max())}
 
 
-def evaluate(compose: Path, rust: Path, regions: dict[str, list[int]], html: Path | None = None) -> dict:
+def _measure(name, bounds, a, b, readings):
+    """Release the full-frame delta and peak before activity or the next decode."""
+    delta = np.subtract(a, b, dtype=np.int16)
+    np.abs(delta, out=delta)
+    peak = np.maximum(delta[..., 0], delta[..., 1])
+    np.maximum(peak, delta[..., 2], out=peak)
+    # Controls have no static tile panel. The largest possible sum is
+    # 720 * 1563 * 3 * 255, exactly representable in the float64 mean.
+    count = int(np.count_nonzero(peak))
+    row, col = divmod(int(peak.argmax()), peak.shape[1])
+    x, y, right, bottom = bounds
+    local = peak[y:bottom, x:right]
+    item = {
+        "name": name, "mae": float(delta.mean()), "region": bounds.copy(),
+        "regionMae": float(delta[y:bottom, x:right].mean()),
+        "changedPixels": count, "maxDelta": int(peak[row, col]),
+        "maxAt": [col, row] if count else None,
+        "regionChangedPixels": int(np.count_nonzero(local)),
+        "regionMaxDelta": int(local.max()),
+    }
+    if readings and name in readings:
+        # Keep the established wheel crop and measure the readout
+        # independently in the same unmodified physical-pixel pair.
+        value = readings[name]
+        x0, y0, x1, y1 = value["region"]
+        area = peak[y0:y1, x0:x1]
+        item["pickerValue"] = dict(value, mae=float(delta[y0:y1, x0:x1].mean()),
+                                   changedPixels=int(np.count_nonzero(area)),
+                                   maxDelta=int(area.max()))
+    return item
+
+
+def evaluate(compose: Path, rust: Path, regions: dict[str, list[int]], html: Path | None = None,
+             *, readings: dict | None = None) -> dict:
     """Compare RGB bytes without alpha compositing, registration, resizing or masking."""
     _validate(compose, rust, regions)
     items = []
+    pairs = {}
     idle = None
     with _report(html) as output:
         for name, bounds in regions.items():
             (a, raw_a), (b, raw_b) = _pair(compose, rust, name)
-            delta = np.subtract(a, b, dtype=np.int16)
-            np.abs(delta, out=delta)
-            peak = np.maximum(delta[..., 0], delta[..., 1])
-            np.maximum(peak, delta[..., 2], out=peak)
-            mae, stats = locate(delta, peak, peak > 16)
-            x, y, right, bottom = bounds
-            local = peak[y:bottom, x:right]
-            item = {
-                "name": name, "mae": mae, "region": bounds.copy(),
-                "regionMae": float(delta[y:bottom, x:right].mean()),
-                "changedPixels": stats["changedPixels"], "maxDelta": stats["maxDelta"],
-                "maxAt": stats["maxAt"], "regionChangedPixels": int(np.count_nonzero(local)),
-                "regionMaxDelta": int(local.max()),
-            }
+            item = _measure(name, bounds, a, b, readings)
             # Replay stages have an alphanumeric suffix. Cache one scene
             # only, and also support unordered or partial frame mappings.
             scene, sep, stage = name.rpartition("-")
@@ -111,16 +136,24 @@ def evaluate(compose: Path, rust: Path, regions: dict[str, list[int]], html: Pat
                 idle = (name, a, b)
             elif sep and anchor in regions:
                 if idle is None or idle[0] != anchor:
-                    (ref, _), (port, _) = _pair(compose, rust, anchor)
-                    idle = (anchor, ref, port)
+                    idle = (anchor, *(rgb for rgb, _ in _pair(compose, rust, anchor)))
+                x, y, right, bottom = bounds
                 area = np.s_[y:bottom, x:right]
                 item["regionFromIdle"] = _activity(a[area], b[area], idle[1][area], idle[2][area])
             if output:
                 if items:
                     output.write(",\n")
-                images = {"a": _embed(raw_a), "b": _embed(raw_b)}
+                # Repeated settled frames share the original PNGs, never
+                # the scores. Only the first item can be a reference target.
+                key = (sha256(raw_a).digest(), sha256(raw_b).digest())
+                first = pairs.setdefault(key, len(items))
+                images = ({"a": _embed(raw_a), "b": _embed(raw_b)} if first == len(items)
+                          else {"imagesAt": first})
                 output.write(json.dumps({**item, **images}).replace("<", "\\u003c"))
+                del images
             items.append(item)
+            # Assignment to a new pair would keep the old one live during decode.
+            del a, b, raw_a, raw_b
     return {"size": list(SIZE), "items": items}
 
 
@@ -280,7 +313,8 @@ const phases=new Map([
   ["typing","提交文字"],["floating","标签过渡"],["filled","输入完成"],
   ["cleardown","按下清除"],["deleting","清除中"],["cleared","已清空"],
   ["grip","按住拖动条"],["turn","转向"],["spring","松开初期"],["motion","动画中段"],["result","最终状态"],
-  ["leaving","退出中"],["restored","恢复"],["after","操作后"],["","单张截图"]
+  ["leaving","退出中"],["handoff","切回按钮"],["rebound","按钮回弹"],["recenter","按钮回位中"],
+  ["restored","恢复"],["after","操作后"],["","单张截图"]
 ]);
 const themes=new Map(),themeNames=new Map([["light","浅色"],["dark","深色"],["other","未标注"]]);
 // Only the final hyphen separates a phase from a potentially multiword scene.
@@ -340,7 +374,8 @@ function show(n){
   $("next").disabled=i===frames.length-1;
   if(current!==row){
     current=row;
-    for(const id of ["a","b"])$(id).setAttribute("href",row[id]);
+    const pair=row.imagesAt===undefined?row:items[row.imagesAt];
+    for(const id of ["a","b"])$(id).setAttribute("href",pair[id]);
     score("local",row.regionMae,row.regionChangedPixels,row.regionMaxDelta);
     score("full",row.mae,row.changedPixels,row.maxDelta);
     const motion=row.regionFromIdle;
@@ -350,7 +385,10 @@ function show(n){
         " 像素，Rust 变化 "+motion.rustChangedPixels.toLocaleString("zh-CN")+" 像素。"+
         "两端变化的平均误差 "+motion.mae.toFixed(4)+"，最大偏差 "+motion.maxDelta+"。";
     }
-    $("source").textContent="文件名　"+row.name+".png";
+    const value=row.pickerValue;
+    $("source").textContent="文件名　"+row.name+".png"+(value?
+      "　Compose 选中值 "+value.compose+"　读数区域平均误差 "+value.mae.toFixed(4)+
+      "　差异像素 "+value.changedPixels.toLocaleString("zh-CN"):"");
   }
   crop();
 }

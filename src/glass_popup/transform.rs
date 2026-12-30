@@ -61,6 +61,7 @@ pub(super) struct Options<'a> {
     simplified: bool,
     radius: f32,
     floating: bool,
+    transparent_anchor: bool,
     alpha: f32,
     back: f32,
     secondary_back: f32,
@@ -81,6 +82,7 @@ impl<'a> GlassTransformPopup<'a> {
                 simplified: false,
                 radius: anchor.rect.width().min(anchor.rect.height()) * 0.5,
                 floating: false,
+                transparent_anchor: false,
                 alpha: 1.,
                 back: 0.,
                 secondary_back: 0.,
@@ -157,6 +159,13 @@ impl<'a> GlassTransformPopup<'a> {
         self.options.floating = true;
         self.options.alpha = alpha.clamp(0., 1.);
         self
+    }
+    /// Transform from a fully visible icon button with no fill, backdrop,
+    /// stroke or shadow. Fade the popup surface and shadow with its bounds
+    /// while the icon and rows keep their independent timelines.
+    pub fn transparent_anchor(mut self) -> Self {
+        self.options.transparent_anchor = true;
+        self.floating(1.)
     }
     /// Track dynamic row content while a submenu covers this panel.
     ///
@@ -504,7 +513,10 @@ impl Options<'_> {
         };
         let mut painter = ctx.layer_painter(layer).with_clip_rect(popup.host());
         if panel > 0. {
-            let face = popup.surface.corner_radius(radius);
+            let mut face = popup.surface.corner_radius(radius);
+            if self.transparent_anchor {
+                face = face.fade_from_transparent_anchor(size.clamp(0., 1.));
+            }
             painter.set_opacity(panel);
             // A flat header contributes no button material under the menu.
             // Its replacement fades with the bounds, independently of the
@@ -693,13 +705,17 @@ mod tests {
     }
 
     #[test]
-    fn flat_header_material_and_scaled_row_blur_follow_separate_tracks() {
+    fn anchor_material_and_scaled_row_blur_follow_separate_tracks() {
         use egui::{Id, Order, TextureId, UiBuilder, epaint::Primitive};
         let texture = TextureId::User(17);
         let ctx = Context::default();
         let sample = Id::new("transformed rows");
         let end = Rect::from_min_size(pos2(100., 90.), vec2(200., 160.));
-        for flat in [true, false] {
+        for (flat, transparent, panel, material) in [
+            (true, false, 0.75, 0.5),
+            (false, false, 0.75, 1.),
+            (false, true, 1., 0.5),
+        ] {
             let mut width = 0.;
             let mut anchor_width = 0.;
             let output = ctx.run(RawInput::default(), |ctx| {
@@ -736,6 +752,11 @@ mod tests {
                                 .push((alpha, radius));
                             });
                         });
+                    let popup = if transparent {
+                        popup.transparent_anchor()
+                    } else {
+                        popup
+                    };
                     let motion = TransformMotion {
                         size: 0.5,
                         center: 0.8,
@@ -757,7 +778,7 @@ mod tests {
             assert_eq!(icon_alpha, 0.25);
             assert!((icon_radius - 50. * 0.75 * width / anchor_width).abs() < 1e-4);
             let (alpha, radius) = layers[1];
-            assert!((alpha - 0.4 * 0.75).abs() < 1e-6);
+            assert!((alpha - 0.4 * panel).abs() < 1e-6);
             assert!((radius - 50. * 0.6 * width / end.width()).abs() < 1e-4);
             let peak = ctx
                 .tessellate(output.shapes, output.pixels_per_point)
@@ -769,7 +790,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            let expected = if flat { 0.5 * 0.75 } else { 0.75 };
+            let expected = material * panel;
             assert!(peak.abs_diff((expected * 255_f32).round() as u8) <= 1);
         }
     }

@@ -11,7 +11,7 @@ use egui::{
     text::TextWrapping,
 };
 use std::{
-    borrow::Cow,
+    io::Write,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -29,31 +29,66 @@ impl ComputerMut<Id, Slot> for Lines {
     }
 }
 
+// Each full signed i32 fits in 10 ASCII digits and a sign. The layout
+// job owns its text, so default labels need no intermediate String.
+fn decimal(value: i32, buffer: &mut [u8; 11]) -> &str {
+    let mut tail = &mut buffer[..];
+    write!(tail, "{value}").expect("i32 fits in 11 bytes");
+    let left = tail.len();
+    std::str::from_utf8(&buffer[..buffer.len() - left]).expect("decimal ASCII")
+}
+
+struct Scaled {
+    scale: f32,
+    frame: u64,
+    galley: Arc<Galley>,
+}
+
 struct Line {
     // UV coordinates refer to this particular atlas. Retain its identity
     // without keeping the texture alive after fonts or density change.
     _atlas: Weak<Atlas>,
     original: Arc<Galley>,
     centered_x: OnceLock<Option<f32>>,
-    scaled: Mutex<Option<(f32, Arc<Galley>)>>,
+    scaled: Mutex<[Option<Scaled>; 2]>,
 }
 
 impl Line {
-    fn scaled(&self, scale: f32) -> Arc<Galley> {
+    fn scaled(&self, scale: f32, frame: u64) -> Arc<Galley> {
         if scale == 1. {
             return self.original.clone();
         }
-        // TextShape::transform clones shared glyphs and meshes, even for
-        // a pure translation. Reuse the last scale and position separately.
-        let mut cached = self.scaled.lock();
-        if let Some((previous, galley)) = &*cached
-            && *previous == scale
+        // Short wrapping ranges and adjacent columns can draw one label at
+        // two scales in a single frame. A moving row alone only needs one.
+        let mut slots = self.scaled.lock();
+        let [last, other] = &mut *slots;
+        if other
+            .as_ref()
+            .is_some_and(|s| frame.wrapping_sub(s.frame) > 1)
         {
-            return galley.clone();
+            *other = None;
         }
+        if other.as_ref().is_some_and(|s| s.scale == scale) {
+            std::mem::swap(last, other);
+        }
+        if let Some(s) = last
+            && s.scale == scale
+        {
+            s.frame = frame;
+            return s.galley.clone();
+        }
+
+        // TextShape::transform deep-copies shared glyphs and meshes.
         let mut shape = TextShape::new(Pos2::ZERO, self.original.clone(), Color32::PLACEHOLDER);
         shape.transform(TSTransform::new(Vec2::ZERO, scale));
-        *cached = Some((scale, shape.galley.clone()));
+        if last.as_ref().is_some_and(|s| s.frame == frame) {
+            *other = last.take();
+        }
+        *last = Some(Scaled {
+            scale,
+            frame,
+            galley: shape.galley.clone(),
+        });
         shape.galley
     }
 }
@@ -61,6 +96,7 @@ impl Line {
 pub(super) struct Rows<'a> {
     ui: &'a Ui,
     key: Id,
+    frame: u64,
     atlas: Arc<Atlas>,
     style: TextStyle,
     color: Color32,
@@ -82,6 +118,7 @@ impl<'a> Rows<'a> {
         Self {
             ui,
             key,
+            frame: ui.ctx().cumulative_frame_nr(),
             atlas,
             style,
             color,
@@ -104,20 +141,22 @@ impl<'a> Rows<'a> {
         let slot = crate::presented::get::<Slot, Lines, _>(self.ui.ctx(), key);
         // Text layout needs the context, so initialize outside the cache lock.
         let line = slot.get_or_init(|| {
-            let text = caption.map_or_else(|| Cow::Owned(number.to_string()), Cow::Borrowed);
-            let mut job = self
-                .style
-                .layout_job(self.ui, &text, self.color, self.width);
+            let mut digits = [0; 11];
+            let text = match caption {
+                Some(text) => text,
+                None => decimal(number, &mut digits),
+            };
+            let mut job = self.style.layout_job(self.ui, text, self.color, self.width);
             job.halign = Align::Center;
             job.wrap = TextWrapping::truncate_at_width(self.width);
             Line {
                 _atlas: Arc::downgrade(&self.atlas),
                 original: self.ui.painter().layout_job(job),
                 centered_x: OnceLock::new(),
-                scaled: Mutex::new(None),
+                scaled: Mutex::new([None, None]),
             }
         });
-        let galley = line.scaled(1. - distance * 0.2);
+        let galley = line.scaled(1. - distance * 0.2, self.frame);
         let mut origin = center - galley.rect.center().to_vec2();
         // Box(Alignment.Center) places the measured Text at a whole pixel.
         // TextAlign.Center then uses the center of that box, which can be
@@ -141,5 +180,100 @@ impl<'a> Rows<'a> {
                 origin, galley, color,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NumberPicker;
+    use egui::{CentralPanel, Context, Shape};
+    use std::cell::Cell;
+
+    #[test]
+    fn decimal_borrows_the_stack_buffer_for_the_entire_picker_range() {
+        let mut buffer = [0; 11];
+        for n in [i32::MIN, -100, -1, 0, 7, 10, 123456789, i32::MAX] {
+            let start = buffer.as_ptr();
+            let label = decimal(n, &mut buffer);
+            assert_eq!(label.as_ptr(), start);
+            assert_eq!(label, n.to_string());
+        }
+    }
+
+    #[test]
+    fn repeated_rows_keep_both_scales_but_always_invoke_live_formatters() {
+        let ctx = Context::default();
+        let calls = Cell::new(0);
+        let draw = |prefix: &str| {
+            let out = ctx.run(Default::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    calls.set(0);
+                    let mut value = 1;
+                    ui.add(
+                        NumberPicker::new(&mut value, 1..=3)
+                            .width(128.)
+                            .wrap_around(true)
+                            .label(|n| {
+                                calls.set(calls.get() + 1);
+                                format!("{prefix}{n}")
+                            }),
+                    );
+                });
+            });
+            assert_eq!(calls.get(), 5);
+            out.shapes
+                .into_iter()
+                .filter_map(|item| match item.shape {
+                    Shape::Text(text) => Some(text.galley),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = draw("");
+        let again = draw("");
+        assert_eq!(first.len(), 5);
+        assert_eq!(again.len(), 5);
+        assert_eq!(first[0].text(), first[3].text());
+        assert_ne!(first[0].rect, first[3].rect);
+        assert!(first.iter().zip(&again).all(|(a, b)| Arc::ptr_eq(a, b)));
+        let old = Arc::downgrade(&first[0]);
+        drop((first, again));
+        let changed = draw("Day ");
+        assert_eq!(changed[0].text(), "Day 2");
+        assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_third_scale_replaces_the_older_one_and_motion_retains_only_one() {
+        let ctx = Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                let line = Line {
+                    _atlas: Weak::new(),
+                    original: ui.painter().layout_no_wrap(
+                        "9".into(),
+                        egui::FontId::default(),
+                        Color32::WHITE,
+                    ),
+                    centered_x: OnceLock::new(),
+                    scaled: Mutex::new([None, None]),
+                };
+                assert!(Arc::ptr_eq(&line.original, &line.scaled(1., 0)));
+                let a = Arc::downgrade(&line.scaled(0.84, 0));
+                let b = Arc::downgrade(&line.scaled(0.92, 0));
+                assert!(Arc::ptr_eq(&a.upgrade().unwrap(), &line.scaled(0.84, 0)));
+                let near = f32::from_bits(0.84f32.to_bits() + 1);
+                let c = Arc::downgrade(&line.scaled(near, 0));
+                assert!(b.upgrade().is_none());
+                assert!(Arc::ptr_eq(&a.upgrade().unwrap(), &line.scaled(0.84, 1)));
+                assert!(Arc::ptr_eq(&c.upgrade().unwrap(), &line.scaled(near, 1)));
+                let moving = Arc::downgrade(&line.scaled(0.87, 2));
+                let next = line.scaled(0.88, 3);
+                assert!(moving.upgrade().is_none());
+                assert!(a.upgrade().is_none() && c.upgrade().is_none());
+                assert!(Arc::ptr_eq(&next, &line.scaled(0.88, 4)));
+            });
+        });
     }
 }

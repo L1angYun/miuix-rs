@@ -155,11 +155,17 @@ pub(crate) fn contains_uniform(rect: Rect, point: Pos2, radius: f32, extension: 
     })
 }
 
-pub(super) fn contour(rect: Rect, half: Vec2, radii: [f32; 4], extension: f32) -> Vec<Pos2> {
+pub(super) fn append_contour(
+    out: &mut Vec<Pos2>,
+    rect: Rect,
+    half: Vec2,
+    radii: [f32; 4],
+    extension: f32,
+) {
     CORNERS.with_borrow_mut(|cache| {
         if radii == [radii[0]; 4] {
             let profile = Profile::new(half, radii[0], extension);
-            return assemble(rect, [samples(cache, profile); 4]);
+            return assemble(out, rect, [samples(cache, profile); 4]);
         }
         // Acquire at most four profiles in the eight-entry LRU before
         // borrowing their slices. A square join uses only its vertex.
@@ -181,12 +187,13 @@ pub(super) fn contour(rect: Rect, half: Vec2, radii: [f32; 4], extension: f32) -
                 .points
                 .as_slice(),
         });
-        assemble(rect, arcs)
+        assemble(out, rect, arcs)
     })
 }
 
-fn assemble(rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) -> Vec<Pos2> {
-    let mut out = Vec::with_capacity(tl.len() + tr.len() + br.len() + bl.len());
+fn assemble(out: &mut Vec<Pos2>, rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) {
+    let first = out.len();
+    out.reserve_exact(tl.len() + tr.len() + br.len() + bl.len());
     // Start at the leftmost top tangent. After a deep scroll several
     // samples can round to this y. Re-evaluate in screen coordinates
     // each time, exactly as for a fresh untranslated contour.
@@ -212,13 +219,13 @@ fn assemble(rect: Rect, [tl, tr, br, bl]: [&[Vec2]; 4]) -> Vec<Pos2> {
     out.extend(tl[i..].iter().rev().map(top_left));
     // When the height is only one floating-point step, the left
     // tangent of the lower corner may also round up to the top edge.
+    let out = &mut out[first..];
     if i == tl.len()
         && out.last().is_some_and(|p| p.y == rect.top())
         && let Some(j) = out.iter().rposition(|p| p.y != rect.top())
     {
         out.rotate_left(j + 1);
     }
-    out
 }
 
 #[cfg(test)]
@@ -252,7 +259,7 @@ mod tests {
         let top = path[0].y;
         let start = path.iter().rposition(|p| p.y != top).unwrap() + 1;
         path.rotate_left(start);
-        trim_rounded_vertices(&mut path);
+        trim_rounded_vertices(&mut path, 0);
         path
     }
 

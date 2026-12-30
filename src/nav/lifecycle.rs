@@ -16,6 +16,41 @@ use std::collections::HashMap;
 #[cfg(test)]
 mod tests;
 
+/// Presentation role of a route instance, independent of input and lifecycle.
+/// Adapted from NavRole.kt and NavPresentation.kt (Apache-2.0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavRole {
+    Top,
+    Incoming,
+    Outgoing,
+    Covered,
+}
+
+impl super::NavTransitionScope {
+    /// The top jitter zone includes both endpoints. A gesture alone does
+    /// not remove an entry, even when it moves toward the back destination.
+    pub fn role(&self) -> NavRole {
+        const TOP_EPSILON: f32 = 0.001;
+        if self.relative_depth > TOP_EPSILON {
+            NavRole::Covered
+        } else if self.relative_depth < -TOP_EPSILON {
+            if self.removing {
+                NavRole::Outgoing
+            } else {
+                NavRole::Incoming
+            }
+        } else {
+            NavRole::Top
+        }
+    }
+
+    /// Stays true across gesture release, including cancellation and
+    /// settling, even if this particular page is already at rest.
+    pub fn is_running(&self) -> bool {
+        self.phase != NavPhase::Idle
+    }
+}
+
 /// Maximum lifecycle of one route instance, ordered from least to most active.
 /// Use `state.min(host_state)` to limit it to the containing window's lifecycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

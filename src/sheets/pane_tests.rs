@@ -129,6 +129,89 @@ impl Scene {
 }
 
 #[test]
+fn sheet_actions_mirror_with_their_hits_but_not_the_physical_anchor() {
+    for glass in [false, true] {
+        let ctx = Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut open = true;
+        let density = 1.75;
+        let mut draw = |rtl, events| {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(283., 1001.) / density)),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(density);
+            let mut sample = None;
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    Scaffold::new().right_to_left(rtl).show(ui, |owner| {
+                        let (mut start, mut end) = (None, None);
+                        let button = |ui: &mut Ui| {
+                            assert_eq!(crate::controls::reading_rtl(ui), rtl);
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(24.), Sense::click());
+                            ui.painter().rect_filled(rect, 2., Color32::RED);
+                            assert!(response.rect.contains(rect.center()));
+                            response
+                        };
+                        let first = |ui: &mut Ui| start = Some(button(ui));
+                        let last = |ui: &mut Ui| end = Some(button(ui));
+                        let output = if glass {
+                            GlassBottomSheet::new("direction")
+                                .progressive_blur(true)
+                                .sheet_max_width(144.)
+                                .outside_margin(vec2(4., 0.))
+                                .window_insets(0., 84.)
+                                .start_action(first)
+                                .end_action(last)
+                                .show_in_ui(owner, &mut open, button)
+                        } else {
+                            BottomSheet::new("direction")
+                                .sheet_max_width(144.)
+                                .outside_margin(vec2(4., 0.))
+                                .window_insets(0., 84.)
+                                .start_action(first)
+                                .end_action(last)
+                                .show_in_ui(owner, &mut open, button)
+                        };
+                        sample = Some((
+                            output.rect.unwrap(),
+                            start.unwrap(),
+                            end.unwrap(),
+                            output.inner.unwrap(),
+                        ));
+                    });
+                });
+            });
+            sample.unwrap()
+        };
+        let (_, initial, _, _) = draw(false, vec![]);
+        for rtl in [true, false] {
+            let (panel, start, end, body) = draw(rtl, vec![]);
+            // A 252 px outer box has 31 spare pixels, with 7 px of padding.
+            assert_eq!((panel.left() * density).round(), 23.);
+            assert_eq!((panel.bottom() * density).round(), 854.);
+            assert_eq!(start.id, initial.id);
+            assert_eq!(start.rect.center().x > end.rect.center().x, rtl);
+            assert_eq!(body.rect.center().x > panel.center().x, rtl);
+            for (index, rect) in [start.rect, end.rect, body.rect].into_iter().enumerate() {
+                let at = rect.center();
+                draw(rtl, vec![Event::PointerMoved(at), pointer(at, true)]);
+                let (_, start, end, body) = draw(rtl, vec![pointer(at, false)]);
+                assert_eq!(
+                    [start.clicked(), end.clicked(), body.clicked()],
+                    [index == 0, index == 1, index == 2]
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn nearest_scaffold_moves_in_screen_space_without_moving_the_glass_uv_origin() {
     for glass in [false, true] {
         let mut scene = Scene::new(glass);

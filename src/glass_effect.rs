@@ -15,13 +15,16 @@ mod refraction;
 mod request;
 #[cfg(test)]
 mod tests;
+mod tilt_filter;
 pub use content::GlassContentLayers;
 pub use geometry::{GlassShadow, GlassShape, glass_shadow};
 pub(crate) use light::lighting;
 pub use light::{EdgeLightSource, EdgePeak, EdgeStroke, GlassRim};
 pub use material::{GlassColorBlendMode, GlassMaterial, GlassMaterialLayer};
+pub use refraction::GlassSilhouette;
 pub use request::{GlassMaterialRequest, StyledGlassMaterialRequest};
 pub(crate) use request::{dither, dither_pixel};
+pub use tilt_filter::DeviceTiltFilter;
 
 use crate::{
     Palette,
@@ -107,6 +110,18 @@ pub enum EdgeBlendMode {
     SrcOver,
 }
 
+impl EdgeBlendMode {
+    pub(crate) fn apply_to_stroke(self, mesh: &mut egui::Mesh) {
+        if self == Self::SrcOver {
+            // EdgeStrokeShader emits premultiplied RGB with alpha = max(R,G,B).
+            for vertex in &mut mesh.vertices {
+                let [r, g, b, _] = vertex.color.to_array();
+                vertex.color = Color32::from_rgba_premultiplied(r, g, b, r.max(g).max(b));
+            }
+        }
+    }
+}
+
 /// Color operations available with egui's premultiplied alpha blending.
 /// For all nine shader operations, see [GlassMaterialLayer].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +153,25 @@ pub(crate) enum GlassTarget {
     // A bar draws its surface before its own clipped foreground. Its reading
     // direction can differ from the parent UI's packing direction.
     Bar(Option<GlassShadow>, bool),
+}
+
+// Keep the two possible lighting passes separate. Bars reserve their
+// material before input handling and paint these after their clipped icons.
+#[derive(Default)]
+pub(crate) struct GlassFront {
+    stroke: Option<std::sync::Arc<egui::Mesh>>,
+    rim: Option<std::sync::Arc<egui::Mesh>>,
+}
+
+impl GlassFront {
+    pub(crate) fn paint(self, painter: &Painter) {
+        if let Some(stroke) = self.stroke {
+            painter.add(Shape::Mesh(stroke));
+        }
+        if let Some(rim) = self.rim {
+            painter.add(Shape::Mesh(rim));
+        }
+    }
 }
 
 /// A glass modifier without layout, hit targets or an implicit shadow.
@@ -561,16 +595,28 @@ impl<'a> GlassEffect<'a> {
 
     // Reserving the body before the caller draws keeps children out of the
     // host capture even when a panel learns its final size from its content.
-    pub(crate) fn decorate(mut self, ui: &Ui, rect: Rect, slot: ShapeIdx, target: GlassTarget) {
+    pub(crate) fn decorate(self, ui: &Ui, rect: Rect, slot: ShapeIdx, target: GlassTarget) {
+        self.decorate_body(ui, rect, slot, target)
+            .paint(ui.painter());
+    }
+
+    pub(crate) fn decorate_body(
+        mut self,
+        ui: &Ui,
+        rect: Rect,
+        slot: ShapeIdx,
+        target: GlassTarget,
+    ) -> GlassFront {
+        let mut front = GlassFront::default();
         if !self.enabled {
-            return;
+            return front;
         }
         let clip_children = matches!(target, GlassTarget::Content | GlassTarget::Panel(_));
         if !ui.is_rect_visible(rect) {
             if clip_children {
                 crate::material::clip::children(ui, slot, rect, &[], true);
             }
-            return;
+            return front;
         }
         let right_to_left = match target {
             // The bar already resolved its explicit corner preference and
@@ -591,7 +637,7 @@ impl<'a> GlassEffect<'a> {
             crate::material::clip::children(ui, slot, rect, &path, false);
         }
         if path.len() < 3 {
-            return;
+            return front;
         }
         let panel_slot = matches!(target, GlassTarget::Panel(_)).then_some(slot);
         if !self.draws_body() {
@@ -610,7 +656,7 @@ impl<'a> GlassEffect<'a> {
             {
                 let _ = self.resolve_texture(ui, rect, panel_slot, right_to_left);
             }
-            return;
+            return front;
         }
         let density = ui.pixels_per_point();
         let mut body = Vec::with_capacity(if self.alpha > 0.0 { 5 } else { 1 });
@@ -660,7 +706,7 @@ impl<'a> GlassEffect<'a> {
                     .unwrap_or_else(|| Palette::of(ui).surface_container),
             ));
         } else {
-            return;
+            return front;
         }
         if let Some((blend, end)) = blend
             && let Some(combined) =
@@ -671,29 +717,26 @@ impl<'a> GlassEffect<'a> {
         }
         ui.painter().set(slot, Shape::Vec(body));
         if self.alpha == 0.0 {
-            return;
+            return front;
         }
         let mut stroke = self.deferred.map_or(self.stroke, |read| read());
         // GlassPipeline.drawFront combines the stroke and rim only for Plus.
-        // EdgeStrokeShader emits premultiplied RGB with alpha = max(R,G,B).
         if self.stroke_blend == EdgeBlendMode::SrcOver
             && let Some(edge) = stroke.take()
         {
             let mut mesh = light::lighting(&path, rect, density, self.alpha, Some(edge), None);
-            for vertex in &mut mesh.vertices {
-                let [r, g, b, _] = vertex.color.to_array();
-                vertex.color = Color32::from_rgba_premultiplied(r, g, b, r.max(g).max(b));
-            }
+            self.stroke_blend.apply_to_stroke(&mut mesh);
             if !mesh.vertices.is_empty() {
-                ui.painter().add(mesh);
+                front.stroke = Some(std::sync::Arc::new(mesh));
             }
         }
         if stroke.is_some() || rim.is_some() {
             let mesh = light::lighting(&path, rect, density, self.alpha, stroke, rim);
             if !mesh.vertices.is_empty() {
-                ui.painter().add(mesh);
+                front.rim = Some(std::sync::Arc::new(mesh));
             }
         }
+        front
     }
 }
 

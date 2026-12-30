@@ -463,6 +463,35 @@ fn consecutive_outside_anchor_outside_taps_cancel_only_the_first_exit() {
 }
 
 #[test]
+fn standalone_overlay_intersects_the_transformed_scaffold_and_safe_bounds() {
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(600., 420.));
+    let pane = Rect::from_min_max(pos2(100., 40.), pos2(350., 240.));
+    let safe = Rect::from_min_max(pos2(80., 42.), pos2(490., 368.));
+    let transform = TSTransform::new(vec2(20., 30.), 1.5);
+    let input = RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        CentralPanel::default().show(ctx, |ui| {
+            let outer = ui.button("Outer");
+            let root = OverlayListPopup::new_in(ui, &outer).in_scaffold(ui);
+            assert_eq!(root.host().bounds, screen);
+            let mut owner = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+            ctx.set_transform_layer(owner.layer_id(), transform);
+            crate::Scaffold::new().show(&mut owner, |ui| {
+                let anchor = ui.button("Sort");
+                let popup = OverlayListPopup::new_in(ui, &anchor);
+                assert_eq!(popup.host().bounds, screen);
+                let local = popup.bounds(safe).in_scaffold(ui);
+                assert_eq!(local.host().bounds, (transform * pane).intersect(safe));
+            });
+        });
+    });
+}
+
+#[test]
 fn a_nested_backdrop_only_owns_taps_in_its_scaffold() {
     let mut s = Scene::opened(160.);
     s.bounds = Some(Rect::from_min_size(Pos2::ZERO, vec2(350., 300.)));

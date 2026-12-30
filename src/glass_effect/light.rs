@@ -416,14 +416,24 @@ pub(crate) fn lighting(
         }
     }
     // A square join has only one contour vertex. Its diagonal normal must
-    // not interpolate across an entire straight edge. At the bevel plus
-    // the fold displacement the tangential component of rimNormal is zero.
+    // not interpolate across an entire straight edge. The stroke's normal
+    // settles at its bevel plus fold displacement. The glass rim uses
+    // sdfGradient, which reads half a pixel beyond the deepest lit sample.
+    let square_join = |pt: Pos2| {
+        (pt.x == rect.left() || pt.x == rect.right())
+            && (pt.y == rect.top() || pt.y == rect.bottom())
+    };
+    let rim_span = if rim.is_some() { edge * 0.85 + 0.5 } else { 0. };
     let (span, extra) = match &stroke {
-        Some((s, profile)) if rim.is_none() && profile.radii.contains(&0.) => {
+        Some((s, profile)) if profile.radii.contains(&0.) => {
             let bias = (profile.half - profile.fold).abs().max_elem();
             let corners = profile.radii.iter().filter(|&&r| r == 0.).count();
-            ((s.bevel + bias) / density, 2 * corners)
+            ((s.bevel + bias).max(rim_span) / density, 2 * corners)
         }
+        None => (
+            rim_span / density,
+            2 * points.iter().filter(|&&pt| square_join(pt)).count(),
+        ),
         _ => (0., 0),
     };
     mesh.reserve_vertices((points.len() + extra) * stride);
@@ -454,9 +464,7 @@ pub(crate) fn lighting(
         let outgoing = points[(i + 1) % points.len()] - pt;
         let before = incoming.normalized();
         let after = outgoing.normalized();
-        let square = span > 0.
-            && (pt.x == rect.left() || pt.x == rect.right())
-            && (pt.y == rect.top() || pt.y == rect.bottom());
+        let square = span > 0. && square_join(pt);
         // Adjacent corners must never cross, even on a very short side.
         if square && incoming.length_sq() > 4. * span * span {
             emit(pt - before * span, before.rot90());

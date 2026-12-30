@@ -253,6 +253,69 @@ fn custom_glass_button_reports_one_named_click_and_preserves_the_full_hit_area()
 }
 
 #[test]
+fn glass_button_centers_the_cached_symbol_in_physical_pixels_before_placement() {
+    let ctx = Context::default();
+    let density = 1.25;
+    let side = 68. / density;
+    let texture = TextureId::User(47);
+    let draw = || {
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(160.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(input.viewport_id)
+            .or_default()
+            .native_pixels_per_point = Some(density);
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    let slot = Rect::from_min_size(pos2(30.75, 74.) / density, Vec2::splat(side));
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(slot));
+                    child.add(
+                        GlassIconButton::new(crate::Symbol::Search, "Search")
+                            .size(side)
+                            .icon_size(28.)
+                            .backdrop_texture(texture)
+                            .shadow_style(GlassShadow::FLOAT)
+                            .content_color(Color32::BLUE),
+                    );
+                    // The 35-pixel icon has 17 pixels before it and 16 after.
+                    let expected = Rect::from_min_size(
+                        (pos2(31., 74.) + Vec2::splat(17.)) / density,
+                        Vec2::splat(35. / density),
+                    );
+                    crate::Symbol::Search.paint(ui.painter(), expected, Color32::BLUE);
+                });
+        });
+        let commands: Vec<_> = output
+            .shapes
+            .into_iter()
+            .map(|entry| entry.shape)
+            .filter(|shape| matches!(shape, Shape::Vec(_) | Shape::Mesh(_)))
+            .collect();
+        let [Shape::Vec(face), Shape::Mesh(icon), Shape::Mesh(reference)] = commands.as_slice()
+        else {
+            panic!("expected a material below the icon and its reference");
+        };
+        let [Shape::Mesh(shadow), Shape::Mesh(base), Shape::Mesh(edge)] = face.as_slice() else {
+            panic!("expected the shadow, texture and illuminated edge");
+        };
+        assert_eq!(base.texture_id, texture);
+        assert_eq!(icon.texture_id, reference.texture_id);
+        assert_eq!(icon.vertices, reference.vertices);
+        (shadow.clone(), edge.clone(), icon.texture_id)
+    };
+    let first = draw();
+    let next = draw();
+    assert!(Arc::ptr_eq(&first.0, &next.0));
+    assert!(Arc::ptr_eq(&first.1, &next.1));
+    assert_eq!(first.2, next.2);
+}
+
+#[test]
 fn trailing_action_uses_the_selected_stroke_and_float_shadow_independently() {
     let ctx = Context::default();
     let texture = TextureId::User(71);
@@ -319,6 +382,175 @@ fn transparent_header_button_keeps_ink_and_press_feedback_without_a_backdrop_dra
     for shapes in [idle, down] {
         assert!(shapes.iter().any(|s| matches!(s, Shape::Text(_))));
         assert!(!shapes.iter().any(|s| matches!(s, Shape::Mesh(_))));
+    }
+}
+
+#[test]
+fn standalone_edges_share_the_cached_geometry_and_keep_blend_modes_separate() {
+    use crate::EdgeBlendMode::{Plus, SrcOver};
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(20., 16.), vec2(160., 48.));
+    let shape = GlassShape::corners(8., 12., 18., 4.).extension(1.4);
+    let stroke = EdgeStroke::middle(false);
+    let draw = |blend, alpha| {
+        let mut shapes = frame(&ctx, 0., vec![], |ui| {
+            shape.draw_edge_stroke(ui, rect, stroke, alpha, blend);
+        });
+        assert_eq!(shapes.len(), 1);
+        let Shape::Mesh(mesh) = shapes.pop().unwrap() else {
+            panic!("expected only the illuminated edge");
+        };
+        mesh
+    };
+    let plus = draw(Plus, 1.);
+    assert!(Arc::ptr_eq(&plus, &draw(Plus, 1.)));
+    assert!(plus.vertices.iter().any(|v| v.color.r() > 0));
+    assert!(plus.vertices.iter().all(|v| v.color.a() == 0));
+    let over = draw(SrcOver, 1.);
+    assert_eq!(plus.indices, over.indices);
+    for (a, b) in plus.vertices.iter().zip(&over.vertices) {
+        let [r, g, b0, _] = a.color.to_array();
+        assert_eq!(a.pos, b.pos);
+        assert_eq!(b.color.to_array(), [r, g, b0, r.max(g).max(b0)]);
+    }
+    let faded = draw(SrcOver, 0.5);
+    for (full, half) in over.vertices.iter().zip(&faded.vertices) {
+        assert_eq!(half.color, full.color.gamma_multiply(0.5));
+    }
+    assert!(Arc::ptr_eq(&over, &draw(SrcOver, 1.)));
+    let empty = frame(&ctx, 0., vec![], |ui| {
+        shape.draw_edge_stroke(ui, rect, stroke, 0., Plus);
+        shape.draw_edge_stroke(
+            ui,
+            rect,
+            EdgeStroke {
+                width: 0.,
+                ..stroke
+            },
+            1.,
+            Plus,
+        );
+        shape.draw_edge_stroke(ui, rect.translate(vec2(600., 0.)), stroke, 1., Plus);
+    });
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn square_glass_joins_keep_standalone_and_fused_light_on_the_correct_side() {
+    use crate::{
+        BackdropClip, EdgeBlendMode, EdgeLightSource, EdgePeak, GlassDefaults, GlassLight,
+    };
+    let ctx = Context::default();
+    let rect = Rect::from_min_size(pos2(8., 12.), vec2(200., 48.));
+    // Both directional lights point along X. A straight top sees only
+    // GlassShaderCore's ambient rim, with no projected Dual stroke.
+    let mut stroke = EdgeStroke::middle(true);
+    stroke.peak = EdgePeak::Dual;
+    stroke.primary = EdgeLightSource::new(1., 0.7, 0., 1.);
+    stroke.secondary.intensity = 0.;
+    stroke.color = Color32::TRANSPARENT;
+    let mut style = GlassDefaults::STYLE;
+    style.background.un_shade = 0.;
+    style.light = GlassLight {
+        direction_x: 1.,
+        direction_y: 0.,
+        direction_z: 0.,
+        intensity: 1.,
+        opposite_intensity: 1.,
+        angle_range: 1.,
+    };
+    for shape in [GlassShape::RECTANGLE, GlassShape::corners(0., 12., 12., 0.)] {
+        for rtl in [false, true] {
+            let field = shape.silhouette(rect.size(), rtl, 1.).unwrap();
+            let x = if rtl { 160 } else { 39 };
+            let mut mask = egui::ColorImage::filled([200, 48], Color32::WHITE);
+            BackdropClip::new(shape).mask_image(&mut mask, 1., rtl);
+            assert_eq!(mask[(x, 0)], Color32::WHITE);
+            assert_eq!(field.gradient(vec2(x as f32 + 0.5, 0.5)), -Vec2::Y);
+
+            let commands = frame(&ctx, 0., vec![], |ui| {
+                let info = crate::menus::direction_info(rtl);
+                let ui = ui.new_child(UiBuilder::new().ui_stack_info(info));
+                shape.draw_edge_stroke(&ui, rect, stroke, 1., EdgeBlendMode::Plus);
+                shape.draw_glass_edge(&ui, rect, None, style, Color32::BLACK, 1.);
+                shape.draw_glass_edge(&ui, rect, stroke, style, Color32::BLACK, 1.);
+            });
+            assert_eq!(commands.len(), 3);
+            // At d=0 the 0.24 ambient term, capped slope of 1.7 and
+            // half coverage give 8/255 on black. A diagonal gives 28/255.
+            for (command, expected) in commands.iter().zip([0, 8, 8]) {
+                let Shape::Mesh(mesh) = command else {
+                    panic!("expected only edge light")
+                };
+                assert!(mesh.is_valid());
+                let flat = mesh
+                    .vertices
+                    .iter()
+                    .find(|v| {
+                        let dx = if rtl {
+                            rect.right() - v.pos.x
+                        } else {
+                            v.pos.x - rect.left()
+                        };
+                        v.pos.y == rect.top() && (1.0..39.5).contains(&dx)
+                    })
+                    .expect("straight top anchor next to the square corner");
+                assert_eq!(
+                    flat.color,
+                    Color32::from_rgb_additive(expected, expected, expected)
+                );
+                assert!(mesh.vertices.iter().any(|v| v.color.r() > expected));
+            }
+        }
+    }
+}
+
+#[test]
+fn deferred_edges_run_after_the_widget_without_clipping_or_consuming_an_id() {
+    use std::cell::Cell;
+    let ctx = Context::default();
+    for enabled in [true, false] {
+        let bounds = Cell::new(Rect::NOTHING);
+        let shapes = frame(&ctx, 0., vec![], |ui| {
+            let stage = Cell::new(0);
+            let after = Cell::new(ui.next_auto_id());
+            let response = GlassShape::CAPSULE.edge_stroke_with(
+                ui,
+                |ui: &mut Ui| {
+                    let hit = ui.allocate_response(vec2(90., 40.), Sense::click());
+                    bounds.set(hit.rect);
+                    ui.painter()
+                        .rect_filled(hit.rect.expand(3.), 0., Color32::RED);
+                    after.set(ui.next_auto_id());
+                    stage.set(1);
+                    hit
+                },
+                crate::EdgeBlendMode::Plus,
+                |hit| {
+                    assert_eq!(stage.replace(2), 1);
+                    assert_eq!(hit.rect, bounds.get());
+                    enabled.then_some(EdgeStroke::small(false))
+                },
+                |_| {
+                    assert!(enabled);
+                    assert_eq!(stage.replace(3), 2);
+                    0.5
+                },
+            );
+            assert!(response.sense.senses_click());
+            assert_eq!(stage.get(), if enabled { 3 } else { 2 });
+            assert_eq!(ui.next_auto_id(), after.get());
+        });
+        let [Shape::Rect(body), tail @ ..] = shapes.as_slice() else {
+            panic!("the original widget should be first");
+        };
+        assert_eq!(body.rect, bounds.get().expand(3.));
+        assert_eq!(body.fill, Color32::RED);
+        if enabled {
+            assert!(matches!(tail, [Shape::Mesh(_)]));
+        } else {
+            assert!(tail.is_empty());
+        }
     }
 }
 
@@ -840,6 +1072,14 @@ fn only_finished_textures_fade_with_the_material() {
     check(&draw(layered.material([]), false), 0.5, None);
     check(&draw(finished, true), 0.25, None);
     check(&draw(layered, true), 0.5, Some(0.25));
+    let clear = |surface: GlassSurface| surface.fade_from_transparent_anchor(0.5);
+    check(&draw(clear(finished), false), 0.25, None);
+    check(&draw(clear(layered), false), 0.5, Some(0.25));
+    let anchored = finished.shadow_style(GlassShadow::HIGH);
+    let fading = clear(anchored);
+    assert_eq!(fading.shadow_style, Some(GlassShadow::HIGH));
+    assert_eq!(fading.alpha, 0.25);
+    assert!(draw(anchored.fade_from_transparent_anchor(0.), false).is_empty());
     check(&draw(layered.surface_alpha(0.), false), 1., None);
     assert!(draw(finished.surface_alpha(0.), false).is_empty());
 

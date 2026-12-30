@@ -174,6 +174,50 @@ fn controlled_window_calls_item_before_dismiss_and_finishes_once() {
 }
 
 #[test]
+fn closing_a_controlled_popup_preserves_the_owners_new_keyboard_target() {
+    for cascade in [false, true] {
+        for window in [false, true] {
+            let ctx = Context::default();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let run = |visible, move_focus, events| {
+                let mut next = None;
+                frame(&ctx, events, |ui| {
+                    let target = ui.button("Rename");
+                    let anchor = ui.button("Actions");
+                    if move_focus {
+                        target.request_focus();
+                    }
+                    let items = [DropdownItem::new("Edit")];
+                    let entries = [DropdownEntry::new(&items)];
+                    if cascade {
+                        crate::OverlayCascadingListPopup::new(&anchor, &entries)
+                            .visible(visible)
+                            .window(window)
+                            .show(ui);
+                    } else {
+                        DropdownPopup::new(&anchor, &entries)
+                            .visible(visible)
+                            .window(window)
+                            .show(ui);
+                    }
+                    if move_focus {
+                        assert!(target.has_focus());
+                    }
+                    next = Some(target);
+                });
+                next.unwrap()
+            };
+            run(true, false, vec![]);
+            let target = run(true, false, vec![]);
+            assert!(Popup::is_any_open(&ctx) && !target.has_focus());
+            let target = run(false, true, vec![]);
+            assert!(!Popup::is_any_open(&ctx) && target.has_focus());
+            assert!(run(false, false, key(Key::Enter)).clicked());
+        }
+    }
+}
+
+#[test]
 fn standalone_dropdown_follows_live_corner_changes_while_open() {
     let ctx = Context::default();
     ctx.style_mut(|s| s.animation_time = 0.);

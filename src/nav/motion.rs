@@ -4,7 +4,7 @@
 
 use super::{
     CROSS_ACTIVITY_CANCEL_STIFFNESS, CROSS_ACTIVITY_DURATION, NAV_DURATION, NavPhase,
-    driver::VISIBILITY_THRESHOLD, settle_sample,
+    driver::VISIBILITY_THRESHOLD, nav_settle_sample,
 };
 use std::time::Duration;
 
@@ -156,7 +156,7 @@ impl NavMotion {
     pub const DEFAULT: Self = Self {
         commit: NavSettleSpec::spring(STIFFNESS, 1., true),
         cancel: NavSettleSpec::spring(STIFFNESS, 1., true),
-        programmatic: NavSettleSpec::tween(NAV_DURATION, settle_sample),
+        programmatic: NavSettleSpec::tween(NAV_DURATION, nav_settle_sample),
     };
 
     pub(super) fn preset(cross_activity: bool) -> Self {

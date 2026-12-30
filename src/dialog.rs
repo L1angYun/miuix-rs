@@ -26,6 +26,17 @@ pub(crate) use host::has_local_dialog;
 use motion::Motion;
 use std::sync::Arc;
 
+/// Select a dialog's animation independently of its surface or window host.
+/// Both presets scale and fade centered panels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DialogMotion {
+    /// Standard bottom slide and a decelerating scrim.
+    #[default]
+    Default,
+    /// Launcher spring on entry and exit with a short linear scrim fade.
+    Glass,
+}
+
 /// Adaptive modal. Use [Self::show_open] every frame for animated entry,
 /// predictive back, exit and a one-shot completion signal.
 pub struct Dialog<'a> {
@@ -33,6 +44,7 @@ pub struct Dialog<'a> {
     summary: Option<&'a str>,
     id: Id,
     centered: Option<bool>,
+    motion: DialogMotion,
     rtl: bool,
     window: bool,
     host: host::Host,
@@ -52,9 +64,27 @@ pub struct Dialog<'a> {
     back: f32,
     scroll: bool,
     fill: Option<Color32>,
+    surface: Option<DialogSurface>,
     title_color: Option<Color32>,
     summary_color: Option<Color32>,
 }
+
+/// The panel geometry and window tint in the current paint pass.
+/// Returned shapes use screen coordinates. The host applies the panel fade.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct DialogSurfaceScope {
+    /// Panel bounds after slide and scale, before clipping to the viewport.
+    pub rect: Rect,
+    /// Resolved radius in layout points. Multiply by `scale` when painting.
+    pub corner_radius: f32,
+    /// Actual window tint, transparent when dimming is disabled.
+    pub scrim_color: Color32,
+    /// Current scale including entry, predictive back and any fit on exit.
+    pub scale: f32,
+}
+
+type DialogSurface = Arc<dyn Fn(DialogSurfaceScope) -> Shape + Send + Sync>;
 
 #[derive(Debug)]
 pub struct DialogResponse<R> {
@@ -74,6 +104,16 @@ struct State {
     picture: Option<Picture>,
     scroll: Option<Id>,
     opener: Option<Opener>,
+}
+
+impl State {
+    fn store(self, ctx: &Context, key: Id) {
+        // Keep the frozen commands and texture leases while the owner still
+        // participates, including the last visible exit and hidden-pane passes.
+        // The owner or its whole viewport may disappear without a final call.
+        let scroll = self.scroll;
+        crate::list_popup::store_popup_state(ctx, key, self, [scroll, None]);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +235,14 @@ impl BackLayer {
                 data.remove::<BackLayers>(key);
             }
         });
+        if self.open {
+            // A route or an entire viewport may disappear without registering
+            // a final close. Track the shared Back list once per viewport so
+            // stale layers cannot outlive the last mounted modal in it.
+            crate::list_popup::store_popup_with_input::<BackLayers>(
+                ctx, key, None, [None; 2], None,
+            );
+        }
     }
 
     fn live(ctx: &Context, layer: LayerId) -> bool {
@@ -244,6 +292,7 @@ struct Picture {
     textures: crate::icon::RecordedTextures,
     text: crate::recorded_text::RecordedText,
     before_scrim: usize,
+    surface: Option<DialogSurface>,
     glass: Option<GlassDialogSurface>,
     dim: Color32,
 }
@@ -342,6 +391,7 @@ impl<'a> Dialog<'a> {
             summary: None,
             id: Id::new(("miuix_dialog", title)),
             centered: None,
+            motion: DialogMotion::Default,
             rtl: false,
             window: false,
             host: host::Host::Root,
@@ -361,10 +411,14 @@ impl<'a> Dialog<'a> {
             back: 0.,
             scroll: true,
             fill: None,
+            surface: None,
             title_color: None,
             summary_color: None,
         }
     }
+    /// Set a stable logical id, independent of the title. Reuse it during
+    /// dismissal and reopening. A child viewport or local scaffold scopes
+    /// the actual layer id. Read it from the content UI with [Ui::layer_id].
     pub fn id(mut self, id: Id) -> Self {
         self.id = id;
         self
@@ -375,6 +429,13 @@ impl<'a> Dialog<'a> {
     }
     pub fn large_screen(mut self, value: bool) -> Self {
         self.centered = Some(value);
+        self
+    }
+    /// Choose the panel and scrim animation for [Self::show_open]. Each
+    /// visibility change samples the preset once, including a reversed exit.
+    /// The surface, dim color and choice of host stay unchanged.
+    pub fn motion(mut self, motion: DialogMotion) -> Self {
+        self.motion = motion;
         self
     }
     /// The host should call [crate::take_window_popup] after Context::run.
@@ -432,6 +493,7 @@ impl<'a> Dialog<'a> {
         surface: GlassDialogSurface,
         before_scrim: Option<fn(&Ui)>,
     ) -> Self {
+        self.motion = DialogMotion::Glass;
         self.glass = Some(surface);
         self.before_scrim = before_scrim;
         self
@@ -448,6 +510,27 @@ impl<'a> Dialog<'a> {
         }
         self
     }
+    /// Replace the panel background with a shape drawn behind the content.
+    /// Build it in screen coordinates using `scope.rect`. The
+    /// last live callback stays with the recorded panel during animated exit,
+    /// so it receives fresh scale and scrim values without rerunning the body.
+    /// Capture any texture handles it needs to keep them alive until dismissal.
+    ///
+    /// # Examples
+    /// ```
+    /// use miuix::{Dialog, egui::Color32, geometry::squircle_shape};
+    /// let dialog = Dialog::new("Location").surface(|s| {
+    ///     squircle_shape(s.rect, s.corner_radius * s.scale, Color32::DARK_GRAY)
+    /// });
+    /// ```
+    pub fn surface(
+        mut self,
+        paint: impl Fn(DialogSurfaceScope) -> Shape + Send + Sync + 'static,
+    ) -> Self {
+        self.surface = Some(Arc::new(paint));
+        self
+    }
+
     pub fn background_color(mut self, value: Color32) -> Self {
         self.fill = Some(value);
         self
@@ -474,7 +557,12 @@ impl<'a> Dialog<'a> {
     }
 
     /// Synchronous modal. Call only while visible and inspect ModalResponse::should_close.
-    pub fn show<R>(self, ctx: &Context, content: impl FnOnce(&mut Ui) -> R) -> ModalResponse<R> {
+    pub fn show<R>(
+        mut self,
+        ctx: &Context,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> ModalResponse<R> {
+        self.id = crate::list_popup::viewport_key(ctx, self.id);
         let bounds = Bounds::new(&self, ctx.screen_rect().size());
         if self.window {
             crate::menus::request_window(ctx);
@@ -656,7 +744,20 @@ impl<'a> Dialog<'a> {
                     realign = true;
                 }
                 let radius = self.radius.min(rect.size().min_elem() * 0.5);
-                if self.glass.is_none() {
+                if let Some(paint) = &self.surface {
+                    // An animated panel is painted later at its final transform.
+                    if record.is_none() && ui.is_rect_visible(rect) {
+                        ui.painter_at(rect).set(
+                            start,
+                            paint(DialogSurfaceScope {
+                                rect,
+                                corner_radius: radius,
+                                scrim_color: dim,
+                                scale: 1.,
+                            }),
+                        );
+                    }
+                } else if self.glass.is_none() {
                     ui.painter().set(
                         start,
                         squircle_shape(rect, radius, self.fill.unwrap_or(c.background)),
@@ -704,6 +805,7 @@ impl<'a> Dialog<'a> {
                         text: crate::recorded_text::RecordedText::capture(ctx),
                         content,
                         before_scrim: start.0 - first.0,
+                        surface: self.surface.clone(),
                         glass: self.glass,
                         dim,
                     });
@@ -732,7 +834,7 @@ impl<'a> Dialog<'a> {
     /// Once `response.finished` is true you may stop calling this method.
     /// A synchronous dismissal returns keyboard focus after the next layout.
     pub fn show_open<R>(
-        self,
+        mut self,
         ctx: &Context,
         open: &mut bool,
         content: impl FnOnce(&mut Ui) -> R,
@@ -743,16 +845,18 @@ impl<'a> Dialog<'a> {
             dismiss_requested: false,
             finished: false,
         };
+        // Widget storage is shared across viewports. Local panes already
+        // include their viewport in the id resolved by Host::resolve.
+        if self.host.pane().is_none() {
+            self.id = crate::list_popup::viewport_key(ctx, self.id);
+        }
         let key = self.id.with("miuix.dialog");
         let layer = LayerId::new(Order::Foreground, self.id);
         let stored = ctx.data_mut(|data| data.remove_temp::<State>(key));
         if !*open && stored.is_none() {
             return out;
         }
-        let mut state = stored.unwrap_or_else(|| State {
-            motion: Motion::new(self.glass.is_some()),
-            ..State::default()
-        });
+        let mut state = stored.unwrap_or_default();
         if !*open {
             if state.motion.is_open() {
                 release_focus(ctx, layer);
@@ -808,6 +912,8 @@ impl<'a> Dialog<'a> {
         // Its first frame has zero play time. A visibility flag already set
         // by the caller before input dispatch uses the current frame instead.
         if changed {
+            // DialogContentLayout captures currentMotion in LaunchedEffect(show).
+            state.motion.set_preset(self.motion);
             state.launch_frame = (animate && activated).then(|| ctx.cumulative_frame_nr());
         } else if let Some(frame) = state.launch_frame
             && frame != ctx.cumulative_frame_nr()
@@ -824,6 +930,12 @@ impl<'a> Dialog<'a> {
             } else {
                 state.motion.slide(distance, ctx.pixels_per_point())
             };
+            // egui may still release on this scrim after another local layer
+            // opened over the press. A nested handler can disappear during
+            // layout when Back and the pointer release arrive together.
+            let covered_click = b.pane.is_some()
+                && ctx.input(|input| input.pointer.any_click())
+                && self.host.sheet_covered(ctx, layer);
             let modal = self.layout(ctx, b, slide, Some(&mut state), content);
             // Give an inner popup first refusal even if it closed during layout.
             let back_pressed = !modal.any_popup_open
@@ -831,9 +943,11 @@ impl<'a> Dialog<'a> {
                 && !Popup::is_any_open(ctx)
                 && handler.owns_back(ctx)
                 && ctx.input_mut(crate::nav::take_discrete_back);
-            let close = modal.response.should_close()
-                || (self.dismissible
-                    && (self.host.scrim_clicked(&modal.backdrop_response) || back_pressed));
+            let outside = !covered_click
+                && self.host.scrim_clicked(&modal.backdrop_response)
+                && !self.host.sheet_covered(ctx, layer);
+            let close =
+                modal.response.should_close() || (self.dismissible && (outside || back_pressed));
             out.inner = Some(modal.inner);
             if close {
                 out.dismiss_requested = true;
@@ -844,6 +958,7 @@ impl<'a> Dialog<'a> {
                 }
                 .register(ctx);
                 release_focus(ctx, layer);
+                state.motion.set_preset(self.motion);
                 state.launch_frame = animate.then(|| ctx.cumulative_frame_nr());
                 state
                     .motion
@@ -866,6 +981,7 @@ impl<'a> Dialog<'a> {
         }
         if let Some(pic) = &mut state.picture {
             if !*open && !out.dismiss_requested {
+                self.host.block_exit_input(ctx, layer);
                 pic.text.refresh(ctx, &mut pic.content);
             }
             out.rect = Some(pic.paint(ctx, self.id, state.motion, b));
@@ -873,7 +989,7 @@ impl<'a> Dialog<'a> {
         if state.motion.moving() {
             ctx.request_repaint();
         }
-        ctx.data_mut(|d| d.insert_temp(key, state));
+        state.store(ctx, key);
         out
     }
 }
@@ -948,9 +1064,10 @@ impl Picture {
         let visible = trans * self.rect;
         let show = alpha > 0.
             && visible.intersects(screen)
-            && panel
-                .iter()
-                .any(|entry| !matches!(entry.shape, Shape::Noop));
+            && (self.surface.is_some()
+                || panel
+                    .iter()
+                    .any(|entry| !matches!(entry.shape, Shape::Noop)));
         if show
             && let Some(surface) = self.glass
             && surface.active_backdrop().is_some()
@@ -1002,6 +1119,18 @@ impl Picture {
             }
             Some((clip, shape))
         });
+        // Build the background outside the graphics lock. The scope already
+        // contains the transformed bounds, unlike the recorded content above.
+        let surface = self.surface.as_ref().map(|paint| {
+            let shape = paint(DialogSurfaceScope {
+                rect: visible,
+                corner_radius: self.radius,
+                scrim_color: scrim,
+                scale,
+            });
+            (clip_bounds, shape)
+        });
+        let draws = surface.into_iter().chain(draws);
         if alpha < 1. && filter.is_none() {
             let paint = |painter: &egui::Painter| {
                 for (clip, shape) in draws {

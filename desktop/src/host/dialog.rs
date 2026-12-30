@@ -320,6 +320,76 @@ mod tests {
     }
 
     #[test]
+    fn window_list_owns_frame_padding_until_exit_starts() {
+        use egui::{
+            CentralPanel, Context, Event, PointerButton, RawInput, Rect, Sense, pos2, vec2,
+        };
+        for window in [false, true] {
+            let ctx = Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 600.));
+            let bounds = Rect::from_min_max(pos2(20., 56.), pos2(390., 550.));
+            let caption = Rect::from_min_size(pos2(50., 12.), vec2(140., 32.));
+            let mut open = true;
+            let mut active = false;
+            let mut dismissals = 0;
+            let mut clicks = 0;
+            let mut frame = |time, pressed| {
+                let mut raw = RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                if let Some(pressed) = pressed {
+                    raw.events.push(Event::PointerMoved(caption.center()));
+                    raw.events.push(Event::PointerButton {
+                        pos: caption.center(),
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let button = ui.interact(caption, ui.id().with("caption"), Sense::click());
+                        clicks += usize::from(button.clicked());
+                        let anchor = ui.interact(
+                            Rect::from_center_size(bounds.center(), vec2(60., 28.)),
+                            ui.id().with("anchor"),
+                            Sense::click(),
+                        );
+                        let _ = miuix::ListPopup::new(&anchor)
+                            .bounds(bounds)
+                            .window(window)
+                            .open(&mut open)
+                            .enable_window_dim(false)
+                            .on_dismiss_request(|| dismissals += 1)
+                            .position_provider(&|p| {
+                                assert_eq!(p.bounds, bounds);
+                                p.default_position()
+                            })
+                            .show(|ui| ui.label("Action"));
+                    });
+                });
+                active = use_surface(&ctx, active, miuix::take_window_popup(&ctx));
+                (open, active, dismissals, clicks)
+            };
+            for n in 0..36 {
+                frame(n as f64 * 0.016, None);
+            }
+            assert_eq!(frame(0.60, Some(true)), (true, window, 0, 0));
+            if window {
+                assert_eq!(frame(0.62, Some(false)), (false, true, 1, 0));
+                // The child still presents the fade. Its hit targets are gone.
+                assert_eq!(frame(0.64, Some(true)), (false, true, 1, 0));
+                assert_eq!(frame(0.66, Some(false)), (false, true, 1, 1));
+                assert_eq!(frame(1.0, None), (false, false, 1, 1));
+            } else {
+                assert_eq!(frame(0.62, Some(false)), (true, false, 0, 1));
+            }
+        }
+    }
+
+    #[test]
     fn next_page_click_at_dismissed_row_keeps_capture_through_exit() {
         use egui::{CentralPanel, Context, Event, PointerButton, RawInput, Rect, Sense, vec2};
         for hold in [false, true] {

@@ -10,6 +10,9 @@ use crate::nav::{
 use egui::{Context, Id, InputState, ViewportId};
 use std::sync::Arc;
 
+mod handler;
+pub use handler::{NavBackAction, PredictiveBackHandler};
+
 #[cfg(test)]
 mod tests;
 
@@ -135,9 +138,11 @@ impl WindowNavigationEventScope {
         display: &NavDisplay<K>,
         nav: &NavController<K>,
     ) -> bool {
-        display.accepts_system_back()
-            && nav.back_stack.len() > 1
-            && self.ctx.current_pass_index() == 0
+        display.accepts_system_back() && nav.back_stack.len() > 1 && self.take_back_input()
+    }
+
+    fn take_back_input(&self) -> bool {
+        self.ctx.current_pass_index() == 0
             && self.ctx.viewport_id() == self.viewport
             && unobstructed(&self.ctx)
             && self.ctx.input_mut(take_discrete_back)
@@ -187,8 +192,9 @@ impl WindowNavigationEventBridge {
         if let Some((stream, _)) = &self.active
             && (!display.accepts_system_back() || !self.source.accepts_native_back())
         {
+            // Losing focus ends the old preview, even when a new discrete
+            // Back arrives after refocus in the same batch.
             self.finish(stream.session, display, nav, false);
-            return false;
         }
         if !self.source.take_input(display, nav) {
             return false;

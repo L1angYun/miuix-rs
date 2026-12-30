@@ -252,16 +252,22 @@ pub fn glass_navigation_transition(
     }
     NavigationLayer {
         rect,
-        texture,
+        texture: texture.map(NavigationBackdrop::Screen),
         filter,
         scale,
     }
     .paint(ui, key, state, content);
 }
 
+#[derive(Clone, Copy)]
+enum NavigationBackdrop {
+    Screen(TextureId),
+    Layer(TextureId),
+}
+
 struct NavigationLayer {
     rect: Rect,
-    texture: Option<TextureId>,
+    texture: Option<NavigationBackdrop>,
     filter: Option<GlassBarFilter>,
     scale: f32,
 }
@@ -305,6 +311,20 @@ impl NavigationLayer {
         // The flattened geometry is in the parent's space. The parent
         // may itself still be scaled or translated before presentation.
         let screen = to_screen.inverse().mul_rect(ctx.screen_rect());
+        let sampling = texture.map(|mode| match mode {
+            NavigationBackdrop::Screen(id) => (id, screen),
+            NavigationBackdrop::Layer(id) => {
+                // LayerBackdrop.kt translates by the transformed local
+                // origin. The source spans the unscaled layer before
+                // placeRelativeWithLayer shrinks the entire action.
+                let origin = local * rect.min;
+                let sample = Rect::from_min_size(
+                    origin + (screen.min - origin) * scale,
+                    screen.size() * scale,
+                );
+                (id, sample)
+            }
+        });
         ctx.graphics_mut(|g| {
             let mut painted = std::mem::take(g.entry(layer));
             painted.transform(local);
@@ -312,7 +332,7 @@ impl NavigationLayer {
             for n in 0..painted.next_idx().0 {
                 painted.mutate_shape(ShapeIdx(n), |clipped| {
                     let mut shape = std::mem::replace(&mut clipped.shape, Shape::Noop);
-                    if let Some(texture) = texture
+                    if let Some((texture, screen)) = sampling
                         && screen.is_positive()
                     {
                         crate::glass_dialog::align_backdrop(&mut shape, texture, screen);

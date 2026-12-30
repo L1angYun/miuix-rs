@@ -62,6 +62,15 @@ fn capture(
     y: f32,
     original: Option<&NavTransitionSource>,
 ) -> Option<NavTransitionSource> {
+    capture_with_corners(ctx, y, original, [0., 36., 8., 16.])
+}
+
+fn capture_with_corners(
+    ctx: &Context,
+    y: f32,
+    original: Option<&NavTransitionSource>,
+    corners: [f32; 4],
+) -> Option<NavTransitionSource> {
     let mut result = None;
     let _ = ctx.run(RawInput::default(), |ctx| {
         if let Some(source) = original {
@@ -75,7 +84,7 @@ fn capture(
         ui.set_clip_rect(host().with_min_y(130.).with_max_y(580.));
         let (_, source) = NavTransitionSource::capture(
             &mut ui,
-            NavSourceShape::Corners([0., 36., 8., 16.]),
+            NavSourceShape::Corners(corners),
             Color32::RED,
             |ui| {
                 let rect = Rect::from_min_size(pos2(80., y), vec2(260., 96.));
@@ -201,6 +210,30 @@ fn opening_uses_the_full_source_and_return_tracks_the_scrolled_visible_part() {
         .unwrap();
     assert!(closed.source_visible);
     assert_eq!(closed.bounds, restored.bounds.full);
+}
+
+#[test]
+fn moving_radius_follows_live_corners_on_push_and_pop() {
+    let ctx = Context::default();
+    let mut life = NavLifecycle::default();
+    let id = Id::new("entry");
+    let source = capture(&ctx, 100., None).unwrap();
+    let live = capture_with_corners(&ctx, 180., Some(&source), [0., 4., 46., 0.]).unwrap();
+    let opening = source
+        .frame(&mut life, id, host(), 0.5, false, Some(&live))
+        .unwrap();
+    assert_eq!(opening.origin, source.bounds.full);
+    assert_eq!(opening.corner_radius, 46.);
+
+    // A partly clipped source can become square when regrouped. The
+    // transition minimum now wins over the original 36-point corner.
+    let square = capture_with_corners(&ctx, 540., Some(&source), [0.; 4]).unwrap();
+    let returning = source
+        .frame(&mut life, id, host(), 0.5, true, Some(&square))
+        .unwrap();
+    assert_eq!(returning.origin, square.bounds.visible);
+    assert_eq!(returning.moving_radius, 28.);
+    assert_eq!(returning.corner_radius, 28.);
 }
 
 #[test]

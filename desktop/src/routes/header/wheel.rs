@@ -125,6 +125,12 @@ impl Wheel {
         self.deferred.map_or(logical, |p| p.visible)
     }
 
+    pub(super) fn stop_for_jump(&mut self) {
+        // Keep suppressing egui's residual from a line we already consumed.
+        self.motion = None;
+        self.deferred = None;
+    }
+
     pub(super) fn padding_pending(&self) -> bool {
         self.deferred.is_some()
     }

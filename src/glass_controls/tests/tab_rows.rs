@@ -1308,6 +1308,75 @@ fn activations_are_delivered_once_across_repeated_layout_and_reselection() {
 }
 
 #[test]
+fn scrolling_pill_release_never_activates_a_replacement_in_the_same_slot() {
+    for rtl in [false, true] {
+        let ctx = Context::default();
+        let draw = |events, middle: &str| {
+            let mut requests = Vec::new();
+            let out = frame(&ctx, events, |ui| {
+                let align = if rtl { Align::Max } else { Align::Min };
+                ui.with_layout(Layout::top_down(align), |ui| {
+                    let response = ui.add(
+                        GlassTabRow::new(&mut 1, &["A", middle, "C"])
+                            .scrollable(true)
+                            .shadow(false)
+                            .width(168.)
+                            .on_select(|i| requests.push(i)),
+                    );
+                    assert!(!response.changed());
+                    assert_eq!(response.clicked(), !requests.is_empty());
+                });
+            });
+            (out, requests)
+        };
+        let start = text_slot(&draw(vec![], "B").0, "B").center();
+        let down = || vec![Event::PointerMoved(start), button(start, true)];
+        let up = || vec![button(start, false)];
+        draw(down(), "B");
+        assert!(draw(up(), "X").1.is_empty());
+        draw(down(), "X");
+        draw(vec![], "B");
+        assert!(draw(up(), "X").1.is_empty());
+        draw(down(), "X");
+        assert_eq!(draw(up(), "X").1, [1]);
+    }
+}
+
+#[test]
+fn a_scrolling_pill_keeps_keyboard_focus_with_the_label_until_removed() {
+    for key in [Key::Space, Key::Enter] {
+        let ctx = Context::default();
+        let draw = |events, labels: &[&str]| {
+            let mut requests = Vec::new();
+            frame(&ctx, events, |ui| {
+                let response = ui.add(
+                    GlassTabRow::new(&mut 0, labels)
+                        .scrollable(true)
+                        .width(320.)
+                        .controlled(true)
+                        .on_select(|i| requests.push(i)),
+                );
+                assert!(!response.changed());
+                assert_eq!(response.clicked(), !requests.is_empty());
+            });
+            requests
+        };
+        let original = ["A", "B", "C"];
+        let moved = ["B", "A", "C"];
+        draw(vec![], &original);
+        draw(
+            vec![key_event(Key::Tab, true), key_event(Key::Tab, false)],
+            &original,
+        );
+        draw(vec![], &original);
+        assert!(draw(vec![key_event(key, true)], &original).is_empty());
+        assert_eq!(draw(vec![key_event(key, false)], &moved), [1]);
+        assert!(draw(vec![key_event(key, true)], &moved).is_empty());
+        assert!(draw(vec![key_event(key, false)], &["B", "X", "C"]).is_empty());
+    }
+}
+
+#[test]
 fn keyboard_activation_requires_a_matching_press_on_the_same_tab() {
     for mode in [Mode::Pills, Mode::Scroll, Mode::Segmented] {
         for key in [Key::Space, Key::Enter] {

@@ -146,6 +146,46 @@ impl Screen {
 }
 
 #[test]
+fn a_fresh_back_immediately_after_dialog_dismissal_reaches_the_live_route() {
+    for label in [
+        "Standard overlay dialog",
+        "Standard dialog in a separate window",
+    ] {
+        let mut scene = Screen::at("Dialog", vec2(420., 860.));
+        scene.layout = scene.wait(0.1);
+        scene.tap((label, 0));
+        scene.wait(0.016);
+        scene.wait(1.);
+        assert!(scene.ctx.memory(|m| m.top_modal_layer().is_some()));
+        scene.escape();
+        assert_eq!(scene.routes.current_route(), "Dialog");
+
+        // One fresh physical press in the very next frame, while the
+        // recorded dialog is still fading. Both aliases must be consumed.
+        scene.frame(
+            0.016,
+            vec![
+                Event::Key {
+                    key: Key::BrowserBack,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: pos2(40., 40.),
+                    button: PointerButton::Extra1,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(scene.routes.current_route(), "Home", "{label}");
+        assert!(!scene.ctx.input(|i| i.key_pressed(Key::BrowserBack)));
+    }
+}
+
+#[test]
 fn component_headers_follow_appearance_and_collapse_to_a_pinned_wide_row() {
     for (route, label) in [
         ("Preferences", "SwitchPreference"),

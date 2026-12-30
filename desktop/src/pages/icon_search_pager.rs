@@ -338,7 +338,7 @@ impl Pages {
         }
     }
 
-    pub(super) fn plain_search(&mut self, ctx: &Context) -> bool {
+    pub(super) fn plain_search(&mut self, ctx: &Context, resuming: bool) -> bool {
         self.search_pager.opaque = None;
         if !self.searching && self.search_pager.motion.is_none() {
             return false;
@@ -352,6 +352,7 @@ impl Pages {
             reset_query(ctx, edit_id);
         }
         motion.target(self.searching, now, animate);
+        motion.focus_pending |= resuming;
         let sample = motion.sample(now, animate);
         if !self.searching && sample.position <= 0. {
             self.search_pager.motion = None;
@@ -565,6 +566,11 @@ fn editor(
         id.with("pad"),
         Sense::click() - Sense::focusable_noninteractive(),
     );
+    // The lens and padding belong to InputField. On a completed tap,
+    // restore focus before TextEdit consumes the release's input batch.
+    if ui.is_enabled() && pad.clicked() {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
     let mut edit = ui.new_child(
         UiBuilder::new()
             .id_salt(id)
@@ -596,8 +602,10 @@ fn editor(
                 .min_size(vec2(0., rect.height()))
         },
     );
-    if pad.clicked() {
-        response.request_focus();
+    // TextEdit keeps logical focus while the window is inactive. Withhold
+    // its keyboard rectangle until this window is active again.
+    if ui.is_enabled() && !ui.input(|i| i.focused) && ui.memory(|m| m.has_focus(id)) {
+        ui.output_mut(|o| o.ime = None);
     }
     // Filtering and editor painting already see the live text in this pass.
     // Only a clear-button visibility change needs another layout pass.
@@ -710,6 +718,58 @@ mod tests {
         }
         assert!(pages.query.is_empty() && pages.searching);
         assert!(ctx.memory(|m| m.has_focus(editor)));
+    }
+
+    #[test]
+    fn plain_search_accepts_the_lens_release_batch_and_suspends_inactive_ime() {
+        for edit in [
+            Event::Text("Alarm".into()),
+            Event::Paste("Alarm".into()),
+            Event::Ime(ImeEvent::Commit("Alarm".into())),
+        ] {
+            let ctx = desktop_context();
+            ctx.style_mut(|s| s.animation_time = 0.);
+            let mut pages = Pages::default();
+            pages.icon_options(false, false);
+            pages.toggle_search();
+            let frame = |pages: &mut Pages, focused, events| {
+                let mut input = scaled_input(380., events);
+                input.focused = focused;
+                ctx.run(input, |ctx| {
+                    pages.show_icon_search(ctx);
+                })
+            };
+            let pager = Id::new("icon.search.pager");
+            let editor = pager.with("query");
+            let _ = frame(&mut pages, true, vec![]);
+            let _ = frame(&mut pages, true, vec![]);
+            let pad = ctx.read_response(editor.with("pad")).unwrap();
+            let pos = pad.rect.left_center() + vec2(26., 0.);
+            ctx.read_response(pager.with("cancel"))
+                .unwrap()
+                .request_focus();
+            let pointer = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = frame(
+                &mut pages,
+                true,
+                vec![Event::PointerMoved(pos), pointer(true)],
+            );
+            assert!(!ctx.memory(|m| m.has_focus(editor)));
+            let out = frame(&mut pages, true, vec![pointer(false), edit]);
+            assert_eq!(pages.query, "Alarm");
+            assert!(ctx.memory(|m| m.has_focus(editor)) && out.platform_output.ime.is_some());
+            for focused in [false, true] {
+                let out = frame(&mut pages, focused, vec![Event::WindowFocused(focused)]);
+                assert_eq!(out.platform_output.ime.is_some(), focused);
+                assert!(ctx.memory(|m| m.has_focus(editor)) && pages.searching);
+                assert_eq!(pages.query, "Alarm");
+            }
+        }
     }
 
     #[test]

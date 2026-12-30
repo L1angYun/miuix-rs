@@ -83,8 +83,20 @@ impl TitleMotion {
             // Downward motion returns the body to its start first. Upward
             // motion consumes the title before advancing the list again.
             let title = self.state.scroll_offset();
+            let previous = title + self.list_only;
             self.list_only = self.list_only.min((offset - title).max(0.));
-            if offset - self.list_only >= self.state.travel() {
+            // onPostScroll only re-arms the wheel timer when heightOffset
+            // changes. Returning through the body leaves that clock alone.
+            if input == TopAppBarScroll::Wheel
+                && title < self.state.travel()
+                && offset >= title
+                && offset < previous
+            {
+                return;
+            }
+            // Pinning the bar sets travel to zero. It does not turn a
+            // programmatic list position into nested scrolling.
+            if offset > self.list_only && offset - self.list_only >= self.state.travel() {
                 self.list_only = 0.;
             }
         }
@@ -92,8 +104,15 @@ impl TitleMotion {
     }
 
     fn position_list(&mut self, target: f32) {
+        // ScrollArea cancels its own inertia when applying a target.
+        // Cancel our repaired release and pending line motion as well.
+        self.corrected_velocity = 0.;
+        self.boundary.begin_fling(0.);
+        self.wheel.stop_for_jump();
         let title = -self.state.height_offset();
-        if title < self.state.travel() {
+        if title < self.state.travel()
+            || (self.state.travel() == 0. && self.state.content_offset() == 0.)
+        {
             self.list_only = (target - title).max(0.);
         }
     }
@@ -582,6 +601,12 @@ impl Header {
             // The header paints last, but Back remains first in Tab order.
             ui.memory_mut(|m| m.interested_in_focus(id, ui.layer_id()));
         }
+        let redirect = ui.style().always_scroll_the_only_direction;
+        let vertical_delta = |ui: &Ui| {
+            let delta = ui.input(|i| i.smooth_scroll_delta);
+            if redirect { delta.x + delta.y } else { delta.y }
+        };
+        let mut pending = 0.;
         let mut out = ScrollArea::vertical()
             .id_salt(route)
             .vertical_scroll_offset(offset)
@@ -597,19 +622,32 @@ impl Header {
                 content(ui);
                 // Nested widgets have already seen this event. ScrollArea
                 // consumes the remaining wheel delta after this closure.
-                TitleMotion::wheel_pending(ui)
+                pending = vertical_delta(ui);
+                pending != 0.
             });
-        // A programmatic jump, unlike a wheel tick or fling, bypasses
-        // nested scroll. It preserves the current amount of title collapse.
-        if out.state.offset.y > offset
-            && !out.inner
-            && !motion.wheel.padding_pending()
+        // egui applies a pending scroll_to_rect target before the wheel.
+        // Only subtract a delta this viewport actually consumed. A sibling's
+        // wheel event or pointer release must not hide a programmatic jump.
+        let wheel = if out.inner && vertical_delta(ui) == 0. {
+            pending
+        } else {
+            0.
+        };
+        out.inner = wheel != 0.;
+        let area = out.id.with("area");
+        let offset = if out.state.offset.y > (offset - wheel).max(0.)
             && out.state.velocity().y == 0.
-            && !ui.ctx().is_being_dragged(out.id.with("area"))
-            && !ui.input(|i| i.pointer.any_released())
+            && !ui.ctx().is_being_dragged(area)
+            && ui.ctx().drag_stopped_id() != Some(area)
         {
-            motion.position_list(out.state.offset.y);
-        }
+            // Rebase both the list and the painted title on the same origin.
+            // Only the real wheel tick may consume additional title travel.
+            let target = out.state.offset.y + wheel;
+            motion.position_list(target);
+            target
+        } else {
+            offset
+        };
         let offset = motion.finish(
             ui,
             motion_key,

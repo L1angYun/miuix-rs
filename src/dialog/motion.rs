@@ -53,6 +53,11 @@ pub(super) struct Motion {
     pub back_dim: f32,
 }
 impl Motion {
+    pub fn set_preset(&mut self, preset: super::DialogMotion) {
+        self.glass = preset == super::DialogMotion::Glass;
+    }
+
+    #[cfg(test)]
     pub fn new(glass: bool) -> Self {
         Self {
             glass,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::*;
+use crate::glass_controls::{awaiting_focus_tap, desktop_caret};
 use crate::input::transform;
 use egui::{Galley, cache::FramePublisher};
 use std::sync::{Arc, Weak};
@@ -54,21 +55,22 @@ impl TextFieldPreference<'_> {
         let bounds = ui.max_rect();
         let ink = colors.text_color(painted);
         let cursor = colors.cursor_color;
+        // Like the other BasicTextField decorators, keep press-time IME
+        // and selection routing while the first tap is still pending.
+        let writable = enabled && !self.read_only;
+        let awaiting_tap = writable && awaiting_focus_tap(ui, id);
         let visuals = ui.visuals_mut();
         visuals.selection.bg_fill = cursor.gamma_multiply(0.22);
         visuals.selection.stroke.color = cursor;
-        visuals.text_cursor.stroke.color = cursor;
+        visuals.text_cursor.stroke.color = if awaiting_tap {
+            Color32::TRANSPARENT
+        } else {
+            cursor
+        };
         if let Some(state) = self.state.as_deref() {
             TextEdit::store_state(ui.ctx(), id, state.clone());
         }
-        let mut preview = transform::preview_with_mode(
-            ui,
-            id,
-            self.text,
-            enabled && !self.read_only,
-            true,
-            false,
-        );
+        let mut preview = transform::preview_with_mode(ui, id, self.text, writable, true, false);
         let composing = preview.is_some();
         let font = style.font_id(ui);
         let layout = |ui: &Ui, text: &str| {
@@ -77,7 +79,7 @@ impl TextFieldPreference<'_> {
             let mut job = if text.is_empty() {
                 egui::text::LayoutJob::simple_singleline(String::new(), font.clone(), ink)
             } else {
-                style.layout_job(ui, text, ink, f32::INFINITY)
+                style.layout_job(ui, &single_line_value(text), ink, f32::INFINITY)
             };
             job.break_on_newline = false;
             for section in &mut job.sections {
@@ -143,6 +145,14 @@ impl TextFieldPreference<'_> {
         } else {
             0..0
         };
+        // Preserve native editor geometry and the draw order of the caret.
+        // A first edit may turn an empty field into a painted run in this pass.
+        let mask = cfg!(windows) && !composing && (!self.text.is_empty() || batch.is_some());
+        let desktop = writable
+            && !awaiting_tap
+            && (batch.is_some() || ui.memory(|m| m.has_focus(id)))
+            && crate::typography::uses_platform_metrics(ui);
+        let first = ((mask || desktop) && ui.is_rect_visible(bounds)).then(|| hint::next(ui));
         let mut borrowed;
         let mut editable;
         let buffer: &mut dyn TextBuffer = if self.read_only {
@@ -154,6 +164,7 @@ impl TextFieldPreference<'_> {
             editable = transform::Buffer(self.text);
             &mut editable
         };
+        let align = if rtl { Align::Min } else { Align::Max };
         let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, _: f32| layout(ui, buf.as_str());
         let out = TextEdit::singleline(buffer)
             .id(id)
@@ -161,7 +172,7 @@ impl TextFieldPreference<'_> {
             .font(font.clone())
             .text_color(ink)
             .margin(Margin::ZERO)
-            .horizontal_align(if rtl { Align::Min } else { Align::Max })
+            .horizontal_align(align)
             .vertical_align(Align::Min)
             .desired_width(f32::INFINITY)
             .min_size(vec2(0., bounds.height()))
@@ -170,6 +181,15 @@ impl TextFieldPreference<'_> {
             .hint_text(hint::semantics(ui, self.title))
             .layouter(&mut layouter)
             .show(ui);
+        if let Some(first) = first {
+            if desktop && let Some(range) = out.cursor_range {
+                let height = ui.fonts(|fonts| fonts.row_height(&font));
+                desktop_caret(ui, egui::layers::ShapeIdx(first), &out, range, height);
+            }
+            if mask {
+                crate::typography::mask::editor_line(ui, first, &out, style, ink, align);
+            }
+        }
         let submitted = batch.as_ref().is_some_and(|b| b.submit);
         if let Some(batch) = batch {
             ui.input_mut(|input| input.events = batch.original);

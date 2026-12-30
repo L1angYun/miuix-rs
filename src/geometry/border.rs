@@ -4,7 +4,7 @@
 // Adapted from the Apache-2.0 SquircleBorder.kt, SquircleInnerStroke.skiko.kt
 // and EdgeStrokeDrawing.kt.
 
-use super::{DEFAULT_EXTENSION, corner_span, sanitize_extension, squircle_points_with_extension};
+use super::{DEFAULT_EXTENSION, append_squircle_points, corner_span, sanitize_extension};
 use egui::{
     Color32, Mesh, Painter, Pos2, Rect, Shape,
     cache::ComputerMut,
@@ -164,11 +164,16 @@ impl ComputerMut<Key, Arc<Mesh>> for Builder {
         });
         if !same_outline {
             self.last = None;
-            let points = squircle_points_with_extension(
+            // A changed outline invalidates all offset rings. Reuse their
+            // storage until prepare rebuilds them from the new faces.
+            self.offsets.clear();
+            let outline = append_squircle_points(
+                &mut self.offsets,
                 Rect::from_center_size(Pos2::ZERO, key.rect.size()),
-                key.radius,
+                [key.radius; 4],
                 key.extension,
             );
+            let points = &self.offsets[outline];
             self.faces.clear();
             self.faces.extend(
                 points

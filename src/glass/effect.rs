@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use super::{BarCorners, GlassNavigationBar};
-use crate::{GlassEffect, GlassShape, glass_effect::GlassTarget, material::clip::PreparedClip};
+use crate::{
+    GlassEffect, GlassShape,
+    glass_effect::{GlassFront, GlassTarget},
+    material::clip::PreparedClip,
+};
 use egui::{Color32, Rect, Shape, Ui};
 use std::sync::Arc;
 
@@ -42,9 +46,9 @@ impl<'a> GlassNavigationBar<'a> {
         fill: Color32,
         dark: bool,
         rtl: bool,
-    ) -> Option<Arc<PreparedClip>> {
+    ) -> (Option<Arc<PreparedClip>>, GlassFront) {
         if !ui.is_rect_visible(rect) {
-            return None;
+            return Default::default();
         }
         let shape = match self.corners {
             BarCorners::Custom(shape) => shape,
@@ -52,14 +56,15 @@ impl<'a> GlassNavigationBar<'a> {
         }
         .extension(if self.squircle { self.extension } else { 1. });
         let slot = ui.painter().add(Shape::Noop);
-        effect
+        let front = effect
             .bar_defaults(self.backdrop_texture, fill, self.surface_alpha)
             .shape(shape)
             .stroke(self.stroke.resolve(dark))
-            .decorate(ui, rect, slot, GlassTarget::Bar(self.shadow, rtl));
+            .decorate_body(ui, rect, slot, GlassTarget::Bar(self.shadow, rtl));
         // The pointer and content still need their clip at zero opacity.
-        matches!(self.corners, BarCorners::Custom(_))
-            .then(|| Arc::new(PreparedClip::new(&shape.contour(rect, rtl))))
+        let clip = matches!(self.corners, BarCorners::Custom(_))
+            .then(|| Arc::new(PreparedClip::new(&shape.contour(rect, rtl))));
+        (clip, front)
     }
 }
 

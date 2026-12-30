@@ -209,3 +209,87 @@ fn invisible_titles_skip_mask_build_and_upload() {
         assert!(ctx.data(|d| d.get_temp::<ActiveCaches>(Id::NULL).is_none()));
     });
 }
+
+#[cfg(windows)]
+#[test]
+fn preference_editor_matches_the_hint_mask_and_keeps_native_selection() {
+    use crate::typography::{MeshLabels, face_metrics};
+    use egui::text::{CCursor, CCursorRange};
+
+    // Exercise the mask path without requiring a system installation of MiSans.
+    let mut fonts = FontDefinitions::default();
+    for weight in [FontWeight::Normal, FontWeight::Medium] {
+        fonts.families.insert(weight.family(), vec!["Hack".into()]);
+    }
+    let ctx = Context::default();
+    ctx.set_fonts(fonts);
+    set_platform_metrics(&ctx, true);
+    let id = Id::new("device");
+    let label = "Text24";
+    let draw = |align: egui::Align, source: &str, read_only: bool, selected: bool| {
+        let mut value = source.to_owned();
+        let mut state = egui::text_edit::TextEditState::default();
+        if selected {
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::two(CCursor::new(1), CCursor::new(3))));
+        }
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320., 180.))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&input.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(1.75);
+        let (output, labels) = MeshLabels::capture(|| {
+            ctx.run(input, |ctx| {
+                CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let font = TextStyle::new(17.).medium().font_id(ui);
+                        let mut face = face_metrics(ctx, &font).unwrap();
+                        face.subpixel_masks = true;
+                        ctx.data_mut(|d| {
+                            d.insert_temp(Id::new(("miuix::face-metrics", &font.family)), face)
+                        });
+                        if !read_only {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                        ui.with_layout(egui::Layout::top_down(align), |ui| {
+                            ui.add(
+                                crate::TextFieldPreference::new("Device", &mut value)
+                                    .id(id)
+                                    .placeholder(label)
+                                    .read_only(read_only)
+                                    .state(&mut state),
+                            );
+                        });
+                    });
+            })
+        });
+        assert_eq!(value, source);
+        assert_eq!(output.platform_output.ime.is_some(), !read_only);
+        let mut positions = Vec::new();
+        let mut native = 0;
+        for command in output.shapes {
+            match command.shape {
+                Shape::Mesh(mesh) if labels.get(&mesh).is_some_and(|g| g.text() == label) => {
+                    positions.extend(mesh.vertices.iter().map(|v| v.pos));
+                }
+                Shape::Text(t) if t.galley.text() == label => native += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(native, usize::from(selected));
+        positions
+    };
+    for align in [egui::Align::Min, egui::Align::Max] {
+        let hint = draw(align, "", true, false);
+        assert!(!hint.is_empty());
+        assert_eq!(draw(align, label, true, false), hint);
+        assert_eq!(draw(align, label, false, false), hint);
+        assert!(draw(align, label, false, true).is_empty());
+    }
+}

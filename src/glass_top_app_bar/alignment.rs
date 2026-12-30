@@ -105,6 +105,10 @@ pub(crate) fn position(ui: &Ui, id: Id, centered: bool, pinned_small: bool) -> f
         (fraction, state.motion.active(target))
     });
     if active {
+        // TopAppBarLayout reads this spring during placement, including
+        // when its compact title is transparent. The next placement also
+        // refreshes the scene's mouse hit test at the old event time.
+        crate::controls::schedule_pointer_refresh(ui);
         ui.ctx().request_repaint();
     }
     fraction

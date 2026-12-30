@@ -295,6 +295,87 @@ fn physical_swipe_tracks_the_requested_axis_and_freezes_the_edge_on_release() {
     }
 }
 
+fn finger(id: u64, phase: egui::TouchPhase, x: f32) -> Event {
+    Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos: pos2(x, 200.),
+        force: None,
+    }
+}
+
+#[test]
+fn an_echoed_touch_lift_cannot_start_or_advance_a_swipe() {
+    use egui::TouchPhase::{End, Move, Start};
+    for (x, phase) in [
+        (None, NavPhase::Idle),
+        (Some(58.), NavPhase::Cancel),
+        (Some(318.), NavPhase::Commit),
+    ] {
+        let mut h = Host::new();
+        h.frame(0., vec![finger(1, Start, 10.), button(10., true)]);
+        if let Some(x) = x {
+            h.frame(
+                0.2,
+                vec![finger(1, Move, x), Event::PointerMoved(pos2(x, 200.))],
+            );
+        }
+        // Wait past the velocity window so only pressed travel determines
+        // the outcome. Reproduce the desktop adapter's End, move, up order.
+        let end = if x == Some(318.) { 10. } else { 318. };
+        h.frame(
+            0.4,
+            vec![
+                finger(1, End, end),
+                Event::PointerMoved(pos2(end, 200.)),
+                button(end, false),
+                Event::PointerGone,
+            ],
+        );
+        assert_eq!(h.display.driver().phase(), phase);
+        assert_eq!(
+            h.nav.back_stack.len(),
+            if phase == NavPhase::Commit { 1 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn a_second_finger_that_lifts_in_the_same_packet_cancels_the_swipe() {
+    use egui::TouchPhase::{End, Move, Start};
+    for engaged in [false, true] {
+        let mut h = Host::new();
+        h.frame(0., vec![button(10., true), finger(1, Start, 10.)]);
+        if engaged {
+            h.frame(
+                0.2,
+                vec![finger(1, Move, 318.), Event::PointerMoved(pos2(318., 200.))],
+            );
+            assert_eq!(h.display.driver().phase(), NavPhase::Gesture);
+        }
+        h.frame(
+            0.4,
+            vec![
+                finger(2, Start, 100.),
+                finger(2, End, 100.),
+                finger(1, Move, 318.),
+                Event::PointerMoved(pos2(318., 200.)),
+                finger(1, End, 318.),
+                button(318., false),
+                Event::PointerGone,
+            ],
+        );
+        assert!(h.ctx.input(|i| i.multi_touch().is_none()));
+        assert_eq!(h.nav.back_stack, [1, 2]);
+        if engaged {
+            assert_cancel_stays_paused(h);
+        } else {
+            assert_eq!(h.display.driver().phase(), NavPhase::Idle);
+        }
+    }
+}
+
 #[test]
 fn changing_the_swipe_direction_cancels_the_old_pointer_sequence() {
     let mut h = Host::new();

@@ -52,6 +52,107 @@ fn aliases() -> Vec<Event> {
 }
 
 #[test]
+fn component_preview_rejects_late_callbacks_after_cancellation_and_reentry() {
+    use NavBackAction::{Cancel, Commit, Progress};
+
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let window = WindowNavigationEventScope::new(&ctx);
+    let mut actions = Vec::new();
+    let start = event(0., 60., 10);
+    let half = event(0.5, 65., 20);
+    let overshoot = event(1.4, 65., 30);
+    let mut editor = window.predictive_back_handler(|action| actions.push(action));
+    let first = editor.begin(start).unwrap();
+    assert!(editor.progress(first, half));
+    assert!(editor.finish(first, false));
+    let next = editor.begin(start).unwrap();
+    assert_ne!(first, next);
+    assert!(!editor.progress(first, half));
+    assert!(!editor.finish(first, true));
+    assert!(!editor.finish(first, false));
+    assert!(!editor.progress(next, event(f32::NAN, 65., 25)));
+    assert!(editor.progress(next, overshoot));
+    assert!(editor.finish(next, true));
+    assert!(!editor.finish(next, true));
+    drop(editor);
+    assert_eq!(
+        actions,
+        [
+            Progress(start),
+            Progress(half),
+            Cancel,
+            Progress(start),
+            Progress(event(0.999, 65., 30)),
+            Commit,
+        ]
+    );
+}
+
+#[test]
+fn focus_loss_disable_and_disposal_each_cancel_only_the_current_preview() {
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let window = WindowNavigationEventScope::new(&ctx);
+    let mut actions = Vec::new();
+    let sample = event(0.4, 80., 20);
+    let mut editor = window.predictive_back_handler(|action| actions.push(action));
+    let first = editor.begin(sample).unwrap();
+    editor.set_enabled(false);
+    assert!(editor.begin(sample).is_none());
+    assert!(!editor.finish(first, true));
+    editor.set_enabled(true);
+    let next = editor.begin(sample).unwrap();
+    frame(&ctx, 0.1, false);
+    assert!(!editor.handle_input());
+    frame(&ctx, 0.2, true);
+    assert!(!editor.finish(next, true));
+    assert!(editor.begin(sample).is_some());
+    drop(editor);
+    assert_eq!(
+        actions,
+        [NavBackAction::Progress(sample), NavBackAction::Cancel].repeat(3)
+    );
+}
+
+#[test]
+fn component_back_consumes_aliases_or_falls_through_to_the_enclosing_stack() {
+    for enabled in [true, false] {
+        let ctx = Context::default();
+        let window = WindowNavigationEventScope::new(&ctx);
+        let (mut display, mut nav) = stack();
+        let mut actions = Vec::new();
+        let mut editor = window.predictive_back_handler(|action| {
+            // No input lock is held across a callback.
+            assert!(ctx.input(|input| input.focused));
+            actions.push(action);
+        });
+        editor.set_enabled(enabled);
+        let _ = ctx.run(
+            RawInput {
+                events: aliases(),
+                ..Default::default()
+            },
+            |_| {
+                assert_eq!(editor.handle_input(), enabled);
+                assert_eq!(window.handle_input(&mut display, &mut nav), !enabled);
+                assert!(!editor.handle_input());
+            },
+        );
+        drop(editor);
+        assert_eq!(
+            actions,
+            if enabled {
+                vec![NavBackAction::Commit]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(nav.back_stack.len(), if enabled { 2 } else { 1 });
+    }
+}
+
+#[test]
 fn innermost_enabled_stack_consumes_a_single_physical_back_action() {
     for (focused, inner_enabled, has_child) in [
         (true, true, true),
@@ -394,6 +495,94 @@ fn window_lifecycle_caps_a_live_entry_and_never_revives_an_unloaded_one() {
     );
     display.update(&ctx, &mut nav, ctx.screen_rect(), true);
     assert_eq!(scope.lifecycle(&display, top), None);
+}
+
+fn refocus_and_back() -> RawInput {
+    let mut events = vec![Event::WindowFocused(false), Event::WindowFocused(true)];
+    events.extend(aliases());
+    RawInput {
+        events,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_fresh_back_after_refocus_stays_with_the_component_that_lost_its_preview() {
+    use NavBackAction::{Cancel, Commit, Progress};
+
+    let ctx = Context::default();
+    frame(&ctx, 0., true);
+    let scope = WindowNavigationEventScope::new(&ctx);
+    let (mut display, mut nav) = stack();
+    let mut actions = Vec::new();
+    let mut editor = scope.predictive_back_handler(|action| actions.push(action));
+    let half = event(0.5, 80., 10);
+    let first = editor.begin(half).unwrap();
+    let _ = ctx.run(refocus_and_back(), |_| {
+        assert!(editor.handle_input());
+        assert!(!scope.handle_input(&mut display, &mut nav));
+        assert!(!editor.handle_input());
+    });
+    assert!(!editor.finish(first, true));
+    drop(editor);
+    assert_eq!(actions, [Progress(half), Cancel, Commit]);
+    assert_eq!(nav.back_stack, [0, 1]);
+}
+
+#[test]
+fn forwarded_back_after_refocus_cancels_the_old_session_then_consumes_only_one_press() {
+    let target = Context::default();
+    let source = Context::default();
+    frame(&target, 0., false);
+    frame(&source, 0., true);
+    let mut bridge = WindowNavigationEventScope::new(&target)
+        .bridge_from(&source)
+        .unwrap();
+    let (mut display, mut nav) = stack();
+    nav.push(2);
+    let old = bridge
+        .begin(&mut display, &nav, event(0.5, 80., 10))
+        .unwrap();
+    let _ = source.run(refocus_and_back(), |_| {
+        assert!(bridge.forward_input(&mut display, &mut nav));
+        assert!(!bridge.forward_input(&mut display, &mut nav));
+    });
+    assert!(!bridge.finish(old, &mut display, &mut nav, true));
+    assert_eq!(nav.back_stack, [0, 1]);
+    assert_eq!(display.driver().phase(), NavPhase::Programmatic);
+}
+
+#[test]
+fn opening_a_popup_while_rendering_preempts_a_deferred_parent_back() {
+    for handled in [false, true] {
+        let ctx = Context::default();
+        let (mut display, mut nav) = stack();
+        let popup = Id::new("page menu");
+        let _ = ctx.run(
+            RawInput {
+                events: aliases(),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    display.show(ui, &mut nav, egui::Color32::WHITE, |ui, key, nav| {
+                        if *key == 1 {
+                            if handled {
+                                nav.replace(2);
+                            }
+                            egui::Popup::open_id(ui.ctx(), popup);
+                        }
+                    });
+                });
+                assert!(egui::Popup::is_id_open(ctx, popup));
+                assert_eq!(ctx.input_mut(take_discrete_back), !handled);
+                assert!(!ctx.input_mut(take_discrete_back));
+                egui::Popup::close_id(ctx, popup);
+            },
+        );
+        assert_eq!(nav.back_stack, [0, if handled { 2 } else { 1 }]);
+        assert_eq!(display.driver().phase(), NavPhase::Idle);
+    }
 }
 
 #[test]

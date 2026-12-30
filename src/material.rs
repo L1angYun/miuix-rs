@@ -359,6 +359,18 @@ impl GlassSurface {
         surface.painted(painter, colors, rect, Kind::Popup, 0., &path)
     }
 
+    // An icon without a surface contributes no material beneath the panel.
+    // Unlike a flat header with its own shadow, the popup shadow fades too.
+    pub(crate) fn fade_from_transparent_anchor(mut self, progress: f32) -> Self {
+        if progress < 1. {
+            self.blur_alpha = progress;
+            self.alpha *= progress;
+            // A translucent panel reveals the entire shadow silhouette.
+            self.shadow_style.get_or_insert(GlassShadow::REGULAR);
+        }
+        self
+    }
+
     // GlassTransformPopup fades the menu background over a flat anchor.
     // During that blend the regular shadow is visible through the face,
     // so it needs its filled silhouette instead of the opaque-panel shortcut.
@@ -510,7 +522,12 @@ impl GlassSurface {
             let line = egui::epaint::PathStroke::new(stroke.width, color).inside();
             return Some(Shape::closed_line(path.to_vec(), line));
         }
-        self.overlay(painter, rect, path, overlay::Layer::Stroke(stroke))
+        self.overlay(
+            painter,
+            rect,
+            path,
+            overlay::Layer::Stroke(stroke, crate::EdgeBlendMode::Plus),
+        )
     }
 
     // No illumination rings or interior fan are needed for this layer.
@@ -1005,7 +1022,23 @@ impl<const FLOATING: bool, C: FnOnce(&mut Ui)> Widget for GlassButton<'_, FLOATI
                     let bounds = Rect::from_center_size(face.center(), Vec2::splat(size));
                     let painter = ui.painter_at(face);
                     match icon {
-                        GlassIcon::Symbol(symbol) => symbol.paint_button(ui, &painter, bounds, ink),
+                        GlassIcon::Symbol(symbol) => {
+                            let bounds = if FLOATING {
+                                bounds
+                            } else {
+                                // GlassButtonSurface centers the measured icon in
+                                // its own box before placing that box on screen.
+                                // Round each inset before adding the parent's origin.
+                                let density = ui.pixels_per_point();
+                                let frame = (size * density).round().max(1.);
+                                let inset = (((side * density).round() - frame) * 0.5).round();
+                                Rect::from_min_size(
+                                    face.min + Vec2::splat(inset / density),
+                                    Vec2::splat(frame / density),
+                                )
+                            };
+                            symbol.paint_button(ui, &painter, bounds, ink);
+                        }
                         GlassIcon::Glyph(text) => {
                             painter.text(
                                 bounds.center(),

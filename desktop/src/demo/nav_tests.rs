@@ -56,6 +56,57 @@ fn back(key: Option<Key>, pressed: bool) -> Event {
 }
 
 #[test]
+fn color_swatches_follow_the_navigation_composition_window() {
+    use egui::{Color32, Shape, Theme};
+    use miuix::Colors;
+
+    for deep in [false, true] {
+        let ctx = Context::default();
+        let mut app = Demo::new(2, false, false);
+        let render = |app: &mut Demo, theme| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420., 840.))),
+                system_theme: Some(theme),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                ctx.style_mut(|s| s.animation_time = 0.);
+                app.show(ctx);
+            })
+        };
+        // Start either directly on a detail over Color, or on an already
+        // painted Color page that will later leave the composition window.
+        if deep {
+            let _ = render(&mut app, Theme::Light);
+        }
+        app.routes.open("Navigation test").unwrap();
+        let _ = render(&mut app, Theme::Light);
+        if deep {
+            app.routes.open("Navigation test").unwrap();
+        }
+        let _ = render(&mut app, Theme::Dark);
+        app.routes.return_to_main();
+        let output = render(&mut app, Theme::Dark);
+        let fills: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Path(path) if path.fill != Color32::TRANSPARENT => Some(path.fill),
+                _ => None,
+            })
+            .collect();
+        let card = Colors::fixed(true).surface_container;
+        let rows = Colors::fixed(deep);
+        assert!(
+            fills
+                .windows(3)
+                .any(|trio| trio == [card, rows.primary, rows.on_primary]),
+            "deep={deep}"
+        );
+    }
+}
+
+#[test]
 fn root_back_returns_home_once_after_leaving_settings() {
     for which in [Some(Key::Escape), Some(Key::BrowserBack), None] {
         let ctx = Context::default();

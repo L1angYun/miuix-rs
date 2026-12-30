@@ -209,7 +209,7 @@ impl MenuPlacement {
 
     /// Use a separate animation fraction for the faster chevron spring.
     pub fn arrow_rotation_degrees(self, fraction: f32) -> f32 {
-        fraction * if self.rtl { 90. } else { -90. }
+        fraction * super::CascadingPopupDefaults::arrow_rotation_degrees(self.rtl)
     }
 }
 
@@ -354,7 +354,7 @@ impl CascadingMenuLayout {
             content: Rect::from_min_size(rect.min, self.secondary.size()),
             top_radius: if first { CORNER } else { CORNER * t },
             bottom_radius: if last { CORNER } else { CORNER * t },
-            primary_scale: lerp(1.0..=0.95, t),
+            primary_scale: super::CascadingPopupDefaults::primary_scale(t),
             header_padding_top: if first {
                 OUTER_PADDING
             } else {

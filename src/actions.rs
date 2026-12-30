@@ -188,6 +188,87 @@ fn fitted_edge(size: f32, available: Vec2) -> f32 {
     size.min(available.x).min(available.y).max(0.0)
 }
 
+/// Animated overlay for a custom egui press target.
+///
+/// Sample once per frame with the target's own response. Paint the result
+/// between the background and content. A successful release retains the
+/// press tint for 200 ms. A cancelled gesture has no release hold.
+///
+/// ```
+/// # fn example(ui: &mut egui::Ui) {
+/// use miuix::{Colors, MiuixIndication};
+/// let (rect, hit) = ui.allocate_exact_size(egui::vec2(80., 40.), egui::Sense::click());
+/// let tint = MiuixIndication::from_colors(Colors::of(ui)).overlay(ui, &hit, false);
+/// ui.painter().rect_filled(rect, 8., tint);
+/// # }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MiuixIndication {
+    pub color: Color32,
+    pub press_alpha: f32,
+    pub hover_alpha: f32,
+    pub focus_alpha: f32,
+}
+
+impl Default for MiuixIndication {
+    fn default() -> Self {
+        Self {
+            color: Color32::BLACK,
+            press_alpha: 20. / 255.,
+            hover_alpha: 0.08,
+            focus_alpha: 0.08,
+        }
+    }
+}
+
+impl MiuixIndication {
+    /// Prefer [Self::from_colors] for a full theme. In a legacy palette,
+    /// the surface supplies the background color role.
+    pub fn from_palette(p: Palette) -> Self {
+        Self::from_colors(p.into())
+    }
+
+    /// Match the contrast of the actual background, including scoped colors.
+    pub fn from_colors(colors: crate::Colors) -> Self {
+        let [r, g, b, _] = egui::Rgba::from(colors.background).to_rgba_unmultiplied();
+        let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5;
+        Self {
+            color: colors.on_background,
+            press_alpha: if dark { 36. / 255. } else { 20. / 255. },
+            hover_alpha: if dark { 0.06 } else { 0.08 },
+            focus_alpha: if dark { 0.12 } else { 0.08 },
+        }
+    }
+
+    /// A held target keeps its lighter press tint while a menu is open.
+    /// Hover and keyboard focus each contribute independently.
+    #[must_use]
+    pub fn overlay(self, ui: &Ui, response: &Response, held: bool) -> Color32 {
+        Indication::sample_style(ui, response, || self, IndicationSource::Button { held }).0
+    }
+
+    fn alpha(self, [pressed, held, hovered, focused]: [bool; 4]) -> f32 {
+        let mut alpha = if held {
+            20. / 255.
+        } else if pressed {
+            self.press_alpha
+        } else {
+            0.
+        };
+        if hovered {
+            alpha += self.hover_alpha;
+        }
+        if focused {
+            alpha += self.focus_alpha;
+        }
+        if alpha.is_nan() {
+            0.
+        } else {
+            alpha.clamp(0., 1.)
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Indication {
     motion: Motion,
@@ -198,6 +279,7 @@ pub(crate) struct Indication {
 
 pub(crate) enum IndicationSource {
     Button { held: bool },
+    GlassHeader,
     Preference { held: bool, hovered: bool },
     Toggle { hovered: bool, dragging: bool },
 }
@@ -231,13 +313,48 @@ impl Indication {
         p: Palette,
         source: IndicationSource,
     ) -> (Color32, bool) {
+        let header = matches!(source, IndicationSource::GlassHeader);
+        let style = || {
+            if header {
+                // GlassIconButton.kt uses the header's pressed overlay and
+                // suppresses hover, retaining MiuixIndication's focus alpha.
+                MiuixIndication {
+                    color: if p.dark {
+                        Color32::WHITE
+                    } else {
+                        Color32::BLACK
+                    },
+                    press_alpha: if p.dark { 0.14 } else { 0.10 },
+                    hover_alpha: 0.,
+                    ..Default::default()
+                }
+            } else {
+                crate::Colors::installed(ui).map_or_else(
+                    || MiuixIndication::from_palette(p),
+                    MiuixIndication::from_colors,
+                )
+            }
+        };
+        Self::sample_style(ui, response, style, source)
+    }
+
+    fn sample_style(
+        ui: &Ui,
+        response: &Response,
+        style: impl FnOnce() -> MiuixIndication,
+        source: IndicationSource,
+    ) -> (Color32, bool) {
         let (held, hovered, dragging) = match source {
             IndicationSource::Button { held } => (held, response.hovered(), false),
+            IndicationSource::GlassHeader => (false, false, false),
             IndicationSource::Preference { held, hovered } => (held, hovered, false),
             IndicationSource::Toggle { hovered, dragging } => (false, hovered, dragging),
         };
         let id = response.id.with("icon.indication");
-        if !response.enabled() {
+        let glass_header = matches!(source, IndicationSource::GlassHeader);
+        // A navigation shield blocks new interactions but does not remove
+        // the outgoing header. Let its completed press finish behind search.
+        if !(response.enabled() || glass_header && crate::nav::paint_enabled(ui)) {
             ui.data_mut(|d| d.remove::<Self>(id));
             return (Color32::TRANSPARENT, false);
         }
@@ -268,8 +385,8 @@ impl Indication {
         if s.motion.frame.is_some_and(|last| frame > last + 1) {
             s = Self::default();
         }
-        let input = if dragging {
-            // The draggable thumb consumed the press and cancelled toggleable.
+        let input = if dragging || !response.enabled() {
+            // The thumb or an overlaid page owns this interaction.
             PressInput::default()
         } else {
             PressInput::read(response)
@@ -280,9 +397,10 @@ impl Indication {
         if down {
             s.release = None;
         }
-        if response.clicked_by(egui::PointerButton::Primary)
-            || s.motion.tap_frame == Some(frame)
-            || (key_up && response.has_focus() && s.active[0] && !down && s.release.is_none())
+        if response.enabled()
+            && (response.clicked_by(egui::PointerButton::Primary)
+                || s.motion.tap_frame == Some(frame)
+                || (key_up && response.has_focus() && s.active[0] && !down && s.release.is_none()))
         {
             s.release = Some(now + 0.2);
         }
@@ -298,16 +416,12 @@ impl Indication {
             down || s.release.is_some(),
             held,
             hovered,
-            response.has_focus(),
+            response.enabled() && response.has_focus(),
         ];
         if let Some(i) = (0..4).find(|&i| s.active[i] != active[i]) {
-            if matches!(
-                source,
-                IndicationSource::Toggle { .. } | IndicationSource::Preference { .. }
-            ) {
-                // A row and its toggle both start each new indication at
-                // play time zero. Keep velocity across interruptions, but
-                // don't apply elapsed time from before the press or hold.
+            if !matches!(source, IndicationSource::Button { .. }) {
+                // Start at play time zero. Preserve velocity without
+                // integrating time from before the new interaction.
                 s.motion.frame = Some(frame);
             }
             s.spring = match (i < 2, active[i]) {
@@ -318,21 +432,9 @@ impl Indication {
             };
         }
         s.active = active;
-        let [pressed, held, hover, focus] = active;
-        let mut alpha = if held {
-            20. / 255.
-        } else if pressed {
-            if p.dark { 36. / 255. } else { 20. / 255. }
-        } else {
-            0.
-        };
-        if hover {
-            alpha += if p.dark { 0.06 } else { 0.08 };
-        }
-        if focus {
-            alpha += if p.dark { 0.12 } else { 0.08 };
-        }
-        let target = vec2(alpha, 0.);
+        // Resolve scoped colors and linear luminance only for active rows.
+        let style = style();
+        let target = vec2(style.alpha(active), 0.);
         let m = &mut s.motion;
         if ui.style().animation_time <= 0. {
             m.position = target;
@@ -368,7 +470,8 @@ impl Indication {
         }
         ui.data_mut(|d| d.insert_temp(id, s));
         (
-            p.on_background
+            style
+                .color
                 .gamma_multiply(s.motion.position.x.clamp(0., 1.)),
             down,
         )

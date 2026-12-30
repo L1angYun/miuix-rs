@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 
 import controls as c
@@ -49,6 +50,34 @@ class ControlTests(unittest.TestCase):
             self.assertFalse(down)
             self.assertEqual(rows, files[name.replace("light-", "dark-", 1) + ".tsv"])
         self.assertEqual(seen, frames.keys())
+
+    def test_transform_buttons_capture_handoff_and_two_rebound_samples(self):
+        from math import cos, exp, sin, tau
+
+        def progress(ms, response):
+            # Unit displacement at rest, damping 0.8 in GlassMotion.
+            t = tau * ms / (1000 * response)
+            return exp(-0.8 * t) * (cos(0.6 * t) + 0.8 / 0.6 * sin(0.6 * t))
+
+        phases = ("handoff", "rebound", "recenter")
+        self.assertTrue({"menu", "popup"} <= {case.name for case in c.CASES})
+        for case in c.CASES:
+            text, stages = c.trace(case)
+            if case.name not in ("menu", "popup"):
+                self.assertTrue(stages.keys().isdisjoint(phases))
+                continue
+            with self.subTest(case=case.name):
+                rows = (line.split("\t") for line in text.splitlines())
+                _, up = [int(row[1]) for row in rows if row[3] == "Release"]
+                start = up + (2 if case.name == "menu" else 1)
+                handoff = stages["handoff"]
+                for frame, active in [(handoff - 1, True), (handoff, False)]:
+                    ms = (c.nanos(frame) - c.nanos(start)) // 1_000_000
+                    self.assertEqual(max(progress(ms, r) for r in (0.28, 0.4)) > 0.0015, active)
+                zero = c.nanos(handoff + 1)
+                self.assertEqual([(c.nanos(stages[p]) - zero) // 1_000_000
+                                  for p in ("rebound", "recenter")], [66, 200])
+                self.assertEqual((stages["leaving"], stages["restored"]), (up + 6, up + 48))
 
     def test_editor_traces_focus_commit_then_delete_via_the_actual_control(self):
         for name, launch, field in [
@@ -103,6 +132,131 @@ class ControlTests(unittest.TestCase):
                     self.assertEqual([r[3:5] for r in rows[3:]], [["Commit", "米"], ["Backspace", "0"]])
                     self.assertTrue(frames[name + "-settled"] < int(rows[3][1]) < frames[name + "-filled"]
                                     < int(rows[4][1]) < frames[name + "-cleared"])
+
+    def test_dense_picker_is_opt_in_and_separate_from_the_default_batch(self):
+        for args, directory, count in [
+            ([], "controls", 478),
+            (["--cases", "picker", "picker-drag"], "controls", 22),
+            (["--picker-dense"], "picker-dense", 770),
+            (["--picker-dense", "regrab", "both"], "picker-dense", 388),
+        ]:
+            with self.subTest(args=args), patch.object(c, "validate", side_effect=RuntimeError) as check:
+                with self.assertRaises(RuntimeError):
+                    c.main(args)
+                dest, _, images, _ = check.call_args.args
+                self.assertEqual((dest, len(images)), (c.TARGET / directory / "compose", count))
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            c.main(["--picker-dense", "--cases", "picker"])
+
+    def test_dense_picker_samples_each_tick_and_reuses_the_official_inputs(self):
+        files, regions, frames = c.batch(c.DENSE_PICKERS)
+        normal, _, _ = c.batch(c.CASES)
+        ends = {"tap": 57, "drag": 62, "boundary": 84, "regrab": 93, "both": 109}
+        for name, end in ends.items():
+            scene = "light-picker-" + name
+            text = files[scene + ".tsv"]
+            self.assertEqual(text, files[f"dark-picker-{name}.tsv"])
+            rows = [s.split("\t") for s in text.splitlines()]
+            ticks = [int(row[1]) for row in rows]
+            self.assertEqual(ticks, sorted(ticks))
+            self.assertEqual([int(r[1]) for r in rows if r[0] == "capture"], list(range(5, end + 1)))
+            pressed = []
+            for kind, f, stamp, stage, *args in rows:
+                ns = c.nanos(int(f))
+                if kind == "capture":
+                    self.assertEqual((int(stamp), frames[f"{scene}-{stage}"]), (ns, int(f)))
+                else:
+                    self.assertEqual(int(stamp), ns // 1_000_000)
+                    if stage == "Press":
+                        pressed.append((int(f), int(args[0])))
+            expected = {"regrab": [(7, 188), (20, 188)], "both": [(7, 188), (18, 532)]}
+            self.assertEqual(pressed, expected.get(name, [(7, 188)]))
+            self.assertTrue(all(regions[scene + "-idle"][0] <= x < regions[scene + "-idle"][2]
+                                for _, x in pressed))
+            if name in ("tap", "drag"):
+                sparse = normal["light-picker.tsv" if name == "tap" else "light-picker-drag.tsv"]
+                self.assertEqual([s for s in text.splitlines() if s.startswith("event\t")],
+                                 [s for s in sparse.splitlines() if s.startswith("event\t")])
+
+    def test_dense_picker_requires_all_readings_and_only_the_pressed_wheels_may_change(self):
+        scenes = [case for case in c.DENSE_PICKERS if case.name in ("picker-both", "picker-regrab")]
+        files, _, frames = c.batch(scenes)
+        images = [name + ".png" for name in frames]
+        rows = [c.PICKER_HEADER]
+        for name, frame in frames.items():
+            selected = "16∶30" if frame < 10 else "17∶31" if "-both-" in name and frame > 18 else "17∶30"
+            rows.append(f"{name}\t{selected}\t49\t652\t671\t767")
+        folder = Path("recording")
+        data = {**files, **dict.fromkeys(images, "png"), c.PICKER_FILE: "\n".join(rows)}
+        meta = c.reference_metadata(scenes)
+        with (patch.object(Path, "iterdir", return_value=[folder / name for name in data]),
+              patch.object(Path, "read_text", autospec=True, side_effect=lambda p, **kw: data[p.name]),
+              patch.object(Path, "read_bytes", autospec=True, side_effect=lambda p: data[p.name].encode())):
+            data["manifest.json"] = json.dumps(dict(meta, sha256=c.fingerprints(folder, list(data))))
+            self.assertEqual(c.validate(folder, files, images, meta), meta)
+            data[c.PICKER_FILE] = data[c.PICKER_FILE].replace("17∶31", "17∶32")
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                c.validate(folder, files, images, meta)
+        text = "\n".join(rows)
+        for bad in (text.rsplit("\n", 1)[0], text + "\n" + rows[-1],
+                    text.replace("both-t17\t17∶30", "both-t17\t17∶31"),
+                    text.replace("regrab-t23\t17∶30", "regrab-t23\t17∶31")):
+            with patch.object(Path, "read_text", return_value=bad), self.assertRaises(ValueError):
+                c.picker_values(folder, images)
+
+    def test_picker_readings_cover_both_themes_and_are_fingerprinted(self):
+        cases = [case for case in c.CASES if case.page == "NumberPicker"]
+        files, regions, _ = c.batch(cases)
+        self.assertEqual(len(regions), 22)
+        self.assertEqual({tuple(region) for region in regions.values()}, {(20, 205, 345, 619)})
+        images = [name + ".png" for name in regions]
+        rows = [c.PICKER_HEADER]
+        for name in regions:
+            value = "17∶30" if name.endswith("-drag-settled") else "16∶30"
+            rows.append(f"{name}\t{value}\t50\t650\t670\t780")
+        data = dict(files, **{image: "frame" for image in images})
+        data[c.PICKER_FILE] = "\n".join(rows)
+        folder = Path("recording")
+        meta = c.reference_metadata(cases)
+        with (patch.object(Path, "iterdir", return_value=[folder / name for name in data]),
+              patch.object(Path, "read_text", autospec=True, side_effect=lambda p, **kw: data[p.name]),
+              patch.object(Path, "read_bytes", autospec=True, side_effect=lambda p: data[p.name].encode())):
+            data["manifest.json"] = json.dumps(dict(meta, sha256=c.fingerprints(folder, list(data))))
+            self.assertEqual(c.validate(folder, files, images, meta), meta)
+            data[c.PICKER_FILE] = data[c.PICKER_FILE].replace("17∶30", "18∶30")
+            with self.assertRaisesRegex(ValueError, "Stale"):
+                c.validate(folder, files, images, meta)
+
+    def test_picker_rejects_missed_drag_moved_tap_wrong_minute_and_bad_bounds(self):
+        tap = "light-picker-settled\t16∶30\t50\t650\t670\t780"
+        drag = "light-picker-drag-settled\t17∶30\t50\t650\t670\t780"
+        images = ["light-picker-settled.png", "light-picker-drag-settled.png"]
+        for rows in ([tap], [tap, tap, drag], [tap, drag.replace("17∶30", "16∶30")],
+                     [tap.replace("16∶30", "17∶30"), drag], [tap, drag.replace("17∶30", "17∶31")],
+                     [tap, drag.replace("670", "721")]):
+            with self.subTest(rows=rows), patch.object(Path, "read_text",
+                    return_value="\n".join([c.PICKER_HEADER, *rows])), self.assertRaises(ValueError):
+                c.picker_values(Path("recording"), images)
+
+    def test_stale_revision_probe_and_scoring_regions_are_rejected_before_comparison(self):
+        meta = c.reference_metadata(c.CASES[:1])
+        for key in ("upstream", "harness", "regions"):
+            stale = {k: v for k, v in meta.items() if k != key}
+            with self.subTest(key=key), patch.object(Path, "read_text", return_value=json.dumps(stale)):
+                with self.assertRaisesRegex(ValueError, key):
+                    c.validate(Path("old"), {}, [], meta)
+
+    def test_picker_value_is_scored_separately_from_the_wheel(self):
+        name = "light-picker-idle"
+        a = np.zeros((2, 2, 3), dtype=np.uint8)
+        b = a.copy()
+        b[1, 1] = [30, 60, 0]
+        readings = {name: {"compose": "16∶30", "region": [1, 1, 2, 2]}}
+        with patch("control_compare._validate"), patch("control_compare._pair", return_value=((a, b""), (b, b""))):
+            report = c.evaluate(Path("a"), Path("b"), {name: [0, 0, 2, 1]}, readings=readings)
+        item = report["items"][0]
+        self.assertEqual(item["regionMae"], 0.0)
+        self.assertEqual(item["pickerValue"], dict(readings[name], mae=30.0, changedPixels=1, maxDelta=60))
 
     def test_full_sheet_uses_its_own_close_button_after_reselection(self):
         case = next(c for c in c.CASES if c.name == "glass-sheet")
@@ -247,7 +401,7 @@ class ControlTests(unittest.TestCase):
                     frame.save(folder / name)
 
             compose = root / "compose"
-            meta = dict(upstream=c.REVISION, fps=60, size=[720, 1563], density=1.75)
+            meta = c.reference_metadata(c.CASES[:1])
             c.record(compose, files, images, draw, meta)
 
             def replay(_binary, _mode, source, dest):

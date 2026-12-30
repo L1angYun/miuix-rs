@@ -17,12 +17,16 @@ pub(crate) use corner::contains_uniform;
 
 /// The default corner spans up to 110% of the requested circular radius.
 pub const DEFAULT_EXTENSION: f32 = 1.1;
+/// Lower corner-span limit. This gives circular corners.
+pub const MIN_EXTENSION: f32 = 1.;
+/// Upper corner-span limit before the available edge length is applied.
+pub const MAX_EXTENSION: f32 = 2.;
 
 fn sanitize_extension(extension: f32) -> f32 {
     if extension.is_nan() {
         DEFAULT_EXTENSION
     } else {
-        extension.clamp(1., 2.)
+        extension.clamp(MIN_EXTENSION, MAX_EXTENSION)
     }
 }
 
@@ -87,36 +91,62 @@ pub fn squircle_points_with_extension(rect: Rect, radius: f32, extension: f32) -
 /// top right, bottom right, bottom left. Each radius is capped at half the
 /// shorter side. Use [`DEFAULT_EXTENSION`] for the default continuous corner.
 pub fn squircle_points_with_corners(rect: Rect, radii: [f32; 4], extension: f32) -> Vec<Pos2> {
+    let mut path = Vec::new();
+    let _ = append_squircle_points(&mut path, rect, radii, extension);
+    path
+}
+
+/// Append an independent clockwise contour and return its range in the buffer.
+///
+/// The first vertex is not repeated. Treat each returned range as its own
+/// closed path. Invalid or empty bounds append nothing. The buffer can be
+/// cleared between frames while retaining its capacity.
+///
+/// Supply radii clockwise from the top left, or use `[radius; 4]` for a
+/// uniform contour. Use [`MIN_EXTENSION`] for circular corners or pass the
+/// current [`crate::Squircle::extension`] to follow the enclosing theme.
+pub fn append_squircle_points(
+    out: &mut Vec<Pos2>,
+    rect: Rect,
+    radii: [f32; 4],
+    extension: f32,
+) -> std::ops::Range<usize> {
+    let first = out.len();
     if !rect.is_finite() || !rect.is_positive() || !rect.size().is_finite() {
-        return Vec::new();
+        return first..first;
     }
     let half = rect.size() * 0.5;
     let limit = half.min_elem();
     let radii = radii.map(|r| r.max(0.).min(limit));
     if radii == [0.; 4] {
-        return vec![
+        out.extend([
             rect.left_top(),
             rect.right_top(),
             rect.right_bottom(),
             rect.left_bottom(),
-        ];
+        ]);
+    } else {
+        corner::append_contour(out, rect, half, radii, sanitize_extension(extension));
+        trim_rounded_vertices(out, first);
     }
-    let mut path = corner::contour(rect, half, radii, sanitize_extension(extension));
-    trim_rounded_vertices(&mut path);
-    path
+    first..out.len()
 }
 
 // On a capsule two tangents coincide. On a deeply scrolled UI, f32 rounding
 // may also collapse tiny segments or reverse their winding. Keep the clockwise
 // hull in-place, beginning at the leftmost point of the top edge.
-fn trim_rounded_vertices(path: &mut Vec<Pos2>) {
-    let mut used = 0;
-    for i in 0..=path.len() {
-        let point = if i == path.len() { path[0] } else { path[i] };
-        if used > 0 && point == path[used - 1] {
+fn trim_rounded_vertices(path: &mut Vec<Pos2>, first: usize) {
+    let mut used = first;
+    for i in first..=path.len() {
+        let point = if i == path.len() {
+            path[first]
+        } else {
+            path[i]
+        };
+        if used > first && point == path[used - 1] {
             continue;
         }
-        while used >= 2 {
+        while used >= first + 2 {
             let ab = path[used - 1] - path[used - 2];
             let bc = point - path[used - 1];
             let lhs = ab.x * bc.y;
@@ -259,6 +289,37 @@ mod tests {
                 assert!(f64::from(a.x) * f64::from(b.y) > f64::from(a.y) * f64::from(b.x));
             }
         }
+    }
+
+    #[test]
+    fn appended_contours_keep_prior_vertices_and_reuse_capacity() {
+        let mut out = Vec::with_capacity(512);
+        let storage = out.as_ptr();
+        // The first point of the next contour may coincide with the prefix.
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(120., 40.));
+        out.push(pos2(20., 0.));
+        let a = append_squircle_points(&mut out, rect, [20.; 4], MIN_EXTENSION);
+        assert_eq!(a.start, 1);
+        assert_eq!(out[0], out[a.start]);
+        let first = out.clone();
+        let bounds = Rect::from_min_size(pos2(12., 68000.5), vec2(73., 0.0078125));
+        let b = append_squircle_points(&mut out, bounds, [22.; 4], DEFAULT_EXTENSION);
+        assert_eq!(&out[b.clone()], squircle_points(bounds, 22.).as_slice());
+        assert_eq!(&out[..b.start], first.as_slice());
+        let radii = [0., 11., 3., f32::INFINITY];
+        let c = append_squircle_points(&mut out, rect, radii, 2.5);
+        assert_eq!(b.end, c.start);
+        assert_eq!(
+            &out[c.clone()],
+            squircle_points_with_corners(rect, radii, MAX_EXTENSION).as_slice()
+        );
+        let empty = append_squircle_points(&mut out, Rect::NOTHING, radii, 1.);
+        assert_eq!(empty, c.end..c.end);
+        assert_eq!(out.len(), c.end);
+        out.clear();
+        let square = append_squircle_points(&mut out, rect, [f32::NAN; 4], DEFAULT_EXTENSION);
+        assert_eq!(square, 0..4);
+        assert_eq!(out.as_ptr(), storage);
     }
 
     #[test]

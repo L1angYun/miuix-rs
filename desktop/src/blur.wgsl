@@ -24,6 +24,7 @@ struct BlurParams {
     // First and last sample centers of the recorded demo backdrop.
     bounds: vec4f,
     // Glass layer or ordinary navigation tint in straight sRGB.
+    // Fixed horizontal pass only: premultiplied dialog scrim.
     tint: vec4f,
 }
 @group(0) @binding(2) var<uniform> params: BlurParams;
@@ -44,6 +45,40 @@ struct Vertex {
 fn fullscreen(@builtin(vertex_index) i: u32) -> Vertex {
     let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
     return Vertex(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}
+
+struct SearchVertex {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) page: vec4u,
+    @location(1) @interpolate(flat) surface: vec4u,
+    @location(2) @interpolate(flat) premul: vec3u,
+}
+
+// The two animated layer weights fit in the direct draw's instance index.
+// Derive the shield once per vertex, keeping the per-pixel resolve unchanged.
+@vertex
+fn search_vertex(@builtin(vertex_index) i: u32, @builtin(instance_index) weights: u32) -> SearchVertex {
+    let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    let page = vec4u(vec3u(params.kernel.rgb), (weights >> 8u) + 1u);
+    let surface = vec4u(vec3u(params.region.rgb), weights & 255u);
+    let premul = (surface.rgb * surface.a + vec3u(127u)) / vec3u(255u);
+    return SearchVertex(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), page, surface, premul);
+}
+
+// GlassPage's Scaffold layer, the input shield's source-over drawRect,
+// then GlassSearchOverlay's opaque results layer. Skia's 8-bit layer
+// interpolation and premultiplied source-over truncate at different steps.
+@fragment
+fn search_fade(v: SearchVertex) -> @location(0) vec4f {
+    let rgb = vec3u(round(textureLoad(source, vec2i(v.position.xy), 0).rgb * 255.0));
+    let page = v.page.rgb;
+    let page_weight = v.page.a;
+    let surface = v.surface.rgb;
+    let alpha = v.surface.a;
+    let scaffold = (rgb * page_weight + page * (256u - page_weight)) >> vec3u(8u);
+    let shield = ((scaffold * (256u - alpha)) >> vec3u(8u)) + v.premul;
+    let body = (shield * (255u - alpha) + surface * (alpha + 1u)) >> vec3u(8u);
+    return vec4f(vec3f(body) / 255.0, 1.0);
 }
 
 fn luminosity(d: vec3f, l: f32) -> vec3f {
@@ -395,6 +430,12 @@ fn foreground(v: Vertex) -> @location(0) vec4f {
             let delta = kernel.xy * pair.x;
             color += (textureSampleLevel(source, bilinear, at + delta, 0.0) +
                       textureSampleLevel(source, bilinear, at - delta, 0.0)) * pair.y;
+        }
+        if stage == 2.0 && params.tint.a > 0.0 {
+            // Constant SrcAtop commutes with the linear reduction and blur.
+            // Apply once before vertical alpha recovery and glass grading.
+            let scrim = params.tint;
+            color = vec4f(color.rgb * (1.0 - scrim.a) + scrim.rgb * color.a, color.a);
         }
         if stage == 3.0 {
             if color.a > 0.0039 && color.a < 0.996 {

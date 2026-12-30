@@ -103,6 +103,16 @@ pub(crate) fn store_popup_with_input<T: Clone + Default + Send + Sync + 'static>
     }
 }
 
+/// Native requests carry only a pass number and need no state or cleanup
+/// after consumption. Leave pending requests for other viewports intact.
+pub(crate) fn take_window_pass(ctx: &Context, key: Id) -> Option<u64> {
+    ctx.data_mut(|data| {
+        let entries = &mut data.get_temp_mut_or_default::<Registry>(Id::NULL).entries;
+        let index = entries.iter().position(|entry| entry.key == key)?;
+        Some(entries.swap_remove(index).pass)
+    })
+}
+
 fn begin_pass(ctx: &Context) {
     if ctx.viewport_id() == ViewportId::ROOT && ctx.current_pass_index() == 0 {
         sweep(ctx, |entry| {
@@ -126,12 +136,14 @@ fn end_pass(ctx: &Context) {
 }
 
 fn sweep(ctx: &Context, expired: impl Fn(&Entry) -> bool) {
-    let mut entries = ctx.data_mut(|data| {
-        std::mem::take(&mut data.get_temp_mut_or_default::<Registry>(Id::NULL).entries)
-    });
-    if entries.is_empty() {
+    let Some(mut entries) = ctx.data_mut(|data| {
+        let entries = &mut data.get_temp_mut_or_default::<Registry>(Id::NULL).entries;
+        // The host may have consumed the last native request. Preserve its
+        // storage for the next window frame, including across a root sweep.
+        (!entries.is_empty()).then(|| std::mem::take(entries))
+    }) else {
         return;
-    }
+    };
     entries.retain(|entry| {
         if expired(entry) {
             (entry.release)(ctx, entry);

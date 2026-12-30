@@ -9,7 +9,7 @@
 
 ```powershell
 git clone https://github.com/compose-miuix-ui/miuix.git ../miuix-upstream
-git -C ../miuix-upstream checkout --detach 45e8c6bcea4263327036d525492ff8d17d427ece
+git -C ../miuix-upstream checkout --detach 2cbbe8106ba3213f2bbd5d23015d24f99b8599cb
 cargo build --release --locked -p miuix-desktop
 $exe = 'target/release/miuix-desktop.exe'
 python -B tools/compose-reference/controls.py --source ../miuix-upstream --rust $exe --html target/controls/index.html
@@ -23,6 +23,17 @@ python -B tools/compose-reference/controls.py --reuse --cases preference-field p
 ```
 
 重跑同一组场景时，沿用相同的 `--cases` 和 `--output`。省去 `--source` 和 `--reuse` 可用原参照重跑 Rust，再省去 `--rust` 则只校验已有记录并重算报告。仅录参照时保留 `--source` 或 `--reuse`，省去 `--rust` 和 `--html`。
+
+## 逐帧复测数字选择器
+
+默认的 32 项、478 对关键帧保持独立。可选的 `--picker-dense` 在两种主题下各采集 385 帧，从第 5 帧起连续记录，包含点按、短拖、半行往返、惯性中重新抓取和双列滚动。双列场景在第 13 帧松开小时轮，第 18 帧按下分钟轮。桌面探针只有一个主指针，只覆盖两列惯性重叠的情况。
+
+~~~powershell
+python -B tools/compose-reference/controls.py --reuse --picker-dense --rust $exe
+python -B tools/compose-reference/controls.py --reuse --picker-dense regrab both --output target/picker-handoff --rust $exe
+~~~
+
+`--picker-dense` 后可指定 `tap`、`drag`、`boundary`、`regrab`、`both`，省略名称时全部录制。该选项与 `--cases` 互斥，默认输出到 `target/picker-dense`。沿用同一组选项并省去 `--reuse` 可复用已校验的参照。`picker-values.tsv` 保存每帧的 Compose 选中值和语义区域。报告中的 `pickerValue` 对比该区域的像素，不能直接推断 Rust 的逻辑值。
 
 ## 选择场景
 
@@ -54,9 +65,11 @@ python -B tools/compose-reference/controls.py --reuse --cases preference-field p
 
 ## 关键帧实测
 
-上游 `45e8c6bcea42`，Rust 程序 SHA-256 前 12 位 `016f3a782964`。共 32 项、64 条轨迹、466 组关键帧。每组等权，全图 MAE 为 0.174，区域 MAE 为 0.208。全图存在差异的有 466 组，控件区域存在差异的有 463 组。
+上游 `2cbbe8106ba3`。SHA-256 前 12 位分别为 Rust 程序 `810a3d302c78`、Kotlin 探针 `8bbd36243ece` 和参照清单 `68b5bcf64628`。
 
-区域误差最高的是 `light-half-sheet-field-middle`（1.038）。全图误差最高的是 `light-glass-search-early`（0.879），该帧区域误差为 0.844。
+默认 32 项、64 条轨迹、478 对关键帧，不含 `--picker-dense`。每对等权，全图 MAE 为 0.138，区域 MAE 为 0.172。全图存在差异的有 478 对，控件区域存在差异的有 475 对。控件区域逐像素相同的帧为 `light-visibility-settled`、`dark-visibility-middle`、`dark-visibility-settled`。
+
+区域误差最高的是 `light-half-sheet-field-middle`（1.037）。全图误差最高的是 `dark-glass-dialog-early`（0.695），该帧区域误差为 0.794。
 
 下表取各帧的 `regionMae`。峰值后标出首次达到该值的阶段。停稳取主操作松手后第 48 帧的 `settled`。面板拖动和文字输入发生在此之后。
 
@@ -64,36 +77,49 @@ python -B tools/compose-reference/controls.py --reuse --cases preference-field p
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `switch` | 5 | 0.315 `settled` | 0.315 | 0.340 `pressed` | 0.234 |
 | `checkbox` | 5 | 0.636 `settled` | 0.636 | 0.593 `settled` | 0.593 |
-| `search` | 5 | 0.191 `early` | 0.008 | 0.205 `early` | 0.014 |
-| `search-clear` | 11 | 0.424 `early` | 0.007 | 0.459 `early` | 0.026 |
+| `search` | 5 | 0.029 `early` | 0.007 | 0.031 `early` | 0.013 |
+| `search-clear` | 11 | 0.291 `typing` | 0.006 | 0.310 `floating` | 0.026 |
 | `sheet-field` | 10 | 0.386 `typing` | 0.084 | 0.438 `middle` | 0.094 |
-| `half-sheet-field` | 10 | 1.038 `middle` | 0.866 | 0.291 `typing` | 0.119 |
-| `tabs` | 5 | 0.164 `middle` | 0.164 | 0.146 `middle` | 0.146 |
-| `menu` | 7 | 0.342 `middle` | 0.074 | 0.203 `middle` | 0.066 |
-| `badge` | 5 | 0.157 `early` | 0.157 | 0.162 `early` | 0.162 |
-| `floating` | 5 | 0.333 `middle` | 0.133 | 0.159 `idle` | 0.105 |
-| `visibility` | 5 | 0.288 `early` | 0.000 | 0.252 `early` | 0.000 |
-| `slider` | 6 | 0.129 `middle` | 0.041 | 0.258 `middle` | 0.163 |
-| `range` | 6 | 0.151 `middle` | 0.060 | 0.417 `middle` | 0.318 |
+| `half-sheet-field` | 10 | 1.037 `middle` | 0.866 | 0.282 `typing` | 0.110 |
+| `tabs` | 5 | 0.159 `middle` | 0.159 | 0.143 `middle` | 0.143 |
+| `menu` | 10 | 0.347 `middle` | 0.058 | 0.204 `middle` | 0.054 |
+| `badge` | 5 | 0.151 `early` | 0.151 | 0.154 `early` | 0.154 |
+| `floating` | 5 | 0.331 `middle` | 0.130 | 0.152 `idle` | 0.102 |
+| `visibility` | 5 | 0.281 `early` | 0.000 | 0.247 `early` | 0.000 |
+| `slider` | 6 | 0.129 `middle` | 0.041 | 0.258 `middle` | 0.162 |
+| `range` | 6 | 0.150 `middle` | 0.059 | 0.416 `middle` | 0.317 |
 | `picker` | 5 | 0.236 `idle` | 0.236 | 0.224 `idle` | 0.224 |
-| `picker-drag` | 6 | 0.797 `middle` | 0.213 | 0.671 `middle` | 0.204 |
-| `dialog` | 7 | 0.548 `early` | 0.028 | 0.792 `early` | 0.028 |
-| `glass-dialog` | 7 | 0.509 `early` | 0.268 | 0.796 `early` | 0.572 |
-| `sheet` | 7 | 0.260 `settled` | 0.260 | 0.553 `leaving` | 0.411 |
-| `glass-sheet` | 8 | 0.379 `leaving` | 0.213 | 0.497 `early` | 0.255 |
-| `half-sheet` | 7 | 0.656 `leaving` | 0.273 | 0.592 `early` | 0.376 |
-| `sheet-dismiss` | 11 | 0.848 `spring` | 0.260 | 0.699 `spring` | 0.411 |
-| `half-sheet-rebound` | 11 | 0.409 `motion` | 0.273 | 0.592 `early` | 0.376 |
-| `half-sheet-fling` | 11 | 0.750 `spring` | 0.273 | 0.592 `early` | 0.376 |
-| `glass-sheet-reverse` | 12 | 0.222 `grip` | 0.213 | 0.497 `early` | 0.255 |
-| `segment` | 5 | 0.140 `early` | 0.030 | 0.192 `early` | 0.077 |
-| `popup` | 7 | 0.399 `middle` | 0.203 | 0.617 `middle` | 0.226 |
-| `dropdown` | 7 | 0.667 `early` | 0.084 | 0.731 `early` | 0.156 |
-| `glass-nav` | 5 | 0.374 `early` | 0.267 | 0.459 `early` | 0.216 |
-| `glass-action` | 12 | 0.417 `entering` | 0.162 | 0.450 `entering` | 0.130 |
-| `glass-search` | 5 | 0.844 `early` | 0.003 | 0.739 `early` | 0.006 |
-| `preference-field` | 10 | 0.330 `typing` | 0.004 | 0.278 `typing` | 0.023 |
-| `preference-disabled` | 5 | 0.039 `idle` | 0.039 | 0.068 `idle` | 0.068 |
+| `picker-drag` | 6 | 0.408 `early` | 0.213 | 0.336 `early` | 0.204 |
+| `dialog` | 7 | 0.545 `early` | 0.024 | 0.791 `early` | 0.027 |
+| `glass-dialog` | 7 | 0.505 `early` | 0.266 | 0.794 `early` | 0.566 |
+| `sheet` | 7 | 0.179 `early` | 0.169 | 0.521 `early` | 0.334 |
+| `glass-sheet` | 8 | 0.363 `leaving` | 0.199 | 0.485 `early` | 0.247 |
+| `half-sheet` | 7 | 0.544 `leaving` | 0.170 | 0.526 `early` | 0.279 |
+| `sheet-dismiss` | 11 | 0.448 `spring` | 0.169 | 0.521 `early` | 0.334 |
+| `half-sheet-rebound` | 11 | 0.287 `motion` | 0.170 | 0.526 `early` | 0.279 |
+| `half-sheet-fling` | 11 | 0.631 `spring` | 0.170 | 0.526 `early` | 0.279 |
+| `glass-sheet-reverse` | 12 | 0.213 `grip` | 0.199 | 0.485 `early` | 0.247 |
+| `segment` | 5 | 0.137 `early` | 0.027 | 0.190 `early` | 0.074 |
+| `popup` | 10 | 0.318 `middle` | 0.127 | 0.213 `middle` | 0.163 |
+| `dropdown` | 7 | 0.663 `early` | 0.075 | 0.728 `early` | 0.149 |
+| `glass-nav` | 5 | 0.426 `early` | 0.264 | 0.403 `early` | 0.213 |
+| `glass-action` | 12 | 0.416 `entering` | 0.157 | 0.448 `entering` | 0.125 |
+| `glass-search` | 5 | 0.198 `early` | 0.003 | 0.155 `early` | 0.006 |
+| `preference-field` | 10 | 0.002 `idle` | 0.002 | 0.022 `idle` | 0.022 |
+| `preference-disabled` | 5 | 0.002 `idle` | 0.002 | 0.035 `idle` | 0.035 |
+
+### 菜单关闭后的回弹
+
+`menu` 和 `popup` 在 `leaving` 与 `restored` 之间各增加三个采样点，分别记录菜单退出时、按钮回弹时和按钮回中时的画面。两种主题共增加 12 对，与旧版 466 对的均值不能直接比较。下表列出虚拟帧号、区域 MAE 和相对各自 `idle` 变化的像素数（Compose / Rust）。
+
+| 场景与阶段 | 帧号 | 浅色 MAE | 浅色变化像素 | 深色 MAE | 深色变化像素 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `menu-handoff` | 78 | 0.01790 | 454 / 465 | 0.03105 | 454 / 465 |
+| `menu-rebound` | 83 | 0.01803 | 790 / 803 | 0.03116 | 790 / 803 |
+| `menu-recenter` | 91 | 0.01827 | 592 / 604 | 0.03132 | 592 / 605 |
+| `popup-handoff` | 77 | 0.03389 | 91 / 91 | 0.09827 | 90 / 91 |
+| `popup-rebound` | 82 | 0.03389 | 122 / 124 | 0.09828 | 122 / 124 |
+| `popup-recenter` | 90 | 0.03389 | 86 / 84 | 0.09830 | 88 / 84 |
 
 ### 后续操作
 
@@ -101,19 +127,19 @@ python -B tools/compose-reference/controls.py --reuse --cases preference-field p
 
 | 阶段 | 浅色 | 深色 |
 | --- | ---: | ---: |
-| `glass-action-restored` | 0.202 | 0.187 |
-| `sheet-dismiss-result` | 0.006 | 0.024 |
-| `half-sheet-rebound-result` | 0.273 | 0.376 |
-| `half-sheet-fling-result` | 0.007 | 0.024 |
-| `glass-sheet-reverse-result` | 0.154 | 0.306 |
-| `search-clear-filled` | 0.115 | 0.155 |
-| `search-clear-cleared` | 0.007 | 0.026 |
+| `glass-action-restored` | 0.198 | 0.184 |
+| `sheet-dismiss-result` | 0.004 | 0.022 |
+| `half-sheet-rebound-result` | 0.170 | 0.279 |
+| `half-sheet-fling-result` | 0.005 | 0.022 |
+| `glass-sheet-reverse-result` | 0.138 | 0.301 |
+| `search-clear-filled` | 0.114 | 0.154 |
+| `search-clear-cleared` | 0.006 | 0.026 |
 | `sheet-field-filled` | 0.229 | 0.222 |
 | `sheet-field-cleared` | 0.084 | 0.094 |
-| `half-sheet-field-filled` | 0.938 | 0.203 |
-| `half-sheet-field-cleared` | 0.866 | 0.119 |
-| `preference-field-filled` | 0.287 | 0.239 |
-| `preference-field-cleared` | 0.004 | 0.023 |
+| `half-sheet-field-filled` | 0.937 | 0.194 |
+| `half-sheet-field-cleared` | 0.866 | 0.110 |
+| `preference-field-filled` | 0.001 | 0.021 |
+| `preference-field-cleared` | 0.002 | 0.022 |
 
 下表按 Compose / Rust 列出控件区域相对各自 `idle` 的变化像素数。禁用项的选区还包含 DNS 行。像素计数无法单独证明焦点或实际编辑值。
 
@@ -121,12 +147,13 @@ python -B tools/compose-reference/controls.py --reuse --cases preference-field p
 | --- | ---: | ---: |
 | `glass-action-pressed` | 12212 / 12221 | 12213 / 12221 |
 | `glass-action-settled` | 0 / 0 | 0 / 0 |
-| `preference-field-pressed` | 0 / 78 | 0 / 78 |
-| `preference-field-filled` | 1502 / 1514 | 1511 / 1515 |
+| `preference-field-pressed` | 0 / 0 | 0 / 0 |
+| `preference-field-early` | 39 / 39 | 39 / 39 |
+| `preference-field-filled` | 1502 / 1499 | 1511 / 1508 |
 | `preference-field-cleared` | 0 / 0 | 0 / 0 |
 | `preference-disabled-settled` | 0 / 0 | 0 / 0 |
 
-只有一端的区域发生变化的帧有 `light-preference-field-pressed`、`dark-preference-field-pressed`。
+相对各自的 `idle`，本轮未见只有一端的区域发生变化的帧。旧版记录（上游 `45e8c6bcea42`，Rust `016f3a782964`）中，`preference-field-pressed` 的浅色和深色均为 0 / 78。
 
 ## 容易漏看的差异
 
@@ -135,3 +162,16 @@ python -B tools/compose-reference/controls.py --reuse --cases preference-field p
 - 输入探针通过 Compose 编辑器语义动作和 Rust 提交事件插入单字。可比较 `filled` 和 `cleared` 的文字、标签与焦点，不覆盖系统输入法候选和预编辑。
 
 完成比较没有像素误差门槛。若目标控件、焦点或输入值校验失败，请先看报错的场景和阶段。目录里原有的报告可能来自前一次运行。区域相对初始帧零变化可能是恢复原状，也可能漏掉了点击，应回看按下和过渡帧。虚拟采样时间不能用于推算实际帧率或输入延迟。
+
+## 数字选择器的密集采样结果
+
+两种主题共 770 对，逐帧统计，不计入上面的 478 对。每帧等权的整页 MAE 为 0.11289，控件区域为 0.34179。最大区域误差 0.5933 出现在 `light-picker-drag-t51`。画面中的时间读数一致也可能有字形边缘和滚轮位置差异。
+
+另用独立录制检查读数。每个主题用 80 张校准图覆盖十个数字，随后在五条轨迹的 385 个画面中，从 Selected 行识别完整时间，与同帧 Compose 语义值核对。没有跳过未知读数或失败帧。
+
+| 主题 | 读数相同 | 无法识别 | 滚轮位置样本 | 平均位置差 | 最大位置差 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 浅色 | 385 / 385 | 0 | 490 | 0.182 px | 1.5 px |
+| 深色 | 385 / 385 | 0 | 490 | 0.202 px | 1.5 px |
+
+位置依据数字的像素分布估读，两列同时变化时可在同一帧取得两个样本。读数检查与 `controls.py` 的图像指标分开进行。库的绑定方式、惯性滚动与重抓行为见[数字选择器](NUMBER_PICKER.md)。

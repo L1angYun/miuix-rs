@@ -11,6 +11,8 @@ pub(crate) mod about;
 pub(crate) mod benchmark;
 #[path = "blur.rs"]
 mod blur;
+pub(crate) mod surface_timing;
+pub(crate) use blur::search_fade::{begin_search_fade, end_search_fade};
 
 pub const OVERLAY_GLASS: egui::TextureId = blur::OVERLAY;
 pub const SEARCH_GLASS: egui::TextureId = blur::SEARCH;
@@ -204,7 +206,24 @@ fn navigation_mesh(outline: &[egui::Pos2], opacity: f32, density: f32) -> egui::
 /// remain sharp through the transparent corners and beyond the moving shadow.
 pub fn bar_filter(ui: &egui::Ui, slot: egui::layers::ShapeIdx, bar: egui::Rect, opacity: f32) {
     let radius_px = (1. - opacity) * 18. * ui.pixels_per_point();
-    isolated_filter(ui.painter(), slot, bar, opacity, radius_px);
+    isolated_filter(ui.painter(), slot, bar, opacity, isolated_sigma(radius_px));
+}
+
+/// GlassNavigationBarLayout applies BlurEffect in the action's layer,
+/// then scales the layer. Our isolated pass receives already scaled shapes.
+pub fn trailing_action_filter(
+    ui: &egui::Ui,
+    slot: egui::layers::ShapeIdx,
+    rect: egui::Rect,
+    progress: f32,
+) {
+    let radius = (1. - progress) * 18. * ui.pixels_per_point();
+    let sigma = if radius > 0.5 {
+        isolated_sigma(radius) * progress
+    } else {
+        0.
+    };
+    isolated_filter(ui.painter(), slot, rect, progress, sigma);
 }
 
 /// Composite one transform-popup layer, including its overlapping rows, as a
@@ -235,7 +254,7 @@ pub fn popup_filter(
         .ctx()
         .layer_painter(painter.layer_id())
         .with_clip_rect(painter.clip_rect());
-    isolated_filter(&group, slot, rect, opacity, radius);
+    isolated_filter(&group, slot, rect, opacity, isolated_sigma(radius));
 }
 
 // Skiko BlurEffect.Companion.convertRadiusToSigma. Miuix backdrop
@@ -253,7 +272,7 @@ fn isolated_filter(
     slot: egui::layers::ShapeIdx,
     bounds: egui::Rect,
     opacity: f32,
-    radius_px: f32,
+    sigma_px: f32,
 ) {
     if opacity <= 0. {
         // A transparent image can be culled before the renderer encounters
@@ -263,7 +282,6 @@ fn isolated_filter(
     }
     let screen = painter.ctx().screen_rect();
     // Reserve the shadow and three physical standard deviations on each side.
-    let sigma_px = isolated_sigma(radius_px);
     let rect = bounds
         .expand(24. + 3. * sigma_px / painter.pixels_per_point())
         .intersect(screen);
@@ -297,7 +315,15 @@ pub fn glass_preview(ctx: &egui::Context, index: usize) {
 
 type WindowSurface = (wgpu::Surface<'static>, wgpu::SurfaceConfiguration);
 
+// Headless exports are sequential. Retain only the last successfully
+// unmapped pair, even when one replay traverses many viewport sizes.
+struct PngTargets {
+    texture: wgpu::Texture,
+    buffer: wgpu::Buffer,
+}
+
 pub struct Gpu {
+    pub(crate) surface_timing: Option<Box<surface_timing::Stream>>,
     window: Option<WindowSurface>,
     dialog: Option<WindowSurface>,
     instance: wgpu::Instance,
@@ -307,6 +333,7 @@ pub struct Gpu {
     renderer: Renderer,
     blur: Option<blur::Blur>,
     about: about::Cache,
+    png_targets: Option<Box<PngTargets>>,
     // Drained before presentation. Keep only CPU storage across frames.
     captures: Vec<blur::Capture>,
     clips: SceneClips,
@@ -352,6 +379,7 @@ impl Gpu {
         };
         let renderer = Renderer::new(&device, format, None, 1, false);
         Ok(Self {
+            surface_timing: None,
             window,
             dialog: None,
             instance,
@@ -361,6 +389,7 @@ impl Gpu {
             renderer,
             blur: None,
             about: about::Cache::default(),
+            png_targets: None,
             captures: Vec::new(),
             clips: SceneClips::default(),
         })
@@ -397,21 +426,37 @@ impl Gpu {
 
     /// On a transient timeout retain the pending egui output for the next attempt.
     pub fn acquire(&mut self, size: [u32; 2]) -> Result<Option<wgpu::SurfaceTexture>> {
-        Self::acquire_surface(
-            &self.device,
-            self.window.as_mut(),
-            size,
-            "Headless GPU has no window",
-        )
+        self.acquire_native(size, false)
     }
 
     pub fn acquire_dialog(&mut self, size: [u32; 2]) -> Result<Option<wgpu::SurfaceTexture>> {
-        Self::acquire_surface(
-            &self.device,
-            self.dialog.as_mut(),
-            size,
-            "No dialog surface attached",
-        )
+        self.acquire_native(size, true)
+    }
+
+    fn acquire_native(
+        &mut self,
+        size: [u32; 2],
+        dialog: bool,
+    ) -> Result<Option<wgpu::SurfaceTexture>> {
+        let (surface, missing) = if dialog {
+            (self.dialog.as_mut(), "No dialog surface attached")
+        } else {
+            (self.window.as_mut(), "Headless GPU has no window")
+        };
+        let started = self
+            .surface_timing
+            .as_ref()
+            .map(|_| std::time::Instant::now());
+        let frame = Self::acquire_surface(&self.device, surface, size, missing)?;
+        if let (Some(stream), Some(start)) = (&mut self.surface_timing, started) {
+            stream.acquired(
+                size,
+                dialog,
+                [start, std::time::Instant::now()],
+                frame.is_some(),
+            );
+        }
+        Ok(frame)
     }
 
     fn acquire_surface(
@@ -448,8 +493,16 @@ impl Gpu {
         ctx: &egui::Context,
         output: egui::FullOutput,
     ) {
+        let timing = self.surface_timing.is_some();
+        let paint = timing.then(std::time::Instant::now);
         self.paint(&frame.texture, size, ctx, output);
+        let submit = timing.then(std::time::Instant::now);
         frame.present();
+        if let (Some(stream), Some(start), Some(submitted)) =
+            (&mut self.surface_timing, paint, submit)
+        {
+            stream.presented([start, submitted, std::time::Instant::now()]);
+        }
     }
 
     fn paint(
@@ -554,13 +607,15 @@ impl Gpu {
         let commands =
             self.renderer
                 .update_buffers(&self.device, &self.queue, &mut encoder, &jobs, &screen);
+        recorder.upload(&jobs);
         // Every capture is a prefix of this same vertex/index upload. A later
         // filter sees earlier results and intervening draws, never later text.
         let draw = |encoder: &mut wgpu::CommandEncoder,
                     renderer: &Renderer,
                     view: &wgpu::TextureView,
                     jobs: &[egui::ClippedPrimitive],
-                    load: wgpu::LoadOp<wgpu::Color>| {
+                    load: wgpu::LoadOp<wgpu::Color>,
+                    fade: Option<&blur::search_fade::Resolve>| {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("Miuix"),
@@ -575,10 +630,15 @@ impl Gpu {
                     ..Default::default()
                 })
                 .forget_lifetime();
+            if let Some(fade) = fade {
+                fade.paint(&mut pass);
+            }
             renderer.render(&mut pass, jobs, &screen);
         };
+        let mut resolve = None;
         if let Some(scene) = filters {
             let blur = self.blur.as_mut().expect("prepared blur");
+            resolve = blur.resolve_search(&self.device, &self.queue, &mut self.captures);
             // Only mesh prefixes in this same frame can be extended. A callback
             // can change the framebuffer or draw outside its declared bounds.
             let mesh_only = !blur.full_region
@@ -601,6 +661,7 @@ impl Gpu {
                         capture.direct.as_ref().unwrap_or(&scene),
                         &jobs[..capture.index],
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        None,
                     );
                     // Later captures and the final render see only the filtered quad.
                     for job in &mut jobs[start..capture.index] {
@@ -639,6 +700,7 @@ impl Gpu {
                             &scene,
                             &jobs[..capture.index],
                             load,
+                            None,
                         );
                     }
                     rendered = mesh_only.then_some(capture.index);
@@ -649,6 +711,12 @@ impl Gpu {
                 }
             }
             clips.hide_prefix(&mut jobs, 0);
+            if let Some(fade) = &resolve {
+                recorder.draw(blur::work::Filter::Screen, size);
+                for job in &mut jobs[..fade.end] {
+                    job.clip_rect = egui::Rect::ZERO;
+                }
+            }
         }
         let view = texture.create_view(&Default::default());
         draw(
@@ -657,6 +725,7 @@ impl Gpu {
             &view,
             &jobs,
             wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            resolve.as_ref(),
         );
         if let Some(destination) = readback {
             // The color attachment has been stored. Encode the copy after
@@ -710,35 +779,56 @@ impl Gpu {
         if bytes > limits.max_buffer_size {
             return Err("PNG readback exceeds this device's buffer size".into());
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("PNG target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("PNG readback"),
-            size: bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        // Equal byte counts can hide different dimensions. Drop a mismatched
+        // pair before allocating its replacement. The final pass always clears
+        // the entire attachment and copies every visible row.
+        let targets = self
+            .png_targets
+            .take()
+            .filter(|t| t.texture.size() == extent)
+            .unwrap_or_else(|| {
+                Box::new(PngTargets {
+                    texture: self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("PNG target"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    }),
+                    buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("PNG readback"),
+                        size: bytes,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    }),
+                })
+            });
+        let buffer = &targets.buffer;
         let destination = wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
+            buffer,
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(pitch),
                 rows_per_image: None,
             },
         };
-        self.submit(&texture, size, ctx, output, &mut (), Some(destination));
+        self.submit(
+            &targets.texture,
+            size,
+            ctx,
+            output,
+            &mut (),
+            Some(destination),
+        );
         let (tx, rx) = mpsc::channel();
         let slice = buffer.slice(..);
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -751,6 +841,7 @@ impl Gpu {
             rgba.extend_from_slice(&line[..row as usize]);
         }
         buffer.unmap();
+        self.png_targets = Some(targets);
         Ok(rgba)
     }
 }
@@ -830,27 +921,40 @@ mod tests {
     fn readback_copies_the_current_pass_and_strips_row_padding() -> Result<()> {
         let mut gpu = pollster::block_on(Gpu::new(None))?;
         let ctx = egui::Context::default();
-        for (width, color) in [
-            (67, Color32::RED),
-            (64, Color32::BLUE),
-            (67, Color32::GREEN),
+        let mut previous = None;
+        for (size, color) in [
+            ([67, 3], Color32::RED),
+            ([67, 3], Color32::WHITE), // clear without a draw on a reused attachment
+            ([68, 3], Color32::GREEN), // same padded pitch, different width
+            ([68, 4], Color32::BLUE),
+            ([64, 3], Color32::BLUE),
+            ([67, 3], Color32::GREEN),
         ] {
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 3.));
+            let [width, height] = size;
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32));
             let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
                 },
                 |ctx| {
-                    ctx.layer_painter(egui::LayerId::background()).rect_filled(
-                        screen.expand(1.),
-                        0.,
-                        color,
-                    );
+                    if color != Color32::WHITE {
+                        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                            screen.expand(1.),
+                            0.,
+                            color,
+                        );
+                    }
                 },
             );
-            let bytes = gpu.readback([width, 3], &ctx, output)?;
-            assert_eq!(bytes.len(), 4 * width as usize * 3);
+            let bytes = gpu.readback(size, &ctx, output)?;
+            let targets = gpu.png_targets.as_ref().unwrap();
+            if let Some((old_size, texture, buffer)) = previous {
+                assert_eq!(targets.texture == texture, size == old_size);
+                assert_eq!(targets.buffer == buffer, size == old_size);
+            }
+            previous = Some((size, targets.texture.clone(), targets.buffer.clone()));
+            assert_eq!(bytes.len(), 4 * width as usize * height as usize);
             let (pixels, remainder) = bytes.as_chunks::<4>();
             assert!(remainder.is_empty());
             assert!(pixels.iter().all(|p| *p == color.to_array()));
@@ -1477,6 +1581,29 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_trailing_action_scales_the_layer_sigma_after_conversion() {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let slot = ui.painter().add(egui::Shape::Noop);
+                let rect = Rect::from_min_size(pos2(60., 50.), vec2(27., 27.));
+                ui.painter().rect_filled(rect, 0., Color32::WHITE);
+                trailing_action_filter(ui, slot, rect, 0.5);
+            });
+        });
+        let sigma = output.shapes.iter().find_map(|entry| {
+            let egui::Shape::Callback(cb) = &entry.shape else {
+                return None;
+            };
+            match cb.callback.downcast_ref::<blur::Boundary>()? {
+                blur::Boundary::Bar { sigma_px } => Some(*sigma_px),
+                _ => None,
+            }
+        });
+        assert_eq!(sigma, Some(isolated_sigma(9.) * 0.5));
     }
 
     #[test]

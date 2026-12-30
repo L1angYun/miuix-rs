@@ -465,7 +465,7 @@ fn defaults(c: &Colors) -> (Color32, Color32) {
 // Desktop TextFieldCursor.kt draws a 1 dp line inside the text viewport.
 // Keep TextEdit's native blink, clip, IME anchor and hit testing. Its IME
 // rectangle includes extra space above and below the row for scrolling.
-fn desktop_caret(
+pub(crate) fn desktop_caret(
     ui: &Ui,
     start: egui::layers::ShapeIdx,
     out: &egui::text_edit::TextEditOutput,
@@ -583,7 +583,7 @@ fn decoration_progress(ui: &Ui, id: Id, active: bool) -> f32 {
 // Compose shows focus on the first completed tap. Keep egui's press-time
 // selection and IME routing, deferring only the caret and border until the
 // tap ends. An existing focus, drag, long press or edit needs no delay.
-fn awaiting_focus_tap(ui: &Ui, id: Id) -> bool {
+pub(crate) fn awaiting_focus_tap(ui: &Ui, id: Id) -> bool {
     if !ui.input(|i| {
         i.pointer.primary_down()
             && i.pointer.could_any_button_be_click()

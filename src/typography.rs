@@ -302,9 +302,15 @@ impl TextStyle {
     /// Height of a line at this display's physical scale. The unmodified
     /// face metrics are available to desktop hosts via [set_platform_metrics].
     pub fn line_height_for(self, ui: &Ui) -> f32 {
+        if self.line_height_em.is_some() || !uses_platform_metrics(ui) {
+            return self.line_height_points();
+        }
+        self.height_with_face(ui, face_metrics(ui.ctx(), &self.font_id(ui)).as_ref())
+    }
+
+    fn height_with_face(self, ui: &Ui, metrics: Option<&FaceMetrics>) -> f32 {
         if self.line_height_em.is_none()
-            && uses_platform_metrics(ui)
-            && let Some(info) = face_metrics(ui.ctx(), &self.font_id(ui))
+            && let Some(info) = metrics
         {
             let scale = ui.pixels_per_point();
             return (info.height * self.font_size * scale).round() / scale;
@@ -390,9 +396,10 @@ impl TextStyle {
     /// align the first visible stem by balancing the leading glyph's side
     /// bearings. Explicit paragraph indents and the wrap limit stay intact.
     pub fn layout_galley(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> Arc<Galley> {
-        let job = self.layout_job(ui, text, color, max_width);
+        let platform = uses_platform_metrics(ui);
+        let job = self.job_for_mode(ui, text, color, max_width, platform);
         let mut galley = layout_paragraph(ui, job);
-        if uses_platform_metrics(ui) {
+        if platform {
             return galley;
         }
         for i in 1..galley.rows.len() {
@@ -425,18 +432,37 @@ impl TextStyle {
 
     /// Build a wrappable egui text job with the selected font and line height.
     pub fn layout_job(self, ui: &Ui, text: &str, color: Color32, max_width: f32) -> LayoutJob {
+        self.job_for_mode(ui, text, color, max_width, uses_platform_metrics(ui))
+    }
+
+    fn job_for_mode(
+        self,
+        ui: &Ui,
+        text: &str,
+        color: Color32,
+        max_width: f32,
+        platform: bool,
+    ) -> LayoutJob {
         let font = self.font_id(ui);
+        // Resolve the primary face once for this job. Keep all font and
+        // density lookups local so a subsequent job sees host changes.
+        let metrics = if platform && (self.line_height_em.is_none() || !text.is_empty()) {
+            face_metrics(ui.ctx(), &font)
+        } else {
+            None
+        };
         let mut format = TextFormat::simple(font, color);
-        format.line_height = Some(self.line_height_for(ui));
+        format.line_height = Some(self.height_with_face(ui, metrics.as_ref()));
         let mut job = LayoutJob::default();
         job.wrap.max_width = max_width;
         if format.font_id.family != FontFamily::Proportional && !text.is_empty() {
-            if uses_platform_metrics(ui) {
+            if platform {
+                let face = metrics.and_then(|info| info.data.upgrade());
                 // Shaping can fall back for a missing glyph or a complex
                 // cluster. Keep that decision local to its paragraph so
                 // unrelated paragraphs retain their advances and wrapping.
                 for paragraph in text.split_inclusive('\n') {
-                    advances::append(ui, paragraph, &format, &mut job);
+                    advances::append(ui, face.as_ref(), paragraph, &format, &mut job);
                 }
             } else {
                 layout_misans(ui, text, &format, &mut job);
@@ -1283,6 +1309,56 @@ mod tests {
             });
             assert_ne!(ascent, previous);
             previous = ascent;
+        }
+    }
+
+    #[test]
+    fn layout_resolves_height_per_job_and_fallback_per_paragraph() {
+        let ctx = test_metrics_context(true);
+        let long = "W".repeat(4097);
+        let tail = "Wide labels on a narrow screen";
+        let text = format!("{long}\n{tail}");
+        for scale in [1., 1.75, 1.25] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for platform in [true, false, true] {
+                        set_platform_metrics(ctx, platform);
+                        let base = TextStyle::new(17.).medium();
+                        for style in [base, base.line_height(1.2)] {
+                            let job = style.layout_job(ui, &text, Color32::WHITE, 100.);
+                            let expected_height = Some(style.line_height_for(ui));
+                            let expected_face = style.font_id(ui);
+                            assert_eq!(job.text, text);
+                            assert!(
+                                job.sections
+                                    .iter()
+                                    .all(|s| s.format.line_height == expected_height
+                                        && s.format.font_id == expected_face)
+                            );
+                            if platform {
+                                let reference = style.layout_job(ui, tail, Color32::WHITE, 100.);
+                                assert_eq!(job.sections[0].byte_range, 0..long.len() + 1);
+                                assert_eq!(job.sections.len(), 1 + reference.sections.len());
+                                for (actual, expected) in
+                                    job.sections[1..].iter().zip(&reference.sections)
+                                {
+                                    assert_eq!(actual.leading_space, expected.leading_space);
+                                    assert_eq!(
+                                        &job.text[actual.byte_range.clone()],
+                                        &reference.text[expected.byte_range.clone()]
+                                    );
+                                }
+                            }
+                        }
+                    }
+                });
+            });
         }
     }
 

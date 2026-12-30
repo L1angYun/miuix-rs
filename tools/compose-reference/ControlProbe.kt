@@ -2,16 +2,21 @@
 @file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @file:Suppress("DEPRECATION", "DEPRECATION_ERROR")
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType as Event
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -164,6 +169,103 @@ private fun ImageComposeScene.preferenceTarget(point: Offset, disabled: Boolean)
     return target.id
 }
 
+// Check every intended press against the real wheel bounds, including
+// re-grabs. The Selected row must agree with both accessibility labels.
+private fun ImageComposeScene.pickerReading(presses: List<Offset>, minutePresses: List<Boolean>): String {
+    val hours = mutableListOf<Pair<String, Rect>>()
+    val minutes = mutableListOf<Pair<String, Rect>>()
+    val labels = mutableListOf<Pair<String, Rect>>()
+    fun visit(node: SemanticsNode) {
+        val bounds = node.boundsInRoot
+        if (bounds.width > 0f && bounds.height > 0f) {
+            node.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty().forEach {
+                if (it.endsWith(", 0 - 23")) hours.add(it.substringBefore(',') to bounds)
+                if (it.endsWith(", 0 - 59")) minutes.add(it.substringBefore(',') to bounds)
+            }
+            node.config.getOrNull(SemanticsProperties.Text).orEmpty().forEach {
+                labels.add(it.text to bounds)
+            }
+        }
+        node.children.forEach { visit(it) }
+    }
+    semanticsOwners.forEach { visit(it.unmergedRootSemanticsNode) }
+    val (hour, wheel) = hours.singleOrNull() ?: error("Expected one hour picker")
+    val (minute, minuteWheel) = minutes.singleOrNull() ?: error("Expected one minute picker")
+    check(wheel.right <= minuteWheel.left)
+    presses.forEachIndexed { index, point ->
+        val target = if (minutePresses[index]) minuteWheel else wheel
+        check(target.contains(point)) { "Picker press $point missed $target" }
+    }
+    if (minutePresses.none { it }) check(minute == "30")
+    val selected = "$hour∶$minute"
+    val value = labels.singleOrNull { (s, b) -> s == selected && b.top >= wheel.bottom }?.second
+        ?: error("Expected Selected readout '$selected' below the hour picker")
+    val title = labels.singleOrNull { (s, b) ->
+        s == "Selected" && b.bottom > value.top && b.top < value.bottom
+    }?.second ?: error("Missing Selected title next to '$selected'")
+    val heading = labels.singleOrNull { (s, b) ->
+        s == "Value" && b.top >= wheel.bottom && b.bottom <= title.top
+    }?.second ?: error("Missing Value heading above Selected")
+    val left = minOf(heading.left, title.left, value.left).toInt()
+    val top = heading.top.toInt()
+    val right = kotlin.math.ceil(maxOf(heading.right, title.right, value.right)).toInt()
+    val bottom = kotlin.math.ceil(maxOf(title.bottom, value.bottom)).toInt()
+    return "$selected\t$left\t$top\t$right\t$bottom"
+}
+
+// Opt in with -Dmiuix.controls.tracePointers=true. This modifier attaches
+// to the existing Scaffold and observes just the Initial pass. Never read
+// application state, consume input, inject a refresh or schedule a frame.
+private class ControlPointerLog(private val scene: String) {
+    private val lines = StringBuilder()
+    private var sequence = 0
+    var frame = 0
+    var phase = "setup"
+
+    private fun record(kind: String, details: String = "") {
+        lines.append("CONTROL_POINTER\t$kind\tscene=$scene\tseq=${sequence++}\tframe=$frame")
+            .append("\tframeNs=${nanos(frame)}\tphase=$phase")
+        if (details.isNotEmpty()) lines.append('\t').append(details)
+        lines.append('\n')
+    }
+
+    fun injecting(row: List<String>) {
+        phase = "inject"
+        // Include non-pointer dispatch boundaries, never committed text.
+        record("input", "type=${row[3]}\tinputMs=${row[2]}")
+    }
+
+    fun rendering() {
+        phase = "render"
+        record("frame")
+    }
+
+    val observer = Modifier.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                for (change in event.changes) {
+                    // A Move delivered during render may reuse the previous
+                    // timestamp and position. Keep every dispatch in order.
+                    record(
+                        "event",
+                        "type=${event.type}\tdevice=${change.type}\tid=${change.id.value}" +
+                            "\ttimeMs=${change.uptimeMillis}\tprevMs=${change.previousUptimeMillis}" +
+                            "\tx=${change.position.x}\ty=${change.position.y}" +
+                            "\tprevX=${change.previousPosition.x}\tprevY=${change.previousPosition.y}" +
+                            "\tdown=${change.pressed}\tprevDown=${change.previousPressed}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun flush() {
+        record("end")
+        print(lines.toString())
+    }
+}
+
 private fun playControls(folder: File, name: String, page: Int, route: String) {
     val dark = name.startsWith("dark-")
     referenceInitialPage = page
@@ -173,29 +275,55 @@ private fun playControls(folder: File, name: String, page: Int, route: String) {
     val input = frames.values.flatten().singleOrNull { it[0] == "event" && it[3] == "Commit" }?.get(4)
     val disabled = name.endsWith("-preference-disabled")
     val preference = disabled || name.endsWith("-preference-field")
+    val picker = route == "NumberPicker"
+    val pickerPresses = if (picker) {
+        frames.toSortedMap().values.flatten().filter { it[0] == "event" && it[3] == "Press" }
+            .map { Offset(it[4].toFloat(), it[5].toFloat()) }
+    } else emptyList()
+    val minutePresses = when (name.substringAfter('-')) {
+        "picker-digits-up", "picker-digits-down" -> listOf(true)
+        "picker-regrab" -> listOf(false, false)
+        "picker-both" -> listOf(false, true)
+        else -> listOf(false)
+    }
+    if (picker) require(pickerPresses.size == minutePresses.size)
     val point = if (preference) {
         require(route == "Preferences" && (input == null) == disabled)
         val down = frames.values.flatten().single { it[0] == "event" && it[3] == "Press" }
         Offset(down[4].toFloat(), down[5].toFloat())
     } else null
     var editorId: Int? = null
+    val pointerLog = if (java.lang.Boolean.getBoolean("miuix.controls.tracePointers")) ControlPointerLog(name) else null
     val clock = newClock()
     val scene = ImageComposeScene(width = 720, height = 1563, density = Density(1.75f), coroutineContext = clock) {
         val style = remember { referenceStyles() }
         val state = remember { mutableStateOf(AppState(colorMode = if (dark) 2 else 1)) }
         AppTheme(colorMode = state.value.colorMode, isDark = dark, textStyles = style) {
-            App(appState = state.value, onUpdateAppState = { update -> state.value = update(state.value) })
+            if (pointerLog == null) {
+                App(appState = state.value, onUpdateAppState = { update -> state.value = update(state.value) })
+            } else {
+                CompositionLocalProvider(LocalReferencePointerObserver provides pointerLog.observer) {
+                    App(appState = state.value, onUpdateAppState = { update -> state.value = update(state.value) })
+                }
+            }
         }
     }
     try {
         for (frame in 0..frames.keys.max()) {
             val ns = nanos(frame)
+            pointerLog?.frame = frame
+            pointerLog?.phase = "advance"
             clock.advance(ns / 1_000_000L)
+            pointerLog?.phase = "prepare"
             if (preference && frame == 5) scene.showPreferenceFields()
             var stage: String? = null
             for (record in frames[frame].orEmpty()) {
                 when (record[0]) {
-                    "event" -> scene.inject(record, clock.millis)
+                    "event" -> {
+                        pointerLog?.injecting(record)
+                        scene.inject(record, clock.millis)
+                        pointerLog?.phase = "prepare"
+                    }
                     "capture" -> {
                         require(stage == null && record.size == 4 && record[2].toLong() == ns)
                         stage = record[3].also { require(it.matches(Regex("[a-zA-Z0-9]+"))) }
@@ -203,9 +331,15 @@ private fun playControls(folder: File, name: String, page: Int, route: String) {
                     else -> error("Unexpected trace record in $name: $record")
                 }
             }
+            pointerLog?.rendering()
             scene.render(ns).use { image ->
+                pointerLog?.phase = "capture"
                 if (stage != null) {
-                    if (point != null) {
+                    if (picker) {
+                        val readings = folder.resolve("picker-values.tsv")
+                        if (!readings.exists()) readings.writeText("capture\tselected\tleft\ttop\tright\tbottom\n")
+                        readings.appendText("$name-$stage\t${scene.pickerReading(pickerPresses, minutePresses)}\n")
+                    } else if (point != null) {
                         val id = scene.preferenceTarget(point, disabled)
                         if (editorId == null) editorId = id
                         check(editorId == id) { "$name-$stage: preference editor changed" }
@@ -231,7 +365,12 @@ private fun playControls(folder: File, name: String, page: Int, route: String) {
             }
         }
     } finally {
-        scene.close()
+        pointerLog?.phase = "close"
+        try {
+            scene.close()
+        } finally {
+            pointerLog?.flush()
+        }
     }
 }
 

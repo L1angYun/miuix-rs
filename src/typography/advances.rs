@@ -155,8 +155,10 @@ fn shape(font: &FontData, text: &str) -> Option<Run> {
     })
 }
 
+const MAX_SHAPED_BYTES: usize = 4096;
+
 fn shaped(ui: &Ui, font: &egui::FontId, text: &str) -> Option<Run> {
-    if text.len() > 4096 {
+    if text.len() > MAX_SHAPED_BYTES {
         return None;
     }
     let face = super::face_metrics(ui.ctx(), font)?.data.upgrade()?;
@@ -295,9 +297,18 @@ fn tracking(ui: &Ui, font: &egui::FontId, text: &str, positions: &Arc<[Placed]>)
     slot
 }
 
-pub(super) fn append(ui: &Ui, text: &str, format: &TextFormat, job: &mut LayoutJob) {
+pub(super) fn append(
+    ui: &Ui,
+    face: Option<&Arc<FontData>>,
+    text: &str,
+    format: &TextFormat,
+    job: &mut LayoutJob,
+) {
     let font = &format.font_id;
-    let Some(Run { positions, .. }) = shaped(ui, font, text) else {
+    let run = face
+        .filter(|_| text.len() <= MAX_SHAPED_BYTES)
+        .and_then(|face| cached(ui.ctx(), face, text));
+    let Some(Run { positions, .. }) = run else {
         job.append(text, 0., format.clone());
         return;
     };

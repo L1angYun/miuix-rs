@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from the Apache-2.0 GlassNavigationBarLayout.kt.
 
-use super::{Bar, GlassBarFilter, Motion, NavigationLayer};
+use super::{Bar, GlassBarFilter, Motion, NavigationBackdrop, NavigationLayer};
 use egui::{Id, Rect, Sense, TextureId, Ui, UiBuilder, Vec2, vec2};
 
 /// Size and animate a glass navigation capsule and its independent end action.
@@ -15,7 +15,7 @@ pub struct GlassNavigationLayout {
     size: Vec2,
     gap: f32,
     limit: f32,
-    texture: Option<TextureId>,
+    texture: Option<NavigationBackdrop>,
     filter: Option<GlassBarFilter>,
 }
 
@@ -50,7 +50,15 @@ impl GlassNavigationLayout {
 
     /// Keep samples attached to the screen as the action scales.
     pub fn backdrop_texture(mut self, texture: TextureId) -> Self {
-        self.texture = Some(texture);
+        self.texture = Some(NavigationBackdrop::Screen(texture));
+        self
+    }
+
+    /// Sample the action's full-size surface at its displayed top-left,
+    /// then scale it with the action as in Miuix's LayerBackdrop. Use
+    /// [Self::backdrop_texture] for screen-locked sampling instead.
+    pub fn layer_backdrop_texture(mut self, texture: TextureId) -> Self {
+        self.texture = Some(NavigationBackdrop::Layer(texture));
         self
     }
 
@@ -223,6 +231,61 @@ mod tests {
 
     fn group() -> GlassNavigationLayout {
         GlassNavigationLayout::new("test", Vec2::splat(54.)).capsule_max_width(344.)
+    }
+
+    #[test]
+    fn the_action_layer_uses_its_moving_origin_and_full_source_span() {
+        let ctx = Context::default();
+        let texture = TextureId::User(818);
+        let screen = Rect::from_min_size(egui::pos2(3., 7.), vec2(400., 200.));
+        let panel = Rect::from_min_size(egui::pos2(28., 28.), vec2(300., 54.));
+        let sample = |time, visible| {
+            let out = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        group().layer_backdrop_texture(texture).show_at(
+                            ui,
+                            panel,
+                            visible,
+                            |_| {},
+                            |ui| {
+                                let uv = Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.));
+                                ui.painter().image(
+                                    texture,
+                                    ui.max_rect(),
+                                    uv,
+                                    egui::Color32::WHITE,
+                                );
+                            },
+                        );
+                    });
+                },
+            );
+            ctx.tessellate(out.shapes, out.pixels_per_point)
+                .into_iter()
+                .find_map(|job| match job.primitive {
+                    egui::epaint::Primitive::Mesh(m) if m.texture_id == texture => Some(m),
+                    _ => None,
+                })
+                .expect("retained trailing texture")
+        };
+        let full = sample(0., true).calc_bounds();
+        sample(0.01, false);
+        let mesh = sample(0.06, false);
+        let scaled = mesh.calc_bounds();
+        assert!(scaled.width() > 0. && scaled.width() < full.width());
+        assert!(scaled.center().distance(full.center()) < 0.001);
+        for v in mesh.vertices {
+            let source = screen.min + v.uv.to_vec2() * screen.size();
+            let local = (v.pos - scaled.min) / scaled.size();
+            let expected = scaled.min + local * full.size();
+            assert!(source.distance(expected) < 0.001);
+        }
     }
 
     #[test]

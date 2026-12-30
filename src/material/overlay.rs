@@ -1,19 +1,20 @@
 // Copyright 2026, compose-miuix-ui contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Adapted from GlassOverlays.kt and EdgeStrokeDrawing.kt (Apache-2.0).
+// Adapted from GlassOverlays.kt, EdgeStrokeDrawing.kt and EdgeStrokeModifier.kt (Apache-2.0).
 
 //! Cache the immutable shadow and edge rings and at most one faded copy.
 //! Keep the live backdrop, fill, content and feedback out of these slots.
 
 use super::{EdgeStroke, GlassShadow, GlassShape, GlassSurface};
-use egui::{Mesh, Painter, Pos2, Rect, Shape, cache::ComputerMut};
+use crate::EdgeBlendMode;
+use egui::{Mesh, Painter, Pos2, Rect, Response, Shape, Ui, Widget, cache::ComputerMut};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Layer {
     Hollow,
     Shadow(GlassShadow),
-    Stroke(EdgeStroke),
+    Stroke(EdgeStroke, EdgeBlendMode),
 }
 
 impl Layer {
@@ -21,14 +22,19 @@ impl Layer {
         match self {
             Self::Hollow => GlassSurface::hollow_shadow(path, density),
             Self::Shadow(shadow) => shadow.mesh(path, density, alpha),
-            Self::Stroke(stroke) => {
-                crate::glass_effect::lighting(path, rect, density, alpha, Some(stroke), None)
+            Self::Stroke(stroke, blend) => {
+                let mut mesh =
+                    crate::glass_effect::lighting(path, rect, density, alpha, Some(stroke), None);
+                blend.apply_to_stroke(&mut mesh);
+                mesh
             }
         }
     }
 
     fn can_fade(self) -> bool {
-        let Self::Stroke(s) = self else { return true };
+        let Self::Stroke(s, _) = self else {
+            return true;
+        };
         // Overbright additive lights must be scaled before 8-bit saturation.
         // Each normalized light contributes at most its own intensity.
         (0..3).all(|i| {
@@ -100,9 +106,21 @@ impl GlassSurface {
         path: &[Pos2],
         layer: Layer,
     ) -> Option<Shape> {
+        self.cached_overlay(painter, rect, layer, |density, alpha| {
+            layer.build(path, rect, density, alpha)
+        })
+    }
+
+    fn cached_overlay(
+        self,
+        painter: &Painter,
+        rect: Rect,
+        layer: Layer,
+        build: impl FnOnce(f32, f32) -> Mesh,
+    ) -> Option<Shape> {
         let density = painter.pixels_per_point();
         let alpha = if layer.can_fade() { 1. } else { self.alpha };
-        let build = || layer.build(path, rect, density, alpha);
+        let build = || build(density, alpha);
         let mesh = if self.fallback_shape.is_some() {
             // A host callback can change its path without changing identity.
             let mut mesh = build();
@@ -120,7 +138,7 @@ impl GlassSurface {
                 rect.bottom(),
                 density,
             ];
-            let key = (bounds.map(f32::to_bits), matches!(layer, Layer::Stroke(_)));
+            let key = (bounds.map(f32::to_bits), matches!(layer, Layer::Stroke(..)));
             let style = Style {
                 shape: self.shape,
                 rtl: self.rtl.unwrap_or_default(),
@@ -144,5 +162,77 @@ impl GlassSurface {
             return None;
         }
         Some(Shape::Mesh(mesh))
+    }
+}
+
+impl GlassShape {
+    /// Light an existing rectangle without painting a body, clipping content
+    /// or adding a hit target. Call after painting the underlying content.
+    /// The outline follows this shape's extension and logical corners.
+    /// Reuses the mesh while the geometry and lighting remain unchanged.
+    pub fn draw_edge_stroke(
+        self,
+        ui: &Ui,
+        rect: Rect,
+        stroke: EdgeStroke,
+        alpha: f32,
+        blend: EdgeBlendMode,
+    ) {
+        if !rect.is_finite()
+            || !rect.is_positive()
+            || !stroke.width.is_finite()
+            || stroke.width <= 0.
+            || !alpha.is_finite()
+            || alpha <= 0.
+            || !ui.is_rect_visible(rect)
+        {
+            return;
+        }
+        let rtl = crate::controls::reading_rtl(ui);
+        let surface = GlassSurface::new()
+            .shape(self)
+            .right_to_left(rtl)
+            .surface_alpha(alpha);
+        let layer = Layer::Stroke(stroke, blend);
+        if let Some(edge) = surface.cached_overlay(ui.painter(), rect, layer, |density, alpha| {
+            let path = self.contour(rect, rtl);
+            layer.build(&path, rect, density, alpha)
+        }) {
+            ui.painter().add(edge);
+        }
+    }
+
+    /// Draw a widget and read its edge and opacity from its final response.
+    /// Returning `None` skips the opacity callback and leaves the widget alone.
+    /// The widget keeps its own layout, input and clipping.
+    ///
+    /// ```
+    /// # fn example(ui: &mut egui::Ui) {
+    /// use miuix::{EdgeBlendMode, EdgeStroke, GlassShape};
+    /// let dark = ui.visuals().dark_mode;
+    /// let response = GlassShape::new(8.).edge_stroke_with(
+    ///     ui,
+    ///     egui::Button::new("Files"),
+    ///     EdgeBlendMode::Plus,
+    ///     |_| Some(EdgeStroke::middle(dark)),
+    ///     |r| if r.is_pointer_button_down_on() { 1. } else { 0.5 },
+    /// );
+    /// # }
+    /// ```
+    pub fn edge_stroke_with(
+        self,
+        ui: &mut Ui,
+        widget: impl Widget,
+        blend: EdgeBlendMode,
+        stroke: impl FnOnce(&Response) -> Option<EdgeStroke>,
+        alpha: impl FnOnce(&Response) -> f32,
+    ) -> Response {
+        let response = ui.add(widget);
+        if ui.is_rect_visible(response.rect)
+            && let Some(edge) = stroke(&response)
+        {
+            self.draw_edge_stroke(ui, response.rect, edge, alpha(&response), blend);
+        }
+        response
     }
 }

@@ -3,6 +3,18 @@
 use super::{ControlFlow, Duration, FrameWake, Instant, Repaint, StartCause, Visibility};
 
 #[test]
+fn idle_observation_includes_delayed_repaints_but_excludes_acquisition_retries() {
+    let now = Instant::now();
+    let mut repaint = Repaint::default();
+    assert!(repaint.can_observe_idle(now));
+    repaint.next = Some(now + Duration::from_secs(1));
+    assert!(repaint.can_observe_idle(now));
+    assert!(!repaint.can_observe_idle(now + Duration::from_secs(1)));
+    repaint.timed_out(now, (Default::default(), false), None);
+    assert!(!repaint.can_observe_idle(now));
+}
+
+#[test]
 fn due_animation_wakes_once_without_turning_the_next_timer_into_a_poll() {
     let mut wake = FrameWake::default();
     let start = Instant::now();

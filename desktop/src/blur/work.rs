@@ -16,6 +16,7 @@ pub(in crate::gpu) enum Filter {
 
 pub(in crate::gpu) trait Recorder {
     fn draw(&mut self, filter: Filter, extent: [u32; 2]);
+    fn upload(&mut self, _jobs: &[egui::ClippedPrimitive]) {}
     fn scene(&mut self, _prefix: usize, _reused: Option<usize>) {}
 }
 
@@ -37,6 +38,9 @@ struct Draws {
 #[derive(Default)]
 pub(in crate::gpu) struct Counts {
     texture_pixels: u64,
+    mesh_jobs: u64,
+    mesh_vertices: u64,
+    mesh_indices: u64,
     scene_requests: u64,
     scene_resumes: u64,
     scene_prefix_jobs: u64,
@@ -48,6 +52,18 @@ pub(in crate::gpu) struct Counts {
 }
 
 impl Recorder for Counts {
+    // Mirror egui-wgpu's update_buffers totals. A mesh is uploaded once,
+    // even when its scissor is empty or multiple passes reuse its prefix.
+    fn upload(&mut self, jobs: &[egui::ClippedPrimitive]) {
+        for job in jobs {
+            if let egui::epaint::Primitive::Mesh(mesh) = &job.primitive {
+                self.mesh_jobs += 1;
+                self.mesh_vertices += mesh.vertices.len() as u64;
+                self.mesh_indices += mesh.indices.len() as u64;
+            }
+        }
+    }
+
     // Draw-list lengths, before the GPU-specific clip and batching decisions.
     // Do not traverse meshes or read any textures to compute these counters.
     fn scene(&mut self, prefix: usize, reused: Option<usize>) {
@@ -97,7 +113,7 @@ impl Counts {
         self.texture_pixels = total;
     }
 
-    pub fn fields(&self) -> [(&'static str, u64); 13] {
+    pub fn fields(&self) -> [(&'static str, u64); 16] {
         [
             ("blur_texture_pixels", self.texture_pixels),
             ("shared_draws", self.shared.count),
@@ -112,6 +128,9 @@ impl Counts {
             ("scene_resumes", self.scene_resumes),
             ("scene_prefix_jobs", self.scene_prefix_jobs),
             ("scene_reused_jobs", self.scene_reused_jobs),
+            ("mesh_jobs", self.mesh_jobs),
+            ("mesh_vertices", self.mesh_vertices),
+            ("mesh_indices", self.mesh_indices),
         ]
     }
 }
@@ -121,6 +140,25 @@ mod tests {
     use super::*;
     use crate::gpu::{Gpu, Result};
     use egui::{Color32, Pos2, Rect, pos2, vec2};
+
+    #[test]
+    fn one_mesh_upload_counts_both_quads_regardless_of_capture_replays() {
+        let mut mesh = egui::Mesh::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(10., 20.));
+        mesh.add_colored_rect(rect, Color32::WHITE);
+        mesh.add_colored_rect(rect, Color32::BLACK);
+        let mut counts = Counts::default();
+        counts.upload(&[egui::ClippedPrimitive {
+            clip_rect: Rect::ZERO,
+            primitive: egui::epaint::Primitive::Mesh(mesh),
+        }]);
+        counts.scene(1, None);
+        counts.scene(1, Some(1));
+        assert_eq!(
+            &counts.fields()[13..],
+            &[("mesh_jobs", 1), ("mesh_vertices", 8), ("mesh_indices", 12)]
+        );
+    }
 
     #[test]
     fn scissors_count_each_draw_in_its_own_filter() {
@@ -136,7 +174,24 @@ mod tests {
         counts.draw(Filter::Progressive, [65536, 65536]);
         assert_eq!(
             counts.fields().map(|(_, n)| n),
-            [0, 2, 36, 1, 60, 1, 80, 1, 1_u64 << 32, 4, 2, 49, 26]
+            [
+                0,
+                2,
+                36,
+                1,
+                60,
+                1,
+                80,
+                1,
+                1_u64 << 32,
+                4,
+                2,
+                49,
+                26,
+                0,
+                0,
+                0
+            ]
         );
     }
 
@@ -179,7 +234,7 @@ mod tests {
                 assert_eq!(counts.shared.count, 2);
                 assert_eq!(counts.shared.pixels, 2 * 51 * 102);
             } else {
-                assert_eq!(counts.fields().map(|(_, n)| n), [0; 13]);
+                assert_eq!(counts.fields().map(|(_, n)| n), [0; 16]);
             }
         }
         Ok(())

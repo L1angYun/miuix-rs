@@ -20,6 +20,7 @@ struct Scene {
     wrap: bool,
     drag_only: bool,
     remeasure: bool,
+    clipped: bool,
     pitch: f32,
     range: RangeInclusive<i32>,
 }
@@ -40,6 +41,7 @@ impl Scene {
             wrap: false,
             drag_only: false,
             remeasure: false,
+            clipped: false,
             pitch: 40.,
             range: 0..=10,
         };
@@ -61,6 +63,9 @@ impl Scene {
             |ctx| {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     ui.style_mut().animation_time = 0.3;
+                    if self.clipped {
+                        ui.set_clip_rect(Rect::NOTHING);
+                    }
                     let before = self.value;
                     let mut picker = NumberPicker::new(&mut self.value, self.range.clone());
                     if self.drag_only {
@@ -140,7 +145,7 @@ impl Scene {
     fn flick(&mut self, pixels: f32) {
         let pos = self.drag(pixels);
         self.frame(vec![button(pos, false)]);
-        assert!(self.changes.is_empty());
+        assert_eq!(self.changes.last(), Some(&self.value));
     }
 
     fn wheel(&mut self, pixels: f32, packets: usize) -> f32 {
@@ -207,8 +212,8 @@ fn drag_only_mouse_press_neither_selects_a_row_nor_stops_a_fling() {
     s.down(below);
     s.idle(3);
     s.frame(vec![button(below, false)]);
-    s.assert_rest(7, &[7]);
-    assert_eq!(s.ticks, 2);
+    s.assert_rest(8, &[8]);
+    assert_eq!(s.ticks, 3);
 }
 
 #[test]
@@ -235,8 +240,8 @@ fn a_touch_tap_does_not_select_the_adjacent_row_or_catch_a_fling() {
         ]);
         s.frame(events);
         if fling {
-            s.assert_rest(7, &[7]);
-            assert_eq!(s.ticks, 2);
+            s.assert_rest(8, &[8]);
+            assert_eq!(s.ticks, 3);
         } else {
             s.assert_rest(5, &[]);
             assert_eq!(s.ticks, 0);
@@ -261,14 +266,14 @@ fn cancelling_a_touch_before_drag_capture_preserves_the_previous_fling() {
         ]);
         s.frame(vec![touch(egui::TouchPhase::Cancel, at)]);
         s.frame(vec![button(at, false), Event::PointerGone]);
-        assert!(s.changes.is_empty());
-        s.assert_rest(7, &[7]);
-        assert_eq!(s.ticks, 2);
+        assert_eq!(s.changes, [8]);
+        s.assert_rest(8, &[8]);
+        assert_eq!(s.ticks, 3);
     }
 }
 
 #[test]
-fn touch_drag_still_previews_and_commits_after_a_short_hold() {
+fn touch_drag_reports_each_row_after_a_short_hold() {
     let mut s = Scene::new(5);
     let at = s.center;
     let end = at - vec2(0., s.pitch);
@@ -284,7 +289,7 @@ fn touch_drag_still_previews_and_commits_after_a_short_hold() {
     ]);
     s.idle(12);
     assert_eq!(s.ticks, 1);
-    assert!(s.changes.is_empty());
+    assert_eq!(s.changes, [6]);
     s.frame(vec![
         touch(egui::TouchPhase::End, end),
         button(end, false),
@@ -316,7 +321,7 @@ fn leaving_a_dragged_wheel_keeps_keyboard_focus_without_a_pointer_outline() {
 }
 
 #[test]
-fn catching_a_fling_keeps_the_visible_fraction_without_an_intermediate_commit() {
+fn catching_a_fling_keeps_the_visible_fraction_and_reports_the_caught_row() {
     let mut s = Scene::new(5);
     s.flick(-16.);
     assert!((s.y(5) + 16.).abs() < 0.01);
@@ -324,8 +329,8 @@ fn catching_a_fling_keeps_the_visible_fraction_without_an_intermediate_commit() 
     assert!((s.y(6) - 12.).abs() < 0.01);
     s.idle(12);
     s.frame(vec![button(pos, false)]);
-    assert!(s.changes.is_empty());
-    s.assert_rest(6, &[6]);
+    assert_eq!(s.changes, [8, 5, 6]);
+    s.assert_rest(6, &[8, 5, 6]);
 }
 
 #[test]
@@ -335,7 +340,7 @@ fn reversing_the_wheel_at_a_bound_cancels_the_fling_then_hands_off() {
     assert!((s.y(10) - 16.).abs() < 0.01);
     assert_eq!(s.wheel(-5., 8), 0.);
     assert_eq!(s.wheel(-5., 8), -40.);
-    s.assert_rest(10, &[]);
+    s.assert_rest(10, &[7, 10]);
 }
 
 #[test]
@@ -347,9 +352,10 @@ fn rolling_while_holding_an_interrupted_fling_does_not_commit_a_second_click_on_
         }
         s.down(s.center);
         assert_eq!(s.wheel(-5., 8), 0.);
-        assert_eq!(s.changes, [6]);
+        let expected: &[i32] = if fling { &[8, 5, 6] } else { &[6] };
+        assert_eq!(s.changes, expected);
         s.frame(vec![button(s.center, false)]);
-        s.assert_rest(6, &[6]);
+        s.assert_rest(6, expected);
     }
 }
 
@@ -377,18 +383,23 @@ fn fractional_trackpad_packets_do_not_restart_an_existing_snap() {
 }
 
 #[test]
-fn a_half_row_release_commits_at_the_float_spring_threshold() {
+fn a_half_row_commits_before_release_and_uses_the_float_spring_threshold() {
     for (start, wrap, target) in [(5, false, 6), (10, true, 0)] {
         let mut s = Scene::new(start);
         s.wrap = wrap;
         s.idle(1);
         let end = s.drag(-s.pitch / 2.);
+        assert_eq!(s.changes, [target]);
         s.idle(12);
         s.frame(vec![button(end, false)]);
-        // A critically damped spring from 0.5 rows reaches 0.01 at
-        // 292 ms. At 60 Hz the first settled frame is number 18.
+        // Even a stationary lift runs the zero-distance decay first.
+        // The spring starts on the next frame, still at half a row.
+        assert!((s.y(target) - s.pitch * 0.5).abs() < 0.01);
+        s.idle(1);
+        assert!((s.y(target) - s.pitch * 0.5).abs() < 0.01);
+        // The same 292 ms threshold falls 18 frames after spring start.
         s.idle(17);
-        assert!(s.changes.is_empty());
+        assert_eq!(s.changes, [target]);
         assert!(s.y(target) > 0.);
         s.idle(1);
         assert_eq!(s.changes, [target]);
@@ -462,15 +473,15 @@ fn a_smoothed_wheel_tail_is_not_a_new_wheel_gesture_during_a_tap() {
 }
 
 #[test]
-fn losing_a_hold_during_a_fling_settles_the_preview_before_committing() {
+fn losing_a_hold_during_a_fling_retains_the_caught_row() {
     let mut s = Scene::new(5);
     s.flick(-48.);
     assert!((s.y(6) + 8.).abs() < 0.01);
     s.down(s.center);
     let outside = s.center + vec2(240., 0.);
     s.frame(vec![Event::PointerMoved(outside), button(outside, false)]);
-    assert!(s.changes.is_empty());
-    s.assert_rest(6, &[6]);
+    assert_eq!(s.changes, [6, 10, 6]);
+    s.assert_rest(6, &[6, 10, 6]);
 }
 
 #[test]
@@ -481,22 +492,25 @@ fn changing_month_drops_the_day_preview_and_clamps_the_bound_only_once() {
     s.value = 31;
     s.range = 1..=31;
     s.idle(1);
-    s.flick(48.);
+    let pos = s.drag(48.);
+    s.idle(12);
+    s.frame(vec![button(pos, false)]);
+    assert_eq!(s.changes, [30]);
     assert!((s.y(30) - 8.).abs() < 0.01);
     s.range = 1..=29;
     s.idle(1);
     assert_eq!(s.value, 29);
     assert!(s.y(29).abs() < 0.01);
-    let end = s.drag(80.);
+    let end = s.drag(12.);
     s.range = 1..=28;
     s.idle(1);
     s.frame(vec![button(end, false)]);
     s.range = 1..=31;
-    s.assert_rest(28, &[29, 28]);
+    s.assert_rest(28, &[30, 29, 28]);
 }
 
 #[test]
-fn closing_a_minute_picker_drops_its_wrapping_fling_before_reopening() {
+fn closing_a_minute_picker_keeps_the_target_and_discards_the_animation() {
     use egui::cache::CacheTrait;
     let mut s = Scene::new(5);
     s.value = 59;
@@ -510,8 +524,88 @@ fn closing_a_minute_picker_drops_its_wrapping_fling_before_reopening() {
     assert_eq!(cached(&s.ctx), 1);
     let _ = s.ctx.run(RawInput::default(), |_| {});
     assert_eq!(cached(&s.ctx), 0);
-    s.assert_rest(59, &[]);
+    s.assert_rest(9, &[0, 9]);
     assert_eq!(s.ticks, 1);
+}
+
+#[test]
+fn clipping_a_fling_or_spring_retires_the_preview_and_stops_repainting() {
+    for fling in [true, false] {
+        let mut s = Scene::new(5);
+        let target = if fling {
+            s.flick(-16.);
+            8
+        } else {
+            s.wheel(-5., 8);
+            6
+        };
+        s.idle(3);
+        assert_eq!(s.changes, [target]);
+        assert!(s.y(6).abs() > 0.01);
+        assert!(s.ctx.has_requested_repaint());
+
+        // Keep presenting the same widget. egui grants one extra frame
+        // after the last immediate repaint request, even without input.
+        s.clipped = true;
+        s.idle(2);
+        assert!(s.labels.is_empty());
+        assert!(
+            !s.ctx.has_requested_repaint(),
+            "{:?}",
+            s.ctx.repaint_causes()
+        );
+
+        // Neither motion would have finished in this time on screen.
+        s.clipped = false;
+        s.idle(1);
+        assert_eq!(s.value, target);
+        assert!(s.y(target).abs() < 0.01);
+        s.assert_rest(target, &[target]);
+    }
+}
+
+#[test]
+fn a_pending_press_on_a_clipped_fling_cannot_drive_repaints() {
+    let mut s = Scene::new(5);
+    s.drag_only = true;
+    s.flick(-16.);
+    s.down(s.center);
+    // With no movement past slop the press has not caught the fling.
+    assert_eq!(s.changes, [8]);
+    s.clipped = true;
+    s.idle(2);
+    assert!(s.labels.is_empty());
+    assert!(
+        !s.ctx.has_requested_repaint(),
+        "{:?}",
+        s.ctx.repaint_causes()
+    );
+    s.frame(vec![button(s.center, false), Event::PointerGone]);
+    s.clipped = false;
+    s.idle(1);
+    assert!(s.y(8).abs() < 0.01);
+    assert_eq!(s.changes, [8]);
+}
+
+#[test]
+fn a_captured_drag_keeps_its_fraction_when_clipped_and_released_outside() {
+    let mut s = Scene::new(5);
+    let end = s.drag(-16.);
+    assert!(s.changes.is_empty());
+    s.clipped = true;
+    s.idle(2);
+    // Neither move crosses half a 40-point row on its own. Only the
+    // captured drag can combine them after leaving the wheel horizontally.
+    let outside = end + vec2(220., -8.);
+    s.frame(vec![Event::PointerMoved(outside)]);
+    assert!(s.labels.is_empty());
+    assert_eq!(s.changes, [6]);
+    s.idle(12);
+    s.frame(vec![button(outside, false), Event::PointerGone]);
+    s.clipped = false;
+    s.idle(1);
+    assert!(s.y(6).abs() < 0.01);
+    s.assert_rest(6, &[6]);
 }
 
 #[test]
@@ -527,7 +621,7 @@ fn changing_the_bound_value_during_a_drag_or_fling_discards_the_old_preview() {
         if !released {
             s.frame(vec![button(end, false)]);
         }
-        s.assert_rest(3, &[]);
+        s.assert_rest(3, if released { &[6, 10] } else { &[6] });
         assert_eq!(s.ticks, 1);
     }
 }
@@ -588,7 +682,7 @@ fn each_coalesced_move_clamps_before_reversing_or_wrapping() {
                 Event::PointerMoved(s.center + vec2(0., 2. * sign * s.pitch)),
                 Event::PointerMoved(end),
             ]);
-            assert!(s.changes.is_empty());
+            assert_eq!(s.changes, [expected]);
             assert!(s.y(expected).abs() < 0.01);
             assert_eq!(s.ticks, 1);
             s.idle(12);
@@ -617,7 +711,7 @@ fn each_coalesced_move_clamps_before_reversing_or_wrapping() {
 }
 
 #[test]
-fn braking_drag_uses_the_final_move_tangent_and_commits_after_snap() {
+fn braking_drag_uses_the_final_move_tangent_and_commits_at_release() {
     // NumberPicker at 60 Hz and 1.75 px/point. DOWN is at 116 ms, then an
     // idle frame and five MOVE events at 150, 166, 183, 200 and 216 ms.
     // The last MOVE repeats the coordinate. UP at 233 ms adds no sample.
@@ -625,8 +719,10 @@ fn braking_drag_uses_the_final_move_tangent_and_commits_after_snap() {
     for step in [-1, 1] {
         let mut s = Scene::new(5);
         s.drag_only = true;
+        s.ctx.set_pixels_per_point(density);
         s.pitch = 42.;
         s.idle(5);
+        assert_eq!(s.ctx.pixels_per_point(), density);
         s.down(s.center);
         s.idle(1);
         let mut end = s.center;
@@ -635,26 +731,38 @@ fn braking_drag_uses_the_final_move_tangent_and_commits_after_snap() {
             s.frame(vec![Event::PointerMoved(end)]);
         }
         s.frame(vec![button(end, false)]);
-        // Endpoint derivative of the quadratic fit to these six samples,
-        // in px/s. The frame-window average here would be 770 px/s.
-        let speed = 520.81445_f32;
+        // With no active header the only repeated sample comes from a
+        // row replacement at 47 px. This is the measured Desktop result
+        // after the header settles, not a fit to the six raw inputs.
+        let speed = 533.610_2_f32;
         for (frames, elapsed) in [(3, 0.05_f32), (6, 0.15)] {
             s.idle(frames);
             let coast = speed * (1. - (-8.4 * elapsed).exp()) / 8.4;
             let painted = s.y(5 + step) * density * step as f32;
-            assert!((painted - (s.pitch * density - 77. - coast)).abs() < 0.02);
-            assert!(s.changes.is_empty());
+            // The first drag delta excludes the mouse slop in px.
+            let expected = s.pitch * density - (77. - 0.125) - coast;
+            assert!((painted - expected).abs() < 0.02, "{painted} vs {expected}");
+            assert_eq!(s.changes, [5 + step, 5 + 2 * step]);
         }
-        s.idle(39);
         let target = 5 + 2 * step;
-        assert_eq!(s.changes, [target]);
+        // The 510 ms decay finishes 31 frames after UP. The first
+        // spring frame preserves that residual before the 50 ms sample.
+        s.idle(22);
+        let rest = s.y(target);
+        assert!(rest.abs() > 1.);
+        s.idle(1);
+        assert!((s.y(target) - rest).abs() < 0.01);
+        s.idle(3);
+        assert!((s.y(target) - rest * 2. / std::f32::consts::E).abs() < 0.01);
+        s.idle(13);
+        assert_eq!(s.changes, [5 + step, target]);
         assert!(s.y(target).abs() < 0.01);
     }
 }
 
 #[test]
 fn hover_motion_after_pointer_up_does_not_change_release_velocity() {
-    for (pixels, idle, target, ticks) in [(-16., 0, 7, 2), (-40., 12, 6, 1)] {
+    for (pixels, idle, target, ticks) in [(-16., 0, 8, 3), (-40., 12, 6, 1)] {
         let mut s = Scene::new(5);
         let end = s.drag(pixels);
         s.idle(idle);
@@ -681,7 +789,7 @@ fn a_horizontal_swipe_cannot_become_a_vertical_fling() {
 }
 
 #[test]
-fn previewing_another_row_then_returning_does_not_fire_a_change() {
+fn selecting_another_row_then_returning_fires_both_changes() {
     let mut s = Scene::new(5);
     s.drag(-45.);
     assert_eq!(s.ticks, 1);
@@ -690,7 +798,7 @@ fn previewing_another_row_then_returning_does_not_fire_a_change() {
     assert_eq!(s.ticks, 2);
     s.idle(12);
     s.frame(vec![button(s.center, false)]);
-    s.assert_rest(5, &[]);
+    s.assert_rest(5, &[6, 5]);
     assert_eq!(s.ticks, 2);
 }
 
@@ -706,7 +814,7 @@ fn drag_feedback_follows_the_nearest_row_after_clamping_or_wrapping() {
         s.frame(vec![Event::PointerMoved(end)]);
         let count = usize::from(wrap);
         assert_eq!(s.ticks, count);
-        assert!(s.changes.is_empty());
+        assert_eq!(s.changes.len(), count);
         s.idle(12);
         s.frame(vec![button(end, false)]);
         s.idle(100);
@@ -716,16 +824,16 @@ fn drag_feedback_follows_the_nearest_row_after_clamping_or_wrapping() {
 }
 
 #[test]
-fn a_free_fling_commits_once_after_snap_and_stays_settled() {
+fn a_free_fling_commits_once_on_release_and_stays_settled() {
     let mut s = Scene::new(5);
     s.flick(-16.);
     assert_eq!(s.ticks, 0);
     s.idle(8);
-    assert!(s.changes.is_empty());
+    assert_eq!(s.changes, [8]);
     assert!(s.ticks > 0);
     assert!(s.y(6) < 0.);
-    s.assert_rest(7, &[7]);
-    assert_eq!(s.ticks, 2);
+    s.assert_rest(8, &[8]);
+    assert_eq!(s.ticks, 3);
 }
 
 #[test]
@@ -748,26 +856,36 @@ fn slow_release_can_still_coast_past_half_a_row() {
         let mut s = Scene::new(5);
         let end = s.drag(sign * 17.) + vec2(0., sign * 2.);
         s.idle(12);
+        s.frame(vec![Event::PointerMoved(end - vec2(0., sign))]);
         s.frame(vec![Event::PointerMoved(end)]);
         s.frame(vec![button(end, false)]);
-        assert!(s.changes.is_empty());
+        assert_eq!(s.changes, [target]);
         s.assert_rest(target, &[target]);
     }
 }
 
 #[test]
-fn focus_reports_the_committed_value_until_the_drag_finishes() {
+fn focus_reports_the_current_selection_before_release() {
     let mut s = Scene::new(5);
     let pos = s.drag(-40.);
     assert!(s.y(6).abs() < 0.01);
     let info = s.info.as_ref().unwrap();
-    assert_eq!(info.value, Some(5.));
-    assert_eq!(info.label.as_deref(), Some("5, 0 - 10"));
-    s.idle(12);
-    s.frame(vec![button(pos, false)]);
-    let info = s.info.as_ref().unwrap();
     assert_eq!(info.value, Some(6.));
     assert_eq!(info.label.as_deref(), Some("6, 0 - 10"));
+    s.idle(12);
+    s.frame(vec![button(pos, false)]);
+    assert_eq!(s.changes, [6]);
+    assert!(s.info.is_none(), "release repeated the accessibility event");
+    s.frame(vec![Event::Key {
+        key: Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    let info = s.info.as_ref().unwrap();
+    assert_eq!(info.value, Some(7.));
+    assert_eq!(info.label.as_deref(), Some("7, 0 - 10"));
 }
 
 #[test]
@@ -903,12 +1021,261 @@ fn interrupted_drags_never_restart_on_stale_movement_or_release() {
         s.frame(vec![Event::PointerMoved(end)]);
         s.frame(vec![button(end, false)]);
         s.idle(100);
-        assert!(s.changes.is_empty(), "{interruption}: {:?}", s.changes);
-        assert_eq!(s.value, 5);
-        assert!(s.y(5).abs() < 0.01);
+        assert_eq!(s.changes, [6], "{interruption}");
+        assert_eq!(s.value, 6);
+        assert!(s.y(6).abs() < 0.01);
         let next = s.center + vec2(0., s.pitch);
         s.down(next);
         s.frame(vec![button(next, false)]);
-        s.assert_rest(6, &[6]);
+        s.assert_rest(7, &[6, 7]);
+    }
+}
+
+#[test]
+fn layout_moves_track_the_real_header_and_the_newly_visible_rows() {
+    // c27bc93 Compose Desktop. Replay the same mouse drag while the
+    // transparent compact title is aligning, then after it settles. A
+    // layout refresh repeats the last timestamp and changes LSQ weights.
+    for (start, last_y, expected) in [(18, 485., 22), (39, 485., 21), (18, 529., 18)] {
+        let ctx = Context::default();
+        crate::Colors::fixed(false).apply(&ctx);
+        let mut minute = 30;
+        let point = |y| egui::pos2(532., y) / 1.75;
+        for frame in 0..=start + 6 {
+            let events = match frame - start {
+                -1 => vec![Event::PointerMoved(point(277.))],
+                0 => vec![button(point(277.), true)],
+                2 => vec![Event::PointerMoved(point(333.))],
+                3 => vec![Event::PointerMoved(point(396.))],
+                4 => vec![Event::PointerMoved(point(462.))],
+                5 => vec![Event::PointerMoved(point(last_y))],
+                6 => vec![button(point(last_y), false)],
+                _ => vec![],
+            };
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / 1.75)),
+                time: Some(f64::from(frame) / 60.),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&raw.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(1.75);
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let view = ui.max_rect();
+                    ui.add_space(120.);
+                    let response = ui.add(
+                        NumberPicker::new(&mut minute, 0..=59)
+                            .wrap_around(true)
+                            .click_to_select(false),
+                    );
+                    assert!(response.rect.contains(point(277.)));
+                    let mut header =
+                        ui.new_child(egui::UiBuilder::new().id_salt("header").max_rect(view));
+                    crate::GlassTopAppBar::new("NumberPicker").show(&mut header, |_| {}, |_| {});
+                });
+            });
+        }
+        assert_eq!(minute, expected, "press at {start}, last y={last_y}");
+    }
+}
+
+#[test]
+fn late_regrab_reflows_the_committed_label_before_the_next_row_change() {
+    // Two real mouse drags, including MOVE events at repeated coordinates.
+    // The compact title has stopped by the second DOWN. At the catch the
+    // wheel still shows 17, but the previous prediction was 18.
+    let ctx = Context::default();
+    crate::Colors::fixed(false).apply(&ctx);
+    let point = |y| egui::pos2(188., y) / 1.75;
+    let mut hour = 16;
+    for frame in 0..=47 {
+        let moved = |y| vec![Event::PointerMoved(point(y))];
+        let events = match frame {
+            30 => moved(485.),
+            31 => vec![button(point(485.), true)],
+            33 => moved(463.),
+            34 => moved(438.),
+            35 => moved(413.),
+            36 | 37 => moved(408.),
+            38 => vec![button(point(408.), false)],
+            39 => moved(335.),
+            40 => vec![button(point(335.), true)],
+            42 => moved(357.),
+            43 => moved(382.),
+            44 => moved(407.),
+            45 | 46 => moved(412.),
+            47 => vec![button(point(412.), false)],
+            _ => vec![],
+        };
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 1563.) / 1.75)),
+            time: Some(f64::from(frame) / 60.),
+            events,
+            ..Default::default()
+        };
+        raw.viewports
+            .get_mut(&raw.viewport_id)
+            .unwrap()
+            .native_pixels_per_point = Some(1.75);
+        let _ = ctx.run(raw, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let view = ui.max_rect();
+                ui.add_space(120.);
+                let response = ui.add(
+                    NumberPicker::new(&mut hour, 0..=23)
+                        .wrap_around(true)
+                        .click_to_select(false),
+                );
+                assert!(response.rect.contains(point(485.)));
+                assert!(response.rect.contains(point(335.)));
+                ui.label(format!("Selected {hour:02}∶30"));
+                let mut header =
+                    ui.new_child(egui::UiBuilder::new().id_salt("header").max_rect(view));
+                crate::GlassTopAppBar::new("NumberPicker").show(&mut header, |_| {}, |_| {});
+            });
+        });
+        match frame {
+            38..=41 => assert_eq!(hour, 18),
+            42 | 43 => assert_eq!(hour, 17),
+            44..=46 => assert_eq!(hour, 16),
+            47 => assert_eq!(hour, 15),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn half_row_ties_preserve_touch_and_clickable_mouse_displacement() {
+    use egui::TouchPhase;
+    for (finger, drag_only, crosses) in [
+        (false, false, true),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        let mut s = Scene::new(5);
+        s.drag_only = drag_only;
+        s.remeasure = true;
+        let from = s.center;
+        let to = from - vec2(0., s.pitch * 0.5);
+        let mut down = vec![Event::PointerMoved(from), button(from, true)];
+        let mut movement = vec![Event::PointerMoved(to)];
+        let mut up = vec![button(to, false)];
+        if finger {
+            down.insert(0, touch(TouchPhase::Start, from));
+            movement.insert(0, touch(TouchPhase::Move, to));
+            up.insert(0, touch(TouchPhase::End, to));
+            up.push(Event::PointerGone);
+        }
+        s.frame(down);
+        s.frame(movement);
+        assert_eq!(s.value, if crosses { 6 } else { 5 });
+        assert_eq!(s.ticks, usize::from(crosses));
+        s.idle(3); // Expire velocity so the lift only settles the fraction.
+        s.frame(up);
+        if crosses {
+            s.assert_rest(6, &[6]);
+        } else {
+            s.assert_rest(5, &[]);
+        }
+    }
+}
+
+#[test]
+fn picker_layout_refresh_is_mouse_only_and_once_per_frame() {
+    use egui::TouchPhase;
+    // Five distinct picker-both samples. Row replacements alone repeat
+    // the three intermediate moves. Continuous layout also repeats the
+    // press over two frames and the final move, but never adds a second
+    // refresh on a discarded pass. Touch always uses the five raw samples.
+    for (finger, header, expected_speed, expected_value) in [
+        (false, false, 5_094.393_f32, 18),
+        (false, true, 4_993.148, 18),
+        (true, false, 4_984.187, 19),
+        (true, true, 4_984.187, 19),
+    ] {
+        for clickable in [false, true] {
+            for retry in [false, true] {
+                let ctx = Context::default();
+                crate::Colors::fixed(false).apply(&ctx);
+                let mut minute = 30;
+                let point = |y| egui::pos2(532., y) / 1.75;
+                for frame in 16..=24 {
+                    let mut events = vec![];
+                    match frame {
+                        18 => {
+                            let pos = point(277.);
+                            if finger {
+                                events.push(touch(TouchPhase::Start, pos));
+                            }
+                            events.extend([Event::PointerMoved(pos), button(pos, true)]);
+                        }
+                        20..=23 => {
+                            let pos = point([333., 396., 462., 529.][frame - 20]);
+                            if finger {
+                                events.push(touch(TouchPhase::Move, pos));
+                            }
+                            events.push(Event::PointerMoved(pos));
+                        }
+                        24 => {
+                            let pos = point(529.);
+                            if finger {
+                                events.push(touch(TouchPhase::End, pos));
+                            }
+                            events.push(button(pos, false));
+                            if finger {
+                                events.push(Event::PointerGone);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let mut raw = RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            vec2(720., 1563.) / 1.75,
+                        )),
+                        time: Some(frame as f64 / 60.),
+                        events,
+                        ..Default::default()
+                    };
+                    raw.viewports
+                        .get_mut(&raw.viewport_id)
+                        .unwrap()
+                        .native_pixels_per_point = Some(1.75);
+                    let out = ctx.run(raw, |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            if header {
+                                crate::controls::schedule_pointer_refresh(ui);
+                            }
+                            ui.add_space(120.);
+                            ui.add(
+                                NumberPicker::new(&mut minute, 0..=59)
+                                    .wrap_around(true)
+                                    .click_to_select(clickable),
+                            );
+                            if retry && ctx.current_pass_index() == 0 {
+                                ctx.request_discard("Repeat the same timed pointer frame");
+                            }
+                        });
+                    });
+                    if retry {
+                        assert_eq!(out.platform_output.num_completed_passes, 2);
+                    }
+                }
+                // A duplicate refresh need not change the rounded value.
+                // Check the endpoint derivative as well as the binding.
+                let key = egui::Id::new(("miuix.number_picker.velocity", ctx.viewport_id()));
+                let (_, _, tracker) = ctx
+                    .data(|data| {
+                        data.get_temp::<(egui::Id, Option<u64>, velocity::PickerVelocity)>(key)
+                    })
+                    .unwrap();
+                assert_eq!(tracker.velocity_before_up(400), expected_speed);
+                assert_eq!(minute, expected_value);
+            }
+        }
     }
 }

@@ -4,13 +4,44 @@
 
 //! Physical springs for the cascading menu and its trigger chevron.
 
-use crate::folme_spring;
+use crate::{SpringSpec, folme_spring};
 
-// Folme parameters are (damping ratio, response in seconds).
-const PANEL_EXPAND: (f32, f32) = (0.99, 0.45);
-const PANEL_COLLAPSE: (f32, f32) = (0.95, 0.2);
-const ARROW_EXPAND: (f32, f32) = PANEL_COLLAPSE;
-const ARROW_COLLAPSE: (f32, f32) = (0.95, 0.3);
+/// Motion shared by cascading menus and custom submenu surfaces.
+///
+/// The panel and its chevron have separate springs. Use the opening or
+/// closing specification each time the submenu changes direction.
+pub struct CascadingPopupDefaults;
+
+impl CascadingPopupDefaults {
+    /// The scale of the primary panel behind a fully expanded submenu.
+    pub const PRIMARY_SHRUNK_SCALE: f32 = 0.95;
+
+    /// Rotation relative to the trigger's forward direction.
+    #[must_use]
+    pub const fn arrow_rotation_degrees(rtl: bool) -> f32 {
+        if rtl { 90. } else { -90. }
+    }
+
+    /// The submenu opens on a longer spring than the one that closes it.
+    #[must_use]
+    pub fn expand_spring<T>(expanding: bool) -> SpringSpec<T> {
+        if expanding {
+            folme_spring(0.99, 0.45, None)
+        } else {
+            folme_spring(0.95, 0.2, None)
+        }
+    }
+
+    /// The chevron turns back more slowly than the submenu collapses.
+    #[must_use]
+    pub fn arrow_spring<T>(expanding: bool) -> SpringSpec<T> {
+        folme_spring(0.95, if expanding { 0.2 } else { 0.3 }, None)
+    }
+
+    pub(super) fn primary_scale(fraction: f32) -> f32 {
+        egui::lerp(1.0..=Self::PRIMARY_SHRUNK_SCALE, fraction)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Spring {
@@ -27,12 +58,11 @@ impl Spring {
         self.x == target && self.v == 0.0
     }
 
-    fn advance(&mut self, dt: f64, target: f64, (damping, response): (f32, f32)) {
+    fn advance(&mut self, dt: f64, target: f64, spec: SpringSpec) {
         if dt <= 0.0 || self.settled(target) {
             return;
         }
 
-        let spec = folme_spring::<f32>(damping, response, None);
         let k = f64::from(spec.stiffness);
         let decay = f64::from(spec.damping_ratio) * k.sqrt();
         let frequency = (k - decay * decay).sqrt();
@@ -101,11 +131,8 @@ impl Morph {
             return;
         }
 
-        let (panel_spec, arrow_spec) = if expanded {
-            (PANEL_EXPAND, ARROW_EXPAND)
-        } else {
-            (PANEL_COLLAPSE, ARROW_COLLAPSE)
-        };
+        let panel_spec = CascadingPopupDefaults::expand_spring(expanded);
+        let arrow_spec = CascadingPopupDefaults::arrow_spring(expanded);
         self.panel.advance(dt, goal, panel_spec);
         self.arrow.advance(dt, goal, arrow_spec);
 
@@ -118,7 +145,8 @@ impl Morph {
             self.back = Spring::rest(back);
             self.back_held = back > 0.0;
         } else if !self.back_held {
-            self.back.advance(dt, 0.0, PANEL_EXPAND);
+            self.back
+                .advance(dt, 0.0, CascadingPopupDefaults::expand_spring(true));
         } else if expanded {
             // Cancellation starts at the last gesture sample. A committed
             // gesture instead stays frozen throughout the collapse.
@@ -167,6 +195,25 @@ mod tests {
         let phase = TAU * elapsed / response;
         let q = (1.0 - damping * damping).sqrt();
         (-damping * phase).exp() * ((q * phase).cos() + damping / q * (q * phase).sin())
+    }
+
+    #[test]
+    fn custom_panels_can_share_the_cascading_defaults() {
+        use crate::CascadingPopupDefaults as Defaults;
+
+        assert_eq!(Defaults::PRIMARY_SHRUNK_SCALE, 0.95);
+        assert_eq!(Defaults::arrow_rotation_degrees(false), -90.);
+        assert_eq!(Defaults::arrow_rotation_degrees(true), 90.);
+        for (opening, damping, panel, arrow) in [(true, 0.99, 0.45, 0.2), (false, 0.95, 0.2, 0.3)] {
+            assert_eq!(
+                Defaults::expand_spring::<egui::Vec2>(opening),
+                folme_spring(damping, panel, None)
+            );
+            assert_eq!(
+                Defaults::arrow_spring::<f32>(opening),
+                folme_spring(0.95, arrow, None)
+            );
+        }
     }
 
     #[test]

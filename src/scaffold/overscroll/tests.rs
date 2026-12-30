@@ -86,6 +86,58 @@ fn wheel(delta: Vec2) -> Event {
 }
 
 #[test]
+fn disabling_layer_clipping_preserves_only_cross_axis_decoration() {
+    fn check<const H: bool>() {
+        let mut s = Scene::new();
+        let axis = usize::from(!H);
+        let cross = 1 - axis;
+        let center = pos2(200., 300.);
+        let view = Rect::from_center_size(center, Vec2::splat(120.));
+        let parent = view.expand(12.);
+        let mut draw = |events, clip: Option<bool>| {
+            s.draw(events, |ui| {
+                let mut panel = ui.new_child(UiBuilder::new().max_rect(view));
+                panel.shrink_clip_rect(parent);
+                let mut area = OverscrollArea::<H>::default().id_salt("decoration");
+                if let Some(clip) = clip {
+                    area = area.clip_to_bounds(clip);
+                }
+                area.show(&mut panel, |list| {
+                    let mut size = view.size();
+                    size[axis] *= 3.;
+                    list.set_min_size(size);
+                    list.clip_rect()
+                })
+            })
+        };
+        let clipped = draw(vec![], None);
+        assert_eq!(clipped.scroll.inner, view);
+        let open = draw(vec![], Some(false));
+        let mut expected = view;
+        expected.min[cross] = parent.min[cross];
+        expected.max[cross] = parent.max[cross];
+        assert_eq!(open.scroll.inner, expected);
+        draw(
+            vec![Event::PointerMoved(center), button(center, true)],
+            Some(false),
+        );
+        let mut pressed = center;
+        pressed[axis] += 36.;
+        let dragged = draw(vec![Event::PointerMoved(pressed)], Some(false));
+        let shift = dragged.overscroll_offset.round_ties_even();
+        assert!(shift > 2.);
+        expected.min[axis] += shift;
+        assert_eq!(dragged.scroll.inner, expected);
+        assert_eq!(dragged.scroll.inner_rect, view);
+        let clipped = draw(vec![], Some(true));
+        assert_eq!(clipped.overscroll_offset, dragged.overscroll_offset);
+        assert_eq!(clipped.scroll.inner, expected.intersect(view));
+    }
+    check::<false>();
+    check::<true>();
+}
+
+#[test]
 fn rtl_mirrors_the_row_and_logical_offset_but_keeps_physical_stretch() {
     let mut s = Scene::new();
     let mut draw = |events| {
@@ -171,6 +223,62 @@ fn a_full_size_nested_row_handles_sideways_motion_even_when_the_parent_wins_hit_
     draw(vec![]);
     draw(vec![Event::PointerMoved(at), button(at, true)]);
     assert_eq!(draw(vec![Event::PointerMoved(pos2(80., 128.))]), 100.);
+}
+
+#[test]
+fn nested_rebound_only_stops_when_its_axis_takes_over() {
+    for horizontal in [false, true] {
+        let mut scene = Scene::new();
+        let mut draw = |events| {
+            scene.draw(events, |ui| {
+                let list = OverscrollArea::vertical().show(ui, |list| {
+                    let row = list.allocate_ui(vec2(400., 240.), |ui| {
+                        OverscrollArea::horizontal().show(ui, |row| row.set_min_width(800.))
+                    });
+                    list.set_min_height(1000.);
+                    row.inner
+                });
+                (list.scroll.state.offset.y, list.scroll.inner)
+            })
+        };
+        let start = pos2(160., 120.);
+        let edge = pos2(230., 120.);
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(start), button(start, true)]);
+        draw(vec![Event::PointerMoved(edge)]);
+        for _ in 0..8 {
+            draw(vec![]);
+        }
+        let (_, released) = draw(vec![button(edge, false)]);
+        assert!(released.rebounding);
+        draw(vec![button(edge, true)]);
+        for _ in 0..3 {
+            draw(vec![]);
+        }
+        let (_, held) = draw(vec![]);
+        assert!(held.rebounding);
+        assert!((8.0..released.overscroll_offset).contains(&held.overscroll_offset));
+        if horizontal {
+            // A late reversal must start at the visible position, not the
+            // larger offset from the initial press.
+            let (y, row) = draw(vec![Event::PointerMoved(edge - vec2(8., 0.))]);
+            assert_eq!(y, 0.);
+            assert!(row.scrolling && !row.rebounding);
+            assert!((0.0..held.overscroll_offset).contains(&row.overscroll_offset));
+        } else {
+            let (y, row) = draw(vec![Event::PointerMoved(edge - vec2(0., 40.))]);
+            assert_eq!(y, 40.);
+            assert!(row.rebounding && !row.scrolling);
+            assert!(row.overscroll_offset < held.overscroll_offset);
+            for _ in 0..80 {
+                draw(vec![]);
+            }
+            let (y, row) = draw(vec![]);
+            assert_eq!((y, row.overscroll_offset), (40., 0.));
+            assert!(!row.rebounding);
+        }
+        assert!(take_haptic_events(&scene.ctx).is_empty());
+    }
 }
 
 #[test]

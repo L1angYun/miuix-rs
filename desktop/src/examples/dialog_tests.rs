@@ -354,6 +354,11 @@ fn switching_examples_during_exit_finishes_the_previous_host_first() {
         assert!(!scene.examples.dialog.open);
         scene.frame(vec![]);
         scene.click_at(target);
+        assert!(scene.examples.dialog.pending.is_none());
+        assert!(!scene.examples.dialog.open);
+        assert!(scene.examples.dialog.active == Some((Kind::Centered, window)));
+        // Only a new owner request may queue another dialog during exit.
+        scene.examples.dialog.present((Kind::Standard, !window));
         assert!(scene.examples.dialog.pending == Some((Kind::Standard, !window)));
         // The first frame after Cancel sets play time to zero. The two
         // pointer events took 100 ms. At 150 ms the old host is still mounted.
@@ -390,6 +395,10 @@ fn reopening_the_same_window_reverses_the_exit_without_unmounting() {
     assert!(!scene.examples.dialog.open);
     scene.frame(vec![]);
     scene.click_at(target);
+    assert!(!scene.examples.dialog.open);
+    assert!(scene.window);
+    assert!(scene.examples.dialog.active == Some((Kind::Centered, true)));
+    scene.examples.dialog.present((Kind::Centered, true));
     assert!(scene.examples.dialog.open);
     assert!(scene.examples.dialog.pending.is_none());
     for _ in 0..20 {
@@ -399,6 +408,40 @@ fn reopening_the_same_window_reverses_the_exit_without_unmounting() {
     scene.click("Confirm", 0);
     scene.settle();
     scene.assert_closed();
+}
+
+#[test]
+fn keyboard_can_reopen_the_window_while_the_pointer_scrim_still_blocks_the_row() {
+    let mut scene = Scene::new();
+    scene.ctx.style_mut(|s| s.animation_time = 0.2);
+    let label = scene.label(Kind::Standard.description(true), 0);
+    let focused = |scene: &Scene| {
+        scene
+            .ctx
+            .memory(|m| m.focused())
+            .and_then(|id| scene.ctx.read_response(id))
+            .is_some_and(|row| row.rect.contains(label))
+    };
+    for _ in 0..7 {
+        scene.frame(key(egui::Key::Tab));
+        if focused(&scene) {
+            break;
+        }
+    }
+    assert!(focused(&scene));
+    scene.frame(key(egui::Key::Enter));
+    for _ in 0..20 {
+        scene.frame(vec![]);
+    }
+    assert!(scene.window && scene.examples.dialog.open);
+    scene.frame(escape());
+    scene.frame(vec![]);
+    assert!(scene.window && !scene.examples.dialog.open);
+    assert!(focused(&scene));
+    scene.frame(key(egui::Key::Enter));
+    assert!(scene.window && scene.examples.dialog.open);
+    assert!(scene.examples.dialog.active == Some((Kind::Standard, true)));
+    assert!(scene.examples.dialog.pending.is_none());
 }
 
 #[test]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Adapted from NavExpansionPreset.kt and NavDisplay.kt (Apache-2.0).
 
-use super::{NavDisplay, NavLayer, NavTransition, NavTransitionSource, Window};
+use super::{NavDisplay, NavLayer, NavTransitionSource, Window};
 use crate::nav::{
     NavExpansion, NavFilter, NavLifecycle, NavPhase, nav_expansion_container_color,
     nav_is_returning,
@@ -75,9 +75,9 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
             // next attempt. No live recording is needed behind a resting page.
             self.lifecycle.remove(top.id);
         }
-        if display.resolve(top.transition) != NavTransition::Expansion
-            || !self.is_bound(top.id, background)
-        {
+        let preset = display.resolve(top.transition).expansion_preset()?;
+        let background = preset.background(display.effects.backdrop_color, background);
+        if !self.is_bound(top.id, background) {
             return None;
         }
         Some((top.index, top.id))
@@ -108,12 +108,14 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
         if driver.phase() == NavPhase::Idle {
             return layer.show(ui, bounds, background, content);
         }
+        let preset = display.transition_for(layer.id)?.expansion_preset()?;
+        let background = preset.background(display.effects.backdrop_color, background);
         let (_, source) = self.anchors.get(&layer.id)?;
         let live = source.live(ui.ctx());
         let frame = source.frame_for_surface(
             &mut self.lifecycle,
             layer.id,
-            (bounds, display.effects.target_radius()),
+            (bounds, preset.options(display.effects.target_radius())),
             1. + driver.depth() - layer.index as f32,
             nav_is_returning(layer.removing, driver.phase(), false),
             live.as_ref(),
@@ -148,8 +150,123 @@ impl<K: Clone + PartialEq> NavExpansionHost<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nav::{NavController, NavSourceShape};
+    use crate::nav::{NavController, NavSourceShape, NavTransition};
     use egui::{RawInput, Sense, UiBuilder, pos2, vec2};
+
+    #[test]
+    fn expansion_preset_binds_per_branch_and_keeps_the_host_target_radius() {
+        use crate::nav::{NavExpansionPreset, NavMotion, NavSettleSpec, NavTransitionSpec};
+        use std::time::Duration;
+        static TILE: NavExpansionPreset = NavExpansionPreset::new(
+            Some(Color32::RED),
+            36.,
+            NavMotion {
+                programmatic: NavSettleSpec::linear(Duration::from_millis(200)),
+                ..NavMotion::DEFAULT
+            },
+        );
+        let tile = NavTransition::ExpansionWith(&TILE);
+        let policy = NavTransitionSpec::directional(tile, tile, NavTransition::Modal);
+        assert!(policy.needs_source());
+        assert_eq!(policy.opaque_depth(), 2);
+        let mut display = NavDisplay::new("tile");
+        display.transition = Some(policy);
+        display.reconcile(&[0], 0.);
+        display.reconcile(&[0, 1], 0.);
+        let id = display.current_id().unwrap();
+        display.driver.advance(0.1);
+        assert_eq!(display.driver.depth(), 0.5);
+        // Without a source both sides must still fall back to the slide.
+        assert_eq!(display.layers().last().unwrap().translation, 0.5);
+
+        let mut host = NavExpansionHost::new(|_, _, _, _| {}, true);
+        let ctx = Context::default();
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            let mut ui = Ui::new(ctx.clone(), Id::new("list"), UiBuilder::new());
+            let (_, source) = NavTransitionSource::capture(
+                &mut ui,
+                NavSourceShape::Corners([0.; 4]),
+                Color32::TRANSPARENT,
+                |ui| {
+                    let r = Rect::from_min_size(pos2(20., 50.), vec2(140., 36.));
+                    ui.painter().rect_filled(r, 0., Color32::WHITE);
+                    ui.interact(r, Id::new("details"), Sense::click())
+                },
+            );
+            host.remember(&1, 2, source);
+            assert_eq!(
+                host.prepare(&display, display.window(true), Color32::TRANSPARENT),
+                Some((1, id))
+            );
+            let preset = display
+                .transition_for(id)
+                .unwrap()
+                .expansion_preset()
+                .unwrap();
+            assert_eq!(
+                preset.background(Some(Color32::BLUE), Color32::WHITE),
+                Color32::RED
+            );
+            let options = preset.options(12.);
+            let bounds = Rect::from_min_size(pos2(0., 0.), vec2(400., 640.));
+            let source = &host.anchors[&id].1;
+            let mut radius = |p| {
+                source
+                    .frame_for_surface(&mut host.lifecycle, id, (bounds, options), p, false, None)
+                    .unwrap()
+                    .corner_radius
+            };
+            assert_eq!(radius(0.5), 36.);
+            assert_eq!(radius(1.), 12.);
+        });
+        display.driver.advance(1.);
+        assert!(display.driver.begin_back(1.));
+        display.driver.predict_back(0.25);
+        assert_eq!(display.transition_for(id), Some(NavTransition::Modal));
+        assert_eq!(
+            host.prepare(&display, display.window(true), Color32::WHITE),
+            None
+        );
+        assert!(host.anchors.contains_key(&id));
+
+        // The predictive branch changed, but the route can still expand.
+        // The opaque backdrop now supplies the only usable fill.
+        display.transition = Some(NavTransition::Expansion.into());
+        assert_eq!(
+            host.prepare(&display, display.window(true), Color32::TRANSPARENT),
+            None
+        );
+        display.effects.backdrop_color = Some(Color32::BLUE);
+        assert_eq!(
+            host.prepare(&display, display.window(true), Color32::TRANSPARENT),
+            Some((1, id))
+        );
+        let (anchor, bounds) = {
+            let source = &host.anchors[&id].1;
+            (source.anchor, source.bounds)
+        };
+        assert!(
+            host.lifecycle
+                .return_bounds(id, anchor, true, Some(bounds))
+                .is_some()
+        );
+
+        // Dropping every expansion branch must release the recording and
+        // the cached landing decision without waiting for the page to pop.
+        display.transition = Some(NavTransition::Modal.into());
+        assert_eq!(
+            host.prepare(&display, display.window(true), Color32::WHITE),
+            None
+        );
+        assert!(host.anchors.is_empty());
+        assert!(host.lifecycle.state(id).is_none());
+    }
+
+    #[test]
+    #[should_panic]
+    fn rejects_nonfinite_expansion_radius() {
+        let _ = crate::nav::NavExpansionPreset::new(None, f32::NAN, crate::nav::NavMotion::DEFAULT);
+    }
 
     #[test]
     fn adopted_route_arguments_release_the_previous_recording() {

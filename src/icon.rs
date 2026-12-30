@@ -425,6 +425,50 @@ mod tests {
     }
 
     #[test]
+    fn scoped_ink_matches_the_global_egui_override_and_restores_after_nesting() {
+        use crate::{
+            text::Text,
+            theme::{Colors, content_color, with_content_color},
+        };
+
+        let ctx = Context::default();
+        let palette = Palette::DARK;
+        palette.apply(&ctx);
+        let ink = palette.on_surface;
+        assert_ne!(ink, palette.on_background);
+        let output = draw(&ctx, |ui| {
+            let icon = || Icon::from_texture((TextureId::User(7), Vec2::splat(16.0)));
+            assert_eq!(ui.visuals().override_text_color, Some(ink));
+            assert_eq!(content_color(ui), palette.on_background);
+            with_content_color(ui, ink, |ui| {
+                assert_eq!(content_color(ui), ink);
+                assert_eq!(Palette::of(ui), palette);
+                ui.add(icon());
+                Colors::fixed(false).scope(ui, |ui| {
+                    let label = Text::new("Inherited").layout(ui, Vec2::INFINITY);
+                    assert_eq!(label.galley.job.sections[0].format.color, ink);
+                    with_content_color(ui, Color32::GREEN, |ui| {
+                        assert_eq!(content_color(ui), Color32::GREEN);
+                        ui.add(icon());
+                        ui.add(icon().tint(Color32::RED));
+                    });
+                    assert_eq!(content_color(ui), ink);
+                });
+            });
+            assert_eq!(content_color(ui), palette.on_background);
+            ui.add(icon());
+        });
+        let tints: Vec<_> = images(&output)
+            .iter()
+            .map(|m| m.vertices[0].color)
+            .collect();
+        assert_eq!(
+            tints,
+            [ink, Color32::GREEN, Color32::RED, palette.on_background]
+        );
+    }
+
+    #[test]
     fn symbol_keeps_native_width_and_uses_content_or_intrinsic_color() {
         let ctx = Context::default();
         Palette::DARK.apply(&ctx);

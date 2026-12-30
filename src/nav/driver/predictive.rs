@@ -18,6 +18,16 @@ pub struct NavBackEvent {
     pub frame_time_millis: u64,
 }
 
+impl NavBackEvent {
+    pub(in crate::nav) fn normalized(mut self) -> Option<Self> {
+        if !self.progress.is_finite() || !self.touch_y.is_finite() {
+            return None;
+        }
+        self.progress = self.progress.clamp(0., super::MAX_PROGRESS);
+        Some(self)
+    }
+}
+
 /// Tracks vertical displacement and the last measured platform velocity.
 /// The stream owns no event queue. Deliver each callback in order, including
 /// samples delivered between two egui frames, then call [Self::finish].
@@ -77,11 +87,9 @@ impl NavPredictiveBackStream {
         event: NavBackEvent,
         density: f32,
     ) -> Option<CrossActivityGesture> {
-        if !event.progress.is_finite() || !event.touch_y.is_finite() {
-            return None;
-        }
+        let event = event.normalized()?;
         let initial_y = self.initial_y.unwrap_or(event.touch_y);
-        let progress = event.progress.clamp(0., super::MAX_PROGRESS);
+        let progress = event.progress;
         let gesture = CrossActivityGesture {
             progress,
             edge: event.swipe_edge,
