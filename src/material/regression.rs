@@ -812,7 +812,7 @@ fn touch(pos: Pos2, phase: TouchPhase) -> Event {
 #[test]
 fn click_long_touch_and_nested_button_do_not_compete() {
     let ctx = Context::default();
-    let draw = |time, events, enabled| {
+    let draw = |time: f64, events: Vec<Event>, enabled: bool| {
         let mut result = None;
         frame(&ctx, time, events, |ui| {
             if !enabled {

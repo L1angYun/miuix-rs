@@ -1302,7 +1302,7 @@ fn accepted_drag_finishes_once_on_interrupt_without_applying_a_stale_release() {
                 let ctx = Context::default();
                 let mut value = 0.25;
                 let mut range = [value, 0.8];
-                let mut run = |events, enabled| {
+                let mut run = |events: Vec<Event>, enabled: bool| {
                     let mut finished = false;
                     frame(&ctx, events, |ui| {
                         if !enabled {

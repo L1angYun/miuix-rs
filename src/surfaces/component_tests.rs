@@ -322,7 +322,7 @@ fn card_clicks_are_independent_of_feedback_and_child_activation() {
     ] {
         for indication in [false, true] {
             let ctx = Context::default();
-            let draw = |time, events, enabled| {
+            let draw = |time: f64, events: Vec<Event>, enabled: bool| {
                 render(&ctx, 360., time, events, |ui| {
                     if !enabled {
                         ui.disable();
@@ -366,7 +366,7 @@ fn passive_cards_keep_external_feedback_without_owning_focus_or_clicks() {
     for glass in [false, true] {
         let ctx = Context::default();
         ctx.style_mut(|style| style.animation_time = 0.);
-        let draw = |time, events, held, enabled| {
+        let draw = |time: f64, events: Vec<Event>, held: bool, enabled: bool| {
             let (hit, output) = render(&ctx, 160., time, events, |ui| {
                 if !enabled {
                     ui.disable();
@@ -420,7 +420,7 @@ fn short_only_cards_reject_cancelled_releases_key_repeats_and_native_holds() {
     for glass in [false, true] {
         let ctx = Context::default();
         ctx.options_mut(|o| o.input_options.max_click_duration = 0.5);
-        let draw = |time, events, enabled| {
+        let draw = |time: f64, events: Vec<Event>, enabled: bool| {
             render(&ctx, 260., time, events, |ui| {
                 if !enabled {
                     ui.disable();

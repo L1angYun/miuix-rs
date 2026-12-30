@@ -14,7 +14,8 @@ class WheelClockTest(unittest.TestCase):
         for name, (mode, hz) in w.GROUPS.items():
             with self.subTest(name=name):
                 clock = w.schedule(mode, hz)
-                count = {"pinned": [126, 297, 489], "uniform": [126, 301, 501]}[mode][(60, 144, 240).index(hz)]
+                count = {"pinned": {60: 126, 90: 188, 120: 247, 144: 297, 165: 339, 240: 489},
+                         "uniform": {60: 126, 120: 251, 144: 301, 240: 501}}[mode][hz]
                 self.assertEqual(len(clock), count)
                 self.assertEqual([(t, dy) for t, _, dy in clock if dy],
                                  [(66666667 if mode == "pinned" else 83333333, 3), (1083333333, -3)])
@@ -26,7 +27,15 @@ class WheelClockTest(unittest.TestCase):
                 diffs = [clock[i][0]-clock[i-1][0] for i in range(start, len(clock))]
                 self.assertTrue(all(0 < d <= -(-10**9 // hz) for d in diffs))
                 self.assertEqual([d for d in diffs if d < 10**9 // hz],
-                                 [5555556, 1388889, 2777777] if name == "pinned-144" else [])
+                                 {"pinned-90": [5555556, 5555556, 5555555],
+                                  "pinned-144": [5555556, 1388889, 2777777],
+                                  "pinned-165": [4545455, 1515152, 4545454]}.get(name, []))
+
+    def test_uniform_wheel_does_not_truncate_fractional_event_frames(self):
+        self.assertEqual(len(w.GROUPS), 10)
+        for hz in (90, 165):
+            with self.assertRaises(ValueError):
+                w.schedule("uniform", hz)
 
     def test_dedicated_probe_keeps_the_original_render_path(self):
         source = (w.c.HERE / "GestureProbe.kt").read_text(encoding="utf-8-sig")

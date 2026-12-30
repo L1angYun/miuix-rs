@@ -526,7 +526,7 @@ fn state_and_transformations_respect_selection_limits_and_password() {
     state
         .cursor
         .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(2))));
-    let mut draw = |events, password| {
+    let mut draw = |events: Vec<Event>, password: bool| {
         let output = frame(&ctx, events, |ui| {
             ui.add(
                 GlassTextField::new(&mut value)

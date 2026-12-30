@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Record and strictly replay the light glass Home wheel at 60, 144 and 240 Hz."""
+"""Record and strictly replay the light glass Home wheel at 60 to 240 Hz."""
 import argparse
 from fractions import Fraction
 import hashlib
@@ -15,7 +15,10 @@ import gestures as g
 
 SCENE = "light-glass-scroll"
 PROBE = c.HERE / "WheelClock.kt"
-GROUPS = {f"{mode}-{hz}": (mode, hz) for mode in ("pinned", "uniform") for hz in (60, 144, 240)}
+# Uniform event times are multiples of 1/12 s and must land on a frame.
+RATES = (60, 90, 120, 144, 165, 240)
+GROUPS = {f"{mode}-{hz}": (mode, hz) for mode in ("pinned", "uniform")
+          for hz in RATES if mode == "pinned" or hz % 12 == 0}
 STAGES = {i: s for s, i in g.STAGES["scroll"].items()}
 
 
@@ -229,7 +232,7 @@ def main(argv=None):
         if args.output:
             parser.error("Verification does not write output")
         verified(args.recorded.resolve())
-        print("Verified all six reference recordings")
+        print(f"Verified all {len(GROUPS)} reference recordings")
         return 0
     if not args.output or args.output.exists():
         parser.error("Choose a new --output directory")

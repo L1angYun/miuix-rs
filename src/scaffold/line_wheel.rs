@@ -17,6 +17,7 @@ pub struct LineWheel {
     packet: Option<(f32, LineTail)>,
     last_pass: Option<u64>,
     last_event: Option<u64>,
+    laid_out: Option<(u64, f32)>,
 }
 
 // InputState smooths a single vertical stream for the whole egui viewport.
@@ -49,7 +50,17 @@ impl Padding {
         // The scaffold measures its title at an integer pixel height.
         // Only the previous layout is rounded. Keep the logical wheel
         // offset at full precision across all ticks.
-        (self.visible * density).round() / density
+        let px = self.visible * density;
+        let floor = px.floor();
+        // Point-space state can land a few millionths of a pixel above a
+        // half-pixel tie that Compose evaluates just below. Keep genuine
+        // half pixels (the 10.5 px impulse) rounding up, but do not let
+        // accumulated f32 noise flip the tie upward.
+        if px - floor > 0.5 && px - floor - 0.5 < 1e-3 {
+            floor / density
+        } else {
+            px.round() / density
+        }
     }
 }
 
@@ -249,6 +260,10 @@ impl LineWheel {
             self.prepare(ui);
         }
         let frame = ui.ctx().cumulative_frame_nr();
+        // The offset this pass actually lays out can differ from the
+        // caller's post-advance offset by one ulp. An impulse starts from
+        // the laid-out value so the animation matches Compose's pixels.
+        self.laid_out = Some((frame, offset));
         if let Some(p) = self.deferred
             && p.frame == frame
         {
@@ -288,6 +303,7 @@ impl LineWheel {
         }
         let frame = ui.ctx().cumulative_frame_nr();
         if self.last_event == Some(frame) {
+            self.laid_out = None;
             return offset;
         }
         let Some((amount, claimed)) = self.packet.take() else {
@@ -306,7 +322,11 @@ impl LineWheel {
         // layout rounding; it can even change a half-pixel tie on return.
         let extent = viewport_points(extent, ui.pixels_per_point());
         let delta = self.start(ui.input(|i| i.time), amount * extent / 20., animated);
-        let origin = deferred.unwrap_or(previous);
+        let origin = deferred.unwrap_or_else(|| {
+            self.laid_out
+                .filter(|(f, _)| *f == frame)
+                .map_or(previous, |(_, offset)| offset)
+        });
         let offset = if animated {
             let visible = self.advance(frame, origin, travel, delta, true);
             if visible != origin {
@@ -341,6 +361,18 @@ mod tests {
         assert_eq!(padding.measured(1.75), 11. / 1.75);
         assert_eq!(padding.measured(1.25), 8. / 1.25);
         assert_eq!(padding.logical, 27.3);
+    }
+
+    #[test]
+    fn half_pixel_tie_tolerance_ignores_point_rounding_noise() {
+        // 36.285717 pt at 1.75x is 63.500004 px: one f32 ulp above the tie
+        // Compose measures just below 63.5. It must still round to 63 px.
+        let noisy = Padding {
+            frame: 1,
+            visible: 36.285717,
+            logical: 36.285717,
+        };
+        assert_eq!(noisy.measured(1.75), 63. / 1.75);
     }
 
     #[test]
